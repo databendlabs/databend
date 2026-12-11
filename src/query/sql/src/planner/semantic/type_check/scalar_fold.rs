@@ -23,10 +23,10 @@
 //! ranges and `if` branch selection. They come from
 //! `databend_common_expression::FoldRules`.
 //!
-//! Every expression folds the same way, keys included. Which nodes are keys
-//! of grouping sets does not depend on folding, see
-//! `grouping_key/identity.rs`, and ordinary keys are compared with forms
-//! folded as they are.
+//! Every expression folds the same way, keys included. Ordinary keys are
+//! compared with forms as folded, keys of grouping sets as written, see
+//! `grouping_key/identity.rs`: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)`
+//! binds, and with `ROLLUP(a + (1 + 1))` it is rejected.
 //!
 //! # Layers of folding
 //!
@@ -40,10 +40,6 @@
 //!   joins.
 //! - Physical plans: `ConstantFolder::fold` on the expressions they evaluate,
 //!   e.g. of filters and project sets.
-//!
-//! An ordinary GROUP BY compares keys and forms as folded, grouping sets as
-//! written: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)` binds, and with
-//! `ROLLUP(a + (1 + 1))` it is rejected.
 
 use databend_common_ast::Span;
 use databend_common_exception::Result;

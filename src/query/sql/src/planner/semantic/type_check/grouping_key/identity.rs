@@ -12,46 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The keys of grouping sets by what they are written as.
+//! The keys of grouping sets by how they are written.
 //!
-//! A node is identified by a tag of its own and the identities of its
-//! children, with column names resolved to symbols; nothing is bound. The
-//! subtrees of the keys of a SELECT with grouping sets are its parts, kept in
-//! [`GroupingKeyIdentities`], and a part that is a whole key maps to the
-//! expression the key is bound to. After the aggregate, a node is the key
-//! whose part it is, which is decided without binding it; a node out of the
-//! domain below, or with a child that is no part, is no key.
+//! The identity of a node is a tag and the identities of its children, with
+//! names resolved to symbols; nothing is bound. The subtrees of the keys of a
+//! SELECT are its parts, and after the aggregate a node is the key whose part
+//! it is. Tags hold no arena node, so the nodes of subqueries, in arenas of
+//! their own, match the parts too.
 //!
-//! The domain: references to columns, literals, calls but `grouping()`,
-//! casts, tuples, arrays, maps, accesses with literal paths, IN lists and the
-//! special functions with arguments that do not depend on the session. A key
-//! of grouping sets must be in it, see `add_grouping_sets_key`, so a node out
-//! of it is no key either. A SELECT item that GROUP BY names by position or
-//! alias is the key without a node matched to it, see
-//! `add_grouping_sets_item_key`, so it may hold subqueries too.
+//! The domain is columns, literals, calls but `grouping()`, casts, tuples,
+//! arrays, maps, accesses with literal paths, IN lists and special functions
+//! that do not depend on the session. A key out of it is rejected, but for
+//! subqueries in a SELECT item that GROUP BY names by position or alias: the
+//! item reads the key output itself, and nothing is matched to it.
 //!
-//! An access with literal paths, written with brackets, `:` or `.N`, is one
-//! node of its base and all its paths, as lowering merges them, so
-//! `j['x']['y']` and `j:x:y` are one node. An access that is no key but
-//! extends the paths of a key over the same base reads the output of the key
-//! and takes the rest of its paths from it, the longest such key first, see
-//! `grouping_sets_path_key_output`. Function calls, `get`, `->`, `get_by_keypath` and
-//! `json_extract_path_text` among them, are ordinary calls, so
-//! `get(j, 'x')` is not the key `j['x']`.
-//!
-//! As the tags hold no node of an arena, the parts of a SELECT are those of
-//! the nodes of its subqueries too, whose arenas are others.
-//!
-//! # Aliases
-//!
-//! A SELECT alias that is not the column of its name, see
-//! `is_same_name_column_item`, stands for the expression of its item, whose
-//! names resolve as in the SELECT list, as in Snowflake: with `SELECT a AS k`,
-//! `k + 1` is the key `a + 1`, whether the key is written as `a + 1` or as
-//! `k + 1`. Where a node over an alias is no key, the alias stands for the
-//! value of its item, which is its expression read over the keys. Only the
-//! aliases of the SELECT of the keys are expanded; in a subquery, an alias of
-//! its own is no part of a key of an enclosing SELECT.
+//! Details:
+//! - `t.a + 1` is the key `a + 1`, `1 + a` is not, and `get(j, 'x')`, an
+//!   ordinary call, is not `j['x']`.
+//! - Keys are registered as GROUP BY binds them, so `a + 2` and
+//!   `a + (1 + 1)` are two parts of one key.
+//! - Lowering merges literal paths into one node, so `j['x']['y']` and
+//!   `j:x:y` are one node and hold no node `j['x']`. Such an access reads the
+//!   longest key that is a prefix of its paths and takes the rest from it.
+//! - A SELECT alias expands to the expression of its item, whose names
+//!   resolve as in the SELECT list, as in Snowflake: `k + 1` is the key
+//!   `a + 1` with `SELECT a AS k`, however either is written. An alias of the
+//!   column of its name, `a` or `a AS a`, is the column. Only the aliases of
+//!   the SELECT of the keys expand.
+//! - A part without columns is no key of an enclosing SELECT.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -87,7 +75,6 @@ use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
-/// A node of a key without its children.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum NodeTag {
     Column(Symbol),
@@ -100,9 +87,7 @@ enum NodeTag {
     },
     Tuple,
     Array,
-    /// The keys of a map, which are literals.
     Map(Vec<String>),
-    /// The literal paths of an access.
     MapAccess(Vec<String>),
     InList {
         not: bool,
@@ -110,14 +95,11 @@ enum NodeTag {
     Special(String),
 }
 
-/// The SELECT items that a name resolves to as an alias that is not the
-/// column of its name.
 struct AliasReference {
     name: String,
     positions: SmallVec<[usize; 2]>,
 }
 
-/// The literal paths of an access, as identified.
 fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
     paths.iter().map(|(_, path)| path.to_string()).collect()
 }
@@ -126,18 +108,15 @@ pub(super) type PartId = u32;
 
 type PartChildren = SmallVec<[PartId; 4]>;
 
-/// The subtrees of the keys of grouping sets of a SELECT, by identity, see
-/// the module documentation. Several parts may be one key, e.g. `1 + 1` and
-/// `2`, which fold to the same expression.
+/// Several parts may be one key, e.g. `1 + 1` and `2`.
 #[derive(Clone, Debug, Default)]
 pub struct GroupingKeyIdentities {
     parts: HashMap<(NodeTag, PartChildren), PartId>,
-    /// Whether the subtree of each part, by id, references no column.
+    /// By part.
     column_free: Vec<bool>,
-    /// The position in the group items of the key that a part is written as.
+    /// Part to position in the group items.
     keys: HashMap<PartId, usize>,
-    /// The position in the group items of the key that a SELECT item, by
-    /// position, is, as GROUP BY names it by position or alias.
+    /// SELECT item named by GROUP BY to position in the group items.
     item_keys: HashMap<usize, usize>,
 }
 
@@ -174,23 +153,18 @@ impl GroupingKeyIdentities {
         self.item_keys.get(&position).copied()
     }
 
-    /// Add the key at position `key` in the group items that a SELECT item
-    /// expanded from `*`, the column `column`, is.
     fn insert_column_key(&mut self, column: Symbol, key: usize) {
         let part = self.insert((NodeTag::Column(column), smallvec![]));
         self.insert_key(part, key);
     }
 
-    /// The position in the group items of the key that the column `column`
-    /// is, as a SELECT item expanded from `*` is.
     pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
         let part = self.get(&(NodeTag::Column(column), smallvec![]))?;
         self.key(part)
     }
 }
 
-/// The tag of a special function with arguments that does not depend on the
-/// session, which is identified by it and its arguments.
+/// `None` for a function that depends on the session.
 fn special_function_tag(function: &SpecialFunction) -> Option<String> {
     Some(match function {
         SpecialFunction::Coalesce { .. } => "coalesce".to_string(),
@@ -225,8 +199,6 @@ fn special_function_tag(function: &SpecialFunction) -> Option<String> {
     })
 }
 
-/// What a node out of the domain is, for the error that rejects a key with
-/// it.
 fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
     match expr {
         CoreExpr::ColumnRef { column, .. } => format!("the column {column}"),
@@ -266,7 +238,6 @@ fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
     }
 }
 
-/// The span of a node in the domain.
 fn node_span(expr: &CoreExpr<'_>) -> Span {
     match expr {
         CoreExpr::ColumnRef { span, .. }
@@ -297,8 +268,7 @@ fn node_span(expr: &CoreExpr<'_>) -> Span {
 impl<A> TypeChecker<'_, A>
 where A: TypeCheckAdapter
 {
-    /// The tag of the node and its children, or `None` if the node is out
-    /// of the domain.
+    /// `None` out of the domain.
     fn identity_node(
         &self,
         arena: &CoreExprArena<'_>,
@@ -354,11 +324,8 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// The symbol of the column that a column reference stands for, or
-    /// `None` if it stands for something else. An alias stands for the value
-    /// of its item after the aggregate, which is no key, but the alias of an
-    /// item that is the column of its name stands for the column. A computed
-    /// column is identified by its symbol, not by its expression.
+    /// Other aliases are expanded before, see `alias_reference`. A computed
+    /// column is identified by its symbol, not its expression.
     fn identity_column(&self, column: &ColumnRef) -> Option<Symbol> {
         if self.is_lambda_param_ref(column) {
             return None;
@@ -377,9 +344,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Whether the SELECT item at `position` is a column named as written,
-    /// such as `a` or `a AS a`, whose alias then stands for the column. A
-    /// cast over the column, which takes its name too, is not.
+    /// `a` or `a AS a`. A cast over the column, which takes its name too, is
+    /// not.
     fn is_same_name_column_item(&self, position: usize) -> bool {
         let Some(items) = &self.select_items else {
             return false;
@@ -407,8 +373,6 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The column that the SELECT item at `position` is, if it is the column
-    /// of its name, see `is_same_name_column_item`.
     fn same_name_column(&self, position: usize) -> Option<Symbol> {
         if !self.is_same_name_column_item(position) {
             return None;
@@ -451,8 +415,6 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The SELECT items that a column reference names as an alias that is
-    /// not the column of its name, see `is_same_name_column_item`.
     fn alias_reference(&self, arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<AliasReference> {
         let CoreExpr::ColumnRef { column, .. } = arena.get(id) else {
             return None;
@@ -473,9 +435,8 @@ where A: TypeCheckAdapter
         (!same_name_column).then_some(AliasReference { name, positions })
     }
 
-    /// Run `f` with the names that the SELECT item at `position` sees, as it
-    /// is bound in the SELECT list: an input column first, then the alias of
-    /// an item before it.
+    /// The names of the item as in the SELECT list: an input column first, then
+    /// an alias of an item before it, whichever clause refers to the item.
     fn with_select_item_names<T>(&mut self, position: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let Some(lookup) = self
             .select_items
@@ -496,9 +457,7 @@ where A: TypeCheckAdapter
         result
     }
 
-    /// Add the subtrees of a key to `identities`, with its aliases expanded,
-    /// and return the part of the key, or the error that rejects its first
-    /// node out of the domain, also through the item of an alias.
+    /// Rejects the first node out of the domain, also in the item of an alias.
     #[recursive::recursive]
     fn insert_grouping_key_parts(
         &mut self,
@@ -524,9 +483,8 @@ where A: TypeCheckAdapter
         Ok(identities.insert((tag, children)))
     }
 
-    /// Add the parts of the items that an alias names to `identities`. The
-    /// items must be the same part, as their pre-aggregate forms must be the
-    /// same to bind the alias, see `resolve_pre_aggregate_alias`.
+    /// The items of an alias must be one part, as their forms must be equal
+    /// to bind it, see `resolve_pre_aggregate_alias`.
     fn insert_alias_item_parts(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -564,8 +522,6 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// Add the key of grouping sets written at `root`, at position `key` in
-    /// the group items, to `identities`. A key out of the domain is rejected.
     pub(crate) fn add_grouping_sets_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -578,14 +534,10 @@ where A: TypeCheckAdapter
         Ok(())
     }
 
-    /// Add the key of grouping sets that the SELECT item at `position` is,
-    /// named by GROUP BY by position or alias, at position `key` in the group
-    /// items, to `identities`. The item is read as it is bound in the SELECT
-    /// list. The item binds to the output of the key without being matched,
-    /// see `Binder::bind_select_list`, so an item whose only nodes out of the
-    /// domain are subqueries is a key too, with no parts: no other node is
-    /// matched to it, and a subquery written again elsewhere is evaluated
-    /// again.
+    /// The item reads the key output without being matched, see
+    /// `Binder::bind_select_list`. So an item with subqueries is a key too,
+    /// with no parts: the subquery is evaluated once, and written again
+    /// elsewhere it is no key.
     pub(crate) fn add_grouping_sets_item_key(
         &mut self,
         position: usize,
@@ -610,9 +562,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Whether the nodes of the subtree out of the domain, also through the
-    /// items of its aliases, are all subqueries: `None` if one is no
-    /// subquery, and otherwise whether there is a subquery.
+    /// `Some(true)` if the nodes out of the domain, also in the items of
+    /// aliases, are subqueries and there is one, `None` if one is no subquery.
     #[recursive::recursive]
     fn subqueries_out_of_domain(
         &mut self,
@@ -643,11 +594,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The part of the keys `identities` that the node is, if any, for the
-    /// keys of the scope at `scope` in the context chain. An alias of the
-    /// SELECT of the keys, at scope 0, is the part of its item. With `memo`,
-    /// the result is memoized by node and scope; only a node of the arena
-    /// being bound may be, since the memo is keyed by its node indices.
+    /// Only aliases at scope 0 expand. Only a node of the arena being bound may
+    /// be memoized, as the memo is keyed by node index.
     #[recursive::recursive]
     fn grouping_key_part(
         &mut self,
@@ -680,8 +628,6 @@ where A: TypeCheckAdapter
         part
     }
 
-    /// The part of the keys `identities` that the items an alias names are,
-    /// if they are the same one.
     fn alias_item_part(
         &mut self,
         alias: &AliasReference,
@@ -698,9 +644,7 @@ where A: TypeCheckAdapter
         result
     }
 
-    /// The part of the keys `identities` that the SELECT item at `position`
-    /// is as a whole, read as it is bound in the SELECT list. The item is not
-    /// in the arena being bound, so its parts are not memoized.
+    /// Not memoized: the item is not in the arena being bound.
     fn select_item_part(
         &mut self,
         position: usize,
@@ -717,10 +661,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The positions in the group items of the keys that the arguments of a
-    /// `grouping()` call after the aggregate of this SELECT are, see
-    /// `resolve_grouping`. An argument that is no key is an error, and only
-    /// grouping sets have keys for `grouping()`.
+    /// Only grouping sets have keys for `grouping()`; an argument that is no
+    /// key is an error.
     pub(in super::super) fn grouping_key_positions(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -747,10 +689,8 @@ where A: TypeCheckAdapter
             .collect()
     }
 
-    /// The position in the group items of the key that a `grouping()`
-    /// argument is: an alias, as a whole, is the key that each of its SELECT
-    /// items is, and any other argument the key that it is, with its aliases
-    /// expanded.
+    /// A bare alias is the key its items are, which may be an item key with
+    /// no parts.
     fn grouping_argument_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -783,11 +723,8 @@ where A: TypeCheckAdapter
             .and_then(|part| identities.key(part)))
     }
 
-    /// The output of the key of grouping sets of the scope at `scope`, whose
-    /// keys are `identities`, that the node is. A node that references no
-    /// column refers to no enclosing SELECT, so it is no key of one. A node
-    /// that is no key but a path below a key reads the output of the key, see
-    /// `grouping_sets_path_key_output`.
+    /// A node without columns refers to no enclosing SELECT, so it is no key
+    /// of one.
     pub(super) fn grouping_sets_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -816,13 +753,9 @@ where A: TypeCheckAdapter
         )))
     }
 
-    /// The output of the key of the scope at `scope` that an access with
-    /// literal paths, which is no key, extends over the same base, with the
-    /// rest of its paths taken from it, e.g. `j['x']['y']` for the key
-    /// `j['x']`. Lowering merges the paths into one node, so no node is the
-    /// key; the longest key wins, as the outermost node does. A key that is a
-    /// column is no path: `j['x']` over the key `j` reads the output of `j`
-    /// as its base is bound.
+    /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
+    /// longest key wins, as the outermost node does. Over the key `j`, the
+    /// base itself matches, so this is not reached.
     fn grouping_sets_path_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,

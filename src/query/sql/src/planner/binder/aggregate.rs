@@ -841,8 +841,6 @@ impl AggregateInfo {
         }
     }
 
-    /// The output of the key of grouping sets at `position` in the group
-    /// items.
     pub fn grouping_sets_key_output(&self, position: usize) -> Option<ColumnBinding> {
         let item = self.group_items.get(position)?;
         Some(grouping_key_output_binding(
@@ -1574,10 +1572,8 @@ impl Binder {
         Ok(())
     }
 
-    /// Add the key of grouping sets at position `key` in the group items to
-    /// `identities` as it is `written`, see `type_check/grouping_key/identity.rs`.
-    /// Returns the error that rejects a key written with a node out of their
-    /// domain.
+    /// The inner error rejects a key out of the domain, see
+    /// `type_check/grouping_key/identity.rs`.
     fn add_grouping_sets_key(
         &self,
         bind_context: &mut BindContext,
@@ -1732,12 +1728,10 @@ pub(crate) fn check_post_aggregate_expr(
     )
 }
 
-/// The grouping sets of a SELECT being bound.
 #[derive(Default)]
 struct GroupingSetsBuild {
     /// The identities of the keys, published once every key is bound.
     identities: GroupingKeyIdentities,
-    /// The positions in the group items of the keys of each set.
     sets: Vec<Vec<usize>>,
     /// The key that each GROUP BY item is bound to, by where it is written:
     /// ROLLUP and CUBE repeat an item in many sets.
@@ -1745,7 +1739,6 @@ struct GroupingSetsBuild {
 }
 
 impl GroupingSetsBuild {
-    /// Add the key at `position` to the set being bound.
     fn add_to_set(&mut self, position: usize) {
         let set = self.sets.last_mut().expect("a set is being bound");
         if !set.contains(&position) {
@@ -1754,18 +1747,15 @@ impl GroupingSetsBuild {
     }
 }
 
-/// Where a GROUP BY item is written: a SELECT item position, or a node.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GroupItemSite {
     Position(usize),
     Expr(CoreExprId),
 }
 
-/// What a key of grouping sets is written as.
 enum WrittenKey {
-    /// An expression.
     Expr(CoreExprId),
-    /// The SELECT item at a position, named by position or alias.
+    /// A SELECT item named by position or alias.
     Item(usize),
 }
 

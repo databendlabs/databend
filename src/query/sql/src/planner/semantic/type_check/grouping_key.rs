@@ -14,72 +14,34 @@
 
 //! Binding the expressions after the aggregate of a grouped SELECT.
 //!
-//! While the [`GroupingKeyScope`] of a SELECT is active, each node is matched,
-//! before its children, against the keys of the active scopes, from the
-//! innermost: those of this SELECT and, inside a subquery or a lambda body,
-//! those of the SELECT around it. A node that matches binds to the output of
-//! the key; any other node binds as usual and its children are matched in
-//! turn. So the outermost match wins: `a + 1` in `GROUPING SETS ((a), (a + 1))`
-//! is the key `a + 1`, not the key `a` plus one. An ungrouped column of an
-//! active scope is rejected. A global aggregate has an active scope without
-//! keys, where only columns are checked.
+//! Each node is matched to the keys of the active scopes before its children,
+//! from the innermost scope; a subquery or lambda body also sees the keys of
+//! the SELECT around it. So the outermost match wins: in
+//! `GROUPING SETS ((a), (a + 1))`, `a + 1` is the key `a + 1`, not the key `a`
+//! plus one. A global aggregate has an active scope without keys, where only
+//! columns are checked.
 //!
-//! # Keys of grouping sets
+//! Keys of grouping sets match by how they are written, without binding the
+//! node, see `identity.rs`. Ordinary keys match by the pre-aggregate form of
+//! the node, bound again in the `Match` mode and compared with
+//! `ScalarExpr::eq`; there an alias stands for the form of its item.
 //!
-//! A node is a key of grouping sets if it is written as the key, with names
-//! resolving to the same columns, see `identity.rs`. Nothing is bound to tell,
-//! so `t.a + 1` is the key `a + 1` and `1 + a` is not. A key out of the domain
-//! of `identity.rs` is rejected, see `add_grouping_sets_key`. The keys
-//! themselves bind as GROUP BY binds them, so `a + 2` and `a + (1 + 1)` are
-//! one key.
-//!
-//! A node without columns, such as `1 + 1`, is only a key of this SELECT, and
-//! is NULL in the rows of the sets without it. A node that is not
-//! deterministic, such as `rand()`, is a key if written as one.
-//!
-//! An alias stands for the expression of its item when nodes are matched to
-//! keys, as in Snowflake, so with `SELECT a AS k`, `k + 1` is the key
-//! `a + 1`, and a key may refer to an alias, see `identity.rs`. Where a node
-//! over an alias is no key, the alias stands for the value of its item. An
-//! alias that is the column of its name, `a` or `a AS a`, stands for the
-//! column. The arguments of `grouping()` must be keys, see
-//! `resolve_grouping`. A column expanded from `*` is the key that is the
-//! column, see `bind_grouped_star_item`.
-//!
-//! # Ordinary keys
-//!
-//! A node matches an ordinary key if its pre-aggregate form equals the key,
-//! compared with `ScalarExpr::eq`. The form is the node bound again with
-//! matching suspended and folded as usual, with an alias standing for the
-//! form of its item, see `pre_aggregate.rs`. So with `SELECT a AS k`, `k + 1`
-//! is the key `a + 1`. A node over an alias whose item has no pre-aggregate
-//! form is not matched, see `grouped_select.rs`.
-//!
-//! Only eligible nodes are tried: with a column or a function call, and
-//! without subqueries, search, window or aggregate functions, `grouping()`,
-//! or parameters of a lambda whose body is being bound. A lambda is eligible
-//! as a whole if its arguments and body are, as its body refers to its
-//! parameters by position. A form that is a deterministic constant matches no
-//! key. A set-returning function matches a key over the same set-returning
-//! function of this SELECT.
-//!
-//! # Binding forms
-//!
-//! The type checker binds expressions in the `Bind` mode and forms for a
-//! scope in the `Match` mode, see [`GroupingKeyMode`]. Marks, forms,
-//! eligibility and the key parts of nodes are memoized by node and scope in
-//! [`GroupingKeyMemo`], which is only valid for one arena.
-//!
-//! A form is bound speculatively. An ungrouped column of an enclosing scope
-//! does not fail it, as the node may still match a key of that scope; the
-//! error is deferred, and raised where the form becomes the binding of the
-//! node. Any other error fails the query: keys and forms fold alike, so the
-//! node would fail after the aggregate too. Binding a form must register no
-//! aggregate or set-returning function, bind no subquery and allocate no
-//! symbol. Eligibility excludes the nodes that would, and an IN list long
-//! enough to become a subquery stays a list. Debug builds check this.
-//!
-//! [`GroupingKeyScope`]: crate::binder::GroupingKeyScope
+//! Details of ordinary keys:
+//! - Only candidates are tried: nodes with a column or a call, and without
+//!   subqueries, search, window or aggregate functions, `grouping()`, or the
+//!   parameters of a lambda being bound. A lambda is a candidate as a whole,
+//!   as its body refers to its parameters by position.
+//! - A form that is a deterministic constant matches no key, and a
+//!   set-returning function only a key of this SELECT.
+//! - A form is bound speculatively. An ungrouped column of an enclosing scope
+//!   is deferred, as the node may still match a key of that scope, and raised
+//!   where the form becomes the binding. Any other error fails the query:
+//!   keys and forms fold alike, so the node would fail anyway.
+//! - Binding a form must register no aggregate or set-returning function,
+//!   bind no subquery and allocate no symbol; candidates exclude the nodes
+//!   that would, and a long IN list stays a list. Debug builds check this.
+//! - [`GroupingKeyMemo`] is keyed by node index, so it is only valid for the
+//!   arena being bound.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -119,21 +81,16 @@ mod identity;
 
 pub use identity::GroupingKeyIdentities;
 
-/// How a type checker binds with respect to grouping keys. The modes share
-/// the binding functions, but are driven differently and own their state, see
-/// the module documentation.
+/// The same binding code binds expressions or pre-aggregate forms.
 #[derive(Clone, Debug, Default)]
 pub(super) enum GroupingKeyMode {
-    /// Binds expressions. A node marked as a key of an active scope binds to
-    /// the output of the key, see `try_resolve_grouping_key`.
     #[default]
     Bind,
-    /// Binds the pre-aggregate forms of nodes for a scope, which are compared
-    /// with its keys, or stand for SELECT items before the aggregate.
+    /// Binds forms for a scope, compared with its ordinary keys or standing
+    /// for SELECT items before the aggregate.
     Match(MatchState),
 }
 
-/// The state of binding a pre-aggregate form for a scope.
 #[derive(Clone, Debug)]
 pub(super) struct MatchState {
     /// The position of the scope in the context chain, 0 for the local one.
@@ -142,7 +99,6 @@ pub(super) struct MatchState {
     /// Set if the form refers to an alias whose item has no pre-aggregate
     /// form; the node is then not matched.
     input_unavailable: bool,
-    /// The first error deferred while binding the form.
     deferred_error: Option<ErrorCode>,
 }
 
@@ -155,7 +111,7 @@ impl MatchState {
         }
     }
 
-    /// Take over the flags of a form that the form being bound contains.
+    /// Take over the flags of a form nested in the one being bound.
     fn add(&mut self, form: &PreAggregateForm) {
         self.input_unavailable |= form.input_unavailable;
         if self.deferred_error.is_none() {
@@ -164,7 +120,6 @@ impl MatchState {
     }
 }
 
-/// The grouping-key state of a type checker.
 #[derive(Clone, Debug, Default)]
 pub(super) struct GroupingKeyState {
     mode: GroupingKeyMode,
@@ -173,21 +128,16 @@ pub(super) struct GroupingKeyState {
     in_grouping_arguments: bool,
 }
 
-/// Grouping-key matching work memoized for the arena that a type checker
-/// binds.
 #[derive(Default)]
 pub(super) struct GroupingKeyMemo {
-    /// The eligibility of subtrees, by node.
     eligibility: HashMap<usize, Eligibility>,
     /// The key output that a node binds to, or `None`, by node and the first
     /// scope matched: 0 when binding, one past the scope of the form when
     /// matching.
     marks: HashMap<(usize, usize), Option<BoundScalar>>,
-    /// The pre-aggregate forms of candidate nodes, by node and position of
-    /// the scope in the context chain.
+    /// By node and scope.
     forms: HashMap<(usize, usize), Box<PreAggregateForm>>,
-    /// The parts of keys of grouping sets that nodes are, by node and scope,
-    /// see `identity.rs`.
+    /// By node and scope, see `identity.rs`.
     parts: HashMap<(usize, usize), Option<identity::PartId>>,
 }
 
@@ -206,7 +156,6 @@ impl Eligibility {
         has_call: false,
     };
 
-    /// An eligible leaf, which references a column or not.
     fn leaf(has_column: bool) -> Self {
         Self {
             eligible: true,
@@ -215,13 +164,11 @@ impl Eligibility {
         }
     }
 
-    /// Take over the facts of an eligible child.
     fn add(&mut self, child: Self) {
         self.has_column |= child.has_column;
         self.has_call |= child.has_call;
     }
 
-    /// Add the facts of the node itself, if it is eligible.
     fn mark_node(&mut self, expr: &CoreExpr<'_>) {
         if !self.eligible {
             return;
@@ -230,8 +177,7 @@ impl Eligibility {
         self.has_call |= is_call_node(expr);
     }
 
-    /// Whether the subtree is tried against ordinary keys: a literal, which
-    /// calls no function, is not.
+    /// A literal calls no function, so it is no candidate.
     fn is_candidate(self) -> bool {
         self.eligible && (self.has_column || self.has_call)
     }
@@ -248,7 +194,6 @@ pub(super) struct PhaseEffects {
     set_returning_functions: usize,
 }
 
-/// The pre-aggregate form of a node for a scope.
 #[derive(Clone)]
 struct PreAggregateForm {
     bound: BoundScalar,
@@ -265,16 +210,14 @@ impl PreAggregateForm {
         }
     }
 
-    /// Whether the form can match a key: not if it refers to an alias without
-    /// form, or to an ungrouped column of an enclosing scope.
+    /// Not if it refers to an alias without form, or to an ungrouped column
+    /// of an enclosing scope.
     fn is_comparable(&self) -> bool {
         !self.input_unavailable && self.deferred_error.is_none()
     }
 }
 
 impl CoreExprArena<'_> {
-    /// The column references of a subtree that is eligible as a part of a
-    /// grouping key.
     pub(super) fn grouping_key_column_refs(&self, id: CoreExprId) -> Vec<&ColumnRef> {
         let mut column_refs = Vec::new();
         let mut pending = vec![id];
@@ -288,7 +231,6 @@ impl CoreExprArena<'_> {
     }
 }
 
-/// Whether the node calls a function, which may not be deterministic.
 fn is_call_node(expr: &CoreExpr<'_>) -> bool {
     matches!(
         expr,
@@ -300,9 +242,8 @@ fn is_call_node(expr: &CoreExpr<'_>) -> bool {
     )
 }
 
-/// The children of a node that binds without effects that depend on the
-/// phase, see the module documentation, if its children do, or `None` if it
-/// doesn't.
+/// The children of a node that binds without phase-sensitive effects if its
+/// children do, or `None`.
 fn grouping_key_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
     Some(match expr {
         CoreExpr::ColumnRef { .. } | CoreExpr::Literal { .. } => smallvec![],
@@ -351,7 +292,7 @@ fn active_scope(bind_context: &BindContext) -> bool {
     )
 }
 
-/// The current context followed by its ancestors.
+/// The current context, at position 0, then its ancestors.
 fn context_chain(bind_context: &BindContext) -> impl Iterator<Item = &BindContext> {
     std::iter::successors(Some(bind_context), |context| context.parent.as_deref())
 }
@@ -359,8 +300,7 @@ fn context_chain(bind_context: &BindContext) -> impl Iterator<Item = &BindContex
 impl<A> TypeChecker<'_, A>
 where A: TypeCheckAdapter
 {
-    /// Run `f`, in which the type checker binds another arena, with a memo
-    /// of its own.
+    /// Run `f`, which binds another arena, with a memo of its own.
     pub(super) fn with_own_grouping_key_memo<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let memo = std::mem::take(&mut self.grouping_key_memo);
         let result = f(self);
@@ -368,13 +308,12 @@ where A: TypeCheckAdapter
         result
     }
 
-    /// Whether the subtree is structurally eligible as a grouping key.
     fn is_grouping_key_candidate(&mut self, arena: &CoreExprArena<'_>, id: CoreExprId) -> bool {
         self.grouping_key_eligibility(arena, id).is_candidate()
     }
 
-    /// Whether the subtree binds without effects that depend on the phase, see
-    /// `binds_nothing`. It need not be a candidate.
+    /// Whether the subtree binds without phase-sensitive effects; it need not
+    /// be a candidate.
     pub(super) fn is_grouping_key_eligible(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -383,8 +322,6 @@ where A: TypeCheckAdapter
         self.grouping_key_eligibility(arena, id).eligible
     }
 
-    /// The eligibility of the arguments of the node if it is a set-returning
-    /// function over eligible arguments.
     fn grouping_key_srf_arguments(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -468,8 +405,6 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Whether `column` names a parameter of a lambda whose body is being
-    /// bound, as resolving it would find, see `TypeChecker::lambda_param`.
     fn is_lambda_param_ref(&self, column: &ColumnRef) -> bool {
         self.unqualified_name(column)
             .is_some_and(|name| self.lambda_param(&name).is_some())
@@ -486,9 +421,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The eligibility of the body of a lambda, where its parameters and those
-    /// of nested lambdas, `params`, are allowed. Not memoized, as eligibility
-    /// in the body differs from that of the same nodes tried alone.
+    /// The parameters `params` are allowed in the body. Not memoized: in the
+    /// body, eligibility differs from that of the same nodes tried alone.
     #[recursive::recursive]
     fn lambda_body_eligibility(
         &mut self,
@@ -557,7 +491,6 @@ where A: TypeCheckAdapter
         eligibility
     }
 
-    /// The position of the scope whose pre-aggregate form is being bound.
     pub(super) fn grouping_key_input_scope(&self) -> Option<usize> {
         match &self.grouping_key.mode {
             GroupingKeyMode::Bind => None,
@@ -572,8 +505,7 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Run `bind` in the match mode for the scope at `scope`, restoring the
-    /// mode even on error, and return the state it ends with.
+    /// Restores the mode even on error.
     fn with_match_mode<R>(
         &mut self,
         scope: usize,
@@ -591,8 +523,7 @@ where A: TypeCheckAdapter
         (result, state)
     }
 
-    /// Stop matching the keys of this SELECT, e.g. inside the arguments of
-    /// its aggregates, which are evaluated before the aggregate. Returns
+    /// E.g. in aggregate arguments, evaluated before the aggregate. Returns
     /// whether to resume.
     pub(super) fn suspend_grouping_key_scope(&mut self) -> bool {
         match &mut self.bind_context.grouping_key_scope {
@@ -610,8 +541,7 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// The positions in the context chain of the active scopes, whose input
-    /// columns are checked, from the innermost.
+    /// While a form is bound for a scope, only the scopes around it.
     fn active_scopes(&self) -> impl Iterator<Item = (usize, &BindContext)> {
         let first = self
             .grouping_key_input_scope()
@@ -622,8 +552,6 @@ where A: TypeCheckAdapter
             .filter(|(_, context)| active_scope(context))
     }
 
-    /// The positions in the context chain of the active scopes with keys. A
-    /// global aggregate has none, though its columns are still checked.
     fn matched_scopes(&self) -> Vec<usize> {
         self.active_scopes()
             .filter(|(_, context)| context.aggregate_info.has_grouping_keys())
@@ -631,10 +559,8 @@ where A: TypeCheckAdapter
             .collect()
     }
 
-    /// Register an aggregate function bound after the aggregate of this
-    /// SELECT and rewrite it to its output at once, before folding could drop
-    /// it: a global aggregate still emits a row. The binder then only checks
-    /// that none is left, see `AggregateRewriter::rewrite_existing_expr`.
+    /// Rewrite an aggregate function to its output at once, before folding
+    /// could drop it: a global aggregate still emits a row.
     pub(super) fn rewrite_grouped_output(&mut self, scalar: &mut ScalarExpr) -> Result<()> {
         if self.grouping_key_input_scope().is_some() || !active_scope(self.bind_context) {
             return Ok(());
@@ -659,16 +585,12 @@ where A: TypeCheckAdapter
         Ok(())
     }
 
-    /// Whether the arguments of a `grouping()` call are being bound.
     pub(super) fn in_grouping_arguments(&self) -> bool {
         self.grouping_key.in_grouping_arguments
     }
 
-    /// Bind a `grouping()` call. Its arguments resolve names as GROUP BY does.
-    /// After the aggregate, each must be a key of the grouping sets, written
-    /// as the key or as a whole alias of SELECT items written as the key, and
-    /// the call binds over the grouping id. Elsewhere the call is rejected
-    /// later, and its arguments bind as they are.
+    /// The arguments resolve names as GROUP BY does. Outside the active scope
+    /// the call is bound as is and rejected later, see `AggregateInfo::check_grouping`.
     pub(super) fn resolve_grouping(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -700,8 +622,6 @@ where A: TypeCheckAdapter
         Ok(self.bind_derived(result.scalar, result.data_type))
     }
 
-    /// Run `f` with the names of GROUP BY, which the arguments of
-    /// `grouping()` resolve, see `resolve_grouping`.
     fn with_grouping_argument_names<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let expr_context = self
             .bind_context
@@ -717,8 +637,8 @@ where A: TypeCheckAdapter
         result
     }
 
-    /// The effects that binding a form must not have. Internal and virtual
-    /// columns bind idempotently, so their symbols are not counted.
+    /// Internal and virtual columns bind idempotently, so their symbols are
+    /// not counted.
     #[cfg(debug_assertions)]
     pub(super) fn phase_effects(&self) -> PhaseEffects {
         let metadata = self.metadata.read();
@@ -732,7 +652,6 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Whether expression nodes can match a key of an active grouping sets scope.
     pub(super) fn matches_grouping_sets_keys(&self) -> bool {
         self.active_scopes().any(|(_, context)| {
             context.aggregate_info.has_grouping_keys()
@@ -743,13 +662,10 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// Whether some grouping scope is active, whose input columns are
-    /// checked, with keys or not.
     pub(super) fn in_active_grouping_scope(&self) -> bool {
         self.active_scopes().next().is_some()
     }
 
-    /// Resolve the node to the output of the key it matches, if any.
     pub(super) fn try_resolve_grouping_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -781,9 +697,6 @@ where A: TypeCheckAdapter
         Ok(mark)
     }
 
-    /// The output of the key that the node matches among those of `scopes`,
-    /// tried from the innermost: by identity for keys of grouping sets, see
-    /// `identity.rs`, and by pre-aggregate form for ordinary keys.
     fn mark_grouping_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -812,8 +725,7 @@ where A: TypeCheckAdapter
         Ok(None)
     }
 
-    /// The output of the ordinary key of the scope at `position` that the
-    /// node matches, or `Continue` to try the scopes around it.
+    /// `Continue` tries the scopes around it.
     fn mark_ordinary_grouping_key(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -839,8 +751,7 @@ where A: TypeCheckAdapter
             return Ok(ControlFlow::Continue(()));
         }
         let input = input.bound;
-        // A deterministic form without columns is no ordinary key, see the
-        // module documentation, nor a key of an enclosing SELECT.
+        // Folded, it would match any expression of the same constant.
         let constant = input.facts.column_free && input.facts.deterministic;
         if !is_srf && constant && !eligibility.has_column {
             return Ok(ControlFlow::Break(None));
@@ -864,8 +775,7 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// Bind the pre-aggregate form of the node for the scope at `scope`,
-    /// memoized for candidates. An error fails the query.
+    /// Memoized for candidates. An error fails the query.
     fn bind_form(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -886,9 +796,8 @@ where A: TypeCheckAdapter
         Ok(form)
     }
 
-    /// Bind the pre-aggregate form of the node for the current scope as its
-    /// binding, raising a deferred error. `None` if it refers to an alias
-    /// whose item has no pre-aggregate form.
+    /// The form as the binding of the node, raising a deferred error. `None`
+    /// if it refers to an alias whose item has no form.
     pub(super) fn resolve_pre_aggregate_node(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -903,8 +812,7 @@ where A: TypeCheckAdapter
         Ok((!state.input_unavailable).then_some(scalar))
     }
 
-    /// Resolve a node in the match mode for the scope at `scope`, as a part of
-    /// the form being bound, see `bind_form`.
+    /// A node nested in the form being bound.
     pub(super) fn resolve_grouping_key_form_node(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -918,12 +826,10 @@ where A: TypeCheckAdapter
         Ok(form.bound)
     }
 
-    /// Resolve an alias of the SELECT item at `position`, whose form after the
-    /// aggregate is `scalar`. In the arguments of an aggregate function and
-    /// while matching ordinary keys, the alias stands for the pre-aggregate
-    /// form of the item instead. Without such a form, the node is not
-    /// matched, and in aggregate arguments an alias over an aggregate output
-    /// is rejected as nested aggregates.
+    /// `scalar` is the item after the aggregate. In aggregate arguments and
+    /// while matching ordinary keys, the alias stands for the form of the
+    /// item instead; without one, the node is not matched, and in aggregate
+    /// arguments an alias over an aggregate output is nested aggregates.
     pub(super) fn resolve_grouped_alias(
         &mut self,
         position: usize,
@@ -961,9 +867,8 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Reject an ungrouped input column of an active scope. While a form is
-    /// bound for a scope, only the scopes around it are checked, and the error
-    /// is deferred.
+    /// While a form is bound, only the scopes around it are checked, and the
+    /// error is deferred.
     pub(super) fn check_grouping_column(
         &mut self,
         span: Span,
@@ -1001,7 +906,7 @@ where A: TypeCheckAdapter
 }
 
 /// A set-returning function matches a key over the output of the same
-/// pre-aggregate set-returning function of the SELECT.
+/// set-returning function below the aggregate.
 fn lookup_grouping_key_srf(
     context: &BindContext,
     input: &ScalarExpr,
