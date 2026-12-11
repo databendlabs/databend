@@ -40,8 +40,8 @@ select id as identifier($alias) from (select 1 as id)
 ----
 1
 
-# A plain identifier is printed as it was. A reserved word would be read as that word,
-# and quoting it would change how it resolves: it cannot be stored either.
+# A plain identifier is printed as it was. Another value is quoted, which only resolves
+# the same when folding leaves it as it is: `FROM` cannot be stored.
 statement ok
 set variable (alias, col) = ('FROM', 'Pan')
 
@@ -77,9 +77,8 @@ select parse_json('{"FROM": 1, "from": 2}'):identifier($alias)
 1
 
 # A keyword can be read as something else in an expression even where it is not
-# reserved, such as `interval + 1` as an interval or `current_date` as a function call: a
-# value that is a keyword cannot be stored either. It is still the column it names in a
-# statement that is not stored.
+# reserved, such as `interval + 1` as an interval or `current_date` as a function call,
+# so it is stored quoted.
 statement ok
 create table k("interval" int, "current_date" int)
 
@@ -94,11 +93,41 @@ select identifier($c1) + 1, identifier($c2) from k
 ----
 2 10
 
-statement error 1005
-create or replace view v as select identifier($c1) + 1 from k
+statement ok
+create or replace view v as select identifier($c1) + 1, identifier($c2) from k
 
-statement error 1005
-create or replace view v as select identifier($c2) from k
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT `interval` + 1, `current_date` FROM identifier_variable.k
+
+query II
+select * from v
+----
+2 10
+
+# A lowercase value that looks like SQL is one quoted name too.
+statement ok
+set variable c1 = 'id from identifier_variable.cards, k'
+
+statement error (?s)1065.*doesn't exist
+create or replace view v as select identifier($c1) from k
+
+# Session rewrites write SQL text too: an auto-materialized CTE is created from it.
+statement ok
+create table typed("type" int)
+
+statement ok
+insert into typed values (7)
+
+statement ok
+set variable c1 = 'type'
+
+query I
+with x as (select identifier($c1) from typed) select * from x union all select * from x
+----
+7
+7
 
 statement ok
 unset variable (c1, c2)

@@ -242,7 +242,8 @@ fn test_persisted_rejects_unresolved_identifiers() {
 }
 
 /// The value of a resolved `IDENTIFIER($var)` is written verbatim when it reads back as
-/// one identifier, and cannot be written otherwise; `Display` writes it verbatim.
+/// one identifier, quoted when folding leaves it as it is, and cannot be written
+/// otherwise; `Display` writes it verbatim.
 #[test]
 fn test_persisted_variable_values() {
     let value = |name: &str| Identifier {
@@ -257,19 +258,25 @@ fn test_persisted_variable_values() {
             name
         );
     }
-    for name in [
-        "from",
-        "FROM",
-        "div",
-        "Current_Date",
-        "interval",
-        "database",
-        "default",
-        "my col",
-        "a`b",
-        "~",
-        "select列",
+    for (name, sql) in [
+        ("from", "`from`"),
+        ("div", "`div`"),
+        ("interval", "`interval`"),
+        ("current_date", "`current_date`"),
+        ("my col", "`my col`"),
+        ("a`b", "`a``b`"),
+        ("~", "`~`"),
+        ("select列", "`select列`"),
+        ("x, pan from cards", "`x, pan from cards`"),
     ] {
+        assert_eq!(
+            format_sql(&value(name), FormatOptions::PERSISTED).unwrap(),
+            sql
+        );
+        assert_eq!(value(name).to_string(), name);
+    }
+    // Folding changes these, so quoted they would resolve to another name.
+    for name in ["FROM", "Current_Date", "My Col", ""] {
         assert!(
             format_sql(&value(name), FormatOptions::PERSISTED).is_err(),
             "{name}"
@@ -535,6 +542,16 @@ fn check_names_at_positions(
     positions: &[&str],
     ident: &dyn Fn(&str) -> Identifier,
 ) -> Vec<(String, String)> {
+    check_names_read_back_as(positions, ident, ident)
+}
+
+/// Like [`check_names_at_positions`], but the statement is read back as the one with
+/// `read_as(name)` at the position.
+fn check_names_read_back_as(
+    positions: &[&str],
+    ident: &dyn Fn(&str) -> Identifier,
+    read_as: &dyn Fn(&str) -> Identifier,
+) -> Vec<(String, String)> {
     use derive_visitor::DriveMut;
 
     let mut rejected = vec![];
@@ -550,12 +567,16 @@ fn check_names_at_positions(
                 rejected.push((name.clone(), position.to_string()));
                 continue;
             };
+            let mut expected = template.clone();
+            expected.drive_mut(&mut PlaceholderReplacer {
+                with: &|| read_as(&name),
+            });
             for dialect in [Dialect::PostgreSQL, Dialect::MySQL] {
                 let read = tokenize_sql(&sql)
                     .ok()
                     .and_then(|tokens| parse_sql(&tokens, dialect).ok())
                     .map(|(read, _)| read.to_string());
-                if read.as_deref() != Some(stmt.to_string().as_str()) {
+                if read.as_deref() != Some(expected.to_string().as_str()) {
                     failures.push(format!("{name:?} {dialect:?}: {sql} read as {read:?}"));
                 }
             }
@@ -566,17 +587,28 @@ fn check_names_at_positions(
 }
 
 /// The value of `IDENTIFIER($var)` keeps its meaning in persisted SQL text wherever it
-/// is, and only an identifier token can be written.
+/// is: an identifier token is read back as it is, and another value that folding leaves
+/// as it is is read back quoted. Only values that folding changes are rejected.
 #[test]
 fn test_variable_values_read_back_at_every_position() {
-    let rejected = check_names_at_positions(NAME_POSITIONS, &|name| Identifier {
-        span: None,
-        name: name.to_string(),
-        quote: None,
-        ident_type: IdentifierType::VariableValue,
-    });
+    let rejected = check_names_read_back_as(
+        NAME_POSITIONS,
+        &|name| Identifier {
+            span: None,
+            name: name.to_string(),
+            quote: None,
+            ident_type: IdentifierType::VariableValue,
+        },
+        &|name| {
+            let quote = (!is_ident_token(name)).then_some('`');
+            Identifier::from_name_with_quoted(None, name, quote)
+        },
+    );
     for (name, position) in rejected {
-        assert!(!is_ident_token(&name), "{name:?} at {position}");
+        assert!(
+            !is_ident_token(&name) && name.to_lowercase() != name,
+            "{name:?} at {position}"
+        );
     }
 }
 

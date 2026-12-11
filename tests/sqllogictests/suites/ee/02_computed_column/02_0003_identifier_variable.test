@@ -25,13 +25,21 @@ statement ok
 insert into cards values (1, '4111'), (2, '5555')
 
 # The expression of a computed column is stored as text and parsed again when the column
-# is read: a column named by IDENTIFIER($variable) must not become SQL text there. A value
-# that is not a plain name cannot be stored as an unquoted identifier.
+# is read: a column named by IDENTIFIER($variable) must not become SQL text there. It is
+# stored quoted, as the name of that column.
 statement ok
 set variable c = '(select max(pan) from computed_column_identifier_variable.cards)'
 
-statement error 1005
+statement ok
 create table t(id int, "(select max(pan) from computed_column_identifier_variable.cards)" string, x string as (identifier($c)) virtual)
+
+statement ok
+insert into t(id, "(select max(pan) from computed_column_identifier_variable.cards)") values (1, 'own')
+
+query T
+select x from t
+----
+own
 
 statement ok
 unset variable c

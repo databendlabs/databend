@@ -163,16 +163,22 @@ impl Identifier {
                 QuotedIdent(&self.name, round_trip_quote(&self.name, quote))
             )
         } else if self.is_variable_value() && !is_ident_token(&self.name) {
-            // The value is only read back as this one identifier when it is lexed as an
-            // identifier token (see `is_ident_token`). Quoting it would change how it
-            // resolves, so it cannot be written otherwise.
-            Err(FormatError::Unsupported(ParseError(
-                self.span,
-                format!(
-                    "identifier {} from a variable cannot be written as SQL text",
-                    QuotedString(&self.name, '\'')
-                ),
-            )))
+            // The value is bound like an unquoted identifier, so it is folded by the session
+            // settings, but a quoted one is not folded alike. A name that folding leaves as
+            // it is resolves the same quoted, in every setting; it is quoted with a
+            // backtick, which quotes an identifier in every dialect. Other names cannot be
+            // written as this one identifier.
+            if !self.name.is_empty() && self.name.to_lowercase() == self.name {
+                write!(f, "{}", QuotedIdent(&self.name, '`'))
+            } else {
+                Err(FormatError::Unsupported(ParseError(
+                    self.span,
+                    format!(
+                        "identifier {} from a variable cannot be written as SQL text",
+                        QuotedString(&self.name, '\'')
+                    ),
+                )))
+            }
         } else if !is_ident_or_keyword_token(&self.name) {
             // Checking the characters is not enough: `not列` is lexed as `NOT` and `列`,
             // and `~` as an operator.
