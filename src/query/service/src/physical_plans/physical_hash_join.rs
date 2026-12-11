@@ -274,14 +274,8 @@ impl IPhysicalPlan for HashJoin {
         let desc = Arc::new(HashJoinDesc::create(self)?);
         let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
 
-        // The RIGHT SINGLE check marks every build row it matches, which is correct only without
-        // a join condition. Decorrelation builds single joins from equality keys alone.
-        let right_single_with_condition =
-            self.join_type == JoinType::RightSingle && !self.non_equi_conditions.is_empty();
-
         // Joins without anything to hash stream all pairs on this executor.
         if !desc.probes_all_pairs()
-            && !right_single_with_condition
             && matches!(
                 self.join_type,
                 JoinType::Inner
