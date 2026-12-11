@@ -788,7 +788,7 @@ fn parse_upload_id(xml: &str) -> Result<String> {
             truncate_error_body(xml.as_bytes())
         ))
     })?;
-    if upload_id.is_empty() {
+    if upload_id.trim().is_empty() {
         return Err(ErrorCode::StorageOther(
             "CreateMultipartUpload returned empty <UploadId>",
         ));
@@ -1341,6 +1341,13 @@ mod tests {
             )
             .unwrap(),
             "a&amp;b"
+        );
+        // Whitespace-only UploadId must be rejected at create time.
+        assert!(
+            parse_upload_id(
+                "<InitiateMultipartUploadResult><UploadId>   \n\t </UploadId></InitiateMultipartUploadResult>"
+            )
+            .is_err()
         );
 
         // Comment or CDATA inside <ETag> and UTF-8 BOM are handled structurally.

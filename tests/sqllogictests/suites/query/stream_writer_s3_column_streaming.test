@@ -71,7 +71,8 @@ SELECT
     number * 3,
     [(number % 7)::INT, (number % 11)::INT],
     ((number % 13)::INT, concat('k', (number % 5)::string))
-FROM numbers_local(20000);
+FROM numbers_local(20000)
+ORDER BY number;
 
 query III
 SELECT number_of_blocks, num_rows, IF(data_compressed_size > 15728640, 1, 0)
@@ -137,7 +138,8 @@ SELECT
     concat('cat_', (number % 8)::string),
     concat(lpad(number::string, 6, '0'), '_b_', repeat('b', 1024)),
     number + 100
-FROM numbers_local(22000);
+FROM numbers_local(22000)
+ORDER BY number;
 
 query III
 SELECT number_of_blocks, num_rows, IF(data_compressed_size > 31457280, 1, 0)
