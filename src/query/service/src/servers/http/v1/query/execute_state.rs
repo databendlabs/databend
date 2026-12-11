@@ -37,6 +37,7 @@ use futures::StreamExt;
 use log::debug;
 use log::error;
 use log::info;
+use log::warn;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
@@ -48,6 +49,7 @@ use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::InterpreterQueryLog;
+use crate::interpreters::hook_clear_m_cte_temp_table;
 use crate::interpreters::interpreter_plan_sql;
 use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
@@ -339,10 +341,14 @@ impl Executor {
         }
     }
 
-    pub fn start_to_running(this: &Arc<Mutex<Executor>>, state: ExecuteState) {
+    /// Returns false if the query was stopped (closed or killed) while Starting.
+    pub fn start_to_running(this: &Arc<Mutex<Executor>>, state: ExecuteState) -> bool {
         let mut guard = this.lock();
         if let Starting(_) = &guard.state {
             guard.state = state;
+            true
+        } else {
+            false
         }
     }
 
@@ -511,8 +517,17 @@ impl ExecuteState {
             response_settings,
             has_result_set,
         };
+        // A query closed while Starting has already reported its final state.
+        // Stopping it from Starting sets no abort flag, so it must not execute.
+        if !Executor::start_to_running(&executor, Running(running_state)) {
+            info!("Query was stopped before running, skipping execution");
+            hook_clear_m_cte_temp_table(&ctx)
+                .inspect_err(|e| warn!("clear_m_cte_temp_table fail: {e}"))
+                .ok();
+            block_sender.abort();
+            return Ok(());
+        }
         info!("Query state changed to Running");
-        Executor::start_to_running(&executor, Running(running_state));
 
         let executor_clone = executor.clone();
         let ctx_clone = ctx.clone();
