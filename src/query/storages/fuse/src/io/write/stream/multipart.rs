@@ -16,7 +16,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
 use std::time::Instant;
 
 use databend_common_base::base::GlobalInstance;
@@ -36,7 +35,7 @@ use tokio::task::JoinHandle;
 
 const DEFAULT_MAX_UPLOAD_CONCURRENCY: usize = 4;
 
-type PartTaskOutput = Result<(CompletedMultipartPart, usize, Duration)>;
+type PartTaskOutput = Result<(CompletedMultipartPart, usize)>;
 
 /// Spawn an IO future directly onto `GlobalIORuntime` when available (avoiding
 /// double-spawning inside `S3MultipartClient::send_once`), falling back to the
@@ -158,6 +157,8 @@ impl MultipartUploadSession {
 
             let part_len = part.size;
             let uploader = self.uploader.clone();
+            let data_metrics = self.data_metrics.clone();
+            let io_stats = ThreadTracker::io_stats();
             let path = self.path.clone();
             let uid = upload_id.clone();
             let part_number = part.part_number;
@@ -167,7 +168,16 @@ impl MultipartUploadSession {
                 let completed = uploader
                     .upload_part(&path, &uid, part_number, chunks)
                     .await?;
-                Ok((completed, part_len, start.elapsed()))
+                let elapsed = start.elapsed();
+                // Record completed IO inside the part task so even parts that finish during
+                // cancellation cleanup are accounted for exactly once.
+                data_metrics.inc_write_bytes(part_len);
+                data_metrics.inc_write_bytes_cost(elapsed.as_millis() as u64);
+                if let Some(stats) = io_stats {
+                    stats.record_operation_bytes("write", part_len as u64);
+                    stats.record_operation_duration("write", elapsed);
+                }
+                Ok((completed, part_len))
             });
             self.in_flight.push(handle);
         }
@@ -278,15 +288,8 @@ impl MultipartUploadSession {
         self.in_flight.swap_remove(idx);
 
         match res {
-            Ok(Ok((completed, part_len, elapsed))) => {
+            Ok(Ok((completed, part_len))) => {
                 self.uploaded_bytes += part_len;
-                self.data_metrics.inc_write_bytes(part_len);
-                self.data_metrics
-                    .inc_write_bytes_cost(elapsed.as_millis() as u64);
-                if let Some(stats) = ThreadTracker::io_stats() {
-                    stats.record_operation_bytes("write", part_len as u64);
-                    stats.record_operation_duration("write", elapsed);
-                }
                 self.completed_parts.push(completed);
                 Ok(())
             }
@@ -390,6 +393,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -613,12 +617,10 @@ mod tests {
         let mut mock = MockUploader::new();
         mock.slow_part = Some((5, started.clone(), release.clone()));
         let mock = Arc::new(mock);
+        let metrics = Arc::new(StorageMetrics::default());
 
-        let mut session = MultipartUploadSession::new(
-            mock.clone(),
-            Arc::new(StorageMetrics::default()),
-            "b/4.parquet".to_string(),
-        );
+        let mut session =
+            MultipartUploadSession::new(mock.clone(), metrics.clone(), "b/4.parquet".to_string());
 
         // Cancel upload_parts mid-await while part 5 is in flight.
         {
@@ -645,6 +647,11 @@ mod tests {
             .expect("drop cleanup should invoke abort");
         assert_eq!(mock.aborted.load(Ordering::SeqCst), 1);
         assert!(!mock.abort_saw_active_upload.load(Ordering::SeqCst));
+        assert_eq!(
+            metrics.get_write_bytes(),
+            9,
+            "part that finished during cancellation cleanup must still be counted once"
+        );
     }
 
     #[tokio::test]

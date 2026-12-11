@@ -92,10 +92,11 @@ use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::MultipartUploader;
+use databend_common_storage::OperatorHandle;
 use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
+use databend_common_storage::init_operator_handle_with_policy_scope;
 use databend_common_storage::init_operator_with_policy_scope;
-use databend_common_storage::init_s3_multipart_client;
 use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -192,6 +193,7 @@ pub struct FuseTable {
     pub(crate) approx_distinct_cols: ApproxDistinctColumns,
 
     pub(crate) operator: Operator,
+    pub(crate) storage_handle: OperatorHandle,
     pub(crate) s3_multipart_config: Option<(StorageS3Config, EndpointPolicyScope)>,
     pub(crate) data_metrics: Arc<StorageMetrics>,
 
@@ -240,7 +242,8 @@ impl FuseTable {
             StorageParams::S3(cfg) => Some((cfg.clone(), policy_scope)),
             _ => None,
         };
-        let mut operator = init_operator_with_policy_scope(&storage_params, policy_scope)?;
+        let storage_handle = init_operator_handle_with_policy_scope(&storage_params, policy_scope)?;
+        let mut operator = storage_handle.operator();
         let table_type = if table_info.meta.storage_params.is_none() {
             FuseTableType::Standard
         } else if Self::is_table_attached(table_info.options()) {
@@ -295,6 +298,7 @@ impl FuseTable {
             bloom_index_type,
             approx_distinct_cols,
             operator,
+            storage_handle,
             s3_multipart_config,
             data_metrics,
             storage_format: FuseStorageFormat::from_table_option(storage_format.as_str()),
@@ -394,7 +398,9 @@ impl FuseTable {
         let Some((cfg, policy_scope)) = &self.s3_multipart_config else {
             return Ok(None);
         };
-        Ok(init_s3_multipart_client(cfg, *policy_scope)?
+        Ok(self
+            .storage_handle
+            .get_or_init_s3_multipart(cfg, *policy_scope)?
             .map(|client| client as Arc<dyn MultipartUploader>))
     }
 

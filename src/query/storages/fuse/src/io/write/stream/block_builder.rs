@@ -251,7 +251,7 @@ pub(crate) struct PendingMultipartFinish {
 
 impl PendingMultipartFinish {
     /// Uploads remaining parts and completes the S3 multipart upload, returning
-    /// the finalized [`BlockSerialization`] (`data_written == true`).
+    /// the finalized [`BlockSerialization`] (`block_raw_data == None`).
     pub(crate) async fn complete(self) -> Result<BlockSerialization> {
         let expected_size = self.serialized.block_meta.file_size as usize;
         self.session

@@ -451,7 +451,7 @@ impl BlockWriter {
     }
 
     /// Write indexes and virtual columns of an already-uploaded data block, returning its meta.
-    pub async fn write_down_except_data(
+    async fn write_down_except_data(
         dal: &Operator,
         serialized: BlockSerialization,
     ) -> Result<ExtendedBlockMeta> {

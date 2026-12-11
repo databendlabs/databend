@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -55,6 +56,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Operator;
 use parquet::file::metadata::ParquetMetaData;
+use tokio::task::JoinHandle;
 
 use super::recluster_inverted_index_merge::ReclusterIndexInput;
 use super::recluster_inverted_index_merge::ReclusterIndexOutput;
@@ -105,39 +107,173 @@ enum State {
 /// Coalesces small columns on backends like Azblob/OSS/COS while meeting S3's 5 MiB minimum.
 const COLUMN_WISE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Wrapper around `opendal::Writer` that aborts an unfinished multipart upload on `Drop`.
-struct AbortOnDropWriter(Option<opendal::Writer>);
+fn spawn_column_io<F>(fut: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+        io_rt.spawn(fut)
+    } else {
+        runtime_spawn(fut)
+    }
+}
+
+enum WriterState {
+    Idle(opendal::Writer),
+    /// Writer is owned by an IO-runtime task executing `write`/`close` so cancellation never
+    /// drops OpenDAL's `RetryWriter` mid-await while its inner writer is temporarily taken out.
+    InFlight {
+        handle: JoinHandle<(opendal::Writer, Result<()>)>,
+        is_close: bool,
+    },
+    /// Abort is already executing on the IO runtime and will complete even if the caller drops.
+    Aborting(JoinHandle<()>),
+    Closed,
+}
+
+/// Cancel-safe wrapper around `opendal::Writer` that owns the writer across IO awaits and
+/// aborts any unfinished multipart upload on `Drop`.
+struct AbortOnDropWriter(WriterState);
 
 impl AbortOnDropWriter {
     fn new(writer: opendal::Writer) -> Self {
-        Self(Some(writer))
+        Self(WriterState::Idle(writer))
     }
 
-    fn as_mut(&mut self) -> Option<&mut opendal::Writer> {
-        self.0.as_mut()
+    async fn write_and_maybe_close(&mut self, chunks: Vec<Bytes>, close: bool) -> Result<()> {
+        let mut writer = match std::mem::replace(&mut self.0, WriterState::Closed) {
+            WriterState::Idle(w) => w,
+            _ => {
+                return Err(ErrorCode::Internal(
+                    "column-wise multipart writer is not idle",
+                ));
+            }
+        };
+        let handle = spawn_column_io(async move {
+            let res = async {
+                if !chunks.is_empty() {
+                    writer.write(chunks).await?;
+                }
+                if close {
+                    writer.close().await?;
+                }
+                Ok(())
+            }
+            .await;
+            (writer, res)
+        });
+        self.0 = WriterState::InFlight {
+            handle,
+            is_close: close,
+        };
+
+        // Await in-place so cancellation keeps `WriterState::InFlight` owned by Drop.
+        let join_res = match &mut self.0 {
+            WriterState::InFlight { handle, .. } => handle.await,
+            _ => unreachable!(),
+        };
+        match join_res {
+            Ok((writer, Ok(()))) => {
+                if close {
+                    self.0 = WriterState::Closed;
+                    drop(writer);
+                } else {
+                    self.0 = WriterState::Idle(writer);
+                }
+                Ok(())
+            }
+            Ok((writer, Err(err))) => {
+                self.0 = WriterState::Idle(writer);
+                self.abort().await;
+                Err(err)
+            }
+            Err(join_err) => {
+                self.0 = WriterState::Closed;
+                Err(ErrorCode::Internal(format!(
+                    "column-wise multipart writer task failed: {join_err}"
+                )))
+            }
+        }
     }
 
-    fn take(&mut self) -> Option<opendal::Writer> {
-        self.0.take()
+    async fn abort(&mut self) {
+        let writer = match std::mem::replace(&mut self.0, WriterState::Closed) {
+            WriterState::Idle(writer) => writer,
+            WriterState::InFlight { handle, is_close } => {
+                if let Ok((writer, res)) = handle.await
+                    && !(is_close && res.is_ok())
+                {
+                    writer
+                } else {
+                    return;
+                }
+            }
+            WriterState::Aborting(handle) => {
+                self.0 = WriterState::Aborting(handle);
+                if let WriterState::Aborting(handle) = &mut self.0 {
+                    let _ = handle.await;
+                }
+                self.0 = WriterState::Closed;
+                return;
+            }
+            WriterState::Closed => return,
+        };
+        let mut writer = writer;
+        let handle = spawn_column_io(async move {
+            if let Err(err) = writer.abort().await {
+                log::warn!("failed to abort column-wise multipart writer: {err}");
+            }
+        });
+        // Keep handle in `Aborting` across await so cancelling abort does not drop it un-aborted.
+        self.0 = WriterState::Aborting(handle);
+        if let WriterState::Aborting(handle) = &mut self.0 {
+            let _ = handle.await;
+        }
+        self.0 = WriterState::Closed;
     }
 }
 
 impl Drop for AbortOnDropWriter {
     fn drop(&mut self) {
-        let Some(mut writer) = self.0.take() else {
-            return;
-        };
-        let abort_fut = async move {
-            if let Err(err) = writer.abort().await {
-                log::warn!("failed to abort abandoned column-wise multipart writer: {err}");
+        match std::mem::replace(&mut self.0, WriterState::Closed) {
+            WriterState::Closed | WriterState::Aborting(_) => {}
+            WriterState::Idle(mut writer) => {
+                let abort_fut = async move {
+                    if let Err(err) = writer.abort().await {
+                        log::warn!("failed to abort abandoned column-wise multipart writer: {err}");
+                    }
+                };
+                if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+                    io_rt.spawn(abort_fut);
+                } else if tokio::runtime::Handle::try_current().is_ok() {
+                    runtime_spawn(abort_fut);
+                } else {
+                    log::warn!("cannot abort abandoned column-wise multipart writer: no runtime");
+                }
             }
-        };
-        if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
-            io_rt.spawn(abort_fut);
-        } else if tokio::runtime::Handle::try_current().is_ok() {
-            runtime_spawn(abort_fut);
-        } else {
-            log::warn!("cannot abort abandoned column-wise multipart writer: no runtime");
+            WriterState::InFlight { handle, is_close } => {
+                let cleanup_fut = async move {
+                    if let Ok((mut writer, res)) = handle.await {
+                        if !(is_close && res.is_ok())
+                            && let Err(err) = writer.abort().await
+                        {
+                            log::warn!(
+                                "failed to abort cancelled in-flight column-wise multipart writer: {err}"
+                            );
+                        }
+                    }
+                };
+                if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>() {
+                    io_rt.spawn(cleanup_fut);
+                } else if tokio::runtime::Handle::try_current().is_ok() {
+                    runtime_spawn(cleanup_fut);
+                } else {
+                    log::warn!(
+                        "cannot abort cancelled in-flight column-wise multipart writer: no runtime"
+                    );
+                }
+            }
         }
     }
 }
@@ -741,12 +877,7 @@ impl Processor for TransformSerializeBlock {
                 mut pending,
                 chunks,
             } => {
-                if let Err(e) = Self::upload_chunks(&self.dal, &mut pending, chunks).await {
-                    if let Some(mut writer) = pending.writer.as_mut().and_then(|w| w.take()) {
-                        let _ = writer.abort().await;
-                    }
-                    return Err(e);
-                }
+                Self::upload_chunks(&self.dal, &mut pending, chunks).await?;
                 if pending.metadata.is_none() {
                     self.state = State::EncodeColumn(pending);
                     return Ok(());
@@ -846,21 +977,12 @@ impl TransformSerializeBlock {
                 .await?;
             pending.writer = Some(AbortOnDropWriter::new(writer));
         }
-        let writer = pending
-            .writer
-            .as_mut()
-            .and_then(|w| w.as_mut())
-            .ok_or_else(|| ErrorCode::Internal("column-wise multipart writer already closed"))?;
+        let writer = pending.writer.as_mut().unwrap();
         let size: usize = chunks.iter().map(|c| c.len()).sum();
-        if size > 0 {
-            writer.write(chunks).await?;
+        let close = pending.metadata.is_some();
+        if size > 0 || close {
+            writer.write_and_maybe_close(chunks, close).await?;
             pending.written += size as u64;
-        }
-        if pending.metadata.is_some() {
-            writer.close().await?;
-            // Take and drop the closed writer immediately so Drop does not spawn abort
-            // and any IO permit is freed before sidecar writes begin.
-            let _ = pending.writer.as_mut().and_then(|w| w.take());
         }
         Ok(())
     }
@@ -1011,5 +1133,182 @@ fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
         },
         col_stats: block.col_stats,
         column_hlls: written.column_hlls,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use opendal::Buffer;
+    use opendal::Metadata;
+    use opendal::layers::RetryLayer;
+    use opendal::raw::Access;
+    use opendal::raw::Layer;
+    use opendal::raw::LayeredAccess;
+    use opendal::raw::OpList;
+    use opendal::raw::OpRead;
+    use opendal::raw::OpWrite;
+    use opendal::raw::RpList;
+    use opendal::raw::RpRead;
+    use opendal::raw::RpWrite;
+    use opendal::raw::oio;
+    use opendal::services::Memory;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct PauseWriteLayer {
+        pause_on_write_call: usize,
+        write_calls: Arc<AtomicUsize>,
+        abort_calls: Arc<AtomicUsize>,
+        write_paused: Arc<Notify>,
+        release_write: Arc<Notify>,
+        abort_done: Arc<Notify>,
+    }
+
+    #[derive(Debug)]
+    struct PauseWriteAccessor<A: Access> {
+        inner: A,
+        state: PauseWriteLayer,
+    }
+
+    struct PauseWriter<W: oio::Write> {
+        inner: W,
+        state: PauseWriteLayer,
+    }
+
+    impl<W: oio::Write> oio::Write for PauseWriter<W> {
+        async fn write(&mut self, bs: Buffer) -> opendal::Result<()> {
+            let call = self.state.write_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.state.pause_on_write_call {
+                self.state.write_paused.notify_one();
+                self.state.release_write.notified().await;
+            }
+            self.inner.write(bs).await
+        }
+
+        async fn close(&mut self) -> opendal::Result<Metadata> {
+            self.inner.close().await
+        }
+
+        async fn abort(&mut self) -> opendal::Result<()> {
+            let res = self.inner.abort().await;
+            self.state.abort_calls.fetch_add(1, Ordering::SeqCst);
+            self.state.abort_done.notify_one();
+            res
+        }
+    }
+
+    impl<A: Access> LayeredAccess for PauseWriteAccessor<A> {
+        type Inner = A;
+        type Reader = A::Reader;
+        type Writer = PauseWriter<A::Writer>;
+        type Lister = A::Lister;
+        type Deleter = A::Deleter;
+
+        fn inner(&self) -> &Self::Inner {
+            &self.inner
+        }
+
+        async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
+            self.inner.read(path, args).await
+        }
+
+        async fn write(
+            &self,
+            path: &str,
+            args: OpWrite,
+        ) -> opendal::Result<(RpWrite, Self::Writer)> {
+            let (rp, w) = self.inner.write(path, args).await?;
+            Ok((rp, PauseWriter {
+                inner: w,
+                state: self.state.clone(),
+            }))
+        }
+
+        async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
+            self.inner.list(path, args).await
+        }
+
+        async fn delete(&self) -> opendal::Result<(opendal::raw::RpDelete, Self::Deleter)> {
+            self.inner.delete().await
+        }
+    }
+
+    impl<A: Access> Layer<A> for PauseWriteLayer {
+        type LayeredAccess = PauseWriteAccessor<A>;
+
+        fn layer(&self, inner: A) -> Self::LayeredAccess {
+            PauseWriteAccessor {
+                inner,
+                state: self.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_abort_on_drop_writer_aborts_after_mid_write_cancellation_with_retry_layer() {
+        let state = PauseWriteLayer {
+            pause_on_write_call: 2,
+            write_calls: Arc::new(AtomicUsize::new(0)),
+            abort_calls: Arc::new(AtomicUsize::new(0)),
+            write_paused: Arc::new(Notify::new()),
+            release_write: Arc::new(Notify::new()),
+            abort_done: Arc::new(Notify::new()),
+        };
+
+        // RetryLayer sits above PauseWriteLayer, matching production `build_operator`:
+        // RetryWrapper takes its inner writer out during `write()`, so cancelling `write()`
+        // directly would lose the inner writer and prevent `abort()` from reaching the backend.
+        let op = Operator::new(Memory::default())
+            .unwrap()
+            .layer(state.clone())
+            .layer(RetryLayer::new())
+            .finish();
+
+        let writer = op
+            .writer_with("blocks/cancel.parquet")
+            .chunk(4)
+            .await
+            .unwrap();
+        let mut guard = AbortOnDropWriter::new(writer);
+
+        // First write exceeds the 4-byte chunk so OpenDAL's WriteGenerator flushes part 1
+        // immediately (simulating an initiated multipart upload with >=1 uploaded part).
+        guard
+            .write_and_maybe_close(vec![Bytes::from_static(b"12345678")], false)
+            .await
+            .unwrap();
+        assert_eq!(state.write_calls.load(Ordering::SeqCst), 1);
+
+        // Second write flushes the buffered part 2 and pauses mid-write inside RetryLayer::write;
+        // cancel the caller future and drop the guard while that write is still paused.
+        let write_paused = state.write_paused.clone();
+        let write_task = runtime_spawn(async move {
+            let _ = guard
+                .write_and_maybe_close(vec![Bytes::from_static(b"90ab")], false)
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), write_paused.notified())
+            .await
+            .expect("second part write should enter backend and pause");
+
+        // Cancel the caller task (dropping AbortOnDropWriter while InFlight).
+        write_task.abort();
+        let _ = write_task.await;
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 0);
+
+        // Release the paused backend write; Drop's cleanup task must recover the intact
+        // RetryWrapper and invoke backend abort() exactly once.
+        state.release_write.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), state.abort_done.notified())
+            .await
+            .expect("backend abort must run after paused write settles");
+        assert_eq!(state.abort_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -54,6 +54,7 @@ use opendal::raw::HttpClient;
 use opendal::raw::build_abs_path;
 use opendal::raw::normalize_path;
 use opendal::raw::normalize_root;
+use opendal::raw::oio::Read as _;
 use opendal::raw::percent_encode_path;
 use rand::Rng;
 use reqsign::AwsAssumeRoleLoader;
@@ -124,8 +125,8 @@ pub struct S3MultipartClient {
     endpoint: String,
     root: String,
     default_storage_class: Option<HeaderValue>,
-    signer: AwsV4Signer,
-    credentials: CredentialSource,
+    signer: Arc<AwsV4Signer>,
+    credentials: Arc<CredentialSource>,
     http_client: HttpClient,
     io_semaphore: Option<Arc<Semaphore>>,
     io_timeout: Duration,
@@ -227,6 +228,20 @@ impl S3MultipartClient {
             None
         };
 
+        let mut io_timeout_secs = cfg
+            .network_config
+            .as_ref()
+            .map(|c| c.retry_io_timeout)
+            .filter(|&t| t > 0)
+            .unwrap_or(DEFAULT_IO_TIMEOUT_SECS);
+        if let Ok(v) = env::var("_DATABEND_INTERNAL_RETRY_IO_TIMEOUT")
+            && let Ok(parsed) = v.parse::<u64>()
+            && parsed > 0
+        {
+            io_timeout_secs = parsed;
+        }
+        let io_timeout = Duration::from_secs(io_timeout_secs);
+
         let credentials = if !allow_credential_chain && cfg.role_arn.is_empty() {
             if !cfg.access_key_id.is_empty() && !cfg.secret_access_key.is_empty() {
                 CredentialSource::Static(AwsCredential {
@@ -240,8 +255,16 @@ impl S3MultipartClient {
                 CredentialSource::Anonymous
             }
         } else {
-            let cred_http_client = reqwest::Client::new();
+            let cred_http_client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(io_timeout)
+                .build()
+                .map_err(|e| {
+                    ErrorCode::StorageOther(format!("failed to build s3 credential client: {e}"))
+                })?;
             let loader: Box<dyn AwsCredentialLoad> = if !cfg.role_arn.is_empty() {
+                // Honor disable_ec2_metadata on the AssumeRole source loader too so global
+                // `disable_instance_profile` is never bypassed when refreshing STS credentials.
                 let mut default_loader = AwsDefaultLoader::new(cred_http_client.clone(), aws_cfg);
                 if disable_ec2_metadata {
                     default_loader = default_loader.with_disable_ec2_metadata();
@@ -276,19 +299,6 @@ impl S3MultipartClient {
             }
         };
 
-        let mut io_timeout_secs = cfg
-            .network_config
-            .as_ref()
-            .map(|c| c.retry_io_timeout)
-            .filter(|&t| t > 0)
-            .unwrap_or(DEFAULT_IO_TIMEOUT_SECS);
-        if let Ok(v) = env::var("_DATABEND_INTERNAL_RETRY_IO_TIMEOUT")
-            && let Ok(parsed) = v.parse::<u64>()
-            && parsed > 0
-        {
-            io_timeout_secs = parsed;
-        }
-
         let http_client = HttpClient::with(get_http_client(
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
@@ -298,12 +308,17 @@ impl S3MultipartClient {
             endpoint,
             root,
             default_storage_class,
-            signer: AwsV4Signer::new("s3", &region),
-            credentials,
+            signer: Arc::new(AwsV4Signer::new("s3", &region)),
+            credentials: Arc::new(credentials),
             http_client,
             io_semaphore,
-            io_timeout: Duration::from_secs(io_timeout_secs),
+            io_timeout,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_semaphore(&self) -> Option<&Arc<Semaphore>> {
+        self.io_semaphore.as_ref()
     }
 
     fn object_url(&self, path: &str) -> String {
@@ -314,85 +329,80 @@ impl S3MultipartClient {
         format!("{}/{}", self.endpoint, percent_encode_path(&abs))
     }
 
-    async fn load_credential(&self) -> Result<Option<AwsCredential>> {
-        match &self.credentials {
-            CredentialSource::Anonymous => Ok(None),
-            CredentialSource::Static(cred) => Ok(Some(cred.clone())),
-            CredentialSource::Dynamic {
-                loader,
-                credential_loaded,
-                http_client,
-            } => {
-                let cred = loader
-                    .load_credential(http_client.clone())
-                    .await
-                    .map_err(|e| {
-                        ErrorCode::StorageOther(format!("failed to load s3 credential: {e}"))
-                    })?;
-                if let Some(cred) = cred {
-                    credential_loaded.store(true, Ordering::Relaxed);
-                    return Ok(Some(cred));
-                }
-                if credential_loaded.load(Ordering::Relaxed) {
-                    return Err(ErrorCode::StorageOther(
-                        "s3 credential was previously loaded but failed to refresh",
-                    ));
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    async fn sign<T>(&self, req: &mut Request<T>) -> Result<()> {
-        let Some(cred) = self.load_credential().await? else {
-            return Ok(());
-        };
-        self.signer
-            .sign(req, &cred)
-            .map_err(|e| ErrorCode::StorageOther(format!("failed to sign s3 request: {e}")))?;
-        // Remove Host header after signing so reqwest sets it per HTTP version.
-        req.headers_mut().remove(HOST);
-        Ok(())
-    }
-
-    async fn send_once(
-        &self,
-        req: Request<Buffer>,
-    ) -> Result<(StatusCode, http::HeaderMap, Bytes)> {
+    async fn sign_and_send_once(&self, mut req: Request<Buffer>) -> SendOutcome {
+        let credentials = self.credentials.clone();
+        let signer = self.signer.clone();
         let http_client = self.http_client.clone();
         let io_semaphore = self.io_semaphore.clone();
         let timeout = self.io_timeout;
 
         let fut = async move {
+            // Acquire the concurrency permit BEFORE loading credentials / signing so
+            // signed SigV4 timestamps do not age while queued behind the semaphore.
             let _permit = match &io_semaphore {
-                Some(sem) => Some(
-                    sem.acquire()
-                        .await
-                        .map_err(|_| ErrorCode::StorageOther("s3 io semaphore closed"))?,
-                ),
+                Some(sem) => match sem.acquire().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return SendOutcome::PreSendError(ErrorCode::StorageOther(
+                            "s3 io semaphore closed",
+                        ));
+                    }
+                },
                 None => None,
             };
-            let resp = tokio::time::timeout(timeout, http_client.send(req))
+
+            // Bound credential resolution + signing and HTTP round-trip under one shared
+            // attempt deadline so a stalled STS refresh cannot block writes or Drop cleanup.
+            let deadline = tokio::time::Instant::now() + timeout;
+            match tokio::time::timeout_at(deadline, load_and_sign(&credentials, &signer, &mut req))
                 .await
-                .map_err(|_| {
-                    ErrorCode::StorageOther(format!(
-                        "s3 multipart request timed out after {}s",
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return SendOutcome::PreSendError(err),
+                Err(_) => {
+                    return SendOutcome::PreSendError(ErrorCode::StorageOther(format!(
+                        "s3 credential load timed out after {}s",
                         timeout.as_secs()
-                    ))
-                })?
-                .map_err(|e| ErrorCode::StorageOther(format!("s3 multipart http error: {e}")))?;
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let raw_body = resp.into_body();
-            if raw_body.len() > MAX_XML_RESPONSE_BYTES {
-                return Err(ErrorCode::StorageOther(format!(
-                    "s3 multipart response body too large: {} bytes (limit {})",
-                    raw_body.len(),
-                    MAX_XML_RESPONSE_BYTES
-                )));
+                    )));
+                }
             }
-            let body = raw_body.to_bytes();
-            Ok((status, headers, body))
+
+            // Stream the response via `fetch` and enforce `MAX_XML_RESPONSE_BYTES`
+            // incrementally so an oversized or chunked response stops immediately
+            // without waiting for EOF or buffering unbounded memory.
+            let res = tokio::time::timeout_at(deadline, async {
+                let resp = http_client.fetch(req).await.map_err(|e| {
+                    ErrorCode::StorageOther(format!("s3 multipart http error: {e}"))
+                })?;
+                let (parts, mut raw_body) = resp.into_parts();
+                let mut body = Vec::new();
+                loop {
+                    let chunk = raw_body.read().await.map_err(|e| {
+                        ErrorCode::StorageOther(format!("s3 multipart response read error: {e}"))
+                    })?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if body.len().saturating_add(chunk.len()) > MAX_XML_RESPONSE_BYTES {
+                        return Err(ErrorCode::StorageOther(format!(
+                            "s3 multipart response body exceeded limit of {} bytes",
+                            MAX_XML_RESPONSE_BYTES
+                        )));
+                    }
+                    body.extend_from_slice(&chunk.to_bytes());
+                }
+                Ok((parts.status, parts.headers, Bytes::from(body)))
+            })
+            .await;
+
+            match res {
+                Ok(Ok((status, headers, body))) => SendOutcome::Response(status, headers, body),
+                Ok(Err(err)) => SendOutcome::PostSendError(err),
+                Err(_) => SendOutcome::PostSendError(ErrorCode::StorageOther(format!(
+                    "s3 multipart request timed out after {}s",
+                    timeout.as_secs()
+                ))),
+            }
         };
 
         // Run network IO on GlobalIORuntime when available, avoiding double-spawning when
@@ -400,14 +410,65 @@ impl S3MultipartClient {
         if let Some(io_rt) = GlobalInstance::try_get::<Arc<Runtime>>()
             && !io_rt.is_current()
         {
-            io_rt
-                .spawn(fut)
-                .await
-                .map_err(|e| ErrorCode::StorageOther(format!("s3 multipart io task failed: {e}")))?
+            match io_rt.spawn(fut).await {
+                Ok(outcome) => outcome,
+                Err(e) => SendOutcome::PostSendError(ErrorCode::StorageOther(format!(
+                    "s3 multipart io task failed: {e}"
+                ))),
+            }
         } else {
             fut.await
         }
     }
+}
+
+enum SendOutcome {
+    Response(StatusCode, http::HeaderMap, Bytes),
+    /// Failed before the HTTP request was transmitted (e.g. credential load / semaphore).
+    PreSendError(ErrorCode),
+    /// Failed while transmitting or reading the HTTP response (remote outcome may be ambiguous).
+    PostSendError(ErrorCode),
+}
+
+async fn load_and_sign<T>(
+    credentials: &CredentialSource,
+    signer: &AwsV4Signer,
+    req: &mut Request<T>,
+) -> Result<()> {
+    let cred = match credentials {
+        CredentialSource::Anonymous => None,
+        CredentialSource::Static(cred) => Some(cred.clone()),
+        CredentialSource::Dynamic {
+            loader,
+            credential_loaded,
+            http_client,
+        } => {
+            let cred = loader
+                .load_credential(http_client.clone())
+                .await
+                .map_err(|e| {
+                    ErrorCode::StorageOther(format!("failed to load s3 credential: {e}"))
+                })?;
+            if let Some(cred) = cred {
+                credential_loaded.store(true, Ordering::Relaxed);
+                Some(cred)
+            } else if credential_loaded.load(Ordering::Relaxed) {
+                return Err(ErrorCode::StorageOther(
+                    "s3 credential was previously loaded but failed to refresh",
+                ));
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(cred) = cred {
+        signer
+            .sign(req, &cred)
+            .map_err(|e| ErrorCode::StorageOther(format!("failed to sign s3 request: {e}")))?;
+        // Remove Host header after signing so reqwest sets it per HTTP version.
+        req.headers_mut().remove(HOST);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -419,17 +480,21 @@ impl MultipartUploader for S3MultipartClient {
             if let Some(sc) = &self.default_storage_class {
                 builder = builder.header(HeaderName::from_static(X_AMZ_STORAGE_CLASS), sc.clone());
             }
-            let mut req = builder
+            let req = builder
                 .body(Buffer::new())
                 .map_err(|e| ErrorCode::StorageOther(format!("build create multipart req: {e}")))?;
-            self.sign(&mut req).await?;
 
-            match self.send_once(req).await {
-                Ok((status, _headers, body)) if status.is_success() => {
-                    let body_str = String::from_utf8_lossy(&body);
-                    return parse_upload_id(&body_str);
+            match self.sign_and_send_once(req).await {
+                SendOutcome::Response(status, _headers, body) if status.is_success() => {
+                    let body_str = std::str::from_utf8(&body).map_err(|_| {
+                        ErrorCode::StorageOther(format!(
+                            "CreateMultipartUpload response is not valid UTF-8: {}",
+                            truncate_error_body(&body)
+                        ))
+                    })?;
+                    return parse_upload_id(body_str);
                 }
-                Ok((status, _headers, body)) => {
+                SendOutcome::Response(status, _headers, body) => {
                     let retryable = is_retryable_http_error(status, &body);
                     if retryable && attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
@@ -441,10 +506,9 @@ impl MultipartUploader for S3MultipartClient {
                         truncate_error_body(&body)
                     )));
                 }
-                // Do not retry CreateMultipartUpload on ambiguous transport/timeout errors:
-                // S3 may have already created an UploadId whose reply was lost, and retrying
-                // would leak an unabortable orphan upload.
-                Err(e) => return Err(e),
+                // Pre-send failures (e.g. stalled credential refresh) never transmitted a request,
+                // and post-send transport errors may have already created an UploadId on S3.
+                SendOutcome::PreSendError(e) | SendOutcome::PostSendError(e) => return Err(e),
             }
         }
         unreachable!()
@@ -466,14 +530,13 @@ impl MultipartUploader for S3MultipartClient {
         let content_len: usize = body.iter().map(Bytes::len).sum();
 
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            let mut req = Request::put(&url)
+            let req = Request::put(&url)
                 .header(CONTENT_LENGTH, content_len)
                 .body(Buffer::from(body.clone()))
                 .map_err(|e| ErrorCode::StorageOther(format!("build upload part req: {e}")))?;
-            self.sign(&mut req).await?;
 
-            match self.send_once(req).await {
-                Ok((status, headers, _resp_body)) if status.is_success() => {
+            match self.sign_and_send_once(req).await {
+                SendOutcome::Response(status, headers, _resp_body) if status.is_success() => {
                     let etag = headers
                         .get(ETAG)
                         .and_then(|v| v.to_str().ok())
@@ -487,7 +550,7 @@ impl MultipartUploader for S3MultipartClient {
                         .to_string();
                     return Ok(CompletedMultipartPart { part_number, etag });
                 }
-                Ok((status, _headers, resp_body)) => {
+                SendOutcome::Response(status, _headers, resp_body) => {
                     if is_retryable_http_error(status, &resp_body)
                         && attempt + 1 < MAX_RETRY_ATTEMPTS
                     {
@@ -501,7 +564,8 @@ impl MultipartUploader for S3MultipartClient {
                         truncate_error_body(&resp_body)
                     )));
                 }
-                Err(e) => {
+                SendOutcome::PreSendError(e) => return Err(e),
+                SendOutcome::PostSendError(e) => {
                     if attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
                         continue;
@@ -528,17 +592,16 @@ impl MultipartUploader for S3MultipartClient {
         );
 
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            let mut req = Request::post(&url)
+            let req = Request::post(&url)
                 .header(CONTENT_LENGTH, xml_bytes.len())
                 .header(CONTENT_TYPE, "application/xml")
                 .body(Buffer::from(xml_bytes.clone()))
                 .map_err(|e| {
                     ErrorCode::StorageOther(format!("build complete multipart req: {e}"))
                 })?;
-            self.sign(&mut req).await?;
 
-            match self.send_once(req).await {
-                Ok((status, _headers, resp_body)) if status.is_success() => {
+            match self.sign_and_send_once(req).await {
+                SendOutcome::Response(status, _headers, resp_body) if status.is_success() => {
                     // S3 CompleteMultipartUpload may return HTTP 200 with an XML <Error> body
                     // when assembly fails after keep-alive whitespace was already sent.
                     match check_complete_response_body(&resp_body) {
@@ -552,7 +615,7 @@ impl MultipartUploader for S3MultipartClient {
                         }
                     }
                 }
-                Ok((status, _headers, resp_body)) => {
+                SendOutcome::Response(status, _headers, resp_body) => {
                     if is_retryable_http_error(status, &resp_body)
                         && attempt + 1 < MAX_RETRY_ATTEMPTS
                     {
@@ -568,7 +631,7 @@ impl MultipartUploader for S3MultipartClient {
                 // Do not retry CompleteMultipartUpload on ambiguous transport/timeout errors:
                 // S3 may have already committed the object, in which case a blind retry gets
                 // NoSuchUpload. Return the error so no block metadata is published on ambiguity.
-                Err(e) => return Err(e),
+                SendOutcome::PreSendError(e) | SendOutcome::PostSendError(e) => return Err(e),
             }
         }
         unreachable!()
@@ -582,18 +645,17 @@ impl MultipartUploader for S3MultipartClient {
         );
 
         for attempt in 0..MAX_RETRY_ATTEMPTS {
-            let mut req = Request::delete(&url)
+            let req = Request::delete(&url)
                 .body(Buffer::new())
                 .map_err(|e| ErrorCode::StorageOther(format!("build abort multipart req: {e}")))?;
-            self.sign(&mut req).await?;
 
-            match self.send_once(req).await {
-                Ok((status, _headers, _body))
+            match self.sign_and_send_once(req).await {
+                SendOutcome::Response(status, _headers, _body)
                     if status.is_success() || status == StatusCode::NOT_FOUND =>
                 {
                     return Ok(());
                 }
-                Ok((status, _headers, body)) => {
+                SendOutcome::Response(status, _headers, body) => {
                     if is_retryable_http_error(status, &body) && attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
                         continue;
@@ -604,7 +666,8 @@ impl MultipartUploader for S3MultipartClient {
                         truncate_error_body(&body)
                     )));
                 }
-                Err(e) => {
+                SendOutcome::PreSendError(e) => return Err(e),
+                SendOutcome::PostSendError(e) => {
                     if attempt + 1 < MAX_RETRY_ATTEMPTS {
                         backoff_sleep(attempt).await;
                         continue;
@@ -673,17 +736,203 @@ fn is_cloudflare_r2_endpoint(endpoint: &str) -> bool {
         .is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
 }
 
-/// Extract text inside `<tag>...</tag>` (exact tag name, no attributes).
-fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = start + xml[start..].find(&close)?;
-    Some(xml[start..end].trim())
+struct ParsedXmlRoot<'a> {
+    root_local: &'a str,
+    /// Direct child elements of the root: `(local_name, trimmed_text)`.
+    children: Vec<(&'a str, String)>,
+}
+
+impl<'a> ParsedXmlRoot<'a> {
+    fn child(&self, local: &str) -> Option<&str> {
+        self.children
+            .iter()
+            .find_map(|(name, val)| (*name == local).then_some(val.as_str()))
+    }
+}
+
+fn xml_local_name(qname: &str) -> &str {
+    qname.rsplit_once(':').map_or(qname, |(_, local)| local)
+}
+
+fn is_valid_xml_qname(qname: &str) -> bool {
+    if qname.is_empty() || qname.starts_with(':') || qname.ends_with(':') {
+        return false;
+    }
+    let mut colon_count = 0usize;
+    for b in qname.bytes() {
+        if b == b':' {
+            colon_count += 1;
+            if colon_count > 1 {
+                return false;
+            }
+        } else if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Find the end of an XML tag (`>`), ignoring `>` inside single- or double-quoted attributes
+/// and rejecting unquoted `<` inside the tag body.
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'<' => return None,
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Structural XML parser for small S3 multipart responses.
+///
+/// Validates XML declarations/comments/CDATA, a single balanced root element (supporting default
+/// namespaces, prefixed namespaces, and multiline attributes), matching closing tags, and
+/// complete termination at EOF. Collects text of direct child elements by XML local name.
+fn parse_s3_xml_root(xml: &str) -> std::result::Result<ParsedXmlRoot<'_>, &'static str> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut pos = 0usize;
+    let bytes = xml.as_bytes();
+    let mut root_local: Option<&str> = None;
+    let mut stack: Vec<&str> = Vec::new();
+    let mut children: Vec<(&str, String)> = Vec::new();
+    let mut direct_child_text: Option<String> = None;
+
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let next_lt = xml[pos..].find('<').map_or(bytes.len(), |r| pos + r);
+            let segment = &xml[pos..next_lt];
+            if stack.is_empty() && !segment.trim().is_empty() {
+                return Err("unexpected non-whitespace text outside XML root element");
+            }
+            if stack.len() == 2
+                && let Some(buf) = direct_child_text.as_mut()
+            {
+                buf.push_str(segment);
+            }
+            pos = next_lt;
+            continue;
+        }
+
+        let rest = &xml[pos..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").ok_or("unterminated XML comment")?;
+            pos += end + 3;
+            continue;
+        }
+        if rest.starts_with("<?") {
+            let end = rest
+                .find("?>")
+                .ok_or("unterminated XML processing instruction")?;
+            pos += end + 2;
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if stack.is_empty() {
+                return Err("unexpected CDATA outside XML root element");
+            }
+            let end = rest.find("]]>").ok_or("unterminated XML CDATA")?;
+            if stack.len() == 2
+                && let Some(buf) = direct_child_text.as_mut()
+            {
+                buf.push_str(&rest[9..end]);
+            }
+            pos += end + 3;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return Err("unexpected XML DTD or declaration");
+        }
+
+        let rel_end = find_tag_end(rest).ok_or("unterminated XML tag")?;
+        let tag_inner = &rest[1..rel_end];
+        let tag_end_pos = pos + rel_end + 1;
+
+        if let Some(closing) = tag_inner.strip_prefix('/') {
+            let qname = closing.trim();
+            if !is_valid_xml_qname(qname) {
+                return Err("malformed XML closing tag");
+            }
+            let expected = stack.pop().ok_or("unexpected XML closing tag")?;
+            if expected != qname {
+                return Err("mismatched XML closing tag");
+            }
+            if stack.len() == 1
+                && let Some(text) = direct_child_text.take()
+            {
+                children.push((xml_local_name(qname), text.trim().to_string()));
+            }
+        } else {
+            let (body, self_closing) = match tag_inner.strip_suffix('/') {
+                Some(b) => (b, true),
+                None => (tag_inner, false),
+            };
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                return Err("empty XML opening tag");
+            }
+            let qname_end = trimmed
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(trimmed.len());
+            let qname = &trimmed[..qname_end];
+            if !is_valid_xml_qname(qname) {
+                return Err("malformed XML opening tag");
+            }
+            let local = xml_local_name(qname);
+
+            if stack.is_empty() {
+                if root_local.is_some() {
+                    return Err("multiple XML root elements");
+                }
+                root_local = Some(local);
+            }
+
+            if !self_closing {
+                stack.push(qname);
+                if stack.len() == 2 {
+                    direct_child_text = Some(String::new());
+                } else {
+                    // Nested descendant inside a direct child: not a simple leaf value.
+                    direct_child_text = None;
+                }
+            } else if stack.len() == 1 {
+                children.push((local, String::new()));
+            }
+        }
+
+        pos = tag_end_pos;
+    }
+
+    if !stack.is_empty() {
+        return Err("truncated XML document with unclosed element");
+    }
+    let root_local = root_local.ok_or("empty XML document")?;
+    Ok(ParsedXmlRoot {
+        root_local,
+        children,
+    })
 }
 
 fn parse_upload_id(xml: &str) -> Result<String> {
-    let raw = extract_xml_tag(xml, "UploadId").ok_or_else(|| {
+    let parsed = parse_s3_xml_root(xml).map_err(|reason| {
+        ErrorCode::StorageOther(format!(
+            "CreateMultipartUpload invalid XML ({reason}): {}",
+            truncate_error_body(xml.as_bytes())
+        ))
+    })?;
+    if parsed.root_local != "InitiateMultipartUploadResult" {
+        return Err(ErrorCode::StorageOther(format!(
+            "CreateMultipartUpload unexpected XML root <{}>: {}",
+            parsed.root_local,
+            truncate_error_body(xml.as_bytes())
+        )));
+    }
+    let raw = parsed.child("UploadId").ok_or_else(|| {
         ErrorCode::StorageOther(format!(
             "CreateMultipartUpload response missing <UploadId>: {}",
             truncate_error_body(xml.as_bytes())
@@ -732,56 +981,59 @@ fn build_complete_multipart_xml(parts: &[CompletedMultipartPart]) -> Result<Stri
 }
 
 fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, ErrorCode)> {
-    let text = String::from_utf8_lossy(body);
-    if text.contains("<Error>") || text.contains("<Error ") {
-        let code = extract_xml_tag(&text, "Code");
-        let retryable = matches!(
-            code,
-            Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout")
-        );
-        return Err((
-            retryable,
-            ErrorCode::StorageOther(format!(
-                "CompleteMultipartUpload returned XML error in 200 response: {}",
-                truncate_error_body(body)
-            )),
-        ));
-    }
-    let result_start = text
-        .find("<CompleteMultipartUploadResult>")
-        .or_else(|| text.find("<CompleteMultipartUploadResult "))
-        .ok_or_else(|| {
-            (
-                false,
-                ErrorCode::StorageOther(format!(
-                    "CompleteMultipartUpload unexpected 200 response body: {}",
-                    truncate_error_body(body)
-                )),
-            )
-        })?;
-    let result_end = text[result_start..]
-        .find("</CompleteMultipartUploadResult>")
-        .map(|rel| result_start + rel)
-        .ok_or_else(|| {
-            (
-                false,
-                ErrorCode::StorageOther(format!(
-                    "CompleteMultipartUpload truncated 200 response body: {}",
-                    truncate_error_body(body)
-                )),
-            )
-        })?;
-    let result_inner = &text[result_start..result_end];
-    if extract_xml_tag(result_inner, "ETag").is_none_or(str::is_empty) {
-        return Err((
+    let text = std::str::from_utf8(body).map_err(|_| {
+        (
             false,
             ErrorCode::StorageOther(format!(
-                "CompleteMultipartUpload 200 response missing <ETag>: {}",
+                "CompleteMultipartUpload 200 response is not valid UTF-8: {}",
                 truncate_error_body(body)
             )),
-        ));
+        )
+    })?;
+    let parsed = parse_s3_xml_root(text).map_err(|reason| {
+        (
+            false,
+            ErrorCode::StorageOther(format!(
+                "CompleteMultipartUpload malformed 200 XML ({reason}): {}",
+                truncate_error_body(body)
+            )),
+        )
+    })?;
+    match parsed.root_local {
+        "Error" => {
+            let code = parsed.child("Code");
+            let retryable = matches!(
+                code,
+                Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout")
+            );
+            Err((
+                retryable,
+                ErrorCode::StorageOther(format!(
+                    "CompleteMultipartUpload returned XML error in 200 response: {}",
+                    truncate_error_body(body)
+                )),
+            ))
+        }
+        "CompleteMultipartUploadResult" => {
+            if parsed.child("ETag").is_none_or(str::is_empty) {
+                return Err((
+                    false,
+                    ErrorCode::StorageOther(format!(
+                        "CompleteMultipartUpload 200 response missing <ETag>: {}",
+                        truncate_error_body(body)
+                    )),
+                ));
+            }
+            Ok(())
+        }
+        other => Err((
+            false,
+            ErrorCode::StorageOther(format!(
+                "CompleteMultipartUpload unexpected XML root <{other}>: {}",
+                truncate_error_body(body)
+            )),
+        )),
     }
-    Ok(())
 }
 
 fn xml_escape(s: &str) -> String {
@@ -816,10 +1068,13 @@ fn is_retryable_http_error(status: StatusCode, body: &[u8]) -> bool {
     }
     if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT {
         let text = String::from_utf8_lossy(body);
-        if matches!(
-            extract_xml_tag(&text, "Code"),
-            Some("RequestTimeout" | "SlowDown" | "OperationAborted")
-        ) {
+        if let Ok(parsed) = parse_s3_xml_root(&text)
+            && parsed.root_local == "Error"
+            && matches!(
+                parsed.child("Code"),
+                Some("RequestTimeout" | "SlowDown" | "OperationAborted")
+            )
+        {
             return true;
         }
     }
@@ -1190,5 +1445,163 @@ mod tests {
                 "DELETE /testbucket/prefix/blocks/b1.parquet?uploadId=up%2F1%2B2%3D3 "
             )
         );
+    }
+
+    #[test]
+    fn test_xml_parser_namespaces_multiline_and_rejections() {
+        // Prefixed namespace + XML declaration + multiline attributes.
+        let prefixed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <!-- comment -->\n\
+            <s3:CompleteMultipartUploadResult\n\
+              xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n\
+              <s3:ETag>\"prefixed-etag\"</s3:ETag>\n\
+            </s3:CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(prefixed.as_bytes()).is_ok());
+
+        // Non-result root wrapping a CompleteMultipartUploadResult element must be rejected.
+        let wrapped = "<Other><CompleteMultipartUploadResult><ETag>\"x\"</ETag></CompleteMultipartUploadResult></Other>";
+        assert!(check_complete_response_body(wrapped.as_bytes()).is_err());
+
+        // Mismatched closing tag, unquoted `<` in tag, invalid UTF-8, and truncated XML must fail.
+        let mismatched =
+            "<CompleteMultipartUploadResult><ETag>\"x\"</Other></CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(mismatched.as_bytes()).is_err());
+        let stray_lt =
+            "<CompleteMultipartUploadResult <ETag>\"x\"</ETag></CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(stray_lt.as_bytes()).is_err());
+        let truncated = "<CompleteMultipartUploadResult><ETag>\"x\"</ETag>";
+        assert!(check_complete_response_body(truncated.as_bytes()).is_err());
+        assert!(check_complete_response_body(&[0xff, 0xfe]).is_err());
+
+        // Comment or CDATA inside <ETag> and UTF-8 BOM are handled structurally.
+        let with_comment_and_cdata = "\u{feff}<CompleteMultipartUploadResult>\
+            <ETag><!-- c --><![CDATA[\"cdata-etag\"]]></ETag>\
+            </CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(with_comment_and_cdata.as_bytes()).is_ok());
+        let only_comment_etag = "<CompleteMultipartUploadResult><ETag><!-- empty --></ETag></CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(only_comment_etag.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_streaming_chunked_response_stops_at_1mib_cap_without_eof() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _server = databend_common_base::runtime::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 2048];
+            let _ = stream.read(&mut tmp).await;
+            let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes()).await;
+            // Stream > 1 MiB in 64 KiB chunks and intentionally NEVER send the terminal 0-chunk EOF.
+            let chunk_payload = vec![b'A'; 64 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk_payload.len());
+            for _ in 0..24 {
+                if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk_payload).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            // Hold socket open if client didn't disconnect on cap.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let cfg = StorageS3Config {
+            endpoint_url: format!("http://{addr}"),
+            bucket: "testbucket".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "minioadmin".to_string(),
+            secret_access_key: "minioadmin".to_string(),
+            allow_credential_chain: Some(false),
+            ..Default::default()
+        };
+        let client = S3MultipartClient::try_from_config(&cfg, EndpointPolicyScope::Trusted)
+            .unwrap()
+            .unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.create_multipart_upload("blocks/oversized.parquet"),
+        )
+        .await
+        .expect("client must abort on 1 MiB cap without waiting for EOF")
+        .unwrap_err();
+        assert!(err.message().contains("exceeded limit"));
+    }
+
+    #[tokio::test]
+    async fn test_stalled_credential_loader_times_out_before_sending_http() {
+        use std::sync::atomic::AtomicUsize;
+
+        use tokio::net::TcpListener;
+
+        struct StalledLoader;
+        #[async_trait]
+        impl AwsCredentialLoad for StalledLoader {
+            async fn load_credential(
+                &self,
+                _client: reqwest::Client,
+            ) -> anyhow::Result<Option<AwsCredential>> {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(None)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let _server = databend_common_base::runtime::spawn(async move {
+            if listener.accept().await.is_ok() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = Arc::new(S3MultipartClient {
+            endpoint: format!("http://{addr}/testbucket"),
+            root: "/".to_string(),
+            default_storage_class: None,
+            signer: Arc::new(AwsV4Signer::new("s3", "us-east-1")),
+            credentials: Arc::new(CredentialSource::Dynamic {
+                loader: Box::new(StalledLoader),
+                credential_loaded: AtomicBool::new(false),
+                http_client: reqwest::Client::new(),
+            }),
+            http_client: HttpClient::with(get_http_client(None, EndpointPolicyScope::Trusted)),
+            io_semaphore: Some(Arc::new(Semaphore::new(1))),
+            io_timeout: Duration::from_millis(80),
+        });
+
+        let client2 = client.clone();
+        let (res1, res2) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                client.create_multipart_upload("blocks/stalled1.parquet"),
+                client2.create_multipart_upload("blocks/stalled2.parquet"),
+            )
+        })
+        .await
+        .expect("stalled credential refresh must time out and release queued waiters");
+        assert!(
+            res1.unwrap_err()
+                .message()
+                .contains("credential load timed out")
+        );
+        assert!(
+            res2.unwrap_err()
+                .message()
+                .contains("credential load timed out")
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no HTTP Create request may be sent when credential refresh times out"
+        );
+        // Semaphore permit must be released after both attempts time out.
+        assert_eq!(client.io_semaphore.as_ref().unwrap().available_permits(), 1);
     }
 }

@@ -940,33 +940,32 @@ impl ColumnMultipartPlanner {
             return Ok(total_size as u64);
         }
 
-        // Run exceeds `max_part`: split across the free contiguous part numbers in
-        // `range_start..=range_end_inclusive` while keeping every non-final sub-part >= min_part.
-        let mut cut_sizes = Vec::new();
-        let mut remaining = total_size;
-        while remaining > max_part {
-            let cut = if !is_last_run && remaining - max_part < min_part {
-                let candidate = remaining.saturating_sub(min_part);
-                if candidate < min_part || candidate > max_part {
-                    return Err(ErrorCode::Internal(format!(
-                        "cannot split multipart run of {} bytes within [{}, {}]",
-                        total_size, min_part, max_part
-                    )));
-                }
-                candidate
-            } else {
-                max_part
-            };
-            cut_sizes.push(cut);
-            remaining -= cut;
-        }
-        if !is_last_run && remaining < min_part {
-            return Err(ErrorCode::Internal(format!(
-                "split multipart tail {} bytes is below minimum {}",
-                remaining, min_part
-            )));
-        }
-        cut_sizes.push(remaining);
+        // Run exceeds `max_part`: choose the minimum part count `n = ceil(total_size / max_part)`
+        // and distribute bytes evenly across those `n` parts (for non-final runs, this finds a
+        // valid split whenever one exists, e.g. 9 with min=3, max=4 -> 3+3+3).
+        let num_parts = total_size.div_ceil(max_part);
+        let cut_sizes: Vec<usize> = if is_last_run {
+            let mut cuts = Vec::with_capacity(num_parts);
+            let mut remaining = total_size;
+            while remaining > max_part {
+                cuts.push(max_part);
+                remaining -= max_part;
+            }
+            cuts.push(remaining);
+            cuts
+        } else {
+            let base = total_size / num_parts;
+            let rem = total_size % num_parts;
+            if base < min_part {
+                return Err(ErrorCode::Internal(format!(
+                    "cannot split non-final multipart run of {} bytes into {} parts within [{}, {}]",
+                    total_size, num_parts, min_part, max_part
+                )));
+            }
+            (0..num_parts)
+                .map(|i| base + usize::from(i < rem))
+                .collect()
+        };
 
         let available = (range_end_inclusive.saturating_sub(range_start) as usize) + 1;
         if range_start > range_end_inclusive || cut_sizes.len() > available {
@@ -1471,6 +1470,37 @@ mod tests {
         assert!(used_mpu);
         assert!(num_parts > 10);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_emit_run_parts_even_distribution_tight_bounds() {
+        // Non-final run of 9 bytes with min=3, max=4, 3 free part numbers -> 3+3+3 (feasible!).
+        let cfg = ColumnMultipartConfig {
+            min_part_size: 3,
+            max_part_size: 4,
+            max_part_number: 100,
+            max_candidates: 10,
+        };
+        let mut planner = ColumnMultipartPlanner::new(cfg);
+        let mut out = Vec::new();
+        let written = planner
+            .emit_run_parts(
+                vec![Bytes::from_static(b"123456789")],
+                9,
+                10,
+                12,
+                10,
+                false,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(written, 9);
+        assert_eq!(
+            out.iter()
+                .map(|p| (p.part_number, p.size))
+                .collect::<Vec<_>>(),
+            vec![(10, 3), (11, 3), (12, 3)]
+        );
     }
 
     #[test]

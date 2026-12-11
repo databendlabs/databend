@@ -69,10 +69,10 @@ use crate::config::EndpointPolicyScope;
 use crate::fault_injection_layer::FaultInjectionLayer;
 use crate::http_client::get_storage_http_client;
 use crate::metrics_layer::METRICS_LAYER;
+use crate::operator_cache::OperatorHandle;
 use crate::operator_cache::get_operator_cache;
 use crate::retry_stats::RetryStats;
 use crate::runtime_layer::RuntimeLayer;
-use crate::s3_multipart::S3MultipartClient;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
@@ -101,14 +101,16 @@ pub fn init_operator_with_policy_scope(
         .map_err(|e| Error::other(anyhow!("Failed to get or create operator: {}", e)))
 }
 
-/// Get or create a cached [`S3MultipartClient`] sharing the operator's IO concurrency
-/// semaphore (when configured) and credential loader.
-pub fn init_s3_multipart_client(
-    cfg: &StorageS3Config,
+/// Get or create a shared cached [`OperatorHandle`] so callers can retain both the
+/// operator and its shared IO concurrency semaphore across LRU evictions.
+pub fn init_operator_handle_with_policy_scope(
+    cfg: &StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
-) -> databend_common_exception::Result<Option<Arc<S3MultipartClient>>> {
+) -> Result<OperatorHandle> {
     let cache = get_operator_cache();
-    cache.get_or_create_s3_multipart(cfg, endpoint_policy_scope)
+    cache
+        .get_or_create_handle(cfg, endpoint_policy_scope)
+        .map_err(|e| Error::other(anyhow!("Failed to get or create operator handle: {}", e)))
 }
 
 /// init_operator_uncached will init an opendal operator without caching.
@@ -128,7 +130,7 @@ pub(crate) fn init_operator_uncached_with_semaphore(
     init_operator_uncached_with(cfg, endpoint_policy_scope, None)
 }
 
-pub fn init_operator_observed_internal(
+fn init_operator_observed_internal(
     cfg: &StorageParams,
     stats: Arc<RetryStats>,
 ) -> Result<Operator> {

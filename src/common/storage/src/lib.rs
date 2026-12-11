@@ -96,11 +96,12 @@ pub use operator::IcebergFileIO;
 pub use operator::OperatorRegistry;
 pub use operator::check_operator;
 pub use operator::init_operator;
+pub use operator::init_operator_handle_with_policy_scope;
 pub use operator::init_operator_observed;
 pub use operator::init_operator_with_policy_scope;
-pub use operator::init_s3_multipart_client;
 
 mod operator_cache;
+pub use operator_cache::OperatorHandle;
 
 mod retry_stats;
 pub use retry_stats::RetryStats;
