@@ -69,31 +69,16 @@ impl SyncSystemTable for BacktraceTable {
             tasks.sort_by(|l, r| Ord::cmp(&l.stack_frames.len(), &r.stack_frames.len()));
 
             for item in tasks.into_iter().rev() {
-                let mut query_id = String::from("Global");
-
                 let mut stack_frames = String::new();
                 let mut frames_iter = item.stack_frames.into_iter();
-
-                if let Some(mut frame) = frames_iter.next() {
-                    let matcher = "╼ Running query ";
-                    if let Some(_pos) = frame.find(matcher) {
-                        let task_matcher = " spawn task";
-                        if let Some(pos) = frame.find(task_matcher) {
-                            query_id = frame[matcher.len()..pos].to_string();
-
-                            frame = format!(
-                                "╼ {}::spawn{}",
-                                type_name::<Runtime>(),
-                                &frame[pos + task_matcher.len()..]
-                            );
-                        }
-                    } else if let Some(_pos) = frame.find("╼ Global spawn task") {
-                        let replaced = format!("{}::spawn", type_name::<Runtime>());
-                        frame = frame.replace("╼ Global spawn task", &replaced)
+                let query_id = match frames_iter.next() {
+                    Some(frame) => {
+                        let (query_id, formatted) = parse_root_frame(frame);
+                        writeln!(stack_frames, "{}", formatted).unwrap();
+                        query_id
                     }
-
-                    writeln!(stack_frames, "{}", frame).unwrap();
-                }
+                    None => String::from("Global"),
+                };
 
                 for mut frame in frames_iter {
                     frame = frame.replace("::{{closure}}", "");
@@ -142,5 +127,80 @@ impl BacktraceTable {
         };
 
         SyncOneBlockSystemTable::create(BacktraceTable { table_info })
+    }
+}
+
+fn parse_root_frame(mut frame: String) -> (String, String) {
+    const QUERY_PREFIX: &str = "Running query ";
+    const GLOBAL_TASK: &str = "Global spawn task";
+
+    if let Some(start) = frame.find(QUERY_PREFIX) {
+        let rest = &frame[start + QUERY_PREFIX.len()..];
+        for (task_suffix, kind) in [(" spawn task", "spawn"), (" IO task", "io")] {
+            if let Some(rel_end) = rest.find(task_suffix) {
+                let query_id = rest[..rel_end].to_string();
+                let tail = &rest[rel_end + task_suffix.len()..];
+                let formatted = format!(
+                    "{}{}::{}{}",
+                    &frame[..start],
+                    type_name::<Runtime>(),
+                    kind,
+                    tail
+                );
+                return (query_id, formatted);
+            }
+        }
+    } else if frame.contains(GLOBAL_TASK) {
+        let replaced = format!("{}::spawn", type_name::<Runtime>());
+        frame = frame.replace(GLOBAL_TASK, &replaced);
+    }
+
+    (String::from("Global"), frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_root_frame() {
+        let rt = type_name::<Runtime>();
+
+        let (qid, frame) = parse_root_frame(
+            "╼ [query-worker id=7] Running query 01a25f12e01f7443947a3493c2867344 spawn task at src/http_query.rs:923:50".to_string(),
+        );
+        assert_eq!(qid, "01a25f12e01f7443947a3493c2867344");
+        assert_eq!(
+            frame,
+            format!("╼ [query-worker id=7] {rt}::spawn at src/http_query.rs:923:50")
+        );
+
+        let (qid, frame) = parse_root_frame(
+            "╼ [IO-worker id=5] Running query 01a25f12e01f7443947a3493c2867344 IO task at src/runtime_layer.rs:397:14".to_string(),
+        );
+        assert_eq!(qid, "01a25f12e01f7443947a3493c2867344");
+        assert_eq!(
+            frame,
+            format!("╼ [IO-worker id=5] {rt}::io at src/runtime_layer.rs:397:14")
+        );
+
+        let (qid, frame) = parse_root_frame(
+            "╼ [query-worker id=7] Global spawn task at src/main.rs:10:1".to_string(),
+        );
+        assert_eq!(qid, "Global");
+        assert_eq!(
+            frame,
+            format!("╼ [query-worker id=7] {rt}::spawn at src/main.rs:10:1")
+        );
+
+        let (qid, frame) =
+            parse_root_frame("╼ Running query legacy123 spawn task at src/lib.rs:1:1".to_string());
+        assert_eq!(qid, "legacy123");
+        assert_eq!(frame, format!("╼ {rt}::spawn at src/lib.rs:1:1"));
+
+        let raw = "╼ [batch-vacuum-drop-tables-worker id=9] Runtime::try_spawn_batch task at src/runtime.rs:238:1".to_string();
+        let (qid, frame) = parse_root_frame(raw.clone());
+        assert_eq!(qid, "Global");
+        assert_eq!(frame, raw);
     }
 }

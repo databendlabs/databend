@@ -286,6 +286,7 @@ impl AdaptiveDeleter {
         // Directories only exist on filesystem-style backends: deepest first, the prefix last.
         if run.first_error.is_none() {
             dirs.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+            dirs.dedup();
             if prefix_is_dir && prefix != "/" {
                 dirs.push(prefix);
             }
@@ -311,7 +312,7 @@ impl Shared {
     async fn delete_batch(
         self: Arc<Self>,
         slot: Slot,
-        paths: Vec<String>,
+        mut paths: Vec<String>,
         counted: bool,
     ) -> BatchOutcome {
         let n = if counted { paths.len() } else { 0 };
@@ -320,6 +321,10 @@ impl Shared {
         let result = async {
             let mut deleter = self.operator.deleter().await?;
             attempted = paths.len();
+            // Deduplicate per batch: OpenDAL 0.55's BatchDeleter uses a HashSet while
+            // Deleter counts every delete() call, so duplicates make Deleter::close() loop forever.
+            paths.sort_unstable();
+            paths.dedup();
             deleter.delete_iter(paths).await?;
             deleter.close().await?;
             Ok(n)

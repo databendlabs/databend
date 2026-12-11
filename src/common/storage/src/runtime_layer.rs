@@ -19,6 +19,8 @@ use std::sync::Arc;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use opendal::Buffer;
+use opendal::Error;
+use opendal::ErrorKind;
 use opendal::Metadata;
 use opendal::Result;
 use opendal::raw::Access;
@@ -214,6 +216,7 @@ pub struct RuntimeIO<R: 'static> {
     inner: Option<R>,
     runtime: Arc<Runtime>,
     spawn_task_name: String,
+    queued: usize,
 }
 
 impl<R> RuntimeIO<R> {
@@ -230,6 +233,7 @@ impl<R> RuntimeIO<R> {
             inner: Some(inner),
             runtime,
             spawn_task_name,
+            queued: 0,
         }
     }
 }
@@ -377,34 +381,62 @@ impl<R: oio::List> oio::List for RuntimeIO<R> {
 
 impl<R: oio::Delete> oio::Delete for RuntimeIO<R> {
     fn delete(&mut self, path: &str, args: OpDelete) -> Result<()> {
-        self.inner.as_mut().unwrap().delete(path, args)
+        self.inner
+            .as_mut()
+            .expect("deleter must be valid")
+            .delete(path, args)?;
+        self.queued += 1;
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<usize> {
-        if self.runtime.is_current() {
-            return self
-                .inner
+        let res = if self.runtime.is_current() {
+            self.inner
                 .as_mut()
                 .expect("deleter must be valid")
                 .flush()
-                .await;
+                .await
+        } else {
+            let mut r = self.inner.take().expect("deleter must be valid");
+            let runtime = self.runtime.clone();
+
+            let (r, res) = runtime
+                .spawn_named(
+                    async move {
+                        let res = r.flush().await;
+                        (r, res)
+                    },
+                    self.spawn_task_name.clone(),
+                )
+                .await
+                .expect("join must success");
+            self.inner = Some(r);
+            res
+        };
+
+        // Guard OpenDAL 0.55's Deleter::close() against looping forever or underflowing
+        // cur_size when the inner deleter deduplicates paths or reports zero progress.
+        let deleted = res?;
+        if deleted > self.queued {
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "deleter flush reported {} deleted paths exceeding {} queued",
+                    deleted, self.queued
+                ),
+            ));
         }
-
-        let mut r = self.inner.take().expect("deleter must be valid");
-        let runtime = self.runtime.clone();
-
-        let (r, res) = runtime
-            .spawn_named(
-                async move {
-                    let res = r.flush().await;
-                    (r, res)
-                },
-                self.spawn_task_name.clone(),
-            )
-            .await
-            .expect("join must success");
-        self.inner = Some(r);
-        res
+        if deleted == 0 && self.queued > 0 {
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "deleter flush made no progress with {} queued path(s) remaining",
+                    self.queued
+                ),
+            ));
+        }
+        self.queued -= deleted;
+        Ok(deleted)
     }
 }
 
@@ -535,6 +567,158 @@ mod tests {
                 .iter()
                 .all(|context| context.task_id != caller_context.task_id)
         );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MockBatchDeleteAccess;
+
+    #[derive(Clone, Debug)]
+    struct MockBatchDelete;
+
+    impl oio::BatchDelete for MockBatchDelete {
+        async fn delete_once(&self, _path: String, _args: OpDelete) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete_batch(
+            &self,
+            batch: Vec<(String, OpDelete)>,
+        ) -> Result<oio::BatchDeleteResult> {
+            Ok(oio::BatchDeleteResult {
+                succeeded: batch,
+                failed: Vec::new(),
+            })
+        }
+    }
+
+    impl Access for MockBatchDeleteAccess {
+        type Reader = ();
+        type Writer = ();
+        type Lister = ();
+        type Deleter = oio::BatchDeleter<MockBatchDelete>;
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                delete: true,
+                delete_max_size: Some(100),
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn delete(&self) -> Result<(RpDelete, Self::Deleter)> {
+            Ok((RpDelete::default(), oio::BatchDeleter::new(MockBatchDelete)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedDeleteAccess {
+        outcomes: Arc<Mutex<std::collections::VecDeque<Result<usize>>>>,
+    }
+
+    struct ScriptedDeleter {
+        outcomes: Arc<Mutex<std::collections::VecDeque<Result<usize>>>>,
+    }
+
+    impl oio::Delete for ScriptedDeleter {
+        fn delete(&mut self, _path: &str, _args: OpDelete) -> Result<()> {
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<usize> {
+            self.outcomes
+                .lock()
+                .expect("outcomes lock must be valid")
+                .pop_front()
+                .unwrap_or(Ok(0))
+        }
+    }
+
+    impl Access for ScriptedDeleteAccess {
+        type Reader = ();
+        type Writer = ();
+        type Lister = ();
+        type Deleter = ScriptedDeleter;
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                delete: true,
+                delete_max_size: Some(100),
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn delete(&self) -> Result<(RpDelete, Self::Deleter)> {
+            Ok((RpDelete::default(), ScriptedDeleter {
+                outcomes: self.outcomes.clone(),
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_deleter_flush_guards_duplicate_and_zero_progress() -> anyhow::Result<()> {
+        let runtime = Arc::new(Runtime::with_worker_threads(
+            1,
+            Some("runtime-layer-delete-guard".to_string()),
+        )?);
+
+        // 1. Duplicate paths through OpenDAL 0.55 BatchDeleter must fail instead of looping forever.
+        let op = opendal::OperatorBuilder::new(MockBatchDeleteAccess)
+            .layer(RuntimeLayer::new(runtime.clone()))
+            .finish();
+        let mut deleter = op.deleter().await?;
+        deleter.delete("dup/file").await?;
+        deleter.delete("dup/file").await?;
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), deleter.close())
+            .await
+            .expect("deleter.close() must not hang on duplicate paths")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+
+        // 2. Empty deleter close succeeds cleanly.
+        let mut empty = op.deleter().await?;
+        empty.close().await?;
+
+        // 3. Zero progress while queued > 0 returns Unexpected instead of looping forever.
+        let op_zero = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(0)]))),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .finish();
+        let mut deleter = op_zero.deleter().await?;
+        deleter.delete("a").await?;
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), deleter.close())
+            .await
+            .expect("deleter.close() must not hang on zero-progress flush")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+
+        // 4. Reporting more deleted paths than queued returns Unexpected instead of underflowing.
+        let op_over = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(3)]))),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .finish();
+        let mut deleter = op_over.deleter().await?;
+        deleter.delete("a").await?;
+        let err = deleter.close().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+
+        // 5. Partial progress across multiple flushes succeeds.
+        let op_partial = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(1), Ok(1)]))),
+        })
+        .layer(RuntimeLayer::new(runtime))
+        .finish();
+        let mut deleter = op_partial.deleter().await?;
+        deleter.delete("a").await?;
+        deleter.delete("b").await?;
+        deleter.close().await?;
+
         Ok(())
     }
 }

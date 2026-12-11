@@ -20,6 +20,7 @@ use chrono::Duration;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_api::GarbageCollectionApi;
@@ -44,6 +45,7 @@ use crate::sessions::TableContextLicense;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
+use crate::sessions::TableContextTelemetry;
 
 pub struct VacuumDropTablesInterpreter {
     ctx: Arc<QueryContext>,
@@ -112,6 +114,9 @@ impl VacuumDropTablesInterpreter {
 
         // first gc drop table ids
         for c in drop_db_table_ids.chunks(chunk_size) {
+            self.ctx
+                .check_aborting()
+                .with_context(|| "vacuum drop table aborted")?;
             info!("vacuum drop {} table ids: {:?}", c.len(), c);
             let req = GcDroppedTableReq {
                 tenant: self.ctx.get_tenant(),
@@ -128,6 +133,9 @@ impl VacuumDropTablesInterpreter {
 
         // then gc drop db ids
         for c in drop_db_ids.chunks(chunk_size) {
+            self.ctx
+                .check_aborting()
+                .with_context(|| "vacuum drop table aborted")?;
             info!("vacuum drop {} db ids: {:?}", c.len(), c);
             let req = GcDroppedTableReq {
                 tenant: self.ctx.get_tenant(),
@@ -162,6 +170,8 @@ impl Interpreter for VacuumDropTablesInterpreter {
                 .check_enterprise_enabled(self.ctx.get_license_key(), Vacuum)?;
 
             let ctx = self.ctx.clone();
+            ctx.check_aborting()
+                .with_context(|| "vacuum drop table aborted")?;
             let duration =
                 Duration::days(ctx.get_settings().get_data_retention_time_in_days()? as i64);
 
@@ -202,6 +212,8 @@ impl Interpreter for VacuumDropTablesInterpreter {
                     None,
                 ))
                 .await?;
+            ctx.check_aborting()
+                .with_context(|| "vacuum drop table aborted")?;
 
             // map: table id to its belonging db id
             let mut containing_db = BTreeMap::new();
@@ -278,6 +290,8 @@ impl Interpreter for VacuumDropTablesInterpreter {
             let mut deferred_clone_ids = HashSet::new();
             let mut safe_clone_table_ids = HashSet::new();
             for (group_id, candidate_ids) in candidate_clone_groups {
+                ctx.check_aborting()
+                    .with_context(|| "vacuum drop table aborted")?;
                 let bindings = catalog.list_clone_group_bindings(group_id).await?;
                 let members = match FuseTable::clone_descendant_ids(group_id, group_id, &bindings) {
                     Ok(members) => members,
@@ -308,7 +322,7 @@ impl Interpreter for VacuumDropTablesInterpreter {
             let handler = get_vacuum_handler();
             let threads_nums = self.ctx.get_settings().get_max_vacuum_threads()? as usize;
             let unreclaimed_fuse_table_ids = handler
-                .do_vacuum_drop_tables(threads_nums, fuse_tables, safe_clone_table_ids)
+                .do_vacuum_drop_tables(ctx.clone(), threads_nums, fuse_tables, safe_clone_table_ids)
                 .await?;
             // A clone member that still has descendants is deferred, not failed: its metadata is
             // retained until the lineage lets it go, so do not warn about it on every run.
@@ -370,6 +384,10 @@ impl Interpreter for VacuumDropTablesInterpreter {
                 info!("failed table ids: {:?}", failed_table_ids);
             }
 
+            ctx.set_status_info(&format!(
+                "Cleaning metadata for {} dropped items",
+                success_dropped_ids.len()
+            ));
             let num_meta_keys_removed = self.gc_drop_tables(catalog, success_dropped_ids).await?;
             let reclaimed_count = tables_count - unreclaimed_table_ids.len();
 
