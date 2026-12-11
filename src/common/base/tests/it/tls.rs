@@ -122,8 +122,9 @@ fn test_default_policy_negotiates_hybrid_post_quantum() {
 }
 
 #[test]
-fn test_default_classical_fallback_prefers_p384() {
-    // A peer without post-quantum support: as a client, databend's order picks P-384.
+fn test_default_classical_fallback_is_p384() {
+    // A peer without post-quantum support that prefers X25519. The default client neither
+    // lists X25519 nor sends an X25519 key share, so the peer cannot pick it.
     let classical_server = policy(&["X25519", "secp256r1", "secp384r1"], "1.2");
     let server = handshake(
         client_config(&TlsPolicy::default(), BOTH),
@@ -131,6 +132,16 @@ fn test_default_classical_fallback_prefers_p384() {
     )
     .unwrap();
     assert_eq!(negotiated(&server).0, NamedGroup::secp384r1);
+
+    // A peer with neither post-quantum support nor P-384 is refused.
+    let x25519_only = policy(&["X25519", "secp256r1"], "1.2");
+    assert!(
+        handshake(
+            client_config(&TlsPolicy::default(), BOTH),
+            server_config(&x25519_only),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -147,14 +158,13 @@ fn test_server_follows_client_order() {
 }
 
 #[test]
-fn test_server_without_x25519_retries_with_p384() {
-    // A classical client that sends only an X25519 key share. Removing X25519 from the
-    // server list is the way to refuse it; it costs a HelloRetryRequest.
-    let server_policy = policy(&["X25519MLKEM768", "secp384r1"], "1.2");
+fn test_default_server_retries_x25519_client_with_p384() {
+    // A classical client that prefers X25519 and sends only an X25519 key share. The
+    // default server does not accept X25519 and asks for P-384 with a HelloRetryRequest.
     let client_policy = policy(&["X25519", "secp384r1"], "1.2");
     let server = handshake(
         client_config(&client_policy, BOTH),
-        server_config(&server_policy),
+        server_config(&TlsPolicy::default()),
     )
     .unwrap();
     assert_eq!(

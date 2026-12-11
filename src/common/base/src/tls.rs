@@ -44,10 +44,15 @@ use rustls::crypto::aws_lc_rs::kx_group;
 
 /// Key exchange groups in client preference order.
 ///
-/// The hybrid post-quantum group comes first. Among the classical fallbacks P-384 comes
-/// before the 256-bit curves.
-pub const DEFAULT_KEY_EXCHANGE_GROUPS: [&str; 4] =
-    ["X25519MLKEM768", "secp384r1", "X25519", "secp256r1"];
+/// The hybrid post-quantum group comes first, P-384 is the only classical fallback. The
+/// 256-bit curves (X25519, P-256) are left out on purpose:
+///
+/// - If X25519 were listed, a rustls client would also send the X25519 component of the
+///   hybrid key share, and a peer without post-quantum support that picks from the offered
+///   key shares (OpenSSL 3.4 and earlier) would choose X25519 over P-384.
+/// - As a server, a classical client that only sent an X25519 key share is asked for P-384
+///   with a HelloRetryRequest instead.
+pub const DEFAULT_KEY_EXCHANGE_GROUPS: [&str; 2] = ["X25519MLKEM768", "secp384r1"];
 
 pub const DEFAULT_MIN_PROTOCOL_VERSION: &str = "1.2";
 
