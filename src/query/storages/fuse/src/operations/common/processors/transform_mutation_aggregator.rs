@@ -180,8 +180,8 @@ pub struct TableMutationAggregator {
     logical_updated_rows: u64,
     logical_deleted_rows: u64,
     write_segment_ctx: WriteSegmentCtx,
-    /// The new blocks of the compact tasks that removed expired rows.
-    ttl_filtered_blocks: HashSet<String>,
+    /// The new blocks of compact tasks that the TTL left too small: they stay imperfect.
+    ttl_small_blocks: HashSet<String>,
 
     processed_log_entries: usize,
 }
@@ -200,9 +200,16 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
         if matches!(self.write_segment_ctx.kind, MutationKind::Compact)
             && mutation_logs.logical_deleted_rows > 0
         {
+            let thresholds = self.write_segment_ctx.thresholds;
             for entry in &mutation_logs.entries {
-                if let MutationLogEntry::ReplacedBlock { block_meta, .. } = entry {
-                    self.ttl_filtered_blocks
+                if let MutationLogEntry::ReplacedBlock { block_meta, .. } = entry
+                    && thresholds.check_too_small(
+                        block_meta.block_meta.row_count as usize,
+                        block_meta.block_meta.block_size as usize,
+                        block_meta.block_meta.file_size as usize,
+                    )
+                {
+                    self.ttl_small_blocks
                         .insert(block_meta.block_meta.location.0.clone());
                 }
             }
@@ -354,7 +361,7 @@ impl TableMutationAggregator {
             logical_updated_rows: 0,
             logical_deleted_rows: 0,
             write_segment_ctx,
-            ttl_filtered_blocks: HashSet::new(),
+            ttl_small_blocks: HashSet::new(),
             processed_log_entries: 0,
             table_id: table.get_id(),
         }
@@ -573,19 +580,18 @@ impl TableMutationAggregator {
                 // Only compaction/reclustering output may be force-marked perfect to keep
                 // those operations at a fixed point. REPLACE/MERGE append after-images
                 // must retain the physical perfect-block count from reduce_block_metas.
-                let min_perfect_blocks = match self.write_segment_ctx.kind {
-                    MutationKind::Compact | MutationKind::Recluster if new_blocks.len() > 1 => {
-                        new_blocks.len() as u64
-                    }
-                    _ => 0,
-                };
+                let force_perfect = matches!(
+                    self.write_segment_ctx.kind,
+                    MutationKind::Compact | MutationKind::Recluster
+                )
+                .then_some(0);
 
                 let ctx = self.write_segment_ctx.clone();
                 tasks.push(async move {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    ctx.write_segment(new_blocks, stats, min_perfect_blocks, virtual_inputs)
+                    ctx.write_segment(new_blocks, stats, force_perfect, virtual_inputs)
                         .await
                 });
             }
@@ -694,32 +700,6 @@ impl TableMutationAggregator {
         ))
     }
 
-    /// The blocks of a compacted segment that removing expired rows left too small:
-    /// they stay imperfect, so compaction merges them.
-    fn ttl_small_blocks(&self, segment_mutation: &BlockMutations) -> u64 {
-        if self.ttl_filtered_blocks.is_empty() {
-            return 0;
-        }
-        let thresholds = &self.write_segment_ctx.thresholds;
-        segment_mutation
-            .replaced_blocks
-            .iter()
-            .filter(|(_, block)| {
-                let meta = &block.block_meta;
-                self.ttl_filtered_blocks.contains(&meta.location.0)
-                    && meta
-                        .cluster_stats
-                        .as_ref()
-                        .is_none_or(|stats| stats.level == 0)
-                    && thresholds.check_too_small(
-                        meta.row_count as usize,
-                        meta.block_size as usize,
-                        meta.file_size as usize,
-                    )
-            })
-            .count() as u64
-    }
-
     async fn partial_apply_mutation(
         &mut self,
         segment_indices: Vec<usize>,
@@ -729,7 +709,11 @@ impl TableMutationAggregator {
             let segment_mutation = self.mutations.remove(&index).unwrap();
             let location = self.base_segments.get(index).cloned();
             let write_segment_ctx = self.write_segment_ctx.clone();
-            let ttl_small_blocks = self.ttl_small_blocks(&segment_mutation);
+            let small_blocks = segment_mutation
+                .replaced_blocks
+                .iter()
+                .filter(|(_, block)| self.ttl_small_blocks.contains(&block.block_meta.location.0))
+                .count() as u64;
 
             tasks.push(async move {
                 if let Some(loc) = location {
@@ -845,7 +829,7 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, 0, virtual_inputs)
+                        .write_segment(new_blocks, stats, None, virtual_inputs)
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -872,14 +856,6 @@ impl TableMutationAggregator {
                             origin_summary: None,
                         });
                     }
-                    // There are more than 1 blocks, means that the blocks can no longer be compacted.
-                    // They can be marked as perfect blocks, except those the TTL left too small.
-                    let replaced_blocks = segment_mutation.replaced_blocks.len() as u64;
-                    let min_perfect_blocks = if replaced_blocks > 1 {
-                        replaced_blocks - ttl_small_blocks
-                    } else {
-                        0
-                    };
                     let mut new_blocks = Vec::new();
                     let mut new_hlls = Vec::new();
                     let mut new_top_ns = Vec::new();
@@ -896,7 +872,7 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, min_perfect_blocks, virtual_inputs)
+                        .write_segment(new_blocks, stats, Some(small_blocks), virtual_inputs)
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1087,7 +1063,7 @@ impl WriteSegmentCtx {
         &self,
         mut blocks: Vec<Arc<BlockMeta>>,
         stats: Option<Vec<u8>>,
-        min_perfect_blocks: u64,
+        force_perfect: Option<u64>,
         mut virtual_inputs: Vec<VirtualBlockInput>,
     ) -> Result<(Location, Statistics)> {
         let location = self
@@ -1102,13 +1078,19 @@ impl WriteSegmentCtx {
             new_summary = summary;
         }
         new_summary.virtual_segment_schema = virtual_schema;
-        // To fix issue #13217: blocks that can no longer be compacted count as perfect.
-        if min_perfect_blocks > new_summary.perfect_block_count {
-            warn!(
-                "{}: generate new segment: {}, perfect_block_count: {}, block_count: {}",
-                self.kind, location, new_summary.perfect_block_count, new_summary.block_count,
-            );
-            new_summary.perfect_block_count = min_perfect_blocks;
+        // To fix issue #13217: compacted blocks that cannot be merged further count as
+        // perfect, except the `small` ones the TTL shrank.
+        if let Some(small) = force_perfect
+            && new_summary.block_count > 1
+        {
+            let perfect_block_count = new_summary.block_count - small;
+            if perfect_block_count > new_summary.perfect_block_count {
+                warn!(
+                    "{}: generate new segment: {}, perfect_block_count: {}, block_count: {}",
+                    self.kind, location, new_summary.perfect_block_count, new_summary.block_count,
+                );
+                new_summary.perfect_block_count = perfect_block_count;
+            }
         }
         if new_summary.cluster_stats.is_none()
             && let Some(cluster_key_info) = self.cluster_key_info.as_ref()
