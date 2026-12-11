@@ -5,10 +5,10 @@ statement ok
 use explain_count_distinct
 
 statement ok
-create table t(i32 int null, i64 bigint not null, s string not null)
+create table t(i32 int null, i64 bigint not null, s string not null, g smallint null)
 
 statement ok
-insert into t select if(number % 7 = 0, null, number % 1000), number % 3000, (number % 300)::string from numbers(10000)
+insert into t select if(number % 7 = 0, null, number % 1000), number % 3000, (number % 30)::string, if(number % 11 = 0, null, number % 5) from numbers(10000)
 
 # The GROUP BY that COUNT(DISTINCT) is rewritten into and the count of its groups become one
 # CountDistinct.
@@ -16,7 +16,7 @@ query T
 explain select count(distinct i64) from t
 ----
 CountDistinct
-├── output columns: [count(_1) (#3)]
+├── output columns: [count(_1) (#4)]
 ├── distinct key: [i64]
 ├── estimated rows: 1.00
 └── TableScan
@@ -35,7 +35,7 @@ query T
 explain select count(distinct i32) from t
 ----
 CountDistinct
-├── output columns: [count(_1) (#3)]
+├── output columns: [count(_1) (#4)]
 ├── distinct key: [i32]
 ├── estimated rows: 1.00
 └── TableScan
@@ -54,7 +54,7 @@ query T
 explain select count() from (select i32 from t group by i32)
 ----
 CountDistinct
-├── output columns: [count() (#3)]
+├── output columns: [count() (#4)]
 ├── distinct key: [i32]
 ├── count NULL: true
 ├── estimated rows: 1.00
@@ -97,12 +97,98 @@ digraph {
     8 -> 9 [ label = "" ]
 }
 
+# With GROUP BY, the count per group of the pairs of group and key that
+# RuleSplitGroupedCountDistinct splits it into becomes one CountDistinct. String group keys keep
+# the split plan.
+query T
+explain select g, count(distinct i64) from t group by g
+----
+CountDistinct
+├── output columns: [count(DISTINCT i64) (#4), t.g (#3)]
+├── group by: [g]
+├── distinct key: [i64]
+├── estimated rows: 5.00
+└── TableScan
+    ├── table: default.explain_count_distinct.t
+    ├── scan id: 0
+    ├── output columns: [i64 (#1), g (#3)]
+    ├── read rows: 10000
+    ├── read size: 10.11 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10000.00
+
+query T
+settings (max_threads = 2) explain pipeline select g, count(distinct i64) from t group by g
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctScatter" ]
+    4 [ label = "ExchangeShuffleTransform" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "ExchangeShuffleTransform" ]
+    8 [ label = "CountDistinctCombine" ]
+    9 [ label = "CountDistinctCombine" ]
+    10 [ label = "CompoundBlockOperator(Project)" ]
+    11 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 9 [ label = "from: 1, to: 0" ]
+    8 -> 10 [ label = "" ]
+    9 -> 11 [ label = "" ]
+}
+
+query T
+explain select s, count(distinct i64) from t group by s
+----
+AggregateFinal
+├── output columns: [count(DISTINCT i64) (#4), t.s (#2)]
+├── group by: [s]
+├── aggregate functions: [count(i64)]
+├── estimated rows: 29.00
+└── AggregatePartial
+    ├── group by: [s]
+    ├── aggregate functions: [count(i64)]
+    ├── estimated rows: 29.00
+    └── AggregateFinal
+        ├── output columns: [t.s (#2), t.i64 (#1)]
+        ├── group by: [s, i64]
+        ├── aggregate functions: []
+        ├── estimated rows: 10000.00
+        └── AggregatePartial
+            ├── group by: [s, i64]
+            ├── aggregate functions: []
+            ├── estimated rows: 10000.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [i64 (#1), s (#2)]
+                ├── read rows: 10000
+                ├── read size: 8.33 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
 # Strings and other aggregates keep the GROUP BY plan.
 query T
 explain select count(distinct s) from t
 ----
 AggregateFinal
-├── output columns: [count(_1) (#3)]
+├── output columns: [count(_1) (#4)]
 ├── group by: []
 ├── aggregate functions: [count()]
 ├── estimated rows: 1.00
@@ -114,17 +200,17 @@ AggregateFinal
         ├── output columns: [t.s (#2)]
         ├── group by: [s]
         ├── aggregate functions: []
-        ├── estimated rows: 298.00
+        ├── estimated rows: 29.00
         └── AggregatePartial
             ├── group by: [s]
             ├── aggregate functions: []
-            ├── estimated rows: 298.00
+            ├── estimated rows: 29.00
             └── TableScan
                 ├── table: default.explain_count_distinct.t
                 ├── scan id: 0
                 ├── output columns: [s (#2)]
                 ├── read rows: 10000
-                ├── read size: 1.14 KiB
+                ├── read size: < 1 KiB
                 ├── partitions total: 1
                 ├── partitions scanned: 1
                 ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
@@ -135,7 +221,7 @@ query T
 explain select count(), sum(i64) from (select i64 from t group by i64)
 ----
 AggregateFinal
-├── output columns: [count() (#3), sum(i64) (#4)]
+├── output columns: [count() (#4), sum(i64) (#5)]
 ├── group by: []
 ├── aggregate functions: [count(), sum(i64)]
 ├── estimated rows: 1.00
@@ -171,7 +257,7 @@ query T
 explain select count(distinct i64) from t
 ----
 AggregateFinal
-├── output columns: [count(_1) (#3)]
+├── output columns: [count(_1) (#4)]
 ├── group by: []
 ├── aggregate functions: [count()]
 ├── estimated rows: 1.00

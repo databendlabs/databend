@@ -1,6 +1,7 @@
-# COUNT(DISTINCT k) of one integer, Date or Timestamp column on one node routes each key by its
-# hash to one thread and adds up the sizes of the per-thread hash sets, see CountDistinct. Every
-# result here must equal the GROUP BY plan it replaces, run at the end with the setting off.
+# COUNT(DISTINCT k) of one integer, Date or Timestamp column on one node, in total or GROUP BY
+# such columns, routes each key and group by their hash to one thread and adds up the counts of
+# the per-thread hash sets, see CountDistinct. Every result here must equal the GROUP BY plan it
+# replaces, run at the end with the setting off.
 
 statement ok
 create or replace database count_distinct
@@ -16,18 +17,19 @@ create table t(
     u64 bigint unsigned not null,
     d date null,
     ts timestamp not null,
-    s string not null
+    s string not null,
+    k3 smallint null
 )
 
 # Three blocks, so that several threads scatter keys.
 statement ok
-insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string from numbers(40000)
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string, if(number % 11 = 0, null, number % 3) from numbers(40000)
 
 statement ok
-insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string from (select number + 40000 as number from numbers(60000))
+insert into t select number % 200 - 100, if(number % 7 = 0, null, number % 1000 - 500), number % 30011, if(number % 4 = 0, 0, number % 50 + 18446744073709551566), if(number % 3 = 0, null, to_date(number % 365)), to_timestamp(number % 1000), (number % 300)::string, if(number % 11 = 0, null, number % 3) from (select number + 40000 as number from numbers(60000))
 
 statement ok
-insert into t select number % 200 - 100, null, number % 30011, number % 50 + 18446744073709551566, null, to_timestamp(number % 1000), (number % 300)::string from (select number + 100000 as number from numbers(20000))
+insert into t select number % 200 - 100, null, number % 30011, number % 50 + 18446744073709551566, null, to_timestamp(number % 1000), (number % 300)::string, number % 3 from (select number + 100000 as number from numbers(20000))
 
 query I
 select count(distinct i64) from t
@@ -140,6 +142,78 @@ select count(distinct s) from t
 ----
 300
 
+# GROUP BY keys that pack into 64 bits, with NULL groups and NULL keys.
+query II
+select tiny, count(distinct i64) from t group by tiny order by tiny limit 3
+----
+-100 600
+-99 600
+-98 600
+
+query II
+select sum(c), count() from (select tiny, count(distinct i32) c from t group by tiny)
+----
+1000 200
+
+query TI
+select d, count(distinct i64) from t group by d order by d nulls first limit 3
+----
+NULL 30011
+1970-01-01 182
+1970-01-02 183
+
+query III
+select k3, tiny, count(distinct d) from t group by k3, tiny order by k3 nulls first, tiny limit 4
+----
+NULL -100 30
+NULL -99 30
+NULL -98 30
+NULL -97 31
+
+query III
+select sum(c), count(), count(k3) from (select k3, tiny, count(distinct ts) c from t group by k3, tiny)
+----
+4000 800 600
+
+query II
+select k3, count(distinct i64) c from t group by k3 order by c desc, k3 limit 2
+----
+0 28191
+1 28191
+
+query II
+settings (max_threads = 1) select k3, count(distinct u64) from t group by k3 order by k3
+----
+0 51
+1 51
+2 51
+NULL 51
+
+# Group keys of 72 bits and strings keep the GROUP BY plan.
+query II
+select sum(c), count() from (select tiny, u64, count(distinct i64) c from t group by tiny, u64)
+----
+120000 250
+
+query TI
+select s, count(distinct i64) from t group by s order by s limit 2
+----
+0 400
+1 400
+
+query II
+select tiny, count(distinct i64) from t where i64 < 0 group by tiny
+----
+
+# A group whose keys are all NULL counts 0.
+query II
+select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
+
 statement ok
 set enable_partitioned_count_distinct = 0
 
@@ -152,6 +226,76 @@ query I
 select count() from (select i32 from t group by i32)
 ----
 1001
+
+query II
+select tiny, count(distinct i64) from t group by tiny order by tiny limit 3
+----
+-100 600
+-99 600
+-98 600
+
+query II
+select sum(c), count() from (select tiny, count(distinct i32) c from t group by tiny)
+----
+1000 200
+
+query TI
+select d, count(distinct i64) from t group by d order by d nulls first limit 3
+----
+NULL 30011
+1970-01-01 182
+1970-01-02 183
+
+query III
+select k3, tiny, count(distinct d) from t group by k3, tiny order by k3 nulls first, tiny limit 4
+----
+NULL -100 30
+NULL -99 30
+NULL -98 30
+NULL -97 31
+
+query III
+select sum(c), count(), count(k3) from (select k3, tiny, count(distinct ts) c from t group by k3, tiny)
+----
+4000 800 600
+
+query II
+select k3, count(distinct i64) c from t group by k3 order by c desc, k3 limit 2
+----
+0 28191
+1 28191
+
+query II
+settings (max_threads = 1) select k3, count(distinct u64) from t group by k3 order by k3
+----
+0 51
+1 51
+2 51
+NULL 51
+
+query II
+select sum(c), count() from (select tiny, u64, count(distinct i64) c from t group by tiny, u64)
+----
+120000 250
+
+query TI
+select s, count(distinct i64) from t group by s order by s limit 2
+----
+0 400
+1 400
+
+query II
+select tiny, count(distinct i64) from t where i64 < 0 group by tiny
+----
+
+# A group whose keys are all NULL counts 0.
+query II
+select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
 
 statement ok
 unset enable_partitioned_count_distinct

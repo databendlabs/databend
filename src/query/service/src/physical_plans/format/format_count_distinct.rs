@@ -41,16 +41,24 @@ impl<'a> PhysicalFormat for CountDistinctFormatter<'a> {
     #[recursive::recursive]
     fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
         let output_schema = self.inner.output_schema()?;
-        let mut node_children = vec![
-            FormatTreeNode::new(format!(
-                "output columns: [{}]",
-                format_output_columns(output_schema, ctx.metadata, true)
-            )),
-            FormatTreeNode::new(format!(
-                "distinct key: [{}]",
-                ctx.metadata.column(self.inner.key).name()
-            )),
-        ];
+        let mut node_children = vec![FormatTreeNode::new(format!(
+            "output columns: [{}]",
+            format_output_columns(output_schema, ctx.metadata, true)
+        ))];
+        if !self.inner.group_by.is_empty() {
+            let group_by = self
+                .inner
+                .group_by
+                .iter()
+                .map(|group| ctx.metadata.column(*group).name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            node_children.push(FormatTreeNode::new(format!("group by: [{group_by}]")));
+        }
+        node_children.push(FormatTreeNode::new(format!(
+            "distinct key: [{}]",
+            ctx.metadata.column(self.inner.key).name()
+        )));
         if self.inner.count_null {
             node_children.push(FormatTreeNode::new("count NULL: true".to_string()));
         }
