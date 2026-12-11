@@ -3288,7 +3288,7 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
     }
 
     // One that does not parse never ran, and gets its syntax error.
-    let response = post("attempt-syntax-error", "1", "SELEC 1").await?;
+    let response = post("attempt-syntax-error", "1", "SELECT 1 +").await?;
     assert_eq!(response.status(), StatusCode::OK);
     let failed: TestQueryResponse = response.into_body().into_json().await?;
     assert_eq!(
