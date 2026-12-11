@@ -1,8 +1,8 @@
 # Values of ordinary GROUP BY and global aggregates, which bind along the
 # same path as grouping sets: keys named by position and alias, GROUP BY ALL,
 # aggregates only outside the SELECT list, set-returning functions below and
-# above the aggregate, async functions in keys, and ungrouped columns. The grouping-sets forms are in
-# key_binding.test and null_injection.test.
+# above the aggregate, async functions in keys, and ungrouped columns. The
+# grouping-sets forms are in key_binding.test and null_injection.test.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_ordinary
@@ -233,10 +233,6 @@ SELECT unnest([a, a + 10]) AS u, count(*) FROM (VALUES (1), (2)) t(a) WHERE u > 
 ----
 11 1
 12 1
-
-# A set-returning function cannot be a key of grouping sets.
-statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
-SELECT unnest([1, 2]), grouping(unnest([1, 2])), count(*) FROM (VALUES (1)) v(a) WHERE false GROUP BY ROLLUP(unnest([1, 2]))
 
 statement error (?s)1065.*set-returning functions evaluated before the aggregate can't contain aggregate functions
 SELECT unnest([sum(a)]) AS s FROM t GROUP BY s

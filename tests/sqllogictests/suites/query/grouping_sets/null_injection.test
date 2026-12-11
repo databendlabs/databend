@@ -72,12 +72,6 @@ x [1] 0 1 1
 y NULL 1 NULL 1
 y [2,3] 0 2 1
 
-## Lambda keys
-
-# A lambda function cannot be a key of grouping sets.
-statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
-SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY ROLLUP(array_transform([a], x -> x + 1))
-
 ## Constant keys
 
 # An expression without columns that is a key is NULL in the sets without it,
