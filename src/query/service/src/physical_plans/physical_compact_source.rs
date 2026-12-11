@@ -217,8 +217,8 @@ impl IPhysicalPlan for CompactSource {
                 .map(TransformTtlFilter::new)
             })
             .transpose()?;
-        // The serializers report the rows the filter removes: the vector layout may merge
-        // or split the blocks of the tasks before they are serialized.
+        // The serializers report the rows the filter removes, so the count does not depend on
+        // how later steps cut the blocks.
         let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(

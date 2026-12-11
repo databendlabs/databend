@@ -343,8 +343,8 @@ SELECT count(*), sum(id) FROM t_vector
 ----
 90 4905
 
-# A vector COMPACT merges the blocks of its tasks before writing them: the rows the
-# tasks filter out are still counted once.
+# On a vector-clustered table, COMPACT counts each row its tasks filter out once,
+# whatever the vector layout does with their blocks.
 statement ok
 CREATE TABLE t_vector_compact (id INT, embedding VECTOR(2), expires TIMESTAMP, VECTOR INDEX idx(embedding) distance='l2') CLUSTER BY (embedding) TTL expires ROW_PER_BLOCK = 4
 
