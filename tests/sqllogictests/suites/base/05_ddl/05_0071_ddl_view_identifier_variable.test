@@ -180,6 +180,23 @@ select * from identifier($tbl)
 ----
 3
 
+# The name of a table function called by CALL is written into a query, so it must be one
+# token: neither a quoted name nor a variable value can bring in SQL.
+statement error (?s)1065.*invalid table function name
+CALL "a$system.one --"()
+
+statement ok
+set variable alias = 'a$numbers(1) union all select 42 --'
+
+statement error (?s)1065.*invalid table function name
+CALL IDENTIFIER($alias)()
+
+statement ok
+set variable alias = 'system$search_tables'
+
+statement ok
+CALL IDENTIFIER($alias)('cards')
+
 statement ok
 unset variable (alias, col, tbl)
 
