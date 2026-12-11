@@ -44,7 +44,7 @@ truncate table t
 statement ok
 vacuum table t
 
-query I
+query B
 select count() > 0 from list_stage(location => '@granule_gc_stage') where name like '%/_i_p/%' or name like '%/_i_gb/%'
 ----
 1

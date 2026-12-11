@@ -6,7 +6,7 @@ SELECT count(),sum(payload),count_if(source LIKE 'old-live-%') FROM rollout_t
 ----
 64 288224 16
 
-query II
+query BB
 SELECT table_option LIKE '%INDEX_GRANULARITY=''4''%', table_option LIKE '%AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD=''0''%' FROM system.tables WHERE database='compat_granule_rollout' AND name='rollout_t'
 ----
 1 1
