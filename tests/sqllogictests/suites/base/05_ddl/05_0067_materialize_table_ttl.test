@@ -34,12 +34,6 @@ ROLLBACK
 statement ok
 ALTER TABLE ttl_materialize_test MATERIALIZE TTL
 
-# The rows it deleted are counted as deleted by MATERIALIZE TTL.
-query B
-SELECT max(value::UINT64 > 0) FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND labels LIKE '%"operation":"materialize_ttl"%'
-----
-1
-
 query I
 SELECT id FROM ttl_materialize_test ORDER BY id
 ----

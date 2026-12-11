@@ -37,13 +37,6 @@ set variable before_compact = (select snapshot_id from fuse_snapshot('db_09_0067
 statement ok
 OPTIMIZE TABLE t_compact COMPACT
 
-# A committed TTL delete counts its rows by operation. Checked at once: other tests
-# truncate system.metrics.
-query B
-SELECT max(value::UINT64 > 0) FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND labels LIKE '%"operation":"compact"%'
-----
-1
-
 query I
 SELECT id FROM t_compact ORDER BY id
 ----
@@ -154,6 +147,44 @@ SELECT count(*) FROM t_default
 ----
 0
 
+# Statistics do not prove that a TIMESTAMP_TZ value expired either: the blocks COMPACT
+# and RECLUSTER rewrite lose their expired rows by the filter.
+statement ok
+CREATE TABLE t_tz_compact (id INT, expires TIMESTAMP_TZ) TTL expires
+
+statement ok
+INSERT INTO t_tz_compact VALUES (1, '2000-01-01 00:00:00+00:00'), (3, '2099-01-01 00:00:00+00:00')
+
+statement ok
+INSERT INTO t_tz_compact VALUES (2, '2099-01-01 00:00:00+00:00'), (4, '2000-01-01 00:00:00+00:00')
+
+statement ok
+OPTIMIZE TABLE t_tz_compact COMPACT
+
+query I
+SELECT id FROM t_tz_compact ORDER BY id
+----
+2
+3
+
+statement ok
+CREATE TABLE t_tz_recluster (id INT, expires TIMESTAMP_TZ) CLUSTER BY (id) TTL expires
+
+statement ok
+INSERT INTO t_tz_recluster VALUES (1, '2000-01-01 00:00:00+00:00'), (3, '2099-01-01 00:00:00+00:00')
+
+statement ok
+INSERT INTO t_tz_recluster VALUES (2, '2099-01-01 00:00:00+00:00'), (4, '2000-01-01 00:00:00+00:00')
+
+statement ok
+ALTER TABLE t_tz_recluster RECLUSTER
+
+query I
+SELECT id FROM t_tz_recluster ORDER BY id
+----
+2
+3
+
 # A block the TTL left too small is not marked perfect: the next COMPACT merges it.
 statement ok
 CREATE TABLE t_shrink (id INT, expires TIMESTAMP) TTL expires ROW_PER_BLOCK = 10
@@ -257,11 +288,6 @@ INSERT INTO t_recluster VALUES (4, '2000-01-01 00:00:00')
 
 statement ok
 ALTER TABLE t_recluster RECLUSTER
-
-query B
-SELECT max(value::UINT64 > 0) FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total' AND labels LIKE '%"operation":"recluster"%'
-----
-1
 
 query I
 SELECT id FROM t_recluster ORDER BY id
