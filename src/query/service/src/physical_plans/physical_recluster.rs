@@ -68,6 +68,7 @@ use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::TtlRowFilter;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
@@ -309,6 +310,7 @@ impl Recluster {
             .filter(|_| task.ttl_filter)
             .map(|filters| {
                 TtlRowFilter::try_create(builder.ctx.get_function_context()?, filters, &schema)
+                    .map(TransformTtlFilter::new)
             })
             .transpose()?;
         let add_ttl_filter = |pipeline: &mut Pipeline| {
@@ -574,6 +576,7 @@ impl Recluster {
         }
         let virtual_column_layout = task.virtual_column_layout.clone();
         let query_ctx = builder.ctx.clone();
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         // All layouts share the ordinary block statistics and serialization path after
         // they have formed output blocks and removed layout-only temporary columns.
         let index_merge_table = table.clone();
@@ -600,7 +603,8 @@ impl Recluster {
                         self.table_meta_timestamps,
                     )?,
                 };
-                proc.into_processor()
+                proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                    .into_processor()
             },
         )?;
         if let Some(index_merge) = index_merge {

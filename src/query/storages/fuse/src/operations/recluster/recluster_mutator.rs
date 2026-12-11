@@ -1299,6 +1299,7 @@ impl ReclusterMutator {
 
         let mut virtual_schemas = Vec::new();
         let mut retained = Vec::new();
+        let mut deleted_rows = 0;
         for (segment_idx, segment) in removed_segment_infos {
             let mut indices = Vec::with_capacity(segment.blocks.len());
             for (block_idx, block) in segment.blocks.iter().enumerate() {
@@ -1306,7 +1307,9 @@ impl ReclusterMutator {
                     continue;
                 }
                 // The segment is replaced: its expired blocks go away with it.
-                if !self.block_expired(block) {
+                if self.block_expired(block) {
+                    deleted_rows += block.row_count;
+                } else {
                     indices.push(block_idx);
                 }
             }
@@ -1341,6 +1344,7 @@ impl ReclusterMutator {
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
+            deleted_rows,
         }))
     }
 
@@ -1368,6 +1372,7 @@ impl ReclusterMutator {
             .take(capacity)
         {
             parts.removed_segment_indexes.push(location.segment_idx);
+            parts.deleted_rows += info.summary.row_count;
             merge_statistics_mut(
                 &mut parts.removed_segment_summary,
                 &info.summary,

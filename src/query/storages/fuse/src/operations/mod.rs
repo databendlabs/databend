@@ -72,6 +72,7 @@ pub use recluster::vector_final_plan;
 pub use replace_into::*;
 pub use snapshot_hint::*;
 pub use table_index::do_refresh_table_index;
+pub use ttl_drop::TransformTtlFilter;
 pub use ttl_drop::TtlDrop;
 pub use ttl_drop::TtlRowFilter;
 pub use util::*;

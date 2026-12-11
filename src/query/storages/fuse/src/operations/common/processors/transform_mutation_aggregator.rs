@@ -179,8 +179,6 @@ pub struct TableMutationAggregator {
     top_n: BlockTopN,
     logical_updated_rows: u64,
     logical_deleted_rows: u64,
-    /// A COMPACT or RECLUSTER that applies the TTL.
-    ttl_deletes: bool,
     write_segment_ctx: WriteSegmentCtx,
     /// The new blocks of the compact tasks that removed expired rows.
     ttl_filtered_blocks: HashSet<String>,
@@ -285,13 +283,12 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
             }
             _ => self.apply_mutation(&mut new_segment_locs).await?,
         };
-        let logical_deleted_rows = self.deleted_rows(&conflict_resolve_context)?;
         let meta = CommitMeta::new(
             conflict_resolve_context,
             new_segment_locs,
             self.table_id,
             self.logical_updated_rows,
-            logical_deleted_rows,
+            self.logical_deleted_rows,
             std::mem::take(&mut self.hll),
             std::mem::take(&mut self.top_n),
         );
@@ -356,7 +353,6 @@ impl TableMutationAggregator {
             top_n: HashMap::new(),
             logical_updated_rows: 0,
             logical_deleted_rows: 0,
-            ttl_deletes: false,
             write_segment_ctx,
             ttl_filtered_blocks: HashSet::new(),
             processed_log_entries: 0,
@@ -374,14 +370,9 @@ impl TableMutationAggregator {
         self
     }
 
-    /// Whether the COMPACT or RECLUSTER applies the table TTL. Not for MATERIALIZE TTL:
-    /// a DELETE counts the rows it deletes.
-    pub fn with_ttl(mut self, ttl: bool) -> Self {
-        self.ttl_deletes = ttl
-            && matches!(
-                self.write_segment_ctx.kind,
-                MutationKind::Compact | MutationKind::Recluster
-            );
+    /// Rows the plan deleted without reading them: no mutation log reports them.
+    pub fn with_deleted_rows(mut self, rows: u64) -> Self {
+        self.logical_deleted_rows = rows;
         self
     }
 
@@ -701,26 +692,6 @@ impl TableMutationAggregator {
                 removed_statistics: std::mem::take(&mut self.removed_statistics),
             },
         ))
-    }
-
-    /// The rows the mutation deleted. With the TTL, a COMPACT or RECLUSTER counts the
-    /// rows it replaced and did not write, so rows lost by a bug count as expired;
-    /// writing more rows than it replaced fails.
-    fn deleted_rows(&self, context: &ConflictResolveContext) -> Result<u64> {
-        let ConflictResolveContext::ModifiedSegmentExistsInLatest(changes) = context else {
-            return Ok(self.logical_deleted_rows);
-        };
-        if !self.ttl_deletes {
-            return Ok(self.logical_deleted_rows);
-        }
-        let replaced = changes.removed_statistics.row_count;
-        let written = changes.merged_statistics.row_count;
-        replaced.checked_sub(written).ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "{} replaced {replaced} rows with {written} rows",
-                self.write_segment_ctx.kind
-            ))
-        })
     }
 
     /// The blocks of a compacted segment that removing expired rows left too small:

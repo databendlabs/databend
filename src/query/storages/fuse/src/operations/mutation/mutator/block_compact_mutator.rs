@@ -787,11 +787,16 @@ impl CompactTaskBuilder {
             .collect::<Vec<_>>();
         let mut blocks = blocks;
         // Expired blocks go with their segments; tasks are built on the rest.
-        let block_count = blocks.len();
+        let mut deleted_rows = 0;
         if let Some(ttl) = &self.ttl {
-            blocks.retain(|block| !ttl.block_expired(&block.block_meta));
+            blocks.retain(|block| {
+                let expired = ttl.block_expired(&block.block_meta);
+                if expired {
+                    deleted_rows += block.block_meta.row_count;
+                }
+                !expired
+            });
         }
-        let dropped_expired_blocks = blocks.len() < block_count;
 
         if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
             let default_cluster_key = cluster_key_info.cluster_key_id();
@@ -885,7 +890,7 @@ impl CompactTaskBuilder {
             }
         }
 
-        if tasks.is_empty() && !dropped_expired_blocks {
+        if tasks.is_empty() && deleted_rows == 0 {
             let target_segments =
                 (unchanged_blocks.len() / self.thresholds.block_per_segment).max(1);
             if segment_indices.len() <= target_segments {
@@ -921,6 +926,7 @@ impl CompactTaskBuilder {
                 std::mem::take(&mut self.virtual_schemas),
                 removed_segment_indexes,
                 removed_segment_summary,
+                deleted_rows,
             ),
         ))));
         Ok(partitions)

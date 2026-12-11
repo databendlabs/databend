@@ -265,7 +265,6 @@ impl IPhysicalPlan for CompactSource {
                         MutationKind::Compact,
                         self.table_meta_timestamps,
                     )
-                    .with_ttl(self.ttl.is_some())
                 });
         }
         Ok(())

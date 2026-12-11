@@ -703,6 +703,8 @@ pub struct ReclusterParts {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_segment_summary: Statistics,
+    /// Rows of the expired blocks and segments the round drops without reading them.
+    pub deleted_rows: u64,
 }
 
 impl ReclusterParts {
@@ -720,6 +722,10 @@ pub struct ReclusterInfoSideCar {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_statistics: Statistics,
+    /// Rows of the expired blocks and segments the plan drops; the tasks report the rows
+    /// they filter out.
+    #[serde(default)]
+    pub deleted_rows: u64,
     /// Acquire the table lock only around refresh, sequence validation, and CAS publish.
     #[serde(default)]
     pub acquire_commit_lock: bool,

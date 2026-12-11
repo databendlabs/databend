@@ -194,14 +194,10 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                 let mut ttl_deleted_rows = 0;
                 if let Some(ttl) = &self.ttl {
                     let rows = block.num_rows();
-                    block = ttl.filter(block)?;
-                    // Marks the block shrunk for the aggregator.
-                    ttl_deleted_rows = (rows - block.num_rows()) as u64;
                     // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
                     // default), so every row may go: the task then writes nothing.
-                    if block.is_empty() {
-                        return Ok(vec![]);
-                    }
+                    block = ttl.filter(block)?;
+                    ttl_deleted_rows = (rows - block.num_rows()) as u64;
                 }
 
                 let meta = Box::new(SerializeDataMeta::SerializeBlock(

@@ -13,6 +13,9 @@
 // limitations under the License.
 
 use std::ops::Not;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use databend_common_catalog::plan::Filters;
 use databend_common_exception::Result;
@@ -146,10 +149,35 @@ impl TtlRowFilter {
     }
 }
 
-impl Transform for TtlRowFilter {
+/// Removes the expired rows of the blocks a RECLUSTER task rewrites, and counts them.
+#[derive(Clone)]
+pub struct TransformTtlFilter {
+    filter: TtlRowFilter,
+    deleted_rows: Arc<AtomicU64>,
+}
+
+impl TransformTtlFilter {
+    pub fn new(filter: TtlRowFilter) -> Self {
+        Self {
+            filter,
+            deleted_rows: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// The rows the filter and its clones removed, for the serializers of the task to report.
+    pub fn deleted_rows(&self) -> Arc<AtomicU64> {
+        self.deleted_rows.clone()
+    }
+}
+
+impl Transform for TransformTtlFilter {
     const NAME: &'static str = "TransformTtlFilter";
 
     fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
-        self.filter(block)
+        let rows = block.num_rows();
+        let block = self.filter.filter(block)?;
+        self.deleted_rows
+            .fetch_add((rows - block.num_rows()) as u64, Ordering::Relaxed);
+        Ok(block)
     }
 }

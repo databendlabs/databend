@@ -662,6 +662,7 @@ impl ReclusterTableInterpreter {
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
+            deleted_rows,
         } = parts;
         // Keep a single batch local, even if it contains multiple tasks.
         // Distributed placement preserves whole batches; unbatched strategies
@@ -702,6 +703,7 @@ impl ReclusterTableInterpreter {
                 virtual_schemas,
                 removed_segment_indexes,
                 removed_statistics: removed_segment_summary,
+                deleted_rows,
                 acquire_commit_lock,
             }),
             meta: PhysicalPlanMeta::new("CommitSink"),

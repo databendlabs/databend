@@ -154,8 +154,7 @@ impl SnapshotGenerator for MutationGenerator {
                     {
                         // for compaction, a basic but very important verification:
                         // the number of rows should be the same, except the rows
-                        // deleted by the table TTL. With the TTL this always holds:
-                        // see `TableMutationAggregator::deleted_rows`.
+                        // deleted by the table TTL, counted where they are removed.
                         assert_eq!(
                             ctx.merged_statistics.row_count + self.logical_change_delta.1,
                             ctx.removed_statistics.row_count
