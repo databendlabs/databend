@@ -158,7 +158,7 @@ impl MultipartUploadSession {
             let part_len = part.size;
             let uploader = self.uploader.clone();
             let data_metrics = self.data_metrics.clone();
-            let io_stats = ThreadTracker::io_stats();
+            let io_stats = ThreadTracker::io_stats().cloned();
             let path = self.path.clone();
             let uid = upload_id.clone();
             let part_number = part.part_number;

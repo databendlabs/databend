@@ -142,13 +142,14 @@ impl AbortOnDropWriter {
     }
 
     async fn write_and_maybe_close(&mut self, chunks: Vec<Bytes>, close: bool) -> Result<()> {
-        let mut writer = match std::mem::replace(&mut self.0, WriterState::Closed) {
-            WriterState::Idle(w) => w,
-            _ => {
-                return Err(ErrorCode::Internal(
-                    "column-wise multipart writer is not idle",
-                ));
-            }
+        if !matches!(self.0, WriterState::Idle(_)) {
+            return Err(ErrorCode::Internal(
+                "column-wise multipart writer is not idle",
+            ));
+        }
+        let WriterState::Idle(mut writer) = std::mem::replace(&mut self.0, WriterState::Closed)
+        else {
+            unreachable!()
         };
         let handle = spawn_column_io(async move {
             let res = async {

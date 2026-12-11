@@ -736,214 +736,64 @@ fn is_cloudflare_r2_endpoint(endpoint: &str) -> bool {
         .is_some_and(|host| host.ends_with(".r2.cloudflarestorage.com"))
 }
 
-struct ParsedXmlRoot<'a> {
-    root_local: &'a str,
-    /// Direct child elements of the root: `(local_name, trimmed_text)`.
-    children: Vec<(&'a str, String)>,
-}
-
-impl<'a> ParsedXmlRoot<'a> {
-    fn child(&self, local: &str) -> Option<&str> {
-        self.children
-            .iter()
-            .find_map(|(name, val)| (*name == local).then_some(val.as_str()))
-    }
-}
-
-fn xml_local_name(qname: &str) -> &str {
-    qname.rsplit_once(':').map_or(qname, |(_, local)| local)
-}
-
-fn is_valid_xml_qname(qname: &str) -> bool {
-    if qname.is_empty() || qname.starts_with(':') || qname.ends_with(':') {
-        return false;
-    }
-    let mut colon_count = 0usize;
-    for b in qname.bytes() {
-        if b == b':' {
-            colon_count += 1;
-            if colon_count > 1 {
-                return false;
-            }
-        } else if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Find the end of an XML tag (`>`), ignoring `>` inside single- or double-quoted attributes
-/// and rejecting unquoted `<` inside the tag body.
-fn find_tag_end(s: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (idx, b) in s.bytes().enumerate().skip(1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'<' => return None,
-            None if b == b'>' => return Some(idx),
-            None => {}
-        }
-    }
-    None
-}
-
-/// Structural XML parser for small S3 multipart responses.
-///
-/// Validates XML declarations/comments/CDATA, a single balanced root element (supporting default
-/// namespaces, prefixed namespaces, and multiline attributes), matching closing tags, and
-/// complete termination at EOF. Collects text of direct child elements by XML local name.
-fn parse_s3_xml_root(xml: &str) -> std::result::Result<ParsedXmlRoot<'_>, &'static str> {
-    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let mut pos = 0usize;
-    let bytes = xml.as_bytes();
-    let mut root_local: Option<&str> = None;
-    let mut stack: Vec<&str> = Vec::new();
-    let mut children: Vec<(&str, String)> = Vec::new();
-    let mut direct_child_text: Option<String> = None;
-
-    while pos < bytes.len() {
-        if bytes[pos] != b'<' {
-            let next_lt = xml[pos..].find('<').map_or(bytes.len(), |r| pos + r);
-            let segment = &xml[pos..next_lt];
-            if stack.is_empty() && !segment.trim().is_empty() {
-                return Err("unexpected non-whitespace text outside XML root element");
-            }
-            if stack.len() == 2
-                && let Some(buf) = direct_child_text.as_mut()
-            {
-                buf.push_str(segment);
-            }
-            pos = next_lt;
-            continue;
-        }
-
-        let rest = &xml[pos..];
-        if rest.starts_with("<!--") {
-            let end = rest.find("-->").ok_or("unterminated XML comment")?;
-            pos += end + 3;
-            continue;
-        }
-        if rest.starts_with("<?") {
-            let end = rest
-                .find("?>")
-                .ok_or("unterminated XML processing instruction")?;
-            pos += end + 2;
-            continue;
-        }
-        if rest.starts_with("<![CDATA[") {
-            if stack.is_empty() {
-                return Err("unexpected CDATA outside XML root element");
-            }
-            let end = rest.find("]]>").ok_or("unterminated XML CDATA")?;
-            if stack.len() == 2
-                && let Some(buf) = direct_child_text.as_mut()
-            {
-                buf.push_str(&rest[9..end]);
-            }
-            pos += end + 3;
-            continue;
-        }
-        if rest.starts_with("<!") {
-            return Err("unexpected XML DTD or declaration");
-        }
-
-        let rel_end = find_tag_end(rest).ok_or("unterminated XML tag")?;
-        let tag_inner = &rest[1..rel_end];
-        let tag_end_pos = pos + rel_end + 1;
-
-        if let Some(closing) = tag_inner.strip_prefix('/') {
-            let qname = closing.trim();
-            if !is_valid_xml_qname(qname) {
-                return Err("malformed XML closing tag");
-            }
-            let expected = stack.pop().ok_or("unexpected XML closing tag")?;
-            if expected != qname {
-                return Err("mismatched XML closing tag");
-            }
-            if stack.len() == 1
-                && let Some(text) = direct_child_text.take()
-            {
-                children.push((xml_local_name(qname), text.trim().to_string()));
-            }
-        } else {
-            let (body, self_closing) = match tag_inner.strip_suffix('/') {
-                Some(b) => (b, true),
-                None => (tag_inner, false),
-            };
-            let trimmed = body.trim();
-            if trimmed.is_empty() {
-                return Err("empty XML opening tag");
-            }
-            let qname_end = trimmed
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(trimmed.len());
-            let qname = &trimmed[..qname_end];
-            if !is_valid_xml_qname(qname) {
-                return Err("malformed XML opening tag");
-            }
-            let local = xml_local_name(qname);
-
-            if stack.is_empty() {
-                if root_local.is_some() {
-                    return Err("multiple XML root elements");
-                }
-                root_local = Some(local);
-            }
-
-            if !self_closing {
-                stack.push(qname);
-                if stack.len() == 2 {
-                    direct_child_text = Some(String::new());
-                } else {
-                    // Nested descendant inside a direct child: not a simple leaf value.
-                    direct_child_text = None;
-                }
-            } else if stack.len() == 1 {
-                children.push((local, String::new()));
-            }
-        }
-
-        pos = tag_end_pos;
-    }
-
-    if !stack.is_empty() {
-        return Err("truncated XML document with unclosed element");
-    }
-    let root_local = root_local.ok_or("empty XML document")?;
-    Ok(ParsedXmlRoot {
-        root_local,
-        children,
+fn parse_s3_xml(xml: &str) -> std::result::Result<roxmltree::Document<'_>, roxmltree::Error> {
+    // Strip optional UTF-8 BOM and S3 CompleteMultipartUpload keep-alive leading whitespace
+    // before the XML declaration / root element, then parse strictly with DTD disallowed.
+    let trimmed = xml
+        .strip_prefix('\u{feff}')
+        .unwrap_or(xml)
+        .trim_start_matches([' ', '\t', '\r', '\n']);
+    roxmltree::Document::parse_with_options(trimmed, roxmltree::ParsingOptions {
+        allow_dtd: false,
+        ..Default::default()
     })
 }
 
+fn direct_child_text(root: roxmltree::Node<'_, '_>, local_name: &str) -> Option<String> {
+    let child = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == local_name)?;
+    if child.children().any(|n| n.is_element()) {
+        return None;
+    }
+    let mut out = String::new();
+    for node in child.children() {
+        if node.is_text()
+            && let Some(t) = node.text()
+        {
+            out.push_str(t);
+        }
+    }
+    Some(out)
+}
+
 fn parse_upload_id(xml: &str) -> Result<String> {
-    let parsed = parse_s3_xml_root(xml).map_err(|reason| {
+    let doc = parse_s3_xml(xml).map_err(|reason| {
         ErrorCode::StorageOther(format!(
             "CreateMultipartUpload invalid XML ({reason}): {}",
             truncate_error_body(xml.as_bytes())
         ))
     })?;
-    if parsed.root_local != "InitiateMultipartUploadResult" {
+    let root = doc.root_element();
+    if root.tag_name().name() != "InitiateMultipartUploadResult" {
         return Err(ErrorCode::StorageOther(format!(
             "CreateMultipartUpload unexpected XML root <{}>: {}",
-            parsed.root_local,
+            root.tag_name().name(),
             truncate_error_body(xml.as_bytes())
         )));
     }
-    let raw = parsed.child("UploadId").ok_or_else(|| {
+    let upload_id = direct_child_text(root, "UploadId").ok_or_else(|| {
         ErrorCode::StorageOther(format!(
             "CreateMultipartUpload response missing <UploadId>: {}",
             truncate_error_body(xml.as_bytes())
         ))
     })?;
-    if raw.is_empty() {
+    if upload_id.is_empty() {
         return Err(ErrorCode::StorageOther(
             "CreateMultipartUpload returned empty <UploadId>",
         ));
     }
-    Ok(xml_unescape(raw))
+    Ok(upload_id)
 }
 
 fn build_complete_multipart_xml(parts: &[CompletedMultipartPart]) -> Result<String> {
@@ -990,7 +840,7 @@ fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, E
             )),
         )
     })?;
-    let parsed = parse_s3_xml_root(text).map_err(|reason| {
+    let doc = parse_s3_xml(text).map_err(|reason| {
         (
             false,
             ErrorCode::StorageOther(format!(
@@ -999,11 +849,12 @@ fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, E
             )),
         )
     })?;
-    match parsed.root_local {
+    let root = doc.root_element();
+    match root.tag_name().name() {
         "Error" => {
-            let code = parsed.child("Code");
+            let code = direct_child_text(root, "Code");
             let retryable = matches!(
-                code,
+                code.as_deref().map(str::trim),
                 Some("InternalError" | "SlowDown" | "ServiceUnavailable" | "RequestTimeout")
             );
             Err((
@@ -1015,7 +866,7 @@ fn check_complete_response_body(body: &[u8]) -> std::result::Result<(), (bool, E
             ))
         }
         "CompleteMultipartUploadResult" => {
-            if parsed.child("ETag").is_none_or(str::is_empty) {
+            if direct_child_text(root, "ETag").is_none_or(|etag| etag.trim().is_empty()) {
                 return Err((
                     false,
                     ErrorCode::StorageOther(format!(
@@ -1051,14 +902,6 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 fn is_retryable_http_error(status: StatusCode, body: &[u8]) -> bool {
     if status.is_server_error()
         || status == StatusCode::TOO_MANY_REQUESTS
@@ -1068,11 +911,12 @@ fn is_retryable_http_error(status: StatusCode, body: &[u8]) -> bool {
     }
     if status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT {
         let text = String::from_utf8_lossy(body);
-        if let Ok(parsed) = parse_s3_xml_root(&text)
-            && parsed.root_local == "Error"
+        if let Ok(doc) = parse_s3_xml(&text)
+            && doc.root_element().tag_name().name() == "Error"
+            && let Some(code) = direct_child_text(doc.root_element(), "Code")
             && matches!(
-                parsed.child("Code"),
-                Some("RequestTimeout" | "SlowDown" | "OperationAborted")
+                code.trim(),
+                "RequestTimeout" | "SlowDown" | "OperationAborted"
             )
         {
             return true;
@@ -1333,7 +1177,9 @@ mod tests {
                 );
 
                 let resp = if req_line.starts_with("POST ") && req_line.contains("?uploads") {
-                    let xml = "<InitiateMultipartUploadResult><UploadId>up/1+2=3</UploadId></InitiateMultipartUploadResult>";
+                    // Use an XML numeric character reference for `/` so the wire test proves
+                    // decoded UploadId round-trips identically through UploadPart/Complete/Abort.
+                    let xml = "<InitiateMultipartUploadResult><UploadId>up&#x2F;1+2=3</UploadId></InitiateMultipartUploadResult>";
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         xml.len(),
@@ -1449,8 +1295,8 @@ mod tests {
 
     #[test]
     fn test_xml_parser_namespaces_multiline_and_rejections() {
-        // Prefixed namespace + XML declaration + multiline attributes.
-        let prefixed = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        // Prefixed namespace + S3 keep-alive leading whitespace + XML declaration + multiline attrs.
+        let prefixed = "   \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
             <!-- comment -->\n\
             <s3:CompleteMultipartUploadResult\n\
               xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n\
@@ -1462,7 +1308,15 @@ mod tests {
         let wrapped = "<Other><CompleteMultipartUploadResult><ETag>\"x\"</ETag></CompleteMultipartUploadResult></Other>";
         assert!(check_complete_response_body(wrapped.as_bytes()).is_err());
 
-        // Mismatched closing tag, unquoted `<` in tag, invalid UTF-8, and truncated XML must fail.
+        // Malformed attributes, DTD, undeclared namespace prefix, mismatched tag, stray `<`,
+        // invalid UTF-8, and truncated XML must all be rejected.
+        let bad_attr =
+            "<CompleteMultipartUploadResult broken><ETag>ok</ETag></CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(bad_attr.as_bytes()).is_err());
+        let dtd = "<!DOCTYPE x><CompleteMultipartUploadResult><ETag>ok</ETag></CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(dtd.as_bytes()).is_err());
+        let undeclared_prefix = "<s3:CompleteMultipartUploadResult><s3:ETag>ok</s3:ETag></s3:CompleteMultipartUploadResult>";
+        assert!(check_complete_response_body(undeclared_prefix.as_bytes()).is_err());
         let mismatched =
             "<CompleteMultipartUploadResult><ETag>\"x\"</Other></CompleteMultipartUploadResult>";
         assert!(check_complete_response_body(mismatched.as_bytes()).is_err());
@@ -1472,6 +1326,22 @@ mod tests {
         let truncated = "<CompleteMultipartUploadResult><ETag>\"x\"</ETag>";
         assert!(check_complete_response_body(truncated.as_bytes()).is_err());
         assert!(check_complete_response_body(&[0xff, 0xfe]).is_err());
+
+        // Numeric character references decode once; CDATA stays literal (no double-unescape).
+        assert_eq!(
+            parse_upload_id(
+                "<InitiateMultipartUploadResult><UploadId>u&#x2F;1</UploadId></InitiateMultipartUploadResult>"
+            )
+            .unwrap(),
+            "u/1"
+        );
+        assert_eq!(
+            parse_upload_id(
+                "<InitiateMultipartUploadResult><UploadId><![CDATA[a&amp;b]]></UploadId></InitiateMultipartUploadResult>"
+            )
+            .unwrap(),
+            "a&amp;b"
+        );
 
         // Comment or CDATA inside <ETag> and UTF-8 BOM are handled structurally.
         let with_comment_and_cdata = "\u{feff}<CompleteMultipartUploadResult>\
