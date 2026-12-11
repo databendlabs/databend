@@ -476,5 +476,87 @@ CommitSink
             ├── apply join filters: [#0]
             └── estimated rows: 2.00
 
+## Eligibility and fallback checks: expressions that depend on other rows (including inside
+## lambda bodies) and target column alias lists that rename columns fall back to copy-on-write,
+## while row-local expressions, table aliases, identity column alias lists, and clustered mixed
+## merges stay in place.
+statement ok
+CREATE TABLE fb_t(k BIGINT NOT NULL, v BIGINT NOT NULL, doc VARIANT)
+
+statement ok
+INSERT INTO fb_t VALUES (1, 10, parse_json('{"n": 1}'))
+
+statement ok
+CREATE TABLE fb_s(k BIGINT NOT NULL, v BIGINT NOT NULL, doc VARIANT)
+
+statement ok
+INSERT INTO fb_s VALUES (1, 20, parse_json('{"n": 2}'))
+
+statement ok
+CREATE TABLE fb_abc(a BIGINT NOT NULL, b BIGINT NOT NULL, c BIGINT NOT NULL)
+
+statement ok
+INSERT INTO fb_abc VALUES (1, 10, 0)
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v + 1
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = running_difference(s.v)
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED AND running_difference(s.v) > 0 THEN UPDATE SET v = s.v
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN UPDATE fb_t t SET v = running_difference(s.v) FROM fb_s s WHERE t.k = s.k
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED THEN UPDATE SET doc = json_path_transform(s.doc, '$.n', x -> to_variant(x::Int64 + 1))
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED THEN UPDATE SET doc = json_path_transform(s.doc, '$.n', x -> to_variant(running_difference(x::Int64)))
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_t t USING fb_s s ON t.k = s.k WHEN MATCHED AND json_path_transform(s.doc, '$.n', x -> to_variant(running_difference(x::Int64)))::Int64 > 0 THEN UPDATE SET v = s.v
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_abc AS d USING (SELECT 1 AS id) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_abc AS "Dst" USING (SELECT 1 AS id) s ON "Dst".b = s.id WHEN MATCHED THEN UPDATE SET c = "Dst".a
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_abc AS d(a, b, c) USING (SELECT 1 AS id) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO fb_abc AS d(b, a, c) USING (SELECT 1 AS id) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO c t USING fb_s s ON t.id = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.k, s.v)
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
 statement ok
 DROP DATABASE test_explain_in_place_update
