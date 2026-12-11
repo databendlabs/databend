@@ -1071,6 +1071,7 @@ impl<D: opendal::raw::oio::Delete> opendal::raw::oio::Delete for GateDeleter<D> 
 #[derive(Debug)]
 struct DuplicateListingBatchAccess {
     entries: Vec<(String, opendal::EntryMode)>,
+    submitted: Arc<Mutex<Vec<String>>>,
     deleted: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1113,12 +1114,14 @@ impl opendal::raw::oio::BatchDelete for RecordingBatchDelete {
 
 struct BoundedFlushDeleter<D> {
     inner: D,
+    submitted: Arc<Mutex<Vec<String>>>,
     flushes: usize,
     max_flushes: usize,
 }
 
 impl<D: opendal::raw::oio::Delete> opendal::raw::oio::Delete for BoundedFlushDeleter<D> {
     fn delete(&mut self, path: &str, args: opendal::raw::OpDelete) -> opendal::Result<()> {
+        self.submitted.lock().push(path.to_owned());
         self.inner.delete(path, args)
     }
 
@@ -1184,6 +1187,7 @@ impl opendal::raw::Access for DuplicateListingBatchAccess {
             inner: opendal::raw::oio::BatchDeleter::new(RecordingBatchDelete {
                 deleted: self.deleted.clone(),
             }),
+            submitted: self.submitted.clone(),
             flushes: 0,
             max_flushes: 8,
         }))
@@ -1192,15 +1196,17 @@ impl opendal::raw::Access for DuplicateListingBatchAccess {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dedup_duplicate_paths_in_batch_deleter() {
+    let submitted = Arc::new(Mutex::new(Vec::new()));
     let deleted = Arc::new(Mutex::new(Vec::new()));
     let op = opendal::OperatorBuilder::new(DuplicateListingBatchAccess {
         entries: vec![
-            ("t/a".to_string(), opendal::EntryMode::FILE),
             ("t/b".to_string(), opendal::EntryMode::FILE),
             ("t/a".to_string(), opendal::EntryMode::FILE),
+            ("t/b".to_string(), opendal::EntryMode::FILE),
             ("t/sub/".to_string(), opendal::EntryMode::DIR),
             ("t/sub/".to_string(), opendal::EntryMode::DIR),
         ],
+        submitted: submitted.clone(),
         deleted: deleted.clone(),
     })
     .finish();
@@ -1210,17 +1216,24 @@ async fn test_dedup_duplicate_paths_in_batch_deleter() {
     // BoundedFlushDeleter exhausts its flush budget and fails.
     let report = deleter.remove_all("t/").await.unwrap();
     assert_eq!(report.removed, 2);
+    assert_eq!(std::mem::take(&mut *submitted.lock()), vec![
+        "t/b", "t/a", "t/sub/", "t/"
+    ]);
     let mut removed = std::mem::take(&mut *deleted.lock());
     removed.sort();
     assert_eq!(removed, vec!["t/", "t/a", "t/b", "t/sub/"]);
 
-    // remove_files also deduplicates for OpenDAL while preserving input-prefix accounting.
+    // remove_files also deduplicates for OpenDAL while preserving exact input order
+    // (directories/manifests must follow their contents) and input-prefix accounting.
     let report = deleter
-        .remove_files(["f/1", "f/2", "f/1"].map(String::from))
+        .remove_files(["f/2", "f/1", "f/2", "f/"].map(String::from))
         .await;
     assert!(report.error.is_none());
-    assert_eq!((report.removed, report.attempted), (3, 3));
+    assert_eq!((report.removed, report.attempted), (4, 4));
+    assert_eq!(std::mem::take(&mut *submitted.lock()), vec![
+        "f/2", "f/1", "f/"
+    ]);
     let mut removed = std::mem::take(&mut *deleted.lock());
     removed.sort();
-    assert_eq!(removed, vec!["f/1", "f/2"]);
+    assert_eq!(removed, vec!["f/", "f/1", "f/2"]);
 }

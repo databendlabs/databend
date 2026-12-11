@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -323,7 +324,7 @@ impl Shared {
     async fn delete_batch(
         self: Arc<Self>,
         slot: Slot,
-        mut paths: Vec<String>,
+        paths: Vec<String>,
         count: BatchCount,
     ) -> BatchOutcome {
         let input_len = paths.len();
@@ -332,12 +333,22 @@ impl Shared {
         let result = async {
             let mut deleter = self.operator.deleter().await?;
             attempted = input_len;
-            // Deduplicate per batch: OpenDAL 0.55's BatchDeleter uses a HashSet while
-            // Deleter counts every delete() call, so duplicates make Deleter::close() loop forever.
-            paths.sort_unstable();
-            paths.dedup();
-            let unique_len = paths.len();
-            deleter.delete_iter(paths).await?;
+            // Deduplicate per batch while preserving input order (remove_files callers rely
+            // on directories and manifests following their contents): OpenDAL 0.55's
+            // BatchDeleter uses a HashSet while Deleter counts every delete() call, so
+            // duplicates make Deleter::close() loop forever.
+            let unique: Vec<&str> = if paths.len() > 1 {
+                let mut seen = HashSet::with_capacity(paths.len());
+                paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|path| seen.insert(*path))
+                    .collect()
+            } else {
+                paths.iter().map(String::as_str).collect()
+            };
+            let unique_len = unique.len();
+            deleter.delete_iter(unique).await?;
             deleter.close().await?;
             Ok(match count {
                 BatchCount::None => 0,

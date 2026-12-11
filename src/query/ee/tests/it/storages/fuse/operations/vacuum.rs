@@ -830,11 +830,13 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
     }
 
     struct EmptyLister {
-        finished: Arc<tokio::sync::Notify>,
+        finished: Option<Arc<tokio::sync::Notify>>,
     }
     impl oio::List for EmptyLister {
         async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
-            self.finished.notify_one();
+            if let Some(finished) = self.finished.take() {
+                finished.notify_one();
+            }
             Ok(None)
         }
     }
@@ -864,14 +866,10 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
             ))
         }
 
-        async fn list(
-            &self,
-            _path: &str,
-            _args: OpList,
-        ) -> opendal::Result<(RpList, Self::Lister)> {
-            Ok((RpList::default(), EmptyLister {
-                finished: self.finished.clone(),
-            }))
+        async fn list(&self, _path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
+            // Only signal completion for the actual removal listing, not a limit=1 stat probe.
+            let finished = args.limit().is_none().then(|| self.finished.clone());
+            Ok((RpList::default(), EmptyLister { finished }))
         }
     }
 
@@ -917,16 +915,17 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
             session.force_kill_query(ErrorCode::AbortedQuery("killed in parallel test"));
         });
 
-        let res = tokio::time::timeout(
-            Duration::from_secs(5),
-            vacuum_drop_tables_by_table_info(Some(table_ctx), 2, vec![
+        let (res, kill_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            let res = vacuum_drop_tables_by_table_info(Some(table_ctx), 2, vec![
                 (table_a.clone(), blocking_op),
                 (table_b, empty_op),
-            ]),
-        )
+            ])
+            .await;
+            (res, killer.await)
+        })
         .await
         .expect("parallel vacuum_drop_tables_by_table_info must exit promptly on abort");
-        killer.await?;
+        kill_res?;
 
         let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
         assert!(err.is_abort(), "expected abort error, got: {err:?}");
@@ -954,13 +953,15 @@ async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
             session.force_kill_query(ErrorCode::AbortedQuery("killed in serial test"));
         });
 
-        let res = tokio::time::timeout(
-            Duration::from_secs(5),
-            vacuum_drop_tables_by_table_info(Some(table_ctx), 1, vec![(table_a, blocking_op)]),
-        )
+        let (res, kill_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            let res =
+                vacuum_drop_tables_by_table_info(Some(table_ctx), 1, vec![(table_a, blocking_op)])
+                    .await;
+            (res, killer.await)
+        })
         .await
         .expect("serial vacuum_drop_tables_by_table_info must exit promptly on abort");
-        killer.await?;
+        kill_res?;
 
         let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
         assert!(err.is_abort(), "expected abort error, got: {err:?}");
