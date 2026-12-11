@@ -320,10 +320,10 @@ pub struct ReclusterMutator {
     // Batch placement shares input-byte and task-count limits per executor.
     pub(crate) task_budget: Option<ReclusterTaskBudget>,
     pub(crate) properties: ReclusterProperties,
-    strategy: Arc<dyn ReclusterStrategy>,
-    virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    pub(super) strategy: Arc<dyn ReclusterStrategy>,
+    pub(super) virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Completes the summaries of the removed segments from their blocks.
-    column_defaults: Arc<ColumnDefaults>,
+    pub(super) column_defaults: Arc<ColumnDefaults>,
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -331,7 +331,7 @@ pub struct ReclusterMutator {
 /// Takes the tighter of the node-global (`GLOBAL_MEM_STAT`) and query-local
 /// remaining-memory views; logs when pressure shrinks the task below the
 /// nominal `recluster_block_size`.
-fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
+pub(super) fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
     let settings = ctx.get_settings();
     let recluster_block_size = settings.get_recluster_block_size()? as usize;
     let max_memory_usage = settings.get_max_memory_usage()? as usize;
@@ -631,7 +631,7 @@ impl ReclusterMutator {
         Ok(candidate_window)
     }
 
-    fn bin_blocks_into_groups(
+    pub(super) fn bin_blocks_into_groups(
         &self,
         blocks: &[&ReclusterBlock],
     ) -> BTreeMap<(ReclusterGroup, Vec<Scalar>), Vec<usize>> {
@@ -1518,7 +1518,7 @@ impl ReclusterMutator {
     }
 
     #[async_backtrace::framed]
-    async fn gather_blocks(
+    pub(super) async fn gather_blocks(
         &self,
         compact_segments: Vec<(usize, Location, Arc<CompactSegmentInfo>)>,
         decode_runtime: Arc<Runtime>,
@@ -1586,7 +1586,7 @@ impl ReclusterMutator {
     }
 
     #[async_backtrace::framed]
-    async fn gather_retained_blocks(
+    pub(super) async fn gather_retained_blocks(
         &self,
         retained: Vec<(usize, Arc<SegmentInfo>, Vec<usize>)>,
     ) -> Result<Vec<RetainedBlockMeta>> {

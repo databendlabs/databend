@@ -44,6 +44,7 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::PhysicalPlanVisitor;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::ReclusterRangeSource;
 use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceDeduplicate;
 use crate::physical_plans::ReplaceInto;
@@ -615,6 +616,9 @@ impl PlanFragment {
                 if let Some(scan) = TableScan::from_physical_plan(plan) {
                     self.data_sources
                         .insert(plan.get_id(), DataSource::Table(*scan.source.clone()));
+                } else if let Some(range) = ReclusterRangeSource::from_physical_plan(plan) {
+                    self.data_sources
+                        .insert(plan.get_id(), DataSource::Table(*range.source.clone()));
                 } else if let Some(prune) = FusePrune::from_physical_plan(plan) {
                     self.data_sources
                         .insert(plan.get_id(), DataSource::Table(*prune.source.clone()));
@@ -717,6 +721,22 @@ impl DeriveHandle for ReadSourceDeriveHandle {
             return Ok(PhysicalPlan::new(TableScan {
                 source: Box::new(source),
                 ..table_scan.clone()
+            }));
+        } else if let Some(range_source) = ReclusterRangeSource::from_physical_plan(v) {
+            let Some(source) = self.sources.remove(&range_source.get_id()) else {
+                unreachable!(
+                    "Cannot find data source for recluster range source plan {}",
+                    range_source.get_id()
+                )
+            };
+
+            let Ok(source) = DataSourcePlan::try_from(source) else {
+                unreachable!("Cannot create data source plan");
+            };
+
+            return Ok(PhysicalPlan::new(ReclusterRangeSource {
+                source: Box::new(source),
+                ..range_source.clone()
             }));
         } else if let Some(fuse_prune) = FusePrune::from_physical_plan(v) {
             let Some(source) = self.sources.remove(&fuse_prune.get_id()) else {

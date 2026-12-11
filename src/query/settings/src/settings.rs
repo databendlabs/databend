@@ -486,6 +486,24 @@ mod tests {
     }
 
     #[test]
+    fn test_distributed_range_recluster_setting() -> Result<()> {
+        let settings = Settings::create(Tenant::new_literal("test_tenant"));
+        assert!(settings.get_enable_distributed_range_recluster()?);
+        settings.set_setting("enable_distributed_range_recluster".into(), "0".into())?;
+        assert!(!settings.get_enable_distributed_range_recluster()?);
+        let remote: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert!(!remote.get_enable_distributed_range_recluster()?);
+        assert!(
+            settings
+                .set_setting("enable_distributed_range_recluster".into(), "2".into())
+                .is_err()
+        );
+        settings.set_setting("enable_distributed_range_recluster".into(), "1".into())?;
+        assert!(settings.get_enable_distributed_range_recluster()?);
+        Ok(())
+    }
+
+    #[test]
     fn test_serialize_and_deserialize_settings() -> Result<()> {
         let changes = DashMap::new();
         changes.insert("test_key_1".to_string(), ChangeValue {

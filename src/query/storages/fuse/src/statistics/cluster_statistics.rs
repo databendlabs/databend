@@ -682,9 +682,9 @@ pub(crate) fn calculate_block_depths(
 
 #[derive(Clone)]
 pub(crate) struct PreparedClusterKeyExpr {
-    expr: Expr<usize>,
-    data_type: DataType,
-    column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
+    pub(crate) expr: Expr<usize>,
+    pub(crate) data_type: DataType,
+    pub(crate) column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
 }
 
 pub(crate) fn prepare_cluster_key_exprs(

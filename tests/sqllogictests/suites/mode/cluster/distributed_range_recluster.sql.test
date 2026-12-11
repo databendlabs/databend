@@ -1,0 +1,260 @@
+# Distributed range-partitioned RECLUSTER FINAL tests.
+# Covers linear multi-column + expression cluster keys, ALTER CLUSTER BY
+# (unsorted blocks), skewed duplicate + NULL keys, WHERE filter, PARTITION BY,
+# and toggling enable_distributed_range_recluster.
+
+statement ok
+DROP DATABASE IF EXISTS db_dist_range_recluster
+
+statement ok
+CREATE DATABASE db_dist_range_recluster
+
+statement ok
+USE db_dist_range_recluster
+
+statement ok
+SET enable_distributed_range_recluster = 1
+
+statement ok
+SET max_threads = 4
+
+# 1. Multi-column + expression cluster key with 32 overlapping blocks.
+statement ok
+CREATE TABLE t_expr (
+    d DATE NOT NULL,
+    site VARCHAR NOT NULL,
+    id BIGINT NOT NULL,
+    payload VARCHAR NOT NULL
+) CLUSTER BY (to_start_of_month(d), site, id) row_per_block = 500
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 1) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 2) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 3) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 4) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 5) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 6) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 7) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 8) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 9) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 10) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 11) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 12) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 13) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 14) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 15) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 16) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+query IIII
+SELECT count(), sum(id), count(DISTINCT site), count(DISTINCT payload) FROM t_expr
+----
+16000 39525000 4 1000
+
+statement ok
+ALTER TABLE t_expr RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(id), count(DISTINCT site), count(DISTINCT payload) FROM t_expr
+----
+16000 39525000 4 1000
+
+query I
+SELECT (info:average_depth::DOUBLE <= 2.0)::INT FROM clustering_information('db_dist_range_recluster', 't_expr')
+----
+1
+
+# 2. ALTER CLUSTER BY invalidates existing ordering (unsorted blocks) -> single-pass range sort.
+statement ok
+ALTER TABLE t_expr CLUSTER BY (site, id)
+
+statement ok
+ALTER TABLE t_expr RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(id), min(id), max(id) FROM t_expr
+----
+16000 39525000 0 4999
+
+query I
+SELECT (info:average_depth::DOUBLE <= 2.0)::INT FROM clustering_information('db_dist_range_recluster', 't_expr')
+----
+1
+
+# 3. Skewed duplicate keys + NULL cluster keys.
+statement ok
+CREATE TABLE t_skew (
+    k INT NULL,
+    v BIGINT NOT NULL
+) CLUSTER BY (k) row_per_block = 500
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+statement ok
+INSERT INTO t_skew SELECT CASE WHEN number % 4 = 0 THEN NULL WHEN number % 2 = 1 THEN 42 ELSE number % 1000 END, number FROM numbers(1500)
+
+query IIII
+SELECT count(), count_if(k IS NULL), count_if(k = 42), sum(v) FROM t_skew
+----
+12000 3000 6016 8994000
+
+statement ok
+ALTER TABLE t_skew RECLUSTER FINAL
+
+query IIII
+SELECT count(), count_if(k IS NULL), count_if(k = 42), sum(v) FROM t_skew
+----
+12000 3000 6016 8994000
+
+# 4. RECLUSTER FINAL with WHERE filter.
+statement ok
+CREATE TABLE t_where (
+    p INT NOT NULL,
+    k INT NOT NULL
+) CLUSTER BY (p, k) row_per_block = 500
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 1) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 2) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 3) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 4) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 5) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 1, (number * 31 + 6) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 2, (number * 31 + 1) % 2000 FROM numbers(1000)
+
+statement ok
+INSERT INTO t_where SELECT 2, (number * 31 + 2) % 2000 FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_where RECLUSTER FINAL WHERE p = 1
+
+query III
+SELECT p, count(), sum(k) FROM t_where GROUP BY p ORDER BY p
+----
+1 6000 5898000
+2 2000 1970000
+
+# 5. PARTITION BY + CLUSTER BY preserves strict partition boundaries.
+statement ok
+CREATE TABLE t_part (
+    pt INT NOT NULL,
+    k INT NOT NULL,
+    v INT NOT NULL
+) PARTITION BY (pt) CLUSTER BY (k) row_per_block = 500
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 1) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 2) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 3) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 4) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 5) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 6) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 7) % 1000, number FROM numbers(2000)
+
+statement ok
+INSERT INTO t_part SELECT CASE WHEN number < 1000 THEN 0 ELSE 1 END, (number * 17 + 8) % 1000, number FROM numbers(2000)
+
+statement ok
+ALTER TABLE t_part RECLUSTER FINAL
+
+query IIII
+SELECT pt, count(), sum(k), sum(v) FROM t_part GROUP BY pt ORDER BY pt
+----
+0 8000 3996000 3996000
+1 8000 3996000 11996000
+
+# 6. Fallback when enable_distributed_range_recluster = 0 still works identically.
+statement ok
+SET enable_distributed_range_recluster = 0
+
+statement ok
+INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 17) % 5000, concat('v', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_expr RECLUSTER FINAL
+
+query I
+SELECT count() FROM t_expr
+----
+17000
+
+statement ok
+UNSET enable_distributed_range_recluster
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_dist_range_recluster

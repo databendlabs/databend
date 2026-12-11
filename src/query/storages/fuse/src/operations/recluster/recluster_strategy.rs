@@ -290,7 +290,7 @@ impl ReclusterGroup {
     }
 
     /// Return the base level consumed by the execution path, which writes blocks at `level + 1`.
-    fn base_level(self, task_indices: &[usize], blocks: &[&ReclusterBlock]) -> i32 {
+    pub(super) fn base_level(self, task_indices: &[usize], blocks: &[&ReclusterBlock]) -> i32 {
         match self {
             ReclusterGroup::Level(level) => level,
             ReclusterGroup::LowMaturity => {
