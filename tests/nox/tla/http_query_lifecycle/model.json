@@ -1,0 +1,78 @@
+{
+  "module": "HttpQueryLifecycle",
+  "constants": {
+    "Rows": 1,
+    "InitTxn": "AutoCommit",
+    "MaxReq": 4,
+    "MaxLoss": 1,
+    "AllowAbandon": true,
+    "AllowTimeout": true,
+    "BailIfStopped": true
+  },
+  "invariants": [
+    "TypeOK",
+    "NoExecAfterStartingKill",
+    "NoStateUri"
+  ],
+  "matrix": {
+    "Rows": [
+      0,
+      1
+    ],
+    "InitTxn": [
+      "AutoCommit",
+      "Active"
+    ]
+  },
+  "cases": {
+    "regression_execute_after_starting_close": {
+      "constants": {
+        "BailIfStopped": false
+      },
+      "violation": "NoExecAfterStartingKill"
+    },
+    "known_issue_retried_reply_session": {
+      "invariants": [
+        "TypeOK",
+        "SessionHandoff"
+      ],
+      "violation": "SessionHandoff"
+    },
+    "witness_done_after_retry": {
+      "witness": "NeverDoneAfterRetry"
+    },
+    "witness_close_while_starting": {
+      "witness": "NeverStartingKill"
+    }
+  },
+  "scope": [
+    "One query on one node. Statement effect: BEGIN from AutoCommit, or a DML inside an Active transaction (InitTxn). Rows is 0 or 1 result page.",
+    "Session conf is abstracted to its txn_state, sent only when it differs from last_session_conf. Executor::save_active_txn and the next statement's try_set_txn are not modeled.",
+    "Worker: planning (interpreter_plan_sql, InterpreterFactory::get) is one action; the queue may observe the abort notify (PlanAborted) or may already be passed. Execute collapses ctx.check_aborting and the statement taking effect, so a kill landing after check_aborting is not modeled; only a close while Starting is checked.",
+    "PageManager::get_a_page plus SizedChannelReceiver::next_page is one atomic action under the page_manager mutex; an empty page of a running query points to the same page again, so the client polls it again. A long-poll wait is equivalent to firing later. Page contents and ordering are covered by ../result_spill, not here.",
+    "get_response_page: get_page, get_state and get_response_session are separate actions. The lock1 session snapshot and the record_result_cache_key await are merged into the lock2 action because the txn state is read live at lock2.",
+    "Client follows bendsql core/src/client.rs (b81f5c4d9ef7532b4ed9830e871a35a76f147606): one outstanding request, retries the same request (POST with X-DATABEND-QUERY-ID, or the same page URI) after a timeout or unreadable reply, keeps the old session when a reply has none. At most MaxLoss=1 retry and MaxReq=4 requests in total.",
+    "A retried request's original handler keeps running (stale). Its reply is never read.",
+    "Timeout clock is abstracted: TimeoutClose may fire at any time while the query is open. No claim about timeout accuracy, heartbeat or idle-time accounting.",
+    "close_query: mark_closed is atomic under the queries write lock, then Executor::stop and page_manager.close are separate actions. /final, /kill and timeout differ only by CLOSED_QUERY vs other errors for set_fail.",
+    "SessionHandoff is a known violation on the current code (known_issue_retried_reply_session): when the reply that announces a session change is lost, its retry carries no session because the session did not change since. It is left to a separate fix.",
+    "Safety only within these bounds; no liveness."
+  ],
+  "source_map": {
+    "Init": "src/query/service/src/servers/http/v1/http_query_handlers.rs::query_handler; src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::try_create, HttpQuery::start_query",
+    "PlanOk,PlanAborted": "src/query/service/src/servers/http/v1/query/execute_state.rs::ExecuteState::try_start_query; src/query/service/src/interpreters/interpreter.rs::plan_sql; src/query/service/src/sessions/queue_mgr.rs::QueueManager::acquire; http_query.rs::HttpQuery::start_query (error path), execute_state.rs::Executor::fail_to_start",
+    "StartToRunning": "src/query/service/src/servers/http/v1/query/execute_state.rs::Executor::start_to_running; ExecuteState::try_start_query",
+    "Execute": "src/query/service/src/interpreters/interpreter.rs::build_pipeline_before_execute (ctx.check_aborting); src/query/storages/common/session/src/transaction.rs::TxnManager::begin",
+    "Send,RunError,StopOk,StopSend": "src/query/service/src/servers/http/v1/query/execute_state.rs::ExecuteState::pull_and_send, send_data_block, Executor::stop; sized_spsc.rs::SizedChannelSender::finish, abort",
+    "KillStop,KillClose,TimeoutClose,Abandon,ClientFinal": "src/query/service/src/servers/http/v1/query/http_query_manager.rs::HttpQueryManager::close_query, Queries::close, add_query (timeout task); http_query.rs::HttpQuery::mark_closed, HttpQuery::kill; execute_state.rs::Executor::stop; page_manager.rs::PageManager::close; http_query_handlers.rs::query_final_handler, query_cancel_handler",
+    "HandlerStart": "src/query/service/src/servers/http/v1/http_query_handlers.rs::query_page_handler (check_closed), query_handler (is_query_id_from_client retry)",
+    "GetPage": "src/query/service/src/servers/http/v1/query/page_manager.rs::PageManager::get_a_page; sized_spsc.rs::SizedChannelReceiver::next_page",
+    "HandlerState": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_state",
+    "HandlerSession": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_response_page, get_response_session",
+    "Deliver,Retry": "bendsql core/src/client.rs::APIClient::handle_page, handle_session, query_request_helper_with_replay; http_query_handlers.rs::QueryResponse::from_internal (next_uri)"
+  },
+  "audit": [
+    "run-01 (code before the fix, BailIfStopped=false): NoExecAfterStartingKill violated in all four normal cases. Trace: close while Starting, then start_to_running is a no-op and the statement executes. Confirmed natively by http_query.rs::tests::query_closed_while_starting_does_not_execute.",
+    "run-02 (BailIfStopped=true): SessionHandoff violated. Trace with Rows=1, AutoCommit: BEGIN runs and the query then fails, so the server holds Fail; the first POST reply carries Fail and is lost; the retried POST gets session=None because the session did not change since; the client finishes with AutoCommit. The BEGIN-only trace (server Active, client AutoCommit) has the same cause and was reproduced natively on #21317. Recorded as known_issue_retried_reply_session; the fix is separate."
+  ]
+}

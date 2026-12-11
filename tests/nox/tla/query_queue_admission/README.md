@@ -4,10 +4,10 @@ A query waiting for admission in `QueueManager::acquire`: the optional workload 
 
 | | |
 |---|---|
-| Bound source | databend `017e552fc2ff3879349ac953cb12c517f85d4bce` (`main`) plus the fix in `src/query/service/src/sessions/queue_mgr.rs` on branch `fix/http-query-lifecycle-queue-timeout` |
-| Consistency review | 2026-12-04: model written against the bound source; `DeadlineBudget=false` and `BoundedMutex=false` reproduce the code before the fix |
+| Bound source | databend `4ea1dc0a4a6fbd6d90877baa4828cc3b3414fcc0` (`main`) plus the fix in `src/query/service/src/sessions/queue_mgr.rs` on branch `fix/http-start-kill-queue-timeout` |
+| Consistency review | 2026-12-04: model written against `017e552fc2`; 2026-12-11: rebased to `4ea1dc0a4a`, whose changes to `queue_mgr.rs` only map abort error codes, and whose KILL CONNECTION order is noted in `scope`; `DeadlineBudget=false` and `BoundedMutex=false` reproduce the code before the fix |
 | Generated with | evot `tla-model` skill; TLC SHA-256 `e20447644bfabd29d6bd0fc2c0eb1473fb301c1a0e4dfe1961938ce5a191edbf` (build `master__309e489`); also passes with the repository's pinned TLC 1.7.4 |
-| Last TLC run | 2026-12-04: 32/32 checks; normal cases 15,732 distinct states in total |
+| Last TLC run | 2026-12-11: 32/32 checks (repository runner, TLC 1.7.4); normal cases 15,732 distinct states in total |
 
 ## Modeled logic
 - Stages and timeout budget: `src/query/service/src/sessions/queue_mgr.rs::QueueManager::acquire_inner`, `acquire_workload_queue`, `acquire_warehouse_queue`
