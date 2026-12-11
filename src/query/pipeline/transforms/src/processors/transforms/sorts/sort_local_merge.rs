@@ -172,10 +172,14 @@ where
             }
             Inner::Merge(sorter) => {
                 if let Some(params) = self.spill_params {
-                    sorter.buffered_rows >= params.batch_rows * 2 && {
-                        let remain = memory_settings.check_spill_remain().unwrap();
-                        remain < memory_settings.spill_unit_size as isize * 2
-                    }
+                    let remain = memory_settings.check_spill_remain().unwrap();
+                    let min_rows = if remain < 0 {
+                        params.batch_rows * 2
+                    } else {
+                        params.batch_rows * 8
+                    };
+                    sorter.buffered_rows >= min_rows
+                        && remain < memory_settings.spill_unit_size as isize * 2
                 } else {
                     memory_settings.check_spill()
                         && sorter.buffered_bytes >= memory_settings.spill_unit_size * 2

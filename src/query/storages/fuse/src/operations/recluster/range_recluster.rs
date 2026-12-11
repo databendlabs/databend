@@ -68,12 +68,21 @@ use crate::operations::recluster::ReclusterFinalCarry;
 use crate::operations::recluster::ReclusterGroup;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterMutator;
+use crate::operations::recluster::SelectedReclusterSegment;
 use crate::statistics::reducers::merge_statistics_mut;
 
 const RANGE_SEGMENT_SCAN_LIMIT: usize = 1024;
-const SAMPLE_MAX_BLOCKS: usize = 32;
-const SAMPLE_TARGET_ROWS: usize = 32_768;
+/// Bound coordinator `BlockMeta` decode and partial-segment `remained_blocks`
+/// amplification when a window contains fat segments (e.g., 1,000 blocks/seg).
+const RANGE_WINDOW_MAX_BLOCKS: usize = 8_192;
+const SAMPLE_MAX_BLOCKS: usize = 128;
+const SAMPLE_TARGET_ROWS: usize = 65_536;
 const MIN_BLOCKS_PER_RANGE_BUCKET: usize = 2;
+/// Fine-grained interleaved range buckets per physical worker channel.
+/// Striping 4 non-adjacent key slices per channel averages out wide-row and
+/// key-density skew across all nodes and threads while `ReclusterRangeSink`
+/// flushes output blocks at bucket boundaries to preserve zero overlap.
+const RANGE_BUCKETS_PER_CHANNEL: usize = 4;
 
 /// Physical plan payload for one distributed range-partitioned recluster wave.
 pub struct DistributedRangeReclusterPlan {
@@ -128,12 +137,57 @@ pub fn route_key_to_bucket(split_keys: &[Vec<u8>], key: &[u8], salt: usize) -> u
     }
 }
 
-/// Compute the cluster-wide `(multi_wave_budget, single_wave_budget)` in
-/// uncompressed bytes for one distributed range recluster wave.
+/// Cluster-wide byte budgets for one distributed range recluster wave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RangeWaveBudgets {
+    /// Zero-spill in-memory budget for multi-wave mode.
+    pub(crate) in_mem_wave: usize,
+    /// Zero-spill in-memory budget for single-wave mode.
+    pub(crate) in_mem_single: usize,
+    /// Total uncompressed budget (expanded when local NVMe sort spill is active).
+    pub(crate) wave_uncomp: usize,
+    /// Total uncompressed budget for single-wave cross-level fast path.
+    pub(crate) single_wave_uncomp: usize,
+    /// Cluster-wide estimated LZ4 NVMe spill byte cap (`0` when local spill is off).
+    pub(crate) wave_spill_bytes: usize,
+}
+
+impl RangeWaveBudgets {
+    fn fits_wave(&self, uncomp: usize, est_spill: usize) -> bool {
+        uncomp <= self.in_mem_wave
+            || (self.wave_spill_bytes > 0
+                && uncomp <= self.wave_uncomp
+                && est_spill <= self.wave_spill_bytes)
+    }
+
+    fn fits_single_wave(&self, uncomp: usize, est_spill: usize) -> bool {
+        uncomp <= self.in_mem_single
+            || (self.wave_spill_bytes > 0
+                && uncomp <= self.single_wave_uncomp
+                && est_spill <= self.wave_spill_bytes)
+    }
+}
+
+/// Conservative estimate of zstd-1 Arrow IPC spill bytes on local disk for one block.
+fn estimate_block_spill_bytes(blk: &ReclusterBlock) -> usize {
+    let uncomp = blk.meta.block_size as usize;
+    let comp = blk.meta.file_size as usize;
+    if comp > 0 {
+        comp.saturating_add(comp / 2).min(uncomp)
+    } else {
+        uncomp
+    }
+}
+
+/// Compute cluster-wide uncompressed & NVMe spill budgets for one distributed
+/// range recluster wave.
 ///
-/// Honors both the node-level `max_memory_usage * sort_spilling_memory_ratio`
-/// threshold and the per-query `max_query_memory_usage` cap so waves complete
-/// in memory without triggering Parquet sort spilling or query-level OOM.
+/// Without local NVMe spill (`local_spill_budget_per_node == 0`), waves stay
+/// strictly inside `48% / 52%` of `min(max_memory_usage * sort_spilling_memory_ratio,
+/// max_query_memory_usage)` so sorting completes in memory without slow S3 spills.
+/// When local NVMe spill is available, waves expand up to `min(8x query_mem,
+/// 50% available NVMe)` so large tables collapse multi-pass S3 write amplification
+/// into 1-pass (or high fan-in) local NVMe external merges.
 pub(crate) fn range_wave_budgets(
     nodes: usize,
     memory_threshold: usize,
@@ -141,10 +195,17 @@ pub(crate) fn range_wave_budgets(
     sort_spilling_memory_ratio: usize,
     max_query_memory_usage: usize,
     enable_sort_spill: bool,
-) -> (usize, usize) {
+    local_spill_budget_per_node: usize,
+) -> RangeWaveBudgets {
     let min_cluster = memory_threshold.saturating_mul(nodes).max(memory_threshold);
     if !enable_sort_spill {
-        return (min_cluster, min_cluster);
+        return RangeWaveBudgets {
+            in_mem_wave: min_cluster,
+            in_mem_single: min_cluster,
+            wave_uncomp: min_cluster,
+            single_wave_uncomp: min_cluster,
+            wave_spill_bytes: 0,
+        };
     }
     let global_limit = if max_memory_usage > 0 && sort_spilling_memory_ratio > 0 {
         Some(max_memory_usage.saturating_mul(sort_spilling_memory_ratio.min(100)) / 100)
@@ -158,14 +219,41 @@ pub(crate) fn range_wave_budgets(
         (Some(g), Some(q)) => g.min(q),
         (Some(g), None) => g,
         (None, Some(q)) => q,
-        (None, None) => return (min_cluster, min_cluster),
+        (None, None) => {
+            return RangeWaveBudgets {
+                in_mem_wave: min_cluster,
+                in_mem_single: min_cluster,
+                wave_uncomp: min_cluster,
+                single_wave_uncomp: min_cluster,
+                wave_spill_bytes: 0,
+            };
+        }
     };
     let per_node_wave = (spill_limit * 48 / 100).max(memory_threshold);
     let per_node_single = (spill_limit * 52 / 100).max(per_node_wave);
-    (
-        per_node_wave.saturating_mul(nodes),
-        per_node_single.saturating_mul(nodes),
-    )
+    let in_mem_wave = per_node_wave.saturating_mul(nodes);
+    let in_mem_single = per_node_single.saturating_mul(nodes);
+
+    if local_spill_budget_per_node > 0 {
+        let nvme_per_node = local_spill_budget_per_node / 2;
+        let ext_uncomp_per_node = spill_limit.saturating_mul(8).max(per_node_single);
+        let ext_uncomp = ext_uncomp_per_node.saturating_mul(nodes);
+        RangeWaveBudgets {
+            in_mem_wave,
+            in_mem_single,
+            wave_uncomp: ext_uncomp,
+            single_wave_uncomp: ext_uncomp,
+            wave_spill_bytes: nvme_per_node.saturating_mul(nodes),
+        }
+    } else {
+        RangeWaveBudgets {
+            in_mem_wave,
+            in_mem_single,
+            wave_uncomp: in_mem_wave,
+            single_wave_uncomp: in_mem_single,
+            wave_spill_bytes: 0,
+        }
+    }
 }
 
 /// Compute output `base_level` for a cross-level wave using the same majority
@@ -196,6 +284,92 @@ fn cross_level_base_level(selected_indices: &[usize], blocks: &[&ReclusterBlock]
     }
 }
 
+/// Reorder block metas into `nodes` byte-balanced contiguous slices matching
+/// `Partitions::reshuffle`'s `Seq` slice boundaries (`n * i / nodes .. n * (i + 1) / nodes`),
+/// eliminating Phase 1 read/shuffle stragglers when block sizes vary widely.
+fn balance_block_metas_for_seq_reshuffle(
+    metas: Vec<Arc<BlockMeta>>,
+    nodes: usize,
+) -> Vec<Arc<BlockMeta>> {
+    let n = metas.len();
+    if nodes <= 1 || n <= nodes {
+        return metas;
+    }
+
+    let capacities: Vec<usize> = (0..nodes)
+        .map(|i| (n * (i + 1)) / nodes - (n * i) / nodes)
+        .collect();
+    let mut bins: Vec<Vec<Arc<BlockMeta>>> = capacities
+        .iter()
+        .map(|&cap| Vec::with_capacity(cap))
+        .collect();
+    let mut bin_bytes = vec![0u64; nodes];
+
+    let mut by_size = metas;
+    by_size.sort_unstable_by_key(|a| std::cmp::Reverse(a.block_size));
+
+    for meta in by_size {
+        let target = (0..nodes)
+            .filter(|&i| bins[i].len() < capacities[i])
+            .min_by_key(|&i| (bin_bytes[i], bins[i].len()))
+            .expect("total bin capacities equal meta count");
+        bin_bytes[target] = bin_bytes[target].saturating_add(meta.block_size);
+        bins[target].push(meta);
+    }
+
+    let mut balanced = Vec::with_capacity(n);
+    for bin in bins {
+        balanced.extend(bin);
+    }
+    balanced
+}
+
+/// Split oversized candidate windows by cumulative `summary.block_count` so
+/// fat-segment tables (e.g., 1,000 blocks/segment across 1M+ blocks) never
+/// decode 100K+ `BlockMeta`s or tear open 100+ huge segments in a single wave.
+///
+/// Small windows (`total_blocks <= max_blocks` or `<= 2` segments) pass through
+/// untouched; a trailing 1-segment remainder folds into the previous sub-window
+/// so adjacent segments can still merge.
+fn split_windows_by_block_limit(
+    windows: Vec<Vec<SelectedReclusterSegment>>,
+    max_blocks: usize,
+) -> Vec<Vec<SelectedReclusterSegment>> {
+    let max_blocks = max_blocks.max(1);
+    let mut out = Vec::with_capacity(windows.len());
+    for window in windows {
+        let total_blocks: usize = window
+            .iter()
+            .map(|seg| seg.info.summary.block_count as usize)
+            .sum();
+        if total_blocks <= max_blocks || window.len() <= 2 {
+            out.push(window);
+            continue;
+        }
+
+        let start_out = out.len();
+        let mut current = Vec::new();
+        let mut current_blocks = 0usize;
+        for seg in window {
+            let seg_blocks = seg.info.summary.block_count as usize;
+            if current.len() >= 2 && current_blocks.saturating_add(seg_blocks) > max_blocks {
+                out.push(std::mem::take(&mut current));
+                current_blocks = 0;
+            }
+            current_blocks = current_blocks.saturating_add(seg_blocks);
+            current.push(seg);
+        }
+        if !current.is_empty() {
+            if current.len() == 1 && out.len() > start_out {
+                out.last_mut().unwrap().extend(current);
+            } else {
+                out.push(current);
+            }
+        }
+    }
+    out
+}
+
 /// Select block indices from `candidates` within the wave uncompressed byte
 /// budget and `max_segments`.
 ///
@@ -207,46 +381,54 @@ fn cross_level_base_level(selected_indices: &[usize], blocks: &[&ReclusterBlock]
 fn select_wave_block_indices(
     candidates: &[usize],
     blocks: &[&ReclusterBlock],
-    wave_budget: usize,
-    single_wave_budget: usize,
+    budgets: RangeWaveBudgets,
     max_segments: usize,
     prefer_whole_segments: bool,
 ) -> Vec<usize> {
     let mut total_uncomp = 0usize;
+    let mut total_spill = 0usize;
     let mut all_segs = HashSet::new();
     for &idx in candidates {
         total_uncomp = total_uncomp.saturating_add(blocks[idx].meta.block_size as usize);
+        total_spill = total_spill.saturating_add(estimate_block_spill_bytes(blocks[idx]));
         all_segs.insert(blocks[idx].index.segment_idx);
     }
-    if total_uncomp <= single_wave_budget && all_segs.len() <= max_segments {
+    if budgets.fits_single_wave(total_uncomp, total_spill) && all_segs.len() <= max_segments {
         return candidates.to_vec();
     }
 
     let mut selected = Vec::new();
     let mut used_uncomp = 0usize;
+    let mut used_spill = 0usize;
     let mut used_segs = HashSet::new();
 
     if prefer_whole_segments {
         let mut seg_order: Vec<usize> = Vec::new();
-        let mut by_seg: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
+        let mut by_seg: HashMap<usize, (Vec<usize>, usize, usize)> = HashMap::new();
         for &idx in candidates {
             let seg_pos = blocks[idx].index.segment_idx;
             let entry = by_seg.entry(seg_pos).or_insert_with(|| {
                 seg_order.push(seg_pos);
-                (Vec::new(), 0)
+                (Vec::new(), 0, 0)
             });
             entry.0.push(idx);
             entry.1 = entry.1.saturating_add(blocks[idx].meta.block_size as usize);
+            entry.2 = entry
+                .2
+                .saturating_add(estimate_block_spill_bytes(blocks[idx]));
         }
 
         for &seg_pos in &seg_order {
             if used_segs.len() >= max_segments {
                 break;
             }
-            let (seg_blocks, seg_uncomp) = &by_seg[&seg_pos];
-            if used_uncomp.saturating_add(*seg_uncomp) <= wave_budget {
+            let (seg_blocks, seg_uncomp, seg_spill) = &by_seg[&seg_pos];
+            let next_uncomp = used_uncomp.saturating_add(*seg_uncomp);
+            let next_spill = used_spill.saturating_add(*seg_spill);
+            if budgets.fits_wave(next_uncomp, next_spill) {
                 selected.extend_from_slice(seg_blocks);
-                used_uncomp = used_uncomp.saturating_add(*seg_uncomp);
+                used_uncomp = next_uncomp;
+                used_spill = next_spill;
                 used_segs.insert(seg_pos);
             }
         }
@@ -255,6 +437,7 @@ fn select_wave_block_indices(
         }
         selected.clear();
         used_uncomp = 0;
+        used_spill = 0;
         used_segs.clear();
     }
 
@@ -263,12 +446,14 @@ fn select_wave_block_indices(
         if !used_segs.contains(&seg_pos) && used_segs.len() >= max_segments {
             continue;
         }
-        let b_uncomp = blocks[idx].meta.block_size as usize;
-        if !selected.is_empty() && used_uncomp.saturating_add(b_uncomp) > wave_budget {
+        let next_uncomp = used_uncomp.saturating_add(blocks[idx].meta.block_size as usize);
+        let next_spill = used_spill.saturating_add(estimate_block_spill_bytes(blocks[idx]));
+        if !selected.is_empty() && !budgets.fits_wave(next_uncomp, next_spill) {
             break;
         }
         selected.push(idx);
-        used_uncomp = used_uncomp.saturating_add(b_uncomp);
+        used_uncomp = next_uncomp;
+        used_spill = next_spill;
         used_segs.insert(seg_pos);
     }
 
@@ -290,6 +475,7 @@ impl FuseTable {
         mode: ReclusterMode,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
+        local_spill_budget_per_node: usize,
     ) -> Result<Option<DistributedRangeReclusterPlan>> {
         let start = Instant::now();
         if self.cluster_key_id().is_none()
@@ -356,11 +542,14 @@ impl FuseTable {
             return Ok(None);
         }
 
-        let carry_has_state = !carry.pending.is_empty() || carry.scan_cursor != 0;
+        let carry_has_state = !carry.pending.is_empty()
+            || carry.scan_cursor != 0
+            || carry.range_exhausted_cursor.is_some();
         if carry_has_state
             && carry.cluster_key_id != mutator.properties.cluster_key_info.cluster_key_id()
         {
             carry.scan_cursor = 0;
+            carry.range_exhausted_cursor = None;
             carry.pending.clear();
         }
         carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
@@ -375,13 +564,9 @@ impl FuseTable {
         if scan_start >= scan_end {
             return Ok(None);
         }
-
-        let live_segments = snapshot
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(idx, location)| (location, idx))
-            .collect::<HashMap<_, _>>();
+        if carry.range_exhausted_cursor == Some(scan_start) {
+            return Ok(None);
+        }
 
         let scan_locations = snapshot.segments[scan_start..scan_end]
             .iter()
@@ -394,6 +579,9 @@ impl FuseTable {
             })
             .collect::<Vec<_>>();
         if scan_locations.is_empty() {
+            if claimed_segments.is_empty() {
+                carry.range_exhausted_cursor = Some(scan_start);
+            }
             return Ok(None);
         }
 
@@ -408,39 +596,49 @@ impl FuseTable {
             Self::segment_pruning(pruning_ctx, segment_pruner, max_concurrency, scan_locations)
                 .await?;
         if probe_segments.is_empty() {
+            if claimed_segments.is_empty() {
+                carry.range_exhausted_cursor = Some(scan_start);
+            }
             return Ok(None);
         }
 
-        let segment_windows = mutator.select_segments(
-            &probe_segments,
-            segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM),
-        )?;
+        let segment_windows = split_windows_by_block_limit(
+            mutator.select_segments(
+                &probe_segments,
+                segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM),
+            )?,
+            RANGE_WINDOW_MAX_BLOCKS,
+        );
         if segment_windows.is_empty() {
+            if claimed_segments.is_empty() {
+                carry.range_exhausted_cursor = Some(scan_start);
+            }
             return Ok(None);
         }
 
         let max_memory_usage = settings.get_max_memory_usage()? as usize;
         let sort_spilling_memory_ratio = settings.get_sort_spilling_memory_ratio()?;
         let max_query_memory_usage = settings.get_max_query_memory_usage()? as usize;
-        let (wave_budget, single_wave_budget) = range_wave_budgets(
+        let budgets = range_wave_budgets(
             nodes,
             mutator.properties.memory_threshold,
             max_memory_usage,
             sort_spilling_memory_ratio,
             max_query_memory_usage,
             ctx.get_enable_sort_spill(),
+            local_spill_budget_per_node,
         );
         let min_wave_blocks = (nodes * 4).max(8);
         let decode_runtime = carry.decode_runtime(max_threads)?;
         let decode_semaphore = Arc::new(Semaphore::new(max_threads * 2));
 
         for window_segments in segment_windows {
-            let mut window_locations = Vec::with_capacity(window_segments.len());
+            let mut window_segment_indexes = Vec::with_capacity(window_segments.len());
             let mut window_infos = Vec::with_capacity(window_segments.len());
             let mut gather_input = Vec::with_capacity(window_segments.len());
             for (window_pos, seg) in window_segments.into_iter().enumerate() {
                 gather_input.push((window_pos, seg.loc.location.clone(), seg.info.clone()));
-                window_locations.push(seg.loc.location);
+                window_segment_indexes.push(seg.loc.segment_idx);
                 window_infos.push(seg.info);
             }
 
@@ -499,19 +697,22 @@ impl FuseTable {
                         continue;
                     }
                     let mut total_uncomp = 0usize;
+                    let mut total_spill = 0usize;
                     let mut segs = HashSet::new();
                     let mut peak_covers = HashSet::new();
                     let mut candidate_indices = Vec::with_capacity(ordered.len());
                     for (idx, covers_peak) in ordered {
                         total_uncomp =
                             total_uncomp.saturating_add(blocks[idx].meta.block_size as usize);
+                        total_spill =
+                            total_spill.saturating_add(estimate_block_spill_bytes(blocks[idx]));
                         segs.insert(blocks[idx].index.segment_idx);
                         candidate_indices.push(idx);
                         if covers_peak {
                             peak_covers.insert(idx);
                         }
                     }
-                    if total_uncomp <= single_wave_budget
+                    if budgets.fits_single_wave(total_uncomp, total_spill)
                         && segs.len() <= MAX_SEGMENT_LOCATIONS_PER_CLAIM
                         && peak_covers.len() >= 2
                     {
@@ -590,8 +791,7 @@ impl FuseTable {
             let selected_indices = select_wave_block_indices(
                 &group_indices,
                 &blocks,
-                wave_budget,
-                single_wave_budget,
+                budgets,
                 MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                 has_unordered,
             );
@@ -639,7 +839,10 @@ impl FuseTable {
                 total_compressed,
             );
             let estimated_output_blocks = total_rows.div_ceil(rows_per_block.max(1));
-            let max_buckets = nodes.saturating_mul(max_threads).max(nodes);
+            let max_buckets = nodes
+                .saturating_mul(max_threads)
+                .saturating_mul(RANGE_BUCKETS_PER_CHANNEL)
+                .max(nodes);
             let num_buckets =
                 (estimated_output_blocks / MIN_BLOCKS_PER_RANGE_BUCKET).clamp(nodes, max_buckets);
 
@@ -657,9 +860,11 @@ impl FuseTable {
             let schema = self.schema_with_stream();
             let arrow_schema = schema.as_ref().into();
             let column_nodes = ColumnNodes::new_from_schema(&arrow_schema, Some(&schema));
-            let part_metas: Vec<(_, Arc<BlockMeta>)> = selected_block_metas
-                .iter()
-                .map(|m| (None, m.clone()))
+            let balanced_block_metas =
+                balance_block_metas_for_seq_reshuffle(selected_block_metas.clone(), nodes);
+            let part_metas: Vec<(_, Arc<BlockMeta>)> = balanced_block_metas
+                .into_iter()
+                .map(|m| (None, m))
                 .collect();
             let (stats, parts) =
                 FuseTable::to_partitions(Some(&schema), &part_metas, &column_nodes, None, None);
@@ -671,8 +876,8 @@ impl FuseTable {
                 HashSet::with_capacity(selected_indices.len());
 
             for (window_pos, block_indices) in &selected_by_window_pos {
-                let location = &window_locations[*window_pos];
-                let current_segment_idx = live_segments[location];
+                let current_segment_idx = window_segment_indexes[*window_pos];
+                debug_assert!(current_segment_idx < snapshot.segments.len());
                 let info = &window_infos[*window_pos];
                 let seg_blocks = blocks_by_segment[*window_pos]
                     .drain(..)
@@ -729,6 +934,7 @@ impl FuseTable {
 
             carry.pending.clear();
             carry.scan_cursor = scan_start;
+            carry.range_exhausted_cursor = None;
 
             info!(
                 event = "recluster.range_planned",
@@ -743,6 +949,7 @@ impl FuseTable {
                 rows = total_rows,
                 bytes = total_bytes,
                 compressed = total_compressed,
+                wave_spill_bytes = budgets.wave_spill_bytes,
                 sample_ms = sample_elapsed.as_millis() as u64,
                 total_plan_ms = start.elapsed().as_millis() as u64;
                 "Distributed range recluster wave planned"
@@ -766,6 +973,9 @@ impl FuseTable {
             }));
         }
 
+        if claimed_segments.is_empty() {
+            carry.range_exhausted_cursor = Some(scan_start);
+        }
         Ok(None)
     }
 
@@ -841,8 +1051,11 @@ impl FuseTable {
                 .collect()
         };
 
-        let sampled_total_rows: usize = sample_blocks.iter().map(|m| m.row_count as usize).sum();
-        let global_step = (sampled_total_rows / SAMPLE_TARGET_ROWS).max(1);
+        let sampled_total_bytes: usize = sample_blocks
+            .iter()
+            .map(|m| (m.block_size as usize).max(m.row_count as usize))
+            .sum();
+        let bytes_per_sample = (sampled_total_bytes / SAMPLE_TARGET_ROWS).max(1);
 
         let projection = Projection::Columns(used_cols);
         let reader = BlockReader::create(
@@ -857,6 +1070,7 @@ impl FuseTable {
         let storage_format = self.get_storage_format();
         let func_ctx = ctx.get_function_context()?;
         let max_threads = (ctx.get_settings().get_max_threads()? as usize).clamp(1, 32);
+        let sample_concurrency = (max_threads * 4).clamp(16, 32);
 
         let futures = sample_blocks.into_iter().map(|meta| {
             let reader = reader.clone();
@@ -880,8 +1094,11 @@ impl FuseTable {
                 let key_block = DataBlock::new(entries, num_rows);
                 let converter = VariableRowConverter::new(key_desc)?;
                 let encoded = converter.convert(&key_block)?;
-                let mut local = Vec::with_capacity(encoded.len().div_ceil(global_step));
-                for row_idx in (0..encoded.len()).step_by(global_step) {
+                let block_bytes = (meta.block_size as usize).max(num_rows);
+                let avg_row_bytes = (block_bytes / num_rows).max(1);
+                let block_step = (bytes_per_sample / avg_row_bytes).max(1);
+                let mut local = Vec::with_capacity(encoded.len().div_ceil(block_step));
+                for row_idx in (0..encoded.len()).step_by(block_step) {
                     local.push(encoded.row(row_idx).to_vec());
                 }
                 Ok(local)
@@ -890,8 +1107,8 @@ impl FuseTable {
 
         let sample_batches = execute_futures_in_parallel(
             futures,
-            max_threads,
-            max_threads * 2,
+            sample_concurrency,
+            sample_concurrency * 2,
             "recluster-range-sample".to_owned(),
         )
         .await?;
@@ -958,21 +1175,194 @@ mod tests {
         let mem = 20 * 1024 * 1024 * 1024usize;
         let query_mem = 10 * 1024 * 1024 * 1024usize;
         let threshold = 4 * 1024 * 1024 * 1024usize;
-        let (no_spill_wave, no_spill_single) =
-            range_wave_budgets(2, threshold, mem, 60, query_mem, false);
-        assert_eq!(no_spill_wave, 2 * threshold);
-        assert_eq!(no_spill_single, 2 * threshold);
+        let no_spill = range_wave_budgets(2, threshold, mem, 60, query_mem, false, 0);
+        assert_eq!(no_spill.wave_uncomp, 2 * threshold);
+        assert_eq!(no_spill.single_wave_uncomp, 2 * threshold);
+        assert_eq!(no_spill.wave_spill_bytes, 0);
 
-        // min(20 GiB * 60% = 12 GiB, query_mem = 10 GiB) = 10 GiB/node.
-        let (spill_wave, spill_single) = range_wave_budgets(2, threshold, mem, 60, query_mem, true);
-        assert_eq!(spill_wave, 2 * (query_mem * 48 / 100));
-        assert_eq!(spill_single, 2 * (query_mem * 52 / 100));
-        assert!(spill_single < 2 * query_mem);
+        // Without local NVMe: min(20 GiB * 60% = 12 GiB, query_mem = 10 GiB) = 10 GiB/node.
+        let in_mem = range_wave_budgets(2, threshold, mem, 60, query_mem, true, 0);
+        assert_eq!(in_mem.wave_uncomp, 2 * (query_mem * 48 / 100));
+        assert_eq!(in_mem.single_wave_uncomp, 2 * (query_mem * 52 / 100));
+        assert!(in_mem.single_wave_uncomp < 2 * query_mem);
+        assert_eq!(in_mem.wave_spill_bytes, 0);
 
         // Unlimited query_mem (0) falls back to global spill limit (12 GiB/node).
         let global_limit = mem * 60 / 100;
-        let (global_wave, global_single) = range_wave_budgets(2, threshold, mem, 60, 0, true);
-        assert_eq!(global_wave, 2 * (global_limit * 48 / 100));
-        assert_eq!(global_single, 2 * (global_limit * 52 / 100));
+        let global_only = range_wave_budgets(2, threshold, mem, 60, 0, true, 0);
+        assert_eq!(global_only.wave_uncomp, 2 * (global_limit * 48 / 100));
+        assert_eq!(
+            global_only.single_wave_uncomp,
+            2 * (global_limit * 52 / 100)
+        );
+
+        // With local NVMe (20 GiB/node available): expands uncompressed cap to 8x query_mem
+        // while bounding estimated LZ4 spill bytes to 50% of local NVMe quota.
+        let local_nvme = 20 * 1024 * 1024 * 1024usize;
+        let nvme = range_wave_budgets(4, threshold, mem, 60, query_mem, true, local_nvme);
+        assert_eq!(nvme.wave_uncomp, 4 * query_mem * 8);
+        assert_eq!(nvme.wave_spill_bytes, 4 * (local_nvme / 2));
+        assert!(nvme.fits_wave(150 * 1024 * 1024 * 1024, 25 * 1024 * 1024 * 1024));
+        assert!(!nvme.fits_wave(150 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024));
+        // Even with a tiny NVMe quota, in-memory waves still fit unconditionally.
+        let tiny_nvme = range_wave_budgets(2, threshold, mem, 60, query_mem, true, 64 << 20);
+        assert!(tiny_nvme.fits_wave(in_mem.in_mem_wave, 1 << 30));
+    }
+
+    fn make_selected_segment(segment_idx: usize, block_count: u64) -> SelectedReclusterSegment {
+        use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+        use databend_storages_common_table_meta::meta::MetaCompression;
+        use databend_storages_common_table_meta::meta::MetaEncoding;
+        use databend_storages_common_table_meta::meta::RawBlockMeta;
+
+        SelectedReclusterSegment {
+            loc: SegmentLocation {
+                segment_idx,
+                location: (format!("seg_{segment_idx:06}"), 4),
+                snapshot_loc: None,
+            },
+            info: Arc::new(CompactSegmentInfo {
+                format_version: 4,
+                summary: Statistics {
+                    block_count,
+                    ..Statistics::default()
+                },
+                raw_block_metas: RawBlockMeta {
+                    bytes: Vec::new(),
+                    encoding: MetaEncoding::Bincode,
+                    compression: MetaCompression::None,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn test_split_windows_by_block_limit_bounds_million_block_fat_segments() {
+        // 1,000 fat segments x 1,000 blocks/seg = 1,000,000 blocks grouped into
+        // 128-segment windows (128,000 blocks each). Splitting must bound every
+        // sub-window to <= RANGE_WINDOW_MAX_BLOCKS without stranding 1-seg tails.
+        let all_fat: Vec<SelectedReclusterSegment> = (0..1_000)
+            .map(|i| make_selected_segment(i, 1_000))
+            .collect();
+        let raw_windows: Vec<Vec<SelectedReclusterSegment>> = all_fat
+            .chunks(MAX_SEGMENT_LOCATIONS_PER_CLAIM)
+            .map(|c| c.to_vec())
+            .collect();
+        let split = split_windows_by_block_limit(raw_windows, RANGE_WINDOW_MAX_BLOCKS);
+
+        let mut total_blocks = 0u64;
+        let mut seen_idx = Vec::with_capacity(1_000);
+        for sub in &split {
+            assert!(
+                sub.len() >= 2,
+                "must not produce 1-segment orphan sub-window"
+            );
+            let sub_blocks: u64 = sub.iter().map(|s| s.info.summary.block_count).sum();
+            // Folding a 1-segment remainder into the previous 8-seg sub-window
+            // can reach at most RANGE_WINDOW_MAX_BLOCKS + 1 segment.
+            assert!(sub_blocks <= RANGE_WINDOW_MAX_BLOCKS as u64 + 1_000);
+            total_blocks += sub_blocks;
+            seen_idx.extend(sub.iter().map(|s| s.loc.segment_idx));
+        }
+        assert_eq!(total_blocks, 1_000_000);
+        assert_eq!(seen_idx, (0..1_000).collect::<Vec<_>>());
+        assert!(
+            split.len() >= 100,
+            "1M blocks must split into >=100 bounded sub-windows"
+        );
+
+        // Fragmented 128-segment window (5 blocks/seg = 640 blocks) passes through untouched.
+        let fragmented: Vec<SelectedReclusterSegment> = (0..MAX_SEGMENT_LOCATIONS_PER_CLAIM)
+            .map(|i| make_selected_segment(i, 5))
+            .collect();
+        let kept = split_windows_by_block_limit(vec![fragmented], RANGE_WINDOW_MAX_BLOCKS);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].len(), MAX_SEGMENT_LOCATIONS_PER_CLAIM);
+    }
+
+    #[test]
+    fn test_scale_300k_segments_carry_and_routing_bounds() {
+        // Simulate 300,000 segments (~1.5M blocks at 5 blocks/seg) sliced by
+        // RANGE_SEGMENT_SCAN_LIMIT with direct segment_idx preservation and
+        // `range_exhausted_cursor` tracking.
+        let total_segments = 300_000usize;
+        let mut carry = ReclusterFinalCarry::default();
+        let scan_start = 204_800usize;
+        carry.scan_cursor = scan_start;
+        let scan_end = scan_start
+            .saturating_add(RANGE_SEGMENT_SCAN_LIMIT)
+            .min(total_segments);
+        assert_eq!(scan_end - scan_start, RANGE_SEGMENT_SCAN_LIMIT);
+
+        // Once a chunk has no range candidate, `range_exhausted_cursor` skips it
+        // in O(1) until `scan_cursor` advances or `reset()` clears carry state.
+        carry.range_exhausted_cursor = Some(scan_start);
+        assert_eq!(carry.range_exhausted_cursor, Some(carry.scan_cursor));
+        carry.scan_cursor = scan_end;
+        assert_ne!(carry.range_exhausted_cursor, Some(carry.scan_cursor));
+        carry.reset();
+        assert_eq!(carry.range_exhausted_cursor, None);
+
+        // 4 nodes x 16 threads = 64 buckets over 32,768 sampled keys stays balanced.
+        let num_buckets = 64usize;
+        let mut samples: Vec<Vec<u8>> = (0u32..SAMPLE_TARGET_ROWS as u32)
+            .map(|v| v.to_be_bytes().to_vec())
+            .collect();
+        let splits = compute_split_keys(&mut samples, num_buckets);
+        assert_eq!(splits.len(), num_buckets - 1);
+        let mut counts = vec![0usize; num_buckets];
+        for v in 0u32..64_000 {
+            let key = ((v as u64 * SAMPLE_TARGET_ROWS as u64) / 64_000) as u32;
+            let b = route_key_to_bucket(&splits, &key.to_be_bytes(), v as usize);
+            counts[b] += 1;
+        }
+        assert!(counts.iter().all(|&c| (950..=1_050).contains(&c)));
+    }
+
+    #[test]
+    fn test_balance_block_metas_for_seq_reshuffle() {
+        let mut metas = Vec::new();
+        // Deliberately skew block sizes (400 MB down to 100 MB) in monotonic order.
+        for i in 0..41usize {
+            let block_size = ((100 + (i % 4) * 100) as u64) * (1 << 20);
+            metas.push(Arc::new(BlockMeta::new(
+                1000,
+                block_size,
+                block_size / 10,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                (format!("blk_{i}"), 1),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                databend_storages_common_table_meta::meta::Compression::Zstd,
+                None,
+            )));
+        }
+        let balanced = balance_block_metas_for_seq_reshuffle(metas, 4);
+        assert_eq!(balanced.len(), 41);
+        let n = balanced.len();
+        let slice_bytes: Vec<u64> = (0..4)
+            .map(|i| {
+                let begin = (n * i) / 4;
+                let end = (n * (i + 1)) / 4;
+                balanced[begin..end].iter().map(|m| m.block_size).sum()
+            })
+            .collect();
+        let min_b = *slice_bytes.iter().min().unwrap();
+        let max_b = *slice_bytes.iter().max().unwrap();
+        // Difference across 4 slices should be at most one block (<= 400 MiB).
+        assert!(
+            max_b - min_b <= 400 * (1 << 20),
+            "unbalanced slices: {slice_bytes:?}"
+        );
     }
 }

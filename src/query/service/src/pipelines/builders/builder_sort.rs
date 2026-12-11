@@ -48,6 +48,7 @@ pub struct SortPipelineBuilder {
     enable_fixed_rows: bool,
     enable_sort_spill_prefetch: bool,
     enable_sort_spill_stream_regroup: bool,
+    local_disk_spill: bool,
     max_threads: Option<usize>,
 }
 
@@ -74,6 +75,7 @@ impl SortPipelineBuilder {
             enable_fixed_rows,
             enable_sort_spill_prefetch,
             enable_sort_spill_stream_regroup,
+            local_disk_spill: false,
             max_threads: None,
         })
     }
@@ -92,6 +94,12 @@ impl SortPipelineBuilder {
     /// Limit one branch without overriding the query's settings or executor budget.
     pub fn with_max_threads(mut self, max_threads: usize) -> Self {
         self.max_threads = Some(max_threads.max(1));
+        self
+    }
+
+    /// Spill sorted runs to local NVMe disk (`TempDirManager`) first when available.
+    pub fn with_local_disk_spill(mut self, enabled: bool) -> Self {
+        self.local_disk_spill = enabled;
         self
     }
 
@@ -145,7 +153,11 @@ impl SortPipelineBuilder {
         let settings = self.ctx.get_settings();
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 
-        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
+        let spiller = if self.local_disk_spill {
+            SortSpillerImpl::new_local_first(self.ctx.clone())?
+        } else {
+            SortSpillerImpl::new(self.ctx.clone())?
+        };
 
         pipeline.add_transform(|input, output| {
             let builder = TransformSortBuilder::new(
@@ -250,7 +262,11 @@ impl SortPipelineBuilder {
             )
         });
 
-        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
+        let spiller = if self.local_disk_spill {
+            SortSpillerImpl::new_local_first(self.ctx.clone())?
+        } else {
+            SortSpillerImpl::new(self.ctx.clone())?
+        };
 
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 

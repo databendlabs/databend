@@ -44,6 +44,8 @@ pub trait SortSpiller: Clone + Send + Sync + 'static {
 
     fn spill(&self, data_block: DataBlock) -> Result<String>;
     fn reader(&self, location: &str) -> Result<Self::Reader>;
+    /// Best-effort deletion of a spilled block whose data has been fully consumed.
+    fn remove(&self, _location: &str) {}
     fn memory_settings(&self) -> &MemorySettings;
 }
 

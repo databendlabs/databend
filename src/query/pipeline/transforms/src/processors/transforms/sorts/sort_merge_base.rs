@@ -48,7 +48,12 @@ impl SortSpillParams {
 
         /// The memory will be doubled during merging.
         const MERGE_RATIO: usize = 2;
-        let num_merge = (rows / MERGE_RATIO / batch_rows).max(2);
+        /// Floor the merge fan-in used for key-range bound sampling so a sibling
+        /// thread that happens to hold a small buffer when the shared node limit
+        /// fires does not partition its stream into tiny 2-way slices. Actual
+        /// restore fan-in is still bounded by live memory in `prepare_merge`.
+        const MIN_DETERMINED_NUM_MERGE: usize = 16;
+        let num_merge = (rows / MERGE_RATIO / batch_rows).max(MIN_DETERMINED_NUM_MERGE);
         log::info!(buffer_bytes:? = bytes, buffer_rows = rows, spill_unit_size:?, batch_rows, batch_num_merge = num_merge; "determine sort spill params");
         SortSpillParams {
             batch_rows,

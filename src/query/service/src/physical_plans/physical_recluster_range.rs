@@ -36,6 +36,7 @@ use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_row_nums_to_read;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::EmptySource;
+use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::OrderedBlockCompactBuilder;
 use databend_common_pipeline_transforms::TransformCompactBlock;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
@@ -108,10 +109,13 @@ pub(crate) fn build_bucket_to_partition(
         return striped_channels;
     }
 
-    // More buckets than physical channels: coarsen contiguous buckets onto the
-    // same channel so each channel still owns a contiguous key range.
+    // More buckets than physical channels: interleave finer buckets round-robin
+    // across node-striped channels so wide-row and key-density skew average out
+    // across all nodes and threads. `ReclusterRangeSink` flushes compacted output
+    // blocks at bucket boundaries so interleaved streams still emit strictly
+    // non-overlapping blocks.
     (0..num_buckets)
-        .map(|b| striped_channels[(b * total_partitions) / num_buckets])
+        .map(|b| striped_channels[b % total_partitions])
         .collect()
 }
 
@@ -362,9 +366,9 @@ impl IPhysicalPlan for ReclusterRangeSource {
 
         let settings = builder.ctx.get_settings();
         let max_threads = settings.get_max_threads()? as usize;
-        // Keep read prefetch bounded to one block per worker stream so wide-row
-        // source buffers do not compete with concurrent local sort memory.
-        let max_io_requests = max_threads.max(1);
+        // Keep enough S3 GETs in flight to hide object-storage latency while
+        // keeping read-ahead memory bounded for wide-row tables.
+        let max_io_requests = (max_threads * 2).clamp(8, 16);
 
         builder.ctx.set_partitions(self.source.parts.clone())?;
         table.read_data_with_parallelism(
@@ -406,6 +410,123 @@ impl IPhysicalPlan for ReclusterRangeSource {
     }
 }
 
+/// Wraps `OrderedBlockCompactBuilder` to flush output blocks at range-bucket
+/// boundaries when multiple interleaved buckets share a single sort channel.
+///
+/// Fast path encodes only the first and last row of each sorted input block
+/// (~200 ns); only blocks straddling a bucket boundary are split via binary
+/// search on the encoded sort key.
+struct RangeBucketCompactBuilder {
+    inner: OrderedBlockCompactBuilder,
+    converter: VariableRowConverter,
+    split_keys: Arc<[Vec<u8>]>,
+    current_bucket: Option<usize>,
+}
+
+impl RangeBucketCompactBuilder {
+    fn new(
+        inner: OrderedBlockCompactBuilder,
+        converter: VariableRowConverter,
+        split_keys: Arc<[Vec<u8>]>,
+    ) -> Self {
+        Self {
+            inner,
+            converter,
+            split_keys,
+            current_bucket: None,
+        }
+    }
+
+    #[inline]
+    fn bucket_of(&self, key: &[u8]) -> usize {
+        self.split_keys
+            .partition_point(|bound| bound.as_slice() <= key)
+    }
+
+    fn push_single_bucket(
+        &mut self,
+        bucket: usize,
+        block: DataBlock,
+        out: &mut Vec<DataBlock>,
+    ) -> Result<()> {
+        if self.current_bucket.is_some_and(|prev| prev != bucket)
+            && let Some(flushed) = self.inner.flush_current()
+        {
+            out.push(flushed);
+        }
+        self.current_bucket = Some(bucket);
+        out.extend(self.inner.transform(block)?);
+        Ok(())
+    }
+}
+
+impl AccumulatingTransform for RangeBucketCompactBuilder {
+    const NAME: &'static str = "RangeBucketCompactBuilder";
+
+    fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
+        let n = data.num_rows();
+        if n == 0 || self.split_keys.is_empty() {
+            return self.inner.transform(data);
+        }
+
+        let first_rows = self.converter.convert(&data.slice(0..1))?;
+        let first_bucket = self.bucket_of(first_rows.row(0));
+        let last_bucket = if n == 1 {
+            first_bucket
+        } else {
+            let last_rows = self.converter.convert(&data.slice(n - 1..n))?;
+            self.bucket_of(last_rows.row(0))
+        };
+
+        let mut out = Vec::new();
+        if first_bucket == last_bucket {
+            self.push_single_bucket(first_bucket, data, &mut out)?;
+            return Ok(out);
+        }
+
+        // Rare boundary-crossing block: encode once and split along each crossed split key.
+        let encoded = self.converter.convert(&data)?;
+        let mut start = 0usize;
+        let mut cur_bucket = first_bucket;
+        while start < n {
+            if cur_bucket >= last_bucket || cur_bucket >= self.split_keys.len() {
+                let tail = if start == 0 {
+                    data.clone()
+                } else {
+                    data.slice(start..n)
+                };
+                self.push_single_bucket(cur_bucket, tail, &mut out)?;
+                break;
+            }
+            let bound = self.split_keys[cur_bucket].as_slice();
+            let mut lo = start;
+            let mut hi = n;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if encoded.row(mid) < bound {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let split_pos = lo;
+            debug_assert!(split_pos > start && split_pos < n);
+            self.push_single_bucket(cur_bucket, data.slice(start..split_pos), &mut out)?;
+            if let Some(flushed) = self.inner.flush_current() {
+                out.push(flushed);
+            }
+            start = split_pos;
+            cur_bucket = self.bucket_of(encoded.row(start));
+            self.current_bucket = Some(cur_bucket);
+        }
+        Ok(out)
+    }
+
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        self.inner.on_finish(output)
+    }
+}
+
 /// Sink fragment of a distributed range-partitioned recluster wave.
 ///
 /// Receives `T` independent range-partitioned streams from `ExchangeSource`,
@@ -421,6 +542,8 @@ pub struct ReclusterRangeSink {
     pub total_rows: usize,
     pub total_bytes: usize,
     pub total_compressed: usize,
+    #[serde(default)]
+    pub split_keys: Vec<Vec<u8>>,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
 }
 
@@ -462,6 +585,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             total_rows: self.total_rows,
             total_bytes: self.total_bytes,
             total_compressed: self.total_compressed,
+            split_keys: self.split_keys.clone(),
             virtual_column_layout: self.virtual_column_layout.clone(),
         })
     }
@@ -490,26 +614,44 @@ impl IPhysicalPlan for ReclusterRangeSink {
             block_thresholds.recluster_output_thresholds(rows_per_block, bytes_per_block);
 
         let sort_schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields.clone());
-        let sort_descs = cluster_stats_gen.sort_descs();
+        let sort_descs: Arc<[SortColumnDescription]> = cluster_stats_gen.sort_descs().into();
         let max_threads = builder.ctx.get_settings().get_max_threads()? as usize;
         SortPipelineBuilder::create(
             builder.ctx.clone(),
-            sort_schema,
-            sort_descs.into(),
+            sort_schema.clone(),
+            sort_descs.clone(),
             None,
             builder.ctx.get_settings().get_enable_fixed_rows_sort()?,
         )?
         .with_block_size_hit(rows_per_block)
         .with_max_threads(max_threads)
+        .with_local_disk_spill(true)
         .build_local_full_sort_pipeline(&mut builder.main_pipeline, false)?;
 
         let extra_key_num = cluster_stats_gen.extra_key_num;
-        builder.main_pipeline.add_accumulating_transformer(move || {
-            OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num)
-        });
+        if self.split_keys.is_empty() {
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num)
+            });
+        } else {
+            let key_desc = SortKeyDescription::new(sort_descs, sort_schema, false)?;
+            let split_keys: Arc<[Vec<u8>]> = Arc::from(self.split_keys.clone());
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                let converter = VariableRowConverter::new(key_desc.clone())
+                    .expect("cluster key VariableRowConverter already validated");
+                RangeBucketCompactBuilder::new(
+                    OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num),
+                    converter,
+                    split_keys.clone(),
+                )
+            });
+        }
         builder
             .main_pipeline
             .add_block_meta_transformer(|| TransformCompactBlock);
+        // Decouple block serialization/upload workers from individual sort
+        // streams so idle cores steal remaining output blocks from slower buckets.
+        builder.main_pipeline.resize(max_threads.max(1), true)?;
 
         let virtual_column_layout = self.virtual_column_layout.clone();
         let query_ctx = builder.ctx.clone();
@@ -536,7 +678,8 @@ impl IPhysicalPlan for ReclusterRangeSink {
                         MutationKind::Recluster,
                         table_meta_timestamps,
                     )?,
-                };
+                }
+                .with_max_in_flight_uploads(4);
                 proc.into_processor()
             },
         )?;
@@ -549,6 +692,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
 mod tests {
     use databend_common_expression::DataField;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::AccessType;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
@@ -570,10 +714,65 @@ mod tests {
         assert_eq!(build_bucket_to_partition(&[2, 8], 6), vec![
             0, 2, 1, 3, 4, 5
         ]);
-        // More buckets than total partitions -> adjacent buckets share a channel.
+        // More buckets than total partitions -> interleaved round-robin across channels.
         assert_eq!(build_bucket_to_partition(&[2, 2], 8), vec![
-            0, 0, 2, 2, 1, 1, 3, 3
+            0, 2, 1, 3, 0, 2, 1, 3
         ]);
+    }
+
+    #[test]
+    fn test_range_bucket_compact_builder_flushes_interleaved_boundaries() {
+        use databend_common_expression::BlockMetaInfoDowncast;
+        use databend_common_expression::BlockThresholds;
+        use databend_common_pipeline_transforms::BlockCompactMeta;
+
+        let schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int64),
+        )]);
+        let sort_descs: Arc<[SortColumnDescription]> = vec![SortColumnDescription {
+            offset: 0,
+            asc: true,
+            nulls_first: false,
+        }]
+        .into();
+        let key_desc = SortKeyDescription::new(sort_descs, schema, false).unwrap();
+        let converter = VariableRowConverter::new(key_desc).unwrap();
+        let split_block =
+            DataBlock::new_from_columns(vec![Int64Type::from_data(vec![10i64, 20, 30])]);
+        let enc_splits = converter.convert(&split_block).unwrap();
+        let splits: Arc<[Vec<u8>]> = (0..enc_splits.len())
+            .map(|i| enc_splits.row(i).to_vec())
+            .collect::<Vec<_>>()
+            .into();
+
+        // Interleaved channel receives buckets 0 (<10) and 2 ([20..30)).
+        let thresholds = BlockThresholds::new(1000, 1 << 20, 1 << 20, 1);
+        let mut builder = RangeBucketCompactBuilder::new(
+            OrderedBlockCompactBuilder::new(thresholds, 0),
+            converter,
+            splits,
+        );
+
+        let block =
+            DataBlock::new_from_columns(vec![Int64Type::from_data(vec![1i64, 5, 9, 21, 25, 29])]);
+        let mut emitted = builder.transform(block).unwrap();
+        emitted.extend(builder.on_finish(true).unwrap());
+
+        let mut ranges = Vec::new();
+        for mut b in emitted {
+            let meta = BlockCompactMeta::downcast_from(b.take_meta().unwrap()).unwrap();
+            let blocks = match meta {
+                BlockCompactMeta::NoChange(bs)
+                | BlockCompactMeta::Concat(bs)
+                | BlockCompactMeta::Split { blocks: bs, .. } => bs,
+            };
+            let merged = DataBlock::concat(&blocks).unwrap();
+            let col = Int64Type::try_downcast_column(&merged.get_by_offset(0).to_column()).unwrap();
+            ranges.push((*col.first().unwrap(), *col.last().unwrap()));
+        }
+        // Must split [1..9] and [21..29] into separate output blocks so bucket 1 ([10..20)) never overlaps.
+        assert_eq!(ranges, vec![(1, 9), (21, 29)]);
     }
 
     #[test]

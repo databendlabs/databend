@@ -15,9 +15,11 @@
 use std::any::Any;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -94,11 +96,21 @@ enum PartialUpdateOutput {
     },
 }
 
+struct PendingUpload {
+    handle: tokio::task::JoinHandle<Result<ExtendedBlockMeta>>,
+    index: Option<BlockMetaIndex>,
+    merge_hll: bool,
+    logical_change: (u64, u64),
+}
+
 pub struct TransformSerializeBlock {
     state: State,
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     output_data: Option<DataBlock>,
+    deferred_control_output: Option<DataBlock>,
+    in_flight_uploads: VecDeque<PendingUpload>,
+    max_in_flight_uploads: usize,
 
     block_builder: BlockBuilder,
     dal: Operator,
@@ -352,6 +364,9 @@ impl TransformSerializeBlock {
             input,
             output,
             output_data: None,
+            deferred_control_output: None,
+            in_flight_uploads: VecDeque::new(),
+            max_in_flight_uploads: 1,
             block_builder,
             dal: table.get_operator(),
             table_id: if with_tid { Some(table.get_id()) } else { None },
@@ -363,6 +378,115 @@ impl TransformSerializeBlock {
             pending_merge_hll: false,
             pending_logical_change: (0, 0),
         })
+    }
+
+    /// Pipeline up to `limit` background S3 uploads per processor so CPU block
+    /// serialization overlaps with object-storage PUT latency.
+    pub fn with_max_in_flight_uploads(mut self, limit: usize) -> Self {
+        self.max_in_flight_uploads = limit.max(1);
+        self
+    }
+
+    fn finalize_uploaded_block(
+        &mut self,
+        extended_block_meta: ExtendedBlockMeta,
+        index: Option<BlockMetaIndex>,
+        merge_hll: bool,
+        (logical_updated_rows, logical_deleted_rows): (u64, u64),
+    ) -> Result<DataBlock> {
+        let bytes =
+            if let Some(draft_virtual_block_meta) = &extended_block_meta.draft_virtual_block_meta {
+                (extended_block_meta.block_meta.block_size
+                    + draft_virtual_block_meta
+                        .virtual_columns
+                        .as_ref()
+                        .map(|meta| meta.virtual_column_size)
+                        .unwrap_or_default()) as usize
+            } else {
+                extended_block_meta.block_meta.block_size as usize
+            };
+        let progress_values = ProgressValues {
+            rows: extended_block_meta.block_meta.row_count as usize,
+            bytes,
+        };
+        self.block_builder
+            .ctx
+            .get_write_progress()
+            .incr(&progress_values);
+
+        if let Some(rows) = self.recluster_index_rows.take() {
+            metrics_inc_recluster_write_block_nums();
+            self.recluster_merged_names.clear();
+            return Ok(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
+                meta: extended_block_meta,
+                output_row: self.recluster_output_row,
+                rows,
+            })));
+        }
+
+        let mutation_log_data_block =
+            if matches!(self.partial_update, Some(PartialUpdateOutput::ColumnGroup)) {
+                let index = index.ok_or_else(|| {
+                    ErrorCode::Internal("a column group file must replace a block")
+                })?;
+                Self::mutation_logs(
+                    MutationLogEntry::AppendColumnGroup {
+                        index,
+                        column_group: Box::new(rewritten_column_group(extended_block_meta)),
+                    },
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                )
+            } else if let Some(index) = index {
+                // we are replacing the block represented by the `index`
+                Self::mutation_logs(
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(extended_block_meta),
+                    },
+                    logical_updated_rows,
+                    logical_deleted_rows,
+                )
+            } else {
+                // appending new data block
+                if matches!(self.kind, MutationKind::Insert) && self.table_id.is_none() {
+                    self.block_builder
+                        .ctx
+                        .mutation_state()
+                        .add_mutation_status(MutationStatus {
+                            insert_rows: extended_block_meta.block_meta.row_count,
+                            update_rows: 0,
+                            deleted_rows: 0,
+                        });
+                }
+
+                if matches!(self.kind, MutationKind::Insert) {
+                    DataBlock::empty_with_meta(Box::new(extended_block_meta))
+                } else {
+                    if matches!(self.kind, MutationKind::Recluster) {
+                        metrics_inc_recluster_write_block_nums();
+                    }
+                    Self::mutation_logs(
+                        MutationLogEntry::AppendBlock {
+                            block_meta: Arc::new(extended_block_meta),
+                            merge_hll,
+                        },
+                        logical_updated_rows,
+                        logical_deleted_rows,
+                    )
+                }
+            };
+        Ok(mutation_log_data_block)
+    }
+
+    fn emit_control_output(&mut self, data_block: DataBlock) -> Event {
+        if self.in_flight_uploads.is_empty() {
+            self.output.push_data(Ok(data_block));
+            Event::NeedConsume
+        } else {
+            self.deferred_control_output = Some(data_block);
+            Event::Async
+        }
     }
 
     pub fn into_processor(self) -> Result<ProcessorPtr> {
@@ -414,6 +538,10 @@ impl Processor for TransformSerializeBlock {
         }
 
         if self.output.is_finished() {
+            for pending in self.in_flight_uploads.drain(..) {
+                pending.handle.abort();
+            }
+            self.input.finish();
             return Ok(Event::Finished);
         }
 
@@ -426,7 +554,31 @@ impl Processor for TransformSerializeBlock {
             return Ok(Event::NeedConsume);
         }
 
+        if self.deferred_control_output.is_some() {
+            if !self.in_flight_uploads.is_empty() {
+                return Ok(Event::Async);
+            }
+            let data_block = self.deferred_control_output.take().unwrap();
+            self.output.push_data(Ok(data_block));
+            return Ok(Event::NeedConsume);
+        }
+
+        if self
+            .in_flight_uploads
+            .front()
+            .is_some_and(|pending| pending.handle.is_finished())
+        {
+            return Ok(Event::Async);
+        }
+
+        if self.in_flight_uploads.len() >= self.max_in_flight_uploads {
+            return Ok(Event::Async);
+        }
+
         if self.input.is_finished() {
+            if !self.in_flight_uploads.is_empty() {
+                return Ok(Event::Async);
+            }
             self.output.finish();
             return Ok(Event::Finished);
         }
@@ -468,8 +620,7 @@ impl Processor for TransformSerializeBlock {
                         0,
                         logical_deleted_rows,
                     );
-                    self.output.push_data(Ok(data_block));
-                    Ok(Event::NeedConsume)
+                    Ok(self.emit_control_output(data_block))
                 }
                 SerializeDataMeta::SerializeBlock(serialize_block) => {
                     if input_data.is_empty() {
@@ -481,8 +632,7 @@ impl Processor for TransformSerializeBlock {
                             serialize_block.logical_updated_rows,
                             serialize_block.logical_deleted_rows,
                         );
-                        self.output.push_data(Ok(data_block));
-                        Ok(Event::NeedConsume)
+                        Ok(self.emit_control_output(data_block))
                     } else {
                         // replace the old block
                         self.pending_logical_change = (
@@ -517,15 +667,13 @@ impl Processor for TransformSerializeBlock {
                         0,
                         0,
                     );
-                    self.output.push_data(Ok(data_block));
-                    Ok(Event::NeedConsume)
+                    Ok(self.emit_control_output(data_block))
                 }
             }
         } else if input_data.is_empty() {
             // do nothing
             let data_block = Self::mutation_logs(MutationLogEntry::DoNothing, 0, 0);
-            self.output.push_data(Ok(data_block));
-            Ok(Event::NeedConsume)
+            Ok(self.emit_control_output(data_block))
         } else {
             self.state = State::NeedSerialize {
                 block: input_data,
@@ -579,11 +727,28 @@ impl Processor for TransformSerializeBlock {
                 };
                 let serialized = block_builder.build(block, gen_stats)?;
 
-                self.state = State::Serialized {
-                    serialized,
-                    group,
-                    index,
-                };
+                if self.max_in_flight_uploads > 1
+                    && group.is_none()
+                    && self.recluster_index_rows.is_none()
+                {
+                    let dal = self.dal.clone();
+                    let merge_hll = std::mem::take(&mut self.pending_merge_hll);
+                    let logical_change = std::mem::take(&mut self.pending_logical_change);
+                    let handle = GlobalIORuntime::instance()
+                        .spawn(async move { BlockWriter::write_down(&dal, serialized).await });
+                    self.in_flight_uploads.push_back(PendingUpload {
+                        handle,
+                        index,
+                        merge_hll,
+                        logical_change,
+                    });
+                } else {
+                    self.state = State::Serialized {
+                        serialized,
+                        group,
+                        index,
+                    };
+                }
             }
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }
@@ -599,8 +764,7 @@ impl Processor for TransformSerializeBlock {
                 index,
             } => {
                 let merge_hll = std::mem::take(&mut self.pending_merge_hll);
-                let (logical_updated_rows, logical_deleted_rows) =
-                    std::mem::take(&mut self.pending_logical_change);
+                let logical_change = std::mem::take(&mut self.pending_logical_change);
                 let extended_block_meta = match group {
                     Some(group) => {
                         let (mut whole_block, group) = futures::try_join!(
@@ -614,97 +778,41 @@ impl Processor for TransformSerializeBlock {
                     }
                     None => BlockWriter::write_down(&self.dal, serialized).await?,
                 };
-
-                let bytes = if let Some(draft_virtual_block_meta) =
-                    &extended_block_meta.draft_virtual_block_meta
-                {
-                    (extended_block_meta.block_meta.block_size
-                        + draft_virtual_block_meta
-                            .virtual_columns
-                            .as_ref()
-                            .map(|meta| meta.virtual_column_size)
-                            .unwrap_or_default()) as usize
-                } else {
-                    extended_block_meta.block_meta.block_size as usize
-                };
-                let progress_values = ProgressValues {
-                    rows: extended_block_meta.block_meta.row_count as usize,
-                    bytes,
-                };
-                self.block_builder
-                    .ctx
-                    .get_write_progress()
-                    .incr(&progress_values);
-
-                if let Some(rows) = self.recluster_index_rows.take() {
-                    metrics_inc_recluster_write_block_nums();
-                    self.output_data =
-                        Some(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
-                            meta: extended_block_meta,
-                            output_row: self.recluster_output_row,
-                            rows,
-                        })));
-                    self.recluster_merged_names.clear();
-                    return Ok(());
-                }
-                let mutation_log_data_block =
-                    if matches!(self.partial_update, Some(PartialUpdateOutput::ColumnGroup)) {
-                        let index = index.ok_or_else(|| {
-                            ErrorCode::Internal("a column group file must replace a block")
-                        })?;
-                        Self::mutation_logs(
-                            MutationLogEntry::AppendColumnGroup {
-                                index,
-                                column_group: Box::new(rewritten_column_group(extended_block_meta)),
-                            },
-                            logical_updated_rows,
-                            logical_deleted_rows,
-                        )
-                    } else if let Some(index) = index {
-                        // we are replacing the block represented by the `index`
-                        Self::mutation_logs(
-                            MutationLogEntry::ReplacedBlock {
-                                index,
-                                block_meta: Arc::new(extended_block_meta),
-                            },
-                            logical_updated_rows,
-                            logical_deleted_rows,
-                        )
-                    } else {
-                        // appending new data block
-                        if matches!(self.kind, MutationKind::Insert) {
-                            if self.table_id.is_none() {
-                                self.block_builder.ctx.mutation_state().add_mutation_status(
-                                    MutationStatus {
-                                        insert_rows: extended_block_meta.block_meta.row_count,
-                                        update_rows: 0,
-                                        deleted_rows: 0,
-                                    },
-                                );
-                            }
-                        }
-
-                        if matches!(self.kind, MutationKind::Insert) {
-                            DataBlock::empty_with_meta(Box::new(extended_block_meta))
-                        } else {
-                            if matches!(self.kind, MutationKind::Recluster) {
-                                metrics_inc_recluster_write_block_nums();
-                            }
-                            Self::mutation_logs(
-                                MutationLogEntry::AppendBlock {
-                                    block_meta: Arc::new(extended_block_meta),
-                                    merge_hll,
-                                },
-                                logical_updated_rows,
-                                logical_deleted_rows,
-                            )
-                        }
-                    };
-                self.output_data = Some(mutation_log_data_block);
+                let data_block = self.finalize_uploaded_block(
+                    extended_block_meta,
+                    index,
+                    merge_hll,
+                    logical_change,
+                )?;
+                self.output_data = Some(data_block);
+            }
+            State::Consume => {
+                let pending = self
+                    .in_flight_uploads
+                    .pop_front()
+                    .ok_or_else(|| ErrorCode::Internal("It's a bug."))?;
+                let extended_block_meta = pending.handle.await.map_err(|err| {
+                    ErrorCode::Internal(format!("Block upload task cancelled: {err}"))
+                })??;
+                let data_block = self.finalize_uploaded_block(
+                    extended_block_meta,
+                    pending.index,
+                    pending.merge_hll,
+                    pending.logical_change,
+                )?;
+                self.output_data = Some(data_block);
             }
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }
         Ok(())
+    }
+}
+
+impl Drop for TransformSerializeBlock {
+    fn drop(&mut self) {
+        for pending in self.in_flight_uploads.drain(..) {
+            pending.handle.abort();
+        }
     }
 }
 

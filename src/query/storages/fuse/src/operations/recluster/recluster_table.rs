@@ -345,6 +345,7 @@ impl FuseTable {
                 mutator.properties.cluster_key_info.cluster_key_id(),
             );
             carry.scan_cursor = 0;
+            carry.range_exhausted_cursor = None;
             carry.pending.clear();
         }
         carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
@@ -688,6 +689,7 @@ impl FuseTable {
             // Step 5: stable range, advance to the next scan range.
             carry.pending.clear();
             carry.scan_cursor = scan_end;
+            carry.range_exhausted_cursor = None;
             debug!(
                 "recluster: candidate stable range advanced next_scan_start={} number_segments={}",
                 scan_end, number_segments,
