@@ -419,6 +419,13 @@ impl Planner {
         // Step 4: Optimize logical inputs, then select and finalize query implementations.
         // Single-statement EXECUTE IMMEDIATE can apply inner settings during binding.
         let settings = self.ctx.get_settings();
+        // Logged once per statement here rather than in `is_optimizer_disabled`, which runs for
+        // every rule on every plan node.
+        if let Ok(skip_list) = settings.get_optimizer_skip_list()
+            && !skip_list.is_empty()
+        {
+            log::warn!("Skipping optimizer components found in optimizer_skip_list: {skip_list}");
+        }
         let func_ctx = self.ctx.get_function_context()?;
         let opt_ctx = OptimizerContext::new(self.ctx.clone(), metadata.clone(), func_ctx)
             .with_settings(&settings)?
