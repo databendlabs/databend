@@ -38,8 +38,10 @@ on another node, before a restart, or not at all. It runs the statement again
 only if running it twice is harmless. The handler decides before it starts the
 query and answers no when in doubt, so a refused retry gets `1136` as the
 response to its POST, whatever its `wait_time_secs`. A failure to restore the
-session, to parse the statement or to resolve a name it reads is answered with
-`1136` too: it says nothing about the original. So is a retry whose sticky node
+session or to resolve a name it reads is answered with `1136` too: it says
+nothing about the original. A statement that does not parse is started as
+usual and fails with its syntax error, because parsing depends only on the
+request, so the original did not run either. So is a retry whose sticky node
 is no longer in the cluster, where a first send gets `SessionNodeLost`; its
 attempt and query ID are validated as on a live node first.
 

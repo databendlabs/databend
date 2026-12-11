@@ -100,7 +100,8 @@ impl ReplayRefusal {
 }
 
 /// `Ok` if `sql` may run again although an earlier submission of it may have
-/// run. Every failure, including one to resolve a name, means it may not.
+/// run. Every failure after parsing, including one to resolve a name, means
+/// it may not.
 pub(crate) async fn check_replay_safe(
     ctx: &Arc<QueryContext>,
     sql: &str,
@@ -113,11 +114,15 @@ pub(crate) async fn check_replay_safe(
     }
     // Parse as the planner will, so the check sees the statement that runs.
     let planner = Planner::new(ctx.clone());
-    let extras = match params {
+    let parsed = match params {
         Some(params) => planner.parse_sql_with_params(sql, params),
         None => planner.parse_sql(sql),
-    }
-    .map_err(|err| ReplayRefusal::error(&err))?;
+    };
+    // Parsing depends only on this request, so the original did not parse
+    // either and never ran. Starting it returns the parse error.
+    let Ok(extras) = parsed else {
+        return Ok(());
+    };
     let Statement::Query(query) = extras.statement else {
         return Err(ReplayRefusal::Statement("it is not a query".to_string()));
     };
@@ -569,20 +574,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_plan_check_without_syntax_check() -> anyhow::Result<()> {
         let fixture = TestFixture::setup().await?;
-        for sql in [
-            "CREATE TABLE replay_plan_t (a INT)",
-            "CREATE VIEW replay_plan_v AS SELECT number FROM numbers(1)",
-            "CREATE SEQUENCE replay_plan_seq",
-        ] {
-            fixture.execute_command(sql).await?;
-        }
         for (sql, allowed) in [
-            ("SELECT COUNT(*) FROM replay_plan_t", true),
+            ("SELECT 1", true),
             ("SELECT * FROM system.one", true),
             ("SELECT * FROM numbers(1)", false),
-            ("SELECT * FROM replay_plan_v", false),
-            ("SELECT nextval(replay_plan_seq)", false),
-            ("INSERT INTO replay_plan_t VALUES (1)", false),
+            ("SELECT sleep(0.01)", false),
+            ("EXPLAIN SELECT 1", false),
         ] {
             let ctx = fixture.new_query_ctx().await?;
             let (plan, _) = Planner::new(ctx.clone()).plan_sql(sql).await?;

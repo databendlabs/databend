@@ -28,6 +28,8 @@ use databend_common_base::base::get_free_tcp_port;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_ID;
+use databend_common_base::headers::HEADER_SESSION_ID;
+use databend_common_base::headers::HEADER_STICKY;
 use databend_common_base::headers::HEADER_VERSION;
 use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
@@ -3285,6 +3287,15 @@ async fn test_query_attempt_recovery_does_not_execute_sql_again() -> anyhow::Res
         assert_eq!(replayed.data, vec![vec![Some("2".to_string())]], "{sql}");
     }
 
+    // One that does not parse never ran, and gets its syntax error.
+    let response = post("attempt-syntax-error", "1", "SELEC 1").await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let failed: TestQueryResponse = response.into_body().into_json().await?;
+    assert_eq!(
+        failed.error.map(|err| err.code),
+        Some(ErrorCode::SYNTAX_EXCEPTION)
+    );
+
     // Anything else is refused before planning. What is found in stored
     // definitions or the catalog is not shown, as privileges are not checked yet.
     const HIDDEN: &str = "the statement cannot be shown to be replay safe";
@@ -3392,6 +3403,109 @@ async fn test_query_attempt_retry_during_slow_initial_page() -> anyhow::Result<(
     assert!(retry.error.is_none(), "{retry:?}");
     assert_eq!(retry.data.len(), 1, "{retry:?}");
     assert!(retry.session.is_some(), "{retry:?}");
+    Ok(())
+}
+
+async fn run_in_session(
+    sql: &str,
+    session: &Option<HttpSessionConf>,
+) -> anyhow::Result<TestQueryResponse> {
+    let response = TestHttpQueryRequest::new(serde_json::json!({"sql": sql, "session": session}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert!(response.error.is_none(), "{sql}: {response:?}");
+    Ok(response)
+}
+
+/// Refusals made before the session is restored must leave it as the client
+/// can continue it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_attempt_refusal_keeps_session() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let refused = |response: Response| async move {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert_eq!(
+            body["error"]["code"],
+            ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN,
+            "{body}"
+        );
+        anyhow::Ok(())
+    };
+
+    // In an active transaction, whose earlier statements may not have run.
+    run_in_session("CREATE TABLE query_attempt_txn_t (a INT)", &None).await?;
+    let begin = run_in_session("BEGIN", &None).await?;
+    let insert =
+        run_in_session("INSERT INTO query_attempt_txn_t VALUES (1)", &begin.session).await?;
+    let mut retry = attempt_request("attempt-in-txn", "1", "SELECT 1")?;
+    retry.json["session"] = serde_json::to_value(&insert.session)?;
+    refused(retry.do_request_raw(Method::POST, "/v1/query").await?).await?;
+    let commit = run_in_session("COMMIT", &insert.session).await?;
+    assert_eq!(
+        commit.session.unwrap().txn_state,
+        Some(TxnState::AutoCommit)
+    );
+    let count = run_in_session("SELECT COUNT(*) FROM query_attempt_txn_t", &None).await?;
+    assert_eq!(count.data, vec![vec![Some("1".to_string())]]);
+
+    // In a worksheet session, which restoring without its internal state resets.
+    let worksheet =
+        |sql: &str, session: &serde_json::Value| -> anyhow::Result<TestHttpQueryRequest> {
+            let mut request = TestHttpQueryRequest::new(serde_json::json!({
+                "sql": sql,
+                "pagination": {"wait_time_secs": 5},
+                "session": session,
+            }));
+            request
+                .headers
+                .insert(header::USER_AGENT, "Mozilla/5.0".parse()?);
+            request
+                .headers
+                .insert(HEADER_SESSION_ID, "query-attempt-worksheet".parse()?);
+            Ok(request)
+        };
+    let mut session = serde_json::json!({});
+    for sql in [
+        "CREATE TEMP TABLE query_attempt_tmp (a INT)",
+        "INSERT INTO query_attempt_tmp VALUES (1)",
+    ] {
+        let response = worksheet(sql, &session)?
+            .do_request_raw(Method::POST, "/v1/query")
+            .await?;
+        let body: serde_json::Value = response.into_body().into_json().await?;
+        assert!(body["error"].is_null(), "{sql}: {body}");
+        session = body["session"].clone();
+    }
+    let mut retry = worksheet("SELECT 1", &serde_json::json!({"settings": {}}))?;
+    retry
+        .headers
+        .insert(HEADER_QUERY_ID, "attempt-worksheet".parse()?);
+    retry.headers.insert(HEADER_QUERY_ATTEMPT, "1".parse()?);
+    refused(retry.do_request_raw(Method::POST, "/v1/query").await?).await?;
+    let response = worksheet("SELECT COUNT(*) FROM query_attempt_tmp", &session)?
+        .do_request_raw(Method::POST, "/v1/query")
+        .await?;
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert_eq!(body["data"], serde_json::json!([["1"]]), "{body}");
+
+    // On a lost sticky node, where the original may have run.
+    let mut retry = attempt_request("attempt-lost-sticky-node", "1", "SELECT 1")?;
+    retry
+        .headers
+        .insert(HEADER_STICKY, "query-attempt-lost-node".parse()?);
+    refused(retry.do_request_raw(Method::POST, "/v1/query").await?).await?;
+    // A first send did not run there, and gets the error as before.
+    retry.headers.remove(HEADER_QUERY_ATTEMPT);
+    let response = retry.do_request_raw(Method::POST, "/v1/query").await?;
+    let body: serde_json::Value = response.into_body().into_json().await?;
+    assert_eq!(
+        body["error"]["code"],
+        ErrorCode::SESSION_NODE_LOST,
+        "{body}"
+    );
     Ok(())
 }
 
