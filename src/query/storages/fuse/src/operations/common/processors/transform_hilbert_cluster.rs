@@ -197,9 +197,7 @@ fn prepare_replay_block(
     if let Some(next_row) = next_salt_row {
         let worker = (worker_id as u64) << 48;
         block.add_column(UInt64Type::from_data(
-            (0..block.num_rows())
-                .map(|row| mix64(worker ^ (*next_row + row as u64)))
-                .collect(),
+            (0..block.num_rows()).map(|row| mix64(worker ^ (*next_row + row as u64))),
         ));
         *next_row += block.num_rows() as u64;
     }

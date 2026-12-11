@@ -52,12 +52,12 @@ pub async fn read(table: &paimon::Table) -> Result<DataBlock> {
         .collect::<Result<Vec<_>>>()?;
 
     Ok(DataBlock::new_from_columns(vec![
-        Int64Type::from_data(schemas.iter().map(|v| v.id()).collect()),
+        Int64Type::from_data(schemas.iter().map(|v| v.id())),
         StringType::from_data(fields),
         StringType::from_data(partition_keys),
         StringType::from_data(primary_keys),
         StringType::from_data(options),
-        StringType::from_opt_data(schemas.iter().map(|v| v.comment()).collect()),
+        StringType::from_opt_data(schemas.iter().map(|v| v.comment())),
         TimestampType::from_data(update_times),
     ]))
 }
