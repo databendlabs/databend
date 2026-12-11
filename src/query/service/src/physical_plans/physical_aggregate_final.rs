@@ -153,6 +153,13 @@ impl IPhysicalPlan for AggregateFinal {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        if !self.input.is_distributed_plan()
+            && builder.settings.get_enable_partitioned_count_distinct()?
+            && let Some(count_distinct) = super::CountDistinct::try_create(self)
+        {
+            return count_distinct.build_pipeline(builder);
+        }
+
         let max_block_rows = builder.settings.get_max_block_size()? as usize;
         let max_block_bytes = builder.settings.get_max_block_bytes()? as usize;
 
@@ -441,17 +448,6 @@ impl PhysicalPlanBuilder {
                 })
             }
         };
-
-        if mode == AggregateMode::Final
-            && !result.is_distributed_plan()
-            && self
-                .ctx
-                .get_settings()
-                .get_enable_partitioned_count_distinct()?
-            && let Some(count_distinct) = super::CountDistinct::try_create(&result)
-        {
-            return Ok(count_distinct);
-        }
 
         if mode == AggregateMode::Final
             && let Some(info) = agg.adaptive_topk_count

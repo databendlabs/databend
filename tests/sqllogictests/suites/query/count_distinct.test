@@ -1,7 +1,7 @@
 # COUNT(DISTINCT k) of one integer, Date or Timestamp column on one node, in total or GROUP BY
-# such columns, routes each key and group by their hash to one thread and adds up the counts of
-# the per-thread hash sets, see CountDistinct. Every result here must equal the GROUP BY plan it
-# replaces, run at the end with the setting off.
+# such columns, routes each key and group by their hash to buckets and adds up the counts of the
+# hash sets of the buckets. Every result here must equal the aggregation pipeline it replaces,
+# run at the end with the setting off.
 
 statement ok
 create or replace database count_distinct
@@ -213,6 +213,26 @@ select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
 1 0
 2 0
 NULL 0
+
+# Enough keys for each stream to route them out of its own set, and to drop the repeated keys of
+# its buffers: number % 300001 repeats each key 13 times, never in a row.
+statement ok
+create table big as select (number % 3)::int g, number % 300001 k, number n from numbers(4000000)
+
+query I
+settings (max_threads = 2) select count(distinct n) from big
+----
+4000000
+
+query I
+settings (max_threads = 2) select count(distinct k) from big
+----
+300001
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k) c from big group by g)
+----
+900003 3
 
 statement ok
 set enable_partitioned_count_distinct = 0

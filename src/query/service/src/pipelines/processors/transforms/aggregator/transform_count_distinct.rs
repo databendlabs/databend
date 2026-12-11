@@ -13,18 +13,14 @@
 // limitations under the License.
 
 //! Counts the distinct values of one fixed-size column, in total or per group of fixed-size
-//! group keys, without merging hash tables of keys.
+//! group keys, without merging hash tables of keys, see [`build_count_distinct_pipeline`].
 //!
-//! [`CountDistinctScatter`] maps every key to a 64-bit hash with a bijection, so two keys are
-//! equal exactly when their hashes are, and packs the group keys of the row into a `u64` with
-//! [`GroupLayout`]. It routes each row by a hash of both to one of `partitions` hash sets, so
-//! that each [`CountDistinctBuild`] sees all occurrences of its pairs of group and key and no
-//! other's. Without group keys the sizes of the sets add up to the distinct count in
-//! [`CountDistinctSum`]. With group keys each set counts its pairs per group, and the counts are
-//! routed by group to [`CountDistinctCombine`], which adds them up.
+//! Every key is mapped to a 64-bit hash with a bijection, so two keys are equal exactly when
+//! their hashes are, and the group keys of a row are packed into a `u64` with [`GroupLayout`].
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use databend_common_column::bitmap::Bitmap;
@@ -39,9 +35,17 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_pipeline::core::Pipe;
+use databend_common_pipeline::core::PipeItem;
+use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
+use databend_common_pipeline_transforms::AccumulatingTransformer;
+use parking_lot::Mutex;
 
 use crate::servers::flight::v1::exchange::ExchangeShuffleMeta;
+use crate::servers::flight::v1::exchange::ExchangeShuffleTransform;
 
 /// The bits of a key of this type, mapped one to one to the low bits of a `u64` by
 /// [`read_bits`]: integers, Date and Timestamp, also inside `Nullable`. `None` for other types.
@@ -269,14 +273,25 @@ impl TableKey for u64 {
     }
 }
 
-/// A group packed by [`GroupLayout`] and the hash of a key, a key of the hash set of pairs.
-trait PairKey: TableKey {
-    /// Whether a group packed in this many bits fits.
-    fn fits(group_bits: u32) -> bool;
-
+/// A routed key: the hash of a key, or with group keys, a pair of a group packed by
+/// [`GroupLayout`] and the hash of a key. Its `slot_hash` is `pair_hash(group, key_hash)`, with
+/// a group of 0 without group keys, as the hash of 0 is 0.
+trait RouteKey: TableKey + Send + 'static {
     fn new(group: u64, key_hash: u64) -> Self;
 
     fn group(&self) -> u64;
+}
+
+impl RouteKey for u64 {
+    #[inline(always)]
+    fn new(_group: u64, key_hash: u64) -> Self {
+        key_hash
+    }
+
+    #[inline(always)]
+    fn group(&self) -> u64 {
+        0
+    }
 }
 
 /// A pair of a group packed in at most 32 bits, in 12 bytes.
@@ -299,11 +314,7 @@ impl TableKey for Pair32 {
     }
 }
 
-impl PairKey for Pair32 {
-    fn fits(group_bits: u32) -> bool {
-        group_bits <= 32
-    }
-
+impl RouteKey for Pair32 {
     #[inline(always)]
     fn new(group: u64, key_hash: u64) -> Self {
         Pair32 {
@@ -337,11 +348,7 @@ impl TableKey for Pair64 {
     }
 }
 
-impl PairKey for Pair64 {
-    fn fits(group_bits: u32) -> bool {
-        group_bits <= 64
-    }
-
+impl RouteKey for Pair64 {
     #[inline(always)]
     fn new(group: u64, key_hash: u64) -> Self {
         Pair64 { group, key_hash }
@@ -399,6 +406,18 @@ impl<K: TableKey, V: Copy + Default> HashTable<K, V> {
 
     fn len(&self) -> usize {
         self.len + self.empty.is_some() as usize
+    }
+
+    /// Empties the table, to `slots` slots unless it has between them and four times as many.
+    fn reset(&mut self, slots: usize) {
+        let slots = slots.clamp(16, Self::MAX_SLOTS);
+        if self.slots.len() < slots || self.slots.len() > slots * 4 {
+            self.slots = vec![(K::EMPTY, V::default()); slots];
+        } else {
+            self.slots.fill((K::EMPTY, V::default()));
+        }
+        self.len = 0;
+        self.empty = None;
     }
 
     /// The value of `key`, inserted with the default value if absent.
@@ -499,148 +518,437 @@ impl<K: TableKey> HashTable<K, ()> {
     }
 }
 
-/// Routes the rows of each block by their key, and group keys if any, to one block per
-/// partition, for `ExchangeShuffleTransform` to deliver block `i` to the hash set of partition
-/// `i`. A block holds the hashes of the keys, after the packed groups if grouped.
-pub struct CountDistinctScatter {
-    key: usize,
-    /// The offsets of the group keys, packed by `layout`.
-    groups: Vec<usize>,
-    layout: GroupLayout,
-    partitions: usize,
-    /// Set when NULL counts as one distinct value; it becomes true once a NULL key is read.
-    /// Otherwise rows of a NULL key are skipped.
-    null_seen: Option<Arc<AtomicBool>>,
-    key_hashes: Vec<u64>,
-    packed_groups: Vec<u64>,
-    /// The groups of rows of a NULL key.
-    null_groups: Vec<u64>,
-    bits: Vec<u64>,
-    routes: Vec<u32>,
+/// The buckets a stream routes its keys to, at least: the build of a bucket then takes several
+/// small buffers from each stream, rather than one large one, and the buckets balance the threads.
+const BUCKETS_PER_STREAM: usize = 16;
+/// The bucket bits are within these bounds.
+const MIN_BUCKET_BITS: u32 = 8;
+const MAX_BUCKET_BITS: u32 = 12;
+/// The bytes a bucket set takes at most, if the estimated keys allow: half of a common L2 cache,
+/// so that the build of a bucket inserts without cache misses.
+const BUCKET_SET_BYTES: usize = 512 << 10;
+/// The bytes a buffer of a stream holds at least, if the estimated keys allow: with many streams,
+/// many tiny buffers would scatter the reads of a build.
+const MIN_BUFFER_BYTES: usize = 8 << 10;
+/// The bytes of the set a stream inserts its keys into before it routes them. Low cardinality
+/// inputs never leave it.
+const LOCAL_SET_BYTES: usize = 1 << 20;
+/// The keys a stream buffers before it removes the repeated ones from its buffers, and the
+/// factor of the keys left after which it does so again.
+const INITIAL_BUFFER_BUDGET: usize = 1 << 20;
+const BUFFER_BUDGET_FACTOR: usize = 8;
+/// The recent keys a stream remembers to skip their repetitions, a power of two.
+const RECENT_KEYS: usize = 64;
+
+/// The bucket bits for `streams` streams and the estimated keys: enough buckets for each set to
+/// fit in `BUCKET_SET_BYTES`, but not so many that a buffer of a stream holds less than
+/// `MIN_BUFFER_BYTES`.
+fn bucket_bits(streams: usize, estimated_keys: f64, key_bytes: usize) -> u32 {
+    let bits_up = |n: usize| usize::BITS - n.max(1).saturating_sub(1).leading_zeros();
+    let bits_down = |n: usize| match n {
+        0 => 0,
+        n => usize::BITS - 1 - n.leading_zeros(),
+    };
+    let keys = estimated_keys.clamp(0.0, (1u64 << 48) as f64) as usize;
+    let for_cache = keys * 2 * key_bytes / BUCKET_SET_BYTES;
+    let for_buffers = keys * key_bytes / (streams.max(1) * MIN_BUFFER_BYTES);
+    let bits =
+        bits_up(streams * BUCKETS_PER_STREAM).max(bits_up(for_cache).min(bits_down(for_buffers)));
+    bits.clamp(MIN_BUCKET_BITS, MAX_BUCKET_BITS)
 }
 
-impl CountDistinctScatter {
-    pub fn create(
-        key: usize,
-        groups: Vec<usize>,
-        layout: GroupLayout,
-        partitions: usize,
-        null_seen: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        CountDistinctScatter {
-            key,
-            groups,
-            layout,
-            partitions,
-            null_seen,
-            key_hashes: vec![],
-            packed_groups: vec![],
-            null_groups: vec![],
-            bits: vec![],
-            routes: vec![],
-        }
+/// The keys routed by all streams, by bucket, which the builds of the buckets read.
+struct RouteState<K: RouteKey> {
+    streams: usize,
+    bucket_bits: u32,
+    /// The keys of bucket `b` from stream `s` at `b * streams + s`, stored once the stream ends.
+    buffers: Vec<Mutex<Vec<K>>>,
+    next_bucket: AtomicUsize,
+    /// Set when NULL counts as one value and a NULL key was read.
+    null_seen: Arc<AtomicBool>,
+    /// The groups of rows of a NULL key: they count 0 if they have no other key.
+    null_groups: Mutex<Vec<u64>>,
+}
+
+impl<K: RouteKey> RouteState<K> {
+    fn buckets(&self) -> usize {
+        1 << self.bucket_bits
+    }
+
+    /// The bucket of a hash, from its high bits. A set places a key by its low 32 bits.
+    #[inline(always)]
+    fn bucket_of(&self, hash: u64) -> usize {
+        (hash >> (64 - self.bucket_bits)) as usize
     }
 }
 
-impl AccumulatingTransform for CountDistinctScatter {
-    const NAME: &'static str = "CountDistinctScatter";
+/// Routes the keys of the blocks of one stream into its buffers by bucket, and stores them in
+/// the [`RouteState`] when the stream ends.
+///
+/// Its keys go to a set of its own first, which holds low cardinality inputs whole. Once the set
+/// outgrows `LOCAL_SET_BYTES`, its keys move to the buffers and the following keys are routed,
+/// but those that repeat a recent key. Once the buffers hold more keys than a budget, each buffer
+/// drops its repeated keys, so that the buffers stay bounded by the distinct keys of the stream.
+struct Route<K: RouteKey> {
+    state: Arc<RouteState<K>>,
+    stream: usize,
+    key: usize,
+    groups: Vec<usize>,
+    layout: GroupLayout,
+    count_null: bool,
+    /// The set of the stream, until it outgrows `LOCAL_SET_BYTES`.
+    local: Option<HashTable<K, ()>>,
+    buffers: Vec<Vec<K>>,
+    buffered: usize,
+    budget: usize,
+    recent: Vec<K>,
+    null_groups: Vec<u64>,
+    key_bits: Vec<u64>,
+    packed_groups: Vec<u64>,
+    bits: Vec<u64>,
+    scratch: HashTable<K, ()>,
+}
+
+impl<K: RouteKey> Route<K> {
+    fn create(
+        state: Arc<RouteState<K>>,
+        stream: usize,
+        key: usize,
+        groups: Vec<usize>,
+        layout: GroupLayout,
+        count_null: bool,
+    ) -> Self {
+        let buckets = state.buckets();
+        Route {
+            state,
+            stream,
+            key,
+            groups,
+            layout,
+            count_null,
+            local: Some(HashTable::with_slots(LOCAL_SET_BYTES / size_of::<K>())),
+            buffers: (0..buckets).map(|_| vec![]).collect(),
+            buffered: 0,
+            budget: INITIAL_BUFFER_BUDGET,
+            recent: vec![K::EMPTY; RECENT_KEYS],
+            null_groups: vec![],
+            key_bits: vec![],
+            packed_groups: vec![],
+            bits: vec![],
+            scratch: HashTable::with_slots(0),
+        }
+    }
+
+    #[inline(always)]
+    fn route(&mut self, key: K, hash: u64) {
+        if let Some(local) = &mut self.local {
+            if (local.len() + 1) * 2 <= local.slots.len() {
+                local.entry(key, hash);
+                return;
+            }
+            self.leave_local_set();
+        }
+        self.buffers[self.state.bucket_of(hash)].push(key);
+        self.buffered += 1;
+        if self.buffered > self.budget {
+            self.drop_repeated_keys();
+        }
+    }
+
+    /// Moves the keys of the set of the stream to its buffers.
+    fn leave_local_set(&mut self) {
+        if let Some(local) = self.local.take() {
+            for (key, _) in local.iter() {
+                self.buffers[self.state.bucket_of(key.slot_hash())].push(key);
+            }
+            self.buffered += local.len();
+        }
+    }
+
+    /// Drops the repeated keys of each buffer. The buckets are disjoint, so the buffers then hold
+    /// the distinct keys of the stream.
+    fn drop_repeated_keys(&mut self) {
+        self.buffered = 0;
+        for buffer in &mut self.buffers {
+            if buffer.len() > 1 {
+                self.scratch.reset(buffer.len() * 2);
+                for key in buffer.iter() {
+                    self.scratch.entry(*key, key.slot_hash());
+                }
+                buffer.clear();
+                buffer.extend(self.scratch.iter().map(|(key, _)| key));
+            }
+            self.buffered += buffer.len();
+        }
+        self.budget = self.budget.max(self.buffered * BUFFER_BUDGET_FACTOR);
+    }
+}
+
+impl<K: RouteKey> AccumulatingTransform for Route<K> {
+    const NAME: &'static str = "CountDistinctRoute";
 
     fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
         let column = data.get_by_offset(self.key).to_column().decode_owned();
         let (column, validity) = split_nullable(&column);
         let validity = validity.filter(|validity| validity.null_count() > 0);
-        if let (Some(_), Some(null_seen)) = (validity, &self.null_seen) {
-            null_seen.store(true, Ordering::Release);
+        if validity.is_some() && self.count_null {
+            self.state.null_seen.store(true, Ordering::Release);
         }
-        self.key_hashes.clear();
-        read_bits(column, &mut self.key_hashes)?;
+        self.key_bits.clear();
+        read_bits(column, &mut self.key_bits)?;
         let grouped = !self.groups.is_empty();
         if grouped {
             let (groups, bits) = (&mut self.packed_groups, &mut self.bits);
             self.layout.encode(&data, &self.groups, groups, bits)?;
         }
 
-        let partitions = self.partitions as u64;
-        let mut counts = vec![0usize; self.partitions];
-        self.routes.clear();
-        // A row that repeats the last row kept, as clustered data often does, goes nowhere
-        // either: its partition would find the pair in its set.
-        let mut last = None;
-        let mut group_hash = (u64::MAX, hash_key(u64::MAX));
-        self.null_groups.clear();
-        for (row, key) in self.key_hashes.iter_mut().enumerate() {
-            // NULLs go nowhere: u32::MAX is no partition. A group still counts 0 when all its
-            // keys are NULL, so it is sent alone.
-            if validity.is_some_and(|validity| !validity.get_bit(row)) {
-                self.routes.push(u32::MAX);
-                if grouped && self.null_groups.last() != Some(&self.packed_groups[row]) {
-                    self.null_groups.push(self.packed_groups[row]);
-                }
-                continue;
-            }
-            *key = hash_key(*key);
+        let key_bits = std::mem::take(&mut self.key_bits);
+        let mut group_hash = (0, 0);
+        for (row, bits) in key_bits.iter().enumerate() {
             let group = if grouped { self.packed_groups[row] } else { 0 };
-            if last == Some((group, *key)) {
-                self.routes.push(u32::MAX);
+            if validity.is_some_and(|validity| !validity.get_bit(row)) {
+                // A group still counts 0 when all its keys are NULL.
+                if grouped && self.null_groups.last() != Some(&group) {
+                    self.null_groups.push(group);
+                }
                 continue;
             }
-            last = Some((group, *key));
-            let hash = match grouped {
-                true => {
-                    if group_hash.0 != group {
-                        group_hash = (group, hash_key(group));
-                    }
-                    *key ^ group_hash.1
-                }
-                false => *key,
-            };
-            let partition = partition_of(hash, partitions);
-            counts[partition] += 1;
-            self.routes.push(partition as u32);
+            let key_hash = hash_key(*bits);
+            if group_hash.0 != group {
+                group_hash = (group, hash_key(group));
+            }
+            let key = K::new(group, key_hash);
+            let hash = key_hash ^ group_hash.1;
+            // Skip a key that repeats a recent one: its first occurrence was routed.
+            let recent = &mut self.recent[(hash >> 32) as usize & (RECENT_KEYS - 1)];
+            if *recent == key && key != K::EMPTY {
+                continue;
+            }
+            *recent = key;
+            self.route(key, hash);
         }
+        self.key_bits = key_bits;
+        Ok(vec![])
+    }
 
-        let mut key_hashes = counts
-            .iter()
-            .map(|count| Vec::with_capacity(*count))
-            .collect::<Vec<Vec<u64>>>();
-        let mut packed_groups = match grouped {
-            true => counts
-                .iter()
-                .map(|count| Vec::with_capacity(*count))
-                .collect(),
-            false => vec![],
-        };
-        for (row, partition) in self.routes.iter().enumerate() {
-            let partition = *partition as usize;
-            if partition < self.partitions {
-                key_hashes[partition].push(self.key_hashes[row]);
-                if grouped {
-                    packed_groups[partition].push(self.packed_groups[row]);
+    fn on_finish(&mut self, _output: bool) -> Result<Vec<DataBlock>> {
+        self.leave_local_set();
+        let streams = self.state.streams;
+        for (bucket, buffer) in self.buffers.iter_mut().enumerate() {
+            *self.state.buffers[bucket * streams + self.stream].lock() = std::mem::take(buffer);
+        }
+        self.state.null_groups.lock().append(&mut self.null_groups);
+        Ok(vec![])
+    }
+}
+
+/// Builds the sets of the buckets it claims one at a time, once every stream ended, and
+/// outputs their sizes. With group keys it counts the pairs of each group over its buckets, and
+/// routes the counts by group to the partitions of [`CountDistinctCombine`].
+struct Build<K: RouteKey> {
+    state: Arc<RouteState<K>>,
+    grouped: bool,
+    partitions: usize,
+    set: HashTable<K, ()>,
+    counts: HashTable<Group, u64>,
+    total: u64,
+    keys: Vec<Vec<K>>,
+    hashes: Vec<u64>,
+}
+
+impl<K: RouteKey> Build<K> {
+    fn build_bucket(&mut self, bucket: usize) {
+        let streams = self.state.streams;
+        self.keys.clear();
+        let mut len = 0;
+        for stream in 0..streams {
+            let keys = std::mem::take(&mut *self.state.buffers[bucket * streams + stream].lock());
+            len += keys.len();
+            self.keys.push(keys);
+        }
+        if len == 0 {
+            return;
+        }
+        self.set.reset(len * 2);
+        let mut run = (u64::MAX, 0);
+        let counts = &mut self.counts;
+        for keys in &self.keys {
+            self.hashes.clear();
+            self.hashes.extend(keys.iter().map(TableKey::slot_hash));
+            self.set.insert_all(keys, &self.hashes, |key| {
+                if run.0 != key.group() {
+                    if run.1 > 0 {
+                        *counts.value_mut(Group(run.0)) += run.1;
+                    }
+                    run = (key.group(), 0);
+                }
+                run.1 += 1;
+            });
+        }
+        if run.1 > 0 {
+            *counts.value_mut(Group(run.0)) += run.1;
+        }
+        self.total += self.set.len() as u64;
+        // Free the keys of the bucket.
+        self.keys.clear();
+    }
+}
+
+impl<K: RouteKey> AccumulatingTransform for Build<K> {
+    const NAME: &'static str = "CountDistinctBuild";
+
+    fn transform(&mut self, _data: DataBlock) -> Result<Vec<DataBlock>> {
+        Ok(vec![])
+    }
+
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        if !output {
+            return Ok(vec![]);
+        }
+        // Every stream ended before the barrier finished the input of this build.
+        loop {
+            check_interrupt()?;
+            let bucket = self.state.next_bucket.fetch_add(1, Ordering::AcqRel);
+            if bucket >= self.state.buckets() {
+                break;
+            }
+            if bucket == 0 {
+                for group in self.state.null_groups.lock().drain(..) {
+                    self.counts.value_mut(Group(group));
                 }
             }
+            self.build_bucket(bucket);
         }
-        let mut packed_groups = packed_groups.into_iter();
-        let blocks = key_hashes
-            .into_iter()
-            .map(|key_hashes| {
-                let groups = packed_groups.next();
-                if key_hashes.is_empty() {
-                    return DataBlock::empty();
-                }
-                let mut columns = Vec::with_capacity(2);
-                columns.extend(groups.map(UInt64Type::from_data));
-                columns.push(UInt64Type::from_data(key_hashes));
-                DataBlock::new_from_columns(columns)
-            })
-            .collect();
-        let mut output = vec![DataBlock::empty_with_meta(ExchangeShuffleMeta::create(
-            blocks,
-        ))];
-        if !self.null_groups.is_empty() {
-            output.push(group_blocks(&self.null_groups, None, self.partitions));
+        self.set = HashTable::with_slots(0);
+        if !self.grouped {
+            return Ok(vec![DataBlock::new_from_columns(vec![
+                UInt64Type::from_data(vec![self.total]),
+            ])]);
         }
-        Ok(output)
+        let counts = std::mem::replace(&mut self.counts, HashTable::with_slots(0));
+        let (groups, counts): (Vec<u64>, Vec<u64>) = counts
+            .iter()
+            .map(|(Group(group), count)| (group, count))
+            .unzip();
+        Ok(vec![group_blocks(&groups, Some(&counts), self.partitions)])
     }
+}
+
+/// How [`build_count_distinct_pipeline`] counts.
+pub struct CountDistinctPipeline {
+    /// The offset of the counted key in the input.
+    pub key: usize,
+    /// The offsets of the group keys in the input, packed by `layout`.
+    pub groups: Vec<usize>,
+    pub layout: GroupLayout,
+    /// Whether a NULL key counts as one value. Only without group keys.
+    pub count_null: bool,
+    /// The estimated keys, or pairs of group and key, to choose the number of buckets.
+    pub estimated_keys: f64,
+    pub max_threads: usize,
+    pub max_block_rows: usize,
+}
+
+/// Counts the distinct keys of the input of `pipeline`, in total or per group, without merging
+/// hash tables of keys:
+///
+/// ```text
+/// Route x streams ──► barrier ──► Build x threads ──► Sum                 (no group keys)
+///                                                  └► by group ► Combine   (group keys)
+/// ```
+///
+/// Each stream routes its keys by hash into one buffer per bucket. Once every stream ended, each
+/// build takes buckets one at a time and inserts the buffers of a bucket from all streams into
+/// one hash set, small enough to stay in the CPU cache. The buckets are disjoint, so the sizes
+/// of their sets, or their counts per group, add up to the result.
+pub fn build_count_distinct_pipeline(
+    pipeline: &mut Pipeline,
+    plan: CountDistinctPipeline,
+) -> Result<()> {
+    if plan.groups.is_empty() {
+        build::<u64>(pipeline, plan)
+    } else if plan.layout.bits() <= 32 {
+        build::<Pair32>(pipeline, plan)
+    } else {
+        build::<Pair64>(pipeline, plan)
+    }
+}
+
+fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> Result<()> {
+    let streams = pipeline.output_len().max(1);
+    let bucket_bits = bucket_bits(streams, plan.estimated_keys, size_of::<K>());
+    let buckets = 1usize << bucket_bits;
+    let state = Arc::new(RouteState::<K> {
+        streams,
+        bucket_bits,
+        buffers: (0..buckets * streams).map(|_| Mutex::new(vec![])).collect(),
+        next_bucket: AtomicUsize::new(0),
+        null_seen: Arc::new(AtomicBool::new(false)),
+        null_groups: Mutex::new(vec![]),
+    });
+
+    let stream = AtomicUsize::new(0);
+    pipeline.add_transform(|input, output| {
+        let route = Route::create(
+            state.clone(),
+            stream.fetch_add(1, Ordering::Relaxed),
+            plan.key,
+            plan.groups.clone(),
+            plan.layout.clone(),
+            plan.count_null,
+        );
+        Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+            input, output, route,
+        )))
+    })?;
+
+    // A resize finishes its outputs once all its inputs finished: every build starts after the
+    // last route stored its buffers. Forced, as the outputs may be as many as the inputs.
+    let builds = plan.max_threads.clamp(1, buckets);
+    pipeline.resize(builds, true)?;
+    let grouped = !plan.groups.is_empty();
+    pipeline.add_transform(|input, output| {
+        Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+            input,
+            output,
+            Build {
+                state: state.clone(),
+                grouped,
+                partitions: builds,
+                set: HashTable::with_slots(0),
+                counts: HashTable::with_slots(0),
+                total: 0,
+                keys: vec![],
+                hashes: vec![],
+            },
+        )))
+    })?;
+
+    if grouped {
+        let shuffle = ExchangeShuffleTransform::create(builds, builds, builds);
+        let inputs = shuffle.get_inputs();
+        let outputs = shuffle.get_outputs();
+        pipeline.add_pipe(Pipe::create(builds, builds, vec![PipeItem::create(
+            ProcessorPtr::create(Box::new(shuffle)),
+            inputs,
+            outputs,
+        )]));
+        return pipeline.add_transform(|input, output| {
+            Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+                input,
+                output,
+                CountDistinctCombine::create(plan.layout.clone(), plan.max_block_rows),
+            )))
+        });
+    }
+    pipeline.try_resize(1)?;
+    pipeline.add_transform(|input, output| {
+        Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+            input,
+            output,
+            CountDistinctSum::create(plan.count_null.then(|| state.null_seen.clone())),
+        )))
+    })
 }
 
 /// Routes `groups`, and their `counts` if any, by group to one block per partition: the groups
@@ -668,169 +976,6 @@ fn group_blocks(groups: &[u64], counts: Option<&[u64]>, partitions: usize) -> Da
         })
         .collect();
     DataBlock::empty_with_meta(ExchangeShuffleMeta::create(blocks))
-}
-
-/// The hash set of the pairs of group and key of one partition, and the count of pairs of each
-/// group in it.
-struct PairSet<P: PairKey> {
-    pairs: HashTable<P, ()>,
-    counts: HashTable<Group, u64>,
-    keys: Vec<P>,
-    hashes: Vec<u64>,
-}
-
-impl<P: PairKey> PairSet<P> {
-    fn with_slots(slots: usize) -> Self {
-        PairSet {
-            pairs: HashTable::with_slots(slots),
-            counts: HashTable::with_slots(0),
-            keys: vec![],
-            hashes: vec![],
-        }
-    }
-
-    fn insert(&mut self, groups: &[u64], key_hashes: Option<&[u64]>) {
-        let Some(key_hashes) = key_hashes else {
-            for group in groups {
-                self.counts.value_mut(Group(*group));
-            }
-            return;
-        };
-        self.keys.clear();
-        self.hashes.clear();
-        let mut group_hash = (u64::MAX, hash_key(u64::MAX));
-        for (group, key_hash) in groups.iter().zip(key_hashes) {
-            if group_hash.0 != *group {
-                group_hash = (*group, hash_key(*group));
-            }
-            self.keys.push(P::new(*group, *key_hash));
-            self.hashes.push(*key_hash ^ group_hash.1);
-        }
-
-        // Count the new pairs of a run of rows of one group at once.
-        let mut run = (u64::MAX, 0);
-        let counts = &mut self.counts;
-        self.pairs.insert_all(&self.keys, &self.hashes, |pair| {
-            if run.0 != pair.group() {
-                if run.1 > 0 {
-                    *counts.value_mut(Group(run.0)) += run.1;
-                }
-                run = (pair.group(), 0);
-            }
-            run.1 += 1;
-        });
-        if run.1 > 0 {
-            *counts.value_mut(Group(run.0)) += run.1;
-        }
-    }
-}
-
-enum Pairs {
-    Narrow(PairSet<Pair32>),
-    Wide(PairSet<Pair64>),
-}
-
-/// The hash set of the keys, or of the pairs of group and key, of one partition. Without groups
-/// it outputs the size of the set. With groups it counts the pairs of each group, and routes the
-/// counts by group to the partitions of [`CountDistinctCombine`].
-pub struct CountDistinctBuild {
-    /// The slots to allocate, on the first block so that each partition writes its own.
-    slots: usize,
-    partitions: usize,
-    /// The bits of the packed groups, if grouped.
-    group_bits: Option<u32>,
-    keys: Option<HashTable<u64, ()>>,
-    pairs: Option<Pairs>,
-}
-
-impl CountDistinctBuild {
-    /// `slots` is the number of slots to allocate up front; the set grows once half full.
-    pub fn create(slots: usize, partitions: usize, group_bits: Option<u32>) -> Self {
-        CountDistinctBuild {
-            slots,
-            partitions,
-            group_bits,
-            keys: None,
-            pairs: None,
-        }
-    }
-
-    /// The bytes of a slot of the hash set of a partition, for groups of `group_bits`.
-    pub fn slot_bytes(group_bits: Option<u32>) -> usize {
-        match group_bits {
-            None => size_of::<u64>(),
-            Some(bits) if Pair32::fits(bits) => size_of::<Pair32>(),
-            Some(_) => size_of::<Pair64>(),
-        }
-    }
-
-    fn insert_pairs(&mut self, group_bits: u32, groups: &[u64], key_hashes: Option<&[u64]>) {
-        let slots = self.slots;
-        match self
-            .pairs
-            .get_or_insert_with(|| match Pair32::fits(group_bits) {
-                true => Pairs::Narrow(PairSet::with_slots(slots)),
-                false => Pairs::Wide(PairSet::with_slots(slots)),
-            }) {
-            Pairs::Narrow(pairs) => pairs.insert(groups, key_hashes),
-            Pairs::Wide(pairs) => pairs.insert(groups, key_hashes),
-        }
-    }
-
-    /// Routes the counts by group to the partitions of [`CountDistinctCombine`].
-    fn route_counts(&mut self) -> DataBlock {
-        // Free the pairs before the counts wait for the other partitions.
-        let counts = match self.pairs.take() {
-            Some(Pairs::Narrow(pairs)) => pairs.counts,
-            Some(Pairs::Wide(pairs)) => pairs.counts,
-            None => HashTable::with_slots(0),
-        };
-        let (groups, counts): (Vec<u64>, Vec<u64>) = counts
-            .iter()
-            .map(|(Group(group), count)| (group, count))
-            .unzip();
-        group_blocks(&groups, Some(&counts), self.partitions)
-    }
-}
-
-impl AccumulatingTransform for CountDistinctBuild {
-    const NAME: &'static str = "CountDistinctBuild";
-
-    fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
-        match self.group_bits {
-            None => {
-                let key_hashes = uint64_column(&data, 0)?;
-                let slots = self.slots;
-                self.keys
-                    .get_or_insert_with(|| HashTable::with_slots(slots))
-                    .insert_all(key_hashes, key_hashes, |_| ());
-            }
-            Some(bits) => {
-                let groups = uint64_column(&data, 0)?;
-                // Groups alone, of rows of a NULL key, only need to exist.
-                let key_hashes = match data.num_columns() {
-                    1 => None,
-                    _ => Some(uint64_column(&data, 1)?.as_slice()),
-                };
-                self.insert_pairs(bits, groups, key_hashes)
-            }
-        }
-        Ok(vec![])
-    }
-
-    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
-        if !output {
-            return Ok(vec![]);
-        }
-        if self.group_bits.is_some() {
-            return Ok(vec![self.route_counts()]);
-        }
-        // Free the set before the count waits for the other partitions.
-        let count = self.keys.take().map_or(0, |keys| keys.len()) as u64;
-        Ok(vec![DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(vec![count]),
-        ])])
-    }
 }
 
 fn uint64_column(data: &DataBlock, offset: usize) -> Result<&Buffer<u64>> {
@@ -939,8 +1084,9 @@ mod tests {
     use super::HashTable;
     use super::Pair32;
     use super::Pair64;
-    use super::PairKey;
+    use super::RouteKey;
     use super::TableKey;
+    use super::bucket_bits;
     use super::hash_key;
 
     #[test]
@@ -958,7 +1104,7 @@ mod tests {
         count_pairs::<Pair64>();
     }
 
-    fn count_pairs<P: PairKey>() {
+    fn count_pairs<P: RouteKey>() {
         let mut pairs = HashTable::<P, ()>::with_slots(0);
         let keys =
             (0..3u64).flat_map(|group| (0..1000u64).map(move |key| P::new(group, hash_key(key))));
@@ -972,6 +1118,19 @@ mod tests {
         pairs.insert_all(&keys, &hashes, |_| inserted += 1);
         assert_eq!(inserted, 3001);
         assert_eq!(pairs.len(), 3001);
+    }
+
+    #[test]
+    fn test_bucket_bits_fit_sets_in_cache_and_buffers_in_pages() {
+        // 17.6M keys among 8 streams: a set of 17K keys of one of 1024 buckets takes 275 KB, in
+        // half of a 1 MB cache, and a buffer of a stream holds 2K keys, 17 KB.
+        assert_eq!(bucket_bits(8, 17.6e6, 8), 10);
+        // Few keys keep the least buckets, many keys the most.
+        assert_eq!(bucket_bits(8, 0.0, 8), 8);
+        assert_eq!(bucket_bits(8, 1e5, 8), 8);
+        assert_eq!(bucket_bits(64, 1e10, 16), 12);
+        // Many streams need more buckets to balance the builds.
+        assert_eq!(bucket_bits(64, 1e5, 8), 10);
     }
 
     #[test]
