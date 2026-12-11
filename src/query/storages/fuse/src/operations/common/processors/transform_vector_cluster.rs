@@ -14,6 +14,7 @@
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -23,6 +24,8 @@ use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_storages_common_index::KMeans;
 use databend_storages_common_index::normalize_vector;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
+
+use crate::operations::SerializeDataMeta;
 
 // Kmeans is computed per bounded batch so the transform can stream instead of
 // buffering the whole INSERT/RECLUSTER input. Cluster ids are batch-local.
@@ -70,18 +73,20 @@ impl TransformVectorCluster {
             return Ok(vec![]);
         }
 
-        let mut block = if self.pending_blocks.len() == 1 {
-            self.pending_rows = 0;
+        let block = if self.pending_blocks.len() == 1 {
             self.pending_blocks.pop().unwrap()
         } else {
-            let blocks = std::mem::take(&mut self.pending_blocks);
-            self.pending_rows = 0;
-            DataBlock::concat(&blocks)?
+            DataBlock::concat(&std::mem::take(&mut self.pending_blocks))?
         };
+        self.pending_rows = 0;
+        Ok(vec![self.cluster_block(block)?])
+    }
+
+    fn cluster_block(&self, mut block: DataBlock) -> Result<DataBlock> {
         let num_rows = block.num_rows();
         if num_rows <= 1 {
             append_vector_sort_key_column(&mut block, vec![0; num_rows], vec![0.0; num_rows]);
-            return Ok(vec![block]);
+            return Ok(block);
         }
 
         let samples = vector_samples(
@@ -94,7 +99,7 @@ impl TransformVectorCluster {
 
         let result = self.kmeans.compute(&samples)?;
         append_vector_sort_key_column(&mut block, result.assignments, result.distances_to_centroid);
-        Ok(vec![block])
+        Ok(block)
     }
 
     fn push_block(&mut self, data: DataBlock, output: &mut Vec<DataBlock>) -> Result<()> {
@@ -103,6 +108,17 @@ impl TransformVectorCluster {
             let mut data = data;
             append_vector_sort_key_column(&mut data, vec![], vec![]);
             output.push(data);
+            return Ok(());
+        }
+
+        // A block the serializer writes in place of others, as for UPDATE and COMPACT, is
+        // clustered on its own: concatenating blocks drops their meta, and splitting a block
+        // copies it.
+        if data
+            .get_meta()
+            .is_some_and(|meta| SerializeDataMeta::downcast_ref_from(meta).is_some())
+        {
+            output.push(self.cluster_block(data)?);
             return Ok(());
         }
 
@@ -220,4 +236,77 @@ fn pack_vector_cluster_sort_key(cluster_id: usize, distance_to_centroid: f32) ->
         .min(VECTOR_CLUSTER_DISTANCE_MASK as f64)
         .max(0.0) as u64;
     cluster_part | distance_part
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::F32;
+
+    use super::*;
+    use crate::operations::ClusterStatsGenType;
+    use crate::operations::SerializeBlock;
+    use crate::operations::common::BlockMetaIndex;
+
+    fn vector_block(xs: &[f32]) -> DataBlock {
+        let values = xs
+            .iter()
+            .flat_map(|x| [F32::from(*x), F32::from(0.0)])
+            .collect::<Vec<_>>();
+        DataBlock::new_from_columns(vec![Column::Vector(VectorColumn::Float32((
+            values.into(),
+            2,
+        )))])
+    }
+
+    fn replacing(block_idx: usize, xs: &[f32]) -> Result<DataBlock> {
+        let meta = SerializeDataMeta::SerializeBlock(SerializeBlock::create(
+            BlockMetaIndex {
+                segment_idx: 0,
+                block_idx,
+            },
+            ClusterStatsGenType::Generally,
+            0,
+            0,
+        ));
+        vector_block(xs).add_meta(Some(Box::new(meta)))
+    }
+
+    fn run(blocks: Vec<DataBlock>) -> Result<Vec<DataBlock>> {
+        let mut transform = TransformVectorCluster::new(0, 2, VectorDistanceType::L2, 4);
+        let mut output = Vec::new();
+        for block in blocks {
+            output.extend(transform.transform(block)?);
+        }
+        output.extend(transform.on_finish(true)?);
+        Ok(output)
+    }
+
+    #[test]
+    fn test_block_with_serialize_meta_is_clustered_alone() -> Result<()> {
+        // Blocks without meta are batched into one.
+        let output = run(vec![vector_block(&[1.0, 2.0]), vector_block(&[3.0, 4.0])])?;
+        assert_eq!(
+            output.iter().map(DataBlock::num_rows).collect::<Vec<_>>(),
+            [4]
+        );
+
+        // A block that replaces another keeps its meta.
+        let output = run(vec![replacing(0, &[1.0, 2.0])?, replacing(1, &[3.0, 4.0])?])?;
+        let replaced = output
+            .iter()
+            .map(|block| {
+                match block
+                    .get_meta()
+                    .and_then(SerializeDataMeta::downcast_ref_from)
+                {
+                    Some(SerializeDataMeta::SerializeBlock(serialize)) => {
+                        Some(serialize.index.block_idx)
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replaced, [Some(0), Some(1)]);
+        Ok(())
+    }
 }

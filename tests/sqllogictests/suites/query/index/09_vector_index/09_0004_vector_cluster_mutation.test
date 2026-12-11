@@ -1,0 +1,64 @@
+# The vector layout clusters a block that replaces others on its own, so it still
+# replaces them: merging it with other blocks would drop what it replaces. With one
+# thread, the blocks of a statement pass through one layout.
+statement ok
+create or replace database vector_cluster_mutation
+
+statement ok
+use vector_cluster_mutation
+
+statement ok
+set max_threads = 1
+
+statement ok
+set enable_compact_after_write = 0
+
+# UPDATE replaces both blocks: no row is left twice.
+statement ok
+create table t_update(id int, v int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block = 4
+
+statement ok
+insert into t_update values (1, 10, [1, 0]), (2, 20, [2, 0])
+
+statement ok
+insert into t_update values (3, 30, [3, 0]), (4, 40, [4, 0])
+
+statement ok
+update t_update set v = v + 1
+
+query III
+select count(), sum(v), count(distinct id) from t_update
+----
+4 104 4
+
+# Each of the two compact tasks writes its own block of four rows.
+statement ok
+create table t_compact(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block = 4
+
+statement ok
+insert into t_compact values (1, [1, 0]), (2, [2, 0])
+
+statement ok
+insert into t_compact values (3, [3, 0]), (4, [4, 0])
+
+statement ok
+insert into t_compact values (5, [5, 0]), (6, [6, 0])
+
+statement ok
+insert into t_compact values (7, [7, 0]), (8, [8, 0])
+
+statement ok
+optimize table t_compact compact
+
+query III
+select count(), sum(row_count), max(row_count) from fuse_block('vector_cluster_mutation', 't_compact')
+----
+2 8 4
+
+query II
+select count(), sum(id) from t_compact
+----
+8 36
+
+statement ok
+drop database vector_cluster_mutation
