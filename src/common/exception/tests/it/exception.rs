@@ -167,3 +167,11 @@ fn test_grpc_status_sqlstate() {
         assert_eq!(error.sql_state(), sql_state, "{error}");
     }
 }
+
+#[test]
+fn test_io_out_of_memory_maps_to_memory_exceeds_limit() {
+    let oom = std::io::Error::new(std::io::ErrorKind::OutOfMemory, "allocation failed");
+    let err = ErrorCode::from(oom);
+    assert_eq!(err.code(), ErrorCode::MemoryExceedsLimit("").code());
+    assert!(err.message().contains("allocation failed"), "{err}");
+}

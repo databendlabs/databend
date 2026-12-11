@@ -772,6 +772,11 @@ impl FuseTable {
             |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
+        let runtime_filter_prune_context = RuntimeFilterPruneContext::try_create(
+            ctx.clone(),
+            scan_id,
+            pruner.table_schema.clone(),
+        )?;
         let segment_pruner = SegmentPruner::create(
             pruner.pruning_ctx.clone(),
             pruner.table_schema.clone(),
@@ -789,6 +794,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_filter_prune_context.clone(),
             )
         })?;
         // Block-level pruning below is CPU bound; go back to `max_threads`.
@@ -821,16 +827,12 @@ impl FuseTable {
             })?;
         }
         let block_pruner = Arc::new(BlockPruner::create(pruner.pruning_ctx.clone())?);
-        let runtime_filter_prune_context = RuntimeFilterPruneContext::try_create(
-            ctx.clone(),
-            scan_id,
-            pruner.table_schema.clone(),
-        )?;
         let runtime_filter_prune_context_for_block = runtime_filter_prune_context.clone();
         if pruner.pruning_ctx.bloom_pruner.is_some()
             || pruner.pruning_ctx.inverted_index_pruner.is_some()
             || pruner.pruning_ctx.spatial_index_pruner.is_some()
             || pruner.pruning_ctx.virtual_column_pruner.is_some()
+            || runtime_filter_prune_context_for_block.is_some()
         {
             // async pruning with bloom index or inverted index.
             prune_pipeline.add_transform(|input, output| {
@@ -1110,6 +1112,7 @@ impl FuseTable {
                 output,
                 segment_pruner.clone(),
                 pruner.pruning_ctx.clone(),
+                runtime_filter_prune_context.clone(),
             )
         })?;
         // Same segment scheduling as the row-oriented path.

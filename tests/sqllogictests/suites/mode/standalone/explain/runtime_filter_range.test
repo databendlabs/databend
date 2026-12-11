@@ -1,0 +1,157 @@
+statement ok
+drop table if exists rf_range_fact;
+
+statement ok
+drop table if exists rf_range_dim;
+
+statement ok
+create table rf_range_fact (k Int not null, v Int not null);
+
+statement ok
+create table rf_range_dim (k Int not null, name String not null);
+
+statement ok
+insert into rf_range_fact values (1, 10), (5, 20), (10, 30);
+
+statement ok
+insert into rf_range_dim values (5, 'a'), (8, 'b');
+
+statement ok
+set max_threads = 1;
+
+statement ok
+set enable_join_runtime_filter = 1;
+
+# Direct and reversed range predicates on a probe-filtering join emit directional min/max runtime filters pushed to the probe scan.
+query T
+EXPLAIN SELECT f.v FROM rf_range_fact f JOIN rf_range_dim d ON f.k >= d.k AND d.k < f.v WHERE d.name = 'a';
+----
+HashJoin
+├── output columns: [f.v (#1)]
+├── join type: INNER
+├── build keys: []
+├── probe keys: []
+├── keys is null equal: []
+├── filters: [f.k (#0) >= d.k (#2), d.k (#2) < f.v (#1)]
+├── build join filters:
+│   ├── filter id:0, build key:d.k (#2), probe targets:[f.k (#0)@scan0], filter type:min_max, op:>=
+│   └── filter id:1, build key:d.k (#2), probe targets:[f.v (#1)@scan0], filter type:min_max, op:>
+├── estimated rows: 1.50
+├── TableScan(Build)
+│   ├── table: default.default.rf_range_dim
+│   ├── scan id: 1
+│   ├── output columns: [k (#2)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: <slt:ignore>
+│   ├── push downs: [filters: [rf_range_dim.name (#3) = 'a'], limit: NONE]
+│   └── estimated rows: 1.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_range_fact
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#1)]
+    ├── read rows: 3
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: <slt:ignore>
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0, #1]
+    └── estimated rows: 3.00
+
+# Mixed INT < VARCHAR uses string_integer_cmp and must not emit a lossy common-type range runtime filter.
+statement ok
+drop table if exists rf_range_int_probe;
+
+statement ok
+drop table if exists rf_range_str_build;
+
+statement ok
+create table rf_range_int_probe (id Int not null, x Int not null);
+
+statement ok
+create table rf_range_str_build (id Int not null, s String not null);
+
+statement ok
+insert into rf_range_int_probe values (1, 1), (2, 2);
+
+statement ok
+insert into rf_range_str_build values (1, '1.000001'), (2, '1.999999');
+
+query T
+EXPLAIN SELECT p.id, p.x FROM rf_range_int_probe p JOIN rf_range_str_build b ON p.id = b.id AND p.x < b.s;
+----
+HashJoin
+├── output columns: [p.id (#0), p.x (#1)]
+├── join type: INNER
+├── build keys: [b.id (#2)]
+├── probe keys: [p.id (#0)]
+├── keys is null equal: [false]
+├── filters: [p.x (#1) < b.s (#3)]
+├── build join filters:
+│   └── filter id:0, build key:b.id (#2), probe targets:[p.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 2.00
+├── TableScan(Build)
+│   ├── table: default.default.rf_range_str_build
+│   ├── scan id: 1
+│   ├── output columns: [id (#2), s (#3)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: <slt:ignore>
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 2.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_range_int_probe
+    ├── scan id: 0
+    ├── output columns: [id (#0), x (#1)]
+    ├── read rows: 2
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: <slt:ignore>
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 2.00
+
+# Folded MIN/MAX scalar subqueries eliminate the HashJoin and push predicates directly to the scan.
+query T
+EXPLAIN SELECT COUNT(*) FROM rf_range_fact
+WHERE k >= (SELECT MIN(k) FROM rf_range_dim)
+  AND k <= (SELECT MAX(k) FROM rf_range_dim);
+----
+AggregateFinal
+├── output columns: [COUNT(*) (#8)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── TableScan
+        ├── table: default.default.rf_range_fact
+        ├── scan id: 0
+        ├── output columns: []
+        ├── read rows: 3
+        ├── read size: < 1 KiB
+        ├── partitions total: 1
+        ├── partitions scanned: 1
+        ├── pruning stats: <slt:ignore>
+        ├── push downs: [filters: [CAST(rf_range_fact.k (#0) AS Int32 NULL) >= 5 and CAST(rf_range_fact.k (#0) AS Int32 NULL) <= 8], limit: NONE]
+        └── estimated rows: 1.80
+
+statement ok
+drop table rf_range_fact;
+
+statement ok
+drop table rf_range_dim;
+
+statement ok
+drop table rf_range_int_probe;
+
+statement ok
+drop table rf_range_str_build;
