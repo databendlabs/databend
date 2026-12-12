@@ -605,15 +605,13 @@ impl IPhysicalPlan for ReclusterRangeSource {
                 CompoundBlockOperator::new(ops.clone(), fctx.clone(), num_cols)
             });
         }
-        if avg_block >= 64 << 20 {
-            builder.main_pipeline.add_transform(|i, o| {
-                Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                    i,
-                    o,
-                    SliceWideBlocks(48 << 20),
-                )))
-            })?;
-        }
+        builder.main_pipeline.add_transform(|i, o| {
+            Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+                i,
+                o,
+                SliceWideBlocks(48 << 20),
+            )))
+        })?;
         Ok(())
     }
 }
@@ -1003,7 +1001,7 @@ impl NodeReclusterState {
             max_memory_usage,
             max_bucket_bytes: (spill_limit * 65 / 100).min(spill_limit),
             max_live_bytes: (spill_limit * 80 / 100).min(spill_limit),
-            unpack_trigger: (spill_limit * 6 / 100).clamp(192 << 20, 384 << 20),
+            unpack_trigger: (spill_limit * 20 / 100).min(8 << 30),
             num_workers,
             live_workers: AtomicUsize::new(num_workers),
             phase_a_done: AtomicUsize::new(0),
@@ -1021,7 +1019,10 @@ impl NodeReclusterState {
             tight_tracker: Arc::new(TightBudgetTracker::default()),
             ready_tx,
             ready_rx,
-            sort_permits: Arc::new(Semaphore::new((num_workers / 4).clamp(2, 4))),
+            sort_permits: Arc::new(Semaphore::new(
+                (spill_limit / (bytes_per_block.max(32 << 20).saturating_mul(4)))
+                    .clamp(2, (num_workers / 2).clamp(2, 8)),
+            )),
             salt: AtomicUsize::new(0),
             prefetch_ctx: Mutex::new(prefetch_ctx),
             prefetch_handle: Mutex::new(None),
@@ -1100,6 +1101,13 @@ impl NodeReclusterState {
         }
     }
 
+    fn can_start_next_channel(&self) -> bool {
+        let live_unpacked = self.live_unpacked_bytes.load(Ordering::Relaxed);
+        live_unpacked == 0
+            || (live_unpacked < self.unpack_trigger
+                && self.total_live_bytes() < self.max_live_bytes.saturating_mul(65) / 100)
+    }
+
     fn has_unpack_work(&self) -> bool {
         if self.phase_a_done.load(Ordering::Acquire) < self.num_workers {
             return false;
@@ -1107,10 +1115,7 @@ impl NodeReclusterState {
         let st = self.unpack_state.lock().unwrap();
         match &st.active {
             Some((_, items, _)) => !items.is_empty(),
-            None => {
-                st.next_ch < self.num_workers
-                    && self.live_unpacked_bytes.load(Ordering::Relaxed) < self.unpack_trigger
-            }
+            None => st.next_ch < self.num_workers && self.can_start_next_channel(),
         }
     }
 
@@ -1127,9 +1132,7 @@ impl NodeReclusterState {
                     out = items.pop().map(|fd| (*ch, fd));
                     break;
                 }
-                if st.next_ch >= self.num_workers
-                    || self.live_unpacked_bytes.load(Ordering::Relaxed) >= self.unpack_trigger
-                {
+                if st.next_ch >= self.num_workers || !self.can_start_next_channel() {
                     break;
                 }
                 let ch = st.next_ch;
@@ -1725,9 +1728,10 @@ fn gather_slice(blocks: &DataBlockVec, indices: &[BlockIndex]) -> DataBlock {
     blocks.take(&chunk_idx)
 }
 
-/// Split any base slice whose actual per-row payload exceeds `bytes_per_block`,
-/// returning `(start, end, actual_bytes)` tuples so `DataBlockVec::take`
-/// cannot spike memory on skewed variable-width payloads or mixed constant columns.
+/// Split any base slice whose actual materialized per-row payload exceeds
+/// `bytes_per_block`, returning `(start, end, actual_bytes)` tuples so neither
+/// `DataBlockVec::take` nor downstream Parquet serialization can spike memory on
+/// skewed variable-width payloads or wide constant columns.
 fn bound_slices_by_actual_bytes(
     blocks: &[DataBlock],
     order: &[BlockIndex],
@@ -1735,26 +1739,13 @@ fn bound_slices_by_actual_bytes(
     bytes_per_block: usize,
 ) -> Vec<(usize, usize, usize)> {
     let max_bytes = bytes_per_block.max(1);
-    let num_cols = blocks.first().map_or(0, DataBlock::num_columns);
-    let all_same_const: Vec<bool> = (0..num_cols)
-        .map(|ci| {
-            let first = blocks[0].get_by_offset(ci);
-            matches!(first.value(), Value::Scalar(_))
-                && blocks[1..]
-                    .iter()
-                    .all(|b| b.get_by_offset(ci).value() == first.value())
-        })
-        .collect();
     let mut fixed_per_row = Vec::with_capacity(blocks.len());
     let mut var_cols: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
     let mut any_var = false;
     for blk in blocks {
         let nr = blk.num_rows().max(1);
         let (mut fixed, mut vars) = (0usize, Vec::new());
-        for (ci, entry) in blk.columns().iter().enumerate() {
-            if all_same_const[ci] {
-                continue;
-            }
+        for entry in blk.columns() {
             match entry.value() {
                 Value::Column(col) => {
                     if column_has_var_width(&col) {
@@ -1778,10 +1769,17 @@ fn bound_slices_by_actual_bytes(
             .is_none_or(|&f| fixed_per_row.iter().all(|&x| x == f))
     {
         let r_sz = fixed_per_row.first().copied().unwrap_or(1);
-        return base_slices
-            .into_iter()
-            .map(|(s, e)| (s, e, (e - s).saturating_mul(r_sz)))
-            .collect();
+        let max_rows = (max_bytes / r_sz.max(1)).max(1);
+        let mut out = Vec::with_capacity(base_slices.len());
+        for (s, e) in base_slices {
+            let mut cur = s;
+            while cur < e {
+                let next = (cur + max_rows).min(e);
+                out.push((cur, next, (next - cur).saturating_mul(r_sz)));
+                cur = next;
+            }
+        }
+        return out;
     }
     let mut out = Vec::with_capacity(base_slices.len());
     for (s, e) in base_slices {
@@ -1997,9 +1995,15 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         Ok(self.shared.total_live_bytes())
                     },
                 )?;
+                let mat_bytes = inputs
+                    .blocks
+                    .iter()
+                    .map(block_materialized_bytes)
+                    .fold(0usize, usize::saturating_add)
+                    .max(bytes);
                 let base_slices = compute_balanced_output_slices(
                     rows,
-                    bytes,
+                    mat_bytes,
                     self.shared.rows_per_block,
                     self.shared.min_rows_per_block,
                     self.shared.bytes_per_block,
@@ -2250,6 +2254,25 @@ mod tests {
         let last = mix_slices.last().unwrap();
         let last_out = gather_slice(&bv, &mix_order[last.0..last.1]);
         assert_eq!(last_out.num_rows(), last.1 - last.0);
+
+        // Uniform shared 16 KiB scalar default across all blocks must still be sliced
+        // by materialized bytes so downstream Parquet serialization cannot spike memory.
+        let shared_const = DataBlock::new(
+            vec![
+                Int64Type::from_data((0i64..100).collect::<Vec<_>>()).into(),
+                BlockEntry::new_const_column(
+                    DataType::Binary,
+                    Scalar::Binary(vec![b's'; 16 << 10]),
+                    100,
+                ),
+            ],
+            100,
+        );
+        let sc_order: Vec<BlockIndex> = (0..100).map(|i| (0u32, i as u32)).collect();
+        let sc_slices =
+            bound_slices_by_actual_bytes(&[shared_const], &sc_order, vec![(0, 100)], 64 << 10);
+        assert!(sc_slices.len() >= 25);
+        assert!(sc_slices.iter().all(|&(_, _, b)| b <= 64 << 10));
     }
 
     #[test]

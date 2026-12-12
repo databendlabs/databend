@@ -78,10 +78,11 @@ use crate::statistics::reducers::merge_statistics_mut;
 
 const RANGE_SEGMENT_SCAN_LIMIT: usize = 1024;
 const RANGE_WINDOW_MAX_BLOCKS: usize = 8_192;
-const SAMPLE_MAX_BLOCKS: usize = 96;
+const SAMPLE_MAX_BLOCKS: usize = 192;
 const SAMPLE_TARGET_ROWS: usize = 65_536;
 const MIN_BLOCKS_PER_RANGE_BUCKET: usize = 2;
 const TARGET_BUCKET_UNCOMP_BYTES: usize = 640 * 1024 * 1024;
+const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 * 1024 * 1024 * 1024;
 const MAX_BUCKETS_PER_NODE: usize = 256;
 const MAX_TIGHT_BUCKET_SPAN: usize = 4;
 
@@ -164,7 +165,7 @@ impl RangeWaveBudgets {
 fn estimate_block_comp(blk: &ReclusterBlock) -> usize {
     let (u, c) = (blk.meta.block_size as usize, blk.meta.file_size as usize);
     if c > 0 {
-        c.saturating_mul(185).saturating_div(100).min(u)
+        c.saturating_mul(145).saturating_div(100).min(u)
     } else {
         u
     }
@@ -223,15 +224,14 @@ pub(crate) fn choose_buckets_per_node(
     max_threads: usize,
     total_bytes: usize,
     est_output_blocks: usize,
+    target_bucket_bytes: usize,
 ) -> usize {
     let nodes = nodes.max(1);
-    let by_bytes = total_bytes
-        .div_ceil(nodes)
-        .div_ceil(TARGET_BUCKET_UNCOMP_BYTES)
-        .max(1);
+    let target = target_bucket_bytes.max(TARGET_BUCKET_UNCOMP_BYTES);
+    let by_bytes = total_bytes.div_ceil(nodes).div_ceil(target).max(1);
     let max_by_blocks = (est_output_blocks / (nodes * MIN_BLOCKS_PER_RANGE_BUCKET)).max(1);
     by_bytes
-        .max(max_threads.max(1).saturating_mul(2))
+        .max(max_threads.max(1))
         .min(max_by_blocks)
         .clamp(1, MAX_BUCKETS_PER_NODE)
 }
@@ -294,10 +294,10 @@ pub(crate) fn range_wave_budgets(
         .min(limit * 55 / 100);
     let per_single = (limit * 52 / 100).max(per_wave).min(limit * 60 / 100);
     let (wave_comp_bytes, single_wave_comp_bytes) = if flight_compressed {
-        let comp_node = limit * 30 / 100;
+        let comp_node = limit * 40 / 100;
         (
             comp_node.saturating_mul(nodes),
-            (limit * 35 / 100).max(comp_node).saturating_mul(nodes),
+            (limit * 48 / 100).max(comp_node).saturating_mul(nodes),
         )
     } else {
         (0, 0)
@@ -310,7 +310,7 @@ pub(crate) fn range_wave_budgets(
         in_mem_wave: per_wave.saturating_mul(nodes),
         in_mem_single: per_single.saturating_mul(nodes),
         max_uncomp: limit
-            .saturating_mul(5)
+            .saturating_mul(8)
             .min(chan_cap)
             .max(per_single)
             .saturating_mul(nodes),
@@ -521,12 +521,46 @@ fn select_wave_block_indices(
             e.2 = e.2.saturating_add(c);
         }
         let (mut sel, mut u, mut c, mut n) = (Vec::new(), 0usize, 0usize, 0usize);
+        let mut skipped = Vec::new();
         for s in order {
             let (blks, su, sc) = &by_seg[&s];
             if n < max_segments && budgets.fits(u.saturating_add(*su), c.saturating_add(*sc), false)
             {
                 sel.extend_from_slice(blks);
                 (u, c, n) = (u.saturating_add(*su), c.saturating_add(*sc), n + 1);
+            } else {
+                skipped.push(s);
+            }
+        }
+        let underfilled = u < budgets.in_mem_wave.saturating_mul(75) / 100
+            && (budgets.wave_comp_bytes == 0
+                || c < budgets.wave_comp_bytes.saturating_mul(75) / 100);
+        if underfilled && !skipped.is_empty() && n < max_segments {
+            let est_map: HashMap<usize, usize> = candidates
+                .iter()
+                .zip(est_comp)
+                .map(|(&i, &comp)| (i, comp))
+                .collect();
+            for s in skipped {
+                if n >= max_segments {
+                    break;
+                }
+                let mut added = false;
+                for &i in &by_seg[&s].0 {
+                    let (nu, nc) = (
+                        u.saturating_add(blocks[i].meta.block_size as usize),
+                        c.saturating_add(est_map[&i]),
+                    );
+                    if !sel.is_empty() && !budgets.fits(nu, nc, false) {
+                        break;
+                    }
+                    sel.push(i);
+                    (u, c) = (nu, nc);
+                    added = true;
+                }
+                if added {
+                    n += 1;
+                }
             }
         }
         if sel.len() >= 2 {
@@ -859,8 +893,17 @@ impl FuseTable {
                     .properties
                     .block_thresholds
                     .calc_rows_for_recluster(tot_r, tot_b, tot_c);
-                let bpn =
-                    choose_buckets_per_node(nodes, max_threads, tot_b, tot_r.div_ceil(rpb.max(1)));
+                let target_bucket_bytes =
+                    (budgets.in_mem_single / nodes.max(1) / max_threads.max(1))
+                        .saturating_mul(2)
+                        .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
+                let bpn = choose_buckets_per_node(
+                    nodes,
+                    max_threads,
+                    tot_b,
+                    tot_r.div_ceil(rpb.max(1)),
+                    target_bucket_bytes,
+                );
                 let num_b = nodes.saturating_mul(bpn);
                 ctx.set_status_info(&format!(
                     "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
@@ -1095,18 +1138,11 @@ impl FuseTable {
                 .map(|k| k.data_type.clone())
                 .collect::<Vec<_>>(),
         )?;
-        let sample_blks: Vec<_> = if non_empty.len() <= SAMPLE_MAX_BLOCKS {
-            non_empty
-        } else {
-            (0..SAMPLE_MAX_BLOCKS)
-                .map(|i| non_empty[(i * non_empty.len()) / SAMPLE_MAX_BLOCKS].clone())
-                .collect()
-        };
+        let sample_blks = pick_byte_stratified_blocks(&non_empty, SAMPLE_MAX_BLOCKS);
         let total_sample_bytes: usize = sample_blks
             .iter()
             .map(|m| (m.block_size as usize).max(m.row_count as usize))
             .sum();
-        let bytes_per_sample = (total_sample_bytes / SAMPLE_TARGET_ROWS).max(1);
         let total_cols = self.schema().fields().len().max(1);
         let avg_blk_bytes = total_sample_bytes / sample_blks.len().max(1);
         let est_key_blk_bytes =
@@ -1142,10 +1178,12 @@ impl FuseTable {
                 if n == 0 {
                     return Ok::<_, ErrorCode>(Vec::new());
                 }
-                let step =
-                    (bytes_per_sample / ((meta.block_size as usize).max(n) / n).max(1)).max(1);
-                if step > 1 {
-                    let indices: Vec<u32> = (0..n).step_by(step).map(|r| r as u32).collect();
+                let blk_weight = (meta.block_size as usize).max(n);
+                let k = ((blk_weight as u128).saturating_mul(SAMPLE_TARGET_ROWS as u128)
+                    / (total_sample_bytes.max(1) as u128))
+                    .clamp(1, n as u128) as usize;
+                if k < n {
+                    let indices: Vec<u32> = (0..k).map(|j| ((j * n) / k) as u32).collect();
                     blk = blk.take(indices.as_slice())?;
                 }
                 let m = blk.num_rows();
@@ -1168,6 +1206,35 @@ impl FuseTable {
         }
         Ok(compute_split_keys(&mut samples, num_buckets))
     }
+}
+
+fn pick_byte_stratified_blocks(metas: &[Arc<BlockMeta>], max_blocks: usize) -> Vec<Arc<BlockMeta>> {
+    if metas.len() <= max_blocks || max_blocks == 0 {
+        return metas.to_vec();
+    }
+    let mut prefix = Vec::with_capacity(metas.len());
+    let mut total = 0u128;
+    for m in metas {
+        total = total.saturating_add((m.block_size as u128).max(m.row_count as u128).max(1));
+        prefix.push(total);
+    }
+    // Golden-ratio jitter within each byte stratum avoids aliasing with periodic
+    // `(month, site)` block layouts while keeping selection byte-proportional.
+    let mut picked = Vec::with_capacity(max_blocks);
+    let mut seen = HashSet::with_capacity(max_blocks);
+    for i in 0..max_blocks {
+        let jitter_num = ((i as u128).wrapping_mul(618_033_989)) % 1_000_000_000;
+        let target = (total.saturating_mul(i as u128)
+            + total.saturating_mul(jitter_num) / 1_000_000_000)
+            / (max_blocks as u128);
+        let idx = prefix
+            .partition_point(|&p| p <= target)
+            .min(metas.len() - 1);
+        if seen.insert(idx) {
+            picked.push(metas[idx].clone());
+        }
+    }
+    picked
 }
 
 #[cfg(test)]
@@ -1295,10 +1362,10 @@ mod tests {
     #[test]
     fn test_range_wave_budgets_and_buckets() {
         let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
-        assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 30 / 100));
-        assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 10 << 30, false));
-        // Overly compressible wave exceeding 5x per-node max_uncomp is rejected.
-        assert!(!b.fits(150 << 30, 1 << 30, false));
+        assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 40 / 100));
+        assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 12 << 30, false));
+        // Overly compressible wave exceeding per-node max_uncomp / chan_cap is rejected.
+        assert!(!b.fits(250 << 30, 1 << 30, false));
         // Low max_threads bounds max_uncomp to keep a single receive channel within node memory.
         let low_t = range_wave_budgets(2, 1, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
         assert!(!low_t.fits(40 << 30, 1 << 30, false));
@@ -1306,7 +1373,7 @@ mod tests {
         let pressured =
             range_wave_budgets(2, 8, 600 << 20, 12 << 30, 10 << 30, 60, 6 << 30, true, true);
         assert!(!pressured.fits(5 << 30, 5 << 30, false));
-        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 30 / 100));
+        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 40 / 100));
         // Disabled Flight compression disables compressed-budget expansion.
         assert_eq!(
             range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, false)
@@ -1320,10 +1387,11 @@ mod tests {
         );
         assert_eq!(
             (
-                choose_buckets_per_node(4, 7, 160 << 30, 800),
-                choose_buckets_per_node(4, 7, 1 << 30, 8)
+                choose_buckets_per_node(4, 7, 160 << 30, 800, TARGET_BUCKET_UNCOMP_BYTES),
+                choose_buckets_per_node(4, 7, 1 << 30, 8, TARGET_BUCKET_UNCOMP_BYTES),
+                choose_buckets_per_node(4, 16, 200 << 30, 800, 3 << 30),
             ),
-            (64, 1)
+            (64, 1, 17)
         );
     }
 
