@@ -25,8 +25,11 @@ use databend_common_hashtable::HashtableKeyable;
 use crate::pipelines::processors::transforms::FixedKeyHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
+use crate::pipelines::processors::transforms::hash_join_table::PREFETCH_DISTANCE;
 use crate::pipelines::processors::transforms::hash_join_table::RawEntry;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
+use crate::pipelines::processors::transforms::hash_join_table::prefetch_entry;
+use crate::pipelines::processors::transforms::hash_join_table::should_prefetch;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::EmptyProbeStream;
@@ -55,6 +58,9 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
 
         let mut raw_entry_ptr =
             unsafe { std::mem::transmute::<*mut u8, *mut RawEntry<T>>(arena.as_mut_ptr()) };
+        let mut hashes = self
+            .hash_table
+            .bucket_prefetcher(build_keys_iter.clone().map(|key| key.hash()));
 
         for (row_index, key) in build_keys_iter.enumerate() {
             let row_ptr = RowPtr {
@@ -69,11 +75,12 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
                     row_ptr,
                     key: *key,
                     next: 0,
-                }
+                };
+                // The cloned iterator yields hashes in the same order as the arena entries.
+                self.hash_table
+                    .insert_hashed(hashes.next_hash(), raw_entry_ptr);
+                raw_entry_ptr = raw_entry_ptr.add(1);
             }
-
-            self.hash_table.insert(*key, raw_entry_ptr);
-            raw_entry_ptr = unsafe { raw_entry_ptr.add(1) };
         }
 
         Ok(())
@@ -109,16 +116,20 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(Box::new(EmptyProbeStream)),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<_, true, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &[],
                 )),
-                false => Ok(FixedKeyProbeStream::<_, true, UNIQUE>::create(hashes, keys)),
+                false => Ok(FixedKeyProbeStream::<_, true, UNIQUE>::create(
+                    hashes, keys, prefetch,
+                )),
             },
         }
     }
@@ -157,17 +168,19 @@ impl<T: HashtableKeyable + FixedKey, const UNIQUE: bool> FixedKeyHashJoinHashTab
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(AllUnmatchedProbeStream::create(hashes.len())),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<_, false, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &ctx.unmatched_selection,
                 )),
                 false => Ok(FixedKeyProbeStream::<_, false, UNIQUE>::create(
-                    hashes, keys,
+                    hashes, keys, prefetch,
                 )),
             },
         }
@@ -181,6 +194,7 @@ struct FixedKeyProbeStream<
 > {
     key_idx: usize,
     pointers: Vec<u64>,
+    prefetch: bool,
     probe_entry_ptr: u64,
     keys: Box<dyn KeyAccessor<Key = Key>>,
     matched_num_rows: usize,
@@ -192,10 +206,12 @@ impl<Key: FixedKey + HashtableKeyable, const MATCHED: bool, const MATCH_FIRST: b
     pub fn create(
         pointers: Vec<u64>,
         keys: Box<dyn KeyAccessor<Key = Key>>,
+        prefetch: bool,
     ) -> Box<dyn ProbeStream> {
         Box::new(FixedKeyProbeStream::<Key, MATCHED, MATCH_FIRST> {
             keys,
             pointers,
+            prefetch,
             key_idx: 0,
             probe_entry_ptr: 0,
             matched_num_rows: 0,
@@ -223,6 +239,11 @@ impl<Key: FixedKey + HashtableKeyable, const MATCHED: bool, const MATCH_FIRST: b
             assume(self.key_idx < self.pointers.len());
 
             if self.probe_entry_ptr == 0 {
+                if self.prefetch
+                    && let Some(&ahead) = self.pointers.get(self.key_idx + PREFETCH_DISTANCE)
+                {
+                    prefetch_entry(ahead);
+                }
                 self.probe_entry_ptr = self.pointers[self.key_idx];
 
                 if self.probe_entry_ptr == 0 {
@@ -290,6 +311,7 @@ struct EarlyFilteringProbeStream<
 > {
     idx: usize,
     pointers: Vec<u64>,
+    prefetch: bool,
     probe_entry_ptr: u64,
     keys: Box<dyn KeyAccessor<Key = Key>>,
     selections: &'a [u32],
@@ -304,12 +326,14 @@ impl<'a, Key: FixedKey + HashtableKeyable, const MATCHED: bool, const MATCH_FIRS
     pub fn create(
         pointers: Vec<u64>,
         keys: Box<dyn KeyAccessor<Key = Key>>,
+        prefetch: bool,
         selections: &'a [u32],
         unmatched_selection: &'a [u32],
     ) -> Box<dyn ProbeStream + 'a> {
         Box::new(EarlyFilteringProbeStream::<Key, MATCHED, MATCH_FIRST> {
             keys,
             pointers,
+            prefetch,
             selections,
             unmatched_selection,
             idx: 0,
@@ -348,6 +372,11 @@ impl<'a, Key: FixedKey + HashtableKeyable, const MATCHED: bool, const MATCH_FIRS
             assume(key_idx < self.pointers.len());
 
             if self.probe_entry_ptr == 0 {
+                if self.prefetch
+                    && let Some(&ahead) = self.selections.get(self.idx + PREFETCH_DISTANCE)
+                {
+                    prefetch_entry(self.pointers[ahead as usize]);
+                }
                 self.probe_entry_ptr = self.pointers[key_idx];
 
                 if self.probe_entry_ptr == 0 {

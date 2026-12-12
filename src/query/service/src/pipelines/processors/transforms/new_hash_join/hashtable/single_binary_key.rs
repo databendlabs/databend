@@ -19,6 +19,7 @@ use databend_common_expression::HashMethod;
 use databend_common_expression::HashMethodSingleBinary;
 use databend_common_expression::KeysState;
 use databend_common_expression::ProjectedBlock;
+use databend_common_hashtable::hash_join_fast_string_hash;
 
 use crate::pipelines::processors::transforms::SingleBinaryHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
@@ -26,6 +27,7 @@ use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtable
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 use crate::pipelines::processors::transforms::hash_join_table::STRING_EARLY_SIZE;
 use crate::pipelines::processors::transforms::hash_join_table::StringRawEntry;
+use crate::pipelines::processors::transforms::hash_join_table::should_prefetch;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::EmptyProbeStream;
@@ -68,6 +70,9 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
                 arena.as_mut_ptr().add(num_rows * ENTRY_SIZE),
             )
         };
+        let mut hashes = self
+            .hash_table
+            .bucket_prefetcher(build_keys_iter.clone().map(hash_join_fast_string_hash));
 
         for (row_index, key) in build_keys_iter.enumerate() {
             let row_ptr = RowPtr {
@@ -91,10 +96,11 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
                 );
                 std::ptr::copy_nonoverlapping(key.as_ptr(), string_local_space_ptr, key.len());
                 string_local_space_ptr = string_local_space_ptr.add(key.len());
+                // The cloned iterator yields hashes in the same order as the arena entries.
+                self.hash_table
+                    .insert_hashed(hashes.next_hash(), raw_entry_ptr);
+                raw_entry_ptr = raw_entry_ptr.add(1);
             }
-
-            self.hash_table.insert(key, raw_entry_ptr);
-            raw_entry_ptr = unsafe { raw_entry_ptr.add(1) };
         }
 
         Ok(())
@@ -130,16 +136,20 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(Box::new(EmptyProbeStream)),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<true, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &[],
                 )),
-                false => Ok(BinaryKeyProbeStream::<true, UNIQUE>::create(hashes, keys)),
+                false => Ok(BinaryKeyProbeStream::<true, UNIQUE>::create(
+                    hashes, keys, prefetch,
+                )),
             },
         }
     }
@@ -178,16 +188,20 @@ impl<const UNIQUE: bool> SingleBinaryHashJoinHashTable<UNIQUE> {
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(AllUnmatchedProbeStream::create(hashes.len())),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<false, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &ctx.unmatched_selection,
                 )),
-                false => Ok(BinaryKeyProbeStream::<false, UNIQUE>::create(hashes, keys)),
+                false => Ok(BinaryKeyProbeStream::<false, UNIQUE>::create(
+                    hashes, keys, prefetch,
+                )),
             },
         }
     }

@@ -21,6 +21,7 @@ use databend_common_hashtable::RowPtr;
 use databend_common_hashtable::hash_join_fast_string_hash;
 
 use super::HashJoinHashtableLike;
+use super::hashjoin_hashtable::BucketPrefetcher;
 use super::hashjoin_hashtable::combine_header;
 use super::hashjoin_hashtable::early_filtering;
 use super::hashjoin_hashtable::hash_bits;
@@ -62,7 +63,26 @@ impl<const UNIQUE: bool> HashJoinStringHashTable<UNIQUE> {
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn insert(&self, key: &[u8], entry_ptr: *mut StringRawEntry) {
-        let hash = hash_join_fast_string_hash(key);
+        unsafe { self.insert_hashed(hash_join_fast_string_hash(key), entry_ptr) };
+    }
+
+    pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
+        &self,
+        ahead: I,
+    ) -> BucketPrefetcher<I> {
+        BucketPrefetcher::new(
+            self.atomic_pointers,
+            self.hash_shift,
+            self.pointers.len(),
+            ahead,
+        )
+    }
+
+    /// # Safety
+    /// `hash` must be the table hash of the key, and `entry_ptr` must point to a writable
+    /// entry that stays alive through the probe phase.
+    #[inline(always)]
+    pub(crate) unsafe fn insert_hashed(&self, hash: u64, entry_ptr: *mut StringRawEntry) {
         let index = (hash >> self.hash_shift) as usize;
         let new_header = new_header(entry_ptr as u64, hash);
         // # Safety

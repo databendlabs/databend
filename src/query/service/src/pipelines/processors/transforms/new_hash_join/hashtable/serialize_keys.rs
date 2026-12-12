@@ -24,13 +24,17 @@ use databend_common_expression::KeysState;
 use databend_common_expression::ProjectedBlock;
 use databend_common_expression::types::BinaryColumn;
 use databend_common_expression::types::NarrowBuffer;
+use databend_common_hashtable::hash_join_fast_string_hash;
 
 use crate::pipelines::processors::transforms::SerializerHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
+use crate::pipelines::processors::transforms::hash_join_table::PREFETCH_DISTANCE;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 use crate::pipelines::processors::transforms::hash_join_table::STRING_EARLY_SIZE;
 use crate::pipelines::processors::transforms::hash_join_table::StringRawEntry;
+use crate::pipelines::processors::transforms::hash_join_table::prefetch_entry;
+use crate::pipelines::processors::transforms::hash_join_table::should_prefetch;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::new_hash_join::hashtable::basic::EmptyProbeStream;
@@ -72,6 +76,9 @@ impl<const UNIQUE: bool> SerializerHashJoinHashTable<UNIQUE> {
                 arena.as_mut_ptr().add(num_rows * ENTRY_SIZE),
             )
         };
+        let mut hashes = self
+            .hash_table
+            .bucket_prefetcher(build_keys_iter.clone().map(hash_join_fast_string_hash));
 
         for (row_index, key) in build_keys_iter.enumerate() {
             let row_ptr = RowPtr {
@@ -95,10 +102,11 @@ impl<const UNIQUE: bool> SerializerHashJoinHashTable<UNIQUE> {
                 );
                 std::ptr::copy_nonoverlapping(key.as_ptr(), string_local_space_ptr, key.len());
                 string_local_space_ptr = string_local_space_ptr.add(key.len());
+                // The cloned iterator yields hashes in the same order as the arena entries.
+                self.hash_table
+                    .insert_hashed(hashes.next_hash(), raw_entry_ptr);
+                raw_entry_ptr = raw_entry_ptr.add(1);
             }
-
-            self.hash_table.insert(key, raw_entry_ptr);
-            raw_entry_ptr = unsafe { raw_entry_ptr.add(1) };
         }
 
         Ok(())
@@ -130,16 +138,20 @@ impl<const UNIQUE: bool> SerializerHashJoinHashTable<UNIQUE> {
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(Box::new(EmptyProbeStream)),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<true, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &[],
                 )),
-                false => Ok(BinaryKeyProbeStream::<true, UNIQUE>::create(hashes, keys)),
+                false => Ok(BinaryKeyProbeStream::<true, UNIQUE>::create(
+                    hashes, keys, prefetch,
+                )),
             },
         }
     }
@@ -174,16 +186,20 @@ impl<const UNIQUE: bool> SerializerHashJoinHashTable<UNIQUE> {
         ctx.probed_rows += probed_rows;
         ctx.matched_rows += matched_rows;
 
+        let prefetch = should_prefetch(self.hash_table.pointers.len());
         match matched_rows {
             0 => Ok(AllUnmatchedProbeStream::create(hashes.len())),
             _ => match enable_early_filtering {
                 true => Ok(EarlyFilteringProbeStream::<false, UNIQUE>::create(
                     hashes,
                     keys,
+                    prefetch,
                     &ctx.selection,
                     &ctx.unmatched_selection,
                 )),
-                false => Ok(BinaryKeyProbeStream::<false, UNIQUE>::create(hashes, keys)),
+                false => Ok(BinaryKeyProbeStream::<false, UNIQUE>::create(
+                    hashes, keys, prefetch,
+                )),
             },
         }
     }
@@ -245,6 +261,7 @@ impl KeyAccessor for DictKeys {
 pub struct BinaryKeyProbeStream<const MATCHED: bool, const MATCH_FIRST: bool> {
     key_idx: usize,
     pointers: Vec<u64>,
+    prefetch: bool,
     keys: Box<dyn KeyAccessor<Key = [u8]>>,
     probe_entry_ptr: u64,
     matched_num_rows: usize,
@@ -254,10 +271,12 @@ impl<const MATCHED: bool, const MATCH_FIRST: bool> BinaryKeyProbeStream<MATCHED,
     pub fn create(
         pointers: Vec<u64>,
         keys: Box<dyn KeyAccessor<Key = [u8]>>,
+        prefetch: bool,
     ) -> Box<dyn ProbeStream> {
         Box::new(BinaryKeyProbeStream::<MATCHED, MATCH_FIRST> {
             keys,
             pointers,
+            prefetch,
             key_idx: 0,
             probe_entry_ptr: 0,
             matched_num_rows: 0,
@@ -285,6 +304,11 @@ impl<const MATCHED: bool, const MATCH_FIRST: bool> ProbeStream
             assume(self.key_idx < self.pointers.len());
 
             if self.probe_entry_ptr == 0 {
+                if self.prefetch
+                    && let Some(&ahead) = self.pointers.get(self.key_idx + PREFETCH_DISTANCE)
+                {
+                    prefetch_entry(ahead);
+                }
                 self.probe_entry_ptr = self.pointers[self.key_idx];
 
                 if self.probe_entry_ptr == 0 {
@@ -359,6 +383,7 @@ impl<const MATCHED: bool, const MATCH_FIRST: bool> ProbeStream
 pub struct EarlyFilteringProbeStream<'a, const MATCHED: bool, const MATCH_FIRST: bool> {
     idx: usize,
     pointers: Vec<u64>,
+    prefetch: bool,
     keys: Box<dyn KeyAccessor<Key = [u8]>>,
     probe_entry_ptr: u64,
     selections: &'a [u32],
@@ -373,12 +398,14 @@ impl<'a, const MATCHED: bool, const MATCH_FIRST: bool>
     pub fn create(
         pointers: Vec<u64>,
         keys: Box<dyn KeyAccessor<Key = [u8]>>,
+        prefetch: bool,
         selections: &'a [u32],
         unmatched_selection: &'a [u32],
     ) -> Box<dyn ProbeStream + 'a> {
         Box::new(EarlyFilteringProbeStream::<'a, MATCHED, MATCH_FIRST> {
             keys,
             pointers,
+            prefetch,
             selections,
             unmatched_selection,
             idx: 0,
@@ -417,6 +444,11 @@ impl<'a, const MATCHED: bool, const MATCH_FIRST: bool> ProbeStream
             assume(key_idx < self.pointers.len());
 
             if self.probe_entry_ptr == 0 {
+                if self.prefetch
+                    && let Some(&ahead) = self.selections.get(self.idx + PREFETCH_DISTANCE)
+                {
+                    prefetch_entry(self.pointers[ahead as usize]);
+                }
                 self.probe_entry_ptr = self.pointers[key_idx];
 
                 if self.probe_entry_ptr == 0 {
