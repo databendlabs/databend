@@ -224,9 +224,10 @@ pub(crate) fn serialize_block_for_thread(
 pub enum BodyCompression {
     Lz4,
     Zstd,
-    /// Fast C `zstd` negative level using a thread-local `ZSTD_CCtx` + scratch
-    /// buffer and standard `ZSTD_BODY_MARKER` framing (backward-compatible with all receivers).
-    FastZstd,
+    /// Fast C `zstd` negative level (e.g. `-5` or `-10`) using a thread-local
+    /// `ZSTD_CCtx` + scratch buffer and standard `ZSTD_BODY_MARKER` framing
+    /// (backward-compatible with all receivers).
+    FastZstd(i32),
 }
 
 impl From<FlightCompression> for BodyCompression {
@@ -238,11 +239,11 @@ impl From<FlightCompression> for BodyCompression {
     }
 }
 
-const FLIGHT_FAST_ZSTD_LEVEL: i32 = -15;
+pub(crate) const FLIGHT_FAST_ZSTD_LEVEL: i32 = -5;
 const MAX_FLIGHT_ZSTD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {
-    static FLIGHT_FAST_ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+    static FLIGHT_FAST_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
         const { RefCell::new(None) };
     static FLIGHT_FAST_ZSTD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static FLIGHT_ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
@@ -313,17 +314,17 @@ fn compress_body(compression: BodyCompression, body: &[u8]) -> Result<(Vec<u8>, 
             data.extend_from_slice(&compressed);
             Ok((data, ZSTD_BODY_MARKER))
         }
-        BodyCompression::FastZstd => {
+        BodyCompression::FastZstd(level) => {
             let size = u32::try_from(body.len()).map_err(|_| {
                 ErrorCode::Internal(format!("IPC body of {} bytes is too large", body.len()))
             })?;
             let data = FLIGHT_FAST_ZSTD_COMPRESSOR.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let compressor = match guard.as_mut() {
-                    Some(c) => c,
-                    None => {
-                        let c = zstd::bulk::Compressor::new(FLIGHT_FAST_ZSTD_LEVEL)?;
-                        guard.insert(c)
+                    Some((cached_level, c)) if *cached_level == level => c,
+                    _ => {
+                        let c = zstd::bulk::Compressor::new(level)?;
+                        &mut guard.insert((level, c)).1
                     }
                 };
                 FLIGHT_FAST_ZSTD_SCRATCH.with(|scratch_cell| {

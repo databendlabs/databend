@@ -151,35 +151,6 @@ impl TempDirManager {
         Ok(false)
     }
 
-    /// Remove `query_id`'s local spill directory only when no live `TempPath`
-    /// handles remain in it. Safe to call on worker nodes when an operator's
-    /// local spiller drops, without interfering with other operators sharing
-    /// the same query directory.
-    pub fn drop_disk_spill_dir_if_empty(
-        self: &Arc<TempDirManager>,
-        query_id: &str,
-    ) -> Result<bool> {
-        let path = match self.root.as_ref() {
-            None => return Ok(false),
-            Some(root) => root.join(query_id).into_boxed_path(),
-        };
-
-        let mut group = self.group.lock().unwrap();
-        let is_empty = group
-            .dirs
-            .get(&path)
-            .is_some_and(|info| info.count.load(Ordering::SeqCst) == 0);
-        if is_empty {
-            group.dirs.remove(&path);
-            match fs::remove_dir_all(&path) {
-                Ok(_) => return Ok(true),
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound) => {}
-                res => res?,
-            }
-        }
-        Ok(false)
-    }
-
     #[allow(clippy::map_entry)]
     pub fn drop_disk_spill_dir_unknown(
         self: &Arc<TempDirManager>,
@@ -222,28 +193,6 @@ impl TempDirManager {
 
     pub fn block_alignment(&self) -> Alignment {
         self.alignment
-    }
-
-    /// Available local spill bytes bounded by `limit`, `global_limit`, and
-    /// current free disk space above `reserved`. Returns `0` when local spill
-    /// is disabled or full.
-    pub fn available_disk_bytes(&self, limit: usize) -> usize {
-        let Some(root) = self.root.as_ref() else {
-            return 0;
-        };
-        if limit == 0 || self.global_limit == 0 {
-            return 0;
-        }
-        let used = self.group.lock().unwrap().size();
-        let global_avail = self.global_limit.saturating_sub(used);
-        let fs_avail = match statvfs(root.as_ref()) {
-            Ok(stat) => {
-                let free_blocks = stat.f_bavail.saturating_sub(self.reserved);
-                (free_blocks as u128 * stat.f_frsize as u128).min(usize::MAX as u128) as usize
-            }
-            Err(_) => 0,
-        };
-        limit.min(global_avail).min(fs_avail)
     }
 
     fn insufficient_disk(&self, grow: u64) -> io::Result<bool> {
@@ -504,8 +453,6 @@ mod tests {
         TempDirManager::init(&config, "test_tenant")?;
 
         let mgr: Arc<TempDirManager> = TempDirManager::instance();
-        assert_eq!(0, mgr.available_disk_bytes(0));
-        assert!(mgr.available_disk_bytes(1 << 20) <= (1 << 20));
         let dir = mgr.get_disk_spill_dir(1 << 30, "some_query").unwrap();
         let mut path = dir.new_file_with_size(110)?.unwrap();
 
@@ -516,15 +463,12 @@ mod tests {
 
         assert_eq!(1, dir.dir_info.count.load(Ordering::Relaxed));
         assert_eq!(100, *dir.dir_info.size.lock().unwrap());
-        assert!(!mgr.drop_disk_spill_dir_if_empty("some_query")?);
 
         let path_str = path.as_ref().to_str().unwrap().to_string();
         drop(path);
 
         assert_eq!(0, dir.dir_info.count.load(Ordering::Relaxed));
         assert_eq!(0, *dir.dir_info.size.lock().unwrap());
-        assert!(mgr.drop_disk_spill_dir_if_empty("some_query")?);
-        assert!(!dir.path().exists());
 
         assert_matches!(fs::read_to_string(path_str), Err(_));
 

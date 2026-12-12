@@ -27,6 +27,7 @@ pub(crate) use hilbert_recluster::HilbertReclusterStrategy;
 pub(crate) use linear_recluster::LinearReclusterStrategy;
 pub(crate) use linear_recluster::select_scalar_segments;
 pub use range_recluster::DistributedRangeReclusterPlan;
+pub use range_recluster::NodeTightBlocks;
 pub use range_recluster::compute_split_keys;
 pub use range_recluster::route_key_to_bucket;
 pub use recluster_mutator::ReclusterCandidateWindow;

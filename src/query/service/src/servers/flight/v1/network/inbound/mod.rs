@@ -33,3 +33,4 @@ pub mod exchange_queue;
 pub use exchange_frame_router::ExchangeFrameRouter;
 pub use exchange_queue::ExchangeQueueReceiver;
 pub use exchange_queue::ExchangeReceiveChannels;
+pub use exchange_queue::RawFlightDataMeta;

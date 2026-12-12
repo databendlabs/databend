@@ -1502,6 +1502,8 @@ impl FragmentCoordinator {
                     destination_channels: exchange.destination_channels.clone(),
                     shuffle_scatter: exchange_injector
                         .flight_scatter(&info.query_ctx, data_exchange)?,
+                    pass_through_remote_flight: exchange_injector.pass_through_remote_flight(),
+                    flight_body_compression: exchange_injector.flight_body_compression(),
                 }),
             )),
         }

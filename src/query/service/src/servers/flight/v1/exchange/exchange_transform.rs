@@ -249,11 +249,20 @@ impl ExchangeTransform {
 
         let mut items = Vec::with_capacity(local_threads);
         for (idx, receiver) in receive_channels.receivers.iter().enumerate() {
+            let queue_receiver = if params.pass_through_remote_flight {
+                ExchangeQueueReceiver::create_with_remote_passthrough(
+                    &params.schema,
+                    receiver.clone(),
+                )
+            } else {
+                ExchangeQueueReceiver::create(&params.schema, receiver.clone())
+            };
+            let recv_coalesce = (!params.pass_through_remote_flight).then_some(coalesce);
             items.push(ExchangeRecvTransform::create_item(
                 idx,
-                ExchangeQueueReceiver::create(&params.schema, receiver.clone()),
+                queue_receiver,
                 waker.clone(),
-                Some(coalesce),
+                recv_coalesce,
             ));
         }
 

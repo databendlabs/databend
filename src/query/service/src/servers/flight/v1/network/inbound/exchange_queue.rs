@@ -22,8 +22,11 @@ use async_channel::Sender;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
+use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::local_block_meta_serde;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::super::wire_format::deserialize_flight_data;
@@ -127,12 +130,40 @@ impl LocalQueueItem {
     }
 }
 
+/// Carries an untouched remote `FlightData` frame (with `tid` already stripped)
+/// inside an empty `DataBlock` when a `GlobalShuffleExchange` consumer defers
+/// wire decompression (avoiding double compression/decompression in wide-table
+/// `RECLUSTER FINAL`).
+pub struct RawFlightDataMeta {
+    pub flight_data: FlightData,
+}
+
+impl RawFlightDataMeta {
+    pub fn create(flight_data: FlightData) -> BlockMetaInfoPtr {
+        Box::new(Self { flight_data })
+    }
+}
+
+impl std::fmt::Debug for RawFlightDataMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawFlightDataMeta")
+            .field("body_len", &self.flight_data.data_body.len())
+            .finish()
+    }
+}
+
+local_block_meta_serde!(RawFlightDataMeta);
+
+#[typetag::serde(name = "raw_flight_data")]
+impl BlockMetaInfo for RawFlightDataMeta {}
+
 /// Receives from an exchange queue, returning local blocks directly and decoding
 /// remote items into blocks on the thread polling `recv_block`.
 pub struct ExchangeQueueReceiver {
     receiver: Receiver<QueueItem>,
     schema: DataSchemaRef,
     arrow_schema: Arc<ArrowSchema>,
+    pass_through_remote: bool,
 }
 
 impl ExchangeQueueReceiver {
@@ -141,6 +172,21 @@ impl ExchangeQueueReceiver {
             receiver,
             arrow_schema: Arc::new(ArrowSchema::from(schema.as_ref())),
             schema: schema.clone(),
+            pass_through_remote: false,
+        })
+    }
+
+    /// Like [`Self::create`], but delivers remote `FlightData` frames wrapped in
+    /// [`RawFlightDataMeta`] without eagerly decoding them.
+    pub fn create_with_remote_passthrough(
+        schema: &DataSchemaRef,
+        receiver: Receiver<QueueItem>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            receiver,
+            arrow_schema: Arc::new(ArrowSchema::from(schema.as_ref())),
+            schema: schema.clone(),
+            pass_through_remote: true,
         })
     }
 
@@ -156,6 +202,13 @@ impl ExchangeQueueReceiver {
             Ok(QueueItem::LocalData(v)) => Ok(Some(v.into_data())),
             Ok(QueueItem::RemoteData(r)) => {
                 let flight_data = strip_tid(r.into_data());
+                if self.pass_through_remote {
+                    return Ok(Some(DataBlock::new_with_meta(
+                        vec![],
+                        0,
+                        Some(RawFlightDataMeta::create(flight_data)),
+                    )));
+                }
                 Ok(Some(deserialize_flight_data(
                     flight_data,
                     &self.schema,

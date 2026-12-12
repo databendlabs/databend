@@ -70,6 +70,7 @@ mod physical_udf;
 mod physical_union_all;
 mod physical_window;
 mod physical_window_partition;
+mod recluster_range_stream;
 mod runtime_filter;
 mod runtime_scan_filter;
 

@@ -432,22 +432,11 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
             (None, (u32::MAX, None))
         };
 
-        let mut spilling = false;
         while let Some(data) = merger.next_block()? {
             check_interrupt()?;
 
             let mut block = base.new_block(data);
-            if !spilling && base.spiller.memory_settings().check_spill() {
-                for b in sorted.blocks.iter_mut().skip(1) {
-                    check_interrupt()?;
-
-                    b.spill(&base.spiller)?;
-                }
-                spilling = true;
-            }
-            if spilling {
-                block.spill(&base.spiller)?;
-            }
+            block.spill(&base.spiller)?;
             sorted.blocks.push_back(block);
         }
         debug_assert!(merger.is_finished());
@@ -903,9 +892,6 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
 
     fn take_next_block(&mut self) -> DataBlock {
         let mut block = self.blocks.pop_front().unwrap();
-        if let Some(location) = block.location.take() {
-            self.spiller.remove(&location);
-        }
         block.data.take().unwrap()
     }
 

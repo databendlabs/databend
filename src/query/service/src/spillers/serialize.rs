@@ -59,40 +59,33 @@ pub enum Layout {
     Aggregate,
 }
 
-/// Fast C `zstd` level used for local NVMe/EBS sort spill compression.
-/// Level `1` delivers ~830 MB/s compress and ~2.0 GB/s decompress per core on
-/// ARM64 (`24 GB/s` across 28 cores) while achieving ~9.8x compression on wide
-/// JSON blocks — cutting local disk I/O and spill footprint by ~33% vs `-5` so
-/// spilled runs stay hot in OS page cache and avoid saturating cloud EBS/NVMe bandwidth.
-const LOCAL_SPILL_ZSTD_LEVEL: i32 = 1;
-const MAX_LOCAL_SPILL_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IPC_ZSTD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {
-    static LOCAL_SPILL_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+    static IPC_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
         const { RefCell::new(None) };
-    static LOCAL_SPILL_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static LOCAL_SPILL_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+    static IPC_ZSTD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static IPC_ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
 
-fn compress_local_spill_zstd(body: &[u8]) -> Result<Option<Vec<u8>>> {
+fn compress_ipc_zstd_with_level(body: &[u8], level: i32) -> Result<Option<Vec<u8>>> {
     let Ok(orig_len) = u32::try_from(body.len()) else {
         return Ok(None);
     };
-    LOCAL_SPILL_COMPRESSOR.with(|cell| {
+    IPC_ZSTD_COMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let compressor = match guard.as_mut() {
-            Some(c) => c,
-            None => {
-                let c = zstd::bulk::Compressor::new(LOCAL_SPILL_ZSTD_LEVEL).map_err(|err| {
-                    ErrorCode::Internal(format!(
-                        "failed to init local spill zstd compressor: {err}"
-                    ))
-                })?;
-                guard.insert(c)
-            }
-        };
-        LOCAL_SPILL_SCRATCH.with(|scratch_cell| {
+        let needs_init = guard.as_ref().is_none_or(|(lvl, _)| *lvl != level);
+        if needs_init {
+            let c = zstd::bulk::Compressor::new(level).map_err(|err| {
+                ErrorCode::Internal(format!(
+                    "failed to init IPC zstd compressor (level {level}): {err}"
+                ))
+            })?;
+            *guard = Some((level, c));
+        }
+        let (_, compressor) = guard.as_mut().unwrap();
+        IPC_ZSTD_SCRATCH.with(|scratch_cell| {
             let mut scratch = scratch_cell.borrow_mut();
             scratch.clear();
             let bound = zstd::zstd_safe::compress_bound(body.len());
@@ -102,12 +95,12 @@ fn compress_local_spill_zstd(body: &[u8]) -> Result<Option<Vec<u8>>> {
             compressor
                 .compress_to_buffer(body, &mut *scratch)
                 .map_err(|err| {
-                    ErrorCode::Internal(format!("failed to compress local sort spill block: {err}"))
+                    ErrorCode::Internal(format!("failed to compress IPC zstd block: {err}"))
                 })?;
             let mut out = Vec::with_capacity(4 + scratch.len());
             out.extend_from_slice(&orig_len.to_le_bytes());
             out.extend_from_slice(&scratch);
-            if scratch.capacity() > MAX_LOCAL_SPILL_SCRATCH_BYTES {
+            if scratch.capacity() > MAX_IPC_ZSTD_SCRATCH_BYTES {
                 *scratch = Vec::new();
             }
             Ok(Some(out))
@@ -115,47 +108,43 @@ fn compress_local_spill_zstd(body: &[u8]) -> Result<Option<Vec<u8>>> {
     })
 }
 
-fn decompress_local_spill_zstd(raw: &[u8]) -> Result<Vec<u8>> {
+fn decompress_ipc_zstd(raw: &[u8]) -> Result<Vec<u8>> {
     let Some((size_bytes, frame)) = raw.split_first_chunk::<4>() else {
-        return Err(ErrorCode::BadBytes("truncated local sort spill block"));
+        return Err(ErrorCode::BadBytes("truncated IPC zstd block"));
     };
     let orig_len = u32::from_le_bytes(*size_bytes) as usize;
-    LOCAL_SPILL_DECOMPRESSOR.with(|cell| {
+    IPC_ZSTD_DECOMPRESSOR.with(|cell| {
         let mut guard = cell.borrow_mut();
         let decompressor = match guard.as_mut() {
             Some(d) => d,
             None => {
                 let d = zstd::bulk::Decompressor::new().map_err(|err| {
-                    ErrorCode::Internal(format!(
-                        "failed to init local spill zstd decompressor: {err}"
-                    ))
+                    ErrorCode::Internal(format!("failed to init IPC zstd decompressor: {err}"))
                 })?;
                 guard.insert(d)
             }
         };
         decompressor.decompress(frame, orig_len).map_err(|err| {
-            ErrorCode::BadBytes(format!(
-                "failed to decompress local sort spill block: {err}"
-            ))
+            ErrorCode::BadBytes(format!("failed to decompress IPC zstd block: {err}"))
         })
     })
 }
 
-/// Whole-body Arrow IPC + fast C `zstd` layout for local NVMe sort spilling.
+/// Whole-body Arrow IPC + fast C `zstd` layout for in-memory compressed bucket buffering.
 ///
 /// Compresses the entire IPC body in one reused `ZSTD_CCtx` call while keeping
-/// the small flatbuffer IPC header and cached schemas in memory, avoiding Parquet
-/// page/footer overhead, per-column Arrow IPC framing, and slow pure-Rust LZ4.
+/// the small flatbuffer IPC header and cached schemas in memory.
 #[derive(Debug, Clone)]
-pub(super) struct LocalIpcZstdLayout {
+pub(crate) struct LocalIpcZstdLayout {
     data_schema: DataSchemaRef,
     arrow_schema: Arc<Schema>,
     ipc_message: Bytes,
 }
 
-pub(super) fn serialize_local_ipc_zstd(
+pub(crate) fn serialize_local_ipc_zstd_with_level(
     block: &DataBlock,
     cached_schema: &OnceLock<(DataSchemaRef, Arc<Schema>)>,
+    level: i32,
 ) -> Result<Option<(LocalIpcZstdLayout, Vec<u8>)>> {
     if block.is_empty() || block.num_columns() == 0 {
         return Ok(None);
@@ -186,7 +175,7 @@ pub(super) fn serialize_local_ipc_zstd(
     if !dicts.is_empty() {
         return Ok(None);
     }
-    let Some(compressed) = compress_local_spill_zstd(&encoded.arrow_data)? else {
+    let Some(compressed) = compress_ipc_zstd_with_level(&encoded.arrow_data, level)? else {
         return Ok(None);
     };
     Ok(Some((
@@ -199,18 +188,17 @@ pub(super) fn serialize_local_ipc_zstd(
     )))
 }
 
-pub(super) fn deserialize_local_ipc_zstd(
+pub(crate) fn deserialize_local_ipc_zstd(
     layout: &LocalIpcZstdLayout,
     data: Buffer,
 ) -> Result<DataBlock> {
     let raw = data.to_bytes();
-    let body = decompress_local_spill_zstd(&raw)?;
-    let message = arrow_ipc::root_as_message(&layout.ipc_message).map_err(|err| {
-        ErrorCode::BadBytes(format!("invalid local sort spill IPC header: {err:?}"))
-    })?;
+    let body = decompress_ipc_zstd(&raw)?;
+    let message = arrow_ipc::root_as_message(&layout.ipc_message)
+        .map_err(|err| ErrorCode::BadBytes(format!("invalid local IPC zstd header: {err:?}")))?;
     let batch = message
         .header_as_record_batch()
-        .ok_or_else(|| ErrorCode::BadBytes("local sort spill IPC header is not a record batch"))?;
+        .ok_or_else(|| ErrorCode::BadBytes("local IPC zstd header is not a record batch"))?;
     let record_batch = arrow_ipc::reader::read_record_batch(
         &arrow_buffer::Buffer::from_vec(body),
         batch,
@@ -439,10 +427,17 @@ mod tests {
             Int64Type::from_data(vec![1, 3, 99]),
         ]);
         let schema_cache = OnceLock::new();
-        let (layout, compressed) = serialize_local_ipc_zstd(&block, &schema_cache)?
-            .expect("local IPC zstd encoding should succeed");
+        let (layout, compressed) = serialize_local_ipc_zstd_with_level(&block, &schema_cache, -5)?
+            .expect("fast IPC zstd encoding should succeed");
         let got = deserialize_local_ipc_zstd(&layout, Buffer::from(Bytes::from(compressed)))?;
         assert_block_value_eq(&block, &got);
+
+        let (layout_tight, compressed_tight) =
+            serialize_local_ipc_zstd_with_level(&block, &schema_cache, 1)?
+                .expect("tight IPC zstd encoding should succeed");
+        let got_tight =
+            deserialize_local_ipc_zstd(&layout_tight, Buffer::from(Bytes::from(compressed_tight)))?;
+        assert_block_value_eq(&block, &got_tight);
         Ok(())
     }
 }

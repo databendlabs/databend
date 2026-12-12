@@ -168,7 +168,7 @@ impl ExchangeSink {
             exchange_manager.get_exchange_receive_channels(query_id, exchange_id)?;
         assert_eq!(receive_channels.receivers.len(), local_threads);
 
-        let local_senders = if params.shuffle_scatter.name() == "ReclusterRangeScatter" {
+        let local_senders = if params.pass_through_remote_flight {
             let local_limit = settings
                 .get_exchange_recv_queue_bytes()?
                 .max(LOCAL_CHANNEL_MAX_BYTES);
@@ -329,10 +329,7 @@ pub(super) fn build_hash_shuffle_nodes(
     )?);
 
     let body_compression = match compression {
-        Some(c) if params.shuffle_scatter.name() == "ReclusterRangeScatter" => {
-            let _ = c;
-            Some(BodyCompression::FastZstd)
-        }
+        Some(_) if params.flight_body_compression.is_some() => params.flight_body_compression,
         other => other.map(BodyCompression::from),
     };
     let arrow_schema = Arc::new(ArrowSchema::from(params.schema.as_ref()));

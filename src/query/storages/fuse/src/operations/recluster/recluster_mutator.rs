@@ -278,10 +278,6 @@ pub struct ReclusterFinalCarry {
     pub(crate) cluster_key_id: u32,
     // Reuse block-meta decode workers across rounds of one FINAL statement.
     pub(crate) decode_runtime: Option<Arc<Runtime>>,
-    // Tripped once any node falls back to remote object-storage spill during a
-    // distributed range wave so subsequent rounds drop back to zero-spill
-    // in-memory wave budgets instead of repeatedly spilling to S3.
-    pub(crate) local_spill_disabled: bool,
     // The full pass of a vector RECLUSTER FINAL (see `vector_final_plan`): the blocks
     // present when it starts, rewritten once together regardless of level, so new
     // data is mixed with older clustered blocks. Blocks written by this pass are not
@@ -290,14 +286,6 @@ pub struct ReclusterFinalCarry {
 }
 
 impl ReclusterFinalCarry {
-    pub fn disable_local_spill(&mut self) {
-        self.local_spill_disabled = true;
-    }
-
-    pub fn local_spill_disabled(&self) -> bool {
-        self.local_spill_disabled
-    }
-
     /// Starts the full pass of a vector RECLUSTER FINAL over `blocks`, scanning the
     /// table again from the start.
     pub fn start_vector_full_pass(&mut self, blocks: HashSet<String>) {
@@ -305,14 +293,11 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Forgets the scan state, keeping a started vector full pass and any
-    /// local-spill backoff tripped during this statement.
+    /// Forgets the scan state, keeping a started vector full pass.
     pub fn reset(&mut self) {
         let vector_full_pass = self.vector_full_pass.take();
-        let local_spill_disabled = self.local_spill_disabled;
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
-        self.local_spill_disabled = local_spill_disabled;
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.

@@ -734,8 +734,9 @@ impl Processor for TransformSerializeBlock {
                     let dal = self.dal.clone();
                     let merge_hll = std::mem::take(&mut self.pending_merge_hll);
                     let logical_change = std::mem::take(&mut self.pending_logical_change);
-                    let handle = GlobalIORuntime::instance()
-                        .spawn(async move { BlockWriter::write_down(&dal, serialized).await });
+                    let handle = GlobalIORuntime::instance().spawn(async move {
+                        BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await
+                    });
                     self.in_flight_uploads.push_back(PendingUpload {
                         handle,
                         index,

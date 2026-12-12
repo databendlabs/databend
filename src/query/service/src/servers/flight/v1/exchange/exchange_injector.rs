@@ -26,6 +26,7 @@ use crate::servers::flight::v1::exchange::ShuffleExchangeParams;
 use crate::servers::flight::v1::exchange::serde::TransformExchangeDeserializer;
 use crate::servers::flight::v1::exchange::serde::TransformExchangeSerializer;
 use crate::servers::flight::v1::exchange::serde::TransformScatterExchangeSerializer;
+use crate::servers::flight::v1::network::wire_format::BodyCompression;
 use crate::servers::flight::v1::scatter::BroadcastFlightScatter;
 use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::servers::flight::v1::scatter::HashFlightScatter;
@@ -45,6 +46,19 @@ pub trait ExchangeInjector: Send + Sync + 'static {
     /// Schema of the blocks without a schema of their own sent through a global shuffle.
     fn global_shuffle_schema(&self, schema: &DataSchemaRef) -> DataSchemaRef {
         schema.clone()
+    }
+
+    /// Whether a `GlobalShuffleExchange` receiver passes remote `FlightData`
+    /// frames through untouched (`RawFlightDataMeta`) instead of decoding them
+    /// eagerly inside `ExchangeQueueReceiver`.
+    fn pass_through_remote_flight(&self) -> bool {
+        false
+    }
+
+    /// Optional override for whole-body compression on `GlobalShuffleExchange`
+    /// when `query_flight_compression` is enabled.
+    fn flight_body_compression(&self) -> Option<BodyCompression> {
+        None
     }
 
     fn apply_merge_serializer(

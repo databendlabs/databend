@@ -16,8 +16,6 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -29,7 +27,6 @@ use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_catalog::plan::ReclusterParts;
 use databend_common_catalog::table::Table;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
@@ -40,7 +37,6 @@ use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_metrics::storage::metrics_inc_segment_claim_conflicts;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
-use databend_common_settings::OutofMemoryBehavior;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::TypeChecker;
 use databend_common_sql::bind_table;
@@ -59,13 +55,13 @@ use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
 use databend_enterprise_vacuum_handler::get_vacuum_handler;
-use databend_storages_common_cache::TempDirManager;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::error;
 use log::info;
 use log::warn;
 use rand::Rng;
 
+use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
 use crate::interpreters::common::check_expected_table_id;
@@ -89,7 +85,6 @@ use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextLicense;
-use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
@@ -537,8 +532,6 @@ impl ReclusterTableInterpreter {
             tbl = self.ctx.get_table(catalog, database, table).await?;
             check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         };
-        let is_distributed_range = matches!(candidate, ReclusterCandidate::DistributedRange(_));
-        let remote_spill_observed = Arc::new(AtomicBool::new(false));
         let mut physical_plan = match candidate {
             ReclusterCandidate::Linear { parts, snapshot } => {
                 self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?
@@ -556,7 +549,6 @@ impl ReclusterTableInterpreter {
             let catalog = self.plan.catalog.clone();
             let database = self.plan.database.clone();
             let table = self.plan.table.clone();
-            let remote_spill_observed = remote_spill_observed.clone();
             build_res.main_pipeline.set_on_finished(always_callback(
                 move |info: &ExecutionInfo| {
                     // Retain parent-write refresh hints and published output
@@ -565,9 +557,6 @@ impl ReclusterTableInterpreter {
 
                     ctx.unload_spill_meta();
                     hook_clear_m_cte_temp_table(&ctx)?;
-                    if is_distributed_range && ctx.get_total_spill_progress().file_nums > 0 {
-                        remote_spill_observed.store(true, Ordering::Relaxed);
-                    }
                     hook_vacuum_temp_files(&ctx)?;
                     // RECLUSTER FINAL runs independent pipelines under one query id.
                     // We allow hook vacuum to be best-effort for each round, and avoid
@@ -610,16 +599,6 @@ impl ReclusterTableInterpreter {
         // window is acceptable: refresh and task planning normally outlast claim cleanup, and any
         // skipped work remains eligible for a later recluster.
         drop(complete_executor);
-
-        if remote_spill_observed.load(Ordering::Relaxed) {
-            warn!(
-                event = "recluster.range_nvme_backoff",
-                database = database.as_str(),
-                table = table.as_str();
-                "Distributed range recluster observed remote spill fallback; disabling NVMe wave expansion for remaining rounds"
-            );
-            linear_final_carry.disable_local_spill();
-        }
 
         execution_result?;
         Ok(ReclusterRoundOutcome::Committed)
@@ -667,19 +646,6 @@ impl ReclusterTableInterpreter {
     ) -> Result<Option<(DistributedRangeReclusterPlan, Vec<String>)>> {
         let fuse_table = FuseTable::try_from_table(tbl)?;
         let mode = self.recluster_mode(fuse_table);
-        let settings = self.ctx.get_settings();
-        let local_spill_budget_per_node = if !linear_final_carry.local_spill_disabled()
-            && self.ctx.get_enable_sort_spill()
-            && (settings.get_max_query_memory_usage()? == 0
-                || matches!(
-                    settings.get_query_out_of_memory_behavior()?,
-                    OutofMemoryBehavior::Spilling
-                )) {
-            let sort_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
-            TempDirManager::instance().available_disk_bytes(sort_limit)
-        } else {
-            0
-        };
         let Some(plan) = fuse_table
             .plan_distributed_range_recluster(
                 self.ctx.clone(),
@@ -688,7 +654,6 @@ impl ReclusterTableInterpreter {
                 mode,
                 linear_final_carry,
                 claimed_segments,
-                local_spill_budget_per_node,
             )
             .await?
         else {
@@ -768,6 +733,13 @@ impl ReclusterTableInterpreter {
         };
 
         let split_keys = plan.split_keys;
+        let node_ids: Vec<String> = self
+            .ctx
+            .get_cluster()
+            .get_nodes()
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
         let source = PhysicalPlan::new(ReclusterRangeSource {
             meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
             source: Box::new(data_source_plan),
@@ -795,6 +767,10 @@ impl ReclusterTableInterpreter {
             total_bytes: plan.total_bytes,
             total_compressed: plan.total_compressed,
             split_keys,
+            buckets_per_node: plan.buckets_per_node,
+            node_ids,
+            tight_blocks_by_node: plan.tight_blocks_by_node,
+            in_mem_compressed_budget_per_node: plan.in_mem_compressed_budget_per_node,
             virtual_column_layout: plan.virtual_column_layout,
         });
         let merged = PhysicalPlan::new(Exchange {

@@ -57,20 +57,6 @@ impl OrderedBlockCompactBuilder {
         }
     }
 
-    /// Flush any staged and pending blocks as an explicit ordered run boundary
-    /// (for example between interleaved range buckets sharing a sort channel).
-    pub fn flush_current(&mut self) -> Option<DataBlock> {
-        self.staged_blocks.append(&mut self.pending_blocks);
-        if self.staged_blocks.is_empty() {
-            None
-        } else {
-            Some(Self::create_output_data(
-                &mut self.staged_blocks,
-                self.thresholds,
-            ))
-        }
-    }
-
     fn create_output_data(blocks: &mut BlockGroup, thresholds: BlockThresholds) -> DataBlock {
         // Ordered compact keeps input order first; the final materialization decides
         // whether the buffered group can stay as-is, should be concatenated, or must split.

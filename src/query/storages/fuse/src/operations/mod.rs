@@ -61,6 +61,7 @@ pub use read::RuntimeFilterPredicateRef;
 pub use read::row_fetch_processor;
 pub use recluster::CandidateScore;
 pub use recluster::DistributedRangeReclusterPlan;
+pub use recluster::NodeTightBlocks;
 pub use recluster::ReclusterCandidateWindow;
 pub use recluster::ReclusterFinalCarry;
 pub use recluster::ReclusterMode;
