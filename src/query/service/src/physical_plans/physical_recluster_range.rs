@@ -107,6 +107,7 @@ use crate::servers::flight::v1::network::wire_format::FLIGHT_FAST_ZSTD_LEVEL;
 use crate::servers::flight::v1::network::wire_format::deserialize_flight_data;
 use crate::servers::flight::v1::network::wire_format::encode_block_for_thread;
 use crate::servers::flight::v1::network::wire_format::flight_data_size;
+use crate::servers::flight::v1::network::wire_format::flight_data_uncompressed_body_size;
 use crate::servers::flight::v1::network::wire_format::strip_tid;
 use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::sessions::QueryContext;
@@ -889,9 +890,11 @@ struct NodeReclusterState {
     buckets: Vec<Mutex<BucketInputs>>,
     total_phase_a_comp: AtomicUsize,
     unpack_state: Mutex<UnpackState>,
+    unpack_in_flight: Arc<AtomicUsize>,
+    unpack_pending_bytes: Arc<AtomicUsize>,
     live_unpacked_bytes: AtomicUsize,
     live_sort_bytes: Arc<AtomicUsize>,
-    unpack_notify: Notify,
+    unpack_notify: Arc<Notify>,
     bucket_blockers: Vec<AtomicUsize>,
     tight_blockers: Vec<AtomicUsize>,
     buckets_dispatched: AtomicUsize,
@@ -1010,9 +1013,11 @@ impl NodeReclusterState {
             buckets: (0..buckets_per_node).map(|_| Mutex::default()).collect(),
             total_phase_a_comp: AtomicUsize::new(0),
             unpack_state: Mutex::default(),
+            unpack_in_flight: Arc::new(AtomicUsize::new(0)),
+            unpack_pending_bytes: Arc::new(AtomicUsize::new(0)),
             live_unpacked_bytes: AtomicUsize::new(0),
             live_sort_bytes: Arc::new(AtomicUsize::new(0)),
-            unpack_notify: Notify::new(),
+            unpack_notify: Arc::new(Notify::new()),
             bucket_blockers,
             tight_blockers,
             buckets_dispatched: AtomicUsize::new(0),
@@ -1108,18 +1113,36 @@ impl NodeReclusterState {
                 && self.total_live_bytes() < self.max_live_bytes.saturating_mul(65) / 100)
     }
 
+    fn can_dispatch_unpack(&self, est: usize) -> bool {
+        let in_flight = self.unpack_in_flight.load(Ordering::Acquire);
+        if in_flight == 0 {
+            return true;
+        }
+        let max_conc = (self.num_workers / 2).clamp(2, 8);
+        let pending = self
+            .unpack_pending_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(est);
+        in_flight < max_conc
+            && self.total_live_bytes().saturating_add(est)
+                <= self.max_live_bytes.saturating_mul(75) / 100
+            && self.check_node_headroom(pending).is_ok()
+    }
+
     fn has_unpack_work(&self) -> bool {
         if self.phase_a_done.load(Ordering::Acquire) < self.num_workers {
             return false;
         }
         let st = self.unpack_state.lock().unwrap();
         match &st.active {
-            Some((_, items, _)) => !items.is_empty(),
+            Some((_, items, _)) => items
+                .last()
+                .is_some_and(|fd| self.can_dispatch_unpack(flight_data_decoded_est(fd))),
             None => st.next_ch < self.num_workers && self.can_start_next_channel(),
         }
     }
 
-    fn poll_unpack_work(&self) -> Option<(usize, FlightData)> {
+    fn poll_unpack_work(&self) -> Option<(usize, FlightData, UnpackGuard)> {
         if self.phase_a_done.load(Ordering::Acquire) < self.num_workers {
             return None;
         }
@@ -1129,7 +1152,22 @@ impl NodeReclusterState {
             let mut out = None;
             loop {
                 if let Some((ch, items, _)) = &mut st.active {
-                    out = items.pop().map(|fd| (*ch, fd));
+                    let Some(next) = items.last() else {
+                        break;
+                    };
+                    let est = flight_data_decoded_est(next);
+                    if !self.can_dispatch_unpack(est) {
+                        break;
+                    }
+                    let fd = items.pop().unwrap();
+                    let guard = UnpackGuard::acquire(
+                        self.live_sort_bytes.clone(),
+                        self.unpack_in_flight.clone(),
+                        self.unpack_pending_bytes.clone(),
+                        self.unpack_notify.clone(),
+                        est,
+                    );
+                    out = Some((*ch, fd, guard));
                     break;
                 }
                 if st.next_ch >= self.num_workers || !self.can_start_next_channel() {
@@ -1151,9 +1189,17 @@ impl NodeReclusterState {
                     empty_ranges.push((lo, hi));
                     continue;
                 };
+                let est = flight_data_decoded_est(&first);
+                let guard = UnpackGuard::acquire(
+                    self.live_sort_bytes.clone(),
+                    self.unpack_in_flight.clone(),
+                    self.unpack_pending_bytes.clone(),
+                    self.unpack_notify.clone(),
+                    est,
+                );
                 let rem = frames.len() + 1;
                 st.active = Some((ch, frames, rem));
-                out = Some((ch, first));
+                out = Some((ch, first, guard));
                 break;
             }
             out
@@ -1177,14 +1223,32 @@ impl NodeReclusterState {
             .saturating_add(self.live_sort_bytes.load(Ordering::Relaxed))
     }
 
-    fn process_unpack_work(&self, ch: usize, fd: FlightData, encoder: &KeyEncoder) -> Result<()> {
+    fn process_unpack_work(
+        &self,
+        ch: usize,
+        fd: FlightData,
+        mut decode_guard: UnpackGuard,
+        encoder: &KeyEncoder,
+    ) -> Result<()> {
         let (lo, hi) = self.channel_ranges[ch];
         let fd_sz = flight_data_size(&fd);
+        // `decode_guard` reserved `est` in `live_sort_bytes` and
+        // `unpack_pending_bytes` before dispatch; enforce caps before
+        // allocating the decompressed Arrow IPC body.
+        self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
+        check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
         let block = deserialize_flight_data(fd, &self.sort_schema, &self.arrow_schema);
         self.total_phase_a_comp.fetch_sub(fd_sz, Ordering::Relaxed);
+        decode_guard.mark_decoded();
         let block = block?;
         if !block.is_empty() {
-            for (local_b, sub) in route_and_scatter_rows(
+            let blk_sz = block.memory_size();
+            if blk_sz > decode_guard.mem.reserved {
+                decode_guard.mem.add(blk_sz - decode_guard.mem.reserved);
+            }
+            self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
+            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
+            let scattered = route_and_scatter_rows(
                 block,
                 lo,
                 hi.saturating_sub(1).max(lo),
@@ -1192,10 +1256,17 @@ impl NodeReclusterState {
                 &self.split_keys,
                 encoder,
                 &self.salt,
-            )? {
+            )?;
+            let total_sub: usize = scattered.iter().map(|(_, s)| s.memory_size()).sum();
+            if total_sub > decode_guard.mem.reserved {
+                decode_guard.mem.add(total_sub - decode_guard.mem.reserved);
+            }
+            self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
+            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
+            for (local_b, sub) in scattered {
                 let (sz, nr) = (sub.memory_size(), sub.num_rows());
-                self.check_node_headroom(sz)?;
                 self.live_unpacked_bytes.fetch_add(sz, Ordering::Relaxed);
+                decode_guard.release_mem(sz);
                 check_bucket_cap(local_b, self.total_live_bytes(), self.max_live_bytes)?;
                 let mut b = self.buckets[local_b].lock().unwrap();
                 b.phase_a_bytes = b.phase_a_bytes.saturating_add(sz);
@@ -1218,6 +1289,7 @@ impl NodeReclusterState {
             }
             done
         };
+        drop(decode_guard);
         if finished {
             for b in lo..hi {
                 self.release_bucket_blocker(b);
@@ -1459,6 +1531,60 @@ impl Drop for SortMemGuard {
         if self.reserved > 0 {
             self.counter.fetch_sub(self.reserved, Ordering::Relaxed);
         }
+    }
+}
+
+fn flight_data_decoded_est(fd: &FlightData) -> usize {
+    flight_data_uncompressed_body_size(fd).max(flight_data_size(fd))
+}
+
+struct UnpackGuard {
+    mem: SortMemGuard,
+    in_flight: Arc<AtomicUsize>,
+    pending_bytes: Arc<AtomicUsize>,
+    pending: usize,
+    notify: Arc<Notify>,
+}
+
+impl UnpackGuard {
+    fn acquire(
+        live_sort_bytes: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        pending_bytes: Arc<AtomicUsize>,
+        notify: Arc<Notify>,
+        est: usize,
+    ) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        pending_bytes.fetch_add(est, Ordering::Relaxed);
+        Self {
+            mem: SortMemGuard::reserve(live_sort_bytes, est),
+            in_flight,
+            pending_bytes,
+            pending: est,
+            notify,
+        }
+    }
+
+    fn mark_decoded(&mut self) {
+        if self.pending > 0 {
+            self.pending_bytes
+                .fetch_sub(self.pending, Ordering::Relaxed);
+            self.pending = 0;
+        }
+    }
+
+    fn release_mem(&mut self, bytes: usize) {
+        let target = self.mem.reserved.saturating_sub(bytes);
+        self.mem.shrink_to(target);
+    }
+}
+
+impl Drop for UnpackGuard {
+    fn drop(&mut self) {
+        self.mark_decoded();
+        self.mem.shrink_to(0);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
     }
 }
 
@@ -1825,7 +1951,7 @@ enum WorkerState {
     PhaseA,
     PhaseAFlush(Vec<DataBlock>, bool),
     PhaseBWait,
-    PhaseBUnpack(usize, FlightData),
+    PhaseBUnpack(usize, FlightData, UnpackGuard),
     PhaseBSort(BucketInputs, OwnedSemaphorePermit),
     PhaseBGather(ActiveSortedBucket),
     Finished,
@@ -1966,106 +2092,113 @@ impl Processor for ReclusterStreamingBucketProcessor {
     }
 
     fn process(&mut self) -> Result<()> {
-        match std::mem::replace(&mut self.state, WorkerState::PhaseBWait) {
-            WorkerState::PhaseAFlush(blocks, is_eof) => {
-                let fd = compress_blocks_to_flight(blocks, &self.shared.arrow_schema)?;
-                self.shared.push_phase_a_frame(self.worker_id, fd)?;
-                if is_eof {
-                    self.shared.on_phase_a_worker_done();
-                } else {
-                    self.state = WorkerState::PhaseA;
+        let res = (|| -> Result<()> {
+            match std::mem::replace(&mut self.state, WorkerState::PhaseBWait) {
+                WorkerState::PhaseAFlush(blocks, is_eof) => {
+                    let fd = compress_blocks_to_flight(blocks, &self.shared.arrow_schema)?;
+                    self.shared.push_phase_a_frame(self.worker_id, fd)?;
+                    if is_eof {
+                        self.shared.on_phase_a_worker_done();
+                    } else {
+                        self.state = WorkerState::PhaseA;
+                    }
                 }
-            }
-            WorkerState::PhaseBUnpack(ch, fd) => {
-                self.shared.process_unpack_work(ch, fd, &self.encoder)?
-            }
-            WorkerState::PhaseBSort(mut inputs, permit) => {
-                inputs.blocks.retain(|b| !b.is_empty());
-                if inputs.blocks.is_empty() {
-                    self.shared
-                        .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
-                    return Ok(());
-                }
-                let mut sort_guard = SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), 0);
-                let (order, rows, bytes) = sort_blocks_by_key(
-                    &inputs.blocks,
-                    &self.encoder,
-                    self.shared.max_bucket_bytes,
-                    self.shared.max_live_bytes,
-                    Some(&mut sort_guard),
-                    |extra| {
-                        self.shared.check_node_headroom(extra)?;
-                        Ok(self.shared.total_live_bytes())
-                    },
-                )?;
-                let mat_bytes = inputs
-                    .blocks
-                    .iter()
-                    .map(block_materialized_bytes)
-                    .fold(0usize, usize::saturating_add)
-                    .max(bytes);
-                let base_slices = compute_balanced_output_slices(
-                    rows,
-                    mat_bytes,
-                    self.shared.rows_per_block,
-                    self.shared.min_rows_per_block,
-                    self.shared.bytes_per_block,
-                );
-                let slices = bound_slices_by_actual_bytes(
-                    &inputs.blocks,
-                    &order,
-                    base_slices,
-                    self.shared.bytes_per_block,
-                );
-                if slices.is_empty() {
-                    self.shared
-                        .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
-                } else {
-                    let block_vec = DataBlockVec::from_blocks(inputs.blocks)?;
-                    self.state = WorkerState::PhaseBGather(ActiveSortedBucket {
-                        phase_a_bytes: inputs.phase_a_bytes,
-                        tight_bytes: inputs.tight_bytes,
-                        blocks: block_vec,
-                        order,
-                        slices,
-                        next_slice: 0,
-                        _sort_guard: sort_guard,
-                        _permit: permit,
-                    });
-                }
-            }
-            WorkerState::PhaseBGather(mut active) => {
-                let (s, e, slice_bytes) = active.slices[active.next_slice];
-                active.next_slice += 1;
-                let gather_guard =
-                    SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), slice_bytes);
-                if let Err(err) = self.shared.check_node_headroom(slice_bytes).and_then(|()| {
-                    check_bucket_cap(
-                        0,
-                        self.shared.total_live_bytes(),
+                WorkerState::PhaseBUnpack(ch, fd, decode_guard) => self
+                    .shared
+                    .process_unpack_work(ch, fd, decode_guard, &self.encoder)?,
+                WorkerState::PhaseBSort(mut inputs, permit) => {
+                    inputs.blocks.retain(|b| !b.is_empty());
+                    if inputs.blocks.is_empty() {
+                        self.shared
+                            .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
+                        return Ok(());
+                    }
+                    let mut sort_guard =
+                        SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), 0);
+                    let (order, rows, bytes) = sort_blocks_by_key(
+                        &inputs.blocks,
+                        &self.encoder,
+                        self.shared.max_bucket_bytes,
                         self.shared.max_live_bytes,
-                    )
-                }) {
-                    drop(gather_guard);
-                    self.release_active(active);
-                    return Err(err);
+                        Some(&mut sort_guard),
+                        |extra| {
+                            self.shared.check_node_headroom(extra)?;
+                            Ok(self.shared.total_live_bytes())
+                        },
+                    )?;
+                    let mat_bytes = inputs
+                        .blocks
+                        .iter()
+                        .map(block_materialized_bytes)
+                        .fold(0usize, usize::saturating_add)
+                        .max(bytes);
+                    let base_slices = compute_balanced_output_slices(
+                        rows,
+                        mat_bytes,
+                        self.shared.rows_per_block,
+                        self.shared.min_rows_per_block,
+                        self.shared.bytes_per_block,
+                    );
+                    let slices = bound_slices_by_actual_bytes(
+                        &inputs.blocks,
+                        &order,
+                        base_slices,
+                        self.shared.bytes_per_block,
+                    );
+                    if slices.is_empty() {
+                        self.shared
+                            .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
+                    } else {
+                        let block_vec = DataBlockVec::from_blocks(inputs.blocks)?;
+                        self.state = WorkerState::PhaseBGather(ActiveSortedBucket {
+                            phase_a_bytes: inputs.phase_a_bytes,
+                            tight_bytes: inputs.tight_bytes,
+                            blocks: block_vec,
+                            order,
+                            slices,
+                            next_slice: 0,
+                            _sort_guard: sort_guard,
+                            _permit: permit,
+                        });
+                    }
                 }
-                let out = gather_slice(&active.blocks, &active.order[s..e]);
-                self.pending_out = Some((out, gather_guard));
-                if active.next_slice < active.slices.len() {
-                    self.state = WorkerState::PhaseBGather(active);
-                } else {
-                    self.release_active(active);
+                WorkerState::PhaseBGather(mut active) => {
+                    let (s, e, slice_bytes) = active.slices[active.next_slice];
+                    active.next_slice += 1;
+                    let gather_guard =
+                        SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), slice_bytes);
+                    if let Err(err) = self.shared.check_node_headroom(slice_bytes).and_then(|()| {
+                        check_bucket_cap(
+                            0,
+                            self.shared.total_live_bytes(),
+                            self.shared.max_live_bytes,
+                        )
+                    }) {
+                        drop(gather_guard);
+                        self.release_active(active);
+                        return Err(err);
+                    }
+                    let out = gather_slice(&active.blocks, &active.order[s..e]);
+                    self.pending_out = Some((out, gather_guard));
+                    if active.next_slice < active.slices.len() {
+                        self.state = WorkerState::PhaseBGather(active);
+                    } else {
+                        self.release_active(active);
+                    }
+                }
+                other => {
+                    self.state = other;
+                    return Err(ErrorCode::Internal(
+                        "ReclusterStreamingBucketProcessor invalid state",
+                    ));
                 }
             }
-            other => {
-                self.state = other;
-                return Err(ErrorCode::Internal(
-                    "ReclusterStreamingBucketProcessor invalid state",
-                ));
-            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.shared.shutdown();
         }
-        Ok(())
+        res
     }
 
     #[async_backtrace::framed]
@@ -2096,8 +2229,8 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     }
                 }
             }
-            if let Some((ch, fd)) = self.shared.poll_unpack_work() {
-                self.state = WorkerState::PhaseBUnpack(ch, fd);
+            if let Some((ch, fd, guard)) = self.shared.poll_unpack_work() {
+                self.state = WorkerState::PhaseBUnpack(ch, fd, guard);
                 return Ok(());
             }
             if self.shared.ready_rx.is_closed() && self.shared.ready_rx.is_empty() {
@@ -2547,5 +2680,54 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), fut)
             .await
             .expect("enabled notification must observe drop before await");
+    }
+
+    #[tokio::test]
+    async fn test_unpack_guard_reserves_decoded_flight_bytes_and_notifies() {
+        let (schema, _) = int_str_schema();
+        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
+        let blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["payload_repeated_value_0123456789"; 4096]),
+            Int64Type::from_data((0i64..4096).collect::<Vec<_>>()),
+        ]);
+        let fd = compress_blocks_to_flight(vec![blk], &arrow).unwrap();
+        let comp_sz = flight_data_size(&fd);
+        let est = flight_data_decoded_est(&fd);
+        assert!(
+            est > comp_sz * 2,
+            "compressed fast-zstd frame must expose full uncompressed IPC length before decode: comp={comp_sz} est={est}"
+        );
+
+        let live_sort = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+        let mut g = UnpackGuard::acquire(
+            live_sort.clone(),
+            in_flight.clone(),
+            pending.clone(),
+            notify.clone(),
+            est,
+        );
+        assert_eq!(live_sort.load(Ordering::Relaxed), est);
+        assert_eq!(pending.load(Ordering::Relaxed), est);
+        assert_eq!(in_flight.load(Ordering::Acquire), 1);
+
+        g.mark_decoded();
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(live_sort.load(Ordering::Relaxed), est);
+
+        g.release_mem(est / 2);
+        assert_eq!(live_sort.load(Ordering::Relaxed), est - est / 2);
+
+        let fut = notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        drop(g);
+        assert_eq!(live_sort.load(Ordering::Relaxed), 0);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        tokio::time::timeout(std::time::Duration::from_millis(200), fut)
+            .await
+            .expect("dropping UnpackGuard must wake unpack waiters");
     }
 }

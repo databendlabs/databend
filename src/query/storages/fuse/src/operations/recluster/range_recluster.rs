@@ -53,6 +53,7 @@ use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -165,7 +166,15 @@ impl RangeWaveBudgets {
 fn estimate_block_comp(blk: &ReclusterBlock) -> usize {
     let (u, c) = (blk.meta.block_size as usize, blk.meta.file_size as usize);
     if c > 0 {
-        c.saturating_mul(145).saturating_div(100).min(u)
+        // Phase A buffers Flight frames compressed with FastZstd/LZ4; scale
+        // stored Parquet bytes by source codec because Zstd/Gzip compress ~2x
+        // tighter than fast wire frames.
+        let pct = match blk.meta.compression {
+            Compression::Zstd | Compression::Gzip => 215,
+            Compression::Lz4 | Compression::Lz4Raw | Compression::Snappy => 140,
+            Compression::None => 100,
+        };
+        c.saturating_mul(pct).saturating_div(100).min(u)
     } else {
         u
     }
@@ -294,10 +303,10 @@ pub(crate) fn range_wave_budgets(
         .min(limit * 55 / 100);
     let per_single = (limit * 52 / 100).max(per_wave).min(limit * 60 / 100);
     let (wave_comp_bytes, single_wave_comp_bytes) = if flight_compressed {
-        let comp_node = limit * 40 / 100;
+        let comp_node = limit * 36 / 100;
         (
             comp_node.saturating_mul(nodes),
-            (limit * 48 / 100).max(comp_node).saturating_mul(nodes),
+            (limit * 42 / 100).max(comp_node).saturating_mul(nodes),
         )
     } else {
         (0, 0)
@@ -818,7 +827,7 @@ impl FuseTable {
         let flight_compressed = settings.get_query_flight_compression()?.is_some();
         let used_mem = GLOBAL_MEM_STAT
             .get_memory_usage()
-            .max(ctx.get_nodes_memory_usage());
+            .max(ctx.get_max_node_memory_usage());
         let budgets = range_wave_budgets(
             nodes,
             max_threads,
@@ -1244,7 +1253,6 @@ mod tests {
     use databend_common_expression::types::NumberDataType;
     use databend_storages_common_table_meta::meta::ClusterStatistics;
     use databend_storages_common_table_meta::meta::CompactSegmentInfo;
-    use databend_storages_common_table_meta::meta::Compression;
     use databend_storages_common_table_meta::meta::MetaCompression;
     use databend_storages_common_table_meta::meta::MetaEncoding;
     use databend_storages_common_table_meta::meta::RawBlockMeta;
@@ -1362,7 +1370,7 @@ mod tests {
     #[test]
     fn test_range_wave_budgets_and_buckets() {
         let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
-        assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 40 / 100));
+        assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 36 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 12 << 30, false));
         // Overly compressible wave exceeding per-node max_uncomp / chan_cap is rejected.
         assert!(!b.fits(250 << 30, 1 << 30, false));
@@ -1373,7 +1381,7 @@ mod tests {
         let pressured =
             range_wave_budgets(2, 8, 600 << 20, 12 << 30, 10 << 30, 60, 6 << 30, true, true);
         assert!(!pressured.fits(5 << 30, 5 << 30, false));
-        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 40 / 100));
+        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 36 / 100));
         // Disabled Flight compression disables compressed-budget expansion.
         assert_eq!(
             range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, false)

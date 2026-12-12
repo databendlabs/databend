@@ -603,6 +603,10 @@ impl QueryContext {
         self.shared.clear_pending_round_error()
     }
 
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        self.shared.reset_remote_nodes_memory_usage()
+    }
+
     pub(crate) fn kill<C>(&self, cause: ErrorCode<C>) {
         self.shared.kill(cause)
     }

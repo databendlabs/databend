@@ -355,8 +355,8 @@ pub(super) fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize
         return Ok(recluster_block_size);
     }
     let global_memory_usage = GLOBAL_MEM_STAT.get_memory_usage();
-    let query_memory_usage = ctx.get_nodes_memory_usage();
-    // The tighter view wins: the larger of the two usages.
+    let query_memory_usage = ctx.get_max_node_memory_usage();
+    // The tighter view wins: the larger of the two per-node usages.
     let memory_usage = global_memory_usage.max(query_memory_usage);
     let memory_budget = max_memory_usage.saturating_sub(memory_usage) * 30 / 100;
     if memory_budget == 0 {

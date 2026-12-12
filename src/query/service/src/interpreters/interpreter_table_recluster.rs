@@ -664,6 +664,7 @@ impl ReclusterTableInterpreter {
         // skipped work remains eligible for a later recluster.
         drop(complete_executor);
         self.ctx.clear_pending_round_error();
+        self.ctx.reset_remote_nodes_memory_usage();
 
         if let Err(err) = &execution_result
             && is_range

@@ -79,6 +79,19 @@ pub(crate) fn flight_data_size(data: &FlightData) -> usize {
     data.app_metadata.len() + data.data_header.len() + data.data_body.len()
 }
 
+/// Uncompressed Arrow IPC body length for a `FlightData` item, readable before
+/// allocating the decompressed buffer. Exact for whole-body LZ4/ZSTD frames
+/// (which prepend the uncompressed u32 length) and uncompressed fragments.
+pub(crate) fn flight_data_uncompressed_body_size(data: &FlightData) -> usize {
+    let body = &data.data_body;
+    match data.app_metadata.last().copied() {
+        Some(LZ4_BODY_MARKER | ZSTD_BODY_MARKER) if body.len() >= 4 => {
+            u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize
+        }
+        _ => body.len(),
+    }
+}
+
 /// Extract tid from FlightData app_metadata (first 2 bytes, little-endian u16).
 pub(crate) fn extract_tid(data: &FlightData) -> usize {
     if data.app_metadata.len() >= 2 {

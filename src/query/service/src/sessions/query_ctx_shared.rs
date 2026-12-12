@@ -1029,6 +1029,28 @@ impl QueryContextShared {
         memory_usage
     }
 
+    pub fn get_max_node_memory_usage(&self) -> usize {
+        let mut max_usage = match self.mem_stat.read().as_ref() {
+            None => 0,
+            Some(mem_stat) => mem_stat.get_memory_usage(),
+        };
+
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            max_usage = max_usage.max(node_memory_updater.memory_usage.load(Ordering::Relaxed));
+        }
+
+        max_usage
+    }
+
+    /// Clear current remote node memory watermarks after a sub-round finishes
+    /// (preserving `peek_memory_usage` for query telemetry) so stale remote
+    /// heartbeats do not poison subsequent round planning.
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            node_memory_updater.memory_usage.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub fn get_nodes_peek_memory_usage(&self) -> HashMap<String, usize> {
         let memory_usage = {
             match self.mem_stat.read().as_ref() {
