@@ -17,6 +17,8 @@ use base64::engine::general_purpose::URL_SAFE;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
 use databend_common_base::headers::HEADER_SESSION;
 use databend_common_base::headers::HEADER_TENANT;
+use databend_common_config::InnerConfig;
+use databend_common_config::MetaServiceCache;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
 use headers::HeaderMapExt;
@@ -33,6 +35,22 @@ use serde_json::json;
 use super::http_query_handlers::TestQueryResponse;
 use super::http_query_handlers::create_endpoint;
 use super::http_query_handlers::post_sql_to_endpoint_new_session;
+
+/// The test config without the watched copy of users (`user` in `cache.meta_service_caches`):
+/// these tests check a login right after `ALTER USER` or `DROP USER`, which the copy sees only
+/// after the watch delay.
+fn config() -> InnerConfig {
+    let mut config = ConfigBuilder::create().build();
+    config
+        .cache
+        .meta_service_caches
+        .retain(|cache| *cache != MetaServiceCache::User);
+    config
+}
+
+async fn setup(config: InnerConfig) -> anyhow::Result<TestFixture> {
+    Ok(TestFixture::setup_with_config(&config).await?)
+}
 
 fn basic_headers(user: &str, password: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -121,7 +139,7 @@ async fn create_admin_user(
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_survives_password_change() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     create_admin_user(&ep, "binding_user", "before", "").await?;
     let old = basic_headers("binding_user", "before");
@@ -164,7 +182,7 @@ async fn test_credential_binding_survives_password_change() -> anyhow::Result<()
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_is_per_query() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     create_admin_user(&ep, "binding_a", "before", "").await?;
     create_admin_user(&ep, "binding_b", "secret", "").await?;
@@ -186,9 +204,9 @@ async fn test_credential_binding_is_per_query() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_includes_requested_tenant() -> anyhow::Result<()> {
-    let mut config = ConfigBuilder::create().build();
+    let mut config = config();
     config.query.common.management_mode = true;
-    let _fixture = TestFixture::setup_with_config(&config).await?;
+    let _fixture = setup(config).await?;
     let ep = create_endpoint()?;
     let mut headers = basic_headers("root", "");
     headers.insert(HEADER_TENANT, HeaderValue::from_static("binding-tenant"));
@@ -203,7 +221,7 @@ async fn test_credential_binding_includes_requested_tenant() -> anyhow::Result<(
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_avoids_password_lockout() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     admin_sql(
         &ep,
@@ -252,7 +270,7 @@ fn with_session(mut headers: HeaderMap, session_id: Option<&str>) -> HeaderMap {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_stays_in_client_session() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     create_admin_user(&ep, "binding_session_user", "before", "").await?;
     let old = basic_headers("binding_session_user", "before");
@@ -293,7 +311,7 @@ async fn test_credential_binding_stays_in_client_session() -> anyhow::Result<()>
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_query_followup_requires_credentials() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     let headers = basic_headers("root", "");
     let response = request(
@@ -324,7 +342,7 @@ fn with_ip(mut headers: HeaderMap, ip: &'static str) -> HeaderMap {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_under_user_network_policy() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     admin_sql(
         &ep,
@@ -381,7 +399,7 @@ async fn test_credential_binding_under_user_network_policy() -> anyhow::Result<(
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_credential_binding_under_global_network_policy() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let _fixture = setup(config()).await?;
     let ep = create_endpoint()?;
     admin_sql(
         &ep,
