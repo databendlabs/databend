@@ -185,7 +185,6 @@ pub(crate) type UploadPayload = (
     usize,
     (u64, u64),
     Option<ByteBudgetPermit>,
-    bool,
 );
 
 pub(crate) enum MatchedBlockUploadTask {
@@ -324,12 +323,8 @@ impl MatchedBlockUploadTask {
         match self {
             Self::Log(logs, c) => Ok((logs, c)),
             Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit, concurrent) = *u;
-                let meta = if concurrent {
-                    BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
-                } else {
-                    BlockWriter::write_down(&dal, serialized).await?
-                };
+                let (dal, index, serialized, origin_num_rows, (upd, del), permit) = *u;
+                let meta = BlockWriter::write_down(&dal, serialized).await?;
                 drop(permit);
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
@@ -363,7 +358,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit, true)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -471,23 +466,13 @@ mod tests {
             .unwrap()
             .finish();
         let s = make_test_serialized("b.pq", b"pq", "b.bf", b"bf");
-        BlockWriter::write_down_serialized_block_concurrent(&op, s)
-            .await
-            .unwrap();
+        BlockWriter::write_down(&op, s).await.unwrap();
         assert_eq!(op.read("b.pq").await.unwrap().to_vec(), b"pq");
         assert_eq!(op.read("b.bf").await.unwrap().to_vec(), b"bf");
         let e1 = make_test_serialized("ok.pq", b"a", "d/", b"b");
         let e2 = make_test_serialized("d/", b"a", "ok.bf", b"b");
-        assert!(
-            BlockWriter::write_down_serialized_block_concurrent(&op, e1)
-                .await
-                .is_err()
-        );
-        assert!(
-            BlockWriter::write_down_serialized_block_concurrent(&op, e2)
-                .await
-                .is_err()
-        );
+        assert!(BlockWriter::write_down(&op, e1).await.is_err());
+        assert!(BlockWriter::write_down(&op, e2).await.is_err());
     }
 
     #[tokio::test]
@@ -676,7 +661,7 @@ mod tests {
                         b"bf",
                     );
                     let task = MatchedBlockUploadTask::Upload(
-                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1)),
+                        Box::new((uop, idx, ser, 8, (1, 0), None)),
                         BatchCompletion(Some(b)),
                     );
                     let (_, c) = task.write_down().await.unwrap();
