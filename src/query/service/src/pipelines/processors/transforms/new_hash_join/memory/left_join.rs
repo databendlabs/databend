@@ -36,6 +36,7 @@ use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStre
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::SlicedBlockJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::performance::BatchRowLimit;
+use crate::pipelines::processors::transforms::wrap_nullable_block;
 use crate::pipelines::processors::transforms::wrap_true_validity;
 
 pub struct OuterLeftHashJoin {
@@ -90,7 +91,7 @@ impl Join for OuterLeftHashJoin {
 
         let prepared = self.basic_hash_join.prepare_probe::<false, false>(data)?;
         match prepared.filter_executor {
-            None => Ok(OuterLeftHashJoinStream::<false>::create(
+            None => Ok(OuterLeftHashJoinStream::<false, false>::create(
                 prepared.probe_block,
                 prepared.state,
                 prepared.probe_stream,
@@ -100,7 +101,7 @@ impl Join for OuterLeftHashJoin {
                 prepared.both_batch_limit,
                 prepared.probe_batch_limit,
             )),
-            Some(filter_executor) => Ok(OuterLeftHashJoinStream::<true>::create(
+            Some(filter_executor) => Ok(OuterLeftHashJoinStream::<true, false>::create(
                 prepared.probe_block,
                 prepared.state,
                 prepared.probe_stream,
@@ -114,7 +115,10 @@ impl Join for OuterLeftHashJoin {
     }
 }
 
-struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool> {
+/// Probes with a left outer join. With `FULL`, the probe columns are nullable and every
+/// matched build row that passes the join condition is marked in `scan_map` for the final
+/// scan of unmatched build rows.
+pub(super) struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool, const FULL: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
     join_state: Arc<BasicHashJoinState>,
@@ -129,10 +133,18 @@ struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool> {
     probe_batch_limit: BatchRowLimit,
 }
 
-unsafe impl<'a, const CONJUNCT: bool> Send for OuterLeftHashJoinStream<'a, CONJUNCT> {}
-unsafe impl<'a, const CONJUNCT: bool> Sync for OuterLeftHashJoinStream<'a, CONJUNCT> {}
+unsafe impl<'a, const CONJUNCT: bool, const FULL: bool> Send
+    for OuterLeftHashJoinStream<'a, CONJUNCT, FULL>
+{
+}
+unsafe impl<'a, const CONJUNCT: bool, const FULL: bool> Sync
+    for OuterLeftHashJoinStream<'a, CONJUNCT, FULL>
+{
+}
 
-impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUNCT> {
+impl<'a, const CONJUNCT: bool, const FULL: bool> JoinStream
+    for OuterLeftHashJoinStream<'a, CONJUNCT, FULL>
+{
     fn next(&mut self) -> Result<Option<DataBlock>> {
         while !self.probing_done {
             check_interrupt()?;
@@ -164,10 +176,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
 
             let probe_block = match self.probe_data_block.num_columns() {
                 0 => None,
-                _ => Some(DataBlock::take(
-                    &self.probe_data_block,
-                    self.probed_rows.matched_probe.as_slice(),
-                )?),
+                _ => Some(self.take_probe(self.probed_rows.matched_probe.as_slice())?),
             };
 
             let row_ptrs = self.probed_rows.matched_build.as_slice();
@@ -196,10 +205,21 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
                 for idx in true_sel.iter().take(result_count) {
                     let row_id = self.probed_rows.matched_probe[*idx as usize] as usize;
                     self.conjunct_unmatched[row_id] = 1;
+
+                    if FULL {
+                        let row_ptr = self.probed_rows.matched_build[*idx as usize];
+                        self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                            [row_ptr.row_index as usize] = 1;
+                    }
                 }
 
                 let origin_rows = result_block.num_rows();
                 result_block = filter_executor.take(result_block, origin_rows, result_count)?;
+            } else if FULL {
+                for row_ptr in &self.probed_rows.matched_build {
+                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                        [row_ptr.row_index as usize] = 1;
+                }
             }
 
             return Ok(Some(result_block));
@@ -217,7 +237,7 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
 
         let probe_block = match self.probe_data_block.num_columns() {
             0 => None,
-            _ => Some(DataBlock::take(&self.probe_data_block, slice)?),
+            _ => Some(self.take_probe(slice)?),
         };
         let build_block = null_block(&self.join_state.column_types, slice.len());
         let out = final_result_block(&self.desc, probe_block, build_block, slice.len());
@@ -226,7 +246,15 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterLeftHashJoinStream<'a, CONJUN
     }
 }
 
-impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
+impl<'a, const CONJUNCT: bool, const FULL: bool> OuterLeftHashJoinStream<'a, CONJUNCT, FULL> {
+    fn take_probe(&self, rows: &[u64]) -> Result<DataBlock> {
+        let probe_block = DataBlock::take(&self.probe_data_block, rows)?;
+        Ok(match FULL {
+            true => wrap_nullable_block(&probe_block),
+            false => probe_block,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         probe_data_block: DataBlock,
@@ -250,7 +278,7 @@ impl<'a, const CONJUNCT: bool> OuterLeftHashJoinStream<'a, CONJUNCT> {
             Vec::with_capacity(num_rows)
         };
 
-        Box::new(OuterLeftHashJoinStream::<'a, CONJUNCT> {
+        Box::new(OuterLeftHashJoinStream::<'a, CONJUNCT, FULL> {
             desc,
             join_state,
             probed_rows,

@@ -286,6 +286,7 @@ impl IPhysicalPlan for HashJoin {
                     | JoinType::Right
                     | JoinType::RightSemi
                     | JoinType::RightAnti
+                    | JoinType::Full
             )
             && experimental_new_join
         {
