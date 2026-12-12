@@ -36,3 +36,35 @@ NULL
 statement ok
 SELECT CONCAT_WS(',', NULL)
 
+
+# Rows that select another CASE branch skip the concat_ws, and keep row alignment and NULLs.
+query IT
+SELECT id, CASE WHEN enabled THEN CONCAT_WS(sep, 'p', s) ELSE 'other' END
+FROM (VALUES
+    (0, TRUE,  '-',  'a'),
+    (1, FALSE, '-',  'b'),
+    (2, TRUE,  NULL, 'c'),
+    (3, TRUE,  '-',  NULL),
+    (4, FALSE, NULL, NULL),
+    (5, TRUE,  '+',  'f')
+) AS t(id, enabled, sep, s)
+ORDER BY id
+----
+0 p-a
+1 other
+2 NULL
+3 p
+4 other
+5 p+f
+
+query IT
+SELECT number, CASE WHEN number % 3 = 1 THEN CONCAT_WS(',', 'x', to_varchar(number)) END
+FROM numbers(6)
+ORDER BY number
+----
+0 NULL
+1 x,1
+2 NULL
+3 NULL
+4 x,4
+5 NULL
