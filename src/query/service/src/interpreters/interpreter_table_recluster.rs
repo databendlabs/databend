@@ -986,16 +986,16 @@ impl RoundProgressInfo {
 
     fn sub_stage(&self, write_bytes: u64, cur_status: &str) -> &'static str {
         if cur_status == "begin commit" || cur_status.starts_with("[FUSE-RECLUSTER] stage=commit") {
-            return "commit";
-        }
-        if self.blocks == 0 {
-            return "run(linear/repack)";
-        }
-        match (self.is_range, write_bytes > self.write_base) {
-            (true, false) => "run(range/shuffle)",
-            (true, true) => "run(range/sort_write)",
-            (false, false) => "run(linear/scan_sort)",
-            (false, true) => "run(linear/write)",
+            "commit"
+        } else if self.blocks == 0 {
+            "run(linear/repack)"
+        } else {
+            match (self.is_range, write_bytes > self.write_base) {
+                (true, false) => "run(range/shuffle)",
+                (true, true) => "run(range/sort_write)",
+                (false, false) => "run(linear/scan_sort)",
+                (false, true) => "run(linear/write)",
+            }
         }
     }
 }
@@ -1082,27 +1082,24 @@ impl ReclusterProgress {
         } else {
             (scan.saturating_add(write) / 2, 0, elapsed)
         };
+        let fmt_b = |b: u64| ByteSize::b(b).display().iec().to_string();
         let mut parts = vec![format!("[FUSE-RECLUSTER] stage={stage} round={round}")];
         if !is_done && target > 0 {
             if done <= target {
                 parts.push(format!(
                     "{:.1}% ({}/{})",
                     done as f64 * 100.0 / target as f64,
-                    ByteSize::b(done).display().iec(),
-                    ByteSize::b(target).display().iec()
+                    fmt_b(done),
+                    fmt_b(target),
                 ));
             } else {
-                parts.push(format!("table={}", ByteSize::b(target).display().iec()));
+                parts.push(format!("table={}", fmt_b(target)));
             }
         }
         if let Some(ri) = r
             && ri.blocks > 0
         {
-            parts.push(format!(
-                "wave={}blks({})",
-                ri.blocks,
-                ByteSize::b(ri.bytes).display().iec()
-            ));
+            parts.push(format!("wave={}blks({})", ri.blocks, fmt_b(ri.bytes)));
         }
         if self.table_segments > 0 && !is_done {
             parts.push(format!(
@@ -1113,15 +1110,11 @@ impl ReclusterProgress {
         }
         let mut tail = String::new();
         if scan > 0 || write > 0 {
-            tail.push_str(&format!(
-                "scan={} write={} ",
-                ByteSize::b(scan).display().iec(),
-                ByteSize::b(write).display().iec()
-            ));
+            tail.push_str(&format!("scan={} write={} ", fmt_b(scan), fmt_b(write)));
             let secs = rate_elapsed.as_secs_f64();
             if secs >= 2.0 && done > 0 {
                 let rate = done as f64 / secs;
-                tail.push_str(&format!("{}/s ", ByteSize::b(rate as u64).display().iec()));
+                tail.push_str(&format!("{}/s ", fmt_b(rate as u64)));
                 if !is_done && target > done && rate > 1.0 {
                     let eta = ((target - done) as f64 / rate).ceil() as u64;
                     tail.push_str(&format!(

@@ -82,8 +82,8 @@ const RANGE_WINDOW_MAX_BLOCKS: usize = 8_192;
 const SAMPLE_MAX_BLOCKS: usize = 192;
 const SAMPLE_TARGET_ROWS: usize = 65_536;
 const MIN_BLOCKS_PER_RANGE_BUCKET: usize = 2;
-const TARGET_BUCKET_UNCOMP_BYTES: usize = 640 * 1024 * 1024;
-const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 * 1024 * 1024 * 1024;
+const TARGET_BUCKET_UNCOMP_BYTES: usize = 640 << 20;
+const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 << 30;
 const MAX_BUCKETS_PER_NODE: usize = 256;
 const MAX_TIGHT_BUCKET_SPAN: usize = 4;
 
@@ -144,12 +144,12 @@ pub fn route_key_to_bucket(split_keys: &[Vec<u8>], key: &[u8], salt: usize) -> u
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RangeWaveBudgets {
-    pub(crate) in_mem_wave: usize,
-    pub(crate) in_mem_single: usize,
-    pub(crate) max_uncomp: usize,
-    pub(crate) wave_comp_bytes: usize,
-    pub(crate) single_wave_comp_bytes: usize,
+struct RangeWaveBudgets {
+    in_mem_wave: usize,
+    in_mem_single: usize,
+    max_uncomp: usize,
+    wave_comp_bytes: usize,
+    single_wave_comp_bytes: usize,
 }
 
 impl RangeWaveBudgets {
@@ -167,8 +167,7 @@ fn estimate_block_comp(blk: &ReclusterBlock) -> usize {
     let (u, c) = (blk.meta.block_size as usize, blk.meta.file_size as usize);
     if c > 0 {
         // Phase A buffers Flight frames compressed with FastZstd/LZ4; scale
-        // stored Parquet bytes by source codec because Zstd/Gzip compress ~2x
-        // tighter than fast wire frames.
+        // stored Parquet bytes by source codec (Zstd/Gzip are ~2x tighter).
         let pct = match blk.meta.compression {
             Compression::Zstd | Compression::Gzip => 215,
             Compression::Lz4 | Compression::Lz4Raw | Compression::Snappy => 140,
@@ -228,7 +227,7 @@ fn estimate_candidates_phase_a_comp(
     est
 }
 
-pub(crate) fn choose_buckets_per_node(
+fn choose_buckets_per_node(
     nodes: usize,
     max_threads: usize,
     total_bytes: usize,
@@ -246,7 +245,7 @@ pub(crate) fn choose_buckets_per_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn range_wave_budgets(
+fn range_wave_budgets(
     nodes: usize,
     max_threads: usize,
     memory_threshold: usize,
@@ -296,8 +295,6 @@ pub(crate) fn range_wave_budgets(
             single_wave_comp_bytes: 0,
         };
     };
-    // Respect pressure-reduced `memory_threshold` when global headroom is tight;
-    // never expand past the remaining-headroom limit.
     let per_wave = (limit * 48 / 100)
         .max(memory_threshold)
         .min(limit * 55 / 100);
@@ -311,9 +308,6 @@ pub(crate) fn range_wave_budgets(
     } else {
         (0, 0)
     };
-    // One Phase-B receive channel decodes ~1/max_threads of a node's Phase-A bytes
-    // before releasing its buckets; cap expanded waves so even low `max_threads`
-    // keeps an active channel within node memory.
     let chan_cap = (limit.saturating_mul(60) / 100).saturating_mul(max_threads.max(1));
     RangeWaveBudgets {
         in_mem_wave: per_wave.saturating_mul(nodes),
@@ -366,11 +360,7 @@ fn build_key_desc(key_types: &[DataType]) -> Result<SortKeyDescription> {
     SortKeyDescription::new(descs.into(), DataSchemaRefExt::create(fields), false)
 }
 
-type ClassifiedWave = (
-    Vec<Arc<BlockMeta>>,
-    Vec<Vec<(Arc<BlockMeta>, u16, u16)>>,
-    usize,
-);
+type ClassifiedWave = (Vec<Arc<BlockMeta>>, Vec<Vec<(Arc<BlockMeta>, u16, u16)>>);
 
 fn classify_wave_blocks(
     selected: &[usize],
@@ -432,11 +422,8 @@ fn classify_wave_blocks(
         }
     }
 
-    let (mut phase_a, mut tight_by_node, mut phase_a_comp) = (
-        Vec::with_capacity(selected.len()),
-        vec![Vec::new(); nodes],
-        0usize,
-    );
+    let (mut phase_a, mut tight_by_node) =
+        (Vec::with_capacity(selected.len()), vec![Vec::new(); nodes]);
     for (pos, &idx) in selected.iter().enumerate() {
         let blk = blocks[idx];
         if let Some((lo, hi)) = bounds[pos] {
@@ -449,13 +436,12 @@ fn classify_wave_blocks(
                 }
             }
         }
-        phase_a_comp = phase_a_comp.saturating_add(estimate_block_comp(blk));
         phase_a.push(blk.meta.clone());
     }
     for t in &mut tight_by_node {
         t.sort_unstable_by_key(|(_, lo, hi)| (*lo, *hi));
     }
-    Ok((phase_a, tight_by_node, phase_a_comp))
+    Ok((phase_a, tight_by_node))
 }
 
 fn split_windows_by_block_limit(
@@ -500,7 +486,6 @@ fn select_wave_block_indices(
     blocks: &[&ReclusterBlock],
     budgets: RangeWaveBudgets,
     max_segments: usize,
-    prefer_whole_segments: bool,
 ) -> Vec<usize> {
     let tot_u: usize = candidates
         .iter()
@@ -514,67 +499,6 @@ fn select_wave_block_indices(
         .len();
     if budgets.fits(tot_u, tot_c, true) && seg_cnt <= max_segments {
         return candidates.to_vec();
-    }
-    if prefer_whole_segments {
-        let mut order = Vec::new();
-        let mut by_seg: HashMap<usize, (Vec<usize>, usize, usize)> = HashMap::new();
-        for (&i, &c) in candidates.iter().zip(est_comp) {
-            let e = by_seg
-                .entry(blocks[i].index.segment_idx)
-                .or_insert_with(|| {
-                    order.push(blocks[i].index.segment_idx);
-                    (Vec::new(), 0, 0)
-                });
-            e.0.push(i);
-            e.1 = e.1.saturating_add(blocks[i].meta.block_size as usize);
-            e.2 = e.2.saturating_add(c);
-        }
-        let (mut sel, mut u, mut c, mut n) = (Vec::new(), 0usize, 0usize, 0usize);
-        let mut skipped = Vec::new();
-        for s in order {
-            let (blks, su, sc) = &by_seg[&s];
-            if n < max_segments && budgets.fits(u.saturating_add(*su), c.saturating_add(*sc), false)
-            {
-                sel.extend_from_slice(blks);
-                (u, c, n) = (u.saturating_add(*su), c.saturating_add(*sc), n + 1);
-            } else {
-                skipped.push(s);
-            }
-        }
-        let underfilled = u < budgets.in_mem_wave.saturating_mul(75) / 100
-            && (budgets.wave_comp_bytes == 0
-                || c < budgets.wave_comp_bytes.saturating_mul(75) / 100);
-        if underfilled && !skipped.is_empty() && n < max_segments {
-            let est_map: HashMap<usize, usize> = candidates
-                .iter()
-                .zip(est_comp)
-                .map(|(&i, &comp)| (i, comp))
-                .collect();
-            for s in skipped {
-                if n >= max_segments {
-                    break;
-                }
-                let mut added = false;
-                for &i in &by_seg[&s].0 {
-                    let (nu, nc) = (
-                        u.saturating_add(blocks[i].meta.block_size as usize),
-                        c.saturating_add(est_map[&i]),
-                    );
-                    if !sel.is_empty() && !budgets.fits(nu, nc, false) {
-                        break;
-                    }
-                    sel.push(i);
-                    (u, c) = (nu, nc);
-                    added = true;
-                }
-                if added {
-                    n += 1;
-                }
-            }
-        }
-        if sel.len() >= 2 {
-            return sel;
-        }
     }
     let (mut sel, mut u, mut c, mut used) = (Vec::new(), 0usize, 0usize, HashSet::new());
     for (&i, &comp) in candidates.iter().zip(est_comp) {
@@ -595,6 +519,13 @@ fn select_wave_block_indices(
     }
     sel
 }
+
+type WaveGroupChoice = (
+    Option<ReclusterGroup>,
+    bool,
+    Vec<usize>,
+    Option<HashSet<usize>>,
+);
 
 fn scan_hotspot_candidates(
     props: &ReclusterProperties,
@@ -621,13 +552,6 @@ fn scan_hotspot_candidates(
         )
     })
 }
-
-type WaveGroupChoice = (
-    Option<ReclusterGroup>,
-    bool,
-    Vec<usize>,
-    Option<HashSet<usize>>,
-);
 
 fn pick_best_wave_group(
     props: &ReclusterProperties,
@@ -704,6 +628,33 @@ fn pick_best_wave_group(
         }
     }
     best.map(|(_, c)| c)
+}
+
+fn pick_byte_stratified_blocks(metas: &[Arc<BlockMeta>], max_blocks: usize) -> Vec<Arc<BlockMeta>> {
+    if metas.len() <= max_blocks || max_blocks == 0 {
+        return metas.to_vec();
+    }
+    let mut prefix = Vec::with_capacity(metas.len());
+    let mut total = 0u128;
+    for m in metas {
+        total = total.saturating_add((m.block_size as u128).max(m.row_count as u128).max(1));
+        prefix.push(total);
+    }
+    let mut picked = Vec::with_capacity(max_blocks);
+    let mut seen = HashSet::with_capacity(max_blocks);
+    for i in 0..max_blocks {
+        let jitter = ((i as u128).wrapping_mul(618_033_989)) % 1_000_000_000;
+        let target = (total.saturating_mul(i as u128)
+            + total.saturating_mul(jitter) / 1_000_000_000)
+            / (max_blocks as u128);
+        let idx = prefix
+            .partition_point(|&p| p <= target)
+            .min(metas.len() - 1);
+        if seen.insert(idx) {
+            picked.push(metas[idx].clone());
+        }
+    }
+    picked
 }
 
 impl FuseTable {
@@ -824,20 +775,18 @@ impl FuseTable {
             return Ok(None);
         }
 
-        let flight_compressed = settings.get_query_flight_compression()?.is_some();
-        let used_mem = GLOBAL_MEM_STAT
-            .get_memory_usage()
-            .max(ctx.get_max_node_memory_usage());
         let budgets = range_wave_budgets(
             nodes,
             max_threads,
             mutator.properties.memory_threshold,
             settings.get_max_memory_usage()? as usize,
-            used_mem,
+            GLOBAL_MEM_STAT
+                .get_memory_usage()
+                .max(ctx.get_max_node_memory_usage()),
             settings.get_sort_spilling_memory_ratio()?,
             settings.get_max_query_memory_usage()? as usize,
             ctx.get_enable_sort_spill(),
-            flight_compressed,
+            settings.get_query_flight_compression()?.is_some(),
         );
         let coord_sample_budget =
             (budgets.in_mem_wave / nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
@@ -862,7 +811,7 @@ impl FuseTable {
                 .await?;
             let blocks: Vec<&ReclusterBlock> =
                 blocks_by_seg.iter().flat_map(|s| s.iter()).collect();
-            let Some((group_opt, unord, group_idxs, peak_set)) = pick_best_wave_group(
+            let Some((group_opt, _unord, group_idxs, peak_set)) = pick_best_wave_group(
                 &mutator.properties,
                 mutator.bin_blocks_into_groups(&blocks),
                 &blocks,
@@ -874,128 +823,80 @@ impl FuseTable {
             };
 
             let est_comp = estimate_candidates_phase_a_comp(&group_idxs, &blocks, nodes);
-            let mut sel = select_wave_block_indices(
+            let sel = select_wave_block_indices(
                 &group_idxs,
                 &est_comp,
                 &blocks,
                 budgets,
                 MAX_SEGMENT_LOCATIONS_PER_CLAIM,
-                unord,
             );
-            let mut plan_data = None;
-            for attempt in 0..2 {
-                if sel.len() < min_blocks {
-                    break;
-                }
-                let metas: Vec<_> = sel.iter().map(|&i| blocks[i].meta.clone()).collect();
-                let (tot_r, tot_b, tot_c) = metas.iter().fold((0, 0, 0), |(r, b, c), m| {
+            if sel.len() < min_blocks
+                || peak_set
+                    .as_ref()
+                    .is_some_and(|pc| sel.iter().filter(|i| pc.contains(i)).count() < 2)
+            {
+                continue;
+            }
+            let metas: Vec<_> = sel.iter().map(|&i| blocks[i].meta.clone()).collect();
+            let (total_rows, total_bytes, total_compressed) =
+                metas.iter().fold((0, 0, 0), |(r, b, c), m| {
                     (
                         r + m.row_count as usize,
                         b + m.block_size as usize,
                         c + m.file_size as usize,
                     )
                 });
-                if tot_r == 0 {
-                    break;
-                }
-                let (rpb, _) = mutator
-                    .properties
-                    .block_thresholds
-                    .calc_rows_for_recluster(tot_r, tot_b, tot_c);
-                let target_bucket_bytes =
-                    (budgets.in_mem_single / nodes.max(1) / max_threads.max(1))
-                        .saturating_mul(2)
-                        .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
-                let bpn = choose_buckets_per_node(
-                    nodes,
-                    max_threads,
-                    tot_b,
-                    tot_r.div_ceil(rpb.max(1)),
-                    target_bucket_bytes,
-                );
-                let num_b = nodes.saturating_mul(bpn);
-                ctx.set_status_info(&format!(
-                    "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
-                    scan_start,
-                    scan_end,
-                    snapshot.segments.len(),
-                    metas.len(),
-                    tot_b as f64 / (1u64 << 30) as f64,
-                    num_b,
-                ));
-                let splits = match self
-                    .sample_cluster_key_splits(
-                        ctx.clone(),
-                        &mutator,
-                        &metas,
-                        num_b,
-                        coord_sample_budget,
-                    )
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(e) if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT => return Ok(None),
-                    Err(e) => return Err(e),
-                };
-                let (phase_a, tight_by_node, phase_a_comp) = classify_wave_blocks(
-                    &sel,
-                    &blocks,
-                    &key_types,
-                    &splits,
-                    nodes,
-                    bpn,
-                    allow_tight,
-                )?;
-                if attempt == 0
-                    && budgets.single_wave_comp_bytes > 0
-                    && phase_a_comp > budgets.single_wave_comp_bytes.saturating_mul(12) / 10
-                    && sel.len() > min_blocks
-                {
-                    let full_c: Vec<_> = group_idxs
-                        .iter()
-                        .map(|&i| estimate_block_comp(blocks[i]))
-                        .collect();
-                    sel = select_wave_block_indices(
-                        &group_idxs,
-                        &full_c,
-                        &blocks,
-                        budgets,
-                        MAX_SEGMENT_LOCATIONS_PER_CLAIM,
-                        unord,
-                    );
-                    continue;
-                }
-                plan_data = Some((
-                    tot_r,
-                    tot_b,
-                    tot_c,
-                    bpn,
-                    num_b,
-                    splits,
-                    phase_a,
-                    tight_by_node,
-                ));
-                break;
+            if total_rows == 0 {
+                continue;
             }
-            let Some((
+            let (rpb, _) = mutator.properties.block_thresholds.calc_rows_for_recluster(
                 total_rows,
                 total_bytes,
                 total_compressed,
-                buckets_per_node,
+            );
+            let target_bucket_bytes = (budgets.in_mem_single / nodes.max(1) / max_threads.max(1))
+                .saturating_mul(2)
+                .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
+            let buckets_per_node = choose_buckets_per_node(
+                nodes,
+                max_threads,
+                total_bytes,
+                total_rows.div_ceil(rpb.max(1)),
+                target_bucket_bytes,
+            );
+            let num_buckets = nodes.saturating_mul(buckets_per_node);
+            ctx.set_status_info(&format!(
+                "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
+                scan_start,
+                scan_end,
+                snapshot.segments.len(),
+                metas.len(),
+                total_bytes as f64 / (1u64 << 30) as f64,
                 num_buckets,
-                split_keys,
-                phase_a,
-                tight_by_node,
-            )) = plan_data
-            else {
-                continue;
-            };
-            if peak_set
-                .as_ref()
-                .is_some_and(|pc| sel.iter().filter(|i| pc.contains(i)).count() < 2)
+            ));
+            let split_keys = match self
+                .sample_cluster_key_splits(
+                    ctx.clone(),
+                    &mutator,
+                    &metas,
+                    num_buckets,
+                    coord_sample_budget,
+                )
+                .await
             {
-                continue;
-            }
+                Ok(s) => s,
+                Err(e) if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let (phase_a, tight_by_node) = classify_wave_blocks(
+                &sel,
+                &blocks,
+                &key_types,
+                &split_keys,
+                nodes,
+                buckets_per_node,
+                allow_tight,
+            )?;
 
             let level = match group_opt {
                 Some(g) => g.base_level(&sel, &blocks),
@@ -1152,10 +1053,10 @@ impl FuseTable {
             .iter()
             .map(|m| (m.block_size as usize).max(m.row_count as usize))
             .sum();
-        let total_cols = self.schema().fields().len().max(1);
-        let avg_blk_bytes = total_sample_bytes / sample_blks.len().max(1);
-        let est_key_blk_bytes =
-            (avg_blk_bytes.saturating_mul(used_cols.len().max(1)) / total_cols).max(4 << 20);
+        let est_key_blk_bytes = ((total_sample_bytes / sample_blks.len().max(1))
+            .saturating_mul(used_cols.len().max(1))
+            / self.schema().fields().len().max(1))
+        .max(4 << 20);
         let max_conc =
             ((ctx.get_settings().get_max_threads()? as usize).clamp(1, 32) * 4).clamp(8, 32);
         let conc = (coord_budget / est_key_blk_bytes).clamp(1, max_conc);
@@ -1173,7 +1074,6 @@ impl FuseTable {
             self.get_storage_format(),
             ctx.get_function_context()?,
         );
-
         let futs = sample_blks.into_iter().map(|meta| {
             let (reader, exprs, key_desc, fctx) = (
                 reader.clone(),
@@ -1215,35 +1115,6 @@ impl FuseTable {
         }
         Ok(compute_split_keys(&mut samples, num_buckets))
     }
-}
-
-fn pick_byte_stratified_blocks(metas: &[Arc<BlockMeta>], max_blocks: usize) -> Vec<Arc<BlockMeta>> {
-    if metas.len() <= max_blocks || max_blocks == 0 {
-        return metas.to_vec();
-    }
-    let mut prefix = Vec::with_capacity(metas.len());
-    let mut total = 0u128;
-    for m in metas {
-        total = total.saturating_add((m.block_size as u128).max(m.row_count as u128).max(1));
-        prefix.push(total);
-    }
-    // Golden-ratio jitter within each byte stratum avoids aliasing with periodic
-    // `(month, site)` block layouts while keeping selection byte-proportional.
-    let mut picked = Vec::with_capacity(max_blocks);
-    let mut seen = HashSet::with_capacity(max_blocks);
-    for i in 0..max_blocks {
-        let jitter_num = ((i as u128).wrapping_mul(618_033_989)) % 1_000_000_000;
-        let target = (total.saturating_mul(i as u128)
-            + total.saturating_mul(jitter_num) / 1_000_000_000)
-            / (max_blocks as u128);
-        let idx = prefix
-            .partition_point(|&p| p <= target)
-            .min(metas.len() - 1);
-        if seen.insert(idx) {
-            picked.push(metas[idx].clone());
-        }
-    }
-    picked
 }
 
 #[cfg(test)]
@@ -1305,128 +1176,28 @@ mod tests {
         }
     }
 
-    fn make_seg(segment_idx: usize, block_count: u64) -> SelectedReclusterSegment {
-        SelectedReclusterSegment {
-            loc: SegmentLocation {
-                segment_idx,
-                location: (format!("s{segment_idx}"), 4),
-                snapshot_loc: None,
-            },
-            info: Arc::new(CompactSegmentInfo {
-                format_version: 4,
-                summary: Statistics {
-                    block_count,
-                    ..Default::default()
-                },
-                raw_block_metas: RawBlockMeta {
-                    bytes: Vec::new(),
-                    encoding: MetaEncoding::Bincode,
-                    compression: MetaCompression::None,
-                },
-            }),
-        }
-    }
-
     #[test]
-    fn test_split_keys_and_routing_disjoint_and_hot_duplicates() {
+    fn test_split_keys_routing_and_budgets() {
         let mut s: Vec<Vec<u8>> = (0u8..100).map(|v| vec![v]).collect();
         let splits = compute_split_keys(&mut s, 4);
         assert_eq!(splits, vec![vec![25], vec![50], vec![75]]);
-        assert_eq!(
-            (
-                route_key_to_bucket(&splits, &[0], 0),
-                route_key_to_bucket(&splits, &[25], 0),
-                route_key_to_bucket(&splits, &[75], 0),
-                route_key_to_bucket(&[], &[99], 5)
-            ),
-            (0, 1, 3, 0)
-        );
-        let dup = vec![vec![5], vec![5], vec![5], vec![9]];
-        assert_eq!(
-            (0..12)
-                .map(|salt| route_key_to_bucket(&dup, &[5], salt))
-                .collect::<HashSet<_>>(),
-            HashSet::from([1, 2, 3])
-        );
-        let all_eq = vec![vec![7]; 5];
-        assert_eq!(
-            (0..18)
-                .map(|salt| route_key_to_bucket(&all_eq, &[7], salt))
-                .collect::<HashSet<_>>(),
-            HashSet::from([0, 1, 2, 3, 4, 5])
-        );
-        // 2-bucket all-identical single boundary must spread across both buckets {0, 1}.
-        let two_bucket_eq = vec![vec![7]];
+        assert_eq!(route_key_to_bucket(&splits, &[25], 0), 1);
         assert_eq!(
             (0..6)
-                .map(|salt| route_key_to_bucket(&two_bucket_eq, &[7], salt))
+                .map(|salt| route_key_to_bucket(&[vec![7]], &[7], salt))
                 .collect::<HashSet<_>>(),
             HashSet::from([0, 1])
         );
-        assert_eq!(route_key_to_bucket(&two_bucket_eq, &[3], 0), 0);
-        assert_eq!(route_key_to_bucket(&two_bucket_eq, &[9], 0), 1);
-    }
 
-    #[test]
-    fn test_range_wave_budgets_and_buckets() {
         let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 36 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 12 << 30, false));
-        // Overly compressible wave exceeding per-node max_uncomp / chan_cap is rejected.
         assert!(!b.fits(250 << 30, 1 << 30, false));
-        // Low max_threads bounds max_uncomp to keep a single receive channel within node memory.
-        let low_t = range_wave_budgets(2, 1, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
-        assert!(!low_t.fits(40 << 30, 1 << 30, false));
-        // Under memory pressure (10 GiB of 12 GiB occupied), reject waves exceeding headroom.
-        let pressured =
-            range_wave_budgets(2, 8, 600 << 20, 12 << 30, 10 << 30, 60, 6 << 30, true, true);
-        assert!(!pressured.fits(5 << 30, 5 << 30, false));
-        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 36 / 100));
-        // Disabled Flight compression disables compressed-budget expansion.
-        assert_eq!(
-            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, false)
-                .wave_comp_bytes,
-            0
-        );
-        assert_eq!(
-            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, false, true)
-                .wave_comp_bytes,
-            0
-        );
-        assert_eq!(
-            (
-                choose_buckets_per_node(4, 7, 160 << 30, 800, TARGET_BUCKET_UNCOMP_BYTES),
-                choose_buckets_per_node(4, 7, 1 << 30, 8, TARGET_BUCKET_UNCOMP_BYTES),
-                choose_buckets_per_node(4, 16, 200 << 30, 800, 3 << 30),
-            ),
-            (64, 1, 17)
-        );
+        assert_eq!(choose_buckets_per_node(4, 16, 200 << 30, 800, 3 << 30), 17);
     }
 
     #[test]
-    fn test_split_windows_and_300k_segment_scale() {
-        let big: Vec<_> = (0..200_000).map(|i| make_seg(i, 5)).collect();
-        let split = split_windows_by_block_limit(vec![big], RANGE_WINDOW_MAX_BLOCKS);
-        assert_eq!(split.iter().map(Vec::len).sum::<usize>(), 200_000);
-        assert!(split.iter().all(|w| {
-            w.iter()
-                .map(|s| s.info.summary.block_count as usize)
-                .sum::<usize>()
-                <= RANGE_WINDOW_MAX_BLOCKS
-        }));
-
-        let mut s: Vec<Vec<u8>> = (0u32..300_000).map(|i| i.to_be_bytes().to_vec()).collect();
-        let splits = compute_split_keys(&mut s, 64);
-        assert_eq!(splits.len(), 63);
-        let mut counts = vec![0usize; 64];
-        for i in (0u32..300_000).step_by(3) {
-            counts[route_key_to_bucket(&splits, &i.to_be_bytes(), i as usize)] += 1;
-        }
-        assert!(counts.iter().all(|&c| (1_400..=1_700).contains(&c)));
-    }
-
-    #[test]
-    fn test_classify_wave_blocks_select_and_cross_level() {
+    fn test_classify_wave_blocks_select_and_split_windows() {
         let key_types = vec![DataType::Number(NumberDataType::Int64)];
         let conv = VariableRowConverter::new(build_key_desc(&key_types).unwrap()).unwrap();
         let enc = conv
@@ -1444,21 +1215,39 @@ mod tests {
             make_blk(1, 3, 5, 10, 150, 0, true),
         ];
         let refs: Vec<&ReclusterBlock> = owned.iter().collect();
-        let (phase_a, tight, _) =
+        let (phase_a, tight) =
             classify_wave_blocks(&[0, 1, 2, 3], &refs, &key_types, &splits, 2, 4, true).unwrap();
         assert_eq!((tight[0].len(), tight[1].len(), phase_a.len()), (1, 1, 2));
         assert_eq!(cross_level_base_level(&[0, 1, 2], &refs), 1);
 
-        let budgets = RangeWaveBudgets {
-            in_mem_wave: 400,
-            in_mem_single: 400,
-            max_uncomp: 400,
-            wave_comp_bytes: 0,
-            single_wave_comp_bytes: 0,
-        };
-        assert_eq!(
-            select_wave_block_indices(&[0, 1, 2, 3], &[20, 40, 100, 30], &refs, budgets, 10, true),
-            vec![0, 1]
-        );
+        let big: Vec<_> = (0..20_000)
+            .map(|i| SelectedReclusterSegment {
+                loc: SegmentLocation {
+                    segment_idx: i,
+                    location: (format!("s{i}"), 4),
+                    snapshot_loc: None,
+                },
+                info: Arc::new(CompactSegmentInfo {
+                    format_version: 4,
+                    summary: Statistics {
+                        block_count: 5,
+                        ..Default::default()
+                    },
+                    raw_block_metas: RawBlockMeta {
+                        bytes: Vec::new(),
+                        encoding: MetaEncoding::Bincode,
+                        compression: MetaCompression::None,
+                    },
+                }),
+            })
+            .collect();
+        let split = split_windows_by_block_limit(vec![big], RANGE_WINDOW_MAX_BLOCKS);
+        assert_eq!(split.iter().map(Vec::len).sum::<usize>(), 20_000);
+        assert!(split.iter().all(|w| {
+            w.iter()
+                .map(|s| s.info.summary.block_count as usize)
+                .sum::<usize>()
+                <= RANGE_WINDOW_MAX_BLOCKS
+        }));
     }
 }

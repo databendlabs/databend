@@ -42,15 +42,11 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ChunkIndex;
-use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
-use databend_common_expression::Scalar;
-use databend_common_expression::Value;
-use databend_common_expression::types::BinaryColumn;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
@@ -107,7 +103,6 @@ use crate::servers::flight::v1::network::wire_format::FLIGHT_FAST_ZSTD_LEVEL;
 use crate::servers::flight::v1::network::wire_format::deserialize_flight_data;
 use crate::servers::flight::v1::network::wire_format::encode_block_for_thread;
 use crate::servers::flight::v1::network::wire_format::flight_data_size;
-use crate::servers::flight::v1::network::wire_format::flight_data_uncompressed_body_size;
 use crate::servers::flight::v1::network::wire_format::strip_tid;
 use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::sessions::QueryContext;
@@ -116,11 +111,11 @@ use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
 
-const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 << 20;
+const SORT_AUX_BYTES_PER_ROW: usize = 32;
 pub const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
 
-/// Map node-local bucket `0..buckets_per_node` onto a contiguous receive channel `0..num_channels`.
-pub(crate) fn bucket_to_local_channel(local_b: usize, bpn: usize, channels: usize) -> usize {
+fn bucket_to_local_channel(local_b: usize, bpn: usize, channels: usize) -> usize {
     if channels <= 1 || bpn <= 1 {
         0
     } else {
@@ -128,8 +123,7 @@ pub(crate) fn bucket_to_local_channel(local_b: usize, bpn: usize, channels: usiz
     }
 }
 
-/// Map logical buckets `0..num_buckets` onto `GlobalShuffleExchange` channels contiguously per node/channel.
-pub(crate) fn build_bucket_to_partition(node_channels: &[usize], num_buckets: usize) -> Vec<u64> {
+fn build_bucket_to_partition(node_channels: &[usize], num_buckets: usize) -> Vec<u64> {
     if node_channels.iter().sum::<usize>() == 0 || num_buckets == 0 {
         return Vec::new();
     }
@@ -154,111 +148,10 @@ pub(crate) fn build_bucket_to_partition(node_channels: &[usize], num_buckets: us
         .collect()
 }
 
-const ENCODE_CHUNK_BYTES: usize = 16 << 20;
-
-enum EncodedKeys {
-    Const { key: BinaryColumn, num_rows: usize },
-    Rows(BinaryColumn),
-}
-
-impl EncodedKeys {
-    fn len(&self) -> usize {
-        match self {
-            Self::Const { num_rows, .. } => *num_rows,
-            Self::Rows(c) => c.len(),
-        }
-    }
-
-    fn row(&self, r: usize) -> &[u8] {
-        match self {
-            Self::Const { key, .. } => key.row(0),
-            Self::Rows(c) => c.row(r),
-        }
-    }
-
-    fn memory_size(&self) -> usize {
-        match self {
-            Self::Const { key, .. } => key.memory_size(),
-            Self::Rows(c) => c.memory_size(),
-        }
-    }
-}
-
-struct KeyEncoder {
-    converter: VariableRowConverter,
-    key_offsets: Vec<usize>,
-}
-
-impl KeyEncoder {
-    fn new(key_desc: SortKeyDescription) -> Result<Self> {
-        let key_offsets = key_desc
-            .sort_column_desc()
-            .iter()
-            .map(|d| d.offset)
-            .collect();
-        Ok(Self {
-            converter: VariableRowConverter::new(key_desc)?,
-            key_offsets,
-        })
-    }
-
-    fn all_const(&self, block: &DataBlock) -> bool {
-        !self.key_offsets.is_empty()
-            && self
-                .key_offsets
-                .iter()
-                .all(|&off| matches!(block.get_by_offset(off).value(), Value::Scalar(_)))
-    }
-
-    fn estimated_encoded_bytes(&self, block: &DataBlock) -> usize {
-        let n = block.num_rows();
-        if n == 0 {
-            return 0;
-        }
-        if self.all_const(block) {
-            return self
-                .key_offsets
-                .iter()
-                .map(|&off| match block.get_by_offset(off).value() {
-                    Value::Scalar(s) => scalar_logical_bytes(&s)
-                        .saturating_mul(2)
-                        .saturating_add(16),
-                    Value::Column(_) => 16,
-                })
-                .fold(0usize, usize::saturating_add);
-        }
-        self.key_offsets
-            .iter()
-            .map(|&off| match block.get_by_offset(off).value() {
-                Value::Scalar(s) => n.saturating_mul(
-                    scalar_logical_bytes(&s)
-                        .saturating_mul(2)
-                        .saturating_add(16),
-                ),
-                Value::Column(col) => column_slice_logical_bytes(&col, 0, col.len())
-                    .saturating_mul(2)
-                    .saturating_add(n.saturating_mul(16)),
-            })
-            .fold(0usize, usize::saturating_add)
-    }
-
-    fn encode_block(&self, block: &DataBlock) -> Result<EncodedKeys> {
-        let n = block.num_rows();
-        if n > 0 && self.all_const(block) {
-            let one = block.slice(0..1);
-            return Ok(EncodedKeys::Const {
-                key: self.converter.convert(&one)?,
-                num_rows: n,
-            });
-        }
-        Ok(EncodedKeys::Rows(self.converter.convert(block)?))
-    }
-}
-
 fn encode_bucket_ids(
     block: &DataBlock,
     split_keys: &[Vec<u8>],
-    encoder: &KeyEncoder,
+    converter: &VariableRowConverter,
     salt: &AtomicUsize,
 ) -> Result<Vec<usize>> {
     let n = block.num_rows();
@@ -266,77 +159,14 @@ fn encode_bucket_ids(
         return Ok(Vec::new());
     }
     let base = salt.fetch_add(n, Ordering::Relaxed);
-    if encoder.all_const(block) {
-        let one = block.slice(0..1);
-        let enc = encoder.converter.convert(&one)?;
-        let key = enc.row(0);
-        return Ok((0..n)
-            .map(|r| route_key_to_bucket(split_keys, key, base.wrapping_add(r)))
-            .collect());
-    }
-    if encoder.estimated_encoded_bytes(block) <= ENCODE_CHUNK_BYTES {
-        let enc = encoder.converter.convert(block)?;
-        return Ok((0..n)
-            .map(|r| route_key_to_bucket(split_keys, enc.row(r), base.wrapping_add(r)))
-            .collect());
-    }
-    let (mut fixed_per_row, mut var_cols) = (0usize, Vec::new());
-    for &off in &encoder.key_offsets {
-        match block.get_by_offset(off).value() {
-            Value::Scalar(s) => {
-                fixed_per_row = fixed_per_row.saturating_add(
-                    scalar_logical_bytes(&s)
-                        .saturating_mul(2)
-                        .saturating_add(16),
-                );
-            }
-            Value::Column(col) if column_has_var_width(&col) => {
-                fixed_per_row = fixed_per_row.saturating_add(16);
-                var_cols.push(col);
-            }
-            Value::Column(col) => {
-                fixed_per_row = fixed_per_row.saturating_add(
-                    (col.memory_size(true) / n.max(1))
-                        .saturating_mul(2)
-                        .saturating_add(16),
-                );
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    let mut s = 0usize;
-    while s < n {
-        let mut e = s;
-        let mut cur = 0usize;
-        while e < n {
-            let r_sz = fixed_per_row.saturating_add(
-                var_cols
-                    .iter()
-                    .map(|c| column_row_bytes(c, e).saturating_mul(2))
-                    .sum::<usize>(),
-            );
-            if cur > 0 && cur.saturating_add(r_sz) > ENCODE_CHUNK_BYTES {
-                break;
-            }
-            cur = cur.saturating_add(r_sz);
-            e += 1;
-        }
-        let chunk = block.slice(s..e);
-        let enc = encoder.converter.convert(&chunk)?;
-        for r in 0..(e - s) {
-            out.push(route_key_to_bucket(
-                split_keys,
-                enc.row(r),
-                base.wrapping_add(s + r),
-            ));
-        }
-        s = e;
-    }
-    Ok(out)
+    let enc = converter.convert(block)?;
+    Ok((0..n)
+        .map(|r| route_key_to_bucket(split_keys, enc.row(r), base.wrapping_add(r)))
+        .collect())
 }
 
-pub(crate) struct ReclusterRangeScatter {
-    encoder: KeyEncoder,
+struct ReclusterRangeScatter {
+    converter: VariableRowConverter,
     split_keys: Arc<[Vec<u8>]>,
     bucket_to_partition: Vec<u64>,
     num_partitions: usize,
@@ -344,7 +174,7 @@ pub(crate) struct ReclusterRangeScatter {
 }
 
 impl ReclusterRangeScatter {
-    pub(crate) fn try_create(
+    fn try_create(
         key_desc: SortKeyDescription,
         split_keys: Arc<[Vec<u8>]>,
         node_channels: &[usize],
@@ -352,13 +182,11 @@ impl ReclusterRangeScatter {
     ) -> Result<Self> {
         let num_partitions: usize = node_channels.iter().sum();
         if num_partitions == 0 {
-            return Err(ErrorCode::Internal(
-                "ReclusterRangeScatter requires destination channels",
-            ));
+            return Err(ErrorCode::Internal("ReclusterRangeScatter needs channels"));
         }
         let eff = (split_keys.len() + 1).max(1).min(num_buckets.max(1));
         Ok(Self {
-            encoder: KeyEncoder::new(key_desc)?,
+            converter: VariableRowConverter::new(key_desc)?,
             split_keys,
             bucket_to_partition: build_bucket_to_partition(node_channels, eff),
             num_partitions,
@@ -371,7 +199,6 @@ impl FlightScatter for ReclusterRangeScatter {
     fn name(&self) -> &'static str {
         "ReclusterRangeScatter"
     }
-
     fn execute(&self, block: DataBlock) -> Result<Vec<DataBlock>> {
         let idx: Vec<u32> = self
             .scatter_indices(&block)?
@@ -381,7 +208,6 @@ impl FlightScatter for ReclusterRangeScatter {
             .collect();
         block.scatter(&idx, self.num_partitions)
     }
-
     fn scatter_indices(&self, block: &DataBlock) -> Result<Option<Vec<u64>>> {
         let n = block.num_rows();
         if n == 0 {
@@ -398,7 +224,7 @@ impl FlightScatter for ReclusterRangeScatter {
         }
         let max_idx = self.bucket_to_partition.len() - 1;
         Ok(Some(
-            encode_bucket_ids(block, &self.split_keys, &self.encoder, &self.salt)?
+            encode_bucket_ids(block, &self.split_keys, &self.converter, &self.salt)?
                 .into_iter()
                 .map(|b| self.bucket_to_partition[b.min(max_idx)])
                 .collect(),
@@ -429,13 +255,12 @@ impl ExchangeInjector for ReclusterRangeInjector {
             .iter()
             .map(|(_, c)| c.len())
             .collect();
-        let scatter = ReclusterRangeScatter::try_create(
+        Ok(Arc::new(Box::new(ReclusterRangeScatter::try_create(
             self.key_desc.clone(),
             self.split_keys.clone(),
             &counts,
             self.num_buckets,
-        )?;
-        Ok(Arc::new(Box::new(scatter)))
+        )?)))
     }
     fn global_shuffle_schema(&self, _: &DataSchemaRef) -> DataSchemaRef {
         self.output_schema.clone()
@@ -451,25 +276,11 @@ impl ExchangeInjector for ReclusterRangeInjector {
     }
 }
 
-fn block_materialized_bytes(block: &DataBlock) -> usize {
-    let n = block.num_rows();
-    let const_expanded: usize = block
-        .columns()
-        .iter()
-        .filter_map(|e| match e.value() {
-            Value::Scalar(s) => Some(n.saturating_mul(scalar_logical_bytes(&s))),
-            Value::Column(_) => None,
-        })
-        .fold(0usize, usize::saturating_add);
-    block.memory_size().saturating_add(const_expanded)
-}
-
 struct SliceWideBlocks(usize);
-
 impl AccumulatingTransform for SliceWideBlocks {
     const NAME: &'static str = "SliceWideBlocks";
     fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        let (n, mem) = (block.num_rows(), block_materialized_bytes(&block));
+        let (n, mem) = (block.num_rows(), block.memory_size());
         if n <= 1 || mem <= self.0 {
             return Ok(vec![block]);
         }
@@ -612,8 +423,7 @@ impl IPhysicalPlan for ReclusterRangeSource {
                 o,
                 SliceWideBlocks(48 << 20),
             )))
-        })?;
-        Ok(())
+        })
     }
 }
 
@@ -678,17 +488,13 @@ impl IPhysicalPlan for ReclusterRangeSink {
             self.total_compressed,
         );
         let out_t = thresholds.recluster_output_thresholds(rpb, bpb);
-        let rows_per_block = out_t.max_rows_per_block;
-        let min_rows_per_block = out_t.min_rows_per_block;
         let bytes_per_block = bpb.max(thresholds.min_bytes_per_block);
         let local_id = builder.ctx.get_cluster().local_id();
         let node_idx = if !self.node_ids.is_empty() {
             self.node_ids
                 .iter()
                 .position(|id| id == &local_id)
-                .ok_or_else(|| {
-                    ErrorCode::Internal(format!("local node {local_id} missing from node_ids"))
-                })?
+                .ok_or_else(|| ErrorCode::Internal(format!("node {local_id} missing")))?
         } else {
             builder
                 .ctx
@@ -698,7 +504,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .position(|n| n.id == local_id)
                 .unwrap_or(0)
         };
-        let bpn = self.buckets_per_node.max(1);
         let num_workers = builder.main_pipeline.output_len().max(1);
         let shared = NodeReclusterState::try_new(
             builder.ctx.clone(),
@@ -708,9 +513,9 @@ impl IPhysicalPlan for ReclusterRangeSink {
             key_desc,
             self,
             node_idx,
-            bpn,
-            rows_per_block,
-            min_rows_per_block,
+            self.buckets_per_node.max(1),
+            out_t.max_rows_per_block,
+            out_t.min_rows_per_block,
             bytes_per_block,
             num_workers,
         )?;
@@ -757,8 +562,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 )?,
             }
             .into_processor()
-        })?;
-        Ok(())
+        })
     }
 }
 
@@ -787,6 +591,43 @@ fn recommended_serializers(
         .max(1)
 }
 
+struct TightGuard {
+    live: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    reserved: usize,
+}
+
+impl TightGuard {
+    fn new(live: Arc<AtomicUsize>, notify: Arc<Notify>, bytes: usize) -> Self {
+        live.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            live,
+            notify,
+            reserved: bytes,
+        }
+    }
+    fn commit(mut self, actual: usize) {
+        if actual > self.reserved {
+            self.live
+                .fetch_add(actual - self.reserved, Ordering::Relaxed);
+        } else if actual < self.reserved {
+            self.live
+                .fetch_sub(self.reserved - actual, Ordering::Relaxed);
+            self.notify.notify_waiters();
+        }
+        self.reserved = 0;
+    }
+}
+
+impl Drop for TightGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.live.fetch_sub(self.reserved, Ordering::Relaxed);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
 #[derive(Default)]
 struct BucketInputs {
     blocks: Vec<DataBlock>,
@@ -799,61 +640,6 @@ struct BucketInputs {
 struct UnpackState {
     next_ch: usize,
     active: Option<(usize, Vec<FlightData>, usize)>,
-}
-
-#[derive(Default)]
-struct TightBudgetTracker {
-    live: AtomicUsize,
-    notify: Notify,
-}
-
-struct TightReservationGuard {
-    tracker: Arc<TightBudgetTracker>,
-    reserved: usize,
-}
-
-impl TightReservationGuard {
-    fn new(tracker: Arc<TightBudgetTracker>, est: usize) -> Self {
-        tracker.live.fetch_add(est, Ordering::Relaxed);
-        Self {
-            tracker,
-            reserved: est,
-        }
-    }
-
-    fn grow_to(&mut self, actual: usize) {
-        if actual > self.reserved {
-            self.tracker
-                .live
-                .fetch_add(actual - self.reserved, Ordering::Relaxed);
-            self.reserved = actual;
-        }
-    }
-
-    fn commit(mut self, actual: usize) {
-        if actual > self.reserved {
-            self.tracker
-                .live
-                .fetch_add(actual - self.reserved, Ordering::Relaxed);
-        } else if actual < self.reserved {
-            self.tracker
-                .live
-                .fetch_sub(self.reserved - actual, Ordering::Relaxed);
-            self.tracker.notify.notify_waiters();
-        }
-        self.reserved = 0;
-    }
-}
-
-impl Drop for TightReservationGuard {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.tracker
-                .live
-                .fetch_sub(self.reserved, Ordering::Relaxed);
-            self.tracker.notify.notify_waiters();
-        }
-    }
 }
 
 struct AbortTasks(FuturesUnordered<JoinHandle<Result<()>>>);
@@ -899,17 +685,16 @@ struct NodeReclusterState {
     buckets: Vec<Mutex<BucketInputs>>,
     total_phase_a_comp: AtomicUsize,
     unpack_state: Mutex<UnpackState>,
-    unpack_in_flight: Arc<AtomicUsize>,
-    unpack_pending_bytes: Arc<AtomicUsize>,
     live_unpacked_bytes: AtomicUsize,
-    live_sort_bytes: Arc<AtomicUsize>,
-    unpack_notify: Arc<Notify>,
+    tight_live_bytes: Arc<AtomicUsize>,
+    tight_notify: Arc<Notify>,
+    unpack_notify: Notify,
     bucket_blockers: Vec<AtomicUsize>,
     tight_blockers: Vec<AtomicUsize>,
     buckets_dispatched: AtomicUsize,
-    tight_tracker: Arc<TightBudgetTracker>,
     ready_tx: async_channel::Sender<Result<usize>>,
     ready_rx: async_channel::Receiver<Result<usize>>,
+    unpack_permits: Arc<Semaphore>,
     sort_permits: Arc<Semaphore>,
     salt: AtomicUsize,
     prefetch_ctx: Mutex<Option<TightPrefetchCtx>>,
@@ -948,10 +733,6 @@ impl NodeReclusterState {
             proj,
             CachePolicy::READ_ONLY,
         )?;
-        let table_ctx: Arc<dyn TableContext> = ctx.clone();
-        let read_settings = ReadSettings::from_ctx(&table_ctx)?;
-        let arrow_schema = Arc::new(ArrowSchema::from(sort_schema.as_ref()));
-
         let mut channel_ranges = vec![(usize::MAX, 0usize); num_workers];
         for b in 0..buckets_per_node {
             let ch = bucket_to_local_channel(b, buckets_per_node, num_workers);
@@ -963,7 +744,6 @@ impl NodeReclusterState {
                 *r = (0, 0);
             }
         }
-
         let tight_blocks = sink
             .tight_blocks_by_node
             .get(node_idx)
@@ -988,20 +768,21 @@ impl NodeReclusterState {
             s.get_sort_spilling_memory_ratio()?,
         );
         let (ready_tx, ready_rx) = async_channel::unbounded();
-        let scan_progress = ctx.get_scan_progress();
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let read_settings = ReadSettings::from_ctx(&tctx)?;
         let prefetch_ctx = (!tight_blocks.parts.is_empty()).then(|| TightPrefetchCtx {
-            abort_checker: ctx.get_abort_checker(),
-            scan_progress,
+            abort_checker: ctx.clone().get_abort_checker(),
+            scan_progress: ctx.get_scan_progress(),
             block_reader,
             read_settings,
             storage_format: table.get_storage_format(),
             tight_blocks,
         });
-
+        let conc = (num_workers / 2).clamp(2, 8);
         Ok(Arc::new(Self {
             cluster_stats_gen,
+            arrow_schema: Arc::new(ArrowSchema::from(sort_schema.as_ref())),
             sort_schema,
-            arrow_schema,
             split_keys: Arc::from(sink.split_keys.clone()),
             key_desc,
             buckets_per_node,
@@ -1022,20 +803,18 @@ impl NodeReclusterState {
             buckets: (0..buckets_per_node).map(|_| Mutex::default()).collect(),
             total_phase_a_comp: AtomicUsize::new(0),
             unpack_state: Mutex::default(),
-            unpack_in_flight: Arc::new(AtomicUsize::new(0)),
-            unpack_pending_bytes: Arc::new(AtomicUsize::new(0)),
             live_unpacked_bytes: AtomicUsize::new(0),
-            live_sort_bytes: Arc::new(AtomicUsize::new(0)),
-            unpack_notify: Arc::new(Notify::new()),
+            tight_live_bytes: Arc::new(AtomicUsize::new(0)),
+            tight_notify: Arc::new(Notify::new()),
+            unpack_notify: Notify::new(),
             bucket_blockers,
             tight_blockers,
             buckets_dispatched: AtomicUsize::new(0),
-            tight_tracker: Arc::new(TightBudgetTracker::default()),
             ready_tx,
             ready_rx,
+            unpack_permits: Arc::new(Semaphore::new(conc)),
             sort_permits: Arc::new(Semaphore::new(
-                (spill_limit / (bytes_per_block.max(32 << 20).saturating_mul(4)))
-                    .clamp(2, (num_workers / 2).clamp(2, 8)),
+                (spill_limit / (bytes_per_block.max(32 << 20).saturating_mul(4))).clamp(2, conc),
             )),
             salt: AtomicUsize::new(0),
             prefetch_ctx: Mutex::new(prefetch_ctx),
@@ -1045,7 +824,7 @@ impl NodeReclusterState {
 
     fn shutdown(&self) {
         self.ready_tx.close();
-        self.tight_tracker.notify.notify_waiters();
+        self.tight_notify.notify_waiters();
         self.unpack_notify.notify_waiters();
         *self.prefetch_ctx.lock().unwrap() = None;
         if let Some(h) = self.prefetch_handle.lock().unwrap().take() {
@@ -1060,13 +839,20 @@ impl NodeReclusterState {
         }
     }
 
-    fn check_node_headroom(&self, extra_bytes: usize) -> Result<()> {
+    fn total_live_bytes(&self) -> usize {
+        self.total_phase_a_comp
+            .load(Ordering::Relaxed)
+            .saturating_add(self.live_unpacked_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.tight_live_bytes.load(Ordering::Relaxed))
+    }
+
+    fn check_node_headroom(&self, extra: usize) -> Result<()> {
         if self.max_memory_usage > 0 {
             let used = GLOBAL_MEM_STAT.get_memory_usage();
             let cap = self.max_memory_usage.saturating_mul(85) / 100;
-            if used.saturating_add(extra_bytes) > cap {
+            if used.saturating_add(extra) > cap {
                 return Err(ErrorCode::Internal(format!(
-                    "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: global memory {used} + {extra_bytes} exceeded headroom cap {cap}"
+                    "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: global memory {used} + {extra} > {cap}"
                 )));
             }
         }
@@ -1091,7 +877,7 @@ impl NodeReclusterState {
     fn release_bucket_blocker(&self, bucket_id: usize) {
         if self.bucket_blockers[bucket_id].fetch_sub(1, Ordering::AcqRel) == 1 {
             let _ = self.ready_tx.try_send(Ok(bucket_id));
-            self.tight_tracker.notify.notify_waiters();
+            self.tight_notify.notify_waiters();
             if self.buckets_dispatched.fetch_add(1, Ordering::AcqRel) + 1 == self.buckets_per_node {
                 self.ready_tx.close();
             }
@@ -1108,34 +894,18 @@ impl NodeReclusterState {
         self.unpack_notify.notify_waiters();
         if let Some(pctx) = self.prefetch_ctx.lock().unwrap().take() {
             let shared = self.clone();
-            *self.prefetch_handle.lock().unwrap() =
-                Some(GlobalIORuntime::instance().spawn(async move {
-                    shared.run_tight_prefetcher(pctx, init_comp).await;
-                }));
+            *self.prefetch_handle.lock().unwrap() = Some(
+                GlobalIORuntime::instance()
+                    .spawn(async move { shared.run_tight_prefetcher(pctx, init_comp).await }),
+            );
         }
     }
 
     fn can_start_next_channel(&self) -> bool {
-        let live_unpacked = self.live_unpacked_bytes.load(Ordering::Relaxed);
-        live_unpacked == 0
-            || (live_unpacked < self.unpack_trigger
+        let unpacked = self.live_unpacked_bytes.load(Ordering::Relaxed);
+        unpacked == 0
+            || (unpacked < self.unpack_trigger
                 && self.total_live_bytes() < self.max_live_bytes.saturating_mul(65) / 100)
-    }
-
-    fn can_dispatch_unpack(&self, est: usize) -> bool {
-        let in_flight = self.unpack_in_flight.load(Ordering::Acquire);
-        if in_flight == 0 {
-            return true;
-        }
-        let max_conc = (self.num_workers / 2).clamp(2, 8);
-        let pending = self
-            .unpack_pending_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(est);
-        in_flight < max_conc
-            && self.total_live_bytes().saturating_add(est)
-                <= self.max_live_bytes.saturating_mul(75) / 100
-            && self.check_node_headroom(pending).is_ok()
     }
 
     fn has_unpack_work(&self) -> bool {
@@ -1144,14 +914,12 @@ impl NodeReclusterState {
         }
         let st = self.unpack_state.lock().unwrap();
         match &st.active {
-            Some((_, items, _)) => items
-                .last()
-                .is_some_and(|fd| self.can_dispatch_unpack(flight_data_decoded_est(fd))),
+            Some((_, items, _)) => !items.is_empty(),
             None => st.next_ch < self.num_workers && self.can_start_next_channel(),
         }
     }
 
-    fn poll_unpack_work(&self) -> Option<(usize, FlightData, UnpackGuard)> {
+    fn poll_unpack_work(&self) -> Option<(usize, FlightData)> {
         if self.phase_a_done.load(Ordering::Acquire) < self.num_workers {
             return None;
         }
@@ -1161,22 +929,7 @@ impl NodeReclusterState {
             let mut out = None;
             loop {
                 if let Some((ch, items, _)) = &mut st.active {
-                    let Some(next) = items.last() else {
-                        break;
-                    };
-                    let est = flight_data_decoded_est(next);
-                    if !self.can_dispatch_unpack(est) {
-                        break;
-                    }
-                    let fd = items.pop().unwrap();
-                    let guard = UnpackGuard::acquire(
-                        self.live_sort_bytes.clone(),
-                        self.unpack_in_flight.clone(),
-                        self.unpack_pending_bytes.clone(),
-                        self.unpack_notify.clone(),
-                        est,
-                    );
-                    out = Some((*ch, fd, guard));
+                    out = items.pop().map(|fd| (*ch, fd));
                     break;
                 }
                 if st.next_ch >= self.num_workers || !self.can_start_next_channel() {
@@ -1188,27 +941,17 @@ impl NodeReclusterState {
                 let mut frames = std::mem::take(&mut *self.channels[ch].lock().unwrap());
                 if lo >= hi {
                     let dropped: usize = frames.iter().map(flight_data_size).sum();
-                    if dropped > 0 {
-                        self.total_phase_a_comp
-                            .fetch_sub(dropped, Ordering::Relaxed);
-                    }
+                    self.total_phase_a_comp
+                        .fetch_sub(dropped, Ordering::Relaxed);
                     continue;
                 }
                 let Some(first) = frames.pop() else {
                     empty_ranges.push((lo, hi));
                     continue;
                 };
-                let est = flight_data_decoded_est(&first);
-                let guard = UnpackGuard::acquire(
-                    self.live_sort_bytes.clone(),
-                    self.unpack_in_flight.clone(),
-                    self.unpack_pending_bytes.clone(),
-                    self.unpack_notify.clone(),
-                    est,
-                );
                 let rem = frames.len() + 1;
                 st.active = Some((ch, frames, rem));
-                out = Some((ch, first, guard));
+                out = Some((ch, first));
                 break;
             }
             out
@@ -1224,58 +967,30 @@ impl NodeReclusterState {
         work
     }
 
-    fn total_live_bytes(&self) -> usize {
-        self.total_phase_a_comp
-            .load(Ordering::Relaxed)
-            .saturating_add(self.live_unpacked_bytes.load(Ordering::Relaxed))
-            .saturating_add(self.tight_tracker.live.load(Ordering::Relaxed))
-            .saturating_add(self.live_sort_bytes.load(Ordering::Relaxed))
-    }
-
     fn process_unpack_work(
         &self,
         ch: usize,
         fd: FlightData,
-        mut decode_guard: UnpackGuard,
-        encoder: &KeyEncoder,
+        converter: &VariableRowConverter,
     ) -> Result<()> {
         let (lo, hi) = self.channel_ranges[ch];
         let fd_sz = flight_data_size(&fd);
-        // `decode_guard` reserved `est` in `live_sort_bytes` and
-        // `unpack_pending_bytes` before dispatch; enforce caps before
-        // allocating the decompressed Arrow IPC body.
-        self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
-        check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
         let block = deserialize_flight_data(fd, &self.sort_schema, &self.arrow_schema);
         self.total_phase_a_comp.fetch_sub(fd_sz, Ordering::Relaxed);
-        decode_guard.mark_decoded();
         let block = block?;
         if !block.is_empty() {
-            let blk_sz = block.memory_size();
-            if blk_sz > decode_guard.mem.reserved {
-                decode_guard.mem.add(blk_sz - decode_guard.mem.reserved);
-            }
-            self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
-            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
-            let scattered = route_and_scatter_rows(
+            for (local_b, sub) in route_and_scatter_rows(
                 block,
                 lo,
                 hi.saturating_sub(1).max(lo),
                 self.node_bucket_start,
                 &self.split_keys,
-                encoder,
+                converter,
                 &self.salt,
-            )?;
-            let total_sub: usize = scattered.iter().map(|(_, s)| s.memory_size()).sum();
-            if total_sub > decode_guard.mem.reserved {
-                decode_guard.mem.add(total_sub - decode_guard.mem.reserved);
-            }
-            self.check_node_headroom(self.unpack_pending_bytes.load(Ordering::Relaxed))?;
-            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
-            for (local_b, sub) in scattered {
+            )? {
                 let (sz, nr) = (sub.memory_size(), sub.num_rows());
+                self.check_node_headroom(sz)?;
                 self.live_unpacked_bytes.fetch_add(sz, Ordering::Relaxed);
-                decode_guard.release_mem(sz);
                 check_bucket_cap(local_b, self.total_live_bytes(), self.max_live_bytes)?;
                 let mut b = self.buckets[local_b].lock().unwrap();
                 b.phase_a_bytes = b.phase_a_bytes.saturating_add(sz);
@@ -1298,12 +1013,11 @@ impl NodeReclusterState {
             }
             done
         };
-        drop(decode_guard);
         if finished {
             for b in lo..hi {
                 self.release_bucket_blocker(b);
             }
-            self.tight_tracker.notify.notify_waiters();
+            self.tight_notify.notify_waiters();
             self.unpack_notify.notify_waiters();
         }
         Ok(())
@@ -1318,19 +1032,10 @@ impl NodeReclusterState {
     async fn run_tight_prefetcher(self: Arc<Self>, pctx: TightPrefetchCtx, init_comp: usize) {
         let pctx = Arc::new(pctx);
         let total = pctx.tight_blocks.parts.len();
-        let avg = pctx
-            .tight_blocks
-            .spans
-            .iter()
-            .map(|s| s.2)
-            .sum::<u64>()
-            .checked_div(total as u64)
-            .unwrap_or(0);
-        let io_conc = if avg >= 64 << 20 {
-            self.num_workers.clamp(4, 12)
-        } else {
-            self.num_workers.clamp(4, 16)
-        };
+        let avg = pctx.tight_blocks.spans.iter().map(|s| s.2).sum::<u64>() / total.max(1) as u64;
+        let io_conc = self
+            .num_workers
+            .clamp(4, if avg >= 64 << 20 { 12 } else { 16 });
         let tight_base = (self.spill_limit * 18 / 100).min(8 << 30);
         let tight_budget = if init_comp <= (512 << 20) {
             (self.spill_limit * 35 / 100).min(12 << 30).max(tight_base)
@@ -1342,12 +1047,9 @@ impl NodeReclusterState {
         let mut next = 0usize;
 
         while next < total || !in_flight.0.is_empty() {
-            // Register and enable wakeup BEFORE checking readiness/budget predicates so
-            // concurrent `finish_bucket()` / `shutdown()` notifications cannot be lost.
-            let fut = self.tight_tracker.notify.notified();
+            let fut = self.tight_notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-
             if self.ready_tx.is_closed() || self.live_workers.load(Ordering::Acquire) == 0 {
                 return;
             }
@@ -1372,8 +1074,7 @@ impl NodeReclusterState {
                     && self.ready_rx.is_empty()
                     && in_flight.0.is_empty();
                 if (self
-                    .tight_tracker
-                    .live
+                    .tight_live_bytes
                     .load(Ordering::Relaxed)
                     .saturating_add(est)
                     > tight_budget
@@ -1385,7 +1086,11 @@ impl NodeReclusterState {
                 }
                 let part_ptr = pctx.tight_blocks.parts.partitions[next].clone();
                 next += 1;
-                let res = TightReservationGuard::new(self.tight_tracker.clone(), est);
+                let res = TightGuard::new(
+                    self.tight_live_bytes.clone(),
+                    self.tight_notify.clone(),
+                    est,
+                );
                 let (shared, pc, dp) = (self.clone(), pctx.clone(), decode_permits.clone());
                 in_flight
                     .0
@@ -1400,7 +1105,7 @@ impl NodeReclusterState {
                 Some(joined) = in_flight.0.next(), if !in_flight.0.is_empty() => match joined {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => return self.fail_prefetch(err),
-                    Err(e) => return self.fail_prefetch(ErrorCode::Internal(format!("tight prefetch cancelled: {e}"))),
+                    Err(e) => return self.fail_prefetch(ErrorCode::Internal(format!("tight prefetch: {e}"))),
                 },
                 _ = &mut fut, if next < total => {}
             }
@@ -1414,7 +1119,7 @@ impl NodeReclusterState {
         part_ptr: PartInfoPtr,
         lo: usize,
         hi: usize,
-        reservation: TightReservationGuard,
+        reservation: TightGuard,
     ) -> Result<()> {
         let part = FuseBlockPartInfo::from_part(&part_ptr)?;
         let data = pctx
@@ -1428,7 +1133,7 @@ impl NodeReclusterState {
         let shared = self.clone();
         spawn_blocking(move || -> Result<()> {
             let part = FuseBlockPartInfo::from_part(&part_ptr)?;
-            let block = pctx.block_reader.deserialize_files(
+            let mut block = pctx.block_reader.deserialize_files(
                 part.nums_rows,
                 &part.data_files(),
                 data.columns_chunks()?,
@@ -1442,64 +1147,46 @@ impl NodeReclusterState {
                 rows: block.num_rows(),
                 bytes: block.memory_size(),
             });
-            let mut reservation = reservation;
-            let encoder = KeyEncoder::new(shared.key_desc.clone())?;
-            let mut actual = 0usize;
-            let mut push_chunk = |chunk: DataBlock| -> Result<()> {
-                for (local_b, sub) in route_and_scatter_rows(
-                    chunk,
-                    lo,
-                    hi,
-                    shared.node_bucket_start,
-                    &shared.split_keys,
-                    &encoder,
-                    &shared.salt,
-                )? {
-                    let (sz, nr) = (sub.memory_size(), sub.num_rows());
-                    actual = actual.saturating_add(sz);
-                    reservation.grow_to(actual);
-                    let mut b = shared.buckets[local_b].lock().unwrap();
-                    b.tight_bytes = b.tight_bytes.saturating_add(sz);
-                    b.rows = b.rows.saturating_add(nr);
-                    check_bucket_cap(
-                        local_b,
-                        bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
-                        shared.max_bucket_bytes,
-                    )?;
-                    b.blocks.push(sub);
-                }
-                shared.check_node_headroom(0)?;
-                check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)?;
-                Ok(())
-            };
-            if shared.cluster_stats_gen.eval_operators.is_empty() {
-                push_chunk(block)?;
-            } else {
-                eval_tight_block_chunks(
-                    block,
-                    lo,
-                    shared.max_bucket_bytes,
-                    shared.max_live_bytes,
-                    |mut chunk| {
-                        for op in &shared.cluster_stats_gen.eval_operators {
-                            chunk = op.execute(&shared.cluster_stats_gen.func_ctx, chunk)?;
+            for op in &shared.cluster_stats_gen.eval_operators {
+                block = op
+                    .execute(&shared.cluster_stats_gen.func_ctx, block)
+                    .map_err(|e| {
+                        if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT {
+                            ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: {e}"))
+                        } else {
+                            e
                         }
-                        Ok(chunk)
-                    },
-                    |extra| {
-                        shared.check_node_headroom(extra)?;
-                        Ok(shared.total_live_bytes().saturating_add(extra))
-                    },
-                    &mut push_chunk,
+                    })?;
+            }
+            let converter = VariableRowConverter::new(shared.key_desc.clone())?;
+            let mut actual = 0usize;
+            for (local_b, sub) in route_and_scatter_rows(
+                block,
+                lo,
+                hi,
+                shared.node_bucket_start,
+                &shared.split_keys,
+                &converter,
+                &shared.salt,
+            )? {
+                let (sz, nr) = (sub.memory_size(), sub.num_rows());
+                actual = actual.saturating_add(sz);
+                let mut b = shared.buckets[local_b].lock().unwrap();
+                b.tight_bytes = b.tight_bytes.saturating_add(sz);
+                b.rows = b.rows.saturating_add(nr);
+                check_bucket_cap(
+                    local_b,
+                    bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
+                    shared.max_bucket_bytes,
                 )?;
+                b.blocks.push(sub);
             }
             reservation.commit(actual);
             shared.check_node_headroom(0)?;
-            check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)?;
-            Ok(())
+            check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)
         })
         .await
-        .map_err(|e| ErrorCode::Internal(format!("tight decode task cancelled: {e}")))??;
+        .map_err(|e| ErrorCode::Internal(format!("tight decode cancelled: {e}")))??;
         for b in lo..=hi {
             self.tight_blockers[b].fetch_sub(1, Ordering::AcqRel);
             self.release_bucket_blocker(b);
@@ -1513,171 +1200,22 @@ impl NodeReclusterState {
                 .fetch_sub(phase_a_bytes, Ordering::Relaxed);
         }
         if tight_bytes > 0 {
-            self.tight_tracker
-                .live
+            self.tight_live_bytes
                 .fetch_sub(tight_bytes, Ordering::Relaxed);
         }
-        self.tight_tracker.notify.notify_waiters();
+        self.tight_notify.notify_waiters();
         self.unpack_notify.notify_waiters();
     }
 }
-
-const TIGHT_EVAL_PROBE_ROWS: usize = 256;
-const TIGHT_EVAL_MAX_CHUNK_ROWS: usize = 8192;
-const TIGHT_EVAL_TARGET_CHUNK_BYTES: usize = 48 << 20;
-
-/// Evaluate cluster-key expressions on a tight block in bounded chunks: probe
-/// the first 256 rows, reject with `RECLUSTER_RANGE_BUCKET_OVERFLOW` before
-/// evaluating the rest if the projected expansion exceeds bucket/live caps,
-/// and bound subsequent chunks to `<= 48 MiB` / `8192` rows.
-fn eval_tight_block_chunks(
-    block: DataBlock,
-    lo: usize,
-    max_bucket_bytes: usize,
-    max_live_bytes: usize,
-    mut eval_chunk: impl FnMut(DataBlock) -> Result<DataBlock>,
-    mut check_extra: impl FnMut(usize) -> Result<usize>,
-    mut on_chunk: impl FnMut(DataBlock) -> Result<()>,
-) -> Result<()> {
-    let total_rows = block.num_rows();
-    let mut offset = 0usize;
-    let mut chunk_rows = TIGHT_EVAL_PROBE_ROWS.min(total_rows);
-    while offset < total_rows {
-        let end = (offset + chunk_rows).min(total_rows);
-        let slice = block.slice(offset..end);
-        let evaluated = eval_chunk(slice).map_err(|e| {
-            if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT {
-                ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: {e}"))
-            } else {
-                e
-            }
-        })?;
-        let chunk_n = (end - offset).max(1);
-        let chunk_bytes = block_materialized_bytes(&evaluated).max(evaluated.memory_size());
-        let bpr = chunk_bytes / chunk_n;
-        let rem_rows = total_rows.saturating_sub(end);
-        if rem_rows > 0 {
-            let est_rem = bpr.saturating_mul(rem_rows);
-            let live_with_rem = check_extra(est_rem)?;
-            check_bucket_cap(lo, live_with_rem, max_live_bytes)?;
-            check_bucket_cap(
-                lo,
-                bucket_sort_footprint(chunk_bytes.saturating_add(est_rem), total_rows),
-                max_bucket_bytes,
-            )?;
-            chunk_rows = (TIGHT_EVAL_TARGET_CHUNK_BYTES / bpr.max(1))
-                .clamp(TIGHT_EVAL_PROBE_ROWS, TIGHT_EVAL_MAX_CHUNK_ROWS);
-        }
-        on_chunk(evaluated)?;
-        offset = end;
-    }
-    Ok(())
-}
-
-/// Peak auxiliary sort bytes per row: `keyed` (16 B) + `order` (8 B) +
-/// `VariableRows` offsets (8 B).
-const SORT_AUX_BYTES_PER_ROW: usize = 32;
-const SORT_INDEX_BYTES_PER_ROW: usize = 24;
-const ORDER_BYTES_PER_ROW: usize = std::mem::size_of::<BlockIndex>();
 
 fn bucket_sort_footprint(data_bytes: usize, rows: usize) -> usize {
     data_bytes.saturating_add(rows.saturating_mul(SORT_AUX_BYTES_PER_ROW))
 }
 
-struct SortMemGuard {
-    counter: Arc<AtomicUsize>,
-    reserved: usize,
-}
-
-impl SortMemGuard {
-    fn reserve(counter: Arc<AtomicUsize>, bytes: usize) -> Self {
-        counter.fetch_add(bytes, Ordering::Relaxed);
-        Self {
-            counter,
-            reserved: bytes,
-        }
-    }
-
-    fn add(&mut self, extra: usize) {
-        self.counter.fetch_add(extra, Ordering::Relaxed);
-        self.reserved = self.reserved.saturating_add(extra);
-    }
-
-    fn shrink_to(&mut self, target: usize) {
-        if self.reserved > target {
-            self.counter
-                .fetch_sub(self.reserved - target, Ordering::Relaxed);
-            self.reserved = target;
-        }
-    }
-}
-
-impl Drop for SortMemGuard {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.counter.fetch_sub(self.reserved, Ordering::Relaxed);
-        }
-    }
-}
-
-fn flight_data_decoded_est(fd: &FlightData) -> usize {
-    flight_data_uncompressed_body_size(fd).max(flight_data_size(fd))
-}
-
-struct UnpackGuard {
-    mem: SortMemGuard,
-    in_flight: Arc<AtomicUsize>,
-    pending_bytes: Arc<AtomicUsize>,
-    pending: usize,
-    notify: Arc<Notify>,
-}
-
-impl UnpackGuard {
-    fn acquire(
-        live_sort_bytes: Arc<AtomicUsize>,
-        in_flight: Arc<AtomicUsize>,
-        pending_bytes: Arc<AtomicUsize>,
-        notify: Arc<Notify>,
-        est: usize,
-    ) -> Self {
-        in_flight.fetch_add(1, Ordering::AcqRel);
-        pending_bytes.fetch_add(est, Ordering::Relaxed);
-        Self {
-            mem: SortMemGuard::reserve(live_sort_bytes, est),
-            in_flight,
-            pending_bytes,
-            pending: est,
-            notify,
-        }
-    }
-
-    fn mark_decoded(&mut self) {
-        if self.pending > 0 {
-            self.pending_bytes
-                .fetch_sub(self.pending, Ordering::Relaxed);
-            self.pending = 0;
-        }
-    }
-
-    fn release_mem(&mut self, bytes: usize) {
-        let target = self.mem.reserved.saturating_sub(bytes);
-        self.mem.shrink_to(target);
-    }
-}
-
-impl Drop for UnpackGuard {
-    fn drop(&mut self) {
-        self.mark_decoded();
-        self.mem.shrink_to(0);
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        self.notify.notify_waiters();
-    }
-}
-
-fn check_bucket_cap(bucket_id: usize, bucket_bytes: usize, max_bucket_bytes: usize) -> Result<()> {
-    if bucket_bytes > max_bucket_bytes {
+fn check_bucket_cap(bucket_id: usize, bytes: usize, cap: usize) -> Result<()> {
+    if bytes > cap {
         return Err(ErrorCode::Internal(format!(
-            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: bucket {bucket_id} bytes {bucket_bytes} exceeded cap {max_bucket_bytes}"
+            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: bucket {bucket_id} bytes {bytes} exceeded cap {cap}"
         )));
     }
     Ok(())
@@ -1707,7 +1245,7 @@ fn route_and_scatter_rows(
     hi: usize,
     node_bucket_start: usize,
     split_keys: &[Vec<u8>],
-    encoder: &KeyEncoder,
+    converter: &VariableRowConverter,
     salt: &AtomicUsize,
 ) -> Result<Vec<(usize, DataBlock)>> {
     if block.is_empty() {
@@ -1716,15 +1254,14 @@ fn route_and_scatter_rows(
     if lo >= hi || split_keys.is_empty() {
         return Ok(vec![(lo, block)]);
     }
-    let raw: Vec<usize> = encode_bucket_ids(&block, split_keys, encoder, salt)?
+    let raw: Vec<usize> = encode_bucket_ids(&block, split_keys, converter, salt)?
         .into_iter()
         .map(|g| g.saturating_sub(node_bucket_start).clamp(lo, hi))
         .collect();
     if raw.iter().all(|&b| b == raw[0]) {
         return Ok(vec![(raw[0], block)]);
     }
-    let mut slot_of = vec![u32::MAX; hi - lo + 1];
-    let mut present = Vec::new();
+    let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());
     let indices: Vec<u32> = raw
         .into_iter()
         .map(|b| match slot_of[b - lo] {
@@ -1755,51 +1292,17 @@ fn key_prefix_u64(key: &[u8]) -> u64 {
 
 fn sort_blocks_by_key(
     blocks: &[DataBlock],
-    encoder: &KeyEncoder,
+    converter: &VariableRowConverter,
     max_bucket_bytes: usize,
-    max_live_bytes: usize,
-    mut sort_guard: Option<&mut SortMemGuard>,
-    live_bytes_fn: impl Fn(usize) -> Result<usize>,
 ) -> Result<(Vec<BlockIndex>, usize, usize)> {
-    let (mut rows, mut bytes) = (0usize, 0usize);
-    for b in blocks {
-        rows = rows.saturating_add(b.num_rows());
-        bytes = bytes.saturating_add(b.memory_size());
-    }
+    let (rows, bytes) = blocks.iter().fold((0usize, 0usize), |(r, b), blk| {
+        (r + blk.num_rows(), b + blk.memory_size())
+    });
     check_bucket_cap(0, bucket_sort_footprint(bytes, rows), max_bucket_bytes)?;
-    let idx_bytes = rows.saturating_mul(SORT_INDEX_BYTES_PER_ROW);
-    if let Some(g) = sort_guard.as_deref_mut() {
-        g.add(idx_bytes);
-    }
-    check_bucket_cap(0, live_bytes_fn(idx_bytes)?, max_live_bytes)?;
-
-    let mut encoded = Vec::with_capacity(blocks.len());
-    let mut enc_bytes = 0usize;
-    for b in blocks {
-        let est = encoder.estimated_encoded_bytes(b);
-        check_bucket_cap(
-            0,
-            bytes
-                .saturating_add(enc_bytes)
-                .saturating_add(est)
-                .saturating_add(idx_bytes),
-            max_bucket_bytes,
-        )?;
-        check_bucket_cap(0, live_bytes_fn(est)?.saturating_add(est), max_live_bytes)?;
-        let enc = encoder.encode_block(b)?;
-        let sz = enc.memory_size();
-        enc_bytes = enc_bytes.saturating_add(sz);
-        if let Some(g) = sort_guard.as_deref_mut() {
-            g.add(sz);
-        }
-        check_bucket_cap(
-            0,
-            bytes.saturating_add(enc_bytes).saturating_add(idx_bytes),
-            max_bucket_bytes,
-        )?;
-        check_bucket_cap(0, live_bytes_fn(idx_bytes)?, max_live_bytes)?;
-        encoded.push(enc);
-    }
+    let encoded: Vec<_> = blocks
+        .iter()
+        .map(|b| converter.convert(b))
+        .collect::<Result<_>>()?;
     let mut keyed: Vec<(u64, u32, u32)> = Vec::with_capacity(rows);
     for (bi, enc) in encoded.iter().enumerate() {
         for ri in 0..enc.len() {
@@ -1813,11 +1316,11 @@ fn sort_blocks_by_key(
                 .cmp(encoded[b2 as usize].row(r2 as usize))
         })
     });
-    let order: Vec<BlockIndex> = keyed.into_iter().map(|(_, b, r)| (b, r)).collect();
-    if let Some(g) = sort_guard {
-        g.shrink_to(rows.saturating_mul(ORDER_BYTES_PER_ROW));
-    }
-    Ok((order, rows, bytes))
+    Ok((
+        keyed.into_iter().map(|(_, b, r)| (b, r)).collect(),
+        rows,
+        bytes,
+    ))
 }
 
 fn compute_balanced_output_slices(
@@ -1836,9 +1339,10 @@ fn compute_balanced_output_slices(
     if total_rows <= target {
         return vec![(0, total_rows)];
     }
-    let min_cut = min_rows_per_block.min(target * 80 / 100);
     let (full, rem) = (total_rows / target, total_rows % target);
-    let n = if rem == 0 || rem * 4 < target || total_rows / (full + 1) < min_cut {
+    let n = if rem == 0
+        || (rem < min_rows_per_block && total_rows <= full.saturating_mul(rows_per_block))
+    {
         full.max(1)
     } else {
         full + 1
@@ -1851,90 +1355,6 @@ fn compute_balanced_output_slices(
         .collect()
 }
 
-fn column_has_var_width(col: &Column) -> bool {
-    match col {
-        Column::String(_)
-        | Column::Binary(_)
-        | Column::Variant(_)
-        | Column::Bitmap(_)
-        | Column::Geometry(_)
-        | Column::Geography(_)
-        | Column::Array(_)
-        | Column::Map(_)
-        | Column::Encoded(_) => true,
-        Column::Nullable(c) => column_has_var_width(c.column()),
-        Column::Tuple(fs) => fs.iter().any(column_has_var_width),
-        _ => false,
-    }
-}
-
-/// Logical payload bytes for rows `[start..end)` of `col`, excluding shared
-/// backing buffers so nested slices (`ARRAY(STRING)`, `MAP`, etc.) never
-/// double-count parent buffers per row.
-fn column_slice_logical_bytes(col: &Column, start: usize, end: usize) -> usize {
-    let n = end.saturating_sub(start);
-    if n == 0 {
-        return 0;
-    }
-    match col {
-        Column::String(c) => c.views()[start..end]
-            .iter()
-            .map(|v| 16usize.saturating_add(v.length as usize))
-            .sum(),
-        Column::Binary(c) | Column::Variant(c) | Column::Bitmap(c) | Column::Geometry(c) => {
-            let offs = c.offsets();
-            n.saturating_mul(8)
-                .saturating_add((offs[end] - offs[start]) as usize)
-        }
-        Column::Geography(c) => {
-            let offs = c.0.offsets();
-            n.saturating_mul(8)
-                .saturating_add((offs[end] - offs[start]) as usize)
-        }
-        Column::Array(c) | Column::Map(c) => {
-            let offs = c.offsets();
-            let s = offs[start] as usize;
-            let e = offs[end] as usize;
-            n.saturating_mul(8)
-                .saturating_add(column_slice_logical_bytes(c.values(), s, e))
-        }
-        Column::Nullable(c) => {
-            if n == 1 && !c.validity().get_bit(start) {
-                1
-            } else {
-                n.saturating_add(column_slice_logical_bytes(c.column(), start, end))
-            }
-        }
-        Column::Tuple(fs) => fs
-            .iter()
-            .map(|f| column_slice_logical_bytes(f, start, end))
-            .sum(),
-        Column::Encoded(enc) => (start..end)
-            .map(|r| enc.with_row(r, |v, idx| column_slice_logical_bytes(v, idx, idx + 1)))
-            .sum(),
-        other => n.saturating_mul(other.memory_size(true) / other.len().max(1)),
-    }
-}
-
-fn column_row_bytes(col: &Column, row: usize) -> usize {
-    column_slice_logical_bytes(col, row, row + 1)
-}
-
-fn scalar_logical_bytes(scalar: &Scalar) -> usize {
-    match scalar {
-        Scalar::String(s) => 16usize.saturating_add(s.len()),
-        Scalar::Binary(b) | Scalar::Variant(b) | Scalar::Bitmap(b) | Scalar::Geometry(b) => {
-            8usize.saturating_add(b.len())
-        }
-        Scalar::Geography(g) => 8usize.saturating_add(g.0.len()),
-        Scalar::Array(col) | Scalar::Map(col) => {
-            8usize.saturating_add(column_slice_logical_bytes(col, 0, col.len()))
-        }
-        Scalar::Tuple(fs) => fs.iter().map(scalar_logical_bytes).sum(),
-        other => other.as_ref().memory_size(),
-    }
-}
-
 fn gather_slice(blocks: &DataBlockVec, indices: &[BlockIndex]) -> DataBlock {
     let mut chunk_idx = ChunkIndex::default();
     for &(bi, ri) in indices {
@@ -1943,93 +1363,13 @@ fn gather_slice(blocks: &DataBlockVec, indices: &[BlockIndex]) -> DataBlock {
     blocks.take(&chunk_idx)
 }
 
-/// Split any base slice whose actual materialized per-row payload exceeds
-/// `bytes_per_block`, returning `(start, end, actual_bytes)` tuples so neither
-/// `DataBlockVec::take` nor downstream Parquet serialization can spike memory on
-/// skewed variable-width payloads or wide constant columns.
-fn bound_slices_by_actual_bytes(
-    blocks: &[DataBlock],
-    order: &[BlockIndex],
-    base_slices: Vec<(usize, usize)>,
-    bytes_per_block: usize,
-) -> Vec<(usize, usize, usize)> {
-    let max_bytes = bytes_per_block.max(1);
-    let mut fixed_per_row = Vec::with_capacity(blocks.len());
-    let mut var_cols: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
-    let mut any_var = false;
-    for blk in blocks {
-        let nr = blk.num_rows().max(1);
-        let (mut fixed, mut vars) = (0usize, Vec::new());
-        for entry in blk.columns() {
-            match entry.value() {
-                Value::Column(col) => {
-                    if column_has_var_width(&col) {
-                        any_var = true;
-                        vars.push(col);
-                    } else {
-                        fixed = fixed.saturating_add(col.memory_size(true) / nr);
-                    }
-                }
-                Value::Scalar(scalar) => {
-                    fixed = fixed.saturating_add(scalar_logical_bytes(&scalar));
-                }
-            }
-        }
-        fixed_per_row.push(fixed.max(1));
-        var_cols.push(vars);
-    }
-    if !any_var
-        && fixed_per_row
-            .first()
-            .is_none_or(|&f| fixed_per_row.iter().all(|&x| x == f))
-    {
-        let r_sz = fixed_per_row.first().copied().unwrap_or(1);
-        let max_rows = (max_bytes / r_sz.max(1)).max(1);
-        let mut out = Vec::with_capacity(base_slices.len());
-        for (s, e) in base_slices {
-            let mut cur = s;
-            while cur < e {
-                let next = (cur + max_rows).min(e);
-                out.push((cur, next, (next - cur).saturating_mul(r_sz)));
-                cur = next;
-            }
-        }
-        return out;
-    }
-    let mut out = Vec::with_capacity(base_slices.len());
-    for (s, e) in base_slices {
-        let (mut sub_s, mut cur_b) = (s, 0usize);
-        for (i, &(bi, ri)) in order.iter().enumerate().take(e).skip(s) {
-            let bi = bi as usize;
-            let ri = ri as usize;
-            let r_sz = fixed_per_row[bi].saturating_add(
-                var_cols[bi]
-                    .iter()
-                    .map(|c| column_row_bytes(c, ri))
-                    .sum::<usize>(),
-            );
-            if cur_b > 0 && cur_b.saturating_add(r_sz) > max_bytes {
-                out.push((sub_s, i, cur_b));
-                sub_s = i;
-                cur_b = 0;
-            }
-            cur_b = cur_b.saturating_add(r_sz);
-        }
-        if sub_s < e {
-            out.push((sub_s, e, cur_b));
-        }
-    }
-    out
-}
-
 struct ActiveSortedBucket {
     phase_a_bytes: usize,
     tight_bytes: usize,
     blocks: DataBlockVec,
     order: Vec<BlockIndex>,
-    slices: Vec<(usize, usize, usize)>,
+    slices: Vec<(usize, usize)>,
     next_slice: usize,
-    _sort_guard: SortMemGuard,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -2037,7 +1377,7 @@ enum WorkerState {
     PhaseA,
     PhaseAFlush(Vec<DataBlock>, bool),
     PhaseBWait,
-    PhaseBUnpack(usize, FlightData, UnpackGuard),
+    PhaseBUnpack(usize, FlightData, OwnedSemaphorePermit),
     PhaseBSort(BucketInputs, OwnedSemaphorePermit),
     PhaseBGather(ActiveSortedBucket),
     Finished,
@@ -2048,10 +1388,10 @@ struct ReclusterStreamingBucketProcessor {
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     shared: Arc<NodeReclusterState>,
-    encoder: KeyEncoder,
+    converter: VariableRowConverter,
     local_buf: Vec<DataBlock>,
     local_buf_bytes: usize,
-    pending_out: Option<(DataBlock, SortMemGuard)>,
+    pending_out: Option<DataBlock>,
     state: WorkerState,
 }
 
@@ -2070,7 +1410,7 @@ impl ReclusterStreamingBucketProcessor {
             worker_id,
             input: input.clone(),
             output: output.clone(),
-            encoder: KeyEncoder::new(shared.key_desc.clone())?,
+            converter: VariableRowConverter::new(shared.key_desc.clone())?,
             shared,
             local_buf: Vec::new(),
             local_buf_bytes: 0,
@@ -2103,20 +1443,21 @@ impl Processor for ReclusterStreamingBucketProcessor {
             self.pending_out = None;
             self.local_buf.clear();
             match std::mem::replace(&mut self.state, WorkerState::Finished) {
-                WorkerState::PhaseBSort(inp, _) => self
-                    .shared
-                    .finish_bucket(inp.phase_a_bytes, inp.tight_bytes),
+                WorkerState::PhaseBSort(inp, permit) => {
+                    drop(permit);
+                    self.shared
+                        .finish_bucket(inp.phase_a_bytes, inp.tight_bytes);
+                }
                 WorkerState::PhaseBGather(active) => self.release_active(active),
                 _ => {}
             }
             return Ok(Event::Finished);
         }
-        if let Some((block, gather_guard)) = self.pending_out.take() {
+        if let Some(block) = self.pending_out.take() {
             if !self.output.can_push() {
-                self.pending_out = Some((block, gather_guard));
+                self.pending_out = Some(block);
                 return Ok(Event::NeedConsume);
             }
-            drop(gather_guard);
             self.output.push_data(Ok(block));
             return Ok(Event::NeedConsume);
         }
@@ -2147,9 +1488,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     return Ok(Event::NeedData);
                 }
                 if !block.is_empty() {
-                    self.local_buf_bytes = self
-                        .local_buf_bytes
-                        .saturating_add(block_materialized_bytes(&block));
+                    self.local_buf_bytes = self.local_buf_bytes.saturating_add(block.memory_size());
                     self.local_buf.push(block);
                     if self.local_buf_bytes >= LOCAL_COMPRESS_CHUNK_BYTES {
                         self.local_buf_bytes = 0;
@@ -2189,83 +1528,53 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         self.state = WorkerState::PhaseA;
                     }
                 }
-                WorkerState::PhaseBUnpack(ch, fd, decode_guard) => self
-                    .shared
-                    .process_unpack_work(ch, fd, decode_guard, &self.encoder)?,
+                WorkerState::PhaseBUnpack(ch, fd, permit) => {
+                    let r = self.shared.process_unpack_work(ch, fd, &self.converter);
+                    drop(permit);
+                    self.shared.unpack_notify.notify_waiters();
+                    r?;
+                }
                 WorkerState::PhaseBSort(mut inputs, permit) => {
                     inputs.blocks.retain(|b| !b.is_empty());
                     if inputs.blocks.is_empty() {
+                        drop(permit);
                         self.shared
                             .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
                         return Ok(());
                     }
-                    let mut sort_guard =
-                        SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), 0);
+                    self.shared.check_node_headroom(0)?;
                     let (order, rows, bytes) = sort_blocks_by_key(
                         &inputs.blocks,
-                        &self.encoder,
+                        &self.converter,
                         self.shared.max_bucket_bytes,
-                        self.shared.max_live_bytes,
-                        Some(&mut sort_guard),
-                        |extra| {
-                            self.shared.check_node_headroom(extra)?;
-                            Ok(self.shared.total_live_bytes())
-                        },
                     )?;
-                    let mat_bytes = inputs
-                        .blocks
-                        .iter()
-                        .map(block_materialized_bytes)
-                        .fold(0usize, usize::saturating_add)
-                        .max(bytes);
-                    let base_slices = compute_balanced_output_slices(
+                    let slices = compute_balanced_output_slices(
                         rows,
-                        mat_bytes,
+                        bytes,
                         self.shared.rows_per_block,
                         self.shared.min_rows_per_block,
                         self.shared.bytes_per_block,
                     );
-                    let slices = bound_slices_by_actual_bytes(
-                        &inputs.blocks,
-                        &order,
-                        base_slices,
-                        self.shared.bytes_per_block,
-                    );
                     if slices.is_empty() {
+                        drop(permit);
                         self.shared
                             .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
                     } else {
-                        let block_vec = DataBlockVec::from_blocks(inputs.blocks)?;
                         self.state = WorkerState::PhaseBGather(ActiveSortedBucket {
                             phase_a_bytes: inputs.phase_a_bytes,
                             tight_bytes: inputs.tight_bytes,
-                            blocks: block_vec,
+                            blocks: DataBlockVec::from_blocks(inputs.blocks)?,
                             order,
                             slices,
                             next_slice: 0,
-                            _sort_guard: sort_guard,
                             _permit: permit,
                         });
                     }
                 }
                 WorkerState::PhaseBGather(mut active) => {
-                    let (s, e, slice_bytes) = active.slices[active.next_slice];
+                    let (s, e) = active.slices[active.next_slice];
                     active.next_slice += 1;
-                    let gather_guard =
-                        SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), slice_bytes);
-                    if let Err(err) = self.shared.check_node_headroom(slice_bytes).and_then(|()| {
-                        check_bucket_cap(
-                            0,
-                            self.shared.total_live_bytes(),
-                            self.shared.max_live_bytes,
-                        )
-                    }) {
-                        drop(gather_guard);
-                        self.release_active(active);
-                        return Err(err);
-                    }
-                    let out = gather_slice(&active.blocks, &active.order[s..e]);
-                    self.pending_out = Some((out, gather_guard));
+                    self.pending_out = Some(gather_slice(&active.blocks, &active.order[s..e]));
                     if active.next_slice < active.slices.len() {
                         self.state = WorkerState::PhaseBGather(active);
                     } else {
@@ -2315,9 +1624,14 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     }
                 }
             }
-            if let Some((ch, fd, guard)) = self.shared.poll_unpack_work() {
-                self.state = WorkerState::PhaseBUnpack(ch, fd, guard);
-                return Ok(());
+            if self.shared.has_unpack_work()
+                && let Ok(permit) = self.shared.unpack_permits.clone().try_acquire_owned()
+            {
+                if let Some((ch, fd)) = self.shared.poll_unpack_work() {
+                    self.state = WorkerState::PhaseBUnpack(ch, fd, permit);
+                    return Ok(());
+                }
+                drop(permit);
             }
             if self.shared.ready_rx.is_closed() && self.shared.ready_rx.is_empty() {
                 self.state = WorkerState::Finished;
@@ -2326,7 +1640,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
             let fut = self.shared.unpack_notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            if self.shared.has_unpack_work()
+            if (self.shared.has_unpack_work() && self.shared.unpack_permits.available_permits() > 0)
                 || (!self.shared.ready_rx.is_empty()
                     && self.shared.sort_permits.available_permits() > 0)
                 || (self.shared.ready_rx.is_closed() && self.shared.ready_rx.is_empty())
@@ -2340,14 +1654,9 @@ impl Processor for ReclusterStreamingBucketProcessor {
 
 #[cfg(test)]
 mod tests {
-    use databend_common_column::buffer::Buffer;
-    use databend_common_expression::BlockEntry;
     use databend_common_expression::DataField;
     use databend_common_expression::FromData;
     use databend_common_expression::SortColumnDescription;
-    use databend_common_expression::types::AnyType;
-    use databend_common_expression::types::ArrayColumn;
-    use databend_common_expression::types::BinaryType;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
@@ -2356,9 +1665,26 @@ mod tests {
 
     use super::*;
 
-    fn int_str_schema() -> (DataSchemaRef, SortKeyDescription) {
+    #[test]
+    fn test_bucket_mapping_budgets_and_slices() {
+        assert_eq!(bucket_to_local_channel(3, 1, 4), 0);
+        assert_eq!(build_bucket_to_partition(&[0, 0], 4), Vec::<u64>::new());
+        assert_eq!(build_bucket_to_partition(&[2, 2, 2, 2], 16), vec![
+            0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7
+        ]);
+        assert_eq!(compute_spill_limit(100, 20, 40, 60), 40);
+        assert_eq!(compute_spill_limit(100, 80, 40, 60), 12);
+        assert_eq!(recommended_serializers(4 << 30, 64 << 20, 16), 12);
+        assert_eq!(
+            compute_balanced_output_slices(105, 105 << 10, 100, 50, 200 << 10),
+            vec![(0, 52), (52, 105)]
+        );
+    }
+
+    #[test]
+    fn test_scatter_route_sort_and_overflow_cap() {
         let schema = DataSchemaRefExt::create(vec![
-            DataField::new("k", DataType::Nullable(Box::new(DataType::String))),
+            DataField::new("k", DataType::String),
             DataField::new("v", DataType::Number(NumberDataType::Int64)),
         ]);
         let key_desc = SortKeyDescription::new(
@@ -2371,489 +1697,70 @@ mod tests {
             false,
         )
         .unwrap();
-        (schema, key_desc)
-    }
-
-    #[test]
-    fn test_bucket_mapping_budgets_and_slices() {
-        assert_eq!(bucket_to_local_channel(3, 1, 4), 0);
-        assert_eq!(build_bucket_to_partition(&[0, 0], 4), Vec::<u64>::new());
-        assert_eq!(build_bucket_to_partition(&[4, 4], 8), vec![
-            0, 1, 2, 3, 4, 5, 6, 7
+        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
+        let converter = VariableRowConverter::new(key_desc.clone()).unwrap();
+        let blk = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["d", "a", "c", "b", "e", "b"]),
+            Int64Type::from_data(vec![4i64, 1, 3, 2, 5, 6]),
         ]);
-        assert_eq!(build_bucket_to_partition(&[2, 2, 2, 2], 16), vec![
-            0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7
-        ]);
-        assert_eq!(build_bucket_to_partition(&[2, 4], 6), vec![
-            0, 0, 1, 2, 3, 4
-        ]);
-        assert_eq!(build_bucket_to_partition(&[0, 2], 4), vec![0, 1, 0, 1]);
-
-        assert_eq!(compute_spill_limit(12 << 30, 0, 6 << 30, 60), 6 << 30);
-        assert_eq!(
-            compute_spill_limit(12 << 30, 10 << 30, 6 << 30, 60),
-            (2usize << 30) * 60 / 100
-        );
-        assert_eq!(compute_spill_limit(0, 0, 0, 0), 4 << 30);
-        assert_eq!(recommended_serializers(6 << 30, 200 << 20, 7), 6);
-
-        assert!(compute_balanced_output_slices(0, 0, 100, 80, 1 << 20).is_empty());
-        assert_eq!(
-            compute_balanced_output_slices(40_500, 40_500 * 1000, 20_000, 16_000, 1 << 30),
-            vec![(0, 20_250), (20_250, 40_500)]
-        );
-        assert_eq!(
-            compute_balanced_output_slices(50_000, 50_000 * 1000, 20_000, 16_000, 1 << 30),
-            vec![(0, 16_666), (16_666, 33_333), (33_333, 50_000)]
-        );
-        // Never split a bucket below min_rows_per_block (keeps constant-key blocks terminal).
-        assert_eq!(
-            compute_balanced_output_slices(200, 800, 100, 80, 1 << 30),
-            vec![(0, 100), (100, 200)]
-        );
-        assert_eq!(
-            compute_balanced_output_slices(150, 600, 100, 80, 1 << 30),
-            vec![(0, 150)]
-        );
-        let wide =
-            compute_balanced_output_slices(60_000, 60_000 * 10_240, 1_000_000, 800_000, 200 << 20);
-        assert_eq!((wide.len(), wide[0].0, wide[2].1), (3, 0, 60_000));
-
-        // Skewed payload width (tiny rows followed by huge strings) splits tail slices by actual bytes.
-        let mut vals: Vec<String> = vec!["x".repeat(16); 90];
-        vals.extend(vec!["y".repeat(64 << 10); 10]);
-        let blk = DataBlock::new_from_columns(vec![StringType::from_data(vals)]);
-        let order: Vec<BlockIndex> = (0..100).map(|i| (0u32, i as u32)).collect();
-        let bounded = bound_slices_by_actual_bytes(&[blk], &order, vec![(0, 100)], 200 << 10);
-        assert!(bounded.len() >= 4);
-        assert!(bounded.iter().all(|&(_, _, b)| b <= 200 << 10));
-        assert_eq!(bounded.first().unwrap().0, 0);
-        assert_eq!(bounded.last().unwrap().1, 100);
-
-        // Nested ARRAY(STRING) with a shared backing buffer must measure logical row bytes,
-        // not re-charge the entire backing buffer for every row.
-        let arr_strs: Vec<String> = (0..128).map(|i| format!("{:064}", i)).collect();
-        let str_col = StringType::from_data(arr_strs);
-        let offsets: Vec<u64> = (0..=128).map(|i| i as u64).collect();
-        let arr_col = Column::Array(Box::new(ArrayColumn::<AnyType>::new(
-            str_col,
-            Buffer::from(offsets),
-        )));
-        assert!(column_row_bytes(&arr_col, 0) < 256);
-        let arr_blk = DataBlock::new_from_columns(vec![arr_col]);
-        let arr_order: Vec<BlockIndex> = (0..128).map(|i| (0u32, i as u32)).collect();
-        let arr_slices =
-            bound_slices_by_actual_bytes(&[arr_blk], &arr_order, vec![(0, 128)], 64 << 10);
-        assert_eq!(arr_slices.len(), 1);
-        assert_eq!((arr_slices[0].0, arr_slices[0].1), (0, 128));
-
-        // Mixed scalar default (4 KiB binary) + materialized binary column: slices are bounded by
-        // actual bytes and constant-aware gather keeps pure-constant slices constant.
-        let const_blk = DataBlock::new(
-            vec![BlockEntry::new_const_column(
-                DataType::Binary,
-                Scalar::Binary(vec![b'd'; 4096]),
-                100,
-            )],
-            100,
-        );
-        let mat_blk = DataBlock::new_from_columns(vec![BinaryType::from_data(vec![
-            vec![b'm'; 16],
-            vec![b'm'; 16],
-        ])]);
-        let mix_order: Vec<BlockIndex> = (0..100)
-            .map(|i| (0u32, i as u32))
-            .chain([(1, 0), (1, 1)])
-            .collect();
-        let mix_blocks = vec![const_blk, mat_blk];
-        let mix_slices =
-            bound_slices_by_actual_bytes(&mix_blocks, &mix_order, vec![(0, 102)], 64 << 10);
-        assert!(mix_slices.len() >= 7);
-        assert!(mix_slices.iter().all(|&(_, _, b)| b <= 64 << 10));
-        let bv = DataBlockVec::from_blocks(mix_blocks).unwrap();
-        let first_out = gather_slice(&bv, &mix_order[mix_slices[0].0..mix_slices[0].1]);
-        assert!(first_out.get_by_offset(0).as_const().is_some());
-        let last = mix_slices.last().unwrap();
-        let last_out = gather_slice(&bv, &mix_order[last.0..last.1]);
-        assert_eq!(last_out.num_rows(), last.1 - last.0);
-
-        // Uniform shared 16 KiB scalar default across all blocks must still be sliced
-        // by materialized bytes so downstream Parquet serialization cannot spike memory.
-        let shared_const = DataBlock::new(
-            vec![
-                Int64Type::from_data((0i64..100).collect::<Vec<_>>()).into(),
-                BlockEntry::new_const_column(
-                    DataType::Binary,
-                    Scalar::Binary(vec![b's'; 16 << 10]),
-                    100,
-                ),
-            ],
-            100,
-        );
-        let sc_order: Vec<BlockIndex> = (0..100).map(|i| (0u32, i as u32)).collect();
-        let sc_slices =
-            bound_slices_by_actual_bytes(&[shared_const], &sc_order, vec![(0, 100)], 64 << 10);
-        assert!(sc_slices.len() >= 25);
-        assert!(sc_slices.iter().all(|&(_, _, b)| b <= 64 << 10));
-    }
-
-    #[test]
-    fn test_scatter_and_route_rows_disjoint_and_skewed() {
-        let schema = DataSchemaRefExt::create(vec![
-            DataField::new("k", DataType::Number(NumberDataType::Int64)),
-            DataField::new("v", DataType::Number(NumberDataType::Int64)),
-        ]);
-        let key_desc = SortKeyDescription::new(
-            Arc::from(vec![SortColumnDescription {
-                offset: 0,
-                asc: true,
-                nulls_first: false,
-            }]),
-            schema,
-            false,
-        )
-        .unwrap();
-        assert!(
-            ReclusterRangeScatter::try_create(key_desc.clone(), Arc::from([]), &[0], 4).is_err()
-        );
-
-        let sample = DataBlock::new_from_columns(vec![
-            Int64Type::from_data((0i64..100).collect::<Vec<_>>()),
-            Int64Type::from_data((0i64..100).collect::<Vec<_>>()),
-        ]);
-        let encoder = KeyEncoder::new(key_desc.clone()).unwrap();
-        let enc = encoder.encode_block(&sample).unwrap();
+        let enc = converter.convert(&blk).unwrap();
         let mut keys: Vec<Vec<u8>> = (0..enc.len()).map(|i| enc.row(i).to_vec()).collect();
-        let splits = compute_split_keys(&mut keys, 8);
+        let splits = compute_split_keys(&mut keys, 4);
 
-        let scatter = ReclusterRangeScatter::try_create(
-            key_desc.clone(),
-            Arc::from(splits.clone()),
-            &[4, 4],
-            8,
-        )
-        .unwrap();
-        let block = DataBlock::new_from_columns(vec![
-            Int64Type::from_data(vec![0i64, 24, 50, 99]),
-            Int64Type::from_data(vec![0i64; 4]),
-        ]);
-        assert_eq!(scatter.scatter_indices(&block).unwrap().unwrap(), vec![
-            0, 1, 4, 7
-        ]);
+        let scatter =
+            ReclusterRangeScatter::try_create(key_desc, Arc::from(splits.clone()), &[2, 2], 4)
+                .unwrap();
         assert_eq!(
             scatter
-                .execute(block)
+                .execute(blk.clone())
                 .unwrap()
                 .iter()
                 .map(DataBlock::num_rows)
                 .sum::<usize>(),
-            4
+            6
         );
-        assert!(
-            scatter
-                .scatter_indices(&DataBlock::new(vec![], 0))
-                .unwrap()
-                .unwrap()
-                .is_empty()
-        );
-
-        let salt = AtomicUsize::new(0);
-        let mixed = DataBlock::new_from_columns(vec![
-            Int64Type::from_data(vec![55i64, 95, 70, 56, 98]),
-            Int64Type::from_data(vec![0i64; 5]),
-        ]);
-        let out = route_and_scatter_rows(mixed, 0, 3, 4, &splits, &encoder, &salt).unwrap();
-        assert_eq!(out.iter().map(|(_, b)| b.num_rows()).sum::<usize>(), 5);
-        assert!(out.len() >= 2 && out.iter().all(|&(b, _)| b <= 3));
-
-        let dup = vec![enc.row(50).to_vec(); 7];
-        let hot = DataBlock::new_from_columns(vec![
-            Int64Type::from_data(vec![50i64; 32]),
-            Int64Type::from_data(vec![0i64; 32]),
-        ]);
-        let out_hot = route_and_scatter_rows(hot, 1, 3, 4, &dup, &encoder, &salt).unwrap();
-        assert_eq!(out_hot.iter().map(|(_, b)| b.num_rows()).sum::<usize>(), 32);
-        assert!(out_hot.len() >= 2 && out_hot.iter().all(|&(b, _)| (1..=3).contains(&b)));
-    }
-
-    #[test]
-    fn test_sort_key_ties_flight_zstd_guard_and_slice_wide() {
-        let (schema, key_desc) = int_str_schema();
-        let encoder = KeyEncoder::new(key_desc).unwrap();
-        let blocks = vec![
-            DataBlock::new_from_columns(vec![
-                StringType::from_opt_data(vec![
-                    Some("shared_prefix_99"),
-                    None,
-                    Some("shared_prefix_02"),
-                ]),
-                Int64Type::from_data(vec![99i64, -1, 2]),
-            ]),
-            DataBlock::new_from_columns(vec![
-                StringType::from_opt_data(vec![Some("shared_prefix_01"), Some("aaa")]),
-                Int64Type::from_data(vec![1i64, 0]),
-            ]),
-        ];
-        let live_sort = Arc::new(AtomicUsize::new(0));
-        let mut guard = SortMemGuard::reserve(live_sort.clone(), 0);
-        let (order, rows, _) = sort_blocks_by_key(
-            &blocks,
-            &encoder,
-            usize::MAX,
-            usize::MAX,
-            Some(&mut guard),
-            |_| Ok(live_sort.load(Ordering::Relaxed)),
-        )
-        .unwrap();
-        assert_eq!(rows, 5);
-        assert_eq!(live_sort.load(Ordering::Relaxed), 5 * ORDER_BYTES_PER_ROW);
-        drop(guard);
-        assert_eq!(live_sort.load(Ordering::Relaxed), 0);
-
-        // Narrow-row sort overhead (keyed + encoded + order) triggers bucket overflow before alloc.
-        let narrow_err = sort_blocks_by_key(
-            &blocks,
-            &encoder,
-            bucket_sort_footprint(0, 5) - 1,
-            usize::MAX,
-            None,
-            |_| Ok(0),
-        )
-        .unwrap_err();
-        assert!(
-            narrow_err
-                .message()
-                .contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
-        );
-
-        // Aggregate concurrent sort memory cap triggers overflow before allocating keyed.
-        let conc_sort = Arc::new(AtomicUsize::new(1000));
-        let mut conc_guard = SortMemGuard::reserve(conc_sort.clone(), 0);
-        let conc_err = sort_blocks_by_key(
-            &blocks,
-            &encoder,
-            usize::MAX,
-            1050,
-            Some(&mut conc_guard),
-            |_| Ok(conc_sort.load(Ordering::Relaxed)),
-        )
-        .unwrap_err();
-        assert!(conc_err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
-        drop(conc_guard);
-        assert_eq!(conc_sort.load(Ordering::Relaxed), 1000);
-        let sorted = DataBlock::take_blocks(&blocks, &order);
-        let col = sorted.columns()[1].to_column();
-        let vals = col.as_number().unwrap().as_int64().unwrap();
-        assert_eq!(vals.as_slice(), &[0, 1, 2, 99, -1]);
-
-        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
-        let fd = compress_blocks_to_flight(blocks.clone(), &arrow).unwrap();
+        let fd = compress_blocks_to_flight(vec![blk.clone()], &arrow).unwrap();
         assert_eq!(
             deserialize_flight_data(fd, &schema, &arrow)
                 .unwrap()
                 .num_rows(),
-            5
+            6
         );
 
-        let tracker = Arc::new(TightBudgetTracker::default());
-        TightReservationGuard::new(tracker.clone(), 100).commit(140);
-        TightReservationGuard::new(tracker.clone(), 80).commit(30);
-        {
-            let _uncommitted = TightReservationGuard::new(tracker.clone(), 50);
-            assert_eq!(tracker.live.load(Ordering::Relaxed), 220);
-        }
-        assert_eq!(tracker.live.load(Ordering::Relaxed), 170);
-
-        let payload: Vec<String> = vec!["a".repeat(4096); 1000];
-        let slices = SliceWideBlocks(1 << 20)
-            .transform(DataBlock::new_from_columns(vec![StringType::from_data(
-                payload,
-            )]))
-            .unwrap();
-        assert!(slices.len() >= 3 && slices.iter().map(DataBlock::num_rows).sum::<usize>() == 1000);
-
-        // Constant 16 KiB string key (50K rows): SliceWideBlocks bounds materialized size,
-        // KeyEncoder encodes only 1 row instead of 800 MiB, and sort succeeds under a tight cap.
-        let const_key_blk = DataBlock::new(
-            vec![
-                BlockEntry::new_const_column(
-                    DataType::Nullable(Box::new(DataType::String)),
-                    Scalar::String("k".repeat(16 << 10)),
-                    50_000,
-                ),
-                BlockEntry::new_const_column(
-                    DataType::Number(NumberDataType::Int64),
-                    Scalar::Number(
-                        databend_common_expression::types::number::NumberScalar::Int64(1),
-                    ),
-                    50_000,
-                ),
-            ],
-            50_000,
-        );
-        let const_slices = SliceWideBlocks(1 << 20)
-            .transform(const_key_blk.clone())
-            .unwrap();
-        assert!(
-            const_slices.len() >= 500
-                && const_slices.iter().map(DataBlock::num_rows).sum::<usize>() == 50_000
-        );
-        let const_enc = encoder.encode_block(&const_key_blk).unwrap();
-        assert!(const_enc.memory_size() < 64 << 10 && const_enc.len() == 50_000);
         let salt = AtomicUsize::new(0);
-        let routed = encode_bucket_ids(&const_key_blk, &[vec![b'a']], &encoder, &salt).unwrap();
-        assert_eq!(routed.len(), 50_000);
-        let (_, const_rows, _) =
-            sort_blocks_by_key(&[const_key_blk], &encoder, 4 << 20, 4 << 20, None, |_| {
-                Ok(0)
-            })
-            .unwrap();
-        assert_eq!(const_rows, 50_000);
-
-        // Composite key (16 KiB const string + non-const Int64): chunked encode routes cleanly
-        // and sort_blocks_by_key rejects with overflow before encoding when cap is tight.
-        let comp_desc = SortKeyDescription::new(
-            Arc::from(vec![
-                SortColumnDescription {
-                    offset: 0,
-                    asc: true,
-                    nulls_first: false,
-                },
-                SortColumnDescription {
-                    offset: 1,
-                    asc: true,
-                    nulls_first: false,
-                },
-            ]),
-            schema,
-            false,
-        )
-        .unwrap();
-        let comp_enc = KeyEncoder::new(comp_desc).unwrap();
-        let comp_blk = DataBlock::new(
-            vec![
-                BlockEntry::new_const_column(
-                    DataType::Nullable(Box::new(DataType::String)),
-                    Scalar::String("k".repeat(16 << 10)),
-                    1500,
-                ),
-                Int64Type::from_data((0i64..1500).collect::<Vec<_>>()).into(),
-            ],
-            1500,
+        let routed =
+            route_and_scatter_rows(blk.clone(), 0, 3, 0, &splits, &converter, &salt).unwrap();
+        assert_eq!(routed.iter().map(|(_, b)| b.num_rows()).sum::<usize>(), 6);
+        let (order, rows, _) = sort_blocks_by_key(&[blk.clone()], &converter, 1 << 20).unwrap();
+        assert_eq!(rows, 6);
+        assert_eq!(
+            gather_slice(
+                &DataBlockVec::from_blocks(vec![blk.clone()]).unwrap(),
+                &order
+            )
+            .num_rows(),
+            6
         );
-        assert!(comp_enc.estimated_encoded_bytes(&comp_blk) > ENCODE_CHUNK_BYTES);
-        let comp_routed = encode_bucket_ids(&comp_blk, &[vec![b'a']], &comp_enc, &salt).unwrap();
-        assert_eq!(comp_routed.len(), 1500);
-        let comp_err =
-            sort_blocks_by_key(&[comp_blk], &comp_enc, 1 << 20, 1 << 20, None, |_| Ok(0))
-                .unwrap_err();
-        assert!(comp_err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
-
-        assert!(check_bucket_cap(0, 100, 100).is_ok());
-        let err = check_bucket_cap(3, 101, 100).unwrap_err();
-        assert!(err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
-    }
-
-    #[tokio::test]
-    async fn test_tight_notify_enabled_before_budget_check_never_loses_wakeup() {
-        let tracker = Arc::new(TightBudgetTracker::default());
-        let guard = TightReservationGuard::new(tracker.clone(), 100);
-        let fut = tracker.notify.notified();
-        tokio::pin!(fut);
-        fut.as_mut().enable();
-        drop(guard);
-        assert_eq!(tracker.live.load(Ordering::Relaxed), 0);
-        tokio::time::timeout(std::time::Duration::from_millis(200), fut)
-            .await
-            .expect("enabled notification must observe drop before await");
-    }
-
-    #[tokio::test]
-    async fn test_unpack_guard_reserves_decoded_flight_bytes_and_notifies() {
-        let (schema, _) = int_str_schema();
-        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
-        let blk = DataBlock::new_from_columns(vec![
-            StringType::from_data(vec!["payload_repeated_value_0123456789"; 4096]),
-            Int64Type::from_data((0i64..4096).collect::<Vec<_>>()),
-        ]);
-        let fd = compress_blocks_to_flight(vec![blk], &arrow).unwrap();
-        let comp_sz = flight_data_size(&fd);
-        let est = flight_data_decoded_est(&fd);
         assert!(
-            est > comp_sz * 2,
-            "compressed fast-zstd frame must expose full uncompressed IPC length before decode: comp={comp_sz} est={est}"
+            sort_blocks_by_key(&[blk], &converter, 16)
+                .unwrap_err()
+                .message()
+                .contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
         );
+    }
 
-        let live_sort = Arc::new(AtomicUsize::new(0));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let pending = Arc::new(AtomicUsize::new(0));
+    #[tokio::test]
+    async fn test_tight_guard_drop_wakes_enabled_notify() {
+        let live = Arc::new(AtomicUsize::new(0));
         let notify = Arc::new(Notify::new());
-        let mut g = UnpackGuard::acquire(
-            live_sort.clone(),
-            in_flight.clone(),
-            pending.clone(),
-            notify.clone(),
-            est,
-        );
-        assert_eq!(live_sort.load(Ordering::Relaxed), est);
-        assert_eq!(pending.load(Ordering::Relaxed), est);
-        assert_eq!(in_flight.load(Ordering::Acquire), 1);
-
-        g.mark_decoded();
-        assert_eq!(pending.load(Ordering::Relaxed), 0);
-        assert_eq!(live_sort.load(Ordering::Relaxed), est);
-
-        g.release_mem(est / 2);
-        assert_eq!(live_sort.load(Ordering::Relaxed), est - est / 2);
-
+        let guard = TightGuard::new(live.clone(), notify.clone(), 100);
         let fut = notify.notified();
         tokio::pin!(fut);
         fut.as_mut().enable();
-        drop(g);
-        assert_eq!(live_sort.load(Ordering::Relaxed), 0);
-        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        drop(guard);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
         tokio::time::timeout(std::time::Duration::from_millis(200), fut)
             .await
-            .expect("dropping UnpackGuard must wake unpack waiters");
-    }
-
-    #[test]
-    fn test_eval_tight_block_chunks_rejects_expanding_expression_on_probe() {
-        let narrow = DataBlock::new_from_columns(vec![
-            Int64Type::from_data((0i64..500_000).collect::<Vec<_>>()),
-            Int64Type::from_data((0i64..500_000).collect::<Vec<_>>()),
-        ]);
-        let wide_val = "x".repeat(16 << 10);
-        let mut eval_calls = 0usize;
-        let err = eval_tight_block_chunks(
-            narrow,
-            0,
-            4 << 30,
-            4 << 30,
-            |chunk| {
-                eval_calls += 1;
-                let n = chunk.num_rows();
-                Ok(DataBlock::new_from_columns(vec![
-                    Int64Type::from_data((0i64..n as i64).collect::<Vec<_>>()),
-                    StringType::from_data(vec![wide_val.as_str(); n]),
-                ]))
-            },
-            Ok,
-            |_| Ok(()),
-        )
-        .unwrap_err();
-        assert!(err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
-        assert_eq!(eval_calls, 1, "must abort right after 256-row probe");
-
-        let small = DataBlock::new_from_columns(vec![Int64Type::from_data(
-            (0i64..20_000).collect::<Vec<_>>(),
-        )]);
-        let mut total_out = 0usize;
-        eval_tight_block_chunks(small, 0, 64 << 20, 64 << 20, Ok, Ok, |c| {
-            total_out += c.num_rows();
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(total_out, 20_000);
+            .expect("enabled notification must observe drop before await");
     }
 }
