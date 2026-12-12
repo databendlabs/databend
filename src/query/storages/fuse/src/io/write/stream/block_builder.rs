@@ -70,7 +70,7 @@ use crate::io::write::block_index::PendingIndexFile;
 use crate::io::write::block_index::PendingSpatialIndex;
 use crate::io::write::block_index::PendingVectorIndex;
 use crate::io::write::block_index::WrittenInvertedIndex;
-use crate::io::write::block_index::collect_inverted_index_metas;
+use crate::io::write::block_index::collect_block_index_metas;
 use crate::io::write::stream::ColumnStatisticsState;
 use crate::io::write::stream::block_builder::ArrowParquetWriter::Initialized;
 use crate::operations::column_parquet_metas;
@@ -406,7 +406,7 @@ impl StreamBlockBuilder {
         let vector_index_size = (!vector_index_state.is_empty())
             .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
         let vector_index_metas =
-            collect_inverted_index_metas(vector_index_state.iter().map(|(meta, _)| meta.clone()));
+            collect_block_index_metas(vector_index_state.iter().map(|(meta, _)| meta.clone()));
 
         let (spatial_index_state, spatial_stats) =
             if let Some(ref mut spatial_index_builder) = self.spatial_index_builder {
@@ -432,7 +432,7 @@ impl StreamBlockBuilder {
             inverted_index_size = Some(inverted_index_size.unwrap_or(0) + inverted.total_size);
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
-        let inverted_index_metas = collect_inverted_index_metas(inverted_index_metas);
+        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
         let block_meta = BlockMeta {
             row_count: self.row_count as u64,
             block_size: self.block_size as u64,

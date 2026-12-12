@@ -75,7 +75,7 @@ use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
-use crate::io::write::block_index::collect_inverted_index_metas;
+use crate::io::write::block_index::collect_block_index_metas;
 use crate::operations::column_parquet_metas;
 use crate::statistics::ClusterStatsGenerator;
 use crate::statistics::ClusterStatsState;
@@ -291,7 +291,7 @@ impl BlockBuilder {
             inverted_index_size = Some(inverted_index_size.unwrap_or(0) + inverted.total_size);
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
-        let inverted_index_metas = collect_inverted_index_metas(inverted_index_metas);
+        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
         let block_meta = BlockMeta {
             row_count,
             block_size,
@@ -317,7 +317,7 @@ impl BlockBuilder {
                 .filter(|v| !v.files.is_empty())
                 .map(|v| v.files.iter().map(|(_, file)| file.size()).sum()),
             vector_index_location: None,
-            vector_index_metas: Some(collect_inverted_index_metas(
+            vector_index_metas: Some(collect_block_index_metas(
                 block_indexes
                     .vector
                     .as_ref()

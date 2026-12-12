@@ -108,8 +108,9 @@ impl WrittenInvertedIndex {
     }
 }
 
-/// Builds the per-block inverted index metas in the deterministic order `BlockMeta` expects.
-pub fn collect_inverted_index_metas(
+/// Builds the per-block metas of inverted or vector indexes in the deterministic order
+/// `BlockMeta` expects.
+pub fn collect_block_index_metas(
     metas: impl IntoIterator<Item = BlockIndexMeta>,
 ) -> Vec<BlockIndexMeta> {
     let mut metas = metas.into_iter().collect::<Vec<_>>();
