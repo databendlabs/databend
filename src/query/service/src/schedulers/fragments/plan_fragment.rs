@@ -202,14 +202,10 @@ impl PlanFragment {
 
         for (plan_id, data_source) in data_sources.iter() {
             match data_source {
-                DataSource::Table {
-                    plan: data_source_plan,
-                    disable_cache_affinity,
-                } => {
+                DataSource::Table(data_source_plan) => {
                     // Redistribute partitions of ReadDataSourcePlan.
                     let partitions = &data_source_plan.parts;
-                    let partition_reshuffle = match enable_cache_affinity && !disable_cache_affinity
-                    {
+                    let partition_reshuffle = match enable_cache_affinity {
                         true => {
                             let (partitions, affinity) =
                                 scan_cache_affinity(max_threads, partitions);
@@ -220,13 +216,10 @@ impl PlanFragment {
                     for (executor, parts) in partition_reshuffle {
                         let mut source = data_source_plan.clone();
                         source.parts = parts;
-                        executor_partitions.entry(executor).or_default().insert(
-                            *plan_id,
-                            DataSource::Table {
-                                plan: source,
-                                disable_cache_affinity: *disable_cache_affinity,
-                            },
-                        );
+                        executor_partitions
+                            .entry(executor)
+                            .or_default()
+                            .insert(*plan_id, DataSource::Table(source));
                     }
                 }
                 DataSource::ConstTable(values) => {
@@ -625,22 +618,14 @@ impl PlanFragment {
 
             fn visit(&mut self, plan: &PhysicalPlan) -> Result<()> {
                 if let Some(scan) = TableScan::from_physical_plan(plan) {
-                    self.data_sources.insert(plan.get_id(), DataSource::Table {
-                        plan: *scan.source.clone(),
-                        disable_cache_affinity: false,
-                    });
+                    self.data_sources
+                        .insert(plan.get_id(), DataSource::Table(*scan.source.clone()));
                 } else if let Some(range) = ReclusterRangeSource::from_physical_plan(plan) {
-                    // Recluster replaces the blocks it reads (no cache reuse), so keep the
-                    // planner's byte-balanced `Seq` order instead of hashing parts by home.
-                    self.data_sources.insert(plan.get_id(), DataSource::Table {
-                        plan: *range.source.clone(),
-                        disable_cache_affinity: true,
-                    });
+                    self.data_sources
+                        .insert(plan.get_id(), DataSource::Table(*range.source.clone()));
                 } else if let Some(prune) = FusePrune::from_physical_plan(plan) {
-                    self.data_sources.insert(plan.get_id(), DataSource::Table {
-                        plan: *prune.source.clone(),
-                        disable_cache_affinity: false,
-                    });
+                    self.data_sources
+                        .insert(plan.get_id(), DataSource::Table(*prune.source.clone()));
                 } else if let Some(scan) = ConstantTableScan::from_physical_plan(plan) {
                     self.data_sources.insert(
                         plan.get_id(),
@@ -674,10 +659,7 @@ struct ConstTableColumn {
 }
 
 enum DataSource {
-    Table {
-        plan: DataSourcePlan,
-        disable_cache_affinity: bool,
-    },
+    Table(DataSourcePlan),
     // It's possible there is zero column, so we also save row number.
     ConstTable(ConstTableColumn),
 }
@@ -687,7 +669,7 @@ impl TryFrom<DataSource> for DataSourcePlan {
 
     fn try_from(value: DataSource) -> Result<Self> {
         match value {
-            DataSource::Table { plan, .. } => Ok(plan),
+            DataSource::Table(plan) => Ok(plan),
             DataSource::ConstTable(_) => Err(ErrorCode::Internal(
                 "Cannot convert ConstTable to DataSourcePlan".to_string(),
             )),
@@ -700,7 +682,7 @@ impl TryFrom<DataSource> for ConstTableColumn {
 
     fn try_from(value: DataSource) -> Result<Self> {
         match value {
-            DataSource::Table { .. } => Err(ErrorCode::Internal(
+            DataSource::Table(_) => Err(ErrorCode::Internal(
                 "Cannot convert Table to Vec<Column>".to_string(),
             )),
             DataSource::ConstTable(columns) => Ok(columns),

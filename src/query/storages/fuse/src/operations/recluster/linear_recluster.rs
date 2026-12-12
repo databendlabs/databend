@@ -401,14 +401,10 @@ impl HotspotScan {
         pack_peak_order(order, contiguous, limit, budget)
     }
 
-    /// Threshold below which a contiguous hotspot plateau is swept from its
-    /// left edge in `open` order so adjacent waves do not re-touch cleaned
-    /// prefixes. Above this depth (deep Pass-1 hotspots), waves target the
-    /// deepest peak directly so `max_depth` drops immediately.
     const PASS2_LEFT_SWEEP_MAX_DEPTH: usize = 64;
 
-    /// Return hotspot-overlapping block indices ordered for one range-recluster
-    /// wave, paired with whether each block covers the selected anchor point.
+    /// Return hotspot-overlapping block indices ordered for one range-recluster wave,
+    /// paired with whether each block covers the selected anchor point.
     pub(super) fn range_wave_candidates(
         &self,
         indices: &[usize],
@@ -416,55 +412,52 @@ impl HotspotScan {
     ) -> Option<(usize, Vec<(usize, bool)>)> {
         let &(peak_pos, peak_depth, _) = self.peaks.first()?;
         let left_sweep = peak_depth <= Self::PASS2_LEFT_SWEEP_MAX_DEPTH;
-        let mut anchor_pos = peak_pos;
+        let mut anchor = peak_pos;
         if left_sweep {
-            while anchor_pos > 0 && (self.point_depths[anchor_pos - 1] as f64) > depth_threshold {
-                anchor_pos -= 1;
+            while anchor > 0 && (self.point_depths[anchor - 1] as f64) > depth_threshold {
+                anchor -= 1;
             }
         }
         let tree = RangeMaxTree::build(&self.point_depths);
         let mut ranked = Vec::new();
-        for (local_idx, &idx) in indices.iter().enumerate() {
-            let open = self.open_pos[local_idx];
-            let close = self.close_pos[local_idx];
-            if open == usize::MAX || close == usize::MAX || close < open {
+        for (li, &idx) in indices.iter().enumerate() {
+            let (open, close) = (self.open_pos[li], self.close_pos[li]);
+            if open == usize::MAX
+                || close == usize::MAX
+                || close < open
+                || (tree.range_max(open, close) as f64) <= depth_threshold
+            {
                 continue;
             }
-            if (tree.range_max(open, close) as f64) <= depth_threshold {
-                continue;
-            }
-            let covers_anchor = open <= anchor_pos && anchor_pos <= close;
+            let covers = open <= anchor && anchor <= close;
             let key = if left_sweep {
-                // Tier 0: covers the plateau's left edge (tightest `close` first).
-                // Tier 1: lies strictly to the right of the left edge, ordered by
-                // start point `open` so every unselected block starts at or after
-                // the wave's rightmost `open` and can never overlap the cleaned prefix.
-                // Tier 2: belongs to an earlier disjoint plateau to the left.
-                if covers_anchor {
-                    (0u8, close, open, local_idx)
-                } else if open > anchor_pos {
-                    (1u8, open, close, local_idx)
+                if covers {
+                    (0u8, close, open, li)
+                } else if open > anchor {
+                    (1u8, open, close, li)
                 } else {
-                    (2u8, anchor_pos - close, open, local_idx)
+                    (2u8, anchor - close, open, li)
                 }
             } else {
-                // Deep hotspot: hammer `peak_pos` directly, tightest span around peak first.
-                let dist = if close < anchor_pos {
-                    anchor_pos - close
+                let dist = if close < anchor {
+                    anchor - close
                 } else {
-                    open.saturating_sub(anchor_pos)
+                    open.saturating_sub(anchor)
                 };
-                let span = open.abs_diff(anchor_pos).max(close.abs_diff(anchor_pos));
-                (u8::from(!covers_anchor), dist, span, local_idx)
+                (
+                    u8::from(!covers),
+                    dist,
+                    open.abs_diff(anchor).max(close.abs_diff(anchor)),
+                    li,
+                )
             };
-            ranked.push((key, idx, covers_anchor));
+            ranked.push((key, idx, covers));
         }
-        ranked.sort_unstable_by_key(|&(key, _, _)| key);
-        let ordered = ranked
-            .into_iter()
-            .map(|(_, idx, covers_anchor)| (idx, covers_anchor))
-            .collect();
-        Some((peak_depth, ordered))
+        ranked.sort_unstable_by_key(|&(k, _, _)| k);
+        Some((
+            peak_depth,
+            ranked.into_iter().map(|(_, i, c)| (i, c)).collect(),
+        ))
     }
 }
 

@@ -104,10 +104,7 @@ enum ReclusterRoundOutcome {
 }
 
 enum ReclusterCandidate {
-    Linear {
-        parts: ReclusterParts,
-        snapshot: Arc<TableSnapshot>,
-    },
+    Linear(ReclusterParts),
     DistributedRange(Box<DistributedRangeReclusterPlan>),
 }
 
@@ -447,10 +444,7 @@ impl ReclusterTableInterpreter {
         let claim_manager =
             (use_segment_claims && !tbl.is_temp()).then(CoordinationManager::instance);
         let mut claim_retries = 0;
-        let use_distributed_range = self.plan.is_final
-            && self.ctx.get_cluster().nodes.len() > 1
-            && settings.get_enable_distributed_range_recluster()?;
-        let (candidate, claim_guard) = loop {
+        let (parts, snapshot, claim_guard) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
             if tbl.cluster_key_meta().is_none() {
                 return Err(ErrorCode::UnclusteredTable(format!(
@@ -467,48 +461,27 @@ impl ReclusterTableInterpreter {
             } else {
                 HashSet::new()
             };
-            let planned = if use_distributed_range {
-                self.build_distributed_range_candidate(
+            let candidate = self
+                .build_linear_candidate(
                     tbl.as_ref(),
                     push_downs,
                     *limit,
                     linear_final_carry,
                     &claimed_segments,
                 )
-                .await?
-            } else {
-                None
-            };
-            let planned = match planned {
-                Some((plan, segments)) => Some((
-                    ReclusterCandidate::DistributedRange(Box::new(plan)),
-                    segments,
-                )),
-                None => self
-                    .build_linear_candidate(
-                        tbl.as_ref(),
-                        push_downs,
-                        *limit,
-                        linear_final_carry,
-                        &claimed_segments,
-                    )
-                    .await?
-                    .map(|(parts, snapshot, segments)| {
-                        (ReclusterCandidate::Linear { parts, snapshot }, segments)
-                    }),
-            };
-            let Some((candidate, segments)) = planned else {
+                .await?;
+            let Some((parts, snapshot, segments)) = candidate else {
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
             let Some(claim_manager) = &claim_manager else {
-                break (candidate, None);
+                break (parts, snapshot, None);
             };
 
             let claim = claim_manager
                 .try_segment_claim(self.ctx.clone(), tbl.get_id(), segments)
                 .await?;
             if claim.is_some() {
-                break (candidate, claim);
+                break (parts, snapshot, claim);
             }
 
             metrics_inc_segment_claim_conflicts();
@@ -532,14 +505,8 @@ impl ReclusterTableInterpreter {
             tbl = self.ctx.get_table(catalog, database, table).await?;
             check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         };
-        let mut physical_plan = match candidate {
-            ReclusterCandidate::Linear { parts, snapshot } => {
-                self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?
-            }
-            ReclusterCandidate::DistributedRange(plan) => {
-                self.build_distributed_range_plan(tbl.as_ref(), *plan, claim_manager.is_some())?
-            }
-        };
+        let mut physical_plan =
+            self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?;
         physical_plan.adjust_plan_id(&mut 0);
         let mut build_res =
             build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
@@ -604,23 +571,72 @@ impl ReclusterTableInterpreter {
         Ok(ReclusterRoundOutcome::Committed)
     }
 
-    fn recluster_mode(&self, fuse_table: &FuseTable) -> ReclusterMode {
+    async fn build_linear_candidate(
+        &self,
+        tbl: &dyn Table,
+        push_downs: &mut Option<PushDownInfo>,
+        limit: Option<usize>,
+        linear_final_carry: &mut ReclusterFinalCarry,
+        claimed_segments: &HashSet<String>,
+    ) -> Result<Option<(ReclusterCandidate, Arc<TableSnapshot>, Vec<String>)>> {
+        let fuse_table = FuseTable::try_from_table(tbl)?;
         // Missing `aggressive_recluster` marks a pre-option clustered table. Keep
         // those tables on the conservative strategy until CREATE/ALTER CLUSTER BY
         // materializes the option with value 1.
-        if self.plan.is_final && fuse_table.get_option(FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER, 0u32) != 0
+        let mode = if self.plan.is_final
+            && fuse_table.get_option(FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER, 0u32) != 0
         {
             ReclusterMode::Aggressive
         } else {
             ReclusterMode::Conservative
-        }
-    }
+        };
+        let use_dist_range = self.plan.is_final
+            && self.ctx.get_cluster().nodes.len() > 1
+            && self
+                .ctx
+                .get_settings()
+                .get_enable_distributed_range_recluster()?;
+        let (candidate, snapshot, removed_segment_indexes) = if use_dist_range
+            && let Some(plan) = fuse_table
+                .plan_distributed_range_recluster(
+                    self.ctx.clone(),
+                    push_downs.clone(),
+                    limit,
+                    mode,
+                    linear_final_carry,
+                    claimed_segments,
+                )
+                .await?
+        {
+            let snapshot = plan.snapshot.clone();
+            let removed = plan.removed_segment_indexes.clone();
+            (
+                ReclusterCandidate::DistributedRange(Box::new(plan)),
+                snapshot,
+                removed,
+            )
+        } else {
+            let Some((parts, snapshot)) = fuse_table
+                .do_recluster(
+                    self.ctx.clone(),
+                    push_downs.clone(),
+                    limit,
+                    mode,
+                    linear_final_carry,
+                    claimed_segments,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            let removed = parts.removed_segment_indexes.clone();
+            (ReclusterCandidate::Linear(parts), snapshot, removed)
+        };
 
-    fn resolve_claimed_sources(
-        snapshot: &TableSnapshot,
-        removed_segment_indexes: &[usize],
-    ) -> Result<Vec<String>> {
-        removed_segment_indexes
+        let claimed_sources = removed_segment_indexes
             .iter()
             .map(|index| {
                 snapshot
@@ -633,181 +649,14 @@ impl ReclusterTableInterpreter {
                         ))
                     })
             })
-            .collect()
-    }
-
-    async fn build_distributed_range_candidate(
-        &self,
-        tbl: &dyn Table,
-        push_downs: &mut Option<PushDownInfo>,
-        limit: Option<usize>,
-        linear_final_carry: &mut ReclusterFinalCarry,
-        claimed_segments: &HashSet<String>,
-    ) -> Result<Option<(DistributedRangeReclusterPlan, Vec<String>)>> {
-        let fuse_table = FuseTable::try_from_table(tbl)?;
-        let mode = self.recluster_mode(fuse_table);
-        let Some(plan) = fuse_table
-            .plan_distributed_range_recluster(
-                self.ctx.clone(),
-                push_downs.clone(),
-                limit,
-                mode,
-                linear_final_carry,
-                claimed_segments,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let claimed_sources =
-            Self::resolve_claimed_sources(&plan.snapshot, &plan.removed_segment_indexes)?;
-        Ok(Some((plan, claimed_sources)))
-    }
-
-    async fn build_linear_candidate(
-        &self,
-        tbl: &dyn Table,
-        push_downs: &mut Option<PushDownInfo>,
-        limit: Option<usize>,
-        linear_final_carry: &mut ReclusterFinalCarry,
-        claimed_segments: &HashSet<String>,
-    ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>, Vec<String>)>> {
-        let fuse_table = FuseTable::try_from_table(tbl)?;
-        let mode = self.recluster_mode(fuse_table);
-        let Some((parts, snapshot)) = fuse_table
-            .do_recluster(
-                self.ctx.clone(),
-                push_downs.clone(),
-                limit,
-                mode,
-                linear_final_carry,
-                claimed_segments,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        if parts.is_empty() {
-            return Ok(None);
-        }
-
-        let claimed_sources =
-            Self::resolve_claimed_sources(&snapshot, &parts.removed_segment_indexes)?;
-        Ok(Some((parts, snapshot, claimed_sources)))
-    }
-
-    fn build_distributed_range_plan(
-        &self,
-        tbl: &dyn Table,
-        plan: DistributedRangeReclusterPlan,
-        acquire_commit_lock: bool,
-    ) -> Result<PhysicalPlan> {
-        let fuse_table = FuseTable::try_from_table(tbl)?;
-        let table_meta_timestamps = self
-            .ctx
-            .get_table_meta_timestamps(tbl, Some(plan.snapshot.clone()))?;
-        let table_info = tbl.get_table_info().clone();
-        let schema = fuse_table.schema_with_stream();
-        let cluster_stats_gen = fuse_table.get_cluster_stats_gen(
-            self.ctx.clone(),
-            plan.level + 1,
-            fuse_table.get_block_thresholds(),
-            DataSchema::from(schema.clone()).into(),
-        )?;
-        let output_schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields);
-        let description = plan.stats.get_description(&table_info.desc);
-        let data_source_plan = DataSourcePlan {
-            source_info: DataSourceInfo::TableSource(table_info.clone()),
-            output_schema: schema,
-            parts: plan.parts,
-            statistics: plan.stats,
-            description,
-            tbl_args: fuse_table.table_args(),
-            push_downs: None,
-            internal_columns: None,
-            base_block_ids: None,
-            block_meta_options: BlockMetaOptions::default()
-                .set_update_stream_columns(fuse_table.change_tracking_enabled()),
-            table_index: usize::MAX,
-            scan_id: usize::MAX,
-        };
-
-        let split_keys = plan.split_keys;
-        let node_ids: Vec<String> = self
-            .ctx
-            .get_cluster()
-            .get_nodes()
-            .iter()
-            .map(|n| n.id.clone())
-            .collect();
-        let source = PhysicalPlan::new(ReclusterRangeSource {
-            meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
-            source: Box::new(data_source_plan),
-            table_info: table_info.clone(),
-            level: plan.level,
-            split_keys: split_keys.clone(),
-            num_buckets: plan.num_buckets,
-            output_schema,
-        });
-        let shuffled = PhysicalPlan::new(Exchange {
-            input: source,
-            kind: FragmentKind::GlobalShuffle,
-            keys: vec![],
-            allow_adjust_parallelism: false,
-            ignore_exchange: false,
-            meta: PhysicalPlanMeta::new("Exchange"),
-        });
-        let sink = PhysicalPlan::new(ReclusterRangeSink {
-            meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
-            input: shuffled,
-            table_info: table_info.clone(),
-            table_meta_timestamps,
-            level: plan.level,
-            total_rows: plan.total_rows,
-            total_bytes: plan.total_bytes,
-            total_compressed: plan.total_compressed,
-            split_keys,
-            buckets_per_node: plan.buckets_per_node,
-            node_ids,
-            tight_blocks_by_node: plan.tight_blocks_by_node,
-            in_mem_compressed_budget_per_node: plan.in_mem_compressed_budget_per_node,
-            virtual_column_layout: plan.virtual_column_layout,
-        });
-        let merged = PhysicalPlan::new(Exchange {
-            input: sink,
-            kind: FragmentKind::Merge,
-            keys: vec![],
-            allow_adjust_parallelism: true,
-            ignore_exchange: false,
-            meta: PhysicalPlanMeta::new("Exchange"),
-        });
-
-        Ok(PhysicalPlan::new(CommitSink {
-            input: merged,
-            table_info,
-            snapshot: Some(plan.snapshot),
-            commit_type: CommitType::Mutation {
-                kind: MutationKind::Recluster,
-                merge_meta: false,
-            },
-            update_stream_meta: vec![],
-            table_meta_timestamps,
-            recluster_info: Some(ReclusterInfoSideCar {
-                merged_blocks: plan.remained_blocks,
-                virtual_schemas: plan.virtual_schemas,
-                removed_segment_indexes: plan.removed_segment_indexes,
-                removed_statistics: plan.removed_segment_summary,
-                acquire_commit_lock,
-            }),
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
-        }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((candidate, snapshot, claimed_sources)))
     }
 
     fn build_linear_plan(
         &self,
         tbl: &dyn Table,
-        parts: ReclusterParts,
+        candidate: ReclusterCandidate,
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
     ) -> Result<PhysicalPlan> {
@@ -815,26 +664,109 @@ impl ReclusterTableInterpreter {
             .ctx
             .get_table_meta_timestamps(tbl, Some(snapshot.clone()))?;
         let table_info = tbl.get_table_info().clone();
-        let ReclusterParts {
-            tasks,
-            task_batches,
+        let (
+            mut input,
+            is_distributed,
             remained_blocks,
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
-        } = parts;
-        // Keep a single batch local, even if it contains multiple tasks.
-        // Distributed placement preserves whole batches; unbatched strategies
-        // route one task per node.
-        let placements = task_batches.as_ref().map_or(tasks.len(), Vec::len);
-        let is_distributed = !self.ctx.get_cluster().is_empty() && placements > 1;
-        let mut input = PhysicalPlan::new(Recluster {
-            tasks,
-            task_batches,
-            table_meta_timestamps,
-            table_info: table_info.clone(),
-            meta: PhysicalPlanMeta::new("Recluster"),
-        });
+        ) = match candidate {
+            ReclusterCandidate::Linear(parts) => {
+                let placements = parts
+                    .task_batches
+                    .as_ref()
+                    .map_or(parts.tasks.len(), Vec::len);
+                let is_dist = !self.ctx.get_cluster().is_empty() && placements > 1;
+                let plan = PhysicalPlan::new(Recluster {
+                    tasks: parts.tasks,
+                    task_batches: parts.task_batches,
+                    table_meta_timestamps,
+                    table_info: table_info.clone(),
+                    meta: PhysicalPlanMeta::new("Recluster"),
+                });
+                (
+                    plan,
+                    is_dist,
+                    parts.remained_blocks,
+                    parts.virtual_schemas,
+                    parts.removed_segment_indexes,
+                    parts.removed_segment_summary,
+                )
+            }
+            ReclusterCandidate::DistributedRange(plan) => {
+                let fuse = FuseTable::try_from_table(tbl)?;
+                let schema = fuse.schema_with_stream();
+                let stats_gen = fuse.get_cluster_stats_gen(
+                    self.ctx.clone(),
+                    plan.level + 1,
+                    fuse.get_block_thresholds(),
+                    DataSchema::from(schema.clone()).into(),
+                )?;
+                let src_plan = DataSourcePlan {
+                    source_info: DataSourceInfo::TableSource(table_info.clone()),
+                    output_schema: schema,
+                    description: plan.stats.get_description(&table_info.desc),
+                    parts: plan.parts,
+                    statistics: plan.stats,
+                    tbl_args: fuse.table_args(),
+                    push_downs: None,
+                    internal_columns: None,
+                    base_block_ids: None,
+                    block_meta_options: BlockMetaOptions::default()
+                        .set_update_stream_columns(fuse.change_tracking_enabled()),
+                    table_index: usize::MAX,
+                    scan_id: usize::MAX,
+                };
+                let source = PhysicalPlan::new(ReclusterRangeSource {
+                    meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
+                    source: Box::new(src_plan),
+                    table_info: table_info.clone(),
+                    level: plan.level,
+                    split_keys: plan.split_keys.clone(),
+                    num_buckets: plan.num_buckets,
+                    output_schema: DataSchemaRefExt::create(stats_gen.out_fields),
+                });
+                let shuffled = PhysicalPlan::new(Exchange {
+                    input: source,
+                    kind: FragmentKind::GlobalShuffle,
+                    keys: vec![],
+                    allow_adjust_parallelism: false,
+                    ignore_exchange: false,
+                    meta: PhysicalPlanMeta::new("Exchange"),
+                });
+                let node_ids = self
+                    .ctx
+                    .get_cluster()
+                    .get_nodes()
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                let sink = PhysicalPlan::new(ReclusterRangeSink {
+                    meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
+                    input: shuffled,
+                    table_info: table_info.clone(),
+                    table_meta_timestamps,
+                    level: plan.level,
+                    total_rows: plan.total_rows,
+                    total_bytes: plan.total_bytes,
+                    total_compressed: plan.total_compressed,
+                    split_keys: plan.split_keys,
+                    buckets_per_node: plan.buckets_per_node,
+                    node_ids,
+                    tight_blocks_by_node: plan.tight_blocks_by_node,
+                    virtual_column_layout: plan.virtual_column_layout,
+                });
+                (
+                    sink,
+                    true,
+                    plan.remained_blocks,
+                    plan.virtual_schemas,
+                    plan.removed_segment_indexes,
+                    plan.removed_segment_summary,
+                )
+            }
+        };
         if is_distributed {
             input = PhysicalPlan::new(Exchange {
                 input,

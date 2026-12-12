@@ -240,12 +240,10 @@ impl From<FlightCompression> for BodyCompression {
 }
 
 pub(crate) const FLIGHT_FAST_ZSTD_LEVEL: i32 = -5;
-const MAX_FLIGHT_ZSTD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {
-    static FLIGHT_FAST_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+    static FLIGHT_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
         const { RefCell::new(None) };
-    static FLIGHT_FAST_ZSTD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static FLIGHT_ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
 }
@@ -304,46 +302,25 @@ fn compress_body(compression: BodyCompression, body: &[u8]) -> Result<(Vec<u8>, 
             lz4_flex::block::compress_prepend_size(body),
             LZ4_BODY_MARKER,
         )),
-        BodyCompression::Zstd => {
+        BodyCompression::Zstd | BodyCompression::FastZstd(_) => {
+            let level = match compression {
+                BodyCompression::FastZstd(l) => l,
+                _ => zstd::DEFAULT_COMPRESSION_LEVEL,
+            };
             let size = u32::try_from(body.len()).map_err(|_| {
                 ErrorCode::Internal(format!("IPC body of {} bytes is too large", body.len()))
             })?;
-            let compressed = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+            let compressed = FLIGHT_ZSTD_COMPRESSOR.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let c = match guard.as_mut() {
+                    Some((lvl, c)) if *lvl == level => c,
+                    _ => &mut guard.insert((level, zstd::bulk::Compressor::new(level)?)).1,
+                };
+                c.compress(body)
+            })?;
             let mut data = Vec::with_capacity(4 + compressed.len());
             data.extend_from_slice(&size.to_le_bytes());
             data.extend_from_slice(&compressed);
-            Ok((data, ZSTD_BODY_MARKER))
-        }
-        BodyCompression::FastZstd(level) => {
-            let size = u32::try_from(body.len()).map_err(|_| {
-                ErrorCode::Internal(format!("IPC body of {} bytes is too large", body.len()))
-            })?;
-            let data = FLIGHT_FAST_ZSTD_COMPRESSOR.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let compressor = match guard.as_mut() {
-                    Some((cached_level, c)) if *cached_level == level => c,
-                    _ => {
-                        let c = zstd::bulk::Compressor::new(level)?;
-                        &mut guard.insert((level, c)).1
-                    }
-                };
-                FLIGHT_FAST_ZSTD_SCRATCH.with(|scratch_cell| {
-                    let mut scratch = scratch_cell.borrow_mut();
-                    scratch.clear();
-                    let bound = zstd::zstd_safe::compress_bound(body.len());
-                    if scratch.capacity() < bound {
-                        scratch.reserve(bound);
-                    }
-                    compressor.compress_to_buffer(body, &mut *scratch)?;
-                    let mut data = Vec::with_capacity(4 + scratch.len());
-                    data.extend_from_slice(&size.to_le_bytes());
-                    data.extend_from_slice(&scratch);
-                    if scratch.capacity() > MAX_FLIGHT_ZSTD_SCRATCH_BYTES {
-                        *scratch = Vec::new();
-                    }
-                    Ok::<_, std::io::Error>(data)
-                })
-            })?;
             Ok((data, ZSTD_BODY_MARKER))
         }
     }
@@ -666,5 +643,33 @@ mod tests {
         for item in split_batch_flight_data(batch) {
             assert!(!frame_range.contains(&item.data_body.as_ptr()));
         }
+    }
+
+    #[test]
+    fn test_encode_decode_fast_zstd_roundtrip() {
+        use databend_common_expression::DataField;
+        use databend_common_expression::DataSchemaRefExt;
+        use databend_common_expression::FromData;
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::NumberDataType;
+
+        let schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int64),
+        )]);
+        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
+        let block = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![1i64, 2, 3, 4])]);
+        let fd = encode_block_for_thread(
+            5,
+            block,
+            &arrow,
+            &IpcWriteOptions::default(),
+            Some(BodyCompression::FastZstd(FLIGHT_FAST_ZSTD_LEVEL)),
+        )
+        .unwrap();
+        assert_eq!(extract_tid(&fd), 5);
+        let decoded = deserialize_flight_data(strip_tid(fd), &schema, &arrow).unwrap();
+        assert_eq!(decoded.num_rows(), 4);
     }
 }

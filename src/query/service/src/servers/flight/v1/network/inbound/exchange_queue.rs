@@ -23,7 +23,6 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockMetaInfo;
-use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::local_block_meta_serde;
@@ -130,18 +129,9 @@ impl LocalQueueItem {
     }
 }
 
-/// Carries an untouched remote `FlightData` frame (with `tid` already stripped)
-/// inside an empty `DataBlock` when a `GlobalShuffleExchange` consumer defers
-/// wire decompression (avoiding double compression/decompression in wide-table
-/// `RECLUSTER FINAL`).
+/// Carries an untouched remote `FlightData` frame (post-`strip_tid`) inside an empty `DataBlock`.
 pub struct RawFlightDataMeta {
     pub flight_data: FlightData,
-}
-
-impl RawFlightDataMeta {
-    pub fn create(flight_data: FlightData) -> BlockMetaInfoPtr {
-        Box::new(Self { flight_data })
-    }
 }
 
 impl std::fmt::Debug for RawFlightDataMeta {
@@ -206,7 +196,7 @@ impl ExchangeQueueReceiver {
                     return Ok(Some(DataBlock::new_with_meta(
                         vec![],
                         0,
-                        Some(RawFlightDataMeta::create(flight_data)),
+                        Some(Box::new(RawFlightDataMeta { flight_data })),
                     )));
                 }
                 Ok(Some(deserialize_flight_data(

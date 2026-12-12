@@ -35,7 +35,4 @@ pub use inner::*;
 pub use partition_buffer::PartitionBuffer;
 pub use partition_buffer::PartitionBufferFetchOption;
 pub use serialize::Layout;
-pub(crate) use serialize::LocalIpcZstdLayout;
-pub(crate) use serialize::deserialize_local_ipc_zstd;
-pub(crate) use serialize::serialize_local_ipc_zstd_with_level;
 pub use sort::SortSpillerImpl;

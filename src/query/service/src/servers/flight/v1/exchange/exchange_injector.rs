@@ -63,29 +63,41 @@ pub trait ExchangeInjector: Send + Sync + 'static {
 
     fn apply_merge_serializer(
         &self,
-        params: &MergeExchangeParams,
-        compression: Option<FlightCompression>,
-        pipeline: &mut Pipeline,
-    ) -> Result<()>;
+        _: &MergeExchangeParams,
+        _: Option<FlightCompression>,
+        _: &mut Pipeline,
+    ) -> Result<()> {
+        Err(databend_common_exception::ErrorCode::Internal(
+            "unsupported merge serializer",
+        ))
+    }
 
     fn apply_shuffle_serializer(
         &self,
-        params: &ShuffleExchangeParams,
-        compression: Option<FlightCompression>,
-        pipeline: &mut Pipeline,
-    ) -> Result<()>;
+        _: &ShuffleExchangeParams,
+        _: Option<FlightCompression>,
+        _: &mut Pipeline,
+    ) -> Result<()> {
+        Err(databend_common_exception::ErrorCode::Internal(
+            "unsupported shuffle serializer",
+        ))
+    }
 
-    fn apply_merge_deserializer(
-        &self,
-        params: &MergeExchangeParams,
-        pipeline: &mut Pipeline,
-    ) -> Result<()>;
+    fn apply_merge_deserializer(&self, _: &MergeExchangeParams, _: &mut Pipeline) -> Result<()> {
+        Err(databend_common_exception::ErrorCode::Internal(
+            "unsupported merge deserializer",
+        ))
+    }
 
     fn apply_shuffle_deserializer(
         &self,
-        params: &ShuffleExchangeParams,
-        pipeline: &mut Pipeline,
-    ) -> Result<()>;
+        _: &ShuffleExchangeParams,
+        _: &mut Pipeline,
+    ) -> Result<()> {
+        Err(databend_common_exception::ErrorCode::Internal(
+            "unsupported shuffle deserializer",
+        ))
+    }
 }
 
 pub struct DefaultExchangeInjector;

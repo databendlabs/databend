@@ -12,23 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use arrow_array::ArrayRef;
 use arrow_ipc::reader::FileReaderBuilder;
-use arrow_ipc::writer::CompressionContext;
-use arrow_ipc::writer::DictionaryTracker;
-use arrow_ipc::writer::IpcDataGenerator;
-use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
 use buf_list::BufList;
 use buf_list::Cursor;
 use bytes::Buf;
-use bytes::Bytes;
 use databend_common_base::base::Alignment;
 use databend_common_base::base::DmaWriteBuf;
 use databend_common_exception::ErrorCode;
@@ -37,7 +29,6 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Value;
 use databend_common_expression::arrow::write_column;
 use databend_common_expression::infer_table_schema;
@@ -57,157 +48,6 @@ pub enum Layout {
     ArrowIpc(Box<[usize]>),
     Parquet,
     Aggregate,
-}
-
-const MAX_IPC_ZSTD_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
-
-thread_local! {
-    static IPC_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
-        const { RefCell::new(None) };
-    static IPC_ZSTD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static IPC_ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-        const { RefCell::new(None) };
-}
-
-fn compress_ipc_zstd_with_level(body: &[u8], level: i32) -> Result<Option<Vec<u8>>> {
-    let Ok(orig_len) = u32::try_from(body.len()) else {
-        return Ok(None);
-    };
-    IPC_ZSTD_COMPRESSOR.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let needs_init = guard.as_ref().is_none_or(|(lvl, _)| *lvl != level);
-        if needs_init {
-            let c = zstd::bulk::Compressor::new(level).map_err(|err| {
-                ErrorCode::Internal(format!(
-                    "failed to init IPC zstd compressor (level {level}): {err}"
-                ))
-            })?;
-            *guard = Some((level, c));
-        }
-        let (_, compressor) = guard.as_mut().unwrap();
-        IPC_ZSTD_SCRATCH.with(|scratch_cell| {
-            let mut scratch = scratch_cell.borrow_mut();
-            scratch.clear();
-            let bound = zstd::zstd_safe::compress_bound(body.len());
-            if scratch.capacity() < bound {
-                scratch.reserve(bound);
-            }
-            compressor
-                .compress_to_buffer(body, &mut *scratch)
-                .map_err(|err| {
-                    ErrorCode::Internal(format!("failed to compress IPC zstd block: {err}"))
-                })?;
-            let mut out = Vec::with_capacity(4 + scratch.len());
-            out.extend_from_slice(&orig_len.to_le_bytes());
-            out.extend_from_slice(&scratch);
-            if scratch.capacity() > MAX_IPC_ZSTD_SCRATCH_BYTES {
-                *scratch = Vec::new();
-            }
-            Ok(Some(out))
-        })
-    })
-}
-
-fn decompress_ipc_zstd(raw: &[u8]) -> Result<Vec<u8>> {
-    let Some((size_bytes, frame)) = raw.split_first_chunk::<4>() else {
-        return Err(ErrorCode::BadBytes("truncated IPC zstd block"));
-    };
-    let orig_len = u32::from_le_bytes(*size_bytes) as usize;
-    IPC_ZSTD_DECOMPRESSOR.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let decompressor = match guard.as_mut() {
-            Some(d) => d,
-            None => {
-                let d = zstd::bulk::Decompressor::new().map_err(|err| {
-                    ErrorCode::Internal(format!("failed to init IPC zstd decompressor: {err}"))
-                })?;
-                guard.insert(d)
-            }
-        };
-        decompressor.decompress(frame, orig_len).map_err(|err| {
-            ErrorCode::BadBytes(format!("failed to decompress IPC zstd block: {err}"))
-        })
-    })
-}
-
-/// Whole-body Arrow IPC + fast C `zstd` layout for in-memory compressed bucket buffering.
-///
-/// Compresses the entire IPC body in one reused `ZSTD_CCtx` call while keeping
-/// the small flatbuffer IPC header and cached schemas in memory.
-#[derive(Debug, Clone)]
-pub(crate) struct LocalIpcZstdLayout {
-    data_schema: DataSchemaRef,
-    arrow_schema: Arc<Schema>,
-    ipc_message: Bytes,
-}
-
-pub(crate) fn serialize_local_ipc_zstd_with_level(
-    block: &DataBlock,
-    cached_schema: &OnceLock<(DataSchemaRef, Arc<Schema>)>,
-    level: i32,
-) -> Result<Option<(LocalIpcZstdLayout, Vec<u8>)>> {
-    if block.is_empty() || block.num_columns() == 0 {
-        return Ok(None);
-    }
-    let (data_schema, arrow_schema) = cached_schema.get_or_init(|| {
-        let data_schema = Arc::new(block.infer_schema());
-        let arrow_schema = Arc::new(Schema::from(data_schema.as_ref()));
-        (data_schema, arrow_schema)
-    });
-    if block.num_columns() != data_schema.num_fields() {
-        return Ok(None);
-    }
-    let Ok(batch) = block
-        .clone()
-        .to_record_batch_with_arrow_schema(arrow_schema)
-    else {
-        return Ok(None);
-    };
-    let data_gen = IpcDataGenerator::default();
-    let mut dictionary_tracker = DictionaryTracker::new(false);
-    let mut compression_context = CompressionContext::default();
-    let (dicts, encoded) = data_gen.encode(
-        &batch,
-        &mut dictionary_tracker,
-        &IpcWriteOptions::default(),
-        &mut compression_context,
-    )?;
-    if !dicts.is_empty() {
-        return Ok(None);
-    }
-    let Some(compressed) = compress_ipc_zstd_with_level(&encoded.arrow_data, level)? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        LocalIpcZstdLayout {
-            data_schema: data_schema.clone(),
-            arrow_schema: arrow_schema.clone(),
-            ipc_message: Bytes::from(encoded.ipc_message),
-        },
-        compressed,
-    )))
-}
-
-pub(crate) fn deserialize_local_ipc_zstd(
-    layout: &LocalIpcZstdLayout,
-    data: Buffer,
-) -> Result<DataBlock> {
-    let raw = data.to_bytes();
-    let body = decompress_ipc_zstd(&raw)?;
-    let message = arrow_ipc::root_as_message(&layout.ipc_message)
-        .map_err(|err| ErrorCode::BadBytes(format!("invalid local IPC zstd header: {err:?}")))?;
-    let batch = message
-        .header_as_record_batch()
-        .ok_or_else(|| ErrorCode::BadBytes("local IPC zstd header is not a record batch"))?;
-    let record_batch = arrow_ipc::reader::read_record_batch(
-        &arrow_buffer::Buffer::from_vec(body),
-        batch,
-        layout.arrow_schema.clone(),
-        &HashMap::new(),
-        None,
-        &message.version(),
-    )?;
-    DataBlock::from_record_batch_keep_null_const(&layout.data_schema, &record_batch)
 }
 
 pub(super) struct BlocksEncoder {
@@ -417,27 +257,6 @@ mod tests {
 
         assert_block_value_eq(&want, &got);
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_serde_local_ipc_zstd_roundtrip() -> Result<()> {
-        let block = DataBlock::new_from_columns(vec![
-            StringType::from_data(vec!["SM CASE", "a", "wide json payload"]),
-            Int64Type::from_data(vec![1, 3, 99]),
-        ]);
-        let schema_cache = OnceLock::new();
-        let (layout, compressed) = serialize_local_ipc_zstd_with_level(&block, &schema_cache, -5)?
-            .expect("fast IPC zstd encoding should succeed");
-        let got = deserialize_local_ipc_zstd(&layout, Buffer::from(Bytes::from(compressed)))?;
-        assert_block_value_eq(&block, &got);
-
-        let (layout_tight, compressed_tight) =
-            serialize_local_ipc_zstd_with_level(&block, &schema_cache, 1)?
-                .expect("tight IPC zstd encoding should succeed");
-        let got_tight =
-            deserialize_local_ipc_zstd(&layout_tight, Buffer::from(Bytes::from(compressed_tight)))?;
-        assert_block_value_eq(&block, &got_tight);
         Ok(())
     }
 }
