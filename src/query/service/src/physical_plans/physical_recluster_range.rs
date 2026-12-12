@@ -485,9 +485,16 @@ impl IPhysicalPlan for ReclusterRangeSink {
         let (table_arc, stats_gen, sort_schema, key_desc) =
             prepare_recluster_context(&builder.ctx, &self.table_info, self.level, None)?;
         let table = FuseTable::try_from_table(table_arc.as_ref())?;
-        let (rows_per_block, bytes_per_block) = table
-            .get_block_thresholds()
-            .calc_rows_for_recluster(self.total_rows, self.total_bytes, self.total_compressed);
+        let thresholds = table.get_block_thresholds();
+        let (rpb, bpb) = thresholds.calc_rows_for_recluster(
+            self.total_rows,
+            self.total_bytes,
+            self.total_compressed,
+        );
+        let out_t = thresholds.recluster_output_thresholds(rpb, bpb);
+        let rows_per_block = out_t.max_rows_per_block;
+        let min_rows_per_block = out_t.min_rows_per_block;
+        let bytes_per_block = bpb.max(thresholds.min_bytes_per_block);
         let local_id = builder.ctx.get_cluster().local_id();
         let node_idx = if !self.node_ids.is_empty() {
             self.node_ids
@@ -517,6 +524,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             node_idx,
             bpn,
             rows_per_block,
+            min_rows_per_block,
             bytes_per_block,
             num_workers,
         )?;
@@ -678,6 +686,7 @@ struct NodeReclusterState {
     buckets_per_node: usize,
     node_bucket_start: usize,
     rows_per_block: usize,
+    min_rows_per_block: usize,
     bytes_per_block: usize,
     spill_limit: usize,
     max_bucket_bytes: usize,
@@ -724,6 +733,7 @@ impl NodeReclusterState {
         node_idx: usize,
         buckets_per_node: usize,
         rows_per_block: usize,
+        min_rows_per_block: usize,
         bytes_per_block: usize,
         num_workers: usize,
     ) -> Result<Arc<Self>> {
@@ -794,6 +804,7 @@ impl NodeReclusterState {
             buckets_per_node,
             node_bucket_start: node_idx.saturating_mul(buckets_per_node),
             rows_per_block: rows_per_block.max(1),
+            min_rows_per_block: min_rows_per_block.max(1),
             bytes_per_block: bytes_per_block.max(1 << 20),
             spill_limit,
             max_bucket_bytes: (spill_limit * 65 / 100)
@@ -838,15 +849,24 @@ impl NodeReclusterState {
         for ch in &self.channels {
             ch.lock().unwrap().clear();
         }
+        self.total_phase_a_comp.store(0, Ordering::Relaxed);
         for b in &self.buckets {
             *b.lock().unwrap() = BucketInputs::default();
         }
     }
 
-    fn push_phase_a_frame(&self, worker_id: usize, fd: FlightData) {
-        self.total_phase_a_comp
-            .fetch_add(flight_data_size(&fd), Ordering::Relaxed);
+    fn push_phase_a_frame(&self, worker_id: usize, fd: FlightData) -> Result<()> {
+        let sz = flight_data_size(&fd);
+        let retained = self
+            .total_phase_a_comp
+            .fetch_add(sz, Ordering::Relaxed)
+            .saturating_add(sz);
+        if let Err(err) = check_bucket_cap(worker_id, retained, self.max_bucket_bytes) {
+            self.total_phase_a_comp.fetch_sub(sz, Ordering::Relaxed);
+            return Err(err);
+        }
         self.channels[worker_id].lock().unwrap().push(fd);
+        Ok(())
     }
 
     fn release_bucket_blocker(&self, bucket_id: usize) {
@@ -913,6 +933,11 @@ impl NodeReclusterState {
                 let (lo, hi) = self.channel_ranges[ch];
                 let mut frames = std::mem::take(&mut *self.channels[ch].lock().unwrap());
                 if lo >= hi {
+                    let dropped: usize = frames.iter().map(flight_data_size).sum();
+                    if dropped > 0 {
+                        self.total_phase_a_comp
+                            .fetch_sub(dropped, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 let Some(first) = frames.pop() else {
@@ -938,8 +963,9 @@ impl NodeReclusterState {
     }
 
     fn total_live_bytes(&self) -> usize {
-        self.live_unpacked_bytes
+        self.total_phase_a_comp
             .load(Ordering::Relaxed)
+            .saturating_add(self.live_unpacked_bytes.load(Ordering::Relaxed))
             .saturating_add(self.tight_tracker.live.load(Ordering::Relaxed))
             .saturating_add(self.live_sort_bytes.load(Ordering::Relaxed))
     }
@@ -951,7 +977,10 @@ impl NodeReclusterState {
         conv: &VariableRowConverter,
     ) -> Result<()> {
         let (lo, hi) = self.channel_ranges[ch];
-        let block = deserialize_flight_data(fd, &self.sort_schema, &self.arrow_schema)?;
+        let fd_sz = flight_data_size(&fd);
+        let block = deserialize_flight_data(fd, &self.sort_schema, &self.arrow_schema);
+        self.total_phase_a_comp.fetch_sub(fd_sz, Ordering::Relaxed);
+        let block = block?;
         if !block.is_empty() {
             for (local_b, sub) in route_and_scatter_rows(
                 block,
@@ -1366,6 +1395,7 @@ fn compute_balanced_output_slices(
     total_rows: usize,
     total_bytes: usize,
     rows_per_block: usize,
+    min_rows_per_block: usize,
     bytes_per_block: usize,
 ) -> Vec<(usize, usize)> {
     if total_rows == 0 {
@@ -1377,8 +1407,9 @@ fn compute_balanced_output_slices(
     if total_rows <= target {
         return vec![(0, total_rows)];
     }
+    let min_cut = min_rows_per_block.min(target * 80 / 100);
     let (full, rem) = (total_rows / target, total_rows % target);
-    let n = if rem == 0 || rem * 4 < target {
+    let n = if rem == 0 || rem * 4 < target || total_rows / (full + 1) < min_cut {
         full.max(1)
     } else {
         full + 1
@@ -1510,7 +1541,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     && let Some(raw) = RawFlightDataMeta::downcast_from(meta)
                 {
                     self.shared
-                        .push_phase_a_frame(self.worker_id, raw.flight_data);
+                        .push_phase_a_frame(self.worker_id, raw.flight_data)?;
                     self.input.set_need_data();
                     return Ok(Event::NeedData);
                 }
@@ -1547,7 +1578,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
         match std::mem::replace(&mut self.state, WorkerState::PhaseBWait) {
             WorkerState::PhaseAFlush(blocks, is_eof) => {
                 let fd = compress_blocks_to_flight(blocks, &self.shared.arrow_schema)?;
-                self.shared.push_phase_a_frame(self.worker_id, fd);
+                self.shared.push_phase_a_frame(self.worker_id, fd)?;
                 if is_eof {
                     self.shared.on_phase_a_worker_done();
                 } else {
@@ -1577,6 +1608,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     rows,
                     bytes,
                     self.shared.rows_per_block,
+                    self.shared.min_rows_per_block,
                     self.shared.bytes_per_block,
                 );
                 if slices.is_empty() {
@@ -1717,16 +1749,26 @@ mod tests {
         assert_eq!(compute_spill_limit(0, 0, 0), 4 << 30);
         assert_eq!(recommended_serializers(6 << 30, 200 << 20, 7), 6);
 
-        assert!(compute_balanced_output_slices(0, 0, 100, 1 << 20).is_empty());
+        assert!(compute_balanced_output_slices(0, 0, 100, 80, 1 << 20).is_empty());
         assert_eq!(
-            compute_balanced_output_slices(40_500, 40_500 * 1000, 20_000, 1 << 30),
+            compute_balanced_output_slices(40_500, 40_500 * 1000, 20_000, 16_000, 1 << 30),
             vec![(0, 20_250), (20_250, 40_500)]
         );
         assert_eq!(
-            compute_balanced_output_slices(50_000, 50_000 * 1000, 20_000, 1 << 30),
+            compute_balanced_output_slices(50_000, 50_000 * 1000, 20_000, 16_000, 1 << 30),
             vec![(0, 16_666), (16_666, 33_333), (33_333, 50_000)]
         );
-        let wide = compute_balanced_output_slices(60_000, 60_000 * 10_240, 1_000_000, 200 << 20);
+        // Never split a bucket below min_rows_per_block (keeps constant-key blocks terminal).
+        assert_eq!(
+            compute_balanced_output_slices(200, 800, 100, 80, 1 << 30),
+            vec![(0, 100), (100, 200)]
+        );
+        assert_eq!(
+            compute_balanced_output_slices(150, 600, 100, 80, 1 << 30),
+            vec![(0, 150)]
+        );
+        let wide =
+            compute_balanced_output_slices(60_000, 60_000 * 10_240, 1_000_000, 800_000, 200 << 20);
         assert_eq!((wide.len(), wide[0].0, wide[2].1), (3, 0, 60_000));
     }
 

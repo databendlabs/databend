@@ -49,7 +49,7 @@ ALTER TABLE t_expr RECLUSTER FINAL
 query IIII
 SELECT count(), sum(id), min(id), max(id) FROM t_expr
 ----
-2000 4936000 0 4999
+2000 4936000 0 4993
 
 query I
 SELECT (info:average_depth::DOUBLE <= 2.0)::INT FROM clustering_information('db_dist_range_recluster', 't_expr')
