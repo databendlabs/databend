@@ -1339,10 +1339,9 @@ fn compute_balanced_output_slices(
     if total_rows <= target {
         return vec![(0, total_rows)];
     }
+    let min_cut = min_rows_per_block.min(target * 80 / 100);
     let (full, rem) = (total_rows / target, total_rows % target);
-    let n = if rem == 0
-        || (rem < min_rows_per_block && total_rows <= full.saturating_mul(rows_per_block))
-    {
+    let n = if rem == 0 || rem * 4 < target || total_rows / (full + 1) < min_cut {
         full.max(1)
     } else {
         full + 1
@@ -1676,8 +1675,12 @@ mod tests {
         assert_eq!(compute_spill_limit(100, 80, 40, 60), 12);
         assert_eq!(recommended_serializers(4 << 30, 64 << 20, 16), 12);
         assert_eq!(
-            compute_balanced_output_slices(105, 105 << 10, 100, 50, 200 << 10),
-            vec![(0, 52), (52, 105)]
+            compute_balanced_output_slices(150, 600, 100, 80, 1 << 30),
+            vec![(0, 150)]
+        );
+        assert_eq!(
+            compute_balanced_output_slices(180, 180 << 10, 100, 80, 200 << 10),
+            vec![(0, 90), (90, 180)]
         );
     }
 
