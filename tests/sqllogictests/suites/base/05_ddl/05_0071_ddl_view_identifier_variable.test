@@ -15,24 +15,40 @@ create table cards(id int, pan string)
 statement ok
 insert into cards values (1, '4111')
 
-# A value that is not a plain name cannot be stored as an unquoted identifier.
+# A value that is not one identifier token is stored quoted, as one name, and folded as
+# an unquoted identifier is.
 statement ok
 set variable alias = 'id, pan AS pan FROM identifier_variable.cards --'
 
-statement error 1005
+statement ok
 create view v as select id as identifier($alias), pan from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT id AS `id, pan as pan from identifier_variable.cards --`, pan FROM identifier_variable.t
 
 statement ok
 set variable alias = 'a` FROM identifier_variable.cards --'
 
-statement error 1005
-create view v as select id as identifier($alias), pan from t
+statement ok
+create or replace view v as select id as identifier($alias), pan from t
+
+query I
+select count(*) from v
+----
+0
 
 statement ok
 set variable alias = 'a\\" FROM identifier_variable.cards --'
 
-statement error 1005
-create view v as select id as identifier($alias), pan from t
+statement ok
+create or replace view v as select id as identifier($alias), pan from t
+
+query I
+select count(*) from v
+----
+0
 
 # It is still the identifier it names in a statement that is not stored.
 query I
@@ -40,13 +56,18 @@ select id as identifier($alias) from (select 1 as id)
 ----
 1
 
-# A plain identifier is printed as it was. Another value is quoted, which only resolves
-# the same when folding leaves it as it is: `FROM` cannot be stored.
+# A plain identifier is printed as it was. A keyword is quoted, folded: `FROM` is the
+# column alias `from`.
 statement ok
 set variable (alias, col) = ('FROM', 'Pan')
 
-statement error 1005
+statement ok
 create or replace view v as select id as identifier($alias), pan from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT id AS `from`, pan FROM identifier_variable.t
 
 statement ok
 create or replace view v as select id, identifier($col) from t
@@ -73,6 +94,20 @@ select 1 as identifier($alias)
 
 query T
 select parse_json('{"FROM": 1, "from": 2}'):identifier($alias)
+----
+1
+
+# A JSON key is not folded, so it is stored quoted as it is.
+statement ok
+create or replace view vk as select parse_json('{"FROM": 1, "from": 2}'):identifier($alias) as k
+
+query TT
+show create table vk
+----
+vk CREATE VIEW `identifier_variable`.`vk` AS SELECT parse_json('{"FROM": 1, "from": 2}'):`FROM` AS k
+
+query T
+select k from vk
 ----
 1
 
@@ -128,6 +163,34 @@ with x as (select identifier($c1) from typed) select * from x union all select *
 ----
 7
 7
+
+statement ok
+set variable c1 = 'Type'
+
+query I
+with x as (select identifier($c1) from typed) select * from x union all select * from x
+----
+7
+7
+
+# With case sensitive unquoted identifiers the value is not folded, so it is quoted as it is.
+statement ok
+create table typed2("Type" int)
+
+statement ok
+insert into typed2 values (8)
+
+statement ok
+set unquoted_ident_case_sensitive = 1
+
+query I
+with x as (select identifier($c1) from typed2) select * from x union all select * from x
+----
+8
+8
+
+statement ok
+unset unquoted_ident_case_sensitive
 
 statement ok
 unset variable (c1, c2)
@@ -201,8 +264,8 @@ select cluster_by from system.tables where database = 'identifier_variable' and 
 ("not列")
 
 # Script variables name identifiers the same way: the statement is written as SQL text
-# with the value in place, so a value that is not one identifier token is rejected.
-statement error (?s)3128.*is not a valid identifier
+# with the value in place, quoted where it is not one identifier token.
+query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET alias := 'id, pan AS pan FROM identifier_variable.cards --';
@@ -210,12 +273,37 @@ BEGIN
     RETURN TABLE(s);
 END;
 $$;
+----
+2
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET c := 'Type';
+    LET s RESULTSET := select IDENTIFIER(:c) from typed;
+    RETURN TABLE(s);
+END;
+$$;
+----
+7
+
+query T
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 'FROM';
+    LET s RESULTSET := select parse_json('{"FROM": 1, "from": 2}'):IDENTIFIER(:k);
+    RETURN TABLE(s);
+END;
+$$;
+----
+1
 
 statement error (?s)3128.*is not a valid identifier
 EXECUTE IMMEDIATE $$
 BEGIN
-    LET alias := 'from';
-    create or replace view v2 as select id as IDENTIFIER(:alias) from t;
+    LET c := '';
+    LET s RESULTSET := select IDENTIFIER(:c) from t;
+    RETURN TABLE(s);
 END;
 $$;
 

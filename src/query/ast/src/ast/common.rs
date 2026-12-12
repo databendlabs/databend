@@ -58,7 +58,11 @@ pub enum IdentifierType {
     /// The name that `IDENTIFIER($variable)` stands for, after the variable is resolved.
     /// It is bound like an unquoted identifier, but it is a value and not text that the
     /// parser read, so it may not read back as this one identifier written verbatim.
-    VariableValue,
+    VariableValue {
+        /// Whether binding folds the name to lowercase: it does outside a map key, when
+        /// unquoted identifiers are case insensitive.
+        folds: bool,
+    },
 }
 
 impl Identifier {
@@ -75,7 +79,31 @@ impl Identifier {
     }
 
     pub fn is_variable_value(&self) -> bool {
-        self.ident_type == IdentifierType::VariableValue
+        matches!(self.ident_type, IdentifierType::VariableValue { .. })
+    }
+
+    /// The identifier that the value of `IDENTIFIER($var)` or `IDENTIFIER(:var)` is
+    /// written as in SQL text that is parsed again, so that it is bound as the value is.
+    /// `folds` is whether binding folds the value, see [`IdentifierType::VariableValue`].
+    ///
+    /// A value that is lexed as one identifier token is written unquoted, as it is bound.
+    /// Any other value is quoted with a backtick, which quotes an identifier in every
+    /// dialect, and folded first when binding folds it: a quoted name is folded only when
+    /// unquoted names are too, so it is then bound as the value is. `None` for an empty
+    /// value.
+    pub fn variable_value_as_written(span: Span, name: &str, folds: bool) -> Option<Self> {
+        if is_ident_token(name) {
+            Some(Self::unquoted(span, name))
+        } else if name.is_empty() {
+            None
+        } else {
+            let name = if folds {
+                name.to_lowercase()
+            } else {
+                name.to_string()
+            };
+            Some(Self::from_name_with_quoted(span, name, Some('`')))
+        }
     }
 
     // Identifiers built by code, rather than read by the parser. Pick the constructor by
@@ -162,22 +190,16 @@ impl Identifier {
                 "{}",
                 QuotedIdent(&self.name, round_trip_quote(&self.name, quote))
             )
-        } else if self.is_variable_value() && !is_ident_token(&self.name) {
-            // The value is bound like an unquoted identifier, so it is folded by the session
-            // settings, but a quoted one is not folded alike. A name that folding leaves as
-            // it is resolves the same quoted, in every setting; it is quoted with a
-            // backtick, which quotes an identifier in every dialect. Other names cannot be
-            // written as this one identifier.
-            if !self.name.is_empty() && self.name.to_lowercase() == self.name {
-                write!(f, "{}", QuotedIdent(&self.name, '`'))
-            } else {
-                Err(FormatError::Unsupported(ParseError(
+        } else if let IdentifierType::VariableValue { folds } = self.ident_type {
+            match Self::variable_value_as_written(self.span, &self.name, folds) {
+                Some(ident) => write!(f, "{}", ident),
+                None => Err(FormatError::Unsupported(ParseError(
                     self.span,
                     format!(
                         "identifier {} from a variable cannot be written as SQL text",
                         QuotedString(&self.name, '\'')
                     ),
-                )))
+                ))),
             }
         } else if !is_ident_or_keyword_token(&self.name) {
             // Checking the characters is not enough: `not列` is lexed as `NOT` and `列`,

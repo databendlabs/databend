@@ -20,9 +20,9 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Literal;
+use databend_common_ast::ast::MapAccessor;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::quote::QuotedString;
-use databend_common_ast::parser::token::is_ident_token;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::WalkMut;
@@ -172,9 +172,49 @@ impl StatementTemplate {
         StatementTemplate { span, stmt }
     }
 
-    pub fn subst(&self, lookup_var: impl Fn(VarRef) -> Result<Expr>) -> Result<Statement> {
+    /// The statement with the values of its variables in place. `unquoted_ident_case_sensitive`
+    /// is the setting the statement is bound with, which decides how the value of an
+    /// `IDENTIFIER(:var)` is written (see `Identifier::variable_value_as_written`).
+    pub fn subst(
+        &self,
+        unquoted_ident_case_sensitive: bool,
+        lookup_var: impl Fn(VarRef) -> Result<Expr>,
+    ) -> Result<Statement> {
         struct SubstVisitor<'a> {
             lookup_var: &'a dyn Fn(VarRef) -> Result<Expr>,
+            unquoted_ident_case_sensitive: bool,
+        }
+
+        impl SubstVisitor<'_> {
+            fn subst_identifier(&self, ident: &mut Identifier, folds: bool) -> Result<()> {
+                let index = ident.name.parse::<usize>().unwrap();
+                match (self.lookup_var)(VarRef::placeholder(index)) {
+                    Ok(Expr::Literal {
+                        value: Literal::String(name),
+                        ..
+                    }) => {
+                        // The statement is written as SQL text with the value in place,
+                        // and parsed again: it is written so that it is bound as the
+                        // value is, like the value of `IDENTIFIER($var)`.
+                        match Identifier::variable_value_as_written(ident.span, &name, folds) {
+                            Some(written) => {
+                                *ident = written;
+                                Ok(())
+                            }
+                            None => Err(ErrorCode::ScriptSemanticError(format!(
+                                "identifier {} from a variable is not a valid identifier",
+                                QuotedString(&name, '\'')
+                            ))
+                            .set_span(ident.span)),
+                        }
+                    }
+                    Ok(value) => Err(ErrorCode::ScriptSemanticError(format!(
+                        "expected string literal, got {value}"
+                    ))
+                    .set_span(ident.span)),
+                    Err(e) => Err(e.set_span(ident.span)),
+                }
+            }
         }
 
         impl VisitorMut for SubstVisitor<'_> {
@@ -184,10 +224,18 @@ impl StatementTemplate {
                 &mut self,
                 expr: &mut Expr,
             ) -> std::result::Result<VisitControl, ErrorCode> {
-                if let Expr::Hole { span, name } = expr {
-                    let index = name.parse::<usize>().unwrap();
-                    *expr = (self.lookup_var)(VarRef::placeholder(index))
-                        .map_err(|e| e.set_span(*span))?;
+                match expr {
+                    Expr::Hole { span, name } => {
+                        let index = name.parse::<usize>().unwrap();
+                        *expr = (self.lookup_var)(VarRef::placeholder(index))
+                            .map_err(|e| e.set_span(*span))?;
+                    }
+                    // A map key is not folded.
+                    Expr::MapAccess {
+                        accessor: MapAccessor::Colon { key },
+                        ..
+                    } if key.is_hole() => self.subst_identifier(key, false)?,
+                    _ => {}
                 }
                 Ok(VisitControl::Continue)
             }
@@ -197,35 +245,7 @@ impl StatementTemplate {
                 ident: &mut Identifier,
             ) -> std::result::Result<VisitControl, ErrorCode> {
                 if ident.is_hole() {
-                    let index = ident.name.parse::<usize>().unwrap();
-                    match (self.lookup_var)(VarRef::placeholder(index)) {
-                        Ok(Expr::Literal {
-                            value: Literal::String(name),
-                            ..
-                        }) => {
-                            // The statement is written as SQL text with the value in
-                            // place, and parsed again: it is only read back as this one
-                            // identifier when it is lexed as an identifier token, like
-                            // the value of `IDENTIFIER($var)`.
-                            if !is_ident_token(&name) {
-                                return Err(ErrorCode::ScriptSemanticError(format!(
-                                    "identifier {} from a variable is not a valid identifier",
-                                    QuotedString(&name, '\'')
-                                ))
-                                .set_span(ident.span));
-                            }
-                            *ident = Identifier::unquoted(ident.span, name);
-                        }
-                        Ok(value) => {
-                            return Err(ErrorCode::ScriptSemanticError(format!(
-                                "expected string literal, got {value}"
-                            ))
-                            .set_span(ident.span));
-                        }
-                        Err(e) => {
-                            return Err(e.set_span(ident.span));
-                        }
-                    }
+                    self.subst_identifier(ident, !self.unquoted_ident_case_sensitive)?;
                 }
                 Ok(VisitControl::Continue)
             }
@@ -234,6 +254,7 @@ impl StatementTemplate {
         let mut stmt = self.stmt.clone();
         let mut visitor = SubstVisitor {
             lookup_var: &lookup_var,
+            unquoted_ident_case_sensitive,
         };
         stmt.walk_mut(&mut visitor)?;
 

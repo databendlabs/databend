@@ -223,7 +223,7 @@ impl<'a> IdentifierNormalizer<'a> {
 }
 
 #[derive(VisitorMut)]
-#[visitor(Identifier(enter))]
+#[visitor(Identifier(enter), MapAccessor(enter))]
 pub struct VariableNormalizer<'a> {
     pub ctx: &'a NameResolutionContext,
     pub table_ctx: Arc<dyn TableContext>,
@@ -246,30 +246,44 @@ impl<'a> VariableNormalizer<'a> {
         }
     }
 
+    // A map key is not folded, so its value is resolved here, before its identifier is
+    // entered.
+    fn enter_map_accessor(&mut self, accessor: &mut MapAccessor) {
+        if let MapAccessor::Colon { key } = accessor
+            && key.is_variable()
+        {
+            self.resolve_variable(key, false);
+        }
+    }
+
     fn enter_identifier(&mut self, ident: &mut Identifier) {
         if ident.is_variable() {
-            let mut normalized_ident = self.ctx.normalize_identifier(ident);
-
-            let scalar = self.table_ctx.get_variable(&normalized_ident.name);
-            if let Some(Scalar::String(s)) = scalar {
-                // The value is bound as an unquoted identifier, as before. It is marked so
-                // that a value that does not read back as one identifier is not written as
-                // SQL text (see `IdentifierFormat::RoundTrip`).
-                normalized_ident.name = s;
-                normalized_ident.ident_type = IdentifierType::VariableValue;
-            } else {
-                self.error = Some(ErrorCode::SemanticError(format!(
-                    "invalid variable identifier {} in session",
-                    normalized_ident.name
-                )));
-            }
-            *ident = normalized_ident;
+            self.resolve_variable(ident, !self.ctx.unquoted_ident_case_sensitive);
         } else if ident.is_hole() {
             self.error = Some(ErrorCode::SemanticError(format!(
                 "invalid hole identifier {}, maybe you want to use ${}",
                 ident.name, ident.name,
             )));
         }
+    }
+
+    fn resolve_variable(&mut self, ident: &mut Identifier, folds: bool) {
+        let mut normalized_ident = self.ctx.normalize_identifier(ident);
+
+        let scalar = self.table_ctx.get_variable(&normalized_ident.name);
+        if let Some(Scalar::String(s)) = scalar {
+            // The value is bound as an unquoted identifier, as before. It is marked, with
+            // whether binding folds it, so that it is written as SQL text as it is bound
+            // (see `Identifier::variable_value_as_written`).
+            normalized_ident.name = s;
+            normalized_ident.ident_type = IdentifierType::VariableValue { folds };
+        } else {
+            self.error = Some(ErrorCode::SemanticError(format!(
+                "invalid variable identifier {} in session",
+                normalized_ident.name
+            )));
+        }
+        *ident = normalized_ident;
     }
 }
 

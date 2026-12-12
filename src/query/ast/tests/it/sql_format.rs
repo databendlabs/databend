@@ -242,47 +242,50 @@ fn test_persisted_rejects_unresolved_identifiers() {
 }
 
 /// The value of a resolved `IDENTIFIER($var)` is written verbatim when it reads back as
-/// one identifier, quoted when folding leaves it as it is, and cannot be written
-/// otherwise; `Display` writes it verbatim.
+/// one identifier, and quoted, folded as binding folds it, otherwise; `Display` writes it
+/// verbatim.
 #[test]
 fn test_persisted_variable_values() {
-    let value = |name: &str| Identifier {
+    let value = |name: &str, folds: bool| Identifier {
         span: None,
         name: name.to_string(),
         quote: None,
-        ident_type: IdentifierType::VariableValue,
+        ident_type: IdentifierType::VariableValue { folds },
     };
     for name in ["pan", "Pan", "_x$1", "列"] {
-        assert_eq!(
-            format_sql(&value(name), FormatOptions::PERSISTED).unwrap(),
-            name
-        );
+        for folds in [false, true] {
+            assert_eq!(
+                format_sql(&value(name, folds), FormatOptions::PERSISTED).unwrap(),
+                name
+            );
+        }
     }
-    for (name, sql) in [
-        ("from", "`from`"),
-        ("div", "`div`"),
-        ("interval", "`interval`"),
-        ("current_date", "`current_date`"),
-        ("my col", "`my col`"),
-        ("a`b", "`a``b`"),
-        ("~", "`~`"),
-        ("select列", "`select列`"),
-        ("x, pan from cards", "`x, pan from cards`"),
+    for (name, folded, as_written) in [
+        ("from", "`from`", "`from`"),
+        ("FROM", "`from`", "`FROM`"),
+        ("Current_Date", "`current_date`", "`Current_Date`"),
+        ("interval", "`interval`", "`interval`"),
+        ("My Col", "`my col`", "`My Col`"),
+        ("a`b", "`a``b`", "`a``b`"),
+        ("~", "`~`", "`~`"),
+        ("select列", "`select列`", "`select列`"),
+        (
+            "x, pan FROM cards",
+            "`x, pan from cards`",
+            "`x, pan FROM cards`",
+        ),
     ] {
         assert_eq!(
-            format_sql(&value(name), FormatOptions::PERSISTED).unwrap(),
-            sql
+            format_sql(&value(name, true), FormatOptions::PERSISTED).unwrap(),
+            folded
         );
-        assert_eq!(value(name).to_string(), name);
-    }
-    // Folding changes these, so quoted they would resolve to another name.
-    for name in ["FROM", "Current_Date", "My Col", ""] {
-        assert!(
-            format_sql(&value(name), FormatOptions::PERSISTED).is_err(),
-            "{name}"
+        assert_eq!(
+            format_sql(&value(name, false), FormatOptions::PERSISTED).unwrap(),
+            as_written
         );
-        assert_eq!(value(name).to_string(), name);
+        assert_eq!(value(name, true).to_string(), name);
     }
+    assert!(format_sql(&value("", true), FormatOptions::PERSISTED).is_err());
 }
 
 #[test]
@@ -587,28 +590,32 @@ fn check_names_read_back_as(
 }
 
 /// The value of `IDENTIFIER($var)` keeps its meaning in persisted SQL text wherever it
-/// is: an identifier token is read back as it is, and another value that folding leaves
-/// as it is is read back quoted. Only values that folding changes are rejected.
+/// is: an identifier token is read back as it is, and any other value is read back
+/// quoted, folded as binding folds it. Only an empty value is rejected.
 #[test]
 fn test_variable_values_read_back_at_every_position() {
-    let rejected = check_names_read_back_as(
-        NAME_POSITIONS,
-        &|name| Identifier {
-            span: None,
-            name: name.to_string(),
-            quote: None,
-            ident_type: IdentifierType::VariableValue,
-        },
-        &|name| {
-            let quote = (!is_ident_token(name)).then_some('`');
-            Identifier::from_name_with_quoted(None, name, quote)
-        },
-    );
-    for (name, position) in rejected {
-        assert!(
-            !is_ident_token(&name) && name.to_lowercase() != name,
-            "{name:?} at {position}"
+    for folds in [false, true] {
+        let rejected = check_names_read_back_as(
+            NAME_POSITIONS,
+            &|name| Identifier {
+                span: None,
+                name: name.to_string(),
+                quote: None,
+                ident_type: IdentifierType::VariableValue { folds },
+            },
+            &|name| {
+                if is_ident_token(name) {
+                    Identifier::unquoted(None, name)
+                } else if folds {
+                    Identifier::from_name_with_quoted(None, name.to_lowercase(), Some('`'))
+                } else {
+                    Identifier::from_name_with_quoted(None, name, Some('`'))
+                }
+            },
         );
+        for (name, position) in rejected {
+            assert!(name.is_empty(), "{name:?} at {position}");
+        }
     }
 }
 

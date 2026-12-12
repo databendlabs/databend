@@ -97,10 +97,7 @@ pub enum IdentifierFormat {
     /// identifier is written verbatim and must be lexed as one identifier or keyword
     /// token, and `IDENTIFIER($var)` / `IDENTIFIER(:hole)` must have been resolved:
     /// writing fails otherwise. The value of a resolved `IDENTIFIER($var)` is written
-    /// verbatim when it is lexed as one identifier token, not a keyword (see
-    /// `is_ident_token`); otherwise it is quoted with a backtick when folding it as an
-    /// unquoted identifier leaves it as it is, so that it resolves the same, and writing
-    /// fails for other values.
+    /// so that it is bound as the value is, see `Identifier::variable_value_as_written`.
     ///
     /// Whether a plain name is a keyword that is not read as an identifier depends on
     /// where it is, so it is not checked: the parser accepts every unquoted name it read
