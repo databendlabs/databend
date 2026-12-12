@@ -687,7 +687,7 @@ impl Binder {
         };
 
         let (show_limit, limit_str) =
-            get_show_options(show_options, Some("object_name".to_string()));
+            get_show_options(show_options, Some("object_name".to_string()))?;
         let query = format!("{} {} {}", query, show_limit, limit_str,);
 
         self.bind_rewrite_to_query(bind_context, &query, RewriteKind::ShowGrants)
@@ -706,7 +706,7 @@ impl Binder {
         );
 
         let (show_limit, limit_str) =
-            get_show_options(&stmt.show_option, Some("grantee_name".to_string()));
+            get_show_options(&stmt.show_option, Some("grantee_name".to_string()))?;
         let query = format!("{} {} {}", query, show_limit, limit_str,);
 
         self.bind_rewrite_to_query(bind_context, &query, RewriteKind::ShowGrants)
@@ -799,7 +799,7 @@ impl Binder {
             }
         };
 
-        let (show_limit, limit_str) = get_show_options(show_option, Some("name".to_string()));
+        let (show_limit, limit_str) = get_show_options(show_option, Some("name".to_string()))?;
         let query = format!("{} {} {}", query, show_limit, limit_str,);
 
         self.bind_rewrite_to_query(bind_context, &query, RewriteKind::ShowGrants)
@@ -812,7 +812,7 @@ impl Binder {
         bind_context: &mut BindContext,
         show_options: &Option<ShowOptions>,
     ) -> Result<Plan> {
-        let (show_limit, limit_str) = get_show_options(show_options, None);
+        let (show_limit, limit_str) = get_show_options(show_options, None)?;
         let query = format!("SELECT * FROM show_roles() {} {}", show_limit, limit_str);
         self.bind_rewrite_to_query(bind_context, &query, RewriteKind::ShowRoles)
             .await

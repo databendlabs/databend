@@ -12,21 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
 use crate::ast::FileFormatOptions;
+use crate::ast::FormatResult;
 use crate::ast::Hint;
 use crate::ast::Identifier;
 use crate::ast::Query;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TableRef;
 use crate::ast::With;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -40,8 +42,8 @@ pub struct InsertStmt {
     pub overwrite: bool,
 }
 
-impl Display for InsertStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for InsertStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(cte) = &self.with {
             write!(f, "WITH {} ", cte)?;
         }
@@ -85,8 +87,8 @@ pub enum InsertSource {
     },
 }
 
-impl Display for InsertSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for InsertSource {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             InsertSource::Values { rows } => {
                 write!(f, "VALUES ")?;
@@ -119,3 +121,5 @@ impl Display for InsertSource {
         }
     }
 }
+
+impl_display_by_sql_format!(InsertStmt, InsertSource,);

@@ -21,6 +21,8 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::quote::QuotedString;
+use databend_common_ast::parser::token::is_ident_token;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::WalkMut;
@@ -201,7 +203,18 @@ impl StatementTemplate {
                             value: Literal::String(name),
                             ..
                         }) => {
-                            *ident = Identifier::from_name(ident.span, name);
+                            // The statement is written as SQL text with the value in
+                            // place, and parsed again: it is only read back as this one
+                            // identifier when it is lexed as an identifier token, like
+                            // the value of `IDENTIFIER($var)`.
+                            if !is_ident_token(&name) {
+                                return Err(ErrorCode::ScriptSemanticError(format!(
+                                    "identifier {} from a variable is not a valid identifier",
+                                    QuotedString(&name, '\'')
+                                ))
+                                .set_span(ident.span));
+                            }
+                            *ident = Identifier::unquoted(ident.span, name);
                         }
                         Ok(value) => {
                             return Err(ErrorCode::ScriptSemanticError(format!(

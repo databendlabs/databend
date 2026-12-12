@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CopyIntoTableStmt;
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct CreatePipeStmt {
@@ -31,8 +33,8 @@ pub struct CreatePipeStmt {
     pub copy_stmt: CopyIntoTableStmt,
 }
 
-impl Display for CreatePipeStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreatePipeStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE PIPE")?;
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
@@ -58,8 +60,8 @@ pub struct DropPipeStmt {
     pub name: String,
 }
 
-impl Display for DropPipeStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropPipeStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP PIPE")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -73,8 +75,8 @@ pub struct DescribePipeStmt {
     pub name: String,
 }
 
-impl Display for DescribePipeStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribePipeStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE PIPE {}", self.name)
     }
 }
@@ -98,8 +100,8 @@ pub enum AlterPipeOptions {
     },
 }
 
-impl Display for AlterPipeOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterPipeOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterPipeOptions::Set {
                 execution_paused,
@@ -130,8 +132,8 @@ impl Display for AlterPipeOptions {
     }
 }
 
-impl Display for AlterPipeStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterPipeStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER PIPE")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -141,3 +143,11 @@ impl Display for AlterPipeStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    CreatePipeStmt,
+    DropPipeStmt,
+    DescribePipeStmt,
+    AlterPipeOptions,
+    AlterPipeStmt,
+);

@@ -13,18 +13,22 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
+use databend_common_ast_visit_derive::writeln;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use super::CreateOption;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_string_list;
 use crate::ast::write_comma_separated_string_map;
@@ -35,8 +39,8 @@ pub enum TaskSql {
     ScriptBlock(Vec<String>),
 }
 
-impl Display for TaskSql {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TaskSql {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TaskSql::SingleStatement(stmt) => write!(f, "{}", stmt),
             TaskSql::ScriptBlock(stmts) => {
@@ -107,8 +111,8 @@ impl CreateTaskStmt {
     }
 }
 
-impl Display for CreateTaskStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTaskStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -163,8 +167,8 @@ pub struct WarehouseOptions {
     pub warehouse: Option<String>,
 }
 
-impl Display for WarehouseOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for WarehouseOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(wh) = &self.warehouse {
             write!(f, "WAREHOUSE = '{}'", wh)?;
         }
@@ -178,8 +182,8 @@ pub enum ScheduleOptions {
     CronExpression(String, Option<String>),
 }
 
-impl Display for ScheduleOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ScheduleOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ScheduleOptions::IntervalSecs(secs, ms) => {
                 if *ms > 0 {
@@ -208,8 +212,8 @@ pub struct AlterTaskStmt {
     pub options: AlterTaskOptions,
 }
 
-impl Display for AlterTaskStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterTaskStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER TASK")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -283,8 +287,8 @@ impl AlterTaskOptions {
     }
 }
 
-impl Display for AlterTaskOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterTaskOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterTaskOptions::Resume => write!(f, "RESUME"),
             AlterTaskOptions::Suspend => write!(f, "SUSPEND"),
@@ -344,8 +348,8 @@ pub struct DropTaskStmt {
     pub name: String,
 }
 
-impl Display for DropTaskStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropTaskStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP TASK")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -359,8 +363,8 @@ pub struct ShowTasksStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowTasksStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowTasksStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW ")?;
         write!(f, "TASKS")?;
         if let Some(limit) = &self.limit {
@@ -376,8 +380,8 @@ pub struct ExecuteTaskStmt {
     pub name: Identifier,
 }
 
-impl Display for ExecuteTaskStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ExecuteTaskStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "EXECUTE TASK {}", self.name)
     }
 }
@@ -387,8 +391,21 @@ pub struct DescribeTaskStmt {
     pub name: Identifier,
 }
 
-impl Display for DescribeTaskStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeTaskStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE TASK {}", self.name)
     }
 }
+
+impl_display_by_sql_format!(
+    TaskSql,
+    CreateTaskStmt,
+    WarehouseOptions,
+    ScheduleOptions,
+    AlterTaskStmt,
+    AlterTaskOptions,
+    DropTaskStmt,
+    ShowTasksStmt,
+    ExecuteTaskStmt,
+    DescribeTaskStmt,
+);

@@ -16,10 +16,21 @@ use databend_common_ast::ast::AlterViewStmt;
 use databend_common_ast::ast::CreateViewStmt;
 use databend_common_ast::ast::DescribeViewStmt;
 use databend_common_ast::ast::DropViewStmt;
+use databend_common_ast::ast::FormatOptions;
+use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::Indirection;
+use databend_common_ast::ast::Query;
 use databend_common_ast::ast::RefreshLineageStmt;
+use databend_common_ast::ast::SelectStmt;
+use databend_common_ast::ast::SelectTarget;
+use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::ShowLimit;
 use databend_common_ast::ast::ShowViewsStmt;
 use databend_common_ast::ast::Statement;
+use databend_common_ast::ast::TableAlias;
+use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::format_sql;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::visit::WalkMut;
@@ -79,7 +90,30 @@ impl Binder {
             .collect::<Vec<_>>();
         let mut visitor = ViewRewriter::new(&database, self.name_resolution_ctx.clone());
         query.walk_mut(&mut visitor)?;
-        let subquery = format!("{}", query);
+        let subquery = format_sql(&query, FormatOptions::PERSISTED)?;
+        let definition = if column_names.is_empty() {
+            subquery.clone()
+        } else {
+            let definition = view_definition_with_columns(
+                &query,
+                self.name_resolution_ctx.resolved_identifier(
+                    view.span,
+                    &view_name,
+                    NamePosition::AfterAs,
+                )?,
+                column_names
+                    .iter()
+                    .map(|name| {
+                        self.name_resolution_ctx.resolved_identifier(
+                            None,
+                            name,
+                            NamePosition::Ident,
+                        )
+                    })
+                    .collect::<Result<_>>()?,
+            );
+            format_sql(&definition, FormatOptions::PERSISTED)?
+        };
         let query_plan = if lineage_enabled() {
             match self.view_query_plan(&query, &catalog, &database).await {
                 Ok(plan) => Some(Box::new(plan)),
@@ -100,6 +134,7 @@ impl Binder {
             view_name,
             column_names,
             subquery,
+            definition,
             query_plan,
         };
         Ok(Plan::CreateView(plan.into()))
@@ -211,7 +246,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
                 select_builder.build()
             }
         };
@@ -269,5 +304,52 @@ impl Binder {
         let result = self.bind_statement(&mut bind_context, &stmt).await;
         self.definition_scope = previous;
         result
+    }
+}
+
+/// `SELECT * FROM (<query>) AS <alias>(<columns>)`: the query of a view whose columns
+/// are renamed to `columns`.
+///
+/// It is built as an AST and written like the query, so that every name in it is one
+/// identifier of the stored text.
+fn view_definition_with_columns(
+    query: &Query,
+    alias: Identifier,
+    columns: Vec<Identifier>,
+) -> Query {
+    Query {
+        span: None,
+        with: None,
+        body: SetExpr::Select(Box::new(SelectStmt {
+            span: None,
+            hints: None,
+            distinct: false,
+            top_n: None,
+            select_list: vec![SelectTarget::StarColumns {
+                qualified: vec![Indirection::Star(None)],
+                column_filter: None,
+            }],
+            from: vec![TableReference::Subquery {
+                span: None,
+                lateral: false,
+                subquery: Box::new(query.clone()),
+                alias: Some(TableAlias {
+                    name: alias,
+                    columns,
+                    keep_database_name: false,
+                }),
+                pivot: None,
+                unpivot: None,
+            }],
+            selection: None,
+            group_by: None,
+            having: None,
+            window_list: None,
+            qualify: None,
+        })),
+        order_by: vec![],
+        limit: vec![],
+        offset: None,
+        ignore_result: false,
     }
 }

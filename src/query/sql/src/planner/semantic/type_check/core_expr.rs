@@ -926,7 +926,7 @@ mod tests {
                 value: Literal::String("{\"k1\":1}".to_string()),
             }),
             accessor: MapAccessor::Colon {
-                key: Identifier::from_name(None, "k1"),
+                key: Identifier::plain(None, "k1"),
             },
         };
         assert_expr_lowers_to(&expr, |arena, root| {

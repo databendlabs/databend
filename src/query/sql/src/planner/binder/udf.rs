@@ -17,11 +17,13 @@ use std::collections::HashSet;
 use chrono::Utc;
 use databend_common_ast::ast::AlterUDFStmt;
 use databend_common_ast::ast::CreateUDFStmt;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UDAFStateField;
 use databend_common_ast::ast::UDFArgs;
 use databend_common_ast::ast::UDFDefinition;
+use databend_common_ast::ast::format_sql;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -165,7 +167,7 @@ impl Binder {
                     description,
                     definition: PlanUDFDefinition::LambdaUDF(LambdaUDF {
                         parameters: validator.parameters,
-                        definition: definition.to_string(),
+                        definition: format_sql(definition, FormatOptions::PERSISTED)?,
                     }),
                     created_on: Utc::now(),
                     update_on: Utc::now(),

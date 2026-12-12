@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
+
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct SystemStmt {
     pub action: SystemAction,
 }
 
-impl Display for SystemStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SystemStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SYSTEM {}", self.action)
     }
 }
@@ -35,8 +38,8 @@ pub enum SystemAction {
     FlushPrivileges,
 }
 
-impl Display for SystemAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SystemAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             SystemAction::Backtrace(switch) => match switch {
                 true => write!(f, "ENABLE EXCEPTION_BACKTRACE"),
@@ -46,3 +49,5 @@ impl Display for SystemAction {
         }
     }
 }
+
+impl_display_by_sql_format!(SystemStmt, SystemAction,);

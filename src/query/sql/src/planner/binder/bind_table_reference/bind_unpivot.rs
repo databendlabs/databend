@@ -130,7 +130,7 @@ impl Binder {
                 span: Span::default(),
                 func: FunctionCall {
                     distinct: false,
-                    name: Identifier::from_name(Span::default(), "unnest"),
+                    name: Identifier::plain(Span::default(), "unnest"),
                     args: vec![argument],
                     params: vec![],
                     order_by: vec![],

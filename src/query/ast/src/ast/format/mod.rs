@@ -14,8 +14,13 @@
 
 mod indent_format;
 mod pretty_format;
+mod sql_format;
 
 use std::fmt::Display;
+
+pub(crate) use sql_format::fmt_display;
+pub(crate) use sql_format::impl_display_by_sql_format;
+pub use sql_format::*;
 
 #[derive(Clone)]
 pub struct FormatTreeNode<T: Display + Clone = String> {

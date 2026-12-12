@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::time::Duration;
 
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::AtString;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut, Default)]
@@ -28,8 +31,8 @@ pub enum PresignAction {
     Upload,
 }
 
-impl Display for PresignAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PresignAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             PresignAction::Download => write!(f, "DOWNLOAD"),
             PresignAction::Upload => write!(f, "UPLOAD"),
@@ -43,8 +46,8 @@ pub enum PresignLocation {
     StageLocation(String),
 }
 
-impl Display for PresignLocation {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PresignLocation {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             PresignLocation::StageLocation(v) => write!(f, "{}", AtString(v)),
         }
@@ -60,8 +63,8 @@ pub struct PresignStmt {
     pub content_type: Option<String>,
 }
 
-impl Display for PresignStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PresignStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "PRESIGN {} {} EXPIRE = {}",
@@ -89,3 +92,5 @@ pub enum PresignOption {
     ContentType(String),
     Expire(u64),
 }
+
+impl_display_by_sql_format!(PresignAction, PresignLocation, PresignStmt,);

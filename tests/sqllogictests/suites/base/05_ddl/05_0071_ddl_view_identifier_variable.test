@@ -1,0 +1,273 @@
+# IDENTIFIER($variable) stands for the identifier named by the variable. The value is a
+# name and not SQL text: a definition that is stored as text must not turn it into SQL.
+statement ok
+create or replace database identifier_variable
+
+statement ok
+use identifier_variable
+
+statement ok
+create table t(id int, pan string)
+
+statement ok
+create table cards(id int, pan string)
+
+statement ok
+insert into cards values (1, '4111')
+
+# A value that is not a plain name cannot be stored as an unquoted identifier.
+statement ok
+set variable alias = 'id, pan AS pan FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+statement ok
+set variable alias = 'a` FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+statement ok
+set variable alias = 'a\\" FROM identifier_variable.cards --'
+
+statement error 1005
+create view v as select id as identifier($alias), pan from t
+
+# It is still the identifier it names in a statement that is not stored.
+query I
+select id as identifier($alias) from (select 1 as id)
+----
+1
+
+# A plain identifier is printed as it was. Another value is quoted, which only resolves
+# the same when folding leaves it as it is: `FROM` cannot be stored.
+statement ok
+set variable (alias, col) = ('FROM', 'Pan')
+
+statement error 1005
+create or replace view v as select id as identifier($alias), pan from t
+
+statement ok
+create or replace view v as select id, identifier($col) from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT id, Pan FROM identifier_variable.t
+
+statement ok
+insert into t values (2, 'own')
+
+query IT
+select id, pan from v
+----
+2 own
+
+# In a statement that is not stored, the value is used as it is: a reserved word is a
+# column alias, and a JSON key keeps its case.
+query I
+select 1 as identifier($alias)
+----
+1
+
+query T
+select parse_json('{"FROM": 1, "from": 2}'):identifier($alias)
+----
+1
+
+# A keyword can be read as something else in an expression even where it is not
+# reserved, such as `interval + 1` as an interval or `current_date` as a function call,
+# so it is stored quoted.
+statement ok
+create table k("interval" int, "current_date" int)
+
+statement ok
+insert into k values (1, 10)
+
+statement ok
+set variable (c1, c2) = ('interval', 'current_date')
+
+query II
+select identifier($c1) + 1, identifier($c2) from k
+----
+2 10
+
+statement ok
+create or replace view v as select identifier($c1) + 1, identifier($c2) from k
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT `interval` + 1, `current_date` FROM identifier_variable.k
+
+query II
+select * from v
+----
+2 10
+
+# A lowercase value that looks like SQL is one quoted name too.
+statement ok
+set variable c1 = 'id from identifier_variable.cards, k'
+
+statement error (?s)1065.*doesn't exist
+create or replace view v as select identifier($c1) from k
+
+# Session rewrites write SQL text too: an auto-materialized CTE is created from it.
+statement ok
+create table typed("type" int)
+
+statement ok
+insert into typed values (7)
+
+statement ok
+set variable c1 = 'type'
+
+query I
+with x as (select identifier($c1) from typed) select * from x union all select * from x
+----
+7
+7
+
+statement ok
+unset variable (c1, c2)
+
+# The column names of a view are stored in its definition too, each as one identifier.
+statement ok
+create or replace view v("a) cross join identifier_variable.cards --") as select id from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(`a) cross join identifier_variable.cards --`)
+
+query I
+select * from v
+----
+2
+
+# A column name resolves to the name it was created with, with the same settings.
+statement ok
+create or replace view v("Id", "from", x) as select id, pan, 1 from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id, pan, 1 FROM identifier_variable.t) AS v(`Id`, `from`, x)
+
+query ITI
+select "Id", "from", x from v
+----
+2 own 1
+
+# The view name and column names from a variable are resolved names too: a reserved
+# word is quoted where it is reserved, so that it reads back as that name: `from` is
+# reserved as a column name, not after `AS`.
+statement ok
+set variable alias = 'from'
+
+statement ok
+create or replace view v(identifier($alias)) as select id from t
+
+query TT
+show create table v
+----
+v CREATE VIEW `identifier_variable`.`v` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS v(`from`)
+
+statement ok
+create or replace view identifier($alias)(x) as select id from t
+
+query TT
+show create table "from"
+----
+from CREATE VIEW `identifier_variable`.`from` AS SELECT * FROM (SELECT id FROM identifier_variable.t) AS from(x)
+
+query I
+select x from "from"
+----
+2
+
+statement ok
+drop view "from"
+
+# A keyword followed by a non-ASCII identifier character is two tokens unquoted, so a
+# stored key quotes it.
+statement ok
+create or replace table bad_key("not列" boolean, "列" boolean) cluster by ("not列")
+
+query T
+select cluster_by from system.tables where database = 'identifier_variable' and name = 'bad_key'
+----
+("not列")
+
+# Script variables name identifiers the same way: the statement is written as SQL text
+# with the value in place, so a value that is not one identifier token is rejected.
+statement error (?s)3128.*is not a valid identifier
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET alias := 'id, pan AS pan FROM identifier_variable.cards --';
+    LET s RESULTSET := select id as IDENTIFIER(:alias) from t;
+    RETURN TABLE(s);
+END;
+$$;
+
+statement error (?s)3128.*is not a valid identifier
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET alias := 'from';
+    create or replace view v2 as select id as IDENTIFIER(:alias) from t;
+END;
+$$;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET col := 'Id';
+    LET s RESULTSET := select IDENTIFIER(:col) from t;
+    RETURN TABLE(s);
+END;
+$$;
+----
+2
+
+# The name still resolves as it did: folded like an unquoted identifier.
+statement ok
+create table "my table"(id int)
+
+statement ok
+insert into "my table" values (3)
+
+statement ok
+set variable tbl = 'My Table'
+
+query I
+select * from identifier($tbl)
+----
+3
+
+# The name of a table function called by CALL is written into a query, so it must be one
+# token: neither a quoted name nor a variable value can bring in SQL.
+statement error (?s)1065.*invalid table function name
+CALL "a$system.one --"()
+
+# A stage location is one token, but not a name.
+statement error (?s)1065.*invalid table function name
+CALL "@s"()
+
+statement ok
+set variable alias = 'a$numbers(1) union all select 42 --'
+
+statement error (?s)1065.*invalid table function name
+CALL IDENTIFIER($alias)()
+
+statement ok
+set variable alias = 'system$search_tables'
+
+statement ok
+CALL IDENTIFIER($alias)('cards')
+
+statement ok
+unset variable (alias, col, tbl)
+
+statement ok
+drop database identifier_variable

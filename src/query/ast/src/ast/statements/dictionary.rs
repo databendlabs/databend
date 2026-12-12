@@ -13,18 +13,21 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use super::ShowLimit;
 use crate::ast::ColumnDefinition;
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
@@ -43,8 +46,8 @@ pub struct CreateDictionaryStmt {
     pub comment: Option<String>,
 }
 
-impl Display for CreateDictionaryStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateDictionaryStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -91,8 +94,8 @@ pub struct DropDictionaryStmt {
     pub dictionary_name: Identifier,
 }
 
-impl Display for DropDictionaryStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropDictionaryStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP DICTIONARY ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -115,8 +118,8 @@ pub struct ShowCreateDictionaryStmt {
     pub dictionary_name: Identifier,
 }
 
-impl Display for ShowCreateDictionaryStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateDictionaryStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE DICTIONARY ")?;
         write_dot_separated_list(
             f,
@@ -134,8 +137,8 @@ pub struct ShowDictionariesStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowDictionariesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowDictionariesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW DICTIONARIES")?;
         if let Some(database) = &self.database {
             write!(f, " FROM {database}")?;
@@ -158,8 +161,8 @@ pub struct RenameDictionaryStmt {
     pub new_dictionary: Identifier,
 }
 
-impl Display for RenameDictionaryStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RenameDictionaryStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "RENAME DICTIONARY ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -181,3 +184,11 @@ impl Display for RenameDictionaryStmt {
         )
     }
 }
+
+impl_display_by_sql_format!(
+    CreateDictionaryStmt,
+    DropDictionaryStmt,
+    ShowCreateDictionaryStmt,
+    ShowDictionariesStmt,
+    RenameDictionaryStmt,
+);

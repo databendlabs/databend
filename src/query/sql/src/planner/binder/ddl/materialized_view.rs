@@ -27,6 +27,7 @@ use databend_common_ast::ast::DropMaterializedViewStmt;
 use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::ExplainKind;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_ast::ast::RefreshMaterializedViewStmt;
@@ -35,6 +36,7 @@ use databend_common_ast::ast::ShowCreateMaterializedViewStmt;
 use databend_common_ast::ast::ShowLimit;
 use databend_common_ast::ast::ShowMaterializedViewsStmt;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::visit::WalkMut;
@@ -1002,8 +1004,8 @@ impl Binder {
         let storage_params = None;
 
         let mv_definition = MVDefinition {
-            original_query: original_query.to_string(),
-            query: physical_query.to_string(),
+            original_query: format_sql(&original_query, FormatOptions::PERSISTED)?,
+            query: format_sql(&physical_query, FormatOptions::PERSISTED)?,
             logical_schema: logical_schema.as_ref().clone(),
             sync_creation: false,
         };
@@ -1277,7 +1279,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
                 select_builder.build()
             }
         };

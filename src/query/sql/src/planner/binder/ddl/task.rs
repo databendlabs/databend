@@ -23,11 +23,13 @@ use databend_common_ast::ast::DescribeTaskStmt;
 use databend_common_ast::ast::DropTaskStmt;
 use databend_common_ast::ast::ExecuteTaskStmt;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::ScheduleOptions;
 use databend_common_ast::ast::ShowTasksStmt;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TaskSql;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::parse_sql;
@@ -213,7 +215,10 @@ impl Binder {
             schedule_opts: schedule_opts.clone(),
             suspend_task_after_num_failures: *suspend_task_after_num_failures,
             after: after.clone(),
-            when_condition: when_condition.as_ref().map(|expr| expr.to_string()),
+            when_condition: when_condition
+                .as_ref()
+                .map(|expr| format_sql(expr, FormatOptions::PERSISTED))
+                .transpose()?,
             comment: comments.clone(),
             session_parameters: session_parameters.clone(),
             error_integration: error_integration.clone(),

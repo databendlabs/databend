@@ -13,21 +13,24 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct ShowOnlineNodesStmt {}
 
-impl Display for ShowOnlineNodesStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ShowOnlineNodesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW ONLINE NODES")
     }
 }
@@ -35,8 +38,8 @@ impl Display for ShowOnlineNodesStmt {
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct ShowWarehousesStmt {}
 
-impl Display for ShowWarehousesStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ShowWarehousesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW WAREHOUSES")
     }
 }
@@ -46,8 +49,8 @@ pub struct UseWarehouseStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for UseWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for UseWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "USE WAREHOUSE {}", self.warehouse)
     }
 }
@@ -59,8 +62,8 @@ pub struct CreateWarehouseStmt {
     pub options: BTreeMap<String, String>,
 }
 
-impl Display for CreateWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for CreateWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE WAREHOUSE {}", self.warehouse)?;
 
         if !self.node_list.is_empty() {
@@ -102,8 +105,8 @@ pub struct DropWarehouseStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for DropWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for DropWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP WAREHOUSE {}", self.warehouse)
     }
 }
@@ -113,8 +116,8 @@ pub struct SuspendWarehouseStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for SuspendWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for SuspendWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SUSPEND WAREHOUSE {}", self.warehouse)
     }
 }
@@ -124,8 +127,8 @@ pub struct ResumeWarehouseStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for ResumeWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ResumeWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "RESUME WAREHOUSE {}", self.warehouse)
     }
 }
@@ -136,8 +139,8 @@ pub struct RenameWarehouseStmt {
     pub new_warehouse: Identifier,
 }
 
-impl Display for RenameWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for RenameWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "RENAME WAREHOUSE {} TO {}",
@@ -151,8 +154,8 @@ pub struct InspectWarehouseStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for InspectWarehouseStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for InspectWarehouseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "INSPECT WAREHOUSE {}", self.warehouse)
     }
 }
@@ -165,8 +168,8 @@ pub struct AddWarehouseClusterStmt {
     pub options: BTreeMap<String, String>,
 }
 
-impl Display for AddWarehouseClusterStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for AddWarehouseClusterStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "ALTER WAREHOUSE {} ADD CLUSTER {}",
@@ -213,8 +216,8 @@ pub struct DropWarehouseClusterStmt {
     pub warehouse: Identifier,
 }
 
-impl Display for DropWarehouseClusterStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for DropWarehouseClusterStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "ALTER WAREHOUSE {} DROP CLUSTER {}",
@@ -230,8 +233,8 @@ pub struct RenameWarehouseClusterStmt {
     pub new_cluster: Identifier,
 }
 
-impl Display for RenameWarehouseClusterStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for RenameWarehouseClusterStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "ALTER WAREHOUSE {} RENAME CLUSTER {} TO {}",
@@ -246,8 +249,8 @@ pub struct AssignWarehouseNodesStmt {
     pub node_list: Vec<(Identifier, Option<String>, u64)>,
 }
 
-impl Display for AssignWarehouseNodesStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for AssignWarehouseNodesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER WAREHOUSE {} ASSIGN NODES (", self.warehouse)?;
 
         for (idx, (cluster, group, nodes)) in self.node_list.iter().enumerate() {
@@ -276,8 +279,8 @@ pub struct UnassignWarehouseNodesStmt {
     pub node_list: Vec<(Identifier, Option<String>, u64)>,
 }
 
-impl Display for UnassignWarehouseNodesStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for UnassignWarehouseNodesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER WAREHOUSE {} UNASSIGN NODES (", self.warehouse)?;
 
         for (idx, (cluster, group, nodes)) in self.node_list.iter().enumerate() {
@@ -299,3 +302,20 @@ impl Display for UnassignWarehouseNodesStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    ShowOnlineNodesStmt,
+    ShowWarehousesStmt,
+    UseWarehouseStmt,
+    CreateWarehouseStmt,
+    DropWarehouseStmt,
+    SuspendWarehouseStmt,
+    ResumeWarehouseStmt,
+    RenameWarehouseStmt,
+    InspectWarehouseStmt,
+    AddWarehouseClusterStmt,
+    DropWarehouseClusterStmt,
+    RenameWarehouseClusterStmt,
+    AssignWarehouseNodesStmt,
+    UnassignWarehouseNodesStmt,
+);

@@ -62,7 +62,7 @@ impl Interpreter for CreateRowAccessPolicyInterpreter {
             let handler = get_row_access_policy_handler();
             let tenant = self.plan.tenant.clone();
             let res = match handler
-                .create_row_access_policy(meta_api, self.plan.clone().into())
+                .create_row_access_policy(meta_api, self.plan.clone().try_into()?)
                 .await
                 .map_err(meta_service_error)?
             {

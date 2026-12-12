@@ -19,8 +19,10 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use cron::Schedule;
 use databend_common_ast::ast::AlterTaskOptions;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::ScheduleOptions;
 use databend_common_ast::ast::TaskSql;
+use databend_common_ast::ast::format_sql;
 use databend_common_meta_api::fetch_id;
 use databend_common_meta_api::kv_pb_api::KVPbApi;
 use databend_common_meta_api::kv_pb_api::UpsertPB;
@@ -193,7 +195,17 @@ impl TaskMgr {
                 new_task.task_sql = Self::make_task_sql(sql);
             }
             AlterTaskOptions::ModifyWhen(sql) => {
-                new_task.when_condition = Some(sql.to_string());
+                let when_condition = match format_sql(sql, FormatOptions::PERSISTED) {
+                    Ok(when_condition) => when_condition,
+                    Err(error) => {
+                        return Ok(Err(TaskError::InvalidCondition {
+                            tenant: self.tenant.tenant_name().to_string(),
+                            name: task_name.to_string(),
+                            reason: error.1,
+                        }));
+                    }
+                };
+                new_task.when_condition = Some(when_condition);
             }
             AlterTaskOptions::AddAfter(afters) => {
                 if new_task.schedule_options.is_some() {

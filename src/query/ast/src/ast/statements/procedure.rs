@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
 use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TypeName;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
@@ -31,8 +35,8 @@ pub struct ExecuteImmediateStmt {
     pub script: Expr,
 }
 
-impl Display for ExecuteImmediateStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ExecuteImmediateStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "EXECUTE IMMEDIATE {}", self.script)?;
         Ok(())
     }
@@ -44,8 +48,8 @@ pub struct ProcedureType {
     pub data_type: TypeName,
 }
 
-impl Display for ProcedureType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ProcedureType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(name) = &self.name {
             write!(f, "{} {}", name, self.data_type)
         } else {
@@ -59,8 +63,8 @@ pub enum ProcedureLanguage {
     SQL,
 }
 
-impl Display for ProcedureLanguage {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ProcedureLanguage {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ProcedureLanguage::SQL => write!(f, "LANGUAGE SQL "),
         }
@@ -90,18 +94,16 @@ impl std::fmt::Debug for ProcedureIdentity {
     }
 }
 
-impl Display for ProcedureIdentity {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "{}({})",
-            self.name,
-            self.args_type
-                .iter()
-                .map(|t| t.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        )
+impl SqlFormat for ProcedureIdentity {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
+        write!(f, "{}(", self.name)?;
+        for (i, arg_type) in self.args_type.iter().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, "{}", arg_type)?;
+        }
+        write!(f, ")")
     }
 }
 
@@ -117,12 +119,12 @@ pub struct CreateProcedureStmt {
     pub script: String,
 }
 
-impl Display for CreateProcedureStmt {
+impl SqlFormat for CreateProcedureStmt {
     // CREATE [ OR REPLACE ] PROCEDURE <name> ()
     // RETURNS { <result_data_type> }[ NOT NULL ]
     // LANGUAGE SQL
     // [ COMMENT = '<string_literal>' ] AS <procedure_definition>
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -174,8 +176,8 @@ pub struct DropProcedureStmt {
     pub name: ProcedureIdentity,
 }
 
-impl Display for DropProcedureStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for DropProcedureStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP PROCEDURE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -190,8 +192,8 @@ pub struct DescProcedureStmt {
     pub name: ProcedureIdentity,
 }
 
-impl Display for DescProcedureStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for DescProcedureStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE PROCEDURE {}", self.name)?;
         Ok(())
     }
@@ -203,8 +205,8 @@ pub struct CallProcedureStmt {
     pub args: Vec<Expr>,
 }
 
-impl Display for CallProcedureStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CallProcedureStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let CallProcedureStmt { name, args } = self;
         write!(f, "CALL PROCEDURE {}(", name)?;
         write_comma_separated_list(f, args)?;
@@ -212,3 +214,14 @@ impl Display for CallProcedureStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    ExecuteImmediateStmt,
+    ProcedureType,
+    ProcedureLanguage,
+    ProcedureIdentity,
+    CreateProcedureStmt,
+    DropProcedureStmt,
+    DescProcedureStmt,
+    CallProcedureStmt,
+);
