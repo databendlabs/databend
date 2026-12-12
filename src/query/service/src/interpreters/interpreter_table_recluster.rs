@@ -581,6 +581,9 @@ impl ReclusterTableInterpreter {
         let mut physical_plan =
             self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?;
         physical_plan.adjust_plan_id(&mut 0);
+        if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
+            self.ctx.next_exchange_generation();
+        }
         let mut build_res =
             build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
         build_res.main_pipeline.add_lock_guard(claim_guard);

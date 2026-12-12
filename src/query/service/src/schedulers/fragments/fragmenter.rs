@@ -55,7 +55,6 @@ use crate::servers::flight::v1::exchange::NodeToNodeExchange;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 /// Visitor to split a `PhysicalPlan` into fragments.
@@ -66,7 +65,7 @@ pub struct Fragmenter {
 
 impl Fragmenter {
     pub fn try_create(ctx: Arc<QueryContext>) -> Result<Self> {
-        let query_id = ctx.get_id();
+        let query_id = ctx.get_exchange_query_id();
 
         Ok(Self { ctx, query_id })
     }

@@ -156,6 +156,8 @@ pub struct QueryContextShared {
     /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
     /// delivered before `set_executor` attaches; never poisons `aborting`.
     pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
+    /// Monotonic generation for isolating distributed exchange rounds under one query.
+    exchange_generation: AtomicUsize,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -298,6 +300,7 @@ impl QueryContextShared {
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
             pending_round_error: Arc::new(Mutex::new(None)),
+            exchange_generation: AtomicUsize::new(0),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
@@ -919,6 +922,20 @@ impl QueryContextShared {
 
     pub fn clear_pending_round_error(&self) {
         *self.pending_round_error.lock() = None;
+    }
+
+    pub fn get_exchange_query_id(&self) -> String {
+        let id = self.init_query_id.read().clone();
+        let round = self.exchange_generation.load(Ordering::Relaxed);
+        if round == 0 {
+            id
+        } else {
+            format!("{id}-r{round}")
+        }
+    }
+
+    pub fn next_exchange_generation(&self) {
+        self.exchange_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn get_stage_attachment(&self) -> Option<StageAttachment> {

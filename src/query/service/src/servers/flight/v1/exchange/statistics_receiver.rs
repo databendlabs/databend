@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::JoinHandle;
@@ -49,6 +50,7 @@ impl StatisticsReceiver {
         statistics_exchanges: HashMap<String, FlightExchange>,
     ) -> Result<StatisticsReceiver> {
         let (shutdown_tx, _shutdown_rx) = channel(2);
+        let round_overflowed = Arc::new(AtomicBool::new(false));
         let mut exchange_handler = Vec::with_capacity(statistics_exchanges.len());
         let runtime = Runtime::with_worker_threads(2, Some(String::from("StatisticsReceiver")))?;
 
@@ -56,7 +58,9 @@ impl StatisticsReceiver {
             let rx = exchange.convert_to_receiver();
             exchange_handler.push(runtime.spawn({
                 let ctx = ctx.clone();
+                let shutdown_tx = shutdown_tx.clone();
                 let shutdown_rx = shutdown_tx.subscribe();
+                let round_overflowed = round_overflowed.clone();
                 let node_memory_updater = ctx.get_node_memory_updater(&source_target);
 
                 async move {
@@ -81,7 +85,12 @@ impl StatisticsReceiver {
                                         return Ok(());
                                     }
                                     Err(cause) => {
-                                        Self::handle_remote_error(&ctx, &cause);
+                                        Self::handle_remote_error(
+                                            &ctx,
+                                            &cause,
+                                            &round_overflowed,
+                                            &shutdown_tx,
+                                        );
                                         return Err(cause);
                                     }
                                     _ => loop {
@@ -95,7 +104,12 @@ impl StatisticsReceiver {
                                                 return Ok(());
                                             }
                                             Err(cause) => {
-                                                Self::handle_remote_error(&ctx, &cause);
+                                                Self::handle_remote_error(
+                                                    &ctx,
+                                                    &cause,
+                                                    &round_overflowed,
+                                                    &shutdown_tx,
+                                                );
                                                 return Err(cause);
                                             }
                                             _ => {}
@@ -118,7 +132,12 @@ impl StatisticsReceiver {
                                         recv = Box::pin(rx.recv());
                                     }
                                     Err(cause) => {
-                                        Self::handle_remote_error(&ctx, &cause);
+                                        Self::handle_remote_error(
+                                            &ctx,
+                                            &cause,
+                                            &round_overflowed,
+                                            &shutdown_tx,
+                                        );
                                         return Err(cause);
                                     }
                                 };
@@ -136,10 +155,17 @@ impl StatisticsReceiver {
         })
     }
 
-    fn handle_remote_error(ctx: &Arc<QueryContext>, cause: &ErrorCode) {
+    fn handle_remote_error(
+        ctx: &Arc<QueryContext>,
+        cause: &ErrorCode,
+        round_overflowed: &AtomicBool,
+        shutdown_tx: &Sender<bool>,
+    ) {
         if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
+            round_overflowed.store(true, Ordering::Release);
+            let _ = shutdown_tx.send(true);
             ctx.finish_round_executor(cause.clone());
-        } else {
+        } else if !round_overflowed.load(Ordering::Acquire) {
             ctx.get_current_session().force_kill_query(cause.clone());
         }
     }
