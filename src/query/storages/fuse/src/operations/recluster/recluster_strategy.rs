@@ -75,6 +75,8 @@ pub(crate) struct ReclusterProperties {
     /// Blocks of the final full pass of a vector RECLUSTER FINAL, which are
     /// rewritten once regardless of level; see `ReclusterFinalCarry`.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    /// Cap of an adaptive scalar window; `None` keeps windows fixed.
+    pub(crate) max_window_segments: Option<usize>,
 }
 
 impl ReclusterProperties {
@@ -134,6 +136,7 @@ impl ReclusterProperties {
             prepared_cluster_key_exprs,
             scalar_cluster_key_types,
             vector_full_pass: None,
+            max_window_segments: None,
         };
         Ok((properties, strategy))
     }
@@ -182,6 +185,7 @@ impl ReclusterProperties {
             prepared_cluster_key_exprs,
             scalar_cluster_key_types,
             vector_full_pass: None,
+            max_window_segments: None,
         };
         (properties, strategy)
     }
@@ -499,6 +503,6 @@ pub(crate) fn passes_depth_gate(
     average_depth: f64,
     max_depth: usize,
 ) -> bool {
-    let mature_gate = (2.0 * depth_threshold).min(MAX_RECLUSTER_DEPTH as f64);
+    let mature_gate = (1.8 * depth_threshold).min(MAX_RECLUSTER_DEPTH as f64);
     average_depth > depth_threshold || max_depth as f64 >= mature_gate
 }
