@@ -595,6 +595,26 @@ impl QueryContext {
         self.shared.set_executor(weak_ptr)
     }
 
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        self.shared.finish_round_executor(cause)
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        self.shared.clear_pending_round_error()
+    }
+
+    pub fn get_exchange_query_id(&self) -> String {
+        self.shared.get_exchange_query_id()
+    }
+
+    pub fn next_exchange_generation(&self) {
+        self.shared.next_exchange_generation()
+    }
+
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        self.shared.reset_remote_nodes_memory_usage()
+    }
+
     pub(crate) fn kill<C>(&self, cause: ErrorCode<C>) {
         self.shared.kill(cause)
     }
@@ -787,7 +807,7 @@ impl QueryContext {
         format!(
             "_query_spill/{}/{}_{}",
             tenant.tenant_name(),
-            self.get_id(),
+            self.get_exchange_query_id(),
             node_index
         )
     }

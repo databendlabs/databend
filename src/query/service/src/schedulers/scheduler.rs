@@ -35,7 +35,6 @@ use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextRuntimeFilter;
 use crate::sessions::TableContextSettings;
 use crate::sql::ColumnBinding;
@@ -129,7 +128,7 @@ pub async fn build_distributed_pipeline(
             Ok(build_res)
         }
         Err(error) => {
-            exchange_manager.on_finished_query(&ctx.get_id(), Some(error.clone()));
+            exchange_manager.on_finished_query(&ctx.get_exchange_query_id(), Some(error.clone()));
             Err(error)
         }
     }

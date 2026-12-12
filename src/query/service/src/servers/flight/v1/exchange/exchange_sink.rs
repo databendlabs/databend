@@ -41,12 +41,15 @@ use crate::clusters::ClusterHelper;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::flight::v1::network::outbound::BlockSender;
 use crate::servers::flight::v1::network::outbound::HashShuffleDispatcher;
+use crate::servers::flight::v1::network::outbound::LOCAL_CHANNEL_MAX_BYTES;
 use crate::servers::flight::v1::network::outbound::LocalBlockSender;
 use crate::servers::flight::v1::network::outbound::RemoteBlockSender;
 use crate::servers::flight::v1::network::outbound::RoundRobinBlockSender;
 use crate::servers::flight::v1::network::outbound::create_local_block_senders;
+use crate::servers::flight::v1::network::outbound::create_local_block_senders_with_limit;
 use crate::servers::flight::v1::network::outbound::exchange_send_buffer::ExchangeSendBuffer;
 use crate::servers::flight::v1::network::outbound::exchange_send_buffer::ExchangeSendBufferConfig;
+use crate::servers::flight::v1::network::wire_format::BodyCompression;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
@@ -165,7 +168,14 @@ impl ExchangeSink {
             exchange_manager.get_exchange_receive_channels(query_id, exchange_id)?;
         assert_eq!(receive_channels.receivers.len(), local_threads);
 
-        let local_senders = create_local_block_senders(&receive_channels);
+        let local_senders = if params.pass_through_remote_flight {
+            let local_limit = settings
+                .get_exchange_recv_queue_bytes()?
+                .max(LOCAL_CHANNEL_MAX_BYTES);
+            create_local_block_senders_with_limit(&receive_channels, local_limit)
+        } else {
+            create_local_block_senders(&receive_channels)
+        };
         let nodes = build_hash_shuffle_nodes(params, local_senders, compression, buffer_config)?;
         let scatter = params.shuffle_scatter.clone();
 
@@ -318,6 +328,10 @@ pub(super) fn build_hash_shuffle_nodes(
         &GlobalIORuntime::instance(),
     )?);
 
+    let body_compression = match compression {
+        Some(_) if params.flight_body_compression.is_some() => params.flight_body_compression,
+        other => other.map(BodyCompression::from),
+    };
     let arrow_schema = Arc::new(ArrowSchema::from(params.schema.as_ref()));
     let mut remote_idx = 0;
     let mut partition_start = 0;
@@ -337,10 +351,10 @@ pub(super) fn build_hash_shuffle_nodes(
                 HashShuffleDispatcher::local(senders)
             }
             false => {
-                let dispatcher = HashShuffleDispatcher::remote(
+                let dispatcher = HashShuffleDispatcher::remote_with_body_compression(
                     remote_idx,
                     shared_buffer.clone(),
-                    compression,
+                    body_compression,
                     arrow_schema.clone(),
                 )?;
                 remote_idx += 1;

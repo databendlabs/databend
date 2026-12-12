@@ -16,6 +16,7 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 mod hilbert_recluster;
 mod linear_recluster;
+mod range_recluster;
 mod recluster_mutator;
 mod recluster_strategy;
 mod recluster_table;
@@ -25,6 +26,10 @@ mod vector_recluster;
 pub(crate) use hilbert_recluster::HilbertReclusterStrategy;
 pub(crate) use linear_recluster::LinearReclusterStrategy;
 pub(crate) use linear_recluster::select_scalar_segments;
+pub use range_recluster::DistributedRangeReclusterPlan;
+pub use range_recluster::NodeTightBlocks;
+pub use range_recluster::compute_split_keys;
+pub use range_recluster::route_key_to_bucket;
 pub use recluster_mutator::ReclusterCandidateWindow;
 pub use recluster_mutator::ReclusterFinalCarry;
 pub use recluster_mutator::ReclusterMutator;

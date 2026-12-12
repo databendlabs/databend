@@ -29,6 +29,7 @@ use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_settings::ReplaceIntoShuffleStrategy;
 use databend_common_storages_fuse::FuseBlockPartInfo;
+use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_storages_common_table_meta::meta::BlockSlotDescription;
 use databend_storages_common_table_meta::meta::Location;
 
@@ -44,6 +45,8 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::PhysicalPlanVisitor;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::ReclusterRangeSink;
+use crate::physical_plans::ReclusterRangeSource;
 use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceDeduplicate;
 use crate::physical_plans::ReplaceInto;
@@ -106,7 +109,9 @@ impl PlanFragment {
             (FragmentType::Intermediate, false) => {
                 // Otherwise distribute the fragment to all the executors.
                 for executor in Fragmenter::get_executors(ctx) {
-                    let action = QueryFragmentAction::create(executor, self.plan.clone());
+                    let mut plan = self.plan.clone();
+                    prune_recluster_range_sink_for_executor(&mut plan, &executor);
+                    let action = QueryFragmentAction::create(executor, plan);
                     fragment_actions.add_action(action);
                 }
             }
@@ -615,6 +620,9 @@ impl PlanFragment {
                 if let Some(scan) = TableScan::from_physical_plan(plan) {
                     self.data_sources
                         .insert(plan.get_id(), DataSource::Table(*scan.source.clone()));
+                } else if let Some(range) = ReclusterRangeSource::from_physical_plan(plan) {
+                    self.data_sources
+                        .insert(plan.get_id(), DataSource::Table(*range.source.clone()));
                 } else if let Some(prune) = FusePrune::from_physical_plan(plan) {
                     self.data_sources
                         .insert(plan.get_id(), DataSource::Table(*prune.source.clone()));
@@ -717,6 +725,22 @@ impl DeriveHandle for ReadSourceDeriveHandle {
             return Ok(PhysicalPlan::new(TableScan {
                 source: Box::new(source),
                 ..table_scan.clone()
+            }));
+        } else if let Some(range_source) = ReclusterRangeSource::from_physical_plan(v) {
+            let Some(source) = self.sources.remove(&range_source.get_id()) else {
+                unreachable!(
+                    "Cannot find data source for recluster range source plan {}",
+                    range_source.get_id()
+                )
+            };
+
+            let Ok(source) = DataSourcePlan::try_from(source) else {
+                unreachable!("Cannot create data source plan");
+            };
+
+            return Ok(PhysicalPlan::new(ReclusterRangeSource {
+                source: Box::new(source),
+                ..range_source.clone()
             }));
         } else if let Some(fuse_prune) = FusePrune::from_physical_plan(v) {
             let Some(source) = self.sources.remove(&fuse_prune.get_id()) else {
@@ -943,6 +967,24 @@ fn scan_cache_affinity(max_threads: u64, partitions: &Partitions) -> (Partitions
         None => 0,
     };
     (partitions, CacheAffinity { parts_per_round })
+}
+
+/// Keep only `executor`'s own `NodeTightBlocks` inside any `ReclusterRangeSink`
+/// node of an intermediate fragment before shipping the plan over gRPC.
+fn prune_recluster_range_sink_for_executor(plan: &mut PhysicalPlan, executor: &str) {
+    if let Some(sink) = ReclusterRangeSink::from_mut_physical_plan(plan) {
+        if let Some(node_idx) = sink.node_ids.iter().position(|id| id == executor) {
+            for (idx, tight) in sink.tight_blocks_by_node.iter_mut().enumerate() {
+                if idx != node_idx {
+                    *tight = NodeTightBlocks::default();
+                }
+            }
+        }
+        return;
+    }
+    for child in plan.children_mut() {
+        prune_recluster_range_sink_for_executor(child, executor);
+    }
 }
 
 #[cfg(test)]

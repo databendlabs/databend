@@ -93,7 +93,6 @@ use crate::servers::flight::v1::packets::QueryFragments;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPerf;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 enum QueryExchange {
@@ -560,7 +559,7 @@ impl DataExchangeManager {
         match query_ctx {
             None => Ok(None),
             Some(query_ctx) => {
-                let query_id = query_ctx.get_id();
+                let query_id = query_ctx.get_exchange_query_id();
 
                 Ok(Some(QueryInfo {
                     query_ctx,
@@ -886,7 +885,7 @@ impl DataExchangeManager {
             .do_action(INIT_QUERY_FRAGMENTS, query_fragments, flight_params)
             .await?;
 
-        self.set_ctx(&ctx.get_id(), ctx.clone())?;
+        self.set_ctx(&ctx.get_exchange_query_id(), ctx.clone())?;
         if let Some(query_fragments) = local_fragments {
             init_query_fragments(query_fragments).await?;
         }
@@ -909,7 +908,7 @@ impl DataExchangeManager {
         main_fragment_id: usize,
         fragment_ids: Vec<usize>,
     ) -> Result<PipelineBuildResult> {
-        let query_id = ctx.get_id();
+        let query_id = ctx.get_exchange_query_id();
 
         let queries_coordinator_guard = self.queries_coordinator.lock();
         let queries_coordinator = unsafe { &mut *queries_coordinator_guard.deref().get() };
@@ -964,15 +963,15 @@ impl DataExchangeManager {
                 let statistics_receiver: Mutex<StatisticsReceiver> =
                     Mutex::new(statistics_receiver);
 
+                let finished_query_id = query_id.clone();
                 // Interrupting the execution of finished callback if network error
                 build_res.main_pipeline.set_on_finished(basic_callback(
                     move |info: &ExecutionInfo| {
-                        let query_id = ctx.get_id();
                         let mut statistics_receiver = statistics_receiver.lock();
 
                         statistics_receiver.shutdown(info.res.is_err());
                         ctx.get_exchange_manager()
-                            .on_finished_query(&query_id, info.res.clone().err());
+                            .on_finished_query(&finished_query_id, info.res.clone().err());
                         statistics_receiver.wait_shutdown()
                     },
                 ));
@@ -1502,6 +1501,8 @@ impl FragmentCoordinator {
                     destination_channels: exchange.destination_channels.clone(),
                     shuffle_scatter: exchange_injector
                         .flight_scatter(&info.query_ctx, data_exchange)?,
+                    pass_through_remote_flight: exchange_injector.pass_through_remote_flight(),
+                    flight_body_compression: exchange_injector.flight_body_compression(),
                 }),
             )),
         }
