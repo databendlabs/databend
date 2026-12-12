@@ -478,6 +478,8 @@ tonic-prost-build = { version = "0.14.5" }
 tower = { version = "0.5.1", features = ["util"] }
 tower-service = "0.3.3"
 twox-hash = "1.6.3"
+# XXH3 that matches the reference implementation; 1.x does not.
+twox-hash-v2 = { package = "twox-hash", version = "2.1.0", default-features = false, features = ["std", "xxhash3_128"] }
 typetag = "0.2.3"
 unicase = "2.8.0"
 unicode-segmentation = "1.10.1"

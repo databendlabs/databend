@@ -1,0 +1,327 @@
+statement ok
+create or replace database explain_count_distinct
+
+statement ok
+use explain_count_distinct
+
+statement ok
+create table t(i32 int null, i64 bigint not null, s string not null, g smallint null)
+
+statement ok
+insert into t select if(number % 7 = 0, null, number % 1000), number % 3000, (number % 30)::string, if(number % 11 = 0, null, number % 5) from numbers(10000)
+
+# The plan of COUNT(DISTINCT) stays the GROUP BY it is rewritten into and the count of its
+# groups. The final aggregation of the count builds a pipeline that routes the keys to buckets
+# and counts the keys of each bucket in one hash set instead.
+query T
+explain select count(distinct i64) from t
+----
+AggregateFinal
+├── output columns: [count(_1) (#4)]
+├── group by: []
+├── aggregate functions: [count()]
+├── estimated rows: 1.00
+└── AggregatePartial
+    ├── group by: []
+    ├── aggregate functions: [count()]
+    ├── estimated rows: 1.00
+    └── AggregateFinal
+        ├── output columns: [t.i64 (#1)]
+        ├── group by: [i64]
+        ├── aggregate functions: []
+        ├── estimated rows: 3000.00
+        └── AggregatePartial
+            ├── group by: [i64]
+            ├── aggregate functions: []
+            ├── estimated rows: 3000.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [i64 (#1)]
+                ├── read rows: 10000
+                ├── read size: 8.08 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
+query T
+settings (max_threads = 2) explain pipeline select count(distinct i64) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+query T
+settings (max_threads = 2) explain pipeline select count(distinct i32) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+query T
+settings (max_threads = 2) explain pipeline select count() from (select i32 from t group by i32)
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+# With GROUP BY, the count per group of the pairs of group and key that
+# RuleSplitGroupedCountDistinct splits it into also counts in buckets, and adds up the counts of
+# each group.
+query T
+explain select g, count(distinct i64) from t group by g
+----
+AggregateFinal
+├── output columns: [count(DISTINCT i64) (#4), t.g (#3)]
+├── group by: [g]
+├── aggregate functions: [count(i64)]
+├── estimated rows: 5.00
+└── AggregatePartial
+    ├── group by: [g]
+    ├── aggregate functions: [count(i64)]
+    ├── estimated rows: 5.00
+    └── AggregateFinal
+        ├── output columns: [t.g (#3), t.i64 (#1)]
+        ├── group by: [g, i64]
+        ├── aggregate functions: []
+        ├── estimated rows: 10000.00
+        └── AggregatePartial
+            ├── group by: [g, i64]
+            ├── aggregate functions: []
+            ├── estimated rows: 10000.00
+            └── TableScan
+                ├── table: default.explain_count_distinct.t
+                ├── scan id: 0
+                ├── output columns: [i64 (#1), g (#3)]
+                ├── read rows: 10000
+                ├── read size: 10.11 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10000.00
+
+query T
+settings (max_threads = 2) explain pipeline select g, count(distinct i64) from t group by g
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "ExchangeShuffleTransform" ]
+    8 [ label = "CountDistinctCombine" ]
+    9 [ label = "CountDistinctCombine" ]
+    10 [ label = "CompoundBlockOperator(Project)" ]
+    11 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 9 [ label = "from: 1, to: 0" ]
+    8 -> 10 [ label = "" ]
+    9 -> 11 [ label = "" ]
+}
+
+# A string key counts by its 128-bit hash in the same pipeline.
+query T
+settings (max_threads = 2) explain pipeline select count(distinct s) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+query T
+settings (max_threads = 2) explain pipeline select g, count(distinct s) from t group by g
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "ExchangeShuffleTransform" ]
+    8 [ label = "CountDistinctCombine" ]
+    9 [ label = "CountDistinctCombine" ]
+    10 [ label = "CompoundBlockOperator(Project)" ]
+    11 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 9 [ label = "from: 1, to: 0" ]
+    8 -> 10 [ label = "" ]
+    9 -> 11 [ label = "" ]
+}
+
+# String group keys keep the aggregation pipeline.
+query T
+settings (max_threads = 2) explain pipeline select s, count(distinct i64) from t group by s
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "TransformPartialAggregate" ]
+    4 [ label = "LocalScatterTransform(Aggregate)" ]
+    5 [ label = "ExchangeShuffleTransform" ]
+    6 [ label = "TransformFinalAggregate" ]
+    7 [ label = "TransformFinalAggregate" ]
+    8 [ label = "Resize" ]
+    9 [ label = "TransformPartialAggregate" ]
+    10 [ label = "LocalScatterTransform(Aggregate)" ]
+    11 [ label = "ExchangeShuffleTransform" ]
+    12 [ label = "TransformFinalAggregate" ]
+    13 [ label = "TransformFinalAggregate" ]
+    14 [ label = "Resize" ]
+    15 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "" ]
+    5 -> 6 [ label = "from: 0, to: 0" ]
+    5 -> 7 [ label = "from: 1, to: 0" ]
+    6 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 8 [ label = "from: 0, to: 1" ]
+    8 -> 9 [ label = "" ]
+    9 -> 10 [ label = "" ]
+    10 -> 11 [ label = "" ]
+    11 -> 12 [ label = "from: 0, to: 0" ]
+    11 -> 13 [ label = "from: 1, to: 0" ]
+    12 -> 14 [ label = "from: 0, to: 0" ]
+    13 -> 14 [ label = "from: 0, to: 1" ]
+    14 -> 15 [ label = "" ]
+}
+
+statement ok
+set enable_partitioned_count_distinct = 0
+
+query T
+settings (max_threads = 2) explain pipeline select count(distinct i64) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "TransformPartialAggregate" ]
+    4 [ label = "LocalScatterTransform(Aggregate)" ]
+    5 [ label = "ExchangeShuffleTransform" ]
+    6 [ label = "TransformFinalAggregate" ]
+    7 [ label = "TransformFinalAggregate" ]
+    8 [ label = "Resize" ]
+    9 [ label = "AggregatorPartialTransform" ]
+    10 [ label = "AggregatorFinalTransform" ]
+    11 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "" ]
+    5 -> 6 [ label = "from: 0, to: 0" ]
+    5 -> 7 [ label = "from: 1, to: 0" ]
+    6 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 8 [ label = "from: 0, to: 1" ]
+    8 -> 9 [ label = "" ]
+    9 -> 10 [ label = "" ]
+    10 -> 11 [ label = "" ]
+}
+
+statement ok
+unset enable_partitioned_count_distinct
+
+statement ok
+drop database explain_count_distinct

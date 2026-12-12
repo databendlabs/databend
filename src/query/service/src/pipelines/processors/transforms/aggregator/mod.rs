@@ -23,6 +23,7 @@ mod statistics;
 mod transform_aggregate_expand;
 mod transform_aggregate_final;
 mod transform_aggregate_partial;
+mod transform_count_distinct;
 mod transform_single_key;
 
 pub use aggregate_exchange_injector::AggregateInjector;
@@ -39,5 +40,6 @@ pub use transform_aggregate_expand::TransformExpandGroupingSets;
 pub use transform_aggregate_final::TransformFinalAggregate;
 pub use transform_aggregate_partial::TransformPartialAggregate;
 pub use transform_aggregate_partial::parse_partial_aggregate_mode;
+pub use transform_count_distinct::*;
 pub use transform_single_key::FinalSingleStateAggregator;
 pub use transform_single_key::PartialSingleStateAggregator;
