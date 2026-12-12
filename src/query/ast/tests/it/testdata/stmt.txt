@@ -16472,6 +16472,7 @@ OptimizeTable(
         },
         action: Compact {
             target: Segment,
+            selection: None,
         },
         limit: Some(
             10,
@@ -16499,6 +16500,69 @@ OptimizeTable(
         },
         action: Compact {
             target: Block,
+            selection: None,
+        },
+        limit: Some(
+            10,
+        ),
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t COMPACT WHERE c1 > 0 LIMIT 10;
+---------- Output ---------
+OPTIMIZE TABLE t COMPACT WHERE c1 > 0 LIMIT 10
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        action: Compact {
+            target: Block,
+            selection: Some(
+                BinaryOp {
+                    span: Some(
+                        34..35,
+                    ),
+                    op: Gt,
+                    left: ColumnRef {
+                        span: Some(
+                            31..33,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        31..33,
+                                    ),
+                                    name: "c1",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                    right: Literal {
+                        span: Some(
+                            36..37,
+                        ),
+                        value: UInt64(
+                            0,
+                        ),
+                    },
+                },
+            ),
         },
         limit: Some(
             10,
@@ -20662,6 +20726,123 @@ RefreshTableIndex(
             quote: None,
             ident_type: None,
         },
+        selection: None,
+        limit: Some(
+            5,
+        ),
+    },
+)
+
+
+---------- Input ----------
+REFRESH INVERTED INDEX idx2 ON db.t WHERE ts >= '2026-01-01' AND c1 > 0 LIMIT 5;
+---------- Output ---------
+REFRESH INVERTED INDEX idx2 ON db.t WHERE ts >= '2026-01-01' AND c1 > 0 LIMIT 5
+---------- AST ------------
+RefreshTableIndex(
+    RefreshTableIndexStmt {
+        index_name: Identifier {
+            span: Some(
+                23..27,
+            ),
+            name: "idx2",
+            quote: None,
+            ident_type: None,
+        },
+        index_type: Inverted,
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    31..33,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                34..35,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        selection: Some(
+            BinaryOp {
+                span: Some(
+                    61..64,
+                ),
+                op: And,
+                left: BinaryOp {
+                    span: Some(
+                        45..47,
+                    ),
+                    op: Gte,
+                    left: ColumnRef {
+                        span: Some(
+                            42..44,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        42..44,
+                                    ),
+                                    name: "ts",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                    right: Literal {
+                        span: Some(
+                            48..60,
+                        ),
+                        value: String(
+                            "2026-01-01",
+                        ),
+                    },
+                },
+                right: BinaryOp {
+                    span: Some(
+                        68..69,
+                    ),
+                    op: Gt,
+                    left: ColumnRef {
+                        span: Some(
+                            65..67,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        65..67,
+                                    ),
+                                    name: "c1",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                    right: Literal {
+                        span: Some(
+                            70..71,
+                        ),
+                        value: UInt64(
+                            0,
+                        ),
+                    },
+                },
+            },
+        ),
         limit: Some(
             5,
         ),

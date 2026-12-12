@@ -17,8 +17,10 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
@@ -29,8 +31,10 @@ use databend_common_exception::Result;
 use databend_common_functions::local_fn;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_metrics::storage::metrics_inc_segment_claim_conflicts;
 use databend_common_pipeline::core::ExecutionInfo;
+use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::TypeChecker;
@@ -199,9 +203,30 @@ impl Interpreter for ReclusterTableInterpreter {
                 }
 
                 rounds += 1;
+                let round_start = Instant::now();
                 let res = self
                     .execute_recluster(&mut push_downs, &mut linear_final_carry)
                     .await;
+                let round_outcome = match &res {
+                    Ok(outcome) => format!("{outcome:?}"),
+                    Err(e) => format!("error({})", e.code()),
+                };
+                info!(
+                    event = "recluster.round",
+                    table = self.plan.table.as_str(),
+                    is_final,
+                    round = rounds,
+                    committed_rounds,
+                    outcome = round_outcome.as_str(),
+                    round_elapsed :? = round_start.elapsed(),
+                    elapsed :? = SystemTime::now().duration_since(start).unwrap_or_default(),
+                    // The query on every node: what it holds now, and the most it has held.
+                    nodes_memory = self.ctx.get_nodes_memory_usage(),
+                    nodes_peak_memory :? = self.ctx.get_node_peek_memory_usage(),
+                    memory_mib = MemorySnapshot::current().to_string(),
+                    carry :? = linear_final_carry.footprint();
+                    "Recluster round finished"
+                );
 
                 match res {
                     Ok(outcome) => {
@@ -430,7 +455,7 @@ impl ReclusterTableInterpreter {
         let claim_manager =
             (use_segment_claims && !tbl.is_temp()).then(CoordinationManager::instance);
         let mut claim_retries = 0;
-        let (parts, snapshot, claim_guard) = loop {
+        let (parts, snapshot, claim_guards) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
             if tbl.cluster_key_meta().is_none() {
                 return Err(ErrorCode::UnclusteredTable(format!(
@@ -460,14 +485,13 @@ impl ReclusterTableInterpreter {
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
             let Some(claim_manager) = &claim_manager else {
-                break (parts, snapshot, None);
+                break (parts, snapshot, Vec::new());
             };
 
-            let claim = claim_manager
-                .try_segment_claim(self.ctx.clone(), tbl.get_id(), segments)
-                .await?;
-            if claim.is_some() {
-                break (parts, snapshot, claim);
+            if let Some(claims) =
+                try_segment_claims(claim_manager, self.ctx.clone(), tbl.get_id(), segments).await?
+            {
+                break (parts, snapshot, claims);
             }
 
             metrics_inc_segment_claim_conflicts();
@@ -496,7 +520,9 @@ impl ReclusterTableInterpreter {
         physical_plan.adjust_plan_id(&mut 0);
         let mut build_res =
             build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
-        build_res.main_pipeline.add_lock_guard(claim_guard);
+        for claim_guard in claim_guards {
+            build_res.main_pipeline.add_lock_guard(Some(claim_guard));
+        }
         {
             let ctx = self.ctx.clone();
             let catalog = self.plan.catalog.clone();
@@ -711,4 +737,26 @@ impl ReclusterTableInterpreter {
         }
         Ok(())
     }
+}
+
+/// Claims `segments` in claims of at most `MAX_SEGMENT_LOCATIONS_PER_CLAIM` locations each:
+/// `None` when another query holds one of them, after releasing the claims taken.
+async fn try_segment_claims(
+    claim_manager: &CoordinationManager,
+    ctx: Arc<QueryContext>,
+    table_id: u64,
+    segments: Vec<String>,
+) -> Result<Option<Vec<Arc<LockGuard>>>> {
+    let mut claims = Vec::with_capacity(segments.len().div_ceil(MAX_SEGMENT_LOCATIONS_PER_CLAIM));
+    for chunk in segments.chunks(MAX_SEGMENT_LOCATIONS_PER_CLAIM) {
+        match claim_manager
+            .try_segment_claim(ctx.clone(), table_id, chunk.to_vec())
+            .await?
+        {
+            Some(claim) => claims.push(claim),
+            // Dropping the claims taken releases them.
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(claims))
 }

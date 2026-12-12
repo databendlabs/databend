@@ -22,6 +22,7 @@ use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::Expr;
 use crate::ast::Identifier;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
@@ -35,6 +36,7 @@ pub enum TableIndexType {
     Ngram,
     Vector,
     Spatial,
+    Bloom,
 }
 
 impl Display for TableIndexType {
@@ -51,6 +53,9 @@ impl Display for TableIndexType {
             }
             TableIndexType::Spatial => {
                 write!(f, "SPATIAL")
+            }
+            TableIndexType::Bloom => {
+                write!(f, "BLOOM")
             }
         }
     }
@@ -145,6 +150,8 @@ pub struct RefreshTableIndexStmt {
     pub catalog: Option<Identifier>,
     pub database: Option<Identifier>,
     pub table: Identifier,
+    /// Refresh only the blocks whose statistics do not exclude the predicate.
+    pub selection: Option<Box<Expr>>,
     pub limit: Option<u64>,
 }
 
@@ -160,6 +167,9 @@ impl Display for RefreshTableIndexStmt {
                 .chain(&self.database)
                 .chain(Some(&self.table)),
         )?;
+        if let Some(selection) = &self.selection {
+            write!(f, " WHERE {selection}")?;
+        }
         if let Some(limit) = self.limit {
             write!(f, " LIMIT {limit}")?;
         }

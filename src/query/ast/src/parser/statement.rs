@@ -1996,15 +1996,25 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_table_index = map(
         rule! {
-            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
+            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ #literal_u64 )?
         },
-        |(_, index_type, _, index_name, _, (catalog, database, table), opt_limit)| {
+        |(
+            _,
+            index_type,
+            _,
+            index_name,
+            _,
+            (catalog, database, table),
+            opt_selection,
+            opt_limit,
+        )| {
             Statement::RefreshTableIndex(RefreshTableIndexStmt {
                 index_name,
                 index_type,
                 catalog,
                 database,
                 table,
+                selection: opt_selection.map(|(_, selection)| Box::new(selection)),
                 limit: opt_limit.map(|(_, limit)| limit),
             })
         },
@@ -3323,7 +3333,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ABORT | ROLLBACK => rule!(#abort).parse(i),
         TRUNCATE => rule!(#truncate_table : "`TRUNCATE TABLE [<database>.]<table>`"
             ).parse(i),
-        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
+        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] [WHERE <expr>] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
             ).parse(i),
         VACUUM => rule!(
             #vacuum_all : "`VACUUM ALL`"
@@ -3348,7 +3358,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
             | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
-            | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
+            | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [WHERE <expr>] [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"
@@ -5737,11 +5747,13 @@ fn recluster_clause(i: Input) -> IResult<(bool, Option<Expr>)> {
 
 pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
     alt((
-        map(rule! { COMPACT ~ SEGMENT? }, |(_, opt_segment)| {
-            OptimizeTableAction::Compact {
+        map(
+            rule! { COMPACT ~ SEGMENT? ~ ( WHERE ~ ^#expr )? },
+            |(_, opt_segment, selection)| OptimizeTableAction::Compact {
                 target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
-            }
-        }),
+                selection: selection.map(|(_, expr)| Box::new(expr)),
+            },
+        ),
         map(recluster_clause, |(is_final, selection)| {
             OptimizeTableAction::Recluster {
                 is_final,
@@ -7241,6 +7253,7 @@ fn index_type(i: Input) -> IResult<TableIndexType> {
         value(TableIndexType::Ngram, rule! { NGRAM }),
         value(TableIndexType::Vector, rule! { VECTOR }),
         value(TableIndexType::Spatial, rule! { SPATIAL }),
+        value(TableIndexType::Bloom, rule! { BLOOM }),
     ))
     .parse(i)
 }

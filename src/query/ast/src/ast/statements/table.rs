@@ -986,6 +986,7 @@ pub enum CompactTarget {
 pub enum OptimizeTableAction {
     Compact {
         target: CompactTarget,
+        selection: Option<Box<Expr>>,
     },
     Recluster {
         is_final: bool,
@@ -996,10 +997,16 @@ pub enum OptimizeTableAction {
 impl Display for OptimizeTableAction {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            OptimizeTableAction::Compact { target } => match target {
-                CompactTarget::Block => write!(f, "COMPACT"),
-                CompactTarget::Segment => write!(f, "COMPACT SEGMENT"),
-            },
+            OptimizeTableAction::Compact { target, selection } => {
+                match target {
+                    CompactTarget::Block => write!(f, "COMPACT")?,
+                    CompactTarget::Segment => write!(f, "COMPACT SEGMENT")?,
+                }
+                if let Some(selection) = selection {
+                    write!(f, " WHERE {selection}")?;
+                }
+                Ok(())
+            }
             OptimizeTableAction::Recluster {
                 is_final,
                 selection,

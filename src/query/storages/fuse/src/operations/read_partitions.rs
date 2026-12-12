@@ -107,6 +107,7 @@ use crate::pruning::SegmentLocation;
 use crate::pruning::SegmentPruner;
 use crate::pruning::VectorIndexPruner;
 use crate::pruning::table_sample;
+use crate::pruning_pipeline::AsyncBlockIndexPruneTransform;
 use crate::pruning_pipeline::AsyncBlockPruneTransform;
 use crate::pruning_pipeline::ColumnOrientedBlockPruneSink;
 use crate::pruning_pipeline::ExtractSegmentTransform;
@@ -115,6 +116,7 @@ use crate::pruning_pipeline::LazySegmentReceiverSource;
 use crate::pruning_pipeline::PrunedColumnOrientedSegmentMeta;
 use crate::pruning_pipeline::PrunedCompactSegmentMeta;
 use crate::pruning_pipeline::PrunedSegmentMeta;
+use crate::pruning_pipeline::RangeAndGranulePruneTransform;
 use crate::pruning_pipeline::RuntimeFilterPruneContext;
 use crate::pruning_pipeline::RuntimeTopNSegmentReorder;
 use crate::pruning_pipeline::SampleBlockMetasTransform;
@@ -828,13 +830,30 @@ impl FuseTable {
         }
         let block_pruner = Arc::new(BlockPruner::create(pruner.pruning_ctx.clone())?);
         let runtime_filter_prune_context_for_block = runtime_filter_prune_context.clone();
-        if pruner.pruning_ctx.bloom_pruner.is_some()
-            || pruner.pruning_ctx.inverted_index_pruner.is_some()
-            || pruner.pruning_ctx.spatial_index_pruner.is_some()
-            || pruner.pruning_ctx.virtual_column_pruner.is_some()
-            || runtime_filter_prune_context_for_block.is_some()
-        {
-            // async pruning with bloom index or inverted index.
+        let has_granule_pruner = pruner.pruning_ctx.has_granule_pruner();
+        let has_async_block_pruner = pruner.pruning_ctx.has_async_block_pruner();
+        if has_granule_pruner {
+            // Runtime-filter readiness is awaited asynchronously, then range,
+            // runtime-statistics, and granule pruning run synchronously on the
+            // pipeline executor thread.
+            prune_pipeline.add_transform(|input, output| {
+                RangeAndGranulePruneTransform::create(
+                    input,
+                    output,
+                    block_pruner.clone(),
+                    runtime_filter_prune_context_for_block.clone(),
+                    has_async_block_pruner,
+                )
+            })?;
+
+            if has_async_block_pruner {
+                prune_pipeline.add_transform(|input, output| {
+                    AsyncBlockIndexPruneTransform::create(input, output, block_pruner.clone())
+                })?;
+            }
+        } else if has_async_block_pruner || runtime_filter_prune_context_for_block.is_some() {
+            // Async pruning with ordinary bloom, inverted, spatial, or virtual indexes, or with
+            // runtime filters whose readiness is awaited.
             prune_pipeline.add_transform(|input, output| {
                 AsyncBlockPruneTransform::create(
                     input,
@@ -844,7 +863,6 @@ impl FuseTable {
                 )
             })?;
         } else {
-            // sync pruning without a bloom index and inverted index.
             prune_pipeline.add_transform(|input, output| {
                 SyncBlockPruneTransform::create(input, output, block_pruner.clone())
             })?;
@@ -1175,16 +1193,31 @@ impl FuseTable {
         let spatial_index_columns =
             Self::create_spatial_index_columns(&self.table_info.meta.indexes);
 
-        let pruner = FusePruner::create(
+        // For linear-clustered tables with a sparse granule index, hand the cluster key + linear
+        // cluster-key exprs to the pruner so it can narrow byte-range reads to matching granules.
+        // Other tables pass empty keys, leaving the sparse-page pruner inactive.
+        let (cluster_key_meta, cluster_keys) = if self.sparse_granule_index_enabled() {
+            (
+                self.cluster_key_meta(),
+                self.linear_cluster_keys(ctx.clone()),
+            )
+        } else {
+            (None, vec![])
+        };
+
+        let pruner = FusePruner::create_with_pages(
             &ctx,
             file_owner,
             dal,
             table_schema,
             &push_downs,
             self.partition_pruning_info(ctx.clone()),
+            cluster_key_meta,
+            cluster_keys,
             self.bloom_index_cols(),
             ngram_args,
             spatial_index_columns,
+            self.table_info.meta.indexes.clone(),
             bloom_index_builder,
         )?;
         Ok(pruner)
@@ -1686,6 +1719,7 @@ impl FuseTable {
             location,
             meta.bloom_filter_index_location.clone(),
             meta.bloom_filter_index_size,
+            meta.granule_index.clone(),
             rows_count,
             columns_meta,
             Some(columns_stats),
@@ -1746,6 +1780,7 @@ impl FuseTable {
             location,
             meta.bloom_filter_index_location.clone(),
             meta.bloom_filter_index_size,
+            meta.granule_index.clone(),
             rows_count,
             columns_meta,
             Some(columns_stat),

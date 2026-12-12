@@ -1,0 +1,158 @@
+# The default pass prunes lazily in the pipeline; this pass prunes eagerly in read_partitions.
+# run-with-settings: enable_distributed_pruning=0, enable_prune_pipeline=0
+# A filter that is the index match and other predicates: the scan outputs only the rows
+# the index matched, and the other predicates are evaluated on them.
+
+statement ok
+CREATE OR REPLACE TABLE fts_residual (
+    id INT NOT NULL,
+    start_time TIMESTAMP NULL,
+    body STRING NOT NULL,
+    INVERTED INDEX idx(body) tokenizer = 'english'
+) STORAGE_FORMAT = 'parquet'
+
+# Two blocks of 100 rows, one row a minute. Every tenth row matches 'amber'; the rows
+# 20, 70, 120 and 170 have no start_time.
+statement ok
+INSERT INTO fts_residual SELECT
+    number::INT,
+    if(number % 50 = 20, NULL, date_add(MINUTE, number::INT, '2026-11-21 00:00:00'::TIMESTAMP)),
+    if(number % 10 = 0, 'amber slate', 'slate')
+FROM numbers(100)
+
+statement ok
+INSERT INTO fts_residual SELECT
+    number::INT + 100,
+    if((number + 100) % 50 = 20, NULL, date_add(MINUTE, number::INT + 100, '2026-11-21 00:00:00'::TIMESTAMP)),
+    if(number % 10 = 0, 'amber slate', 'slate')
+FROM numbers(100)
+
+statement ok
+SET enable_query_result_cache = 0
+
+statement ok
+SET enable_prune_cache = 0
+
+query I
+SELECT count(*) FROM fts_residual WHERE match(body, 'amber')
+----
+20
+
+query I
+SELECT id FROM fts_residual
+WHERE start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND match(body, 'amber')
+ORDER BY id
+----
+30
+40
+50
+60
+80
+90
+100
+110
+130
+140
+
+query I
+SELECT count(*) FROM fts_residual
+WHERE start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND query('body:amber')
+----
+10
+
+# The scores are those of the matched rows the other predicates keep.
+query I
+SELECT count(*) FROM fts_residual
+WHERE match(body, 'amber') AND start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND score() > 0
+----
+10
+
+query I
+SELECT id FROM fts_residual WHERE match(body, 'amber') AND start_time IS NULL ORDER BY id
+----
+20
+70
+120
+170
+
+# A row the index did not match can pass these filters, so the scan outputs every row.
+query I
+SELECT id FROM fts_residual
+WHERE (match(body, 'amber') OR id = 31) AND start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 01:00:00'
+ORDER BY id
+----
+30
+31
+40
+50
+
+query I
+SELECT id FROM fts_residual WHERE NOT match(body, 'amber') AND id < 5 ORDER BY id
+----
+1
+2
+3
+4
+
+# The scan outputs the 20 matched rows of the 200, and the filter above it keeps 10.
+query T
+EXPLAIN ANALYZE PARTIAL SELECT count(*) FROM fts_residual
+WHERE start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND match(body, 'amber')
+----
+Filter
+├── filters: [is_true(fts_residual.start_time (#1) >= '2026-11-21 00:30:00.000000'), is_true(fts_residual.start_time (#1) < '2026-11-21 02:30:00.000000'), fts_residual._search_matched (#3)]
+├── estimated rows: 59.10
+├── output rows: 10
+└── TableScan
+    ├── table: default.default.fts_residual
+    ├── estimated rows: 200.00
+    └── output rows: 20
+
+# The scan outputs every row when a row the index did not match can pass the filter.
+query T
+EXPLAIN ANALYZE PARTIAL SELECT count(*) FROM fts_residual
+WHERE (match(body, 'amber') OR id = 31) AND start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00'
+----
+Filter
+├── filters: [fts_residual._search_matched (#3) or fts_residual.id (#0) = 31, is_true(fts_residual.start_time (#1) >= '2026-11-21 00:30:00.000000'), is_true(fts_residual.start_time (#1) < '2026-11-21 02:30:00.000000')]
+├── estimated rows: 59.39
+├── output rows: 11
+└── TableScan
+    ├── table: default.default.fts_residual
+    ├── estimated rows: 200.00
+    └── output rows: 200
+
+# The same without prewhere.
+statement ok
+SET optimizer_skip_list = 'PushDownPrewhere'
+
+query I
+SELECT count(*) FROM fts_residual
+WHERE start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND match(body, 'amber')
+----
+10
+
+query T
+EXPLAIN ANALYZE PARTIAL SELECT count(*) FROM fts_residual
+WHERE start_time >= '2026-11-21 00:30:00' AND start_time < '2026-11-21 02:30:00' AND match(body, 'amber')
+----
+Filter
+├── filters: [is_true(fts_residual.start_time (#1) >= '2026-11-21 00:30:00.000000'), is_true(fts_residual.start_time (#1) < '2026-11-21 02:30:00.000000'), fts_residual._search_matched (#3)]
+├── estimated rows: 59.10
+├── output rows: 10
+└── TableScan
+    ├── table: default.default.fts_residual
+    ├── estimated rows: 200.00
+    └── output rows: 20
+
+statement ok
+UNSET optimizer_skip_list
+
+statement ok
+UNSET enable_prune_cache
+
+statement ok
+UNSET enable_query_result_cache
+
+statement ok
+DROP TABLE fts_residual

@@ -1,0 +1,302 @@
+# Recluster MergeBlocks through the key-only lineage merge and parallel gather. The rows,
+# including those of columns added later with defaults, must survive unchanged, and the
+# output blocks must be ordered.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0056_lineage
+
+statement ok
+CREATE DATABASE db_09_0056_lineage
+
+statement ok
+USE db_09_0056_lineage
+
+statement ok
+set max_threads = 4
+
+statement ok
+set enable_recluster_lineage_gather = 1
+
+statement ok
+CREATE TABLE t(k int not null, payload string not null) CLUSTER BY(k) row_per_block=1000
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 0) % 1000, concat('a', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 1) % 1000, concat('b', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 2) % 1000, concat('c', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 3) % 1000, concat('d', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 4) % 1000, concat('e', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 5) % 1000, concat('f', to_string(number)) FROM numbers(1000)
+
+query IIII
+SELECT count(), sum(k), sum(length(payload)), count(DISTINCT (k, payload)) FROM t
+----
+6000 2997000 23340 6000
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), sum(length(payload)), count(DISTINCT (k, payload)) FROM t
+----
+6000 2997000 23340 6000
+
+query II
+SELECT k, count() FROM t WHERE k IN (0, 499, 999) GROUP BY k ORDER BY k
+----
+0 6
+499 6
+999 6
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','t')
+----
+1
+
+# A computed cluster key adds an extra key column; a later column reads as a default.
+statement ok
+ALTER TABLE t ADD COLUMN extra string DEFAULT 'default-value'
+
+statement ok
+ALTER TABLE t CLUSTER BY(-k)
+
+statement ok
+INSERT INTO t(k, payload) SELECT number, concat('g', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), count(DISTINCT (k, payload)), count_if(extra = 'default-value') FROM t
+----
+7000 3496500 7000 7000
+
+# Two new overlapping blocks merge under the computed key, with its extra key column.
+statement ok
+INSERT INTO t(k, payload) SELECT number, concat('h', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t(k, payload) SELECT 999 - number, concat('i', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), count(DISTINCT (k, payload)), count_if(extra = 'default-value') FROM t
+----
+9000 4495500 9000 9000
+
+# Wide rows of many types in pages of few rows, from fully overlapping inputs: large string
+# chunks are read in windows, nested fields are decoded page by page or whole, and every row
+# must survive unchanged.
+statement ok
+CREATE TABLE w(
+    k int not null,
+    s string not null,
+    v variant null,
+    a array(int null) null,
+    m map(string, int) null,
+    hm map(string, string) null,
+    tup tuple(int, string) null,
+    n int null,
+    d string not null
+) CLUSTER BY(k) row_per_block=4000 data_page_rows=97
+
+statement ok
+INSERT INTO w SELECT (number * 7919) % 4000, concat(sha2(to_string(number * 12 + 0), 512), sha2(to_string(number * 12 + 1), 512), sha2(to_string(number * 12 + 2), 512), sha2(to_string(number * 12 + 3), 512), sha2(to_string(number * 12 + 4), 512), sha2(to_string(number * 12 + 5), 512), sha2(to_string(number * 12 + 6), 512), sha2(to_string(number * 12 + 7), 512), sha2(to_string(number * 12 + 8), 512), sha2(to_string(number * 12 + 9), 512), sha2(to_string(number * 12 + 10), 512), sha2(to_string(number * 12 + 11), 512)), parse_json(concat('{"id":', to_string(number), ',"tag":"', md5(to_string(number)), '"}')), if(number % 5 = 0, NULL, [number::int, NULL, (number % 3)::int]), if(number % 4 = 0, NULL, map(['k', concat('k', to_string(number % 3))], [number::int, 1])), map([md5(to_string(number))], [md5(to_string(number * 3))]), if(number % 6 = 0, NULL, (number::int, to_string(number))), if(number % 3 = 0, NULL, number::int), concat('d', to_string(number % 4)) FROM numbers(4000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 1) % 4000, concat(sha2(to_string(number * 12 + 0), 512), sha2(to_string(number * 12 + 1), 512), sha2(to_string(number * 12 + 2), 512), sha2(to_string(number * 12 + 3), 512), sha2(to_string(number * 12 + 4), 512), sha2(to_string(number * 12 + 5), 512), sha2(to_string(number * 12 + 6), 512), sha2(to_string(number * 12 + 7), 512), sha2(to_string(number * 12 + 8), 512), sha2(to_string(number * 12 + 9), 512), sha2(to_string(number * 12 + 10), 512), sha2(to_string(number * 12 + 11), 512)), parse_json(concat('{"id":', to_string(number), ',"tag":"', md5(to_string(number)), '"}')), if(number % 5 = 1, NULL, [number::int, NULL]), if(number % 4 = 1, NULL, map(['k'], [number::int])), map([md5(to_string(number + 1))], [md5(to_string(number * 5))]), if(number % 6 = 1, NULL, (number::int, md5(to_string(number)))), if(number % 3 = 1, NULL, number::int), concat('d', to_string(number % 3)) FROM numbers(4000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 2) % 4000, concat(sha2(to_string(number * 12 + 0), 512), sha2(to_string(number * 12 + 1), 512), sha2(to_string(number * 12 + 2), 512), sha2(to_string(number * 12 + 3), 512), sha2(to_string(number * 12 + 4), 512), sha2(to_string(number * 12 + 5), 512), sha2(to_string(number * 12 + 6), 512), sha2(to_string(number * 12 + 7), 512), sha2(to_string(number * 12 + 8), 512), sha2(to_string(number * 12 + 9), 512), sha2(to_string(number * 12 + 10), 512), sha2(to_string(number * 12 + 11), 512)), NULL, [], map([], []), map([md5(to_string(number + 2))], [md5(to_string(number * 7))]), (number::int, ''), NULL, 'd' FROM numbers(4000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 3) % 4000, md5(to_string(number)), parse_json(to_string(number)), [number::int], map(['x', 'y'], [1, 2]), NULL, NULL, number::int, concat('d', to_string(number % 2)) FROM numbers(4000)
+
+query IIII
+SELECT count(), sum(k), sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))), count(DISTINCT s) FROM w
+----
+16000 31992000 34571034463714 8000
+
+# Two workers keep three of the four outputs in flight.
+statement ok
+set max_threads = 2
+
+statement ok
+ALTER TABLE w RECLUSTER FINAL
+
+statement ok
+set max_threads = 4
+
+query IIII
+SELECT count(), sum(k), sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))), count(DISTINCT s) FROM w
+----
+16000 31992000 34571034463714 8000
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','w')
+----
+1
+
+# Without dictionaries, the map pages do not tell their rows: each map field of a run is
+# decoded at once, and the array pages are counted by the rows they decode.
+statement ok
+CREATE TABLE w2(
+    k int not null,
+    s string not null,
+    v variant null,
+    a array(int null) null,
+    m map(string, int) null,
+    hm map(string, string) null,
+    tup tuple(int, string) null,
+    n int null,
+    d string not null
+) CLUSTER BY(k) row_per_block=4000 data_page_rows=97 enable_parquet_dictionary=false
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 4 = 0
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 4 = 1
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 4 = 2
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 4 = 3
+
+statement ok
+ALTER TABLE w2 RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))), count(DISTINCT s) FROM w2
+----
+16000 31992000 34571034463714 8000
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','w2')
+----
+1
+
+# Change tracking falls back to the ordinary merge and keeps the origin identities.
+statement ok
+CREATE TABLE tracked(k int, payload string) CLUSTER BY(k) row_per_block=100 change_tracking=true
+
+statement ok
+INSERT INTO tracked VALUES (3, 'c'), (1, 'a')
+
+statement ok
+INSERT INTO tracked VALUES (4, 'd'), (2, 'b')
+
+statement ok
+ALTER TABLE tracked RECLUSTER FINAL
+
+query III
+SELECT count(), count(DISTINCT (_origin_block_id, _origin_block_row_num)), count(_origin_version) FROM tracked
+----
+4 4 4
+
+# Inverted indexes are merged from the source blocks while the output blocks are written:
+# interleaved sources, outputs spanning many sources, a text and a JSON index.
+statement ok
+CREATE TABLE indexed(k int, content string, attrs variant, inverted index text_idx(content), inverted index attrs_idx(attrs)) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO indexed SELECT number*4, concat('word',to_string(number*4),' common phrase'), parse_json(concat('{"id":', to_string(number*4), ',"kind":"a"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+1, concat('word',to_string(number*4+1),' common phrase'), parse_json(concat('{"id":', to_string(number*4+1), ',"kind":"b"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+2, concat('word',to_string(number*4+2),' common phrase'), parse_json(concat('{"id":', to_string(number*4+2), ',"kind":"c"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+3, concat('word',to_string(number*4+3),' common phrase'), parse_json(concat('{"id":', to_string(number*4+3), ',"kind":"d"}')) FROM numbers(6000)
+
+statement ok
+ALTER TABLE indexed RECLUSTER FINAL
+
+query III
+SELECT count(), count(DISTINCT k), sum(k) FROM indexed WHERE match(content,'common')
+----
+24000 24000 287988000
+
+query I
+SELECT k FROM indexed WHERE match(content,'word12345')
+----
+12345
+
+query I
+SELECT count() FROM indexed WHERE match(content,'"common phrase"')
+----
+24000
+
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.kind:b')
+----
+6000 71994000
+
+query I
+SELECT k FROM indexed WHERE query('attrs.id:12345')
+----
+12345
+
+# Range queries read the fast fields, which are merged by row.
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.id:[100 TO 199]')
+----
+100 14950
+
+# Every output block is sorted by the cluster key. The table depth is not checked: FINAL
+# stops once no window has blocks to merge within a level group, and in a cluster the
+# blocks it leaves at level 0 can still overlap those of higher levels.
+query I
+SELECT count_if(previous_k > k) FROM (SELECT k, lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM indexed)
+----
+0
+
+# Sources missing a newly added index rebuild that index and merge the other.
+statement ok
+CREATE TABLE partial(k int, content string, other string, inverted index existing_idx(content)) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO partial VALUES (3,'alpha','delta'),(1,'alpha','gamma')
+
+statement ok
+INSERT INTO partial VALUES (4,'beta','delta'),(2,'beta','gamma')
+
+statement ok
+CREATE INVERTED INDEX late_idx ON partial(other)
+
+statement ok
+ALTER TABLE partial RECLUSTER FINAL
+
+query I
+SELECT count() FROM partial WHERE match(content,'alpha')
+----
+2
+
+query I
+SELECT count() FROM partial WHERE match(other,'gamma')
+----
+2
+
+statement ok
+unset enable_recluster_lineage_gather
+
+statement ok
+unset max_threads
+
+statement ok
+DROP DATABASE db_09_0056_lineage

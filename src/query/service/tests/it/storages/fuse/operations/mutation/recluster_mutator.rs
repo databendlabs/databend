@@ -547,6 +547,47 @@ async fn materialize_segments_by_level_and_size(
     Ok((block_num, parts))
 }
 
+async fn materialize_terminal_blocks(
+    row_count: u64,
+    block_size: u64,
+    file_size: u64,
+    block_count: usize,
+    thresholds: BlockThresholds,
+) -> anyhow::Result<ReclusterParts> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(1000)?;
+
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let cluster_key_id = 0;
+    let segment_locations = gen_recluster_segments_by_level(
+        &data_accessor,
+        &location_generator,
+        &[(32, block_count)],
+        row_count,
+        block_size,
+        file_size,
+        thresholds,
+        cluster_key_id,
+    )
+    .await?;
+
+    let ctx: Arc<dyn TableContext> = ctx;
+    let (_, _, parts) = materialize_segment_locations_with_mode(
+        ctx,
+        data_accessor,
+        segment_locations,
+        thresholds,
+        cluster_key_id,
+        1,
+        1000,
+        ReclusterMode::Aggressive,
+    )
+    .await?;
+    Ok(parts)
+}
+
 async fn materialize_segment_locations_with_mode(
     ctx: Arc<dyn TableContext>,
     data_accessor: opendal::Operator,
@@ -896,6 +937,268 @@ async fn test_removed_segments_match_selected_blocks() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_repacks_untouched_segments() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    ctx.get_settings().set_recluster_block_size(1000)?;
+    ctx.get_settings().set_setting(
+        "enable_recluster_compact_window_segments".into(),
+        "1".into(),
+    )?;
+
+    let data_accessor = ctx.get_application_level_data_operator()?.operator();
+    let location_generator = TableMetaLocationGenerator::new("_prefix".to_owned());
+    let cluster_key_id = 0;
+    let ranges = [
+        vec![(1, 10), (2, 9), (12, 13)],
+        vec![(20, 21), (22, 23)],
+        vec![(30, 31), (32, 33)],
+    ];
+
+    // (block_per_segment, removed segments, retained blocks). The task rewrites the
+    // two overlapping blocks of segment 0. 7 blocks fit in 1 segment of 10 blocks,
+    // so the untouched segments 1 and 2 are repacked too; with 3 blocks per segment
+    // they need 3 segments, so only the touched segment is removed.
+    for (block_per_segment, removed, retained) in [(10, vec![2, 1, 0], 5), (3, vec![0], 1)] {
+        let thresholds = BlockThresholds::new(1000, 100, 100, block_per_segment);
+        let segment_locations = gen_recluster_segments_by_ranges(
+            &data_accessor,
+            &location_generator,
+            &ranges,
+            1000,
+            100,
+            100,
+            thresholds,
+            cluster_key_id,
+        )
+        .await?;
+
+        let ctx: Arc<dyn TableContext> = ctx.clone();
+        let (_, block_num, parts) = materialize_segment_locations_with_mode(
+            ctx,
+            data_accessor.clone(),
+            segment_locations,
+            thresholds,
+            cluster_key_id,
+            1,
+            1000,
+            ReclusterMode::Aggressive,
+        )
+        .await?;
+
+        assert_eq!(block_num, 2, "block_per_segment={block_per_segment}");
+        assert_eq!(task_part_counts(&parts), vec![2]);
+        assert_eq!(
+            parts.removed_segment_indexes, removed,
+            "block_per_segment={block_per_segment}"
+        );
+        assert_eq!(
+            parts.remained_blocks.len(),
+            retained,
+            "block_per_segment={block_per_segment}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Makes the default table, clustered by `a`, of `segments` segments of one block of two
+/// rows each, then sets `block_per_segment` to 100: the blocks fit in a few segments.
+async fn create_underfull_segments(fixture: &TestFixture, segments: usize) -> anyhow::Result<()> {
+    fixture.create_default_database().await?;
+    // Each segment stays as written.
+    fixture
+        .default_session()
+        .get_settings()
+        .set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    for sql in [
+        format!(
+            "create table {table}(a int) cluster by (a) row_per_block = 2 block_per_segment = 1 \
+             aggressive_recluster = 1"
+        ),
+        format!(
+            "insert into {table} select number from numbers({})",
+            segments * 2
+        ),
+        format!("alter table {table} set options(block_per_segment = 100)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+    let table = fixture.latest_default_table().await?;
+    let snapshot = FuseTable::try_from_table(table.as_ref())?
+        .read_table_snapshot()
+        .await?
+        .unwrap();
+    assert_eq!(snapshot.segments.len(), segments);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_repacks_every_window_of_the_range() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 300).await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+
+    // The blocks do not overlap and are full, so there is no rewrite task. Without the
+    // setting, one window is repacked as a repack-only candidate; with it, every window
+    // of the scan range is, beyond the segments of one claim.
+    for (setting, all_removed) in [("0", false), ("1", true)] {
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.get_settings().set_setting(
+            "enable_recluster_compact_window_segments".into(),
+            setting.into(),
+        )?;
+        let ctx: Arc<dyn TableContext> = ctx;
+        let (parts, _) = fuse_table
+            .do_recluster(
+                ctx,
+                None,
+                None,
+                ReclusterMode::Aggressive,
+                &mut ReclusterFinalCarry::default(),
+                &HashSet::new(),
+            )
+            .await?
+            .expect("the table has a snapshot");
+        assert!(parts.tasks.is_empty(), "setting={setting}");
+        let removed = parts.removed_segment_indexes.len();
+        assert_eq!(
+            removed == 300,
+            all_removed,
+            "setting={setting} removed={removed}"
+        );
+        assert!(
+            all_removed || removed <= 128,
+            "setting={setting} removed={removed}"
+        );
+        assert_eq!(parts.remained_blocks.len(), removed, "setting={setting}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_scans_when_carry_reaches_early_accept() -> anyhow::Result<()>
+{
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 96).await?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    // Blocks this small are compacted: the 32 blocks of each window make one task as
+    // deep as its blocks, an early accept once the task bytes reach 3/4 of the memory.
+    fixture
+        .execute_command(&format!(
+            "alter table {table} set options(row_per_block = 100000)"
+        ))
+        .await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let summary = fuse_table
+        .read_table_snapshot()
+        .await?
+        .unwrap()
+        .summary
+        .clone();
+    let window_bytes = summary.uncompressed_byte_size / summary.block_count * 32;
+
+    let round = |compact: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let ctx = fixture.new_query_ctx().await?;
+            let settings = ctx.get_settings();
+            // Two windows probed at once.
+            settings.set_max_threads(8)?;
+            settings.set_recluster_block_size(window_bytes)?;
+            settings.set_setting(
+                "enable_recluster_compact_window_segments".into(),
+                compact.into(),
+            )?;
+            anyhow::Ok(ctx as Arc<dyn TableContext>)
+        }
+    };
+    // The first round selects the task of one window and carries the other probed one,
+    // whose task is an early accept.
+    let mut carry = ReclusterFinalCarry::default();
+    let (parts, _) = fuse_table
+        .do_recluster(
+            round("0").await?,
+            None,
+            None,
+            ReclusterMode::Aggressive,
+            &mut carry,
+            &HashSet::new(),
+        )
+        .await?
+        .expect("the table has a snapshot");
+    assert_eq!(parts.tasks.len(), 1);
+    assert_eq!(parts.removed_segment_indexes.len(), 32);
+
+    // The carried task reaches the early accept target, so nothing is probed; the range
+    // is scanned all the same, and its other windows are repacked.
+    let (parts, _) = fuse_table
+        .do_recluster(
+            round("1").await?,
+            None,
+            None,
+            ReclusterMode::Aggressive,
+            &mut carry,
+            &HashSet::new(),
+        )
+        .await?
+        .expect("the table has a snapshot");
+    assert_eq!(parts.tasks.len(), 1);
+    assert_eq!(parts.removed_segment_indexes.len(), 96);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_compact_window_segments_final_claims_more_than_one_claim() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    create_underfull_segments(&fixture, 300).await?;
+    fixture.default_session().get_settings().set_setting(
+        "enable_recluster_compact_window_segments".to_string(),
+        "1".to_string(),
+    )?;
+    let table = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    // The first round repacks all 300 segments: three segment claims.
+    fixture
+        .execute_command(&format!("alter table {table} recluster final"))
+        .await?;
+
+    let blocks: Vec<DataBlock> = fixture
+        .execute_query(&format!(
+            "select count(*) = 600 and sum(a) = 179700 from {table}"
+        ))
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        blocks[0].get_by_offset(0).index(0),
+        Some(ScalarRef::Boolean(true))
+    );
+    let table = fixture.latest_default_table().await?;
+    let snapshot = FuseTable::try_from_table(table.as_ref())?
+        .read_table_snapshot()
+        .await?
+        .unwrap();
+    assert_eq!(snapshot.summary.block_count, 300);
+    assert_eq!(snapshot.segments.len(), 3);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
@@ -969,6 +1272,21 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
             ReclusterTaskKind::SortBlocks,
             1,
         )]),
+        // A range with min > max was written by an unsorted block: it is sorted again
+        // instead of failing the depth calculation of its window.
+        ("inverted_range", vec![Some(1)], 1000, 100, 4, vec![(
+            ReclusterTaskKind::SortBlocks,
+            1,
+        )]),
+        // Every inverted block of the window is found at once and packed into one task.
+        (
+            "inverted_ranges_with_ordered",
+            vec![Some(1), Some(1), Some(1), Some(1)],
+            1000,
+            100,
+            1,
+            vec![(ReclusterTaskKind::SortBlocks, 2)],
+        ),
         (
             "mixed_large",
             vec![Some(0), None, Some(0), None, Some(1), Some(1)],
@@ -999,13 +1317,22 @@ async fn test_recluster_task_kinds() -> anyhow::Result<()> {
         ("over_memory", vec![Some(0)], 1000, 1001, 4, vec![]),
     ] {
         let mut blocks = Vec::new();
-        for key_id in key_ids {
+        for (index, key_id) in key_ids.into_iter().enumerate() {
             let mut block = make_recluster_block(key_id.unwrap_or(0), 1, 100, 0, rows, bytes, 50);
             let meta = Arc::make_mut(&mut block);
             if key_id.is_none() {
                 meta.cluster_stats = None;
             } else if case == "wrong_arity" {
                 meta.cluster_stats = Some(ClusterStatistics::new(1, vec![], vec![], 0));
+            } else if case == "inverted_range"
+                || case == "inverted_ranges_with_ordered" && index < 2
+            {
+                meta.cluster_stats = Some(ClusterStatistics::new(
+                    1,
+                    vec![Scalar::from(100i32)],
+                    vec![Scalar::from(1i32)],
+                    0,
+                ));
             }
             meta.col_stats.insert(
                 0,
@@ -2780,6 +3107,28 @@ async fn test_repacks_max_level_without_rewrite() -> anyhow::Result<()> {
     assert!(parts.tasks.is_empty());
     assert_eq!(parts.remained_blocks.len(), 3);
     assert_eq!(parts.removed_segment_indexes.len(), 3);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_max_level_blocks_are_never_rewritten() -> anyhow::Result<()> {
+    // min_rows_per_block = 800, min_bytes_per_block = 80.
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+    // Terminal-level blocks stay excluded regardless of size. Narrow-table
+    // blocks (rows just below the minimum, bytes far below it) and tiny
+    // fragments both used to be reselected by size-based exceptions, and
+    // rewriting them produced blocks of the same shape, so RECLUSTER FINAL
+    // looped until timeout.
+    for (row_count, block_size, file_size) in [(780, 50, 50), (100, 10, 10)] {
+        let parts =
+            materialize_terminal_blocks(row_count, block_size, file_size, 3, thresholds).await?;
+        assert!(
+            parts.tasks.is_empty(),
+            "{row_count} rows, {block_size} bytes"
+        );
+        assert_eq!(parts.remained_blocks.len(), 3);
+    }
 
     Ok(())
 }

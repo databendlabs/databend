@@ -499,7 +499,26 @@ impl ReclusterStrategy for LinearReclusterStrategy {
         stats.cluster_key_id == properties.cluster_key_info.cluster_key_id()
             && stats.min().len() == properties.scalar_cluster_key_types.len()
             && stats.max().len() == properties.scalar_cluster_key_types.len()
+            && is_ordered_range(
+                stats.min(),
+                stats.max(),
+                &properties.scalar_cluster_key_types,
+            )
     }
+}
+
+/// Whether `min` does not sort after `max` in the order of the depth calculation.
+///
+/// A sorted block stores its first and last rows as its range, so a block whose range is
+/// inverted was written unsorted. Its statistics do not certify row order: the block is
+/// sorted again, with a range rebuilt from its column statistics, instead of failing the
+/// depth calculation of every window that holds it.
+fn is_ordered_range(min: &[Scalar], max: &[Scalar], key_types: &[DataType]) -> bool {
+    min == max
+        || matches!(
+            compare_scalars(&[min, max], key_types).as_deref(),
+            Ok([0, 1])
+        )
 }
 
 /// Select scalar segment windows with a sweep over segment min/max points.

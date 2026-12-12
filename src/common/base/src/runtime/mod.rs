@@ -50,6 +50,7 @@ pub use memory::GlobalStatBuffer;
 pub use memory::MemStat;
 pub use memory::MemStatBuffer;
 pub use memory::MemoryMeter;
+pub use memory::MemorySnapshot;
 pub use memory::OutOfLimit;
 pub use memory::ParentMemStat;
 pub use memory::is_alloc_error_panic;

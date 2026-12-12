@@ -99,12 +99,12 @@ async fn test_fts_top_k_pushdown_from_sql() -> anyhow::Result<()> {
                 "pipeline={pruning_pipeline}: {sql}"
             );
             if pruning_pipeline == 0 {
-                // The scan outputs only the matched rows when the filter is the match
-                // alone, and every row when another predicate still has to see them.
+                // The scan outputs only the matched rows: the match is the filter or
+                // one of its conjuncts, so the other rows fail it.
                 let only_index = source
                     .push_downs
                     .as_ref()
-                    .is_some_and(PushDownInfo::filter_only_use_index);
+                    .is_some_and(PushDownInfo::filter_requires_index_match);
                 assert!(!source.parts.partitions.is_empty(), "{sql}");
                 for part in &source.parts.partitions {
                     let part = FuseBlockPartInfo::from_part(part)?;

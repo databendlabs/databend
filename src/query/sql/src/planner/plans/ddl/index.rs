@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::TableIndexType;
+use databend_common_catalog::plan::Filters;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -104,6 +105,11 @@ pub struct RefreshTableIndexPlan {
     pub table: String,
     pub index_name: String,
     pub segment_locs: Option<Vec<Location>>,
+    /// The `WHERE` of the statement: only the blocks whose statistics do not exclude it are
+    /// refreshed.
+    pub selection: Option<Filters>,
+    /// The `LIMIT` of the statement: at most this many blocks are refreshed.
+    pub limit: Option<u64>,
 }
 
 impl RefreshTableIndexPlan {

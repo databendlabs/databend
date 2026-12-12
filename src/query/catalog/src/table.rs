@@ -396,12 +396,14 @@ pub trait Table: Sync + Send {
     }
 
     #[async_backtrace::framed]
+    /// `push_downs` restricts the compaction to the segments its filters do not prune.
     async fn compact_blocks(
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
+        push_downs: Option<PushDownInfo>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        let (_, _) = (ctx, limits);
+        let (_, _, _) = (ctx, limits, push_downs);
 
         Err(ErrorCode::Unimplemented(format!(
             "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",

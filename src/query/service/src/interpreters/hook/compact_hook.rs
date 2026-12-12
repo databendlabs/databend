@@ -177,6 +177,7 @@ async fn compact_table(
             table: compact_target.table.clone(),
             expected_table_id: Some(compact_target.table_id),
             limit: compaction_limits.clone(),
+            selection: None,
         });
         let s_expr = SExpr::create_leaf(Arc::new(compact_block));
         let compact_interpreter =

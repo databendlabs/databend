@@ -22,6 +22,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::ClusterLevelLogStats;
 use databend_common_catalog::plan::RetainedBlockMeta;
@@ -240,7 +241,8 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
             event = "mutation.aggregated",
             operation = self.write_segment_ctx.kind.to_string().to_ascii_lowercase().as_str(),
             table_id = self.table_id,
-            entry_count = self.processed_log_entries;
+            entry_count = self.processed_log_entries,
+            memory_mib = MemorySnapshot::current().to_string();
             "Mutation logs aggregated"
         );
         self.generate_append_segments().await?;
@@ -259,7 +261,8 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
                 event = "mutation.output_written",
                 operation,
                 table_id = self.table_id,
-                output_levels :serde = self.output_level_stats.values().collect::<Vec<_>>();
+                output_levels :serde = self.output_level_stats.values().collect::<Vec<_>>(),
+                memory_mib = MemorySnapshot::current().to_string();
                 "Mutation output written"
             );
         }

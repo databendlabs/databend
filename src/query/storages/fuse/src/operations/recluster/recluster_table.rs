@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::PushDownInfo;
@@ -47,10 +48,12 @@ use crate::SegmentLocation;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
 use crate::operations::recluster::CandidateScore;
+use crate::operations::recluster::ReclusterCandidateKind;
 use crate::operations::recluster::ReclusterCandidateWindow;
 use crate::operations::recluster::ReclusterFinalCarry;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterMutator;
+use crate::operations::recluster::ReclusterSelectionStats;
 use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
 use crate::operations::recluster::VECTOR_LEVEL_NEW;
@@ -172,7 +175,7 @@ fn select_batched_task_candidates(
                 .copied()
                 .chain(indices.iter().map(|&idx| &window.tasks[idx]))
                 .filter(|task| !task.is_repack_only())
-                .map(|task| (task.score.selected_total_bytes, task.kind)),
+                .map(|task| (task.score.selected_total_bytes, task.task_kind)),
         );
         if placement.is_none() {
             continue;
@@ -379,7 +382,7 @@ impl FuseTable {
                 .filter(|window| {
                     let within_budget = mutator.task_budget.is_none_or(|budget| {
                         budget.assign(window.tasks.iter().filter(|task| !task.is_repack_only())
-                            .map(|task| (task.score.selected_total_bytes, task.kind))).is_some()
+                            .map(|task| (task.score.selected_total_bytes, task.task_kind))).is_some()
                     });
                     let valid = within_budget
                         && window.segments.iter().all(|(location, _)| {
@@ -419,13 +422,15 @@ impl FuseTable {
             );
 
             // Step 2: scan this fixed range, excluding still-carried windows.
-            // Carried tasks count toward early accept before new probing.
+            // Carried tasks count toward early accept before new probing. When they already
+            // reach it, the range is still scanned to repack its windows, without probing.
             let mut early_accept_count = valid_carry
                 .iter()
                 .flat_map(|window| window.tasks.iter())
                 .filter(|task| mutator.passes_early_accept(task))
                 .count();
-            let scan_locations = if scan_start < scan_end && early_accept_count < mutator.max_tasks
+            let scan_locations = if scan_start < scan_end
+                && (early_accept_count < mutator.max_tasks || mutator.compacts_window_segments())
             {
                 let scan_range = &snapshot.segments[scan_start..scan_end];
                 let carry_locations = (!valid_carry.is_empty()).then(|| {
@@ -458,6 +463,8 @@ impl FuseTable {
                 Vec::new()
             };
             let mut pending_windows = valid_carry;
+            // Windows not probed this round that are repacked as a whole.
+            let mut compaction_windows = Vec::new();
             // Tracks whether LIMIT has consumed a non-pruned scan range.
             let mut scan_had_compact_segments = false;
 
@@ -580,6 +587,13 @@ impl FuseTable {
                             pending_windows.push(window);
                         }
                     }
+                    // The windows left unprobed are repacked if their blocks fit in fewer
+                    // segments; their tasks are found by a later round.
+                    if mutator.compacts_window_segments() {
+                        for segments in segment_windows {
+                            compaction_windows.extend(mutator.compaction_window(segments)?);
+                        }
+                    }
                     debug!(
                         event = "recluster.probed",
                         table_id = self.get_id(),
@@ -593,13 +607,26 @@ impl FuseTable {
                 }
             }
 
-            let (_, parts) = if pending_windows.is_empty() {
+            let (_, parts) = if pending_windows.is_empty() && compaction_windows.is_empty() {
                 (0, ReclusterParts::default())
             } else {
                 // Step 3: choose task candidates. Reaching the early-accept
                 // probe target prioritizes deep candidates, but does not reserve shared
                 // execution slots. Placement below checks the full shared resources.
                 let prioritize_early_accept = early_accept_count >= mutator.max_tasks;
+                let mut depth_candidates = 0usize;
+                let mut repack_candidates = 0usize;
+                let mut selection_stats = ReclusterSelectionStats::default();
+                for window in &pending_windows {
+                    selection_stats += window.selection_stats;
+                    for task in &window.tasks {
+                        match task.kind {
+                            ReclusterCandidateKind::Depth => depth_candidates += 1,
+                            ReclusterCandidateKind::Repack => repack_candidates += 1,
+                        }
+                    }
+                }
+
                 let mut sorted_tasks = Vec::new();
                 for (window_idx, window) in pending_windows.iter().enumerate() {
                     for (task_idx, task) in window.tasks.iter().enumerate() {
@@ -621,12 +648,58 @@ impl FuseTable {
                         select_task_candidates(&pending_windows, &sorted_tasks, mutator.max_tasks)
                     }
                 };
+                let mut selected_count = 0;
+                let mut selected_blocks = 0;
+                for (window_idx, indices) in selected_task_indices.iter().enumerate() {
+                    selected_count += indices.len();
+                    for &task_idx in indices {
+                        selected_blocks +=
+                            pending_windows[window_idx].tasks[task_idx].selected_block_count();
+                    }
+                }
+                // Every window flagged to be repacked is, whether a task of it is selected
+                // or not: the segment claims of a round are split to cover them all.
+                let compacted = pending_windows
+                    .iter()
+                    .chain(&compaction_windows)
+                    .filter(|window| window.compact_segments);
+                let compacted_windows = compacted.clone().count();
+                let compacted_segments =
+                    compacted.map(|window| window.segments.len()).sum::<usize>();
+
+                info!(
+                    "recluster: candidate selection summary scanned_blocks={} eligible_blocks={} depth_candidates={} repack_candidates={} selected_tasks={} selected_blocks={} compacted_windows={} compacted_segments={} max_tasks={} skipped_negative_level_blocks={} skipped_terminal_level_blocks={} skipped_terminal_level_bytes={}",
+                    selection_stats.scanned_blocks,
+                    selection_stats.eligible_blocks,
+                    depth_candidates,
+                    repack_candidates,
+                    selected_count,
+                    selected_blocks,
+                    compacted_windows,
+                    compacted_segments,
+                    mutator.max_tasks,
+                    selection_stats.skipped_negative_level_blocks,
+                    selection_stats.skipped_terminal_level_blocks,
+                    selection_stats.skipped_terminal_level_bytes,
+                );
+                debug!(
+                    "recluster: candidate level distribution level_0={} level_1_3={} level_4_8={} level_9_31={} level_ge_32={}",
+                    selection_stats.level_0,
+                    selection_stats.level_1_3,
+                    selection_stats.level_4_8,
+                    selection_stats.level_9_31,
+                    selection_stats.level_ge_32,
+                );
 
                 let mut selected = Vec::new();
                 let mut remaining_windows = Vec::with_capacity(pending_windows.len());
                 for (window_idx, window) in pending_windows.into_iter().enumerate() {
                     let task_indices = std::mem::take(&mut selected_task_indices[window_idx]);
-                    if task_indices.is_empty() {
+                    if task_indices.is_empty() && window.compact_segments {
+                        // Repacked without a rewrite task; its tasks are found again by a
+                        // later round.
+                        selected.push((window, task_indices));
+                    } else if task_indices.is_empty() {
                         remaining_windows.push(window);
                     } else {
                         for &task_idx in &task_indices {
@@ -638,7 +711,8 @@ impl FuseTable {
                                 window_idx,
                                 task_idx,
                                 base_level = task.base_level,
-                                task_kind :? = task.kind,
+                                candidate_kind :? = task.kind,
+                                task_kind :? = task.task_kind,
                                 repack_only = task.is_repack_only(),
                                 max_depth = task.score.max_depth,
                                 avg_depth = task.score.average_depth,
@@ -652,6 +726,11 @@ impl FuseTable {
                     }
                 }
                 pending_windows = remaining_windows;
+                selected.extend(
+                    std::mem::take(&mut compaction_windows)
+                        .into_iter()
+                        .map(|window| (window, Vec::new())),
+                );
 
                 // Step 4: build ReclusterParts from selected candidates.
                 mutator
@@ -659,7 +738,11 @@ impl FuseTable {
                     .await?
             };
 
-            if parts.removed_segment_indexes.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM {
+            // Tasks fit in one segment claim. Repacked windows add segments beyond it, which
+            // the caller claims in several claims.
+            if !mutator.compacts_window_segments()
+                && parts.removed_segment_indexes.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM
+            {
                 return Err(ErrorCode::Internal(format!(
                     "recluster selected {} segments, exceeding the maximum claim size of {}",
                     parts.removed_segment_indexes.len(),
@@ -713,7 +796,10 @@ impl FuseTable {
             tasks = parts.tasks.len(),
             repack_count,
             segments = recluster_seg_num,
-            block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>();
+            block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>(),
+            elapsed :? = elapsed_time,
+            carry :? = carry.footprint(),
+            memory_mib = MemorySnapshot::current().to_string();
             "Recluster planned"
         );
         ctx.set_status_info(&format!(
@@ -750,9 +836,12 @@ impl FuseTable {
             schema.clone(),
             push_down,
             None,
+            None,
+            vec![],
             BloomIndexColumns::None,
             vec![],
             HashSet::new(),
+            std::collections::BTreeMap::new(),
             max_concurrency,
             None,
         )?;
@@ -868,7 +957,8 @@ mod tests {
                 .collect(),
             base_level: 0,
             input_level_stats: Vec::new(),
-            kind: ReclusterTaskKind::SortBlocks,
+            kind: ReclusterCandidateKind::Depth,
+            task_kind: ReclusterTaskKind::SortBlocks,
         }
     }
 
@@ -878,7 +968,9 @@ mod tests {
                 .map(|index| ((format!("{}-{}", prefix, index), 0), None))
                 .collect(),
             tasks: vec![candidate(0..segment_count)],
+            selection_stats: ReclusterSelectionStats::default(),
             atomic_tasks: false,
+            compact_segments: false,
         }
     }
 
@@ -984,10 +1076,10 @@ mod tests {
         joint.tasks = vec![candidate([0]), candidate([1])];
         joint.atomic_tasks = true;
         for task in &mut joint.tasks {
-            task.kind = ReclusterTaskKind::MergeBlocks;
+            task.task_kind = ReclusterTaskKind::MergeBlocks;
         }
         let mut other = window("other", 1);
-        other.tasks[0].kind = ReclusterTaskKind::MergeBlocks;
+        other.tasks[0].task_kind = ReclusterTaskKind::MergeBlocks;
         let windows = vec![joint, other];
         let ranked = vec![
             (0, 0, score(3), false),
@@ -1021,7 +1113,7 @@ mod tests {
             joint.tasks = (0..task_count)
                 .map(|index| {
                     let mut task = candidate([index]);
-                    task.kind = ReclusterTaskKind::MergeBlocks;
+                    task.task_kind = ReclusterTaskKind::MergeBlocks;
                     task.score.selected_total_bytes = 25;
                     task
                 })

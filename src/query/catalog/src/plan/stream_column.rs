@@ -95,9 +95,12 @@ impl StreamTablePart {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct StreamColumnMeta {
     pub block_id: i128,
+    #[serde(default)]
+    pub block_row_offset: usize,
     pub inner: Option<BlockMetaInfoPtr>,
     /// The offsets in the block of the rows of the data block, when filters dropped rows of
-    /// the block. `None` when the data block holds every row of the block, in order.
+    /// the block. `None` when the data block holds the rows of the block from its row
+    /// `block_row_offset` on, in order.
     #[serde(default)]
     pub offsets: Option<RoaringTreemap>,
 }
@@ -128,8 +131,10 @@ impl StreamColumnMeta {
     }
 }
 
-pub fn build_origin_block_row_num(num_rows: usize) -> BlockEntry {
-    UInt64Type::from_data(0..num_rows as u64)
+/// `_origin_block_row_num` of the `num_rows` rows of a block from its row `block_row_offset` on.
+pub fn build_origin_block_row_num(block_row_offset: usize, num_rows: usize) -> BlockEntry {
+    let base = block_row_offset as u64;
+    UInt64Type::from_data(base..base + num_rows as u64)
         .wrap_nullable(None)
         .into()
 }
@@ -225,7 +230,7 @@ impl StreamColumn {
             }
             StreamColumnType::OriginRowNum => match &meta.offsets {
                 Some(offsets) => build_origin_block_row_num_at(offsets, num_rows),
-                None => Ok(build_origin_block_row_num(num_rows)),
+                None => Ok(build_origin_block_row_num(meta.block_row_offset, num_rows)),
             },
         }
     }
@@ -241,10 +246,12 @@ pub fn block_id_from_location(path: &str) -> Result<i128> {
 pub fn gen_mutation_stream_meta(
     inner: Option<BlockMetaInfoPtr>,
     path: &str,
+    block_row_offset: usize,
 ) -> Result<StreamColumnMeta> {
     let block_id = block_id_from_location(path)?;
     Ok(StreamColumnMeta {
         block_id,
+        block_row_offset,
         inner,
         offsets: None,
     })

@@ -96,12 +96,7 @@ pub struct Page {
 /// The headers of the pages of the column chunk in `parts`, in order. `None` if a header
 /// cannot be read, or if the pages do not exactly fill the chunk.
 pub fn pages(parts: &[Bytes]) -> Option<Vec<Page>> {
-    let mut input = Input {
-        parts,
-        part: 0,
-        pos: 0,
-        consumed: 0,
-    };
+    let mut input = Input::new(parts);
     let mut pages = Vec::new();
     while !input.at_end() {
         let header = PageHeader::read(&mut input)?;
@@ -116,6 +111,35 @@ pub fn pages(parts: &[Bytes]) -> Option<Vec<Page>> {
     Some(pages)
 }
 
+/// What [`cut_page`] finds at the start of the bytes of a column chunk that have arrived.
+#[derive(Debug)]
+pub enum PageCut {
+    /// A whole page: its header, and the bytes of header and payload together.
+    Page { header: PageHeader, len: usize },
+    /// The bytes end inside the header or the payload of the page.
+    Incomplete,
+    /// The bytes do not start with a page header.
+    Invalid,
+}
+
+/// Reads the page that starts the bytes in `parts`, which hold a column chunk from a page
+/// boundary on, only as far as its bytes have arrived.
+pub fn cut_page(parts: &[Bytes]) -> PageCut {
+    let mut input = Input::new(parts);
+    let Some(header) = PageHeader::read(&mut input) else {
+        return match input.exhausted {
+            true => PageCut::Incomplete,
+            false => PageCut::Invalid,
+        };
+    };
+    let available = parts.iter().map(Bytes::len).sum::<usize>();
+    match input.consumed.checked_add(header.compressed_size) {
+        Some(len) if len <= available => PageCut::Page { header, len },
+        Some(_) => PageCut::Incomplete,
+        None => PageCut::Invalid,
+    }
+}
+
 /// The fields of `parquet.thrift` this crate reads, `None` where the header has none.
 #[derive(Clone, Debug)]
 pub struct PageHeader {
@@ -128,6 +152,8 @@ pub struct PageHeader {
     pub encoding: Option<i32>,
     /// `num_values` of a data page, nulls and values of a dictionary page included.
     pub num_values: Option<usize>,
+    /// `num_rows` of a V2 data page.
+    pub num_rows: Option<usize>,
     /// `num_values` of a dictionary page.
     pub dictionary_len: Option<usize>,
     /// Of a V1 data page: the encodings of its definition and repetition levels.
@@ -148,6 +174,7 @@ impl PageHeader {
             compressed_size: 0,
             encoding: None,
             num_values: None,
+            num_rows: None,
             dictionary_len: None,
             def_level_encoding: None,
             rep_level_encoding: None,
@@ -189,6 +216,7 @@ impl PageHeader {
                 (8, STRUCT) => input.read_struct(|input, id, ty| {
                     match (id, ty) {
                         (1, I32) => header.num_values = usize::try_from(input.zigzag()?).ok(),
+                        (3, I32) => header.num_rows = usize::try_from(input.zigzag()?).ok(),
                         (4, I32) => header.encoding = Some(i32::try_from(input.zigzag()?).ok()?),
                         (5, I32) => header.def_levels_len = usize::try_from(input.zigzag()?).ok(),
                         (6, I32) => header.rep_levels_len = usize::try_from(input.zigzag()?).ok(),
@@ -217,9 +245,21 @@ struct Input<'a> {
     pos: usize,
     /// The bytes read so far, i.e. the offset in the concatenation of `parts`.
     consumed: usize,
+    /// Whether a read went past the end of `parts`.
+    exhausted: bool,
 }
 
-impl Input<'_> {
+impl<'a> Input<'a> {
+    fn new(parts: &'a [Bytes]) -> Self {
+        Self {
+            parts,
+            part: 0,
+            pos: 0,
+            consumed: 0,
+            exhausted: false,
+        }
+    }
+
     /// Moves past the ends of the parts, so that `parts[part]` has a byte at `pos` unless
     /// the chunk is exhausted.
     fn settle(&mut self) {
@@ -236,7 +276,15 @@ impl Input<'_> {
 
     fn byte(&mut self) -> Option<u8> {
         self.settle();
-        let b = *self.parts.get(self.part)?.get(self.pos)?;
+        let Some(b) = self
+            .parts
+            .get(self.part)
+            .and_then(|part| part.get(self.pos))
+        else {
+            self.exhausted = true;
+            return None;
+        };
+        let b = *b;
         self.pos += 1;
         self.consumed += 1;
         Some(b)
@@ -247,7 +295,9 @@ impl Input<'_> {
         self.pos = self.pos.checked_add(n)?;
         self.settle();
         // Skipping to the very end is fine, past it is not.
-        (self.part < self.parts.len() || self.pos == 0).then_some(())
+        let within = self.part < self.parts.len() || self.pos == 0;
+        self.exhausted |= !within;
+        within.then_some(())
     }
 
     fn varint(&mut self) -> Option<u64> {
@@ -474,6 +524,50 @@ mod tests {
         assert_eq!(walked[0].header.page_type, DICTIONARY_PAGE);
         assert!(walked[0].header.dictionary_len.is_some());
         assert!(!all_pages_dictionary_encoded(&Buffer::from(chunk.clone())));
+    }
+
+    #[test]
+    fn test_cut_page_incremental() {
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let chunk = column_chunk(values(10), props().set_writer_version(version));
+            let walked = pages(std::slice::from_ref(&chunk)).unwrap();
+            assert_eq!(walked[0].header.page_type, DICTIONARY_PAGE);
+            // Cut page after page from every prefix of the chunk, in pieces of 7 bytes.
+            let mut offset = 0;
+            for page in &walked {
+                let end = page.data.end;
+                for arrived in offset..=end {
+                    let parts = (offset..arrived)
+                        .step_by(7)
+                        .map(|i| chunk.slice(i..(i + 7).min(arrived)))
+                        .collect::<Vec<_>>();
+                    match cut_page(&parts) {
+                        PageCut::Page { header, len } => {
+                            assert_eq!(arrived, end, "{version:?}");
+                            assert_eq!(offset + len, end);
+                            assert_eq!(header.page_type, page.header.page_type);
+                        }
+                        PageCut::Incomplete => assert!(arrived < end, "{version:?}"),
+                        PageCut::Invalid => panic!("invalid page at {offset}"),
+                    }
+                }
+                offset = end;
+            }
+            assert_eq!(offset, chunk.len());
+            // V2 headers tell the rows of their pages.
+            let rows = walked[1..]
+                .iter()
+                .map(|page| page.header.num_rows)
+                .collect::<Vec<_>>();
+            match version {
+                WriterVersion::PARQUET_2_0 => assert!(rows.iter().all(|rows| *rows == Some(100))),
+                _ => assert!(rows.iter().all(Option::is_none)),
+            }
+        }
+        assert!(matches!(
+            cut_page(&[Bytes::from_static(&[0xff; 16])]),
+            PageCut::Invalid
+        ));
     }
 
     #[test]
