@@ -258,10 +258,13 @@ SELECT count(), sum(k) FROM indexed WHERE query('attrs.id:[100 TO 199]')
 ----
 100 14950
 
+# Every output block is sorted by the cluster key. The table depth is not checked: FINAL
+# stops once no window has blocks to merge within a level group, and in a cluster the
+# blocks it leaves at level 0 can still overlap those of higher levels.
 query I
-SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','indexed')
+SELECT count_if(previous_k > k) FROM (SELECT k, lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM indexed)
 ----
-1
+0
 
 # Sources missing a newly added index rebuild that index and merge the other.
 statement ok
