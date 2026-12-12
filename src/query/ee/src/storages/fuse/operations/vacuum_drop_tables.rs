@@ -12,20 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Instant;
 
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_api::TableApi;
+use databend_common_meta_api::kv_pb_api::KVPbApi;
+use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::parse_clone_group_id;
+use databend_common_meta_app::storage::StorageParams;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_users::UserApiProvider;
 use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
+use databend_storages_common_table_meta::meta::parse_storage_prefix;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use log::error;
 use log::info;
+use log::warn;
+use opendal::ErrorKind;
 use opendal::Operator;
+use opendal::raw::build_abs_path;
+use opendal::raw::normalize_path;
+use opendal::raw::normalize_root;
+
+use crate::meta_service_error;
 
 #[async_backtrace::framed]
 pub async fn do_vacuum_drop_table(tables: Vec<(TableInfo, Operator)>) -> VacuumDropTablesResult {
@@ -55,9 +71,10 @@ async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) ->
 
     let start = Instant::now();
 
-    operator.remove_all(&dir).await.inspect_err(|err| {
-        error!("failed to remove all in directory {}: {}", dir, err);
-    })?;
+    remove_dir_with_fallback(table_info, &dir, operator, || {
+        current_table_operator(table_info)
+    })
+    .await?;
 
     info!(
         "vacuum drop table {:?} dir {:?}, cost:{:?}",
@@ -198,4 +215,143 @@ pub async fn vacuum_drop_tables(
     let failed = vacuum_drop_tables_by_table_info(threads_nums, table_infos).await?;
     failed_tables.extend(failed);
     Ok(failed_tables)
+}
+
+/// Remove `dir`. If access is denied, retry once with the operator returned by `fallback`, which
+/// is called only in that case.
+pub async fn remove_dir_with_fallback<F, Fut>(
+    table_info: &TableInfo,
+    dir: &str,
+    operator: Operator,
+    fallback: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<Operator>>>,
+{
+    let Err(err) = operator.remove_all(dir).await else {
+        return Ok(());
+    };
+    if err.kind() == ErrorKind::PermissionDenied {
+        match fallback().await {
+            Ok(Some(fallback_operator)) => {
+                warn!(
+                    "failed to remove all in directory {} of dropped table {} (id:{}): {}; retrying with the credentials of the table that now has its name",
+                    dir, table_info.desc, table_info.ident.table_id, err
+                );
+                return fallback_operator.remove_all(dir).await.map_err(|err| {
+                    error!(
+                        "failed to remove all in directory {} with fallback credentials: {}",
+                        dir, err
+                    );
+                    err.into()
+                });
+            }
+            Ok(None) => {}
+            Err(fallback_err) => warn!(
+                "failed to resolve fallback credentials for dropped table {} (id:{}): {}",
+                table_info.desc, table_info.ident.table_id, fallback_err
+            ),
+        }
+    }
+    error!("failed to remove all in directory {}: {}", dir, err);
+    Err(err.into())
+}
+
+/// An operator for the dropped table built from [`fallback_storage_params`] with the table that
+/// now has the dropped table's name in the same database.
+async fn current_table_operator(table_info: &TableInfo) -> Result<Option<Operator>> {
+    if !matches!(table_info.meta.storage_params, Some(StorageParams::S3(_))) {
+        return Ok(None);
+    }
+    let meta = UserApiProvider::instance().get_meta_store_client();
+    let table_id = table_info.ident.table_id;
+    let Some(name) = meta
+        .get_pb(&TableIdToName { table_id })
+        .await
+        .map_err(meta_service_error)?
+    else {
+        return Ok(None);
+    };
+    let Some(current) = meta
+        .get_table_in_db(&name.data)
+        .await
+        .map_err(meta_service_error)?
+    else {
+        return Ok(None);
+    };
+    let (_, current_id, current_meta) = current.unpack();
+    let Some(params) = fallback_storage_params(table_info, current_id.table_id, &current_meta.data)
+    else {
+        return Ok(None);
+    };
+    let mut fallback_info = table_info.clone();
+    fallback_info.meta.storage_params = Some(params);
+    Ok(Some(FuseTable::create_storage_operator(
+        &fallback_info,
+        None,
+    )?))
+}
+
+/// The dropped table's storage params with the whole credential group (AK, SK, token, role ARN,
+/// external ID) taken from the current table, e.g. after `CREATE OR REPLACE` moved the table
+/// from an AK/SK to an IAM role and the old AK/SK was deleted.
+///
+/// Returns `None` unless both tables are on S3 with the same bucket and endpoint, their data
+/// directories do not overlap, and the credentials differ.
+pub fn fallback_storage_params(
+    dropped: &TableInfo,
+    current_id: u64,
+    current: &TableMeta,
+) -> Option<StorageParams> {
+    let Some(StorageParams::S3(dropped_s3)) = &dropped.meta.storage_params else {
+        return None;
+    };
+    // A dropped database keeps its tables' name mappings, so the "current" table can be the
+    // dropped table itself.
+    if current_id == dropped.ident.table_id {
+        return None;
+    }
+    let Some(StorageParams::S3(current_s3)) = &current.storage_params else {
+        return None;
+    };
+    if current_s3.bucket != dropped_s3.bucket
+        || current_s3.endpoint_url.trim_end_matches('/')
+            != dropped_s3.endpoint_url.trim_end_matches('/')
+    {
+        return None;
+    }
+    let mut params = dropped_s3.clone();
+    params.access_key_id = current_s3.access_key_id.clone();
+    params.secret_access_key = current_s3.secret_access_key.clone();
+    params.security_token = current_s3.security_token.clone();
+    params.role_arn = current_s3.role_arn.clone();
+    params.external_id = current_s3.external_id.clone();
+    if params == *dropped_s3 {
+        return None;
+    }
+    // The retry removes the dropped table's directory recursively. Do not let it reach the
+    // current table's data, e.g. when the current table's location is inside it.
+    let dropped_dir = data_dir(
+        &dropped_s3.root,
+        &dropped.meta.options,
+        dropped.ident.table_id,
+    )?;
+    let current_dir = data_dir(&current_s3.root, &current.options, current_id)?;
+    if current_dir.starts_with(&dropped_dir) || dropped_dir.starts_with(&current_dir) {
+        warn!(
+            "skip credential fallback for dropped table {}: its directory {} overlaps {} of current table {}",
+            dropped.ident.table_id, dropped_dir, current_dir, current_id
+        );
+        return None;
+    }
+    Some(StorageParams::S3(params))
+}
+
+/// The data directory of a Fuse table in its bucket, as `a/b/c/`, normalized the way OpenDAL
+/// resolves the path that vacuum removes.
+fn data_dir(root: &str, options: &BTreeMap<String, String>, table_id: u64) -> Option<String> {
+    let prefix = parse_storage_prefix(options, table_id).ok()?;
+    let path = normalize_path(&format!("{prefix}/"));
+    Some(build_abs_path(&normalize_root(root), &path))
 }

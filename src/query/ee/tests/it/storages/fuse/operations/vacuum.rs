@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -40,15 +41,19 @@ use databend_common_meta_app::schema::SourceTableMVIdent;
 use databend_common_meta_app::schema::TableCloneBinding;
 use databend_common_meta_app::schema::TableCloneByGroupIdent;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::storage::StorageParams;
+use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_store::MetaStore;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::FuseTable;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::do_vacuum_drop_table;
+use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::fallback_storage_params;
+use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::remove_dir_with_fallback;
 use databend_enterprise_query::storages::fuse::operations::vacuum_drop_tables::vacuum_drop_tables_by_table_info;
 use databend_enterprise_query::storages::fuse::operations::vacuum_temporary_files::do_vacuum_temporary_files;
 use databend_enterprise_query::storages::fuse::vacuum_drop_tables;
@@ -63,6 +68,7 @@ use databend_query::test_kits::*;
 use databend_storages_common_io::Files;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SEGMENT_FORMAT;
+use databend_storages_common_table_meta::table::OPT_KEY_STORAGE_PREFIX;
 use databend_storages_common_table_meta::table::OPT_KEY_TABLE_COMPRESSION;
 use opendal::EntryMode;
 use opendal::ErrorKind;
@@ -492,12 +498,18 @@ mod test_accessor {
     #[derive(Debug)]
     pub(crate) struct AccessorFaultyDeletion {
         hit_delete: AtomicBool,
+        kind: opendal::ErrorKind,
     }
 
     impl AccessorFaultyDeletion {
         pub(crate) fn with_delete_fault() -> Self {
+            Self::with_delete_fault_kind(opendal::ErrorKind::Unexpected)
+        }
+
+        pub(crate) fn with_delete_fault_kind(kind: opendal::ErrorKind) -> Self {
             AccessorFaultyDeletion {
                 hit_delete: AtomicBool::new(false),
+                kind,
             }
         }
 
@@ -555,10 +567,7 @@ mod test_accessor {
 
         async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
             self.hit_delete.store(true, Ordering::Release);
-            Err(opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "does not matter (delete)",
-            ))
+            Err(opendal::Error::new(self.kind, "does not matter (delete)"))
         }
 
         async fn list(
@@ -729,6 +738,155 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
     }
 
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_remove_dir_with_fallback() -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use test_accessor::AccessorFaultyDeletion;
+
+    let table_info = TableInfo::default();
+    let dir = "1/2/";
+    let file = "1/2/_b/a.parquet";
+    let memory = || -> anyhow::Result<opendal::Operator> {
+        Ok(opendal::Operator::new(opendal::services::Memory::default())?.finish())
+    };
+    let faulty = |kind| {
+        let accessor = Arc::new(AccessorFaultyDeletion::with_delete_fault_kind(kind));
+        (OperatorBuilder::new(accessor.clone()).finish(), accessor)
+    };
+
+    // The first attempt succeeds: no fallback lookup.
+    let called = AtomicBool::new(false);
+    let operator = memory()?;
+    operator.write(file, vec![1u8]).await?;
+    remove_dir_with_fallback(&table_info, dir, operator.clone(), || async {
+        called.store(true, Ordering::Release);
+        Ok(None)
+    })
+    .await?;
+    assert!(!called.load(Ordering::Acquire));
+    assert!(!operator.exists(file).await?);
+
+    // PermissionDenied: retried with the fallback operator, which succeeds.
+    let (operator, denied) = faulty(ErrorKind::PermissionDenied);
+    let fallback = memory()?;
+    fallback.write(file, vec![1u8]).await?;
+    remove_dir_with_fallback(&table_info, dir, operator, || async {
+        Ok(Some(fallback.clone()))
+    })
+    .await?;
+    assert!(denied.hit_delete_operation());
+    assert!(!fallback.exists(file).await?);
+
+    // PermissionDenied, and the fallback operator is denied too.
+    let (operator, _) = faulty(ErrorKind::PermissionDenied);
+    let (fallback, fallback_accessor) = faulty(ErrorKind::PermissionDenied);
+    let res =
+        remove_dir_with_fallback(&table_info, dir, operator, || async { Ok(Some(fallback)) }).await;
+    assert!(res.is_err());
+    assert!(fallback_accessor.hit_delete_operation());
+
+    // PermissionDenied, and there is no fallback.
+    let (operator, _) = faulty(ErrorKind::PermissionDenied);
+    let res = remove_dir_with_fallback(&table_info, dir, operator, || async { Ok(None) }).await;
+    assert!(res.is_err());
+
+    // Other errors do not look up a fallback.
+    let called = AtomicBool::new(false);
+    let (operator, _) = faulty(ErrorKind::Unexpected);
+    let res = remove_dir_with_fallback(&table_info, dir, operator, || async {
+        called.store(true, Ordering::Release);
+        Ok(None)
+    })
+    .await;
+    assert!(res.is_err());
+    assert!(!called.load(Ordering::Acquire));
+
+    Ok(())
+}
+
+#[test]
+fn test_fuse_vacuum_fallback_storage_params() {
+    let s3 = |root: &str, ak: &str, role_arn: &str| StorageS3Config {
+        endpoint_url: "https://s3.amazonaws.com".to_string(),
+        bucket: "b".to_string(),
+        root: root.to_string(),
+        access_key_id: ak.to_string(),
+        secret_access_key: if ak.is_empty() {
+            String::new()
+        } else {
+            format!("{ak}-sk")
+        },
+        role_arn: role_arn.to_string(),
+        ..Default::default()
+    };
+    let meta = |config: StorageS3Config, storage_prefix: Option<&str>| {
+        let mut options = BTreeMap::from([(OPT_KEY_DATABASE_ID.to_string(), "1".to_string())]);
+        if let Some(prefix) = storage_prefix {
+            options.insert(OPT_KEY_STORAGE_PREFIX.to_string(), prefix.to_string());
+        }
+        TableMeta {
+            storage_params: Some(StorageParams::S3(config)),
+            options,
+            ..Default::default()
+        }
+    };
+    let mut dropped_s3 = s3("/t/", "old", "");
+    dropped_s3.security_token = "old-token".to_string();
+    let dropped = TableInfo {
+        ident: TableIdent::new(10, 0),
+        meta: meta(dropped_s3.clone(), None),
+        ..Default::default()
+    };
+
+    // Same bucket and endpoint: credentials from the current table, location from the dropped.
+    let mut current = s3("/other/", "", "arn:role");
+    current.endpoint_url = "https://s3.amazonaws.com/".to_string();
+    current.external_id = "ext".to_string();
+    let Some(StorageParams::S3(params)) =
+        fallback_storage_params(&dropped, 20, &meta(current, None))
+    else {
+        panic!("expected S3 fallback params");
+    };
+    let mut expected = s3("/t/", "", "arn:role");
+    expected.external_id = "ext".to_string();
+    assert_eq!(params, expected);
+
+    // Different bucket or endpoint.
+    let mut other_bucket = s3("/t/", "new", "");
+    other_bucket.bucket = "b2".to_string();
+    assert!(fallback_storage_params(&dropped, 20, &meta(other_bucket, None)).is_none());
+    let mut other_endpoint = s3("/t/", "new", "");
+    other_endpoint.endpoint_url = "https://minio:9000".to_string();
+    assert!(fallback_storage_params(&dropped, 20, &meta(other_endpoint, None)).is_none());
+
+    // The dropped table itself, e.g. in a dropped database.
+    assert!(fallback_storage_params(&dropped, 10, &meta(s3("/t/", "new", ""), None)).is_none());
+
+    // Same credentials.
+    assert!(fallback_storage_params(&dropped, 20, &meta(dropped_s3, None)).is_none());
+
+    // The current table's data is inside the dropped table's directory `t/1/10/`, or contains it.
+    let nested = meta(s3("//t/1/10/x", "new", ""), None);
+    assert!(fallback_storage_params(&dropped, 20, &nested).is_none());
+    let attached = meta(s3("/t/", "new", ""), Some(" 1/10"));
+    assert!(fallback_storage_params(&dropped, 20, &attached).is_none());
+    let parent = meta(s3("/", "new", ""), Some("t"));
+    assert!(fallback_storage_params(&dropped, 20, &parent).is_none());
+
+    // A sibling directory such as `t/1/100/` does not overlap.
+    let sibling = meta(s3("/t/", "new", ""), None);
+    assert!(fallback_storage_params(&dropped, 100, &sibling).is_some());
+
+    // Not S3.
+    let fs = TableMeta {
+        storage_params: Some(StorageParams::default()),
+        ..Default::default()
+    };
+    assert!(fallback_storage_params(&dropped, 20, &fs).is_none());
 }
 
 // fuse table on external storage is same as internal storage.
