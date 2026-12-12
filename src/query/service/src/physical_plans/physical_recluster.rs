@@ -583,6 +583,7 @@ impl Recluster {
                     builder.ctx.clone(),
                     index_merge_table.clone(),
                     index_merge.clone(),
+                    self.table_meta_timestamps,
                 )
             });
         }

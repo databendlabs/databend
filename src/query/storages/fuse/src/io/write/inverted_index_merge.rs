@@ -90,7 +90,7 @@ impl BlockIndexMerge for InvertedIndexMerge {
         for rows in context.outputs {
             let location = context
                 .locations
-                .gen_inverted_index_v2_location(&self.version);
+                .gen_inverted_index_v2_location(&self.version, context.table_meta_timestamps);
             locations.push((location.clone(), INVERTED_INDEX_FILE_FORMAT_VERSION));
             let rows = rows
                 .into_iter()
@@ -218,6 +218,11 @@ mod tests {
             func_ctx: Default::default(),
             physical_schema: schema,
             meta_locations: locations,
+            table_meta_timestamps:
+                databend_storages_common_table_meta::meta::TableMetaTimestamps::new(
+                    None,
+                    chrono::Duration::hours(1),
+                ),
             bloom_location: ("bloom.parquet".into(), 0),
             operator: Operator::new(Memory::default()).unwrap().finish(),
             write_settings: WriteSettings::default(),

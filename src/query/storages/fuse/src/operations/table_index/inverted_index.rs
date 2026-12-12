@@ -31,6 +31,7 @@ use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_num
 use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use lindera::dictionary::UserDictionary;
 use opendal::Operator;
 
@@ -89,10 +90,12 @@ impl RefreshInvertedIndex {
         &self,
         operator: &Operator,
         locations: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
         schema: &TableSchemaRef,
         block: &DataBlock,
     ) -> Result<WrittenInvertedIndex> {
-        let location = locations.gen_inverted_index_v2_location(&self.index.version);
+        let location =
+            locations.gen_inverted_index_v2_location(&self.index.version, table_meta_timestamps);
         let start = Instant::now();
         let mut writer = InvertedIndexWriter::try_create(
             Arc::new(DataSchema::from(schema.as_ref())),

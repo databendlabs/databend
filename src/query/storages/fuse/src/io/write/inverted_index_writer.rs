@@ -39,6 +39,7 @@ use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_FILTERS;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_INDEX_RECORD;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_MODE;
@@ -102,8 +103,9 @@ impl InvertedIndexBuilder {
     pub fn gen_inverted_index_location(
         &self,
         location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> String {
-        location_generator.gen_inverted_index_v2_location(&self.version)
+        location_generator.gen_inverted_index_v2_location(&self.version, table_meta_timestamps)
     }
 
     pub(crate) fn into_write_spec(self) -> InvertedIndexWriteSpec {
@@ -129,8 +131,10 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         let location = (
-            self.builder
-                .gen_inverted_index_location(&context.meta_locations),
+            self.builder.gen_inverted_index_location(
+                &context.meta_locations,
+                context.table_meta_timestamps,
+            ),
             INVERTED_INDEX_FILE_FORMAT_VERSION,
         );
         Ok(Box::new(InvertedIndexBlockWriter {

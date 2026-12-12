@@ -275,11 +275,15 @@ async fn needs_refresh(
 ) -> Result<bool> {
     match index.index_type {
         TableIndexType::Inverted => {
-            Ok(!block.inverted_index_meta(&index.name).is_some_and(|meta| {
+            let Some(meta) = block.inverted_index_meta(&index.name).filter(|meta| {
                 !meta.location.0.is_empty()
                     && meta.index_version == index.version
                     && meta.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
-            }))
+            }) else {
+                return Ok(true);
+            };
+            // The metadata does not prove the file: rebuild an index whose file is gone.
+            Ok(!index_file_present(operator, meta).await?)
         }
         TableIndexType::Ngram => {
             let Some(meta) = &existing.bloom else {
@@ -305,7 +309,7 @@ async fn needs_refresh(
                 .vector_index_meta(&index.name)
                 .filter(|meta| meta.index_version == index.version)
             {
-                return Ok(!vector_index_file_present(operator, meta).await?);
+                return Ok(!index_file_present(operator, meta).await?);
             }
             Ok(true)
         }
@@ -344,7 +348,8 @@ async fn bloom_meta(
     Ok(Some(meta))
 }
 
-async fn vector_index_file_present(operator: &Operator, meta: &BlockIndexMeta) -> Result<bool> {
+/// Whether the file of an inverted or vector index exists with the recorded size.
+async fn index_file_present(operator: &Operator, meta: &BlockIndexMeta) -> Result<bool> {
     match operator.stat(&meta.location.0).await {
         Ok(stat) => Ok(stat.content_length() == meta.size),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -359,10 +364,10 @@ mod tests {
     use opendal::Operator;
     use opendal::services::Memory;
 
-    use crate::operations::table_index::plan::vector_index_file_present;
+    use crate::operations::table_index::plan::index_file_present;
 
     #[tokio::test]
-    async fn test_vector_index_file_present() -> Result<()> {
+    async fn test_index_file_present() -> Result<()> {
         let operator = Operator::new(Memory::default())?.finish();
         let mut meta = BlockIndexMeta {
             index_name: "vec".into(),
@@ -370,11 +375,11 @@ mod tests {
             location: ("bundle".into(), 1),
             size: 3,
         };
-        assert!(!vector_index_file_present(&operator, &meta).await?);
+        assert!(!index_file_present(&operator, &meta).await?);
         operator.write("bundle", vec![1, 2, 3]).await?;
-        assert!(vector_index_file_present(&operator, &meta).await?);
+        assert!(index_file_present(&operator, &meta).await?);
         meta.size = 4;
-        assert!(!vector_index_file_present(&operator, &meta).await?);
+        assert!(!index_file_present(&operator, &meta).await?);
         Ok(())
     }
 }
