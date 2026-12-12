@@ -18,6 +18,7 @@ mod error;
 mod partition;
 mod predicate;
 mod source;
+mod storage_policy;
 mod system;
 mod table;
 mod write;

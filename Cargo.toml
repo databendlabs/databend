@@ -300,7 +300,7 @@ perf-event2 = "0.7.4"
 proc-macro2 = "1.0"
 quote = "1.0"
 
-## Arrow 58 compatible variant metadata support.
+## Arrow 58 compatible variant metadata support, and `adls.endpoint`.
 iceberg = { version = "0.8.0", git = "https://github.com/databendlabs/iceberg-rust", branch = "dev", features = [
     "storage-all",
     # Not in iceberg-rust's `storage-all`: without it every abfs[s]:// table fails to load.

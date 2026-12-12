@@ -46,7 +46,6 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use paimon::CatalogFactory;
 use paimon::Options;
 use paimon::catalog::Identifier;
 use paimon::spec::CoreOptions;
@@ -62,6 +61,8 @@ use crate::error::map_paimon_result;
 use crate::predicate::apply_pushdowns;
 use crate::predicate::can_push_limit;
 use crate::source::PaimonTableSource;
+use crate::storage_policy::create_catalog;
+use crate::storage_policy::load_table;
 use crate::table::descriptor::PAIMON_TABLE_DESCRIPTOR_KEY;
 use crate::write::PaimonCommitSink;
 use crate::write::PaimonTableWriter;
@@ -237,14 +238,14 @@ impl PaimonTable {
     }
 
     fn open_paimon_table(&self) -> Result<paimon::Table> {
-        // Always open through CatalogFactory so REST catalogs keep rest_env
+        // Always open through the catalog so REST catalogs keep rest_env
         // (needed when workers rebuild the table from TableInfo alone).
-        let options = options_from_map(&self.catalog_options)?;
-        let catalog = map_paimon_result(databend_common_base::runtime::block_on(
-            CatalogFactory::create(options),
-        ))?;
-        let loaded = map_paimon_result(databend_common_base::runtime::block_on(
-            catalog.get_table(&self.descriptor.identifier),
+        let catalog =
+            databend_common_base::runtime::block_on(create_catalog(&self.catalog_options))?;
+        let loaded = databend_common_base::runtime::block_on(load_table(
+            catalog.as_ref(),
+            &self.catalog_options,
+            &self.descriptor.identifier,
         ))?;
         Ok(paimon::Table::new(
             loaded.file_io().clone(),

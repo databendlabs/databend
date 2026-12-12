@@ -86,6 +86,8 @@ pub use fault_injection_layer::FaultKind;
 pub use fault_injection_layer::FaultOp;
 pub use fault_injection_layer::FaultRule;
 
+pub mod external_catalog_policy;
+
 mod http_client;
 pub use http_client::StorageHttpClient;
 
