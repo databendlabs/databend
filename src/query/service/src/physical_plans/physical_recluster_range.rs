@@ -25,6 +25,7 @@ use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema as ArrowSchema;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -576,13 +577,16 @@ impl IPhysicalPlan for ReclusterRangeSink {
     }
 }
 
-fn compute_spill_limit(max_mem: usize, query_mem: usize, ratio: usize) -> usize {
+fn compute_spill_limit(max_mem: usize, used_mem: usize, query_mem: usize, ratio: usize) -> usize {
     let r = if ratio > 0 { ratio.min(100) } else { 60 };
-    match (max_mem, query_mem) {
-        (0, 0) => 4usize << 30,
-        (m, 0) => m.saturating_mul(r) / 100,
-        (0, q) => q,
-        (m, q) => (m.saturating_mul(r) / 100).min(q),
+    let global_lim =
+        (max_mem > 0).then(|| max_mem.saturating_sub(used_mem).saturating_mul(r) / 100);
+    let query_lim = (query_mem > 0).then_some(query_mem);
+    match (global_lim, query_lim) {
+        (None, None) => 4usize << 30,
+        (Some(g), None) => g,
+        (None, Some(q)) => q,
+        (Some(g), Some(q)) => g.min(q),
     }
 }
 
@@ -689,6 +693,7 @@ struct NodeReclusterState {
     min_rows_per_block: usize,
     bytes_per_block: usize,
     spill_limit: usize,
+    max_memory_usage: usize,
     max_bucket_bytes: usize,
     max_live_bytes: usize,
     unpack_trigger: usize,
@@ -779,8 +784,10 @@ impl NodeReclusterState {
             }
         }
         let s = ctx.get_settings();
+        let max_memory_usage = s.get_max_memory_usage()? as usize;
         let spill_limit = compute_spill_limit(
-            s.get_max_memory_usage()? as usize,
+            max_memory_usage,
+            GLOBAL_MEM_STAT.get_memory_usage(),
             s.get_max_query_memory_usage()? as usize,
             s.get_sort_spilling_memory_ratio()?,
         );
@@ -807,12 +814,9 @@ impl NodeReclusterState {
             min_rows_per_block: min_rows_per_block.max(1),
             bytes_per_block: bytes_per_block.max(1 << 20),
             spill_limit,
-            max_bucket_bytes: (spill_limit * 65 / 100)
-                .max(256 << 20)
-                .min(spill_limit.max(64 << 20)),
-            max_live_bytes: (spill_limit * 80 / 100)
-                .max(256 << 20)
-                .min(spill_limit.max(64 << 20)),
+            max_memory_usage,
+            max_bucket_bytes: (spill_limit * 65 / 100).min(spill_limit),
+            max_live_bytes: (spill_limit * 80 / 100).min(spill_limit),
             unpack_trigger: (spill_limit * 6 / 100).clamp(192 << 20, 384 << 20),
             num_workers,
             live_workers: AtomicUsize::new(num_workers),
@@ -855,8 +859,22 @@ impl NodeReclusterState {
         }
     }
 
+    fn check_node_headroom(&self, extra_bytes: usize) -> Result<()> {
+        if self.max_memory_usage > 0 {
+            let used = GLOBAL_MEM_STAT.get_memory_usage();
+            let cap = self.max_memory_usage.saturating_mul(85) / 100;
+            if used.saturating_add(extra_bytes) > cap {
+                return Err(ErrorCode::Internal(format!(
+                    "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: global memory {used} + {extra_bytes} exceeded headroom cap {cap}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn push_phase_a_frame(&self, worker_id: usize, fd: FlightData) -> Result<()> {
         let sz = flight_data_size(&fd);
+        self.check_node_headroom(sz)?;
         let retained = self
             .total_phase_a_comp
             .fetch_add(sz, Ordering::Relaxed)
@@ -992,6 +1010,7 @@ impl NodeReclusterState {
                 &self.salt,
             )? {
                 let (sz, nr) = (sub.memory_size(), sub.num_rows());
+                self.check_node_headroom(sz)?;
                 self.live_unpacked_bytes.fetch_add(sz, Ordering::Relaxed);
                 check_bucket_cap(local_b, self.total_live_bytes(), self.max_live_bytes)?;
                 let mut b = self.buckets[local_b].lock().unwrap();
@@ -1182,6 +1201,7 @@ impl NodeReclusterState {
                 b.blocks.push(sub);
             }
             reservation.commit(actual);
+            shared.check_node_headroom(0)?;
             check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)?;
             Ok(())
         })
@@ -1340,7 +1360,7 @@ fn sort_blocks_by_key(
     max_bucket_bytes: usize,
     max_live_bytes: usize,
     mut sort_guard: Option<&mut SortMemGuard>,
-    live_bytes_fn: impl Fn() -> usize,
+    live_bytes_fn: impl Fn(usize) -> Result<usize>,
 ) -> Result<(Vec<BlockIndex>, usize, usize)> {
     let (mut rows, mut bytes) = (0usize, 0usize);
     for b in blocks {
@@ -1352,7 +1372,7 @@ fn sort_blocks_by_key(
     if let Some(g) = sort_guard.as_deref_mut() {
         g.add(idx_bytes);
     }
-    check_bucket_cap(0, live_bytes_fn(), max_live_bytes)?;
+    check_bucket_cap(0, live_bytes_fn(idx_bytes)?, max_live_bytes)?;
 
     let mut encoded = Vec::with_capacity(blocks.len());
     let mut enc_bytes = 0usize;
@@ -1368,7 +1388,7 @@ fn sort_blocks_by_key(
             bytes.saturating_add(enc_bytes).saturating_add(idx_bytes),
             max_bucket_bytes,
         )?;
-        check_bucket_cap(0, live_bytes_fn(), max_live_bytes)?;
+        check_bucket_cap(0, live_bytes_fn(idx_bytes)?, max_live_bytes)?;
         encoded.push(enc);
     }
     let mut keyed: Vec<(u64, u32, u32)> = Vec::with_capacity(rows);
@@ -1602,7 +1622,10 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     self.shared.max_bucket_bytes,
                     self.shared.max_live_bytes,
                     Some(&mut sort_guard),
-                    || self.shared.total_live_bytes(),
+                    |extra| {
+                        self.shared.check_node_headroom(extra)?;
+                        Ok(self.shared.total_live_bytes())
+                    },
                 )?;
                 let slices = compute_balanced_output_slices(
                     rows,
@@ -1745,8 +1768,12 @@ mod tests {
         ]);
         assert_eq!(build_bucket_to_partition(&[0, 2], 4), vec![0, 1, 0, 1]);
 
-        assert_eq!(compute_spill_limit(12 << 30, 6 << 30, 60), 6 << 30);
-        assert_eq!(compute_spill_limit(0, 0, 0), 4 << 30);
+        assert_eq!(compute_spill_limit(12 << 30, 0, 6 << 30, 60), 6 << 30);
+        assert_eq!(
+            compute_spill_limit(12 << 30, 10 << 30, 6 << 30, 60),
+            (2usize << 30) * 60 / 100
+        );
+        assert_eq!(compute_spill_limit(0, 0, 0, 0), 4 << 30);
         assert_eq!(recommended_serializers(6 << 30, 200 << 20, 7), 6);
 
         assert!(compute_balanced_output_slices(0, 0, 100, 80, 1 << 20).is_empty());
@@ -1877,7 +1904,7 @@ mod tests {
             usize::MAX,
             usize::MAX,
             Some(&mut guard),
-            || live_sort.load(Ordering::Relaxed),
+            |_| Ok(live_sort.load(Ordering::Relaxed)),
         )
         .unwrap();
         assert_eq!(rows, 5);
@@ -1892,7 +1919,7 @@ mod tests {
             bucket_sort_footprint(0, 5) - 1,
             usize::MAX,
             None,
-            || 0,
+            |_| Ok(0),
         )
         .unwrap_err();
         assert!(
@@ -1910,7 +1937,7 @@ mod tests {
             usize::MAX,
             1050,
             Some(&mut conc_guard),
-            || conc_sort.load(Ordering::Relaxed),
+            |_| Ok(conc_sort.load(Ordering::Relaxed)),
         )
         .unwrap_err();
         assert!(conc_err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));

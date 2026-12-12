@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -241,6 +242,7 @@ pub(crate) fn range_wave_budgets(
     max_threads: usize,
     memory_threshold: usize,
     max_memory_usage: usize,
+    used_memory_usage: usize,
     sort_spilling_memory_ratio: usize,
     max_query_memory_usage: usize,
     enable_sort_spill: bool,
@@ -252,11 +254,25 @@ pub(crate) fn range_wave_budgets(
     } else {
         60
     };
+    let avail_global = if max_memory_usage > 0 {
+        let rem = max_memory_usage.saturating_sub(used_memory_usage);
+        if rem == 0 {
+            return RangeWaveBudgets {
+                in_mem_wave: 0,
+                in_mem_single: 0,
+                max_uncomp: 0,
+                wave_comp_bytes: 0,
+                single_wave_comp_bytes: 0,
+            };
+        }
+        Some(rem.saturating_mul(ratio) / 100)
+    } else {
+        None
+    };
     let limit = enable_sort_spill
         .then(|| {
-            let g = (max_memory_usage > 0).then(|| max_memory_usage.saturating_mul(ratio) / 100);
             let q = (max_query_memory_usage > 0).then_some(max_query_memory_usage);
-            match (g, q) {
+            match (avail_global, q) {
                 (Some(g), Some(q)) => Some(g.min(q)),
                 (g, q) => g.or(q),
             }
@@ -271,8 +287,12 @@ pub(crate) fn range_wave_budgets(
             single_wave_comp_bytes: 0,
         };
     };
-    let per_wave = (limit * 48 / 100).max(memory_threshold);
-    let per_single = (limit * 52 / 100).max(per_wave);
+    // Respect pressure-reduced `memory_threshold` when global headroom is tight;
+    // never expand past the remaining-headroom limit.
+    let per_wave = (limit * 48 / 100)
+        .max(memory_threshold)
+        .min(limit * 55 / 100);
+    let per_single = (limit * 52 / 100).max(per_wave).min(limit * 60 / 100);
     let (wave_comp_bytes, single_wave_comp_bytes) = if flight_compressed {
         let comp_node = limit * 30 / 100;
         (
@@ -762,11 +782,15 @@ impl FuseTable {
         }
 
         let flight_compressed = settings.get_query_flight_compression()?.is_some();
+        let used_mem = GLOBAL_MEM_STAT
+            .get_memory_usage()
+            .max(ctx.get_nodes_memory_usage());
         let budgets = range_wave_budgets(
             nodes,
             max_threads,
             mutator.properties.memory_threshold,
             settings.get_max_memory_usage()? as usize,
+            used_mem,
             settings.get_sort_spilling_memory_ratio()?,
             settings.get_max_query_memory_usage()? as usize,
             ctx.get_enable_sort_spill(),
@@ -1270,21 +1294,28 @@ mod tests {
 
     #[test]
     fn test_range_wave_budgets_and_buckets() {
-        let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
+        let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 30 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 10 << 30, false));
         // Overly compressible wave exceeding 5x per-node max_uncomp is rejected.
         assert!(!b.fits(150 << 30, 1 << 30, false));
         // Low max_threads bounds max_uncomp to keep a single receive channel within node memory.
-        let low_t = range_wave_budgets(2, 1, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
+        let low_t = range_wave_budgets(2, 1, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
         assert!(!low_t.fits(40 << 30, 1 << 30, false));
+        // Under memory pressure (10 GiB of 12 GiB occupied), reject waves exceeding headroom.
+        let pressured =
+            range_wave_budgets(2, 8, 600 << 20, 12 << 30, 10 << 30, 60, 6 << 30, true, true);
+        assert!(!pressured.fits(5 << 30, 5 << 30, false));
+        assert!(pressured.wave_comp_bytes <= 2 * ((2usize << 30) * 60 / 100 * 30 / 100));
         // Disabled Flight compression disables compressed-budget expansion.
         assert_eq!(
-            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, true, false).wave_comp_bytes,
+            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, false)
+                .wave_comp_bytes,
             0
         );
         assert_eq!(
-            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, false, true).wave_comp_bytes,
+            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, false, true)
+                .wave_comp_bytes,
             0
         );
         assert_eq!(
