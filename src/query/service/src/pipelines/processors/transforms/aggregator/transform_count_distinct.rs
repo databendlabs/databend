@@ -585,6 +585,9 @@ const LOCAL_SET_BYTES: usize = 1 << 20;
 /// factor of the keys left after which it does so again.
 const INITIAL_BUFFER_BUDGET: usize = 1 << 20;
 const BUFFER_BUDGET_FACTOR: usize = 8;
+/// A stream stops dropping the repeated keys of its buffers once a pass drops less than this
+/// fraction of them: its keys barely repeat, and the builds drop the rest anyway.
+const MIN_DROPPED_FRACTION: f64 = 0.1;
 /// The recent keys a stream remembers to skip their repetitions, a power of two.
 const RECENT_KEYS: usize = 64;
 /// A spill writes the keys of each of these partitions of consecutive buckets into one row
@@ -773,6 +776,8 @@ impl<K: RouteKey> RouteState<K> {
 /// outgrows `LOCAL_SET_BYTES`, its keys move to the buffers and the following keys are routed,
 /// but those that repeat a recent key. Once the buffers hold more keys than a budget, each buffer
 /// drops its repeated keys, so that the buffers stay bounded by the distinct keys of the stream.
+/// Once a pass drops less than `MIN_DROPPED_FRACTION` of the keys, the stream stops: its buffers
+/// then follow its keys, as a spill still drops the repeated keys first.
 ///
 /// Under memory pressure, as the aggregation checks it, a stream whose buffers hold at least
 /// `SpillContext::min_bytes` of distinct keys appends them to a file of its own, one row group
@@ -788,6 +793,8 @@ struct Route<K: RouteKey> {
     local: Option<HashTable<K, ()>>,
     buffers: Vec<Vec<K>>,
     buffered: usize,
+    /// The keys buffered before the next pass that drops the repeated ones, `usize::MAX` once
+    /// such passes stopped.
     budget: usize,
     recent: Vec<K>,
     null_groups: Vec<u64>,
@@ -864,14 +871,20 @@ impl<K: RouteKey> Route<K> {
     }
 
     /// Drops the repeated keys of each buffer. The buckets are disjoint, so the buffers then hold
-    /// the distinct keys of the stream.
+    /// the distinct keys of the stream. Stops the following passes if this one dropped too few.
     fn drop_repeated_keys(&mut self) {
+        let before = self.buffered;
         self.buffered = 0;
         for buffer in &mut self.buffers {
             drop_repeated(buffer, &mut self.scratch);
             self.buffered += buffer.len();
         }
-        self.budget = self.budget.max(self.buffered * BUFFER_BUDGET_FACTOR);
+        let dropped = (before - self.buffered) as f64;
+        self.budget = if dropped < before as f64 * MIN_DROPPED_FRACTION {
+            usize::MAX
+        } else {
+            self.budget.max(self.buffered * BUFFER_BUDGET_FACTOR)
+        };
     }
 
     /// Spills the buffers if the memory is over the limit and they hold enough distinct keys.
@@ -907,7 +920,9 @@ impl<K: RouteKey> Route<K> {
             buffers.fill_with(Vec::new);
         }
         self.buffered = 0;
-        self.budget = INITIAL_BUFFER_BUDGET;
+        if self.budget != usize::MAX {
+            self.budget = INITIAL_BUFFER_BUDGET;
+        }
         self.next_spill_check = spill.min_bytes;
         Ok(())
     }
