@@ -611,4 +611,31 @@ mod watched {
         assert_eq!(got.map(|u| u.data), Some(user));
         Ok(())
     }
+
+    /// `a%40b` and `a@b` share a key. Only `a@b`, the name stored in the record, reaches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_other_name_of_key() -> anyhow::Result<()> {
+        let tenant = Tenant::new_literal("tenant1");
+        let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        let watched = UserMgr::watch(meta_store.inner().clone(), &tenant).await;
+        let direct = UserMgr::create(Arc::new(meta_store), &tenant);
+        let copy = UserMgr::create(Arc::new(EmptyKv), &tenant).with_watched(watched);
+
+        let user = UserInfo::new("a@b", "%", default_test_auth_info());
+        let other = UserIdentity::new("a%40b", "%");
+        assert!(direct.create_user(user.clone(), false).await?.is_ok());
+        wait_for(&copy, &user.identity(), Some(&user)).await?;
+
+        assert!(direct.get_user(&other).await?.is_none());
+        assert!(direct.get_watched_user(&other).await?.is_none());
+        assert!(copy.get_watched_user(&other).await?.is_none());
+        assert!(direct.update_user_with(&other, |_| {}).await?.is_err());
+        assert!(direct.drop_user(&other).await?.is_err());
+
+        let got = direct.get_user(&user.identity()).await?;
+        assert_eq!(got.map(|u| u.data), Some(user.clone()));
+        assert!(direct.drop_user(&user.identity()).await?.is_ok());
+        assert!(direct.get_user(&user.identity()).await?.is_none());
+        Ok(())
+    }
 }

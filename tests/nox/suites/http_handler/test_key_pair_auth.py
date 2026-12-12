@@ -107,3 +107,34 @@ def test_key_pair_auth():
 
     finally:
         sql(f"DROP USER IF EXISTS '{username}'")
+
+
+def test_key_pair_auth_other_name_of_user():
+    """A token for a name that only shares the user's meta key does not log in as the user."""
+    private_key, pub_b64 = generate_ec_key_pair()
+    username = "kp_test@other_name"
+
+    sql(f"DROP USER IF EXISTS '{username}'")
+    sql(f"CREATE USER '{username}' IDENTIFIED WITH key_pair BY '{pub_b64}'")
+
+    try:
+        for name in [username, username.replace("@", "%40")]:
+            resp = requests.post(
+                query_url,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {sign_jwt(private_key, name)}",
+                    "X-DATABEND-AUTH-METHOD": "keypair",
+                },
+                json={
+                    "sql": "SELECT current_user()",
+                    "pagination": {"wait_time_secs": 11},
+                },
+            )
+            if name == username:
+                assert resp.status_code == 200, f"{resp.status_code} {resp.text}"
+                assert resp.json()["data"][0][0] == "'kp_test%40other_name'@'%'"
+            else:
+                assert resp.status_code == 401, f"{resp.status_code} {resp.text}"
+    finally:
+        sql(f"DROP USER IF EXISTS '{username}'")

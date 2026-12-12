@@ -240,6 +240,14 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
+        // `UserIdentity::encode` writes `@` and `'` as `%40` and `%27` in the meta key, so a name
+        // that contains these sequences would share its key with another name.
+        if user_info.name.contains("%40") || user_info.name.contains("%27") {
+            return Err(ErrorCode::IllegalUser(format!(
+                "Illegal Username: Illegal user name [{}], user name must not contain '%40' or '%27'",
+                user_info.name
+            )));
+        }
         self.validate_key_pair_keys(&user_info.name, &user_info.auth_info)?;
         if let Some(name) = user_info.option.network_policy() {
             if self.get_network_policy(tenant, name).await.is_err() {
