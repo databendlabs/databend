@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::intrinsics::prefetch_read_data;
+use std::intrinsics::prefetch_write_data;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -72,6 +74,85 @@ pub fn early_filtering(header: u64, hash: u64) -> bool {
     ((header >> POINTER_BITS_SIZE) & (1 << (hash & TAG_BITS_SIZE_MASK))) != 0
 }
 
+/// Look ahead this many rows for bucket writes during build and entry reads during probe.
+pub(crate) const PREFETCH_DISTANCE: usize = 16;
+const PREFETCH_MIN_BYTES: usize = 1 << 20;
+
+#[inline]
+pub(crate) fn should_prefetch(bucket_count: usize) -> bool {
+    bucket_count >= PREFETCH_MIN_BYTES / size_of::<u64>()
+}
+
+/// Prefetch the bucket of `hash` to write it.
+#[inline(always)]
+fn prefetch_bucket(buckets: *const AtomicU64, hash_shift: usize, hash: u64) {
+    prefetch_write_data::<_, 3>(buckets.wrapping_add((hash >> hash_shift) as usize));
+}
+
+/// Hash each build key once, ahead of its atomic bucket update. A ring keeps the hashes
+/// in input order without allocating a second buffer proportional to the block size.
+pub(crate) struct BucketPrefetcher<I> {
+    ahead: I,
+    hashes: [u64; PREFETCH_DISTANCE],
+    next: usize,
+    // Other builders update these buckets concurrently. Never borrow them as a &[u64].
+    buckets: *const AtomicU64,
+    hash_shift: usize,
+    prefetch: bool,
+}
+
+impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
+    pub(super) fn new(
+        buckets: *const AtomicU64,
+        hash_shift: usize,
+        bucket_count: usize,
+        mut ahead: I,
+    ) -> Self {
+        let prefetch = should_prefetch(bucket_count);
+        let mut hashes = [0; PREFETCH_DISTANCE];
+        for hash in hashes.iter_mut() {
+            let Some(next) = ahead.next() else {
+                break;
+            };
+            *hash = next;
+            if prefetch {
+                prefetch_bucket(buckets, hash_shift, next);
+            }
+        }
+        BucketPrefetcher {
+            ahead,
+            hashes,
+            next: 0,
+            buckets,
+            hash_shift,
+            prefetch,
+        }
+    }
+
+    /// The hash of the next key. The caller takes as many hashes as there are keys.
+    #[inline(always)]
+    pub(crate) fn next_hash(&mut self) -> u64 {
+        let slot = self.next % PREFETCH_DISTANCE;
+        self.next += 1;
+        let hash = self.hashes[slot];
+        if let Some(ahead) = self.ahead.next() {
+            self.hashes[slot] = ahead;
+            if self.prefetch {
+                prefetch_bucket(self.buckets, self.hash_shift, ahead);
+            }
+        }
+        hash
+    }
+}
+
+/// Prefetch the entry at `ptr`, if any.
+#[inline(always)]
+pub(crate) fn prefetch_entry(ptr: u64) {
+    if ptr != 0 {
+        prefetch_read_data::<_, 3>(ptr as *const u8);
+    }
+}
+
 /// For SSE4.2, we use CRC32 to calculate the hash, and the hash type is u32.
 #[inline(always)]
 pub fn hash_bits() -> u32 {
@@ -109,7 +190,26 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn insert(&self, key: K, entry_ptr: *mut RawEntry<K>) {
-        let hash = key.hash();
+        unsafe { self.insert_hashed(key.hash(), entry_ptr) };
+    }
+
+    pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
+        &self,
+        ahead: I,
+    ) -> BucketPrefetcher<I> {
+        BucketPrefetcher::new(
+            self.atomic_pointers,
+            self.hash_shift,
+            self.pointers.len(),
+            ahead,
+        )
+    }
+
+    /// # Safety
+    /// `hash` must be the table hash of the key, and `entry_ptr` must point to a writable
+    /// entry that stays alive through the probe phase.
+    #[inline(always)]
+    pub(crate) unsafe fn insert_hashed(&self, hash: u64, entry_ptr: *mut RawEntry<K>) {
         let index = (hash >> self.hash_shift) as usize;
         let new_header = new_header(entry_ptr as u64, hash);
         // # Safety
@@ -357,5 +457,26 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
             ptr = raw_entry.next;
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_prefetch_preserves_hash_order() {
+        for rows in [1, PREFETCH_MIN_BYTES / size_of::<u64>() / 2] {
+            let table = HashJoinHashTable::<u64>::with_build_row_num(rows);
+            assert_eq!(should_prefetch(table.pointers.len()), rows > 1);
+            // Include short blocks, exact multiples of the ring size and a partial tail.
+            for len in 0..=3 * PREFETCH_DISTANCE + 1 {
+                let hashes = (0..len as u64).map(|key| key.hash());
+                let mut ring = table.bucket_prefetcher(hashes.clone());
+                for expected in hashes {
+                    assert_eq!(ring.next_hash(), expected);
+                }
+            }
+        }
     }
 }
