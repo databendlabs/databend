@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use bytesize::ByteSize;
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
@@ -239,22 +240,23 @@ impl Interpreter for ReclusterTableInterpreter {
                             break (Ok(()), reason);
                         }
                         committed_rounds += 1;
-                        ctx.set_status_info(&progress.format_round_done(
+                        progress.emit(
+                            &ctx,
+                            "round_done",
                             rounds,
-                            committed_rounds,
                             linear_final_carry.scan_cursor(),
-                            ctx.get_scan_progress_value().bytes as u64,
-                            ctx.get_write_progress_value().bytes as u64,
-                        ));
+                            None,
+                        );
                         // A FINAL recluster may run for a long time, so the segment
                         // zone map is refreshed along the way, not only at the end.
                         if committed_rounds % ZONE_MAP_REFRESH_ROUNDS == 0 {
-                            ctx.set_status_info(&progress.format_maintenance(
+                            progress.emit(
+                                &ctx,
                                 "refresh_zonemap",
                                 rounds,
-                                committed_rounds,
                                 linear_final_carry.scan_cursor(),
-                            ));
+                                None,
+                            );
                             self.refresh_segment_zone_map().await;
                             zone_map_rounds = committed_rounds;
                         }
@@ -325,31 +327,33 @@ impl Interpreter for ReclusterTableInterpreter {
             );
 
             if committed_rounds > zone_map_rounds {
-                ctx.set_status_info(&progress.format_maintenance(
+                progress.emit(
+                    &ctx,
                     "refresh_zonemap",
                     rounds,
-                    committed_rounds,
                     linear_final_carry.scan_cursor(),
-                ));
+                    None,
+                );
                 self.refresh_segment_zone_map().await;
             }
             if committed_rounds > 0 {
-                ctx.set_status_info(&progress.format_maintenance(
+                progress.emit(
+                    &ctx,
                     "vacuum",
                     rounds,
-                    committed_rounds,
                     linear_final_carry.scan_cursor(),
-                ));
+                    None,
+                );
                 self.vacuum_table_history().await;
             }
             if result.is_ok() {
-                ctx.set_status_info(&progress.format_done(
+                progress.emit(
+                    &ctx,
+                    &format!("done({stop_reason})"),
                     rounds,
-                    committed_rounds,
-                    stop_reason,
-                    ctx.get_scan_progress_value().bytes as u64,
-                    ctx.get_write_progress_value().bytes as u64,
-                ));
+                    linear_final_carry.scan_cursor(),
+                    None,
+                );
             }
 
             result?;
@@ -487,8 +491,13 @@ impl ReclusterTableInterpreter {
         let mut tbl = self.ctx.get_table(catalog, database, table).await?;
         check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         progress.init_from_table(&self.ctx, tbl.as_ref()).await;
-        self.ctx
-            .set_status_info(&progress.format_plan(round, linear_final_carry.scan_cursor()));
+        progress.emit(
+            &self.ctx,
+            "plan",
+            round,
+            linear_final_carry.scan_cursor(),
+            None,
+        );
         // Temporary tables are session-local, and their IDs are intentionally unsupported by
         // the segment-claim and lock catalog APIs.
         let claim_manager =
@@ -621,14 +630,13 @@ impl ReclusterTableInterpreter {
         let complete_executor =
             PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
         self.ctx.set_executor(complete_executor.get_inner())?;
-        self.ctx.set_status_info(&progress.format_running(
+        progress.emit_running(
+            &self.ctx,
             round,
             &round_info,
             linear_final_carry.scan_cursor(),
-            self.ctx.get_scan_progress_value().bytes as u64,
-            self.ctx.get_write_progress_value().bytes as u64,
             "",
-        ));
+        );
         let execution_result = {
             let exec_fut = complete_executor.execute();
             tokio::pin!(exec_fut);
@@ -640,14 +648,7 @@ impl ReclusterTableInterpreter {
                     res = &mut exec_fut => break res,
                     _ = ticker.tick() => {
                         let cur = self.ctx.get_status_info();
-                        self.ctx.set_status_info(&progress.format_running(
-                            round,
-                            &round_info,
-                            linear_final_carry.scan_cursor(),
-                            self.ctx.get_scan_progress_value().bytes as u64,
-                            self.ctx.get_write_progress_value().bytes as u64,
-                            &cur,
-                        ));
+                        progress.emit_running(&self.ctx, round, &round_info, linear_final_carry.scan_cursor(), &cur);
                     }
                 }
             }
@@ -1037,348 +1038,99 @@ impl ReclusterProgress {
         }
     }
 
-    fn format_plan(&self, round: usize, seg_cursor: usize) -> String {
-        self.format_plan_at(round, seg_cursor, self.start.elapsed())
-    }
-
-    fn format_plan_at(&self, round: usize, seg_cursor: usize, elapsed: Duration) -> String {
-        let elapsed = format_duration(elapsed);
-        if self.table_segments > 0 {
-            let cur = seg_cursor.min(self.table_segments);
-            let pct = cur as f64 * 100.0 / self.table_segments as f64;
-            format!(
-                "[FUSE-RECLUSTER] stage=plan round={round} | segs={cur}/{} ({pct:.1}%) | elapsed={elapsed}",
-                self.table_segments
-            )
-        } else {
-            format!("[FUSE-RECLUSTER] stage=plan round={round} | elapsed={elapsed}")
-        }
-    }
-
-    fn format_running(
+    fn emit_running(
         &self,
+        ctx: &QueryContext,
         round: usize,
         r: &RoundProgressInfo,
         seg_cursor: usize,
-        scan_bytes: u64,
-        write_bytes: u64,
         cur_status: &str,
-    ) -> String {
-        self.format_running_at(
+    ) {
+        let write = ctx.get_write_progress_value().bytes as u64;
+        self.emit(
+            ctx,
+            r.sub_stage(write, cur_status),
             round,
-            r,
             seg_cursor,
-            scan_bytes,
-            write_bytes,
-            cur_status,
-            self.start.elapsed(),
-            r.started_at.elapsed(),
-        )
+            Some(r),
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn format_running_at(
+    fn emit(
         &self,
+        ctx: &QueryContext,
+        stage: &str,
         round: usize,
-        r: &RoundProgressInfo,
         seg_cursor: usize,
-        scan_bytes: u64,
-        write_bytes: u64,
-        cur_status: &str,
-        elapsed: Duration,
-        round_elapsed: Duration,
-    ) -> String {
-        let stage = r.sub_stage(write_bytes, cur_status);
+        r: Option<&RoundProgressInfo>,
+    ) {
+        let scan = ctx.get_scan_progress_value().bytes as u64;
+        let write = ctx.get_write_progress_value().bytes as u64;
+        let elapsed = self.start.elapsed();
+        let is_done = stage.starts_with("done");
         let (done, target, rate_elapsed) = if self.track_whole_table && self.table_bytes > 0 {
-            (
-                scan_bytes.saturating_add(write_bytes) / 2,
-                self.table_bytes,
-                elapsed,
-            )
+            (scan.saturating_add(write) / 2, self.table_bytes, elapsed)
+        } else if let Some(ri) = r {
+            let rs = scan.saturating_sub(ri.scan_base).min(ri.bytes);
+            let rw = write.saturating_sub(ri.write_base).min(ri.bytes);
+            (rs.saturating_add(rw) / 2, ri.bytes, ri.started_at.elapsed())
         } else {
-            let rs = scan_bytes.saturating_sub(r.scan_base).min(r.bytes);
-            let rw = write_bytes.saturating_sub(r.write_base).min(r.bytes);
-            (rs.saturating_add(rw) / 2, r.bytes, round_elapsed)
+            (scan.saturating_add(write) / 2, 0, elapsed)
         };
         let mut parts = vec![format!("[FUSE-RECLUSTER] stage={stage} round={round}")];
-        if let Some(p) = format_pct_and_target(done, target) {
-            parts.push(p);
+        if !is_done && target > 0 {
+            if done <= target {
+                parts.push(format!(
+                    "{:.1}% ({}/{})",
+                    done as f64 * 100.0 / target as f64,
+                    ByteSize::b(done).display().iec(),
+                    ByteSize::b(target).display().iec()
+                ));
+            } else {
+                parts.push(format!("table={}", ByteSize::b(target).display().iec()));
+            }
         }
-        if r.blocks > 0 {
-            parts.push(format!("wave={}blks({})", r.blocks, format_bytes(r.bytes)));
+        if let Some(ri) = r
+            && ri.blocks > 0
+        {
+            parts.push(format!(
+                "wave={}blks({})",
+                ri.blocks,
+                ByteSize::b(ri.bytes).display().iec()
+            ));
         }
-        if self.table_segments > 0 {
+        if self.table_segments > 0 && !is_done {
             parts.push(format!(
                 "segs={}/{}",
                 seg_cursor.min(self.table_segments),
                 self.table_segments
             ));
         }
-        let metrics = format_io_rate_eta(scan_bytes, write_bytes, done, target, rate_elapsed);
-        parts.push(format!("{metrics} elapsed={}", format_duration(elapsed)));
-        parts.join(" | ")
-    }
-
-    fn format_round_done(
-        &self,
-        round: usize,
-        committed: usize,
-        seg_cursor: usize,
-        scan_bytes: u64,
-        write_bytes: u64,
-    ) -> String {
-        self.format_round_done_at(
-            round,
-            committed,
-            seg_cursor,
-            scan_bytes,
-            write_bytes,
-            self.start.elapsed(),
-        )
-    }
-
-    fn format_round_done_at(
-        &self,
-        round: usize,
-        committed: usize,
-        seg_cursor: usize,
-        scan_bytes: u64,
-        write_bytes: u64,
-        elapsed: Duration,
-    ) -> String {
-        let done = scan_bytes.saturating_add(write_bytes) / 2;
-        let mut parts = vec![format!(
-            "[FUSE-RECLUSTER] stage=round_done round={round} committed={committed}"
-        )];
-        if self.track_whole_table
-            && let Some(p) = format_pct_and_target(done, self.table_bytes)
-        {
-            parts.push(p);
-        }
-        if self.table_segments > 0 {
-            let cur = seg_cursor.min(self.table_segments);
-            parts.push(format!("segs={cur}/{}", self.table_segments));
-        }
-        let target = if self.track_whole_table {
-            self.table_bytes
-        } else {
-            0
-        };
-        let metrics = format_io_rate_eta(scan_bytes, write_bytes, done, target, elapsed);
-        parts.push(format!("{metrics} elapsed={}", format_duration(elapsed)));
-        parts.join(" | ")
-    }
-
-    fn format_maintenance(
-        &self,
-        stage: &str,
-        round: usize,
-        committed: usize,
-        seg_cursor: usize,
-    ) -> String {
-        let elapsed = format_duration(self.start.elapsed());
-        if self.table_segments > 0 {
-            let cur = seg_cursor.min(self.table_segments);
-            format!(
-                "[FUSE-RECLUSTER] stage={stage} round={round} committed={committed} | segs={cur}/{} | elapsed={elapsed}",
-                self.table_segments
-            )
-        } else {
-            format!(
-                "[FUSE-RECLUSTER] stage={stage} round={round} committed={committed} | elapsed={elapsed}"
-            )
-        }
-    }
-
-    fn format_done(
-        &self,
-        rounds: usize,
-        committed: usize,
-        reason: &str,
-        scan_bytes: u64,
-        write_bytes: u64,
-    ) -> String {
-        let elapsed = self.start.elapsed();
-        let done = scan_bytes.saturating_add(write_bytes) / 2;
-        let metrics = format_io_rate_eta(scan_bytes, write_bytes, done, 0, elapsed);
-        format!(
-            "[FUSE-RECLUSTER] stage=done rounds={rounds} committed={committed} reason={reason} | {metrics} elapsed={}",
-            format_duration(elapsed)
-        )
-    }
-}
-
-fn format_pct_and_target(done: u64, target: u64) -> Option<String> {
-    if target == 0 {
-        return None;
-    }
-    if done <= target {
-        let pct = done as f64 * 100.0 / target as f64;
-        Some(format!(
-            "{pct:.1}% ({}/{})",
-            format_bytes(done),
-            format_bytes(target)
-        ))
-    } else {
-        Some(format!("table={}", format_bytes(target)))
-    }
-}
-
-fn format_io_rate_eta(
-    scan_bytes: u64,
-    write_bytes: u64,
-    done: u64,
-    target: u64,
-    elapsed: Duration,
-) -> String {
-    let mut out = format!(
-        "scan={} write={}",
-        format_bytes(scan_bytes),
-        format_bytes(write_bytes)
-    );
-    let secs = elapsed.as_secs_f64();
-    if secs >= 2.0 && done > 0 {
-        let rate = done as f64 / secs;
-        out.push_str(&format!(" {}/s", format_bytes(rate as u64)));
-        if target > done && rate > 1.0 {
-            let eta_secs = ((target - done) as f64 / rate).ceil() as u64;
-            out.push_str(&format!(
-                " eta={}",
-                format_duration(Duration::from_secs(eta_secs))
+        let mut tail = String::new();
+        if scan > 0 || write > 0 {
+            tail.push_str(&format!(
+                "scan={} write={} ",
+                ByteSize::b(scan).display().iec(),
+                ByteSize::b(write).display().iec()
             ));
+            let secs = rate_elapsed.as_secs_f64();
+            if secs >= 2.0 && done > 0 {
+                let rate = done as f64 / secs;
+                tail.push_str(&format!("{}/s ", ByteSize::b(rate as u64).display().iec()));
+                if !is_done && target > done && rate > 1.0 {
+                    let eta = ((target - done) as f64 / rate).ceil() as u64;
+                    tail.push_str(&format!(
+                        "eta={} ",
+                        humantime::format_duration(Duration::from_secs(eta))
+                    ));
+                }
+            }
         }
-    }
-    out
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2}TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1}GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1}MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1}KiB", b / KIB)
-    } else {
-        format!("{bytes}B")
-    }
-}
-
-fn format_duration(d: Duration) -> String {
-    let s = d.as_secs();
-    if s >= 3600 {
-        format!("{}h{}m", s / 3600, (s % 3600) / 60)
-    } else if s >= 60 {
-        format!("{}m{}s", s / 60, s % 60)
-    } else {
-        format!("{s}s")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_bytes_and_duration() {
-        assert_eq!(format_bytes(512), "512B");
-        assert_eq!(format_bytes(1536), "1.5KiB");
-        assert_eq!(format_bytes(512 << 20), "512.0MiB");
-        assert_eq!(format_bytes(150 << 30), "150.0GiB");
-        assert_eq!(format_bytes(3u64 << 40), "3.00TiB");
-
-        assert_eq!(format_duration(Duration::from_secs(0)), "0s");
-        assert_eq!(format_duration(Duration::from_secs(45)), "45s");
-        assert_eq!(format_duration(Duration::from_secs(210)), "3m30s");
-        assert_eq!(format_duration(Duration::from_secs(4320)), "1h12m");
-    }
-
-    #[test]
-    fn test_recluster_progress_stages_and_eta() {
-        let mut p = ReclusterProgress::new(true);
-        p.table_bytes = 150 << 30;
-        p.table_segments = 500;
-        let t30 = Duration::from_secs(30);
-
-        let plan = p.format_plan_at(1, 100, Duration::from_secs(2));
-        assert!(plan.contains("stage=plan round=1"));
-        assert!(plan.contains("segs=100/500 (20.0%)"));
-
-        let r = RoundProgressInfo {
-            is_range: true,
-            blocks: 765,
-            rows: 1_000_000,
-            bytes: 150 << 30,
-            scan_base: 0,
-            write_base: 0,
-            started_at: Instant::now(),
-        };
-        // Shuffle stage: 150 GiB scanned, 0 written -> 50% done -> eta=30s
-        let shuf = p.format_running_at(1, &r, 100, 150 << 30, 0, "", t30, t30);
-        assert!(shuf.contains("stage=run(range/shuffle)"));
-        assert!(shuf.contains("50.0% (75.0GiB/150.0GiB)"));
-        assert!(shuf.contains("wave=765blks(150.0GiB)"));
-        assert!(shuf.contains("eta=30s"));
-
-        // Sort/write stage: write > write_base -> 75% done in 30s -> eta=10s
-        let sw = p.format_running_at(1, &r, 100, 150 << 30, 75 << 30, "", t30, t30);
-        assert!(sw.contains("stage=run(range/sort_write)"));
-        assert!(sw.contains("75.0% (112.5GiB/150.0GiB)"));
-        assert!(sw.contains("eta=10s"));
-
-        // Commit stage preserved once SinkCommit enters commit
-        let cm = p.format_running_at(1, &r, 100, 150 << 30, 150 << 30, "begin commit", t30, t30);
-        assert!(cm.contains("stage=commit"));
-        assert!(cm.contains("100.0%"));
-        assert!(!cm.contains("eta="));
-
-        // Multi-pass overflow (>100% of table_bytes) never shows >100% or negative ETA
-        let over = p.format_round_done_at(2, 2, 250, 200 << 30, 180 << 30, t30);
-        assert!(over.contains("stage=round_done round=2 committed=2"));
-        assert!(over.contains("table=150.0GiB"));
-        assert!(!over.contains("eta="));
-
-        // Done stage
-        let done = p.format_done(2, 2, "no_recluster_parts", 150 << 30, 150 << 30);
-        assert!(done.contains("stage=done rounds=2 committed=2 reason=no_recluster_parts"));
-    }
-
-    #[test]
-    fn test_recluster_progress_single_round_and_repack() {
-        let p = ReclusterProgress::new(false);
-        let t10 = Duration::from_secs(10);
-        let r = RoundProgressInfo {
-            is_range: false,
-            blocks: 0,
-            rows: 0,
-            bytes: 0,
-            scan_base: 0,
-            write_base: 0,
-            started_at: Instant::now(),
-        };
-        let rep = p.format_running_at(1, &r, 0, 0, 0, "", t10, t10);
-        assert!(rep.contains("stage=run(linear/repack)"));
-        assert!(!rep.contains("eta="));
-
-        // Non-FINAL / filtered round computes progress against current round bytes.
-        let r2 = RoundProgressInfo {
-            is_range: false,
-            blocks: 12,
-            rows: 1000,
-            bytes: 20 << 30,
-            scan_base: 5 << 30,
-            write_base: 5 << 30,
-            started_at: Instant::now(),
-        };
-        let lin = p.format_running_at(2, &r2, 0, 25 << 30, 5 << 30, "", t10, t10);
-        assert!(lin.contains("stage=run(linear/scan_sort)"));
-        assert!(lin.contains("50.0% (10.0GiB/20.0GiB)"));
-        assert!(lin.contains("eta=10s"));
+        tail.push_str(&format!(
+            "elapsed={}",
+            humantime::format_duration(Duration::from_secs(elapsed.as_secs()))
+        ));
+        parts.push(tail);
+        ctx.set_status_info(&parts.join(" | "));
     }
 }

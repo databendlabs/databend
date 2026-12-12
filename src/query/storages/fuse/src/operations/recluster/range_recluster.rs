@@ -235,8 +235,10 @@ pub(crate) fn choose_buckets_per_node(
         .clamp(1, MAX_BUCKETS_PER_NODE)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn range_wave_budgets(
     nodes: usize,
+    max_threads: usize,
     memory_threshold: usize,
     max_memory_usage: usize,
     sort_spilling_memory_ratio: usize,
@@ -280,11 +282,16 @@ pub(crate) fn range_wave_budgets(
     } else {
         (0, 0)
     };
+    // One Phase-B receive channel decodes ~1/max_threads of a node's Phase-A bytes
+    // before releasing its buckets; cap expanded waves so even low `max_threads`
+    // keeps an active channel within node memory.
+    let chan_cap = (limit.saturating_mul(60) / 100).saturating_mul(max_threads.max(1));
     RangeWaveBudgets {
         in_mem_wave: per_wave.saturating_mul(nodes),
         in_mem_single: per_single.saturating_mul(nodes),
         max_uncomp: limit
             .saturating_mul(5)
+            .min(chan_cap)
             .max(per_single)
             .saturating_mul(nodes),
         wave_comp_bytes,
@@ -757,6 +764,7 @@ impl FuseTable {
         let flight_compressed = settings.get_query_flight_compression()?.is_some();
         let budgets = range_wave_budgets(
             nodes,
+            max_threads,
             mutator.properties.memory_threshold,
             settings.get_max_memory_usage()? as usize,
             settings.get_sort_spilling_memory_ratio()?,
@@ -1262,18 +1270,21 @@ mod tests {
 
     #[test]
     fn test_range_wave_budgets_and_buckets() {
-        let b = range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
+        let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 30 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 10 << 30, false));
         // Overly compressible wave exceeding 5x per-node max_uncomp is rejected.
         assert!(!b.fits(150 << 30, 1 << 30, false));
+        // Low max_threads bounds max_uncomp to keep a single receive channel within node memory.
+        let low_t = range_wave_budgets(2, 1, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
+        assert!(!low_t.fits(40 << 30, 1 << 30, false));
         // Disabled Flight compression disables compressed-budget expansion.
         assert_eq!(
-            range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, true, false).wave_comp_bytes,
+            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, true, false).wave_comp_bytes,
             0
         );
         assert_eq!(
-            range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, false, true).wave_comp_bytes,
+            range_wave_budgets(4, 8, 1 << 30, 12 << 30, 60, 6 << 30, false, true).wave_comp_bytes,
             0
         );
         assert_eq!(

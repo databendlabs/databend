@@ -595,6 +595,7 @@ struct BucketInputs {
     blocks: Vec<DataBlock>,
     phase_a_bytes: usize,
     tight_bytes: usize,
+    rows: usize,
 }
 
 #[derive(Default)]
@@ -680,6 +681,7 @@ struct NodeReclusterState {
     bytes_per_block: usize,
     spill_limit: usize,
     max_bucket_bytes: usize,
+    max_live_bytes: usize,
     unpack_trigger: usize,
     num_workers: usize,
     live_workers: AtomicUsize,
@@ -690,6 +692,7 @@ struct NodeReclusterState {
     total_phase_a_comp: AtomicUsize,
     unpack_state: Mutex<UnpackState>,
     live_unpacked_bytes: AtomicUsize,
+    live_sort_bytes: Arc<AtomicUsize>,
     unpack_notify: Notify,
     bucket_blockers: Vec<AtomicUsize>,
     tight_blockers: Vec<AtomicUsize>,
@@ -796,6 +799,9 @@ impl NodeReclusterState {
             max_bucket_bytes: (spill_limit * 65 / 100)
                 .max(256 << 20)
                 .min(spill_limit.max(64 << 20)),
+            max_live_bytes: (spill_limit * 80 / 100)
+                .max(256 << 20)
+                .min(spill_limit.max(64 << 20)),
             unpack_trigger: (spill_limit * 6 / 100).clamp(192 << 20, 384 << 20),
             num_workers,
             live_workers: AtomicUsize::new(num_workers),
@@ -806,6 +812,7 @@ impl NodeReclusterState {
             total_phase_a_comp: AtomicUsize::new(0),
             unpack_state: Mutex::default(),
             live_unpacked_bytes: AtomicUsize::new(0),
+            live_sort_bytes: Arc::new(AtomicUsize::new(0)),
             unpack_notify: Notify::new(),
             bucket_blockers,
             tight_blockers,
@@ -930,6 +937,13 @@ impl NodeReclusterState {
         work
     }
 
+    fn total_live_bytes(&self) -> usize {
+        self.live_unpacked_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.tight_tracker.live.load(Ordering::Relaxed))
+            .saturating_add(self.live_sort_bytes.load(Ordering::Relaxed))
+    }
+
     fn process_unpack_work(
         &self,
         ch: usize,
@@ -948,13 +962,15 @@ impl NodeReclusterState {
                 conv,
                 &self.salt,
             )? {
-                let sz = sub.memory_size();
+                let (sz, nr) = (sub.memory_size(), sub.num_rows());
                 self.live_unpacked_bytes.fetch_add(sz, Ordering::Relaxed);
+                check_bucket_cap(local_b, self.total_live_bytes(), self.max_live_bytes)?;
                 let mut b = self.buckets[local_b].lock().unwrap();
                 b.phase_a_bytes = b.phase_a_bytes.saturating_add(sz);
+                b.rows = b.rows.saturating_add(nr);
                 check_bucket_cap(
                     local_b,
-                    b.phase_a_bytes + b.tight_bytes,
+                    bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
                     self.max_bucket_bytes,
                 )?;
                 b.blocks.push(sub);
@@ -1124,18 +1140,20 @@ impl NodeReclusterState {
                 &conv,
                 &shared.salt,
             )? {
-                let sz = sub.memory_size();
+                let (sz, nr) = (sub.memory_size(), sub.num_rows());
                 actual = actual.saturating_add(sz);
                 let mut b = shared.buckets[local_b].lock().unwrap();
                 b.tight_bytes = b.tight_bytes.saturating_add(sz);
+                b.rows = b.rows.saturating_add(nr);
                 check_bucket_cap(
                     local_b,
-                    b.phase_a_bytes + b.tight_bytes,
+                    bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
                     shared.max_bucket_bytes,
                 )?;
                 b.blocks.push(sub);
             }
             reservation.commit(actual);
+            check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)?;
             Ok(())
         })
         .await
@@ -1159,6 +1177,52 @@ impl NodeReclusterState {
         }
         self.tight_tracker.notify.notify_waiters();
         self.unpack_notify.notify_waiters();
+    }
+}
+
+/// Peak auxiliary sort bytes per row: `keyed` (16 B) + `order` (8 B) +
+/// `VariableRows` offsets (8 B).
+const SORT_AUX_BYTES_PER_ROW: usize = 32;
+const SORT_INDEX_BYTES_PER_ROW: usize = 24;
+const ORDER_BYTES_PER_ROW: usize = std::mem::size_of::<BlockIndex>();
+
+fn bucket_sort_footprint(data_bytes: usize, rows: usize) -> usize {
+    data_bytes.saturating_add(rows.saturating_mul(SORT_AUX_BYTES_PER_ROW))
+}
+
+struct SortMemGuard {
+    counter: Arc<AtomicUsize>,
+    reserved: usize,
+}
+
+impl SortMemGuard {
+    fn reserve(counter: Arc<AtomicUsize>, bytes: usize) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            counter,
+            reserved: bytes,
+        }
+    }
+
+    fn add(&mut self, extra: usize) {
+        self.counter.fetch_add(extra, Ordering::Relaxed);
+        self.reserved = self.reserved.saturating_add(extra);
+    }
+
+    fn shrink_to(&mut self, target: usize) {
+        if self.reserved > target {
+            self.counter
+                .fetch_sub(self.reserved - target, Ordering::Relaxed);
+            self.reserved = target;
+        }
+    }
+}
+
+impl Drop for SortMemGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.counter.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1244,13 +1308,39 @@ fn key_prefix_u64(key: &[u8]) -> u64 {
 fn sort_blocks_by_key(
     blocks: &[DataBlock],
     converter: &VariableRowConverter,
+    max_bucket_bytes: usize,
+    max_live_bytes: usize,
+    mut sort_guard: Option<&mut SortMemGuard>,
+    live_bytes_fn: impl Fn() -> usize,
 ) -> Result<(Vec<BlockIndex>, usize, usize)> {
     let (mut rows, mut bytes) = (0usize, 0usize);
-    let mut encoded = Vec::with_capacity(blocks.len());
     for b in blocks {
-        rows += b.num_rows();
-        bytes += b.memory_size();
-        encoded.push(converter.convert(b)?);
+        rows = rows.saturating_add(b.num_rows());
+        bytes = bytes.saturating_add(b.memory_size());
+    }
+    check_bucket_cap(0, bucket_sort_footprint(bytes, rows), max_bucket_bytes)?;
+    let idx_bytes = rows.saturating_mul(SORT_INDEX_BYTES_PER_ROW);
+    if let Some(g) = sort_guard.as_deref_mut() {
+        g.add(idx_bytes);
+    }
+    check_bucket_cap(0, live_bytes_fn(), max_live_bytes)?;
+
+    let mut encoded = Vec::with_capacity(blocks.len());
+    let mut enc_bytes = 0usize;
+    for b in blocks {
+        let enc = converter.convert(b)?;
+        let sz = enc.memory_size();
+        enc_bytes = enc_bytes.saturating_add(sz);
+        if let Some(g) = sort_guard.as_deref_mut() {
+            g.add(sz);
+        }
+        check_bucket_cap(
+            0,
+            bytes.saturating_add(enc_bytes).saturating_add(idx_bytes),
+            max_bucket_bytes,
+        )?;
+        check_bucket_cap(0, live_bytes_fn(), max_live_bytes)?;
+        encoded.push(enc);
     }
     let mut keyed: Vec<(u64, u32, u32)> = Vec::with_capacity(rows);
     for (bi, enc) in encoded.iter().enumerate() {
@@ -1265,11 +1355,11 @@ fn sort_blocks_by_key(
                 .cmp(encoded[b2 as usize].row(r2 as usize))
         })
     });
-    Ok((
-        keyed.into_iter().map(|(_, b, r)| (b, r)).collect(),
-        rows,
-        bytes,
-    ))
+    let order: Vec<BlockIndex> = keyed.into_iter().map(|(_, b, r)| (b, r)).collect();
+    if let Some(g) = sort_guard {
+        g.shrink_to(rows.saturating_mul(ORDER_BYTES_PER_ROW));
+    }
+    Ok((order, rows, bytes))
 }
 
 fn compute_balanced_output_slices(
@@ -1308,6 +1398,7 @@ struct ActiveSortedBucket {
     order: Vec<BlockIndex>,
     slices: Vec<(usize, usize)>,
     next_slice: usize,
+    _sort_guard: SortMemGuard,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1473,7 +1564,15 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
                     return Ok(());
                 }
-                let (order, rows, bytes) = sort_blocks_by_key(&inputs.blocks, &self.converter)?;
+                let mut sort_guard = SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), 0);
+                let (order, rows, bytes) = sort_blocks_by_key(
+                    &inputs.blocks,
+                    &self.converter,
+                    self.shared.max_bucket_bytes,
+                    self.shared.max_live_bytes,
+                    Some(&mut sort_guard),
+                    || self.shared.total_live_bytes(),
+                )?;
                 let slices = compute_balanced_output_slices(
                     rows,
                     bytes,
@@ -1491,6 +1590,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         order,
                         slices,
                         next_slice: 0,
+                        _sort_guard: sort_guard,
                         _permit: permit,
                     });
                 }
@@ -1727,8 +1827,53 @@ mod tests {
                 Int64Type::from_data(vec![1i64, 0]),
             ]),
         ];
-        let (order, rows, _) = sort_blocks_by_key(&blocks, &conv).unwrap();
+        let live_sort = Arc::new(AtomicUsize::new(0));
+        let mut guard = SortMemGuard::reserve(live_sort.clone(), 0);
+        let (order, rows, _) = sort_blocks_by_key(
+            &blocks,
+            &conv,
+            usize::MAX,
+            usize::MAX,
+            Some(&mut guard),
+            || live_sort.load(Ordering::Relaxed),
+        )
+        .unwrap();
         assert_eq!(rows, 5);
+        assert_eq!(live_sort.load(Ordering::Relaxed), 5 * ORDER_BYTES_PER_ROW);
+        drop(guard);
+        assert_eq!(live_sort.load(Ordering::Relaxed), 0);
+
+        // Narrow-row sort overhead (keyed + encoded + order) triggers bucket overflow before alloc.
+        let narrow_err = sort_blocks_by_key(
+            &blocks,
+            &conv,
+            bucket_sort_footprint(0, 5) - 1,
+            usize::MAX,
+            None,
+            || 0,
+        )
+        .unwrap_err();
+        assert!(
+            narrow_err
+                .message()
+                .contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+        );
+
+        // Aggregate concurrent sort memory cap triggers overflow before allocating keyed.
+        let conc_sort = Arc::new(AtomicUsize::new(1000));
+        let mut conc_guard = SortMemGuard::reserve(conc_sort.clone(), 0);
+        let conc_err = sort_blocks_by_key(
+            &blocks,
+            &conv,
+            usize::MAX,
+            1050,
+            Some(&mut conc_guard),
+            || conc_sort.load(Ordering::Relaxed),
+        )
+        .unwrap_err();
+        assert!(conc_err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
+        drop(conc_guard);
+        assert_eq!(conc_sort.load(Ordering::Relaxed), 1000);
         let sorted = DataBlock::take_blocks(&blocks, &order);
         let col = sorted.columns()[1].to_column();
         let vals = col.as_number().unwrap().as_int64().unwrap();
