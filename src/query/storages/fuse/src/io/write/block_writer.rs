@@ -191,6 +191,7 @@ impl BlockBuilder {
             func_ctx: self.ctx.get_function_context()?,
             physical_schema: self.source_schema.clone(),
             meta_locations: self.meta_locations.clone(),
+            table_meta_timestamps: self.table_meta_timestamps,
             bloom_location: self.meta_locations.block_bloom_index_location(&block_id),
             operator: self.operator.clone(),
             write_settings: self.write_settings.clone(),

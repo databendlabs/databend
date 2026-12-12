@@ -29,6 +29,7 @@ use databend_common_pipeline_transforms::AsyncTransform;
 use databend_common_pipeline_transforms::Transform;
 use databend_storages_common_index::BloomIndexBuilder;
 use databend_storages_common_index::BloomIndexType;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use log::info;
 use opendal::Operator;
 
@@ -49,6 +50,7 @@ pub struct BuildIndex {
     spec: Arc<IndexSpec>,
     operator: Operator,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
 }
 
 impl BuildIndex {
@@ -57,12 +59,14 @@ impl BuildIndex {
         spec: Arc<IndexSpec>,
         operator: Operator,
         locations: TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> Self {
         Self {
             ctx,
             spec,
             operator,
             locations,
+            table_meta_timestamps,
         }
     }
 }
@@ -105,6 +109,7 @@ impl Transform for BuildIndex {
                         .build(
                             &self.operator,
                             &self.locations,
+                            self.table_meta_timestamps,
                             &self.spec.schema,
                             &index_block,
                         )?,
@@ -116,7 +121,9 @@ impl Transform for BuildIndex {
                                 ErrorCode::RefreshIndexError("No vector index to refresh")
                             })?;
                     builder.add_block(&index_block)?;
-                    IndexArtifact::PendingVector(builder.finalize_block(&self.locations)?)
+                    IndexArtifact::PendingVector(
+                        builder.finalize_block(&self.locations, self.table_meta_timestamps)?,
+                    )
                 }
                 TableIndexType::Ngram => {
                     let args =

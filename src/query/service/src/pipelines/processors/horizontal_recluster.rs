@@ -1515,8 +1515,12 @@ mod tests {
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
         use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
         let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
-        let mut collector =
-            TransformReclusterIndexMerge::new(admission_ctx.clone(), fuse.clone(), inputs);
+        let mut collector = TransformReclusterIndexMerge::new(
+            admission_ctx.clone(),
+            fuse.clone(),
+            inputs,
+            TestFixture::default_table_meta_timestamps(),
+        );
         for source_row in (0..2).rev() {
             let mut meta = blocks[0].1.as_ref().clone();
             meta.row_count = 2;
@@ -1566,12 +1570,20 @@ mod tests {
             assert!(block_meta.block_meta.inverted_index_size.unwrap() >= meta.size);
         }
         let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
-        let mut cancelled =
-            TransformReclusterIndexMerge::new(admission_ctx.clone(), fuse.clone(), inputs.clone());
+        let mut cancelled = TransformReclusterIndexMerge::new(
+            admission_ctx.clone(),
+            fuse.clone(),
+            inputs.clone(),
+            TestFixture::default_table_meta_timestamps(),
+        );
         assert!(cancelled.on_finish(false)?.is_empty());
         let cancelled_ctx = fixture.new_query_ctx().await?;
-        let mut cancelled =
-            TransformReclusterIndexMerge::new(cancelled_ctx.clone(), fuse.clone(), inputs);
+        let mut cancelled = TransformReclusterIndexMerge::new(
+            cancelled_ctx.clone(),
+            fuse.clone(),
+            inputs,
+            TestFixture::default_table_meta_timestamps(),
+        );
         cancelled_ctx.kill(ErrorCode::aborting());
         assert!(cancelled.on_finish(true).is_err());
         let source_metas = task.inverted_index_sources.clone();
