@@ -584,6 +584,7 @@ mod tests {
             null_count: 0,
             in_memory_size: rows * 4,
             distinct_of_values: Some(1),
+            sum: None,
         });
         let mut block_meta = BlockMeta::new(
             rows,

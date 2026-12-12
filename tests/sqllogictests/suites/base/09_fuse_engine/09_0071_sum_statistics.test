@@ -1,0 +1,419 @@
+# Fuse keeps the exact sum of each top-level integer and Decimal column in its
+# column statistics. SUM of a column of a table read without a filter is folded
+# to it, and so is AVG, which the binder rewrites to SUM / COUNT. The folded
+# results must be those the aggregate functions compute.
+
+statement ok
+create or replace database db_09_0071
+
+statement ok
+use db_09_0071
+
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE t (
+  i8 TINYINT NULL,
+  u32 UINT32,
+  i64 BIGINT NULL,
+  d64 DECIMAL(10, 2) NULL,
+  d128 DECIMAL(20, 3),
+  d256 DECIMAL(50, 6) NULL,
+  f DOUBLE,
+  s STRING
+)
+
+statement ok
+INSERT INTO t VALUES
+  (-128, 1, -9000000000, -12.34, 12345678901234567.891, -1.000001, 1.5, 'a'),
+  (127, 4294967295, NULL, NULL, 0.009, NULL, 2.5, 'b'),
+  (NULL, 0, 9000000001, 99999999.99, -3.333, 12345678901234567890123456789.123456, -1, 'c')
+
+statement ok
+INSERT INTO t VALUES (1, 2, 3, 0.01, 4.000, 5.000005, 6, 'd')
+
+query T
+EXPLAIN SELECT sum(i8), sum(u32), sum(i64), sum(d64), sum(d128), sum(d256), avg(i8), avg(u32), avg(i64), avg(d64), avg(d128), avg(d256), count(*), count(i64), min(i8), max(d64) FROM t
+----
+<slt:ignore>DummyTableScan
+
+query IIIRRRRRRRRRIIIR
+SELECT sum(i8), sum(u32), sum(i64), sum(d64), sum(d128), sum(d256), avg(i8), avg(u32), avg(i64), avg(d64), avg(d128), avg(d256), count(*), count(i64), min(i8), max(d64) FROM t
+----
+0 4294967298 4 99999987.66 12345678901234568.567 12345678901234567890123456793.123460 0.0 1073741824.5 1.3333333333333333 33333329.22000000 3086419725308642.141750000 4115226300411522630041152264.374486666667 4 3 -128 99999999.99
+
+# The same results without statistics.
+query IIIRRRRRRRRR
+SELECT sum(i8), sum(u32), sum(i64), sum(d64), sum(d128), sum(d256), avg(i8), avg(u32), avg(i64), avg(d64), avg(d128), avg(d256) FROM t WHERE s <> 'zzz'
+----
+0 4294967298 4 99999987.66 12345678901234568.567 12345678901234567890123456793.123460 0.0 1073741824.5 1.3333333333333333 33333329.22000000 3086419725308642.141750000 4115226300411522630041152264.374486666667
+
+query TTTT
+SELECT typeof(sum(i8)), typeof(sum(u32)), typeof(avg(d64)), typeof(sum(d256)) FROM t
+----
+BIGINT NULL BIGINT UNSIGNED NULL DECIMAL(24, 8) NULL DECIMAL(76, 6) NULL
+
+# SUM(x + 1) is rewritten to SUM(x) + COUNT(x).
+query T
+EXPLAIN SELECT sum(i64 + 1) FROM t
+----
+<slt:ignore>DummyTableScan
+
+query I
+SELECT sum(i64 + 1) FROM t
+----
+7
+
+# Other types, a filter, a group, DISTINCT or a LIMIT read the table.
+query T
+EXPLAIN SELECT sum(f) FROM t
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT sum(i64) FROM t WHERE u32 > 1
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT sum(i64) FROM t GROUP BY s
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT sum(DISTINCT i64) FROM t
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT sum(i64) FROM (SELECT * FROM t LIMIT 2)
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+# Statistics that cover rows without values sum to NULL.
+statement ok
+CREATE TABLE t_null (a INT NULL, d DECIMAL(10, 2) NULL)
+
+statement ok
+INSERT INTO t_null VALUES (NULL, NULL), (NULL, NULL)
+
+query T
+EXPLAIN SELECT sum(a), avg(d) FROM t_null
+----
+<slt:ignore>DummyTableScan
+
+query IR
+SELECT sum(a), avg(d) FROM t_null
+----
+NULL NULL
+
+statement ok
+INSERT INTO t_null VALUES (5, 1.25)
+
+query IRRR
+SELECT sum(a), avg(a), sum(d), avg(d) FROM t_null
+----
+5 5.0 1.25 1.25000000
+
+# DELETE, UPDATE and compaction keep the sums exact.
+statement ok
+DELETE FROM t WHERE i8 = 127
+
+query T
+EXPLAIN SELECT sum(u32), sum(d128) FROM t
+----
+<slt:ignore>DummyTableScan
+
+query IR
+SELECT sum(u32), sum(d128) FROM t
+----
+3 12345678901234568.558
+
+statement ok
+UPDATE t SET u32 = u32 + 10 WHERE s = 'a'
+
+query IR
+SELECT sum(u32), sum(d128) FROM t
+----
+13 12345678901234568.558
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+query T
+EXPLAIN SELECT sum(u32), avg(i64) FROM t
+----
+<slt:ignore>DummyTableScan
+
+query IR
+SELECT sum(u32), avg(i64) FROM t
+----
+13 1.3333333333333333
+
+statement ok
+REPLACE INTO t ON (s) VALUES (2, 20, 30, 0.5, 1.000, NULL, 0, 'd')
+
+query IIIRR
+SELECT sum(i8), sum(u32), sum(i64), sum(d64), sum(d128) FROM t
+----
+-126 31 31 99999988.15 12345678901234565.558
+
+query IIIRR
+SELECT sum(i8), sum(u32), sum(i64), sum(d64), sum(d128) FROM t WHERE s <> 'zzz'
+----
+-126 31 31 99999988.15 12345678901234565.558
+
+statement ok
+TRUNCATE TABLE t
+
+query IR
+SELECT sum(u32), avg(d64) FROM t
+----
+NULL NULL
+
+# Rows written before ADD COLUMN read the default of the column.
+statement ok
+CREATE TABLE t_add (id INT)
+
+statement ok
+INSERT INTO t_add VALUES (1), (2), (3), (4)
+
+statement ok
+ALTER TABLE t_add ADD COLUMN c INT DEFAULT 5
+
+statement ok
+ALTER TABLE t_add ADD COLUMN d DECIMAL(10, 2) NULL
+
+statement ok
+INSERT INTO t_add VALUES (5, 7, 1.5)
+
+query T
+EXPLAIN SELECT sum(c), avg(c), sum(d) FROM t_add
+----
+<slt:ignore>DummyTableScan
+
+query IRR
+SELECT sum(c), avg(c), sum(d) FROM t_add
+----
+27 5.4 1.50
+
+statement ok
+OPTIMIZE TABLE t_add COMPACT
+
+query IRR
+SELECT sum(c), avg(c), sum(d) FROM t_add
+----
+27 5.4 1.50
+
+# The folded sum has the type SUM returns, also after the type of the column
+# changed. A metadata-only widening of a Decimal keeps the type of the sum.
+statement ok
+ALTER TABLE t_add MODIFY COLUMN d DECIMAL(15, 2) NULL
+
+query T
+EXPLAIN SELECT sum(d) FROM t_add
+----
+<slt:ignore>DummyTableScan
+
+query RT
+SELECT sum(d), typeof(sum(d)) FROM t_add
+----
+1.50 DECIMAL(18, 2) NULL
+
+statement ok
+ALTER TABLE t_add MODIFY COLUMN c BIGINT
+
+query IR
+SELECT sum(c), avg(c) FROM t_add
+----
+27 5.4
+
+statement ok
+CREATE TABLE t_type (u TINYINT UNSIGNED, d DECIMAL(10, 2), w DECIMAL(20, 2))
+
+statement ok
+INSERT INTO t_type VALUES (200, 1.25, 1.25), (100, 2.50, 2.50)
+
+query TTT
+SELECT typeof(sum(u)), typeof(sum(d)), typeof(sum(w)) FROM t_type
+----
+BIGINT UNSIGNED NULL DECIMAL(18, 2) NULL DECIMAL(38, 2) NULL
+
+# Signed: the sum of the rows written as unsigned is rewritten with the data.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN u SMALLINT
+
+statement ok
+INSERT INTO t_type VALUES (-400, 0.00, 0.00)
+
+# Decimal64 to Decimal128 rewrites the data and its sum.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN d DECIMAL(20, 2)
+
+# Within Decimal128 the widening is metadata-only.
+statement ok
+ALTER TABLE t_type MODIFY COLUMN w DECIMAL(30, 2)
+
+query T
+EXPLAIN SELECT sum(u), sum(d), sum(w) FROM t_type
+----
+<slt:ignore>DummyTableScan
+
+query ITRTRT
+SELECT sum(u), typeof(sum(u)), sum(d), typeof(sum(d)), sum(w), typeof(sum(w)) FROM t_type
+----
+-100 BIGINT NULL 3.75 DECIMAL(38, 2) NULL 3.75 DECIMAL(38, 2) NULL
+
+query IRR
+SELECT sum(u), sum(d), sum(w) FROM t_type WHERE u <> 1
+----
+-100 3.75 3.75
+
+# AVG is folded from the sum and the count of non-NULL values.
+statement ok
+CREATE TABLE t_avg (
+  i INT NULL,
+  u BIGINT UNSIGNED,
+  d DECIMAL(9, 1) NULL,
+  w DECIMAL(40, 5) NULL,
+  s STRING
+)
+
+statement ok
+INSERT INTO t_avg VALUES (1, 10, 0.1, -1.00001, 'a'), (NULL, 20, NULL, NULL, 'b')
+
+statement ok
+INSERT INTO t_avg VALUES (4, 30, 0.4, 3.00003, 'c'), (-2, 41, 0.2, NULL, 'd')
+
+query T
+EXPLAIN SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg
+----
+<slt:ignore>DummyTableScan
+
+# i: 3 / 3, u: 101 / 4, d: 0.7 / 3, w: 2.00002 / 2
+query RRRR
+SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg
+----
+1.0 25.25 0.2333333 1.00001000000
+
+query RRRR
+SELECT avg(i), avg(u), avg(d), avg(w) FROM t_avg WHERE s <> 'zzz'
+----
+1.0 25.25 0.2333333 1.00001000000
+
+query TTTT
+SELECT typeof(avg(i)), typeof(avg(u)), typeof(avg(d)), typeof(avg(w)) FROM t_avg
+----
+DOUBLE NULL DOUBLE NULL DECIMAL(24, 7) NULL DECIMAL(76, 11) NULL
+
+# Neither DISTINCT nor a filter can use the sum.
+query T
+EXPLAIN SELECT avg(DISTINCT u) FROM t_avg
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT avg(u) FROM t_avg WHERE i > 0
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query R
+SELECT avg(u) FROM t_avg WHERE i > 0
+----
+20.0
+
+statement ok
+DELETE FROM t_avg WHERE i IS NOT NULL
+
+query T
+EXPLAIN SELECT avg(i), avg(u), avg(d) FROM t_avg
+----
+<slt:ignore>DummyTableScan
+
+query RRR
+SELECT avg(i), avg(u), avg(d) FROM t_avg
+----
+NULL 20.0 NULL
+
+statement ok
+TRUNCATE TABLE t_avg
+
+query RR
+SELECT avg(i), avg(d) FROM t_avg
+----
+NULL NULL
+
+# A sum that overflows the result type of SUM is unknown: the aggregate
+# function reads the table and fails as it would without statistics.
+statement ok
+CREATE TABLE t_overflow (d DECIMAL(18, 0), i BIGINT)
+
+statement ok
+INSERT INTO t_overflow VALUES (999999999999999999, 9223372036854775807), (1, 1)
+
+query T
+EXPLAIN SELECT sum(d) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT sum(i) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+query T
+EXPLAIN SELECT avg(d) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+statement error Decimal overflow
+SELECT sum(d) FROM t_overflow
+
+statement error Decimal overflow
+SELECT avg(d) FROM t_overflow
+
+# Blocks with a sum merged with one without have no sum, also once their
+# segments are compacted.
+statement ok
+INSERT INTO t_overflow VALUES (-5, -5)
+
+query T
+EXPLAIN SELECT sum(d), sum(i) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+statement ok
+OPTIMIZE TABLE t_overflow COMPACT SEGMENT
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('db_09_0071', 't_overflow')
+----
+1 2
+
+query T
+EXPLAIN SELECT sum(d), sum(i) FROM t_overflow
+----
+<slt:ignore>└── TableScan<slt:ignore>
+
+# Rewritten without the row that overflowed, the block has a sum again.
+statement ok
+DELETE FROM t_overflow WHERE d = 1
+
+query T
+EXPLAIN SELECT sum(d), sum(i), avg(d) FROM t_overflow
+----
+<slt:ignore>DummyTableScan
+
+query RIR
+SELECT sum(d), sum(i), avg(d) FROM t_overflow
+----
+999999999999999994 9223372036854775802 499999999999999997.000000
+
+query RIR
+SELECT sum(d), sum(i), avg(d) FROM t_overflow WHERE i <> 0
+----
+999999999999999994 9223372036854775802 499999999999999997.000000
+
+statement ok
+drop database db_09_0071

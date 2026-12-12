@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
@@ -31,6 +32,9 @@ use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::column_sum_statistics;
+use databend_storages_common_table_meta::meta::repeated_sum_statistics;
+use databend_storages_common_table_meta::meta::sum_statistics_type;
 
 use crate::statistics::traverse_values_dfs;
 
@@ -151,7 +155,47 @@ pub fn gen_columns_statistics(
             }
         }
     }
+    set_column_sums(data_block, schema, &mut statistics);
     Ok(statistics)
+}
+
+/// Keeps in `statistics` the sums of the top-level integer and Decimal columns of
+/// `data_block`, see [`column_sums`].
+fn set_column_sums(
+    data_block: &DataBlock,
+    schema: &TableSchemaRef,
+    statistics: &mut StatisticsOfColumns,
+) {
+    for (column_id, sum) in column_sums(data_block, schema) {
+        if let Some(stats) = statistics.get_mut(&column_id) {
+            stats.sum = sum;
+        }
+    }
+}
+
+/// The sums of the top-level integer and Decimal columns of `data_block`, `None`
+/// for a sum that overflows. Nested leaves get no sum: theirs would not describe
+/// the rows of the column, those of the elements of an Array for instance.
+pub fn column_sums(
+    data_block: &DataBlock,
+    schema: &TableSchemaRef,
+) -> Vec<(ColumnId, Option<Scalar>)> {
+    data_block
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .filter_map(|(entry, field)| {
+            let data_type = DataType::from(field.data_type());
+            sum_statistics_type(&data_type)?;
+            let sum = match entry {
+                BlockEntry::Const(scalar, _, rows) => {
+                    repeated_sum_statistics(scalar.as_ref(), *rows, &data_type)
+                }
+                BlockEntry::Column(column) => column_sum_statistics(column, &data_type),
+            };
+            Some((field.column_id, sum))
+        })
+        .collect()
 }
 
 pub fn scalar_min_max(data_type: &DataType, scalar: Scalar) -> Option<(Scalar, Scalar)> {

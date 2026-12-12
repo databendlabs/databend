@@ -19,7 +19,10 @@ use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::NumberScalar;
 use databend_common_statistics::StatCount;
+use databend_storages_common_table_meta::meta::sum_statistics_type;
 
+use crate::binder::wrap_cast;
+use crate::optimizer::ir::ColumnStatSet;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
@@ -28,14 +31,22 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Aggregate;
+use crate::plans::AggregateFunction;
 use crate::plans::ConstantExpr;
 use crate::plans::DummyTableScan;
 use crate::plans::EvalScalar;
 use crate::plans::Operator;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
+use crate::plans::Scan;
 
-/// Fold simple `COUNT(*)` aggregate with statistics information.
+/// Fold simple `COUNT` and `SUM` aggregates with statistics information. `AVG`
+/// is folded too, as the binder rewrites it to `SUM / COUNT`.
+///
+/// `COUNT` needs the exact row count and null counts of its input. `SUM` also
+/// needs the exact sum of its column, which only a scan of every row of a table
+/// has: see [`ScanColumnStatistics::sum`](crate::plans::ScanColumnStatistics).
 pub struct RuleFoldCountAggregate {
     id: RuleID,
     matchers: Vec<Matcher>,
@@ -67,66 +78,168 @@ impl Rule for RuleFoldCountAggregate {
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let agg: Aggregate = s_expr.plan().clone().try_into()?;
+        if !agg.group_items.is_empty() {
+            return Ok(());
+        }
+        let is_foldable = agg.aggregate_functions.iter().all(|agg| match &agg.scalar {
+            ScalarExpr::AggregateFunction(agg_func) => {
+                matches!(agg_func.func_name.as_str(), "count" | "sum") && !agg_func.distinct
+            }
+            _ => false,
+        });
+        if !is_foldable {
+            return Ok(());
+        }
 
         let rel_expr = RelExpr::with_s_expr(s_expr);
         let input_stat_info = rel_expr.derive_cardinality_child(0, &self.stat_context)?;
+        let Some(table_card) = input_stat_info.statistics.precise_cardinality else {
+            return Ok(());
+        };
+        let column_stats = &input_stat_info.statistics.column_stats;
+        let full_scan = full_table_scan(s_expr.child(0)?, table_card);
 
-        let is_simple_count = agg.group_items.is_empty()
-            && agg.aggregate_functions.iter().all(|agg| match &agg.scalar {
-                ScalarExpr::AggregateFunction(agg_func) => {
-                    agg_func.func_name == "count" && !agg_func.distinct
-                }
-                _ => false,
-            });
-
-        if let (true, column_stats, Some(table_card)) = (
-            is_simple_count,
-            &input_stat_info.statistics.column_stats,
-            &input_stat_info.statistics.precise_cardinality,
-        ) {
-            let mut scalars = agg.aggregate_functions;
-            for item in scalars.iter_mut() {
-                let ScalarExpr::AggregateFunction(agg_func) = item.scalar.clone() else {
-                    return Ok(());
-                };
-                if agg_func.args.is_empty() {
-                    item.scalar = ScalarExpr::ConstantExpr(ConstantExpr {
-                        span: item.scalar.span(),
-                        value: Scalar::Number(NumberScalar::UInt64(*table_card)),
-                    });
-                } else if let ScalarExpr::BoundColumnRef(col) = &agg_func.args[0]
-                    && let Some(card) = column_stats.get(&col.column.index)
-                    && let StatCount::Exact(null_count) = card.null_count()
-                    && let Some(card) = table_card.checked_sub(null_count)
-                {
-                    item.scalar = ScalarExpr::ConstantExpr(ConstantExpr {
-                        span: item.scalar.span(),
-                        value: Scalar::Number(NumberScalar::UInt64(card)),
-                    });
-                } else {
-                    return Ok(());
-                }
-            }
-            if reads_non_deterministic(s_expr.child(0)?) {
-                // The count is computed from statistics derived with e.g. `now()`, which the
-                // estimate does not record.
-                self.query_specific_values.record();
-            }
-            let eval_scalar = EvalScalar { items: scalars };
-            // Collect source table indexes from the original plan for cache invalidation
-            let source_table_indexes = DummyTableScan::collect_source_tables(s_expr);
-            let dummy_table_scan = DummyTableScan::with_source_tables(source_table_indexes);
-            state.add_result(SExpr::create_unary(
-                Arc::new(eval_scalar.into()),
-                Arc::new(SExpr::create_leaf(Arc::new(dummy_table_scan.into()))),
-            ));
+        let mut scalars = agg.aggregate_functions;
+        for item in scalars.iter_mut() {
+            let ScalarExpr::AggregateFunction(agg_func) = &item.scalar else {
+                return Ok(());
+            };
+            let folded = match agg_func.func_name.as_str() {
+                "count" => fold_count(agg_func, column_stats, table_card),
+                _ => full_scan.and_then(|scan| fold_sum(agg_func, scan, column_stats, table_card)),
+            };
+            let Some(folded) = folded else {
+                return Ok(());
+            };
+            item.scalar = folded;
         }
+        if reads_non_deterministic(s_expr.child(0)?) {
+            // The count is computed from statistics derived with e.g. `now()`, which the
+            // estimate does not record.
+            self.query_specific_values.record();
+        }
+        let eval_scalar = EvalScalar { items: scalars };
+        // Collect source table indexes from the original plan for cache invalidation
+        let source_table_indexes = DummyTableScan::collect_source_tables(s_expr);
+        let dummy_table_scan = DummyTableScan::with_source_tables(source_table_indexes);
+        state.add_result(SExpr::create_unary(
+            Arc::new(eval_scalar.into()),
+            Arc::new(SExpr::create_leaf(Arc::new(dummy_table_scan.into()))),
+        ));
         Ok(())
     }
 
     fn matchers(&self) -> &[Matcher] {
         &self.matchers
     }
+}
+
+fn fold_count(
+    agg_func: &AggregateFunction,
+    column_stats: &ColumnStatSet,
+    table_card: u64,
+) -> Option<ScalarExpr> {
+    let card = match agg_func.args.as_slice() {
+        [] => table_card,
+        [ScalarExpr::BoundColumnRef(col)] => {
+            let StatCount::Exact(null_count) = column_stats.get(&col.column.index)?.null_count()
+            else {
+                return None;
+            };
+            table_card.checked_sub(null_count)?
+        }
+        _ => return None,
+    };
+    Some(ScalarExpr::ConstantExpr(ConstantExpr {
+        span: agg_func.span,
+        value: Scalar::Number(NumberScalar::UInt64(card)),
+    }))
+}
+
+/// The scan in `s_expr` if it reads all the `table_card` rows of its table, so
+/// that the sums of its column statistics are the sums of the rows it reads.
+/// The scan may be below an EvalScalar, which keeps the rows.
+fn full_table_scan(s_expr: &SExpr, table_card: u64) -> Option<&Scan> {
+    let scan = match s_expr.plan() {
+        RelOperator::Scan(scan) => scan,
+        RelOperator::EvalScalar(_) => match s_expr.child(0).ok()?.plan() {
+            RelOperator::Scan(scan) => scan,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let reads_all_rows = scan
+        .push_down_predicates
+        .as_ref()
+        .is_none_or(|predicates| predicates.is_empty())
+        && scan.secure_predicates.is_none()
+        && scan.prewhere.is_none()
+        && scan.limit.is_none()
+        && scan.sample.is_none()
+        && scan.change_type.is_none()
+        && scan.runtime_filters.is_empty()
+        && scan.inverted_index.is_none()
+        && scan.vector_index.is_none()
+        && scan
+            .statistics
+            .table_stats
+            .as_ref()
+            .and_then(|stats| stats.num_rows)
+            == Some(table_card);
+    reads_all_rows.then_some(scan)
+}
+
+/// Folds `SUM` of a column of `scan` to the sum in its statistics, or `None` if
+/// the sum is unknown, e.g. it overflows the result type.
+fn fold_sum(
+    agg_func: &AggregateFunction,
+    scan: &Scan,
+    column_stats: &ColumnStatSet,
+    table_card: u64,
+) -> Option<ScalarExpr> {
+    if !agg_func.params.is_empty() || !agg_func.sort_descs.is_empty() {
+        return None;
+    }
+    let [ScalarExpr::BoundColumnRef(col)] = agg_func.args.as_slice() else {
+        return None;
+    };
+    let index = col.column.index;
+    if !scan.columns.contains(&index) {
+        return None;
+    }
+    let sum = scan
+        .statistics
+        .column_stats
+        .get(&index)?
+        .as_ref()?
+        .sum
+        .as_ref()?;
+    let StatCount::Exact(null_count) = column_stats.get(&index)?.null_count() else {
+        return None;
+    };
+    let count = table_card.checked_sub(null_count)?;
+
+    // The constant must have exactly the type SUM returns, only without Nullable:
+    // the cast below adds Nullable, and would convert a sum of another type, e.g.
+    // one kept before the type of the column changed.
+    let return_type = agg_func.return_type.as_ref();
+    let sum_type = return_type.remove_nullable();
+    if sum_statistics_type(&col.column.data_type)? != sum_type
+        || sum.as_ref().infer_data_type() != sum_type
+    {
+        return None;
+    }
+    // SUM returns NULL without a non-NULL value.
+    let value = if count == 0 {
+        Scalar::Null
+    } else {
+        sum.clone()
+    };
+    let constant = ScalarExpr::ConstantExpr(ConstantExpr {
+        span: agg_func.span,
+        value,
+    });
+    Some(wrap_cast(&constant, return_type))
 }
 
 fn reads_non_deterministic(s_expr: &SExpr) -> bool {

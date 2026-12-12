@@ -606,6 +606,13 @@ pub trait ColumnStatisticsProvider: Send {
 
     fn average_size(&self, _column_id: ColumnId) -> Option<u64>;
 
+    /// Returns the exact sum of the non-NULL values of a top-level integer or
+    /// Decimal column over all the rows of the table, typed as `sum` returns it
+    /// without the Nullable wrapper, if known.
+    fn column_sum(&self, _column_id: ColumnId) -> Option<Scalar> {
+        None
+    }
+
     // return histogram if any
     fn histogram(&self, _column_id: ColumnId) -> Option<Histogram> {
         None

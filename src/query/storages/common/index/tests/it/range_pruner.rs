@@ -1117,6 +1117,7 @@ fn create_stats(domains: &[(&str, Scalar, Scalar)], schema: &TableSchema) -> Sta
                     null_count: 0,
                     in_memory_size: 1000,
                     distinct_of_values: None,
+                    sum: None,
                 },
             )
         })

@@ -31,6 +31,7 @@ use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::merge_column_statistics;
 pub use databend_storages_common_table_meta::meta::reduce_cluster_statistics;
+use databend_storages_common_table_meta::meta::sub_sum_statistics;
 use databend_storages_common_table_meta::meta::validate_segment_partition_statistics;
 
 const VIRTUAL_COLUMN_JSONB_TYPE: u8 = 0;
@@ -372,6 +373,10 @@ pub fn deduct_statistics_mut(l: &mut Statistics, r: &Statistics) {
                 (Some(l), Some(r)) => l.checked_sub(r),
                 _ => None,
             };
+        col_stats.sum = match (col_stats.sum.take(), &r_col_stats.sum) {
+            (Some(l), Some(r)) => sub_sum_statistics(&l, r),
+            _ => None,
+        };
         true
     });
     l.spatial_stats = None;
