@@ -19,6 +19,8 @@ use std::sync::Arc;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use opendal::Buffer;
+use opendal::Error;
+use opendal::ErrorKind;
 use opendal::Metadata;
 use opendal::Result;
 use opendal::raw::Access;
@@ -214,6 +216,7 @@ pub struct RuntimeIO<R: 'static> {
     inner: Option<R>,
     runtime: Arc<Runtime>,
     spawn_task_name: String,
+    queued: usize,
 }
 
 impl<R> RuntimeIO<R> {
@@ -230,6 +233,7 @@ impl<R> RuntimeIO<R> {
             inner: Some(inner),
             runtime,
             spawn_task_name,
+            queued: 0,
         }
     }
 }
@@ -377,34 +381,66 @@ impl<R: oio::List> oio::List for RuntimeIO<R> {
 
 impl<R: oio::Delete> oio::Delete for RuntimeIO<R> {
     fn delete(&mut self, path: &str, args: OpDelete) -> Result<()> {
-        self.inner.as_mut().unwrap().delete(path, args)
+        self.inner
+            .as_mut()
+            .expect("deleter must be valid")
+            .delete(path, args)?;
+        self.queued += 1;
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<usize> {
-        if self.runtime.is_current() {
-            return self
-                .inner
+        let res = if self.runtime.is_current() {
+            self.inner
                 .as_mut()
                 .expect("deleter must be valid")
                 .flush()
-                .await;
+                .await
+        } else {
+            let mut r = self.inner.take().expect("deleter must be valid");
+            let runtime = self.runtime.clone();
+
+            let (r, res) = runtime
+                .spawn_named(
+                    async move {
+                        let res = r.flush().await;
+                        (r, res)
+                    },
+                    self.spawn_task_name.clone(),
+                )
+                .await
+                .expect("join must success");
+            self.inner = Some(r);
+            res
+        };
+
+        // Guard OpenDAL 0.55's Deleter::close() against looping forever or underflowing
+        // cur_size when the inner deleter deduplicates paths or reports zero progress.
+        let deleted = res?;
+        if deleted > self.queued {
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "deleter flush reported {} deleted paths exceeding {} queued",
+                    deleted, self.queued
+                ),
+            ));
         }
-
-        let mut r = self.inner.take().expect("deleter must be valid");
-        let runtime = self.runtime.clone();
-
-        let (r, res) = runtime
-            .spawn_named(
-                async move {
-                    let res = r.flush().await;
-                    (r, res)
-                },
-                self.spawn_task_name.clone(),
+        if deleted == 0 && self.queued > 0 {
+            // Mark temporary so an outer RetryLayer retries recoverable all-temporary
+            // batch delete responses with backoff, while permanently stuck or duplicate
+            // batches terminate once retries are exhausted instead of looping forever.
+            return Err(Error::new(
+                ErrorKind::Unexpected,
+                format!(
+                    "deleter flush made no progress with {} queued path(s) remaining",
+                    self.queued
+                ),
             )
-            .await
-            .expect("join must success");
-        self.inner = Some(r);
-        res
+            .set_temporary());
+        }
+        self.queued -= deleted;
+        Ok(deleted)
     }
 }
 
@@ -535,6 +571,233 @@ mod tests {
                 .iter()
                 .all(|context| context.task_id != caller_context.task_id)
         );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MockBatchDeleteAccess;
+
+    #[derive(Clone, Debug)]
+    struct MockBatchDelete;
+
+    impl oio::BatchDelete for MockBatchDelete {
+        async fn delete_once(&self, _path: String, _args: OpDelete) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete_batch(
+            &self,
+            batch: Vec<(String, OpDelete)>,
+        ) -> Result<oio::BatchDeleteResult> {
+            Ok(oio::BatchDeleteResult {
+                succeeded: batch,
+                failed: Vec::new(),
+            })
+        }
+    }
+
+    impl Access for MockBatchDeleteAccess {
+        type Reader = ();
+        type Writer = ();
+        type Lister = ();
+        type Deleter = oio::BatchDeleter<MockBatchDelete>;
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                delete: true,
+                delete_max_size: Some(100),
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn delete(&self) -> Result<(RpDelete, Self::Deleter)> {
+            Ok((RpDelete::default(), oio::BatchDeleter::new(MockBatchDelete)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedDeleteAccess {
+        outcomes: Arc<Mutex<std::collections::VecDeque<Result<usize>>>>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct ScriptedDeleter {
+        outcomes: Arc<Mutex<std::collections::VecDeque<Result<usize>>>>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl oio::Delete for ScriptedDeleter {
+        fn delete(&mut self, _path: &str, _args: OpDelete) -> Result<()> {
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> Result<usize> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .expect("outcomes lock must be valid")
+                .pop_front()
+                .unwrap_or(Ok(0))
+        }
+    }
+
+    impl Access for ScriptedDeleteAccess {
+        type Reader = ();
+        type Writer = ();
+        type Lister = ();
+        type Deleter = ScriptedDeleter;
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                delete: true,
+                delete_max_size: Some(100),
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn delete(&self) -> Result<(RpDelete, Self::Deleter)> {
+            Ok((RpDelete::default(), ScriptedDeleter {
+                outcomes: self.outcomes.clone(),
+                flushes: self.flushes.clone(),
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_deleter_flush_guards_duplicate_and_zero_progress() -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        use opendal::layers::RetryLayer;
+
+        let runtime = Arc::new(Runtime::with_worker_threads(
+            1,
+            Some("runtime-layer-delete-guard".to_string()),
+        )?);
+        let fast_retry = || {
+            RetryLayer::new()
+                .with_min_delay(Duration::from_millis(1))
+                .with_max_delay(Duration::from_millis(2))
+                .with_max_times(2)
+        };
+
+        // 1. Duplicate paths through OpenDAL 0.55 BatchDeleter terminate with persistent
+        //    Unexpected after bounded retries instead of looping forever.
+        let op = opendal::OperatorBuilder::new(MockBatchDeleteAccess)
+            .layer(RuntimeLayer::new(runtime.clone()))
+            .layer(fast_retry())
+            .finish();
+        let mut deleter = op.deleter().await?;
+        deleter.delete("dup/file").await?;
+        deleter.delete("dup/file").await?;
+        let err = tokio::time::timeout(Duration::from_secs(2), deleter.close())
+            .await
+            .expect("deleter.close() must not hang on duplicate paths")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(!err.is_temporary());
+
+        // 2. Empty deleter close succeeds cleanly.
+        let mut empty = op.deleter().await?;
+        empty.close().await?;
+
+        // 3. Recoverable all-temporary zero-progress batch (e.g. S3 HTTP 200 SlowDown in
+        //    release builds) is retried by RetryLayer and succeeds.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let op_retry_recover = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(0), Ok(2)]))),
+            flushes: flushes.clone(),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .layer(fast_retry())
+        .finish();
+        let mut deleter = op_retry_recover.deleter().await?;
+        deleter.delete("a").await?;
+        deleter.delete("b").await?;
+        deleter.close().await?;
+        assert_eq!(flushes.load(Ordering::SeqCst), 2);
+
+        // 4. Permanently zero-progress batch exhausts bounded retries and fails cleanly.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let op_retry_stuck = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                Ok(0),
+                Ok(0),
+                Ok(0),
+            ]))),
+            flushes: flushes.clone(),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .layer(fast_retry())
+        .finish();
+        let mut deleter = op_retry_stuck.deleter().await?;
+        deleter.delete("a").await?;
+        deleter.delete("b").await?;
+        let err = tokio::time::timeout(Duration::from_secs(2), deleter.close())
+            .await
+            .expect("deleter.close() must not hang on persistent zero-progress flush")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(!err.is_temporary());
+        assert_eq!(flushes.load(Ordering::SeqCst), 3);
+
+        // 5. Without RetryLayer, zero progress fails immediately with temporary Unexpected.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let op_zero = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(0)]))),
+            flushes: flushes.clone(),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .finish();
+        let mut deleter = op_zero.deleter().await?;
+        deleter.delete("a").await?;
+        let err = deleter.close().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(err.is_temporary());
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+        // 6. Reporting more deleted paths than queued is permanent (not retried) and
+        //    prevents cur_size underflow.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let op_over = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([Ok(3)]))),
+            flushes: flushes.clone(),
+        })
+        .layer(RuntimeLayer::new(runtime.clone()))
+        .layer(fast_retry())
+        .finish();
+        let mut deleter = op_over.deleter().await?;
+        deleter.delete("a").await?;
+        let err = deleter.close().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(!err.is_temporary());
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+        // 7. Partial progress interleaved with a transient zero-progress flush succeeds.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let op_partial = opendal::OperatorBuilder::new(ScriptedDeleteAccess {
+            outcomes: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                Ok(1),
+                Ok(0),
+                Ok(1),
+            ]))),
+            flushes: flushes.clone(),
+        })
+        .layer(RuntimeLayer::new(runtime))
+        .layer(fast_retry())
+        .finish();
+        let mut deleter = op_partial.deleter().await?;
+        deleter.delete("a").await?;
+        deleter.delete("b").await?;
+        deleter.close().await?;
+        assert_eq!(flushes.load(Ordering::SeqCst), 3);
+
         Ok(())
     }
 }
