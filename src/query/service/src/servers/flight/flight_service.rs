@@ -93,6 +93,8 @@ impl FlightService {
         let cert = tokio::fs::read(conf.query.common.rpc_tls_server_cert.as_str()).await?;
         let key = tokio::fs::read(conf.query.common.rpc_tls_server_key.as_str()).await?;
         let server_identity = Identity::from_pem(cert, key);
+        // tonic builds the rustls config from the process-wide default provider.
+        databend_common_base::tls::ensure_crypto_provider();
         let tls_conf = ServerTlsConfig::new().identity(server_identity);
         Ok(tls_conf)
     }

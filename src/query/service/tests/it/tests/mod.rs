@@ -15,5 +15,6 @@
 mod catalog;
 
 pub(crate) mod tls_constants;
+pub(crate) mod tls_probe;
 
 pub use catalog::create_catalog;

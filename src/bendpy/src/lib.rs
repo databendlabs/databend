@@ -57,6 +57,8 @@ fn init_embedded(_py: Python, data_path: &str) -> PyResult<()> {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Config creation failed: {}", e))
     })?;
 
+    databend_common_base::tls::ensure_crypto_provider();
+
     // Initialize global instance
     GlobalInstance::init_production();
 

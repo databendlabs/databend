@@ -219,6 +219,8 @@ impl SpawnApi for DatabendRuntime {
                         action: "loading".to_string(),
                         message: e.to_string(),
                     })?;
+                // tonic builds the rustls config from the process-wide default provider.
+                databend_common_base::tls::ensure_crypto_provider();
                 let tls = ClientTlsConfig::new()
                     .domain_name(tls.domain_name)
                     .ca_certificate(Certificate::from_pem(cert));

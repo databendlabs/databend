@@ -80,6 +80,8 @@ struct Config {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    databend_common_base::tls::ensure_crypto_provider();
+
     let config = Config::parse();
     let client_config = config.client_config.load()?;
 

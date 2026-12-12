@@ -674,6 +674,8 @@ enum CtlCommand {
 ///   ```
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn main() -> anyhow::Result<()> {
+    databend_common_base::tls::ensure_crypto_provider();
+
     let app = App::parse();
 
     let mut builder = tokio::runtime::Builder::new_current_thread();
