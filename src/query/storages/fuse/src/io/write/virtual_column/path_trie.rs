@@ -366,7 +366,12 @@ mod tests {
 
         for (path, leaf) in &observed {
             if matches!(path.as_str(), "variations" | "empty_obj" | "empty_arr") {
-                assert_eq!(leaf.kind(), jsonb::LeafKind::Container);
+                let kind = if path == "empty_obj" {
+                    jsonb::LeafKind::Object
+                } else {
+                    jsonb::LeafKind::Array
+                };
+                assert_eq!(leaf.kind(), kind);
                 let slice = &bytes[leaf.offset()..leaf.offset() + leaf.len()];
                 assert!(jsonb::RawJsonb::new(slice).to_value().is_ok());
             }
