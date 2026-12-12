@@ -38,17 +38,26 @@ use opendal::Operator;
 use crate::FuseTable;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
+use crate::io::PendingMultipartFinish;
 use crate::io::StreamBlockBuilder;
 use crate::io::StreamBlockProperties;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 
+enum ResumeAfterUpload {
+    Consume,
+    Serialize,
+    Finalize,
+}
+
 enum State {
     Consume,
     Collect(DataBlock),
     Serialize,
+    UploadParts { resume: ResumeAfterUpload },
     Finalize,
     Flush,
+    CompleteMultipart(Box<PendingMultipartFinish>),
 }
 
 pub struct TransformBlockBuilder {
@@ -121,16 +130,23 @@ impl Processor for TransformBlockBuilder {
     }
 
     fn event(&mut self) -> Result<Event> {
-        if matches!(
-            self.state,
-            State::Collect(_) | State::Serialize | State::Flush | State::Finalize
-        ) {
-            return Ok(Event::Sync);
-        }
-
         if self.output.is_finished() {
+            // Drop any in-progress builder/pending multipart finish promptly so active S3
+            // multipart uploads are aborted instead of leaked.
+            self.builder = None;
+            self.state = State::Consume;
             self.input.finish();
             return Ok(Event::Finished);
+        }
+
+        match self.state {
+            State::Collect(_) | State::Serialize | State::Flush | State::Finalize => {
+                return Ok(Event::Sync);
+            }
+            State::UploadParts { .. } | State::CompleteMultipart(_) => {
+                return Ok(Event::Async);
+            }
+            State::Consume => {}
         }
 
         if !self.output.can_push() {
@@ -197,8 +213,26 @@ impl Processor for TransformBlockBuilder {
                     let builder = self.get_or_create_builder()?;
                     builder.write(b)?;
 
-                    if builder.need_flush() {
+                    let need_flush = builder.need_flush();
+                    let has_pending = builder.has_pending_uploads();
+
+                    if need_flush {
                         self.need_flush = true;
+                        if has_pending {
+                            self.state = State::UploadParts {
+                                resume: ResumeAfterUpload::Consume,
+                            };
+                        }
+                        return Ok(());
+                    }
+
+                    if has_pending {
+                        let resume = if self.input_data.is_empty() {
+                            ResumeAfterUpload::Consume
+                        } else {
+                            ResumeAfterUpload::Serialize
+                        };
+                        self.state = State::UploadParts { resume };
                         return Ok(());
                     }
                 }
@@ -207,16 +241,51 @@ impl Processor for TransformBlockBuilder {
                 while let Some((_, b)) = self.input_data.pop_front() {
                     let builder = self.get_or_create_builder()?;
                     builder.write(b)?;
+
+                    if builder.has_pending_uploads() {
+                        self.state = State::UploadParts {
+                            resume: ResumeAfterUpload::Finalize,
+                        };
+                        return Ok(());
+                    }
                 }
                 self.state = State::Flush;
             }
             State::Flush => {
-                let builder = self.builder.take().unwrap();
-                if !builder.is_empty() {
-                    let serialized = builder.finish()?;
-                    self.output_data = Some(DataBlock::empty_with_meta(Box::new(serialized)));
+                if let Some(builder) = self.builder.take() {
+                    if !builder.is_empty() {
+                        if builder.has_active_multipart() {
+                            let pending = builder.finish_multipart_prepare()?;
+                            self.state = State::CompleteMultipart(Box::new(pending));
+                            self.need_flush = false;
+                            return Ok(());
+                        }
+                        let serialized = builder.finish()?;
+                        self.output_data = Some(DataBlock::empty_with_meta(Box::new(serialized)));
+                    }
                 }
                 self.need_flush = false;
+            }
+            _ => return Err(ErrorCode::Internal("It's a bug.")),
+        }
+        Ok(())
+    }
+
+    async fn async_process(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.state, State::Consume) {
+            State::UploadParts { resume } => {
+                if let Some(builder) = self.builder.as_mut() {
+                    builder.upload_pending_parts().await?;
+                }
+                self.state = match resume {
+                    ResumeAfterUpload::Consume => State::Consume,
+                    ResumeAfterUpload::Serialize => State::Serialize,
+                    ResumeAfterUpload::Finalize => State::Finalize,
+                };
+            }
+            State::CompleteMultipart(pending) => {
+                let serialized = pending.complete().await?;
+                self.output_data = Some(DataBlock::empty_with_meta(Box::new(serialized)));
             }
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }

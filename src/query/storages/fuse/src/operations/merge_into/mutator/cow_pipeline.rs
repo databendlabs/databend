@@ -404,7 +404,7 @@ mod tests {
             None,
         );
         BlockSerialization {
-            block_raw_data: opendal::Buffer::from(bb.to_vec()),
+            block_raw_data: Some(opendal::Buffer::from(bb.to_vec())),
             block_meta,
             block_indexes: PendingBlockIndexOutput {
                 bloom: Some(PendingBloomIndex {

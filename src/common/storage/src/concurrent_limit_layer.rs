@@ -187,8 +187,12 @@ impl ConcurrentLimitLayer {
     ///
     /// This permits will applied to all operations.
     pub fn new(permits: usize) -> Self {
+        Self::from_semaphore(Arc::new(Semaphore::new(permits)))
+    }
+
+    pub(crate) fn from_semaphore(operation_semaphore: Arc<Semaphore>) -> Self {
         Self {
-            operation_semaphore: Arc::new(Semaphore::new(permits)),
+            operation_semaphore,
         }
     }
 }

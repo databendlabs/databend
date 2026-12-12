@@ -96,10 +96,12 @@ pub use operator::IcebergFileIO;
 pub use operator::OperatorRegistry;
 pub use operator::check_operator;
 pub use operator::init_operator;
+pub use operator::init_operator_handle_with_policy_scope;
 pub use operator::init_operator_observed;
 pub use operator::init_operator_with_policy_scope;
 
 mod operator_cache;
+pub use operator_cache::OperatorHandle;
 
 mod retry_stats;
 pub use retry_stats::RetryStats;
@@ -109,6 +111,11 @@ pub use crate::metrics::StorageMetrics;
 pub use crate::metrics::StorageMetricsLayer;
 
 mod runtime_layer;
+
+mod s3_multipart;
+pub use s3_multipart::CompletedMultipartPart;
+pub use s3_multipart::MultipartUploader;
+pub use s3_multipart::S3MultipartClient;
 
 mod s3_region;
 pub use s3_region::auto_detect_storage_params;

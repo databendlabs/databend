@@ -22,6 +22,7 @@ use arrow_schema::Schema;
 use chrono::Utc;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnId;
@@ -34,9 +35,15 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_storage::MultipartUploader;
+use databend_common_storage::StorageMetrics;
 use databend_storages_common_blocks::BlockParquetWriter;
+use databend_storages_common_blocks::ColumnMultipartConfig;
+use databend_storages_common_blocks::ColumnMultipartPlanner;
 use databend_storages_common_blocks::NdvProvider;
+use databend_storages_common_blocks::PlannedPart;
 use databend_storages_common_blocks::SerializedParquet;
+use databend_storages_common_blocks::StreamingParquetWriter;
 use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexBuilder;
@@ -44,12 +51,21 @@ use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::NgramArgs;
 use databend_storages_common_index::RangeIndex;
+use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockHLLState;
+use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
+use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::SpatialStatistics;
+use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
+use uuid::Uuid;
 
 use crate::FuseStorageFormat;
 use crate::FuseTable;
@@ -62,9 +78,11 @@ use crate::io::SpatialIndexBuilder;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
 use crate::io::VirtualColumnBuilder;
+use crate::io::VirtualColumnState;
 use crate::io::WriteSettings;
 use crate::io::create_inverted_index_builders;
 use crate::io::write::BlockStatsBuilder;
+use crate::io::write::SpatialIndexState;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
 use crate::io::write::block_index::PendingSpatialIndex;
@@ -73,19 +91,25 @@ use crate::io::write::block_index::WrittenInvertedIndex;
 use crate::io::write::block_index::collect_inverted_index_metas;
 use crate::io::write::stream::ColumnStatisticsState;
 use crate::io::write::stream::block_builder::ArrowParquetWriter::Initialized;
+use crate::io::write::stream::block_builder::ArrowParquetWriter::InitializedStreaming;
+use crate::io::write::stream::multipart::MultipartUploadSession;
 use crate::operations::column_parquet_metas;
 
 pub struct UninitializedArrowWriter {
     write_settings: WriteSettings,
     arrow_schema: Arc<Schema>,
     table_schema: TableSchemaRef,
+    s3_multipart_uploader: Option<Arc<dyn MultipartUploader>>,
 }
 impl UninitializedArrowWriter {
-    fn init(&self, cols_ndv_info: ColumnsNdvInfo) -> Result<BlockParquetWriter> {
+    fn build_writer_properties(
+        &self,
+        cols_ndv_info: ColumnsNdvInfo,
+    ) -> Arc<parquet::file::properties::WriterProperties> {
         let write_settings = &self.write_settings;
         let num_rows = cols_ndv_info.num_rows;
 
-        let writer_properties = Arc::new(build_parquet_writer_properties(
+        Arc::new(build_parquet_writer_properties(
             write_settings.table_compression,
             write_settings.enable_parquet_dictionary,
             Some(cols_ndv_info),
@@ -95,28 +119,62 @@ impl UninitializedArrowWriter {
             write_settings.data_page_rows,
             write_settings.data_page_bytes,
             write_settings.string_dictionary_page_size,
-        ));
+        ))
+    }
+
+    fn init(&self, cols_ndv_info: ColumnsNdvInfo) -> Result<BlockParquetWriter> {
+        let writer_properties = self.build_writer_properties(cols_ndv_info);
         Ok(BlockParquetWriter::new(
             self.arrow_schema.clone(),
             writer_properties,
         ))
+    }
+
+    fn init_streaming(
+        &self,
+        cols_ndv_info: ColumnsNdvInfo,
+        uploader: Arc<dyn MultipartUploader>,
+    ) -> Result<StreamingArrowWriter> {
+        let writer_properties = self.build_writer_properties(cols_ndv_info);
+        Ok(StreamingArrowWriter {
+            inner: StreamingParquetWriter::new(self.arrow_schema.clone(), writer_properties),
+            planner: ColumnMultipartPlanner::new(ColumnMultipartConfig::default()),
+            uploader,
+            pending_parts: Vec::new(),
+            session: None,
+        })
     }
 }
 
 pub struct InitializedArrowWriter {
     inner: BlockParquetWriter,
 }
+
+pub struct StreamingArrowWriter {
+    inner: StreamingParquetWriter,
+    planner: ColumnMultipartPlanner,
+    uploader: Arc<dyn MultipartUploader>,
+    pending_parts: Vec<PlannedPart>,
+    session: Option<MultipartUploadSession>,
+}
+
 pub enum ArrowParquetWriter {
     Uninitialized(UninitializedArrowWriter),
     Initialized(InitializedArrowWriter),
+    InitializedStreaming(StreamingArrowWriter),
 }
 impl ArrowParquetWriter {
-    fn new_uninitialized(write_settings: WriteSettings, table_schema: TableSchemaRef) -> Self {
+    fn new_uninitialized(
+        write_settings: WriteSettings,
+        table_schema: TableSchemaRef,
+        s3_multipart_uploader: Option<Arc<dyn MultipartUploader>>,
+    ) -> Self {
         let arrow_schema = Arc::new(table_schema.as_ref().into());
         ArrowParquetWriter::Uninitialized(UninitializedArrowWriter {
             write_settings,
             arrow_schema,
             table_schema,
+            s3_multipart_uploader,
         })
     }
 
@@ -124,28 +182,50 @@ impl ArrowParquetWriter {
         let ArrowParquetWriter::Uninitialized(uninitialized) = self else {
             unreachable!("Unexpected writer state: ArrowParquetWriter has been initialized");
         };
-        let inner = uninitialized.init(cols_ndv_info)?;
-        *self = ArrowParquetWriter::Initialized(InitializedArrowWriter { inner });
+        if let Some(uploader) = uninitialized.s3_multipart_uploader.clone() {
+            let streaming = uninitialized.init_streaming(cols_ndv_info, uploader)?;
+            *self = ArrowParquetWriter::InitializedStreaming(streaming);
+        } else {
+            let inner = uninitialized.init(cols_ndv_info)?;
+            *self = ArrowParquetWriter::Initialized(InitializedArrowWriter { inner });
+        }
         Ok(())
     }
 
     fn write(&mut self, block: DataBlock) -> Result<()> {
-        let Initialized(writer) = self else {
-            unreachable!("ArrowParquetWriter::write called before initialization");
-        };
-        // The streaming writer encodes and compresses the block's columns immediately into
-        // per-leaf column writers, so buffered memory is the compressed pages, not raw blocks.
-        writer.inner.write_block(block)?;
+        match self {
+            Initialized(writer) => {
+                // The streaming writer encodes and compresses the block's columns immediately into
+                // per-leaf column writers, so buffered memory is the compressed pages, not raw blocks.
+                writer.inner.write_block(block)?;
+            }
+            InitializedStreaming(writer) => {
+                writer.inner.write_block(block)?;
+            }
+            ArrowParquetWriter::Uninitialized(_) => {
+                unreachable!("ArrowParquetWriter::write called before initialization");
+            }
+        }
         Ok(())
     }
 
     /// Encode all buffered blocks into a single row group, returning the per-column
     /// metadata together with the serialized parquet bytes as opendal chunks.
     fn finish(self, schema: &TableSchemaRef) -> Result<(HashMap<ColumnId, ColumnMeta>, Buffer)> {
-        let Initialized(writer) = self else {
-            unreachable!("ArrowParquetWriter::finish called before initialization");
+        let SerializedParquet { payload, metadata } = match self {
+            Initialized(writer) => writer.inner.finish()?,
+            InitializedStreaming(writer) => {
+                if writer.planner.has_uploaded() || writer.session.is_some() {
+                    return Err(ErrorCode::Internal(
+                        "ArrowParquetWriter::finish called on active multipart streaming writer",
+                    ));
+                }
+                writer.inner.finish()?.into_single_put()?
+            }
+            ArrowParquetWriter::Uninitialized(_) => {
+                unreachable!("ArrowParquetWriter::finish called before initialization");
+            }
         };
-        let SerializedParquet { payload, metadata } = writer.inner.finish()?;
         let col_metas = column_parquet_metas(&metadata, schema)?;
         Ok((col_metas, Buffer::from(payload)))
     }
@@ -155,8 +235,29 @@ impl ArrowParquetWriter {
         // estimate that `need_flush` can use directly.
         match self {
             Initialized(writer) => writer.inner.compressed_size(),
+            InitializedStreaming(writer) => writer.inner.compressed_size(),
             ArrowParquetWriter::Uninitialized(_) => 0,
         }
+    }
+}
+
+/// Prepared finalization state for a block whose data file is being uploaded via
+/// S3 non-contiguous multipart upload.
+pub(crate) struct PendingMultipartFinish {
+    session: MultipartUploadSession,
+    final_parts: Vec<PlannedPart>,
+    serialized: BlockSerialization,
+}
+
+impl PendingMultipartFinish {
+    /// Uploads remaining parts and completes the S3 multipart upload, returning
+    /// the finalized [`BlockSerialization`] (`block_raw_data == None`).
+    pub(crate) async fn complete(self) -> Result<BlockSerialization> {
+        let expected_size = self.serialized.block_meta.file_size as usize;
+        self.session
+            .finish_and_complete(self.final_parts, expected_size)
+            .await?;
+        Ok(self.serialized)
     }
 }
 
@@ -179,6 +280,7 @@ impl NdvProvider for ColumnsNdvInfo {
 pub struct StreamBlockBuilder {
     properties: Arc<StreamBlockProperties>,
     block_writer: ArrowParquetWriter,
+    block_location: Option<(Location, Uuid)>,
     inverted_index_writers: Vec<(String, InvertedIndexWriter)>,
     bloom_index_builder: BloomIndexBuilder,
     virtual_column_builder: Option<VirtualColumnBuilder>,
@@ -199,6 +301,7 @@ impl StreamBlockBuilder {
             FuseStorageFormat::Parquet => ArrowParquetWriter::new_uninitialized(
                 properties.write_settings.clone(),
                 properties.source_schema.clone(),
+                properties.s3_multipart_uploader.clone(),
             ),
             FuseStorageFormat::Unsupported => {
                 return Err(crate::unsupported_storage_format_error());
@@ -251,6 +354,7 @@ impl StreamBlockBuilder {
         Ok(StreamBlockBuilder {
             properties,
             block_writer,
+            block_location: None,
             inverted_index_writers,
             bloom_index_builder,
             virtual_column_builder,
@@ -314,14 +418,105 @@ impl StreamBlockBuilder {
         }
 
         self.block_writer.write(block)?;
+
+        // When S3 column streaming is active, plan any ready >= 5 MiB column parts so
+        // the pipeline can upload and free them asynchronously before the next batch.
+        if let InitializedStreaming(writer) = &mut self.block_writer {
+            let est_scale = Self::estimate_growth_scale(
+                &self.properties.block_thresholds,
+                self.row_count,
+                self.block_size,
+            );
+            let parts = writer
+                .planner
+                .plan_early_parts(&mut writer.inner, est_scale)?;
+            if !parts.is_empty() {
+                writer.pending_parts.extend(parts);
+            }
+        }
+        if self.has_pending_uploads() {
+            let (block_location, _) = self.get_or_gen_block_location();
+            if let InitializedStreaming(writer) = &mut self.block_writer
+                && writer.session.is_none()
+            {
+                writer.session = Some(MultipartUploadSession::new(
+                    writer.uploader.clone(),
+                    self.properties.data_metrics.clone(),
+                    block_location.0,
+                ));
+            }
+        }
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<BlockSerialization> {
-        let (block_location, block_id) = self
-            .properties
-            .meta_locations
-            .gen_block_location(self.properties.table_meta_timestamps);
+    pub fn has_pending_uploads(&self) -> bool {
+        matches!(
+            &self.block_writer,
+            InitializedStreaming(writer) if !writer.pending_parts.is_empty()
+        )
+    }
+
+    pub fn has_active_multipart(&self) -> bool {
+        matches!(
+            &self.block_writer,
+            InitializedStreaming(writer) if writer.session.is_some()
+        )
+    }
+
+    pub async fn upload_pending_parts(&mut self) -> Result<()> {
+        let InitializedStreaming(writer) = &mut self.block_writer else {
+            return Ok(());
+        };
+        let parts = std::mem::take(&mut writer.pending_parts);
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let Some(session) = writer.session.as_mut() else {
+            return Err(ErrorCode::Internal(
+                "pending multipart parts exist without an active upload session",
+            ));
+        };
+        session.upload_parts(parts).await
+    }
+
+    fn get_or_gen_block_location(&mut self) -> (Location, Uuid) {
+        self.block_location
+            .get_or_insert_with(|| {
+                self.properties
+                    .meta_locations
+                    .gen_block_location(self.properties.table_meta_timestamps)
+            })
+            .clone()
+    }
+
+    fn estimate_growth_scale(
+        thresholds: &BlockThresholds,
+        row_count: usize,
+        block_size: usize,
+    ) -> f64 {
+        let row_scale = if row_count > 0 {
+            thresholds.min_rows_per_block as f64 / row_count as f64
+        } else {
+            1.0
+        };
+        let byte_scale = if block_size > 0 {
+            (thresholds.min_bytes_per_block * 2) as f64 / block_size as f64
+        } else {
+            1.0
+        };
+        row_scale.min(byte_scale).clamp(1.0, 64.0)
+    }
+
+    fn finalize_non_data_artifacts(
+        mut self,
+    ) -> Result<(
+        ArrowParquetWriter,
+        FinalizedNonDataArtifacts,
+        usize,
+        usize,
+        Arc<StreamBlockProperties>,
+    )> {
+        let (block_location, block_id) = self.get_or_gen_block_location();
 
         let bloom_index_location = self
             .properties
@@ -398,11 +593,6 @@ impl StreamBlockBuilder {
             (Vec::new(), None)
         };
 
-        let vector_index_size = (!vector_index_state.is_empty())
-            .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
-        let vector_index_metas =
-            collect_inverted_index_metas(vector_index_state.iter().map(|(meta, _)| meta.clone()));
-
         let (spatial_index_state, spatial_stats) =
             if let Some(ref mut spatial_index_builder) = self.spatial_index_builder {
                 let spatial_index_location = self
@@ -414,13 +604,61 @@ impl StreamBlockBuilder {
             } else {
                 (None, None)
             };
+
+        Ok((
+            self.block_writer,
+            FinalizedNonDataArtifacts {
+                block_location,
+                bloom_index_state,
+                column_hlls,
+                column_top_n,
+                col_stats,
+                written_inverted,
+                virtual_column_state,
+                path_statistics,
+                vector_index_state,
+                vector_stats,
+                spatial_index_state,
+                spatial_stats,
+            },
+            self.row_count,
+            self.block_size,
+            self.properties,
+        ))
+    }
+
+    fn build_block_serialization(
+        row_count: usize,
+        block_size: usize,
+        write_settings: &WriteSettings,
+        artifacts: FinalizedNonDataArtifacts,
+        col_metas: HashMap<ColumnId, ColumnMeta>,
+        block_raw_data: Option<Buffer>,
+        file_size: u64,
+    ) -> BlockSerialization {
+        let FinalizedNonDataArtifacts {
+            block_location,
+            bloom_index_state,
+            column_hlls,
+            column_top_n,
+            col_stats,
+            written_inverted,
+            virtual_column_state,
+            path_statistics,
+            vector_index_state,
+            vector_stats,
+            spatial_index_state,
+            spatial_stats,
+        } = artifacts;
+
+        let vector_index_size = (!vector_index_state.is_empty())
+            .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
+        let vector_index_metas =
+            collect_inverted_index_metas(vector_index_state.iter().map(|(meta, _)| meta.clone()));
+
         let spatial_index_size = spatial_index_state.as_ref().map(|v| v.size);
         let spatial_index_location = spatial_index_state.as_ref().map(|v| v.location.clone());
 
-        let (col_metas, block_raw_data) =
-            self.block_writer.finish(&self.properties.source_schema)?;
-
-        let file_size = block_raw_data.len();
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(written_inverted.len());
         for inverted in &written_inverted {
@@ -429,9 +667,9 @@ impl StreamBlockBuilder {
         }
         let inverted_index_metas = collect_inverted_index_metas(inverted_index_metas);
         let block_meta = BlockMeta {
-            row_count: self.row_count as u64,
-            block_size: self.block_size as u64,
-            file_size: file_size as u64,
+            row_count: row_count as u64,
+            block_size: block_size as u64,
+            file_size,
             col_stats,
             col_metas,
             // Stream block writing is only enabled for tables without a cluster key, so cluster
@@ -444,7 +682,7 @@ impl StreamBlockBuilder {
                 .as_ref()
                 .map(|v| v.size)
                 .unwrap_or_default(),
-            compression: self.properties.write_settings.table_compression.into(),
+            compression: write_settings.table_compression.into(),
             inverted_index_size,
             inverted_index_metas: Some(inverted_index_metas),
             vector_index_size,
@@ -480,7 +718,7 @@ impl StreamBlockBuilder {
                 statistics: None,
             }),
         };
-        let serialized = BlockSerialization {
+        BlockSerialization {
             block_raw_data,
             block_meta,
             block_indexes,
@@ -488,14 +726,82 @@ impl StreamBlockBuilder {
             path_statistics,
             column_hlls: column_hlls.map(BlockHLLState::Deserialized),
             column_top_n,
-        };
-        Ok(serialized)
+        }
     }
+
+    pub fn finish(self) -> Result<BlockSerialization> {
+        let (block_writer, artifacts, row_count, block_size, properties) =
+            self.finalize_non_data_artifacts()?;
+        let (col_metas, block_raw_data) = block_writer.finish(&properties.source_schema)?;
+        let file_size = block_raw_data.len() as u64;
+        Ok(Self::build_block_serialization(
+            row_count,
+            block_size,
+            &properties.write_settings,
+            artifacts,
+            col_metas,
+            Some(block_raw_data),
+            file_size,
+        ))
+    }
+
+    pub(crate) fn finish_multipart_prepare(self) -> Result<PendingMultipartFinish> {
+        let (block_writer, artifacts, row_count, block_size, properties) =
+            self.finalize_non_data_artifacts()?;
+        let InitializedStreaming(writer) = block_writer else {
+            return Err(ErrorCode::Internal(
+                "finish_multipart_prepare called on non-streaming block writer",
+            ));
+        };
+        if !writer.pending_parts.is_empty() {
+            return Err(ErrorCode::Internal(
+                "finish_multipart_prepare called with undrained pending multipart parts",
+            ));
+        }
+        let finished = writer.inner.finish()?;
+        let (final_parts, parquet_meta, file_size) = writer.planner.finish_parts(finished)?;
+        let col_metas = column_parquet_metas(&parquet_meta, &properties.source_schema)?;
+
+        let session = writer.session.ok_or_else(|| {
+            ErrorCode::Internal("finish_multipart_prepare called without active upload session")
+        })?;
+        let serialized = Self::build_block_serialization(
+            row_count,
+            block_size,
+            &properties.write_settings,
+            artifacts,
+            col_metas,
+            None,
+            file_size,
+        );
+        Ok(PendingMultipartFinish {
+            session,
+            final_parts,
+            serialized,
+        })
+    }
+}
+
+struct FinalizedNonDataArtifacts {
+    block_location: Location,
+    bloom_index_state: Option<BloomIndexState>,
+    column_hlls: Option<BlockHLL>,
+    column_top_n: Option<BlockTopN>,
+    col_stats: HashMap<ColumnId, ColumnStatistics>,
+    written_inverted: Vec<WrittenInvertedIndex>,
+    virtual_column_state: Option<VirtualColumnState>,
+    path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    vector_index_state: Vec<(BlockIndexMeta, PendingIndexFile)>,
+    vector_stats: Option<StatisticsOfVectorColumns>,
+    spatial_index_state: Option<SpatialIndexState>,
+    spatial_stats: Option<HashMap<ColumnId, SpatialStatistics>>,
 }
 
 pub struct StreamBlockProperties {
     pub(crate) ctx: Arc<dyn TableContext>,
     pub(crate) operator: Operator,
+    pub(crate) data_metrics: Arc<StorageMetrics>,
+    pub(crate) s3_multipart_uploader: Option<Arc<dyn MultipartUploader>>,
     pub(crate) write_settings: WriteSettings,
     pub(crate) block_thresholds: BlockThresholds,
 
@@ -606,9 +912,12 @@ impl StreamBlockProperties {
             }
         }
         let table_indexes = table.table_info.meta.indexes.clone();
+        let s3_multipart_uploader = table.create_s3_multipart_uploader(&ctx)?;
         Ok(Arc::new(StreamBlockProperties {
             ctx,
             operator: table.get_operator(),
+            data_metrics: table.data_metrics.clone(),
+            s3_multipart_uploader,
             meta_locations: table.meta_location_generator().clone(),
             block_thresholds: table.get_block_thresholds(),
             source_schema,

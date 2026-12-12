@@ -59,6 +59,7 @@ use opendal::layers::RetryLayer;
 use opendal::layers::TimeoutLayer;
 use opendal::raw::HttpClient;
 use opendal::services;
+use tokio::sync::Semaphore;
 
 use crate::StorageConfig;
 use crate::StorageHttpClient;
@@ -68,6 +69,7 @@ use crate::config::EndpointPolicyScope;
 use crate::fault_injection_layer::FaultInjectionLayer;
 use crate::http_client::get_storage_http_client;
 use crate::metrics_layer::METRICS_LAYER;
+use crate::operator_cache::OperatorHandle;
 use crate::operator_cache::get_operator_cache;
 use crate::retry_stats::RetryStats;
 use crate::runtime_layer::RuntimeLayer;
@@ -79,7 +81,7 @@ static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, S
 /// operators are shared by everything on the node that uses the same storage parameters, so
 /// this is the way to attribute retries to one activity.
 pub fn init_operator_observed(cfg: &StorageParams, stats: Arc<RetryStats>) -> Result<Operator> {
-    init_operator_uncached_with(cfg, EndpointPolicyScope::Trusted, Some(stats))
+    init_operator_observed_internal(cfg, stats)
 }
 
 /// init_operator will init an opendal operator based on storage config.
@@ -99,21 +101,48 @@ pub fn init_operator_with_policy_scope(
         .map_err(|e| Error::other(anyhow!("Failed to get or create operator: {}", e)))
 }
 
+/// Get or create a shared cached [`OperatorHandle`] so callers can retain both the
+/// operator and its shared IO concurrency semaphore across LRU evictions.
+pub fn init_operator_handle_with_policy_scope(
+    cfg: &StorageParams,
+    endpoint_policy_scope: EndpointPolicyScope,
+) -> Result<OperatorHandle> {
+    let cache = get_operator_cache();
+    cache
+        .get_or_create_handle(cfg, endpoint_policy_scope)
+        .map_err(|e| Error::other(anyhow!("Failed to get or create operator handle: {}", e)))
+}
+
 /// init_operator_uncached will init an opendal operator without caching.
 /// This function creates a new operator every time it's called.
+#[cfg(test)]
 pub(crate) fn init_operator_uncached(
     cfg: &StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> Result<Operator> {
+    init_operator_uncached_with(cfg, endpoint_policy_scope, None).map(|(op, _)| op)
+}
+
+pub(crate) fn init_operator_uncached_with_semaphore(
+    cfg: &StorageParams,
+    endpoint_policy_scope: EndpointPolicyScope,
+) -> Result<(Operator, Option<Arc<Semaphore>>)> {
     init_operator_uncached_with(cfg, endpoint_policy_scope, None)
+}
+
+fn init_operator_observed_internal(
+    cfg: &StorageParams,
+    stats: Arc<RetryStats>,
+) -> Result<Operator> {
+    init_operator_uncached_with(cfg, EndpointPolicyScope::Trusted, Some(stats)).map(|(op, _)| op)
 }
 
 fn init_operator_uncached_with(
     cfg: &StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
     retry_stats: Option<Arc<RetryStats>>,
-) -> Result<Operator> {
-    let op = match &cfg {
+) -> Result<(Operator, Option<Arc<Semaphore>>)> {
+    let (op, semaphore) = match &cfg {
         StorageParams::Azblob(cfg) => build_operator(
             init_azblob_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
@@ -141,13 +170,13 @@ fn init_operator_uncached_with(
         )?,
         StorageParams::Http(cfg) => {
             let (builder, layer) = init_http_operator(cfg)?;
-            build_operator(
+            let (op, sem) = build_operator(
                 builder,
                 cfg.network_config.as_ref(),
                 endpoint_policy_scope,
                 retry_stats,
-            )?
-            .layer(layer)
+            )?;
+            (op.layer(layer), sem)
         }
         StorageParams::Ipfs(cfg) => build_operator(
             init_ipfs_operator(cfg)?,
@@ -205,7 +234,7 @@ fn init_operator_uncached_with(
         }
     };
 
-    Ok(op)
+    Ok((op, semaphore))
 }
 
 /// Please take care about the timing of calling opendal's `finish`.
@@ -231,7 +260,7 @@ fn build_operator<B: Builder>(
     cfg: Option<&StorageNetworkParams>,
     endpoint_policy_scope: EndpointPolicyScope,
     retry_stats: Option<Arc<RetryStats>>,
-) -> Result<Operator> {
+) -> Result<(Operator, Option<Arc<Semaphore>>)> {
     let ob = Operator::new(builder)?
         // Timeout layer is required to be the first layer so that internal
         // futures can be cancelled safely when the timeout is reached.
@@ -320,16 +349,19 @@ fn build_operator<B: Builder>(
         }
     }
 
+    let mut io_semaphore = None;
     if let Some(permits) = max_concurrent_request {
         if permits != 0 {
-            op = op.layer(ConcurrentLimitLayer::new(permits));
+            let sem = Arc::new(Semaphore::new(permits));
+            op = op.layer(ConcurrentLimitLayer::from_semaphore(sem.clone()));
+            io_semaphore = Some(sem);
         }
     }
 
-    Ok(op)
+    Ok((op, io_semaphore))
 }
 
-fn get_http_client(
+pub(crate) fn get_http_client(
     cfg: Option<&StorageNetworkParams>,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> StorageHttpClient {
@@ -672,7 +704,7 @@ fn init_s3_operator(
 }
 
 /// Empty, or one DNS label such as `us-east-1`.
-fn is_valid_s3_region(region: &str) -> bool {
+pub(crate) fn is_valid_s3_region(region: &str) -> bool {
     let bytes = region.as_bytes();
     bytes.is_empty()
         || (bytes.len() <= 63

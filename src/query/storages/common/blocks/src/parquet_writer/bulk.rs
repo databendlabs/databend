@@ -117,7 +117,7 @@ impl io::Write for ChunkedWriteBuffer {
 /// [`ByteArrayEncoder`] (zero-copy byte arrays + dictionary) or the generic
 /// column encoder, mirroring arrow-rs `get_arrow_column_writer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LeafEncoderKind {
+pub(super) enum LeafEncoderKind {
     ByteArray,
     Column,
 }
@@ -125,7 +125,7 @@ enum LeafEncoderKind {
 /// Classify the leaf columns of an arrow schema in parquet leaf order, replicating
 /// arrow-rs `ArrowColumnWriterFactory::get_arrow_column_writer` so we preserve the
 /// `ByteArrayEncoder` optimization (including dictionaries of byte types).
-fn classify_schema(schema: &Schema) -> Vec<LeafEncoderKind> {
+pub(super) fn classify_schema(schema: &Schema) -> Vec<LeafEncoderKind> {
     let mut kinds = Vec::new();
     for field in schema.fields() {
         classify_data_type(field.data_type(), &mut kinds);

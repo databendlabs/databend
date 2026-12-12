@@ -18,6 +18,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Instant;
 
+use arrow_schema::Schema;
 use chrono::Utc;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::LimitMemGuard;
@@ -42,10 +43,13 @@ use databend_common_metrics::storage::metrics_inc_block_vector_index_write_nums;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_nums;
+use databend_common_metrics::storage::metrics_inc_block_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_write_nums;
+use databend_storages_common_blocks::ColumnWiseParquetWriter;
 use databend_storages_common_blocks::SerializedParquet;
 use databend_storages_common_blocks::blocks_to_parquet_with_stats;
+use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
@@ -131,7 +135,9 @@ pub async fn write_data(
 
 #[derive(Debug)]
 pub struct BlockSerialization {
-    pub block_raw_data: Buffer,
+    /// `Some(buf)` when the block data file still needs to be written; `None` when the
+    /// block data file has already been uploaded (e.g. via column-wise or streaming multipart).
+    pub block_raw_data: Option<Buffer>,
     pub block_meta: BlockMeta,
     pub block_indexes: PendingBlockIndexOutput,
     pub virtual_column_state: Option<VirtualColumnState>,
@@ -170,6 +176,52 @@ pub struct BlockBuilder {
 
 impl BlockBuilder {
     pub fn build<F>(&self, data_block: DataBlock, f: F) -> Result<BlockSerialization>
+    where F: Fn(DataBlock, &ClusterStatsGenerator) -> Result<ClusterStatsState> {
+        let (mut serialized, data_block) = self.prepare(data_block, f)?;
+        let (col_metas, buffer) = serialize_block_with_column_stats(
+            &self.write_settings,
+            &self.source_schema,
+            Some(&serialized.block_meta.col_stats),
+            data_block,
+        )?;
+        serialized.block_meta.file_size = buffer.len() as u64;
+        serialized.block_meta.col_metas = col_metas;
+        serialized.block_raw_data = Some(buffer);
+        Ok(serialized)
+    }
+
+    /// Like [`Self::build`], but defers parquet encoding: returns a [`ColumnWiseParquetWriter`]
+    /// that encodes one column at a time so each can be uploaded before the next is encoded.
+    /// The returned `block_meta` has `file_size == 0` and empty `col_metas`; the caller fills
+    /// them in once the upload completes. Only valid for [`FuseStorageFormat::Parquet`].
+    pub fn build_column_wise<F>(
+        &self,
+        data_block: DataBlock,
+        f: F,
+    ) -> Result<(BlockSerialization, ColumnWiseParquetWriter, TableSchemaRef)>
+    where
+        F: Fn(DataBlock, &ClusterStatsGenerator) -> Result<ClusterStatsState>,
+    {
+        let (serialized, data_block) = self.prepare(data_block, f)?;
+        let schema = Arc::new(self.source_schema.remove_virtual_computed_fields());
+        let props = build_parquet_writer_properties(
+            self.write_settings.table_compression,
+            self.write_settings.enable_parquet_dictionary,
+            Some(&serialized.block_meta.col_stats),
+            None,
+            data_block.num_rows(),
+            &schema,
+            self.write_settings.data_page_rows,
+            self.write_settings.data_page_bytes,
+            self.write_settings.string_dictionary_page_size,
+        );
+        let arrow_schema = Arc::new(Schema::from(schema.as_ref()));
+        let writer = ColumnWiseParquetWriter::new(arrow_schema, Arc::new(props), data_block)?;
+        Ok((serialized, writer, schema))
+    }
+
+    /// Everything in [`Self::build`] except encoding the data block itself.
+    fn prepare<F>(&self, data_block: DataBlock, f: F) -> Result<(BlockSerialization, DataBlock)>
     where F: Fn(DataBlock, &ClusterStatsGenerator) -> Result<ClusterStatsState> {
         let partition_stats = self
             .cluster_stats_gen
@@ -277,13 +329,6 @@ impl BlockBuilder {
         )?;
 
         let block_size = data_block.estimate_block_size(data_block.num_columns()) as u64;
-        let (col_metas, buffer) = serialize_block_with_column_stats(
-            &self.write_settings,
-            &self.source_schema,
-            Some(&col_stats),
-            data_block,
-        )?;
-        let file_size = buffer.len() as u64;
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
         for inverted in &block_indexes.inverted {
@@ -294,9 +339,9 @@ impl BlockBuilder {
         let block_meta = BlockMeta {
             row_count,
             block_size,
-            file_size,
+            file_size: 0,
             col_stats,
-            col_metas,
+            col_metas: HashMap::new(),
             cluster_stats,
             partition_stats,
             location: block_location,
@@ -354,7 +399,7 @@ impl BlockBuilder {
             })
             .transpose()?;
         let serialized = BlockSerialization {
-            block_raw_data: buffer,
+            block_raw_data: None,
             block_meta,
             block_indexes,
             virtual_column_state,
@@ -362,7 +407,7 @@ impl BlockBuilder {
             column_hlls,
             column_top_n,
         };
-        Ok(serialized)
+        Ok((serialized, data_block))
     }
 }
 
@@ -397,9 +442,19 @@ impl BlockWriter {
 
     pub async fn write_down(
         dal: &Operator,
+        mut serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        if let Some(raw) = serialized.block_raw_data.take() {
+            Self::write_down_data_block(dal, raw, &serialized.block_meta.location.0).await?;
+        }
+        Self::write_down_except_data(dal, serialized).await
+    }
+
+    /// Write indexes and virtual columns of an already-uploaded data block, returning its meta.
+    async fn write_down_except_data(
+        dal: &Operator,
         serialized: BlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        let block_location = serialized.block_meta.location.0.clone();
         let extended_block_meta = Self::build_extended_block_meta(
             serialized.block_meta,
             serialized.column_hlls,
@@ -408,7 +463,6 @@ impl BlockWriter {
             serialized.path_statistics,
         );
 
-        Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
         Self::write_down_block_indexes(dal, serialized.block_indexes).await?;
         Self::write_down_virtual_column_state(dal, serialized.virtual_column_state).await?;
 
@@ -430,8 +484,14 @@ impl BlockWriter {
             serialized.path_statistics,
         );
 
+        let write_data_fut = async {
+            if let Some(raw) = serialized.block_raw_data {
+                Self::write_down_data_block(dal, raw, &block_location).await?;
+            }
+            Ok::<_, ErrorCode>(())
+        };
         tokio::try_join!(
-            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
+            write_data_fut,
             Self::write_down_block_indexes(dal, serialized.block_indexes),
             Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
         )?;
@@ -474,7 +534,7 @@ impl BlockWriter {
         write_data(raw_block_data, dal, block_location).await?;
 
         metrics_inc_block_write_nums(1);
-        metrics_inc_block_write_nums(size as u64);
+        metrics_inc_block_write_bytes(size as u64);
         metrics_inc_block_write_milliseconds(start.elapsed().as_millis() as u64);
 
         Ok(())
