@@ -406,7 +406,11 @@ ORDER BY l.id;
 
 # An OR in the non-equi part of ON makes the filter select rows out of order:
 # k=1 and k=4 pass the first branch, k=2 the second, and k=3 neither.
-# Only k=3 may be padded with NULLs.
+# Only k=3 may be padded with NULLs. All 4 candidates must land in one probe
+# round to get the selection [0, 3, 1], so drop `max_block_size = 2` from above.
+statement ok
+unset max_block_size;
+
 statement ok
 set disable_join_reorder = 1;
 
