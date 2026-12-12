@@ -34,6 +34,7 @@ use super::string_value;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
 use crate::table_functions::TableArgs;
+use crate::table_functions::get_vacuum_target;
 pub struct FuseVacuumDropAggregatingIndex {
     args: FuseVacuumDropAggregatingIndexArgs,
 }
@@ -81,15 +82,14 @@ impl SimpleTableFunc for FuseVacuumDropAggregatingIndex {
         let mut table_ids = Vec::new();
         let mut num_removed_files = Vec::new();
         let catalog = ctx.get_default_catalog()?;
-        let tenant = ctx.get_tenant();
-        let table = match &self.args.database_table {
-            Some((database_name, table_name)) => Some(
-                catalog
-                    .get_table(&tenant, database_name, table_name)
-                    .await?,
-            ),
-            None => None,
-        };
+        let table = get_vacuum_target(
+            ctx.as_ref(),
+            self.args
+                .database_table
+                .as_ref()
+                .map(|(database_name, table_name)| (database_name.as_str(), table_name.as_str())),
+        )
+        .await?;
 
         if let Some(table) = table {
             let table_id = table.get_id();

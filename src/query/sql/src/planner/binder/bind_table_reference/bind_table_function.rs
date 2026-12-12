@@ -270,7 +270,7 @@ impl Binder {
                             &func_name.name,
                         )?;
                     let (s_expr, bind_context) =
-                        self.bind_base_table_inner(bind_context, alias, sample, table)?;
+                        self.bind_base_table_inner(bind_context, alias, sample, table, false)?;
                     return Ok(Some((s_expr, bind_context)));
                 }
                 _ => (),
@@ -293,7 +293,7 @@ impl Binder {
                 .catalogs
                 .get_default_catalog(self.ctx.session_state()?)?
                 .get_table_function(&func_name.name, table_args)?;
-            self.bind_base_table_inner(bind_context, alias, sample, table_meta)
+            self.bind_base_table_inner(bind_context, alias, sample, table_meta, true)
         }
     }
 
@@ -303,6 +303,7 @@ impl Binder {
         alias: &Option<TableAlias>,
         sample: &Option<SampleConfig>,
         table: Arc<dyn TableFunction>,
+        builtin: bool,
     ) -> Result<(SExpr, BindContext)> {
         let table_alias_name = if let Some(table_alias) = alias {
             Some(normalize_identifier(&table_alias.name, &self.name_resolution_ctx).name)
@@ -318,6 +319,12 @@ impl Binder {
             false,
             None,
         );
+        if builtin {
+            // The privilege check must not take a system table of the same name for this call.
+            self.metadata
+                .write()
+                .set_source_of_table_function(table_index);
+        }
         let (s_expr, mut bind_context) =
             self.bind_base_table(bind_context, "system", table_index, None, sample, true)?;
         if let Some(alias) = alias {
