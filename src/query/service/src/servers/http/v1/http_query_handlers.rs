@@ -752,7 +752,7 @@ pub(crate) async fn query_handler(
             if let Some(query) = http_query_manager.get_query(&ctx.query_id) {
                 query.check_owner(ctx)?;
                 info!("get retry to start query: {}", ctx.query_id);
-                let resp = query.get_response_page(0).await.map_err(|err| {
+                let resp = query.get_retried_start_response().await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
                         ctx.query_id,

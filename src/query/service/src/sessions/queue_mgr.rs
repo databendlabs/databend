@@ -63,6 +63,7 @@ use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use tokio::sync::AcquireError as TokioAcquireError;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::time::error::Elapsed;
@@ -227,7 +228,9 @@ impl<Data: QueueData> QueueManager<Data> {
 
         let start_time = SystemTime::now();
         let instant = Instant::now();
-        let mut timeout = data.timeout();
+        // The statement timeout bounds the whole queued wait, across all stages.
+        let timeout = data.timeout();
+        let remaining = || timeout.saturating_sub(instant.elapsed());
         let mut guards = vec![];
 
         if let Some(workload_group) = ThreadTracker::workload_group() {
@@ -253,7 +256,7 @@ impl<Data: QueueData> QueueManager<Data> {
                 ));
 
                 let semaphore = workload_group.semaphore.clone();
-                let acquire = tokio::time::timeout(timeout, semaphore.clone().acquire_owned());
+                let acquire = tokio::time::timeout(remaining(), semaphore.clone().acquire_owned());
                 let queue_future = AcquireQueueFuture::create(data.clone(), acquire, self.clone());
 
                 guards.push(queue_future.await?);
@@ -269,11 +272,11 @@ impl<Data: QueueData> QueueManager<Data> {
                     instant.elapsed().as_secs_f64()
                 );
 
-                timeout -= instant.elapsed();
-
                 // Prevent concurrent access to meta and serialize the submission of acquire requests.
                 // This ensures that at most permits + nodes acquirers will be in the queue at any given time.
-                let _guard = workload_group.mutex.clone().lock_owned().await;
+                let _guard = Self::lock_queue_mutex(&workload_group.mutex, remaining())
+                    .await
+                    .inspect_err(|_| incr_session_queue_acquire_timeout_count())?;
                 let queue_length = self.length();
                 data.set_status(&format!(
                     "[WAITING] Workload group '{}' global limit: acquiring distributed semaphore, {} queries waiting",
@@ -285,7 +288,7 @@ impl<Data: QueueData> QueueManager<Data> {
                         data.clone(),
                         workload_group.queue_key.clone(),
                         permits as u64,
-                        workload_group_timeout,
+                        std::cmp::min(workload_group_timeout, remaining()),
                     )
                     .await?;
 
@@ -293,7 +296,6 @@ impl<Data: QueueData> QueueManager<Data> {
                     "Successfully acquired from global workload semaphore. elapsed: {:?}",
                     instant.elapsed()
                 );
-                timeout -= instant.elapsed();
                 guards.push(workload_queue_guard);
             }
         }
@@ -363,8 +365,9 @@ impl<Data: QueueData> QueueManager<Data> {
         instant: Instant,
     ) -> Result<Vec<AcquireQueueGuardInner>> {
         let mut guards = vec![];
+        let remaining = || timeout.saturating_sub(instant.elapsed());
 
-        let acquire = tokio::time::timeout(timeout, self.semaphore.clone().acquire_owned());
+        let acquire = tokio::time::timeout(remaining(), self.semaphore.clone().acquire_owned());
         let queue_future = AcquireQueueFuture::create(data.clone(), acquire, self.clone());
 
         let acquire_res = match queue_future.await {
@@ -380,10 +383,14 @@ impl<Data: QueueData> QueueManager<Data> {
 
                 // Prevent concurrent access to meta and serialize the submission of acquire requests.
                 // This ensures that at most permits + nodes acquirers will be in the queue at any given time.
-                let _guard = self.tokio_mutex.clone().lock_owned().await;
-                let acquire = tokio::time::timeout(timeout, semaphore_acquire);
-                let queue_future = AcquireQueueFuture::create(data, acquire, self.clone());
-                queue_future.await
+                match Self::lock_queue_mutex(&self.tokio_mutex, remaining()).await {
+                    Ok(_guard) => {
+                        let acquire = tokio::time::timeout(remaining(), semaphore_acquire);
+                        let queue_future = AcquireQueueFuture::create(data, acquire, self.clone());
+                        queue_future.await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Ok(v) => Ok(v),
             Err(e) => Err(e),
@@ -420,6 +427,16 @@ impl<Data: QueueData> QueueManager<Data> {
                 Err(e)
             }
         }
+    }
+
+    /// Waits for a queue mutex for at most the rest of the statement timeout.
+    async fn lock_queue_mutex(
+        mutex: &Arc<TokioMutex<()>>,
+        timeout: Duration,
+    ) -> Result<OwnedMutexGuard<()>> {
+        tokio::time::timeout(timeout, mutex.clone().lock_owned())
+            .await
+            .map_err(|_elapsed| ErrorCode::Timeout("Query queuing timeout exceeded"))
     }
 
     pub(crate) fn add_entity(&self, inner: Inner<Data>) -> Data::Key {

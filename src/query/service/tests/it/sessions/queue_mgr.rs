@@ -1111,3 +1111,115 @@ async fn test_workload_group_with_timeout() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+fn workload_group_with_one_slot(id: &str) -> Arc<WorkloadGroupResource> {
+    let mut quotas = HashMap::new();
+    quotas.insert(MAX_CONCURRENCY_QUOTA_KEY.to_string(), QuotaValue::Number(1));
+    Arc::new(WorkloadGroupResource {
+        meta: WorkloadGroup {
+            id: id.to_string(),
+            name: id.to_string(),
+            quotas,
+        },
+        queue_key: format!("{id}_queue"),
+        permits: 1,
+        mutex: Arc::new(Default::default()),
+        semaphore: Arc::new(Semaphore::new(1)),
+        mem_stat: MemStat::create(String::new()),
+        max_memory_usage: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        destroy_fn: None,
+    })
+}
+
+// The statement timeout bounds the whole queued wait. Waiting for most of it in
+// the workload group's local semaphore must neither panic nor reject a query
+// that is admitted in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_workload_group_timeout_budget_does_not_panic() -> anyhow::Result<()> {
+    let metastore = create_meta_store().await?;
+    let queue = QueueManager::<TestData>::create(10, metastore, false);
+    let workload_group = workload_group_with_one_slot("test_timeout_budget");
+
+    let mut tracking_payload = ThreadTracker::new_tracking_payload();
+    tracking_payload.workload_group_resource = Some(workload_group.clone());
+    let _tracking_guard = ThreadTracker::tracking(tracking_payload);
+
+    let holder = queue
+        .acquire(TestData::new(
+            "budget_holder".to_string(),
+            "budget_holder".to_string(),
+        ))
+        .await?;
+
+    let waiter = TestData::with_timeout(
+        "budget_waiter".to_string(),
+        "budget_waiter".to_string(),
+        Duration::from_millis(1500),
+    );
+    let queue_clone = queue.clone();
+    let handle =
+        databend_common_base::runtime::spawn(async move { queue_clone.acquire(waiter).await });
+
+    // The waiter spends 1s of its 1.5s in the local semaphore.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    drop(holder);
+
+    let admitted = handle
+        .await
+        .expect("acquiring from the queue must not panic");
+    assert!(admitted.is_ok(), "{:?}", admitted.err());
+    assert_eq!(queue.length(), 0);
+    Ok(())
+}
+
+// A query waiting for the global statement queue's mutex, while another query
+// of the same node holds it waiting for the meta semaphore, still times out
+// after its own statement timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_global_queue_mutex_wait_honors_timeout() -> anyhow::Result<()> {
+    let metastore = create_meta_store().await?;
+    let node1 = QueueManager::<TestData>::create(2, metastore.clone(), true);
+    let node2 = QueueManager::<TestData>::create(2, metastore, true);
+    let lock = "test_global_mutex_wait".to_string();
+
+    // Another node fills the global capacity of 2.
+    let other1 = node2
+        .acquire(TestData::new(lock.clone(), "other1".to_string()))
+        .await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let other2 = node2
+        .acquire(TestData::new(lock.clone(), "other2".to_string()))
+        .await?;
+
+    // On node1, the first query waits for the meta semaphore holding the mutex.
+    let queue = node1.clone();
+    let holder = TestData::new(lock.clone(), "mutex_holder".to_string());
+    let holder = databend_common_base::runtime::spawn(async move { queue.acquire(holder).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let queue = node1.clone();
+    let waiter = TestData::with_timeout(
+        lock.clone(),
+        "mutex_waiter".to_string(),
+        Duration::from_millis(500),
+    );
+    let instant = Instant::now();
+    let waiter = databend_common_base::runtime::spawn(async move {
+        let res = queue.acquire(waiter).await;
+        (res, instant.elapsed())
+    });
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    drop(other1);
+    drop(other2);
+
+    let (res, elapsed) = waiter.await.unwrap();
+    assert!(
+        res.as_ref().is_err_and(|e| e.code() == ErrorCode::TIMEOUT),
+        "expected a queue timeout, got {:?} after {elapsed:?}",
+        res.map(|_| ())
+    );
+    assert!(elapsed < Duration::from_millis(2000), "{elapsed:?}");
+    holder.await.unwrap()?;
+    Ok(())
+}

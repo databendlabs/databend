@@ -1,0 +1,156 @@
+{
+  "module": "HttpQueryLifecycle",
+  "constants": {
+    "Rows": 1,
+    "InitTxn": "AutoCommit",
+    "MaxReq": 4,
+    "MaxLoss": 1,
+    "AllowAbandon": true,
+    "AllowTimeout": true,
+    "SessionPolicy": "replay",
+    "BailIfStopped": true,
+    "PageSavesTxn": true
+  },
+  "invariants": [
+    "TypeOK",
+    "SessionHandoff",
+    "TxnHandoff",
+    "NoExecAfterStartingKill",
+    "NoStateUri",
+    "NoUnchangedResend"
+  ],
+  "matrix": {
+    "Rows": [
+      0,
+      1
+    ],
+    "InitTxn": [
+      "AutoCommit",
+      "Active"
+    ]
+  },
+  "cases": {
+    "regression_session_dedupe": {
+      "constants": {
+        "SessionPolicy": "dedupe"
+      },
+      "violation": "SessionHandoff"
+    },
+    "regression_resend_on_every_stopped_reply": {
+      "constants": {
+        "SessionPolicy": "stopped"
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "regression_v2_resend_to_polls": {
+      "constants": {
+        "SessionPolicy": "v2"
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "regression_v3_first_poll_repeats_post_session": {
+      "constants": {
+        "SessionPolicy": "v3"
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "mutation_polls_replayable": {
+      "constants": {
+        "SessionPolicy": "pollsReplay"
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "mutation_sticky_resend": {
+      "constants": {
+        "SessionPolicy": "sticky",
+        "MaxReq": 5,
+        "Rows": 0
+      },
+      "violation": "NoUnchangedResend"
+    },
+    "mutation_no_retried_post_flag": {
+      "constants": {
+        "SessionPolicy": "noRetriedPost",
+        "MaxLoss": 2,
+        "Rows": 0
+      },
+      "violation": "SessionHandoff"
+    },
+    "mutation_no_resend_after_another_reply": {
+      "constants": {
+        "SessionPolicy": "noSupersede"
+      },
+      "violation": "SessionHandoff"
+    },
+    "regression_execute_after_starting_close": {
+      "constants": {
+        "BailIfStopped": false
+      },
+      "violation": "NoExecAfterStartingKill"
+    },
+    "mutation_no_page_save": {
+      "constants": {
+        "PageSavesTxn": false
+      },
+      "violation": "TxnHandoff"
+    },
+    "witness_done_after_retry": {
+      "witness": "NeverDoneAfterRetry"
+    },
+    "witness_saved_by_page": {
+      "witness": "NeverPageSave"
+    },
+    "witness_saved_by_stop": {
+      "witness": "NeverStopSave"
+    },
+    "witness_close_while_starting": {
+      "witness": "NeverStartingKill"
+    },
+    "limit_two_lost_replies": {
+      "constants": {
+        "MaxLoss": 2,
+        "Rows": 0
+      },
+      "invariants": [
+        "TypeOK",
+        "SessionHandoff"
+      ],
+      "violation": "SessionHandoff"
+    }
+  },
+  "scope": [
+    "One query on one node. Statement effect: BEGIN from AutoCommit, or a DML inside an Active transaction (InitTxn); the session can change while the query is Running (Execute, a stream error), which stands for a USE or SET in a script. Rows is 0 or 1 result page. A second query on the same client session is not modeled; NoUnchangedResend states the condition it relies on (#18162).",
+    "Session conf is abstracted to its txn_state. Other fields (database, role, settings, variables) go through the same SentSession::reply deduplication, so the session-handoff result applies to them; their lock1 snapshot timing is not modeled.",
+    "Worker: planning (interpreter_plan_sql, InterpreterFactory::get) is one action; the queue may observe the abort notify (PlanAborted) or may already be passed. Execute collapses ctx.check_aborting and the statement taking effect, so a kill landing after check_aborting is not modeled; only a close while Starting is checked.",
+    "PageManager::get_a_page plus SizedChannelReceiver::next_page is one atomic action under the page_manager mutex; an empty page of a running query (or of a succeeded query whose sender has not finished) points to the same page again, so the client polls it again. A long-poll wait is equivalent to firing later. Page contents and ordering are covered by ../result_spill, not here.",
+    "get_response_page: get_page, get_state and get_response_session are separate actions. The lock1 session snapshot and the record_result_cache_key await are merged into the lock2 action because the txn state is read live at lock2.",
+    "Client follows bendsql core/src/client.rs (b81f5c4d9ef7532b4ed9830e871a35a76f147606): one outstanding request, retries the same request (POST with X-DATABEND-QUERY-ID, or the same page URI) after a timeout or unreadable reply, keeps the old session when a reply has none. At most MaxLoss=1 retry and MaxReq=4 requests in total; MaxReq=5 was also checked. Two lost replies in a row can lose a session change that rode on an empty poll (limit_two_lost_replies): the server cannot tell those retries from polls, and resending on every poll would break NoUnchangedResend.",
+    "A retried request's original handler keeps running (stale). Its reply is never read.",
+    "Timeout clock is abstracted: TimeoutClose may fire at any time while the query is open. No claim about timeout accuracy, heartbeat or idle-time accounting.",
+    "close_query: mark_closed is atomic under the queries write lock, then Executor::stop and page_manager.close are separate actions. /final, /kill and timeout differ only by CLOSED_QUERY vs abort for set_fail.",
+    "Removal from the query map (TimeoutResult::Remove), txn idle-timeout eviction, and the next statement's try_set_txn are not modeled; TxnHandoff states the condition that try_set_txn relies on.",
+    "Safety only within these bounds; no liveness."
+  ],
+  "source_map": {
+    "Init": "src/query/service/src/servers/http/v1/http_query_handlers.rs::query_handler; src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::try_create, HttpQuery::start_query",
+    "PlanOk,PlanAborted": "src/query/service/src/servers/http/v1/query/execute_state.rs::ExecuteState::try_start_query; src/query/service/src/interpreters/interpreter.rs::plan_sql; src/query/service/src/sessions/queue_mgr.rs::QueueManager::acquire; http_query.rs::HttpQuery::start_query (error path), execute_state.rs::Executor::fail_to_start",
+    "StartToRunning": "src/query/service/src/servers/http/v1/query/execute_state.rs::Executor::start_to_running; ExecuteState::try_start_query",
+    "Execute": "src/query/service/src/interpreters/interpreter.rs::build_pipeline_before_execute (ctx.check_aborting); src/query/storages/common/session/src/transaction.rs::TxnManager::begin",
+    "Send,RunError,StopOk,StopSend": "src/query/service/src/servers/http/v1/query/execute_state.rs::ExecuteState::pull_and_send, send_data_block, Executor::stop, Executor::save_active_txn; sized_spsc.rs::SizedChannelSender::finish, abort",
+    "KillStop,KillClose,TimeoutClose,Abandon,ClientFinal": "src/query/service/src/servers/http/v1/query/http_query_manager.rs::HttpQueryManager::close_query, Queries::close, add_query (timeout task); http_query.rs::HttpQuery::mark_closed, HttpQuery::kill; execute_state.rs::Executor::stop; page_manager.rs::PageManager::close; http_query_handlers.rs::query_final_handler, query_cancel_handler",
+    "HandlerStart": "src/query/service/src/servers/http/v1/http_query_handlers.rs::query_page_handler (check_closed), query_handler (is_query_id_from_client retry); http_query.rs::HttpQuery::get_retried_start_response",
+    "GetPage": "src/query/service/src/servers/http/v1/query/page_manager.rs::PageManager::get_a_page; sized_spsc.rs::SizedChannelReceiver::next_page",
+    "HandlerState": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::get_state",
+    "HandlerSession": "src/query/service/src/servers/http/v1/query/http_query.rs::HttpQuery::response_page, get_response_session; execute_state.rs::SentSession::reply, Executor::save_active_txn",
+    "Deliver,Retry": "bendsql core/src/client.rs::APIClient::handle_page, handle_session, query_request_helper_with_replay; http_query_handlers.rs::QueryResponse::from_internal (next_uri)"
+  },
+  "audit": [
+    "run-01 (current code): NoExecAfterStartingKill violated in all four normal cases. Trace: close while Starting, then start_to_running is a no-op and the statement executes. Confirmed natively by http_query.rs::tests::query_closed_while_starting_does_not_execute.",
+    "run-02 (current code, BailIfStopped=true to expose the next property): SessionHandoff violated in all four normal cases; a TxnHandoff-only run gave the BEGIN trace: first POST reply (Active, saved) lost, retried POST gets session=None, client keeps AutoCommit while the server holds the transaction. Confirmed natively by tests/it http_query_handlers.rs::test_retried_final_reply_carries_session.",
+    "run-03 (first version of the fix, SessionPolicy=stopped): SessionHandoff holds, but every stopped reply resends an unchanged session (NoUnchangedResend). With a second query on the session, a later page of the earlier query overwrites the newer session; review of #21317 and tests/nox http_handler/test_concurrent_query.py, test_query_lifecycle.py[7,8] in CI.",
+    "run-04 (SessionPolicy=replayOnly, resend only to pages up to the last session-carrying page): SessionHandoff violated. A retried request and its stale original both answer page 0; the retry's reply (Active) is read, then the query fails and the stale reply carries Fail, which the client never reads; the next page sees Fail as already sent. Fixed by SentSession::superseded; covered natively by execute_state.rs::tests::test_sent_session_after_a_second_reply_with_a_new_session.",
+    "run-05 (second version a77e06afb0, SessionPolicy=v2, review of #21317 on 2026-12-07): NoUnchangedResend violated. An empty long-poll reply pointed to its own page, but was recorded as replayable, so every later poll of that page resent the session; and the resend after another reply stuck across polls. Covered natively by tests/it http_query_handlers.rs::test_polls_resend_a_changed_session_once (a script runs USE while page 0 is polled) and the execute_state.rs SentSession tests.",
+    "run-06 (fix): a reply is replayable only if it does not point to its own page again (Failed, or next_page_no != page); the resend after another reply, or after a change carried by a non-replayable reply, happens once; a retried POST always resends. mutation_polls_replayable, mutation_sticky_resend, mutation_no_resend_after_another_reply and mutation_no_retried_post_flag (MaxLoss=2) each fail. All invariants hold in the four normal cases and with MaxReq=5 (8,308,537 distinct states).",
+    "run-07 (third version 552478eeaa, SessionPolicy=v3, review of #21317 on 2026-12-09): NoUnchangedResend (tightened for the first reply) violated. The empty POST reply of a slow query armed the one-time resend, so the first poll repeated the POST's session and undid a USE or BEGIN the client ran meanwhile with it. A lost POST reply is retried as a POST, which get_retried_start_response already covers, so the first reply no longer arms it. Covered natively by tests/it http_query_handlers.rs::test_poll_does_not_undo_a_later_session_change, which fails on 552478eeaa. With the fix all invariants hold in the four normal cases and with MaxReq=5 (8,089,462 distinct states)."
+  ]
+}

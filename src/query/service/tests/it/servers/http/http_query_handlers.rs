@@ -2206,6 +2206,139 @@ async fn test_txn_error() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_retried_final_reply_carries_session() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let ep = create_endpoint()?;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-databend-query-id", "retried-begin".parse()?);
+    let json = serde_json::json!({"sql": "begin", "pagination": {"wait_time_secs": 5}});
+
+    // The server builds this reply, but the client never reads it.
+    let (status, lost) = post_json_to_endpoint(&ep, &json, headers.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{lost:?}");
+    assert_eq!(lost.state, ExecuteStateKind::Succeeded, "{lost:?}");
+    assert_eq!(lost.next_uri, lost.final_uri, "{lost:?}");
+    assert_eq!(lost.session.unwrap().txn_state, Some(TxnState::Active));
+
+    // The client retries with the same query ID and stops at this reply.
+    let (status, retried) = post_json_to_endpoint(&ep, &json, headers).await?;
+    assert_eq!(status, StatusCode::OK, "{retried:?}");
+    assert_eq!(retried.state, ExecuteStateKind::Succeeded, "{retried:?}");
+    assert_eq!(retried.next_uri, retried.final_uri, "{retried:?}");
+    let session = retried
+        .session
+        .expect("a reply pointing to /final must carry the session");
+    assert_eq!(session.txn_state, Some(TxnState::Active));
+
+    let commit = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "commit",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(commit.state, ExecuteStateKind::Succeeded, "{commit:?}");
+    Ok(())
+}
+
+/// The polls of a running query that has no rows yet carry the session only after it changed,
+/// here by a `USE` in a script, so that they cannot overwrite the session of a query the client
+/// runs meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("CREATE DATABASE db_polled_use")
+        .await?;
+
+    let ep = create_endpoint()?;
+    let script = "EXECUTE IMMEDIATE $$ BEGIN \
+        SELECT sleep(1); USE db_polled_use; SELECT sleep(1); SELECT sleep(1); \
+        SELECT sleep(1); SELECT sleep(1); RETURN 1; END; $$";
+    let json = serde_json::json!({"sql": script, "pagination": {"wait_time_secs": 1}});
+    let (status, mut reply) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{reply:?}");
+    let database = |reply: &TestQueryResponse| {
+        reply
+            .session
+            .as_ref()
+            .and_then(|session| session.database.clone())
+    };
+    assert_eq!(database(&reply).as_deref(), Some("default"), "{reply:?}");
+
+    // The database carried by each poll.
+    let mut polls = vec![];
+    while matches!(
+        reply.state,
+        ExecuteStateKind::Starting | ExecuteStateKind::Running
+    ) {
+        let next_uri = reply
+            .next_uri
+            .clone()
+            .expect("a running query has a next uri");
+        let (status, next) = get_uri_checked(&ep, &next_uri).await?;
+        assert_eq!(status, StatusCode::OK, "{next:?}");
+        polls.push(database(&next));
+        reply = next;
+    }
+    assert_eq!(reply.state, ExecuteStateKind::Succeeded, "{reply:?}");
+
+    // Polls before the change carry no session: a lost POST reply is retried as a POST.
+    let first = polls
+        .iter()
+        .position(Option::is_some)
+        .expect("a poll after the USE carries the new database");
+    assert_eq!(polls[first].as_deref(), Some("db_polled_use"), "{polls:?}");
+    // The first reply after the change carries it, and the next one once more, as the client
+    // may have lost the first. Later polls carry none.
+    assert!(polls.len() > first + 2, "too few polls to check: {polls:?}");
+    assert_eq!(
+        polls[first + 1].as_deref(),
+        Some("db_polled_use"),
+        "{polls:?}"
+    );
+    assert!(polls[first + 2..].iter().all(Option::is_none), "{polls:?}");
+    Ok(())
+}
+
+/// A poll of a slow query does not repeat the session of its POST reply, which would undo a
+/// `USE` that the client ran meanwhile with that session (#18162).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_poll_does_not_undo_a_later_session_change() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("CREATE DATABASE db_after_slow_post")
+        .await?;
+
+    let ep = create_endpoint()?;
+    let slow = "EXECUTE IMMEDIATE $$ BEGIN SELECT sleep(1); SELECT sleep(1); \
+        SELECT sleep(1); RETURN 1; END; $$";
+    let json = serde_json::json!({"sql": slow, "pagination": {"wait_time_secs": 1}});
+    let (status, q1) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{q1:?}");
+    assert_eq!(q1.state, ExecuteStateKind::Running, "{q1:?}");
+    assert!(q1.data.is_empty(), "{q1:?}");
+    let session = q1
+        .session
+        .clone()
+        .expect("the POST reply carries the session");
+
+    // Another query on the same client session.
+    let json = serde_json::json!({"sql": "USE db_after_slow_post", "session": session});
+    let (status, q2) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(status, StatusCode::OK, "{q2:?}");
+    assert_eq!(q2.state, ExecuteStateKind::Succeeded, "{q2:?}");
+
+    let next_uri = q1.next_uri.clone().expect("a running query has a next uri");
+    let (status, poll) = get_uri_checked(&ep, &next_uri).await?;
+    assert_eq!(status, StatusCode::OK, "{poll:?}");
+    assert!(poll.session.is_none(), "{poll:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
 
