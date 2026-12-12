@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use databend_common_catalog::table_context::TableContextSettings;
@@ -289,6 +290,161 @@ async fn test_mutation_preparation() -> Result<()> {
                     .iter()
                     .filter(|action| action.update.is_some())
                     .count()
+            )?;
+            writeln!(file)?;
+        }
+    }
+    Ok(())
+}
+
+struct InPlaceCase {
+    name: &'static str,
+    sql: &'static str,
+    /// The source and the target columns the input of the mutation carries.
+    source_columns: &'static [&'static str],
+    target_columns: &'static [&'static str],
+    /// The row id shuffle of the distributed plan.
+    row_id_shuffle: bool,
+}
+
+/// The in-place path of MERGE INTO and UPDATE ... FROM: the input carries `_row_id`, the source
+/// columns the clauses read, and the target columns of an early matched guard: at most 8
+/// fixed-size scalars that every matched condition reads. A broadcast join that keeps each
+/// target row on the node that scanned it needs no row id shuffle; `matched_merge` of
+/// `mutation.txt` shows a hashed target that keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_in_place_mutation_planning() -> Result<()> {
+    let mut file = open_golden_file("optimizer", "mutation_in_place.txt")?;
+    let cases = [
+        InPlaceCase {
+            name: "update_two_of_six_source_columns",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v, w = s.x1",
+            source_columns: &["v", "x1"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "delete_condition_and_insert",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND s.x2 > 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v, w) VALUES (s.k, s.v, s.x3)",
+            source_columns: &["k", "v", "x2", "x3"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "update_from",
+            sql: "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            source_columns: &["v"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "guard_on_a_small_target_column",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND t.v < s.v THEN UPDATE SET v = s.v",
+            source_columns: &["v"],
+            target_columns: &["v"],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "guard_on_a_small_target_column_and_insert",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND t.v < s.v THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v, w) VALUES (s.k, s.v, s.x1)",
+            source_columns: &["k", "v", "x1"],
+            target_columns: &["v"],
+            row_id_shuffle: false,
+        },
+    ];
+    const TARGET: &str =
+        "CREATE TABLE target(k Int64 NOT NULL, v Int64 NOT NULL, w Int64 NOT NULL) ENGINE = FUSE";
+    const SOURCE: &str = "CREATE TABLE source(k Int64 NOT NULL, v Int64 NOT NULL, w Int64 NOT NULL, x1 Int64 NOT NULL, x2 Int64 NOT NULL, x3 Int64 NOT NULL)";
+    for InPlaceCase {
+        name,
+        sql,
+        source_columns,
+        target_columns,
+        row_id_shuffle,
+    } in cases
+    {
+        let case = SqlTestCase {
+            name,
+            description: "In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.",
+            setup_sqls: &[TARGET, SOURCE],
+            sql,
+        };
+        write_case_header(&mut file, &case)?;
+        for distributed in [false, true] {
+            let ctx = LiteTableContext::create().await?;
+            ctx.set_cluster_node_num(if distributed { 2 } else { 1 });
+            ctx.set_table_warehouse_distribution(distributed);
+            ctx.get_settings().set_setting(
+                "enable_mutation_in_place_update".to_string(),
+                "1".to_string(),
+            )?;
+            // A large target and a small source: the source is broadcast.
+            for (setup, rows) in [(TARGET, 1_000_000), (SOURCE, 100)] {
+                ctx.register_table_sql_with_stats(
+                    setup,
+                    Some(super::table_statistics(rows)),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+                .await?;
+            }
+            let raw = ctx.bind_sql(sql).await?;
+            let Plan::DataMutation { metadata, .. } = &raw else {
+                unreachable!()
+            };
+            let opt_ctx =
+                OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                    .with_settings(&ctx.get_settings())?;
+            opt_ctx.set_enable_distributed_optimization(distributed);
+            let optimized = optimize(opt_ctx, raw.clone()).await?;
+            let Plan::DataMutation { s_expr, .. } = &optimized else {
+                unreachable!()
+            };
+            let s_expr = s_expr.planned()?;
+            let mutation = s_expr.plan().as_mutation().unwrap();
+            assert!(mutation.in_place.is_some(), "{name}: not in place");
+            let (mut required, mut required_target) = (vec![], vec![]);
+            {
+                let metadata = metadata.read();
+                for column in mutation.required_columns.iter() {
+                    let entry = metadata.column(*column);
+                    if *column == mutation.row_id_index {
+                        continue;
+                    } else if entry.table_index() == Some(mutation.target_table_index) {
+                        required_target.push(entry.name());
+                    } else {
+                        required.push(entry.name());
+                    }
+                }
+            }
+            required.sort();
+            required_target.sort();
+            assert_eq!(required, source_columns, "{name}");
+            assert_eq!(required_target, target_columns, "{name}");
+            assert!(mutation.required_columns.contains(&mutation.row_id_index));
+            assert_eq!(mutation.distributed, distributed, "{name}");
+            assert_eq!(
+                mutation.row_id_shuffle,
+                !distributed || row_id_shuffle,
+                "{name} distributed={distributed}"
+            );
+            writeln!(file, "requested_distributed: {distributed}")?;
+            // explain/merge_into_in_place_update.test shows the local plans.
+            if distributed {
+                writeln!(
+                    file,
+                    "optimized_plan:\n{}",
+                    optimized.format_indent(Default::default(), &ctx.stat_context()?)?
+                )?;
+            }
+            writeln!(
+                file,
+                "mutation_state: strategy={:?}, distributed={}, row_id_shuffle={}, source_columns={:?}, target_columns={:?}",
+                mutation.strategy,
+                mutation.distributed,
+                mutation.row_id_shuffle,
+                required,
+                required_target
             )?;
             writeln!(file)?;
         }

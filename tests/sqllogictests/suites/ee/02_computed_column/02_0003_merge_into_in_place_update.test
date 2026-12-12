@@ -1,0 +1,291 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+## MERGE INTO with enable_mutation_in_place_update = 1 recomputes the stored computed columns
+## of the updated rows, as the RowFetch-based path does. Each case runs with the setting on and
+## off, with the same results.
+
+statement ok
+CREATE OR REPLACE DATABASE test_computed_in_place_update
+
+statement ok
+USE test_computed_in_place_update
+
+statement ok
+set enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE t1(id INT, a INT, b INT, s BIGINT AS (a + b) STORED, v BIGINT AS (a * 2) VIRTUAL, c BIGINT AS (b * 10) STORED)
+
+statement ok
+INSERT INTO t1 (id, a, b) VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)
+
+## A SET of a: s is recomputed with the stored b, c is kept.
+query I
+MERGE INTO t1 USING (SELECT 1 AS id, 100 AS a) src ON t1.id = src.id WHEN MATCHED THEN UPDATE SET t1.a = src.a
+----
+1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t1 ORDER BY id
+----
+1 100 10 110 200 100
+2 2 20 22 4 200
+3 3 30 33 6 300
+
+## Two WHEN clauses set different columns.
+query I
+MERGE INTO t1 USING (SELECT 2 AS id, 7 AS x UNION ALL SELECT 3, 8) src ON t1.id = src.id WHEN MATCHED AND src.id = 2 THEN UPDATE SET t1.a = src.x WHEN MATCHED THEN UPDATE SET t1.b = src.x
+----
+2
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t1 ORDER BY id
+----
+1 100 10 110 200 100
+2 7 20 27 14 200
+3 3 8 11 6 80
+
+## A clause that reads a virtual computed column keeps the RowFetch-based path.
+query II
+MERGE INTO t1 USING (SELECT 1 AS id UNION ALL SELECT 4) src ON t1.id = src.id WHEN MATCHED THEN UPDATE SET t1.b = t1.v + t1.s WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (src.id, 0, 1)
+----
+1 1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t1 ORDER BY id
+----
+1 100 310 410 200 3100
+2 7 20 27 14 200
+3 3 8 11 6 80
+4 0 1 1 0 10
+
+## Self merge over a table with a virtual computed column.
+query I
+MERGE INTO t1 target USING t1 source ON target.id = source.id WHEN MATCHED AND source.id = 3 THEN UPDATE SET target.a = source.c, target.b = 0
+----
+1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t1 ORDER BY id
+----
+1 100 310 410 200 3100
+2 7 20 27 14 200
+3 80 0 80 160 0
+4 0 1 1 0 10
+
+## A cluster key column after a virtual computed column: the cluster statistics of a patched
+## block are those of its stored columns. The key is set after the INSERT, whose cluster sort
+## counts the virtual column.
+statement ok
+CREATE TABLE t3(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT)
+
+statement ok
+INSERT INTO t3 (id, k) VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE t3 CLUSTER BY (k)
+
+query I
+MERGE INTO t3 USING (SELECT 1 AS id) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = 3
+----
+1
+
+query I
+MERGE INTO t3 USING (SELECT 2 AS id) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.k = 5
+----
+1
+
+query III
+SELECT id, v, k FROM t3 ORDER BY _row_id
+----
+2 4 5
+3 6 10
+
+query TT
+SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 't3')
+----
+[5] [10]
+
+## A stored computed cluster key column that a SET changes: the block is sorted again.
+statement ok
+CREATE TABLE t4(id INT, a INT, s BIGINT AS (a + 1) STORED) CLUSTER BY (s)
+
+statement ok
+INSERT INTO t4 (id, a) VALUES (1, 1), (2, 2), (3, 3)
+
+query I
+MERGE INTO t4 USING (SELECT 1 AS id, 10 AS a) src ON t4.id = src.id WHEN MATCHED THEN UPDATE SET t4.a = src.a
+----
+1
+
+query III
+SELECT id, a, s FROM t4 ORDER BY _row_id
+----
+2 2 3
+3 3 4
+1 10 11
+
+query TT
+SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 't4')
+----
+[3] [11]
+
+query I
+SELECT count(DISTINCT _block_name) FROM t4
+----
+1
+
+statement ok
+set enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE t0(id INT, a INT, b INT, s BIGINT AS (a + b) STORED, v BIGINT AS (a * 2) VIRTUAL, c BIGINT AS (b * 10) STORED)
+
+statement ok
+INSERT INTO t0 (id, a, b) VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)
+
+## A SET of a: s is recomputed with the stored b, c is kept.
+query I
+MERGE INTO t0 USING (SELECT 1 AS id, 100 AS a) src ON t0.id = src.id WHEN MATCHED THEN UPDATE SET t0.a = src.a
+----
+1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t0 ORDER BY id
+----
+1 100 10 110 200 100
+2 2 20 22 4 200
+3 3 30 33 6 300
+
+## Two WHEN clauses set different columns.
+query I
+MERGE INTO t0 USING (SELECT 2 AS id, 7 AS x UNION ALL SELECT 3, 8) src ON t0.id = src.id WHEN MATCHED AND src.id = 2 THEN UPDATE SET t0.a = src.x WHEN MATCHED THEN UPDATE SET t0.b = src.x
+----
+2
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t0 ORDER BY id
+----
+1 100 10 110 200 100
+2 7 20 27 14 200
+3 3 8 11 6 80
+
+## A clause that reads a virtual computed column keeps the RowFetch-based path.
+query II
+MERGE INTO t0 USING (SELECT 1 AS id UNION ALL SELECT 4) src ON t0.id = src.id WHEN MATCHED THEN UPDATE SET t0.b = t0.v + t0.s WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (src.id, 0, 1)
+----
+1 1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t0 ORDER BY id
+----
+1 100 310 410 200 3100
+2 7 20 27 14 200
+3 3 8 11 6 80
+4 0 1 1 0 10
+
+## Self merge over a table with a virtual computed column.
+query I
+MERGE INTO t0 target USING t0 source ON target.id = source.id WHEN MATCHED AND source.id = 3 THEN UPDATE SET target.a = source.c, target.b = 0
+----
+1
+
+query IIIIII
+SELECT id, a, b, s, v, c FROM t0 ORDER BY id
+----
+1 100 310 410 200 3100
+2 7 20 27 14 200
+3 80 0 80 160 0
+4 0 1 1 0 10
+
+## Context-dependent stored computed column (timezone-sensitive to_date) recomputes
+## identically to the RowFetch-based path even when only an unrelated column is updated.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE tz_on(id INT, v INT, ts TIMESTAMP, d DATE AS (to_date(ts)) STORED)
+
+statement ok
+INSERT INTO tz_on (id, v, ts) VALUES (1, 1, '2026-01-01 00:30:00')
+
+statement ok
+CREATE TABLE tz_off(id INT, v INT, ts TIMESTAMP, d DATE AS (to_date(ts)) STORED)
+
+statement ok
+INSERT INTO tz_off (id, v, ts) VALUES (1, 1, '2026-01-01 00:30:00')
+
+statement ok
+SET timezone = 'America/Los_Angeles'
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+MERGE INTO tz_on USING (SELECT 1 AS id) src ON tz_on.id = src.id WHEN MATCHED THEN UPDATE SET tz_on.v = 2
+----
+1
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+MERGE INTO tz_off USING (SELECT 1 AS id) src ON tz_off.id = src.id WHEN MATCHED THEN UPDATE SET tz_off.v = 2
+----
+1
+
+query IIT
+SELECT id, v, d FROM tz_on
+----
+1 2 2025-12-31
+
+query I
+SELECT count(*) FROM (SELECT * FROM tz_on EXCEPT SELECT * FROM tz_off)
+----
+0
+
+statement ok
+UNSET timezone
+
+## Virtual computed columns with CLUSTER BY or PARTITION BY stay in place for matched-only
+## MERGE and fall back to copy-on-write for mixed MERGE (with NOT MATCHED INSERT).
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE pv(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT, x INT) PARTITION BY (k)
+
+query T
+EXPLAIN MERGE INTO t3 USING (SELECT 1 AS id, 5 AS x) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = src.x
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO t3 USING (SELECT 1 AS id, 5 AS x) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = src.x WHEN NOT MATCHED THEN INSERT (id, k) VALUES (src.id, src.x)
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO pv USING (SELECT 1 AS id, 5 AS x) src ON pv.id = src.id WHEN MATCHED THEN UPDATE SET pv.x = src.x
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+query T
+EXPLAIN MERGE INTO pv USING (SELECT 1 AS id, 5 AS x) src ON pv.id = src.id WHEN MATCHED THEN UPDATE SET pv.x = src.x WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (src.id, src.id, src.x)
+----
+<slt:ignore>DataMutation<slt:ignore>
+
+statement ok
+DROP DATABASE test_computed_in_place_update

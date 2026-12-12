@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use databend_common_exception::ErrorCode;
@@ -25,6 +26,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
@@ -49,6 +51,86 @@ pub struct MatchedEvaluator {
     // Some => update
     // None => delete
     pub update: Option<HashMap<FieldIndex, ScalarExpr>>,
+}
+
+impl MatchedEvaluator {
+    pub fn update_depends_on_other_rows(&self) -> bool {
+        self.update
+            .as_ref()
+            .is_some_and(|u| u.values().any(|rhs| rhs.depends_on_other_rows()))
+    }
+}
+
+/// Whether every matched clause has a row-local condition, so that the rows no clause takes can
+/// be filtered out before the matched rows are processed.
+pub fn all_matched_clauses_guarded(s: &MutationStrategy, evs: &[MatchedEvaluator]) -> bool {
+    use MutationStrategy::*;
+    let ok = matches!(s, MatchedOnly | MixedMatched);
+    let multi = evs.len() > 1;
+    ok && !evs.is_empty()
+        && evs.iter().all(|e| {
+            !e.update_depends_on_other_rows()
+                && e.condition
+                    .as_ref()
+                    .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
+        })
+}
+
+/// Adds the columns the matched conditions read to `req` if the target columns among them are at
+/// most 8 fixed-size scalars, cheap to read in the target scan to filter the rows early.
+pub fn extend_required_eager_guard_columns(
+    metadata: &MetadataRef,
+    tid: usize,
+    evs: &[MatchedEvaluator],
+    req: &mut ColumnSet,
+) {
+    use DataType::*;
+    let mut cols = BTreeSet::new();
+    for c in evs.iter().filter_map(|e| e.condition.as_ref()) {
+        c.collect_used_columns(&mut cols);
+    }
+    let (mut extra, mut ok, meta) = (0usize, true, metadata.read());
+    for col in &cols {
+        if !req.contains(col)
+            && let ColumnEntry::BaseTableColumn(c) = meta.column(*col)
+            && c.table_index == tid
+        {
+            extra += 1;
+            let t = DataType::from(&c.data_type);
+            let t = t.remove_nullable();
+            ok &= matches!(t, Boolean | Number(_) | Date | Timestamp | Decimal(_));
+        }
+    }
+    if ok && extra <= 8 {
+        req.extend(cols);
+    }
+}
+
+/// Rewrites each matched target block once, keeping the updated rows in their block. Set by
+/// the binder when the setting `enable_mutation_in_place_update` is on and the mutation
+/// qualifies; `None` selects the RowFetch-based path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InPlaceUpdate {
+    /// The fields of `schema_with_stream()` that a matched clause assigns. An assignment of a
+    /// value the field already holds is dropped from the clauses and is not in the set.
+    pub update_set: BTreeSet<FieldIndex>,
+    /// The fields of the cluster key that a matched clause may change: assigned fields, and
+    /// stored computed fields that depend on one. A patched block in which one of them
+    /// changes is sorted again and gets new cluster statistics.
+    pub cluster_key_writes: BTreeSet<FieldIndex>,
+    pub dedup: DedupMode,
+}
+
+/// How rows that match one target row more than once are handled.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DedupMode {
+    /// Two updates, or an update and a delete, of one target row fail with error 1135. Two
+    /// deletes count once.
+    Error,
+    /// `UPDATE ... FROM` with `error_on_nondeterministic_update = 0`: each of these source
+    /// columns takes, per target row, the first non-NULL value among the matched rows, the
+    /// same as the `any()` rewrite of the RowFetch-based path.
+    AnyPerColumn { columns: Vec<Symbol> },
 }
 
 #[derive(Clone)]
@@ -87,6 +169,7 @@ pub struct Mutation {
     pub truncate_table: bool,
     /// Present only for a MATERIALIZE TTL deletion. Rechecked after commit conflicts.
     pub expected_ttl: Option<String>,
+    pub in_place: Option<InPlaceUpdate>,
 }
 
 impl std::fmt::Debug for Mutation {
@@ -102,6 +185,7 @@ impl std::fmt::Debug for Mutation {
                 "can_try_update_column_only",
                 &self.can_try_update_column_only,
             )
+            .field("in_place", &self.in_place)
             .finish()
     }
 }
@@ -218,12 +302,14 @@ impl PartialEq for Mutation {
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
             && self.can_try_update_column_only == other.can_try_update_column_only
+            && self.in_place == other.in_place
     }
 }
 
 impl std::hash::Hash for Mutation {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.row_id_index.hash(state);
+        self.in_place.hash(state);
     }
 }
 

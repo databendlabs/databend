@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::MatchOperation;
@@ -36,8 +36,10 @@ use crate::binder::bind_mutation::bind::MutationStrategy;
 use crate::binder::bind_mutation::mutation_expression::MutationExpression;
 use crate::binder::util::TableIdentifier;
 use crate::optimizer::ir::Matcher;
+use crate::optimizer::ir::SExpr;
 use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
+use crate::plans::DedupMode;
 use crate::plans::EvalScalar;
 use crate::plans::Plan;
 use crate::plans::RelOp;
@@ -115,25 +117,33 @@ impl Binder {
 
         let plan = self.bind_mutation(bind_context, mutation).await?;
 
+        let in_place = matches!(
+            Self::nondeterministic_update_input(&plan)?,
+            Some((mutation, _)) if mutation.in_place.is_some()
+        );
         let settings = self.ctx.get_settings();
-        if settings.get_error_on_nondeterministic_update()? {
-            Ok(plan)
-        } else {
-            self.rewrite_nondeterministic_update(plan)
+        match (settings.get_error_on_nondeterministic_update()?, in_place) {
+            (true, _) => Ok(plan),
+            (false, true) => Self::dedup_in_place_update(plan),
+            (false, false) => self.rewrite_nondeterministic_update(plan),
         }
     }
 
-    fn rewrite_nondeterministic_update(&mut self, plan: Plan) -> Result<Plan> {
+    /// The input of a mutation whose duplicate matches `rewrite_nondeterministic_update`
+    /// aggregates, or `None`.
+    fn nondeterministic_update_input(
+        plan: &Plan,
+    ) -> Result<Option<(&crate::plans::Mutation, &SExpr)>> {
         let Plan::DataMutation {
             s_expr: deref!(s_expr),
             ..
-        } = &plan
+        } = plan
         else {
-            return Ok(plan);
+            return Ok(None);
         };
         let s_expr = s_expr.logical()?;
         let RelOperator::Mutation(mutation) = s_expr.plan() else {
-            return Ok(plan);
+            return Ok(None);
         };
         let matcher = Matcher::MatchOp {
             op_type: RelOp::Filter,
@@ -143,9 +153,46 @@ impl Binder {
             }],
         };
         if !matcher.matches(s_expr.unary_child()) {
-            return Ok(plan);
+            return Ok(None);
         }
+        Ok(Some((mutation, s_expr.unary_child())))
+    }
 
+    /// An in-place `UPDATE ... FROM` takes, per target row, the first non-NULL value of each
+    /// column `rewrite_nondeterministic_update` takes the `any()` of, instead of aggregating.
+    fn dedup_in_place_update(plan: Plan) -> Result<Plan> {
+        let Some((mutation, input)) = Self::nondeterministic_update_input(&plan)? else {
+            return Ok(plan);
+        };
+        let mut mutation = mutation.clone();
+        let input = Arc::new(input.clone());
+        // A target column has one value per target row; it is read from the target block.
+        let columns = any_column_bindings(&mutation, &target_field_bindings(&mutation))
+            .into_iter()
+            .filter(|binding| binding.table_index != Some(mutation.target_table_index))
+            .map(|binding| binding.index)
+            .collect();
+        if let Some(in_place) = &mut mutation.in_place {
+            in_place.dedup = DedupMode::AnyPerColumn { columns };
+        }
+        let Plan::DataMutation {
+            schema, metadata, ..
+        } = plan
+        else {
+            unreachable!()
+        };
+        let s_expr = SExpr::create_unary(Arc::new(mutation.into()), input);
+        Ok(Plan::DataMutation {
+            s_expr: Box::new(s_expr.into()),
+            schema,
+            metadata,
+        })
+    }
+
+    fn rewrite_nondeterministic_update(&mut self, plan: Plan) -> Result<Plan> {
+        let Some((mutation, input)) = Self::nondeterministic_update_input(&plan)? else {
+            return Ok(plan);
+        };
         let mut mutation = mutation.clone();
 
         let row_id = mutation
@@ -156,48 +203,8 @@ impl Binder {
             .unwrap()
             .clone();
 
-        let table_schema = mutation
-            .metadata
-            .read()
-            .table(mutation.target_table_index)
-            .table()
-            .schema();
-
-        let fields_bindings = table_schema
-            .fields
-            .iter()
-            .filter_map(|field| {
-                if field.computed_expr.is_some() {
-                    return None;
-                }
-                mutation
-                    .bind_context
-                    .columns
-                    .iter()
-                    .find(|binding| {
-                        binding.table_index == Some(mutation.target_table_index)
-                            && binding.column_name == field.name
-                    })
-                    .cloned()
-            })
-            .collect::<Vec<_>>();
-
-        let used_columns = mutation
-            .matched_evaluators
-            .iter()
-            .flat_map(|eval| {
-                eval.update.iter().flat_map(|update| {
-                    update
-                        .values()
-                        .flat_map(|expr| expr.used_columns().into_iter())
-                })
-            })
-            .collect::<HashSet<_>>();
-
-        let used_columns = used_columns
-            .difference(&fields_bindings.iter().map(|column| column.index).collect())
-            .copied()
-            .collect::<HashSet<_>>();
+        let fields_bindings = target_field_bindings(&mutation);
+        let any_bindings = any_column_bindings(&mutation, &fields_bindings);
 
         struct AnyColumn {
             old: Symbol,
@@ -205,21 +212,9 @@ impl Binder {
             cast: Option<ScalarExpr>,
         }
 
-        let mut any_columns = used_columns
-            .iter()
-            .copied()
-            .filter_map(|i| {
-                if i == mutation.row_id_index {
-                    return None;
-                }
-
-                let binding = mutation
-                    .bind_context
-                    .columns
-                    .iter()
-                    .find(|binding| binding.index == i)
-                    .cloned()?;
-
+        let mut any_columns = any_bindings
+            .into_iter()
+            .map(|binding| {
                 let display_name = format!("any({})", binding.index);
                 let old = binding.index;
                 let mut any_func: ScalarExpr = AggregateFunction {
@@ -275,7 +270,7 @@ impl Binder {
                     (None, new)
                 };
 
-                Some(AnyColumn { old, new, cast })
+                AnyColumn { old, new, cast }
             })
             .collect::<Vec<_>>();
 
@@ -329,8 +324,7 @@ impl Binder {
             mutation.required_columns.insert(any_column.new);
         }
 
-        let aggr_expr =
-            self.bind_aggregate(&mut mutation.bind_context, s_expr.unary_child().clone())?;
+        let aggr_expr = self.bind_aggregate(&mut mutation.bind_context, input.clone())?;
 
         let input = if eval_scalar.items.is_empty() {
             aggr_expr
@@ -351,4 +345,66 @@ impl Binder {
             metadata,
         })
     }
+}
+
+/// The bindings of the target fields an UPDATE reads, other than computed fields.
+fn target_field_bindings(mutation: &crate::plans::Mutation) -> Vec<ColumnBinding> {
+    let table_schema = mutation
+        .metadata
+        .read()
+        .table(mutation.target_table_index)
+        .table()
+        .schema();
+    table_schema
+        .fields
+        .iter()
+        .filter_map(|field| {
+            if field.computed_expr.is_some() {
+                return None;
+            }
+            mutation
+                .bind_context
+                .columns
+                .iter()
+                .find(|binding| {
+                    binding.table_index == Some(mutation.target_table_index)
+                        && binding.column_name == field.name
+                })
+                .cloned()
+        })
+        .collect()
+}
+
+/// The columns that an `UPDATE ... FROM` with `error_on_nondeterministic_update = 0` takes the
+/// `any()` of per target row: the columns its SET reads, other than `target_fields` and
+/// `_row_id`.
+fn any_column_bindings(
+    mutation: &crate::plans::Mutation,
+    target_fields: &[ColumnBinding],
+) -> Vec<ColumnBinding> {
+    let mut used_columns = BTreeSet::new();
+    for update in mutation
+        .matched_evaluators
+        .iter()
+        .flat_map(|eval| eval.update.iter())
+    {
+        for expr in update.values() {
+            used_columns.extend(expr.used_columns());
+        }
+    }
+    for binding in target_fields {
+        used_columns.remove(&binding.index);
+    }
+    used_columns.remove(&mutation.row_id_index);
+    used_columns
+        .into_iter()
+        .filter_map(|column| {
+            mutation
+                .bind_context
+                .columns
+                .iter()
+                .find(|binding| binding.index == column)
+                .cloned()
+        })
+        .collect()
 }
