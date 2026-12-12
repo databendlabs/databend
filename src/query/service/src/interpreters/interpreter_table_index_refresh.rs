@@ -24,6 +24,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_sql::plans::RefreshTableIndexPlan;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::RefreshScope;
 use databend_common_storages_fuse::operations::do_refresh_table_index;
 
 use crate::interpreters::Interpreter;
@@ -68,6 +69,10 @@ impl Interpreter for RefreshTableIndexInterpreter {
 
             let index_name = self.plan.index_name.clone();
             let segment_locs = self.plan.segment_locs.clone();
+            let scope = RefreshScope {
+                selection: self.plan.selection.clone(),
+                limit: self.plan.limit.map(|limit| limit as usize),
+            };
             let table_meta = &table.get_table_info().meta;
             let Some(index) = table_meta.indexes.get(&index_name) else {
                 return Err(ErrorCode::RefreshIndexError(format!(
@@ -116,6 +121,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                             &index.options,
                             index_schema.into(),
                             segment_locs,
+                            &scope,
                             &mut build_res.main_pipeline,
                         )
                         .await?
@@ -128,6 +134,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                         index_type,
                         index_schema.into(),
                         segment_locs,
+                        &scope,
                         &mut build_res.main_pipeline,
                     )
                     .await?

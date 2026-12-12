@@ -53,6 +53,7 @@ use databend_storages_common_table_meta::table::parse_vector_index_refine;
 use itertools::Itertools;
 
 use crate::BindContext;
+use crate::bind_selection_to_filters;
 use crate::binder::Binder;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
@@ -884,12 +885,24 @@ impl Binder {
             catalog,
             database,
             table,
-            limit: _,
+            selection,
+            limit,
         } = stmt;
 
         let (catalog, database, table) =
             self.normalize_object_identifier_triple(catalog, database, table);
         let index_name = self.normalize_object_identifier(index_name);
+        let selection = match selection {
+            Some(selection) => {
+                let target_table = self.ctx.get_table(&catalog, &database, &table).await?;
+                Some(bind_selection_to_filters(
+                    self.ctx.clone(),
+                    target_table,
+                    selection,
+                )?)
+            }
+            None => None,
+        };
 
         let plan = RefreshTableIndexPlan {
             index_type: *index_type,
@@ -898,6 +911,8 @@ impl Binder {
             table,
             index_name,
             segment_locs: None,
+            selection,
+            limit: *limit,
         };
         Ok(Plan::RefreshTableIndex(Box::new(plan)))
     }

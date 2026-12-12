@@ -1996,15 +1996,25 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_table_index = map(
         rule! {
-            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
+            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ #literal_u64 )?
         },
-        |(_, index_type, _, index_name, _, (catalog, database, table), opt_limit)| {
+        |(
+            _,
+            index_type,
+            _,
+            index_name,
+            _,
+            (catalog, database, table),
+            opt_selection,
+            opt_limit,
+        )| {
             Statement::RefreshTableIndex(RefreshTableIndexStmt {
                 index_name,
                 index_type,
                 catalog,
                 database,
                 table,
+                selection: opt_selection.map(|(_, selection)| Box::new(selection)),
                 limit: opt_limit.map(|(_, limit)| limit),
             })
         },
@@ -3348,7 +3358,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
             | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
-            | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
+            | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [WHERE <expr>] [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"

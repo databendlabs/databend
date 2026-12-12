@@ -130,6 +130,8 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
         table: fixture.default_table_name(),
         index_name: index_name.clone(),
         segment_locs: None,
+        selection: None,
+        limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
@@ -999,6 +1001,7 @@ async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()>
                 &index.options,
                 table.schema(),
                 None,
+                &Default::default(),
                 &mut pipeline,
             )
             .await
@@ -1010,6 +1013,7 @@ async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()>
                 index.index_type.clone(),
                 table.schema(),
                 None,
+                &Default::default(),
                 &mut pipeline,
             )
             .await
@@ -1034,6 +1038,7 @@ async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()>
         TableIndexType::Inverted,
         Arc::new(table.schema().project(&[0])),
         None,
+        &Default::default(),
         &mut pipeline,
     )
     .await
@@ -1060,6 +1065,7 @@ async fn test_refresh_rejects_stale_internal_definitions() -> anyhow::Result<()>
                 &options,
                 Arc::new(table.schema().project(&[0])),
                 None,
+                &Default::default(),
                 &mut pipeline,
             )
             .await

@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::plan::Filters;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -27,6 +28,17 @@ use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_table_meta::meta::Location;
 
 use crate::FuseTable;
+
+/// The part of a table a refresh works on, among the blocks that lack an index.
+#[derive(Clone, Debug, Default)]
+pub struct RefreshScope {
+    /// Only the blocks whose statistics do not exclude it. An index is built over a whole
+    /// block, so a block that may hold a selected row is refreshed whole.
+    pub selection: Option<Filters>,
+    /// At most this many blocks, the first ones in snapshot order. The scan of the segments
+    /// stops once they are found.
+    pub limit: Option<usize>,
+}
 
 mod inverted_index;
 mod meta;
@@ -41,6 +53,7 @@ pub async fn do_refresh_table_index(
     index_type: TableIndexType,
     index_schema: TableSchemaRef,
     segment_locs: Option<Vec<Location>>,
+    scope: &RefreshScope,
     pipeline: &mut Pipeline,
 ) -> Result<u64> {
     if !matches!(
@@ -59,7 +72,7 @@ pub async fn do_refresh_table_index(
     }
     check_index_schema(&index_name, index, &index_schema)?;
     table
-        .do_refresh_indexes(ctx, &[index_name], segment_locs, pipeline)
+        .do_refresh_scoped_indexes(ctx, &[index_name], segment_locs, scope, pipeline)
         .await
 }
 

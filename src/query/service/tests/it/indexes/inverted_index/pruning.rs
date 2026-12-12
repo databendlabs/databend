@@ -558,6 +558,8 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         table: test_tbl_name.to_string(),
         index_name: index_name.clone(),
         segment_locs: None,
+        selection: None,
+        limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter

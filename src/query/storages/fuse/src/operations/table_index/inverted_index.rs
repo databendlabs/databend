@@ -40,6 +40,7 @@ use crate::io::InvertedIndexWriter;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::block_index::WrittenInvertedIndex;
 use crate::io::resolve_inverted_index_user_dictionary;
+use crate::operations::table_index::RefreshScope;
 use crate::operations::table_index::check_index_schema;
 use crate::operations::table_index::get_refresh_index;
 
@@ -52,6 +53,7 @@ impl FuseTable {
         index_options: &BTreeMap<String, String>,
         index_schema: TableSchemaRef,
         segment_locs: Option<Vec<Location>>,
+        scope: &RefreshScope,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
         let index = get_refresh_index(self, &index_name)?;
@@ -66,7 +68,7 @@ impl FuseTable {
             )));
         }
         check_index_schema(&index_name, index, &index_schema)?;
-        self.do_refresh_indexes(ctx, &[index_name], segment_locs, pipeline)
+        self.do_refresh_scoped_indexes(ctx, &[index_name], segment_locs, scope, pipeline)
             .await
     }
 }

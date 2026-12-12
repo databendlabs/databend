@@ -71,6 +71,7 @@ pub use recluster::VectorReclusterBlock;
 pub use recluster::vector_final_plan;
 pub use replace_into::*;
 pub use snapshot_hint::*;
+pub use table_index::RefreshScope;
 pub use table_index::do_refresh_table_index;
 pub use util::*;
 pub use vacuum::ASSUMPTION_MAX_TXN_DURATION;

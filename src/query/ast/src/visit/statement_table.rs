@@ -585,6 +585,9 @@ impl Walk for RefreshTableIndexStmt {
     ) -> Result<VisitControl<V::Break>, V::Error> {
         try_walk!(self.index_name.walk(visitor));
         try_walk!((&self.catalog, &self.database, &self.table).walk(visitor));
+        if let Some(selection) = &self.selection {
+            try_walk!(selection.walk(visitor));
+        }
         Ok(VisitControl::Continue)
     }
 }
@@ -596,6 +599,9 @@ impl WalkMut for RefreshTableIndexStmt {
     ) -> Result<VisitControl<V::Break>, V::Error> {
         try_walk!(self.index_name.walk_mut(visitor));
         try_walk!((&mut self.catalog, &mut self.database, &mut self.table).walk_mut(visitor));
+        if let Some(selection) = &mut self.selection {
+            try_walk!(selection.walk_mut(visitor));
+        }
         Ok(VisitControl::Continue)
     }
 }

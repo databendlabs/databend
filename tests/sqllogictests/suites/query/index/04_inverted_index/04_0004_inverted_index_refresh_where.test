@@ -1,0 +1,153 @@
+statement ok
+CREATE OR REPLACE DATABASE test_refresh_index_where
+
+statement ok
+USE test_refresh_index_where
+
+statement ok
+CREATE TABLE t (id INT, ts TIMESTAMP, content STRING)
+
+# Three blocks with disjoint ranges, written before the index exists.
+statement ok
+INSERT INTO t VALUES (1, '2026-01-01 00:00:00', 'alpha one'), (2, '2026-01-02 00:00:00', 'alpha two')
+
+statement ok
+INSERT INTO t VALUES (11, '2026-02-01 00:00:00', 'beta one'), (12, '2026-02-02 00:00:00', 'beta two')
+
+statement ok
+INSERT INTO t VALUES (21, '2026-03-01 00:00:00', 'gamma one'), (22, '2026-03-02 00:00:00', 'gamma two')
+
+statement ok
+CREATE INVERTED INDEX idx ON t(content)
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 't')
+----
+0
+
+# The statistics of every block exclude the selection.
+query I
+REFRESH INVERTED INDEX idx ON t WHERE id > 100
+----
+0
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 't')
+----
+0
+
+# One block may hold selected rows. Its index covers the whole block, including the row the
+# selection does not match.
+query I
+REFRESH INVERTED INDEX idx ON t WHERE ts >= '2026-02-02' AND ts < '2026-03-01'
+----
+1
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 't')
+----
+1
+
+# A search needs the index on every block it reads; the range keeps it to the indexed block.
+query IT
+SELECT id, content FROM t WHERE match(content, 'beta') AND id BETWEEN 11 AND 12 ORDER BY id
+----
+11 beta one
+12 beta two
+
+# Two blocks are selected; the one that already has the index is not built again.
+query I
+REFRESH INVERTED INDEX idx ON t WHERE id >= 11
+----
+1
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 't')
+----
+2
+
+# A predicate the statistics cannot decide keeps the blocks.
+query I
+REFRESH INVERTED INDEX idx ON t WHERE content LIKE '%one%' LIMIT 10
+----
+1
+
+query I
+REFRESH INVERTED INDEX idx ON t
+----
+0
+
+query IT
+SELECT id, content FROM t WHERE match(content, 'one') ORDER BY id
+----
+1 alpha one
+11 beta one
+21 gamma one
+
+statement error 1065
+REFRESH INVERTED INDEX idx ON t WHERE no_such_column > 1
+
+# LIMIT bounds the blocks of one statement, taken in snapshot order among those that lack the
+# index, so repeating the statement works through the table.
+statement ok
+CREATE TABLE l (id INT, content STRING)
+
+statement ok
+INSERT INTO l VALUES (1, 'alpha one')
+
+statement ok
+INSERT INTO l VALUES (11, 'beta one')
+
+statement ok
+INSERT INTO l VALUES (21, 'gamma one')
+
+statement ok
+INSERT INTO l VALUES (31, 'delta one')
+
+statement ok
+CREATE INVERTED INDEX idx ON l(content)
+
+query I
+REFRESH INVERTED INDEX idx ON l LIMIT 0
+----
+0
+
+query I
+REFRESH INVERTED INDEX idx ON l LIMIT 1
+----
+1
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 'l')
+----
+1
+
+# The limit counts the blocks to build among those the selection keeps: at least two of the
+# three selected blocks still lack the index, whichever block the statement above took.
+query I
+REFRESH INVERTED INDEX idx ON l WHERE id < 30 LIMIT 2
+----
+2
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_refresh_index_where', 'l')
+----
+3
+
+query I
+REFRESH INVERTED INDEX idx ON l LIMIT 5
+----
+1
+
+query I
+REFRESH INVERTED INDEX idx ON l LIMIT 5
+----
+0
+
+query I
+SELECT count() FROM l WHERE match(content, 'one')
+----
+4
+
+statement ok
+DROP DATABASE test_refresh_index_where

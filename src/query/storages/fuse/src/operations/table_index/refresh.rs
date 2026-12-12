@@ -40,6 +40,7 @@ use crate::FuseTable;
 use crate::operations::CommitSink;
 use crate::operations::MutationGenerator;
 use crate::operations::TableMutationAggregator;
+use crate::operations::table_index::RefreshScope;
 use crate::operations::table_index::meta::RefreshPlan;
 use crate::operations::table_index::plan::collect_refresh_plan;
 use crate::operations::table_index::processors::AssembleIndexes;
@@ -58,8 +59,30 @@ impl FuseTable {
         segment_locs: Option<Vec<Location>>,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
+        self.do_refresh_scoped_indexes(
+            ctx,
+            index_names,
+            segment_locs,
+            &RefreshScope::default(),
+            pipeline,
+        )
+        .await
+    }
+
+    /// [`Self::do_refresh_indexes`] within `scope`.
+    pub async fn do_refresh_scoped_indexes(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        index_names: &[String],
+        segment_locs: Option<Vec<Location>>,
+        scope: &RefreshScope,
+        pipeline: &mut Pipeline,
+    ) -> Result<u64> {
         self.check_mutable()?;
-        if index_names.is_empty() || segment_locs.as_ref().is_some_and(Vec::is_empty) {
+        if index_names.is_empty()
+            || segment_locs.as_ref().is_some_and(Vec::is_empty)
+            || scope.limit == Some(0)
+        {
             return Ok(0);
         }
         let Some(snapshot) = self
@@ -68,8 +91,15 @@ impl FuseTable {
         else {
             return Ok(0);
         };
-        let RefreshPlan { specs, blocks } =
-            collect_refresh_plan(self, ctx.clone(), &snapshot, index_names, segment_locs).await?;
+        let RefreshPlan { specs, blocks } = collect_refresh_plan(
+            self,
+            ctx.clone(),
+            &snapshot,
+            index_names,
+            segment_locs,
+            scope,
+        )
+        .await?;
         if blocks.is_empty() {
             return Ok(0);
         }
@@ -78,6 +108,14 @@ impl FuseTable {
         let count = blocks.len();
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let lanes = count.min(max_threads);
+        ctx.set_status_info(&format!(
+            "refresh index of {}: building indexes {:?} of {count} blocks on {lanes} lanes",
+            self.get_table_info().desc,
+            specs
+                .iter()
+                .map(|spec| spec.index.name.as_str())
+                .collect::<Vec<_>>(),
+        ));
         let workers = specs
             .iter()
             .map(|spec| {
@@ -166,6 +204,8 @@ impl FuseTable {
             operator,
             self.meta_location_generator().clone(),
             active_vector_versions,
+            self.get_table_info().desc.clone(),
+            count,
         );
         pipeline.add_async_transformer(|| assembler.clone());
         pipeline.try_resize(1)?;

@@ -17,6 +17,9 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use databend_common_catalog::table_context::TableContext;
@@ -60,6 +63,7 @@ use crate::operations::table_index::meta::BuiltSpatialIndex;
 use crate::operations::table_index::meta::ExistingIndexes;
 use crate::operations::table_index::meta::IndexArtifact;
 use crate::operations::table_index::meta::WrittenVectorIndex;
+use crate::operations::table_index::plan::REFRESH_PROGRESS_INTERVAL;
 
 #[derive(Clone)]
 pub struct AssembleIndexes {
@@ -67,7 +71,46 @@ pub struct AssembleIndexes {
     operator: Operator,
     locations: TableMetaLocationGenerator,
     active_vector_versions: BTreeMap<String, String>,
+    progress: Arc<BuildProgress>,
 }
+
+/// The blocks of a refresh whose indexes are built, shared by the lanes that build them.
+struct BuildProgress {
+    table: String,
+    total: usize,
+    done: AtomicUsize,
+    started: Instant,
+    /// When the progress was last reported, since `started`.
+    reported_millis: AtomicU64,
+}
+
+impl BuildProgress {
+    /// Counts a block and reports the progress at most once per interval, and at the end.
+    fn block_done(&self, ctx: &dyn TableContext) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed = self.started.elapsed();
+        let now = elapsed.as_millis() as u64;
+        let last = self.reported_millis.load(Ordering::Relaxed);
+        let due = now.saturating_sub(last) >= REFRESH_PROGRESS_INTERVAL.as_millis() as u64;
+        if done != self.total
+            && !(due
+                && self
+                    .reported_millis
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok())
+        {
+            return;
+        }
+        // The blocks left at the pace of those done.
+        let remaining = elapsed.mul_f64((self.total - done) as f64 / done as f64);
+        ctx.set_status_info(&format!(
+            "refresh index of {}: built the indexes of {done}/{} blocks, elapsed: {elapsed:?}, \
+             estimated remaining: {remaining:?}",
+            self.table, self.total
+        ));
+    }
+}
+
 #[async_trait::async_trait]
 impl AsyncTransform for AssembleIndexes {
     const NAME: &'static str = "AssembleRefreshIndexes";
@@ -119,6 +162,7 @@ impl AsyncTransform for AssembleIndexes {
             self.merge_spatial(&mut updated, spatial, &plan.existing)
                 .await?;
         }
+        self.progress.block_done(self.ctx.as_ref());
         Ok(MutationLogs {
             entries: vec![MutationLogEntry::ReplacedBlock {
                 index: plan.index.clone(),
@@ -141,12 +185,21 @@ impl AssembleIndexes {
         operator: Operator,
         locations: TableMetaLocationGenerator,
         active_vector_versions: BTreeMap<String, String>,
+        table: String,
+        blocks: usize,
     ) -> Self {
         Self {
             ctx,
             operator,
             locations,
             active_vector_versions,
+            progress: Arc::new(BuildProgress {
+                table,
+                total: blocks,
+                done: AtomicUsize::new(0),
+                started: Instant::now(),
+                reported_millis: AtomicU64::new(0),
+            }),
         }
     }
 
