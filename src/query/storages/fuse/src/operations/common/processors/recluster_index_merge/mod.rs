@@ -70,6 +70,7 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::Transformer;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 pub use self::state::ReclusterIndexMergeState;
 pub use self::state::ReclusterIndexMergeStats;
@@ -193,16 +194,19 @@ impl ReclusterIndexMergeInputs {
 }
 
 impl ReclusterIndexMergeState {
-    /// The state of the merge of `inputs` on `threads` threads.
+    /// The state of the merge of `inputs` on `threads` threads, which names the merged
+    /// indexes from `table_meta_timestamps` as the output blocks are named.
     pub fn create(
         ctx: Arc<dyn TableContext>,
         table: &FuseTable,
         inputs: ReclusterIndexMergeInputs,
         threads: usize,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> Arc<Self> {
         let context = BlockIndexMergeContext {
             operator: table.get_operator(),
             locations: table.meta_location_generator().clone(),
+            table_meta_timestamps,
             abort_checker: ctx.get_abort_checker(),
             partition_bytes: BLOCK_INDEX_MERGE_PARTITION_BYTES,
         };

@@ -451,7 +451,7 @@ impl BlockIndexMerger for InvertedIndexMerger {
         let location = self
             .context
             .locations
-            .gen_inverted_index_v2_location(&self.version);
+            .gen_inverted_index_v2_location(&self.version, self.context.table_meta_timestamps);
         let fast_fields = self.fast_fields(&mapping);
         let mut context = OutputWriteContext::new(
             self.context.operator.clone(),

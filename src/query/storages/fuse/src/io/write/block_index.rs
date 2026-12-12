@@ -36,6 +36,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -53,6 +54,7 @@ pub struct BlockIndexWriteContext {
     pub physical_schema: TableSchemaRef,
     pub block_location: Location,
     pub meta_locations: TableMetaLocationGenerator,
+    pub table_meta_timestamps: TableMetaTimestamps,
     pub bloom_location: Location,
     pub operator: Operator,
     pub write_settings: WriteSettings,
@@ -108,8 +110,9 @@ impl WrittenInvertedIndex {
     }
 }
 
-/// Keep index metadata ordered by name.
-pub fn collect_inverted_index_metas(
+/// Builds the per-block metas of inverted or vector indexes in the deterministic order
+/// `BlockMeta` expects.
+pub fn collect_block_index_metas(
     metas: impl IntoIterator<Item = BlockIndexMeta>,
 ) -> Vec<BlockIndexMeta> {
     let mut metas = metas.into_iter().collect::<Vec<_>>();
@@ -200,6 +203,8 @@ pub const BLOCK_INDEX_MERGE_PARTITION_BYTES: u64 = 1 << 20;
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
+    /// Names the merged index objects, as the output blocks are named.
+    pub table_meta_timestamps: TableMetaTimestamps,
     pub abort_checker: AbortChecker,
     /// Work per partition; see [`BLOCK_INDEX_MERGE_PARTITION_BYTES`].
     pub partition_bytes: u64,

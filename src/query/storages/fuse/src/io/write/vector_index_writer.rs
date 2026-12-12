@@ -34,6 +34,7 @@ use databend_storages_common_index::normalize_vector;
 use databend_storages_common_index::vector_stat_distance;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VectorColumnStatistics;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_DISTANCE;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_EF_CONSTRUCT;
@@ -159,6 +160,7 @@ impl BlockIndexSpec for VectorIndexWriteSpec {
         Ok(Box::new(VectorIndexBlockWriter {
             builder: self.builder.clone(),
             locations: context.meta_locations,
+            table_meta_timestamps: context.table_meta_timestamps,
         }))
     }
 }
@@ -166,6 +168,7 @@ impl BlockIndexSpec for VectorIndexWriteSpec {
 struct VectorIndexBlockWriter {
     builder: VectorIndexBuilder,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
 }
 
 impl BlockIndexWriter for VectorIndexBlockWriter {
@@ -175,7 +178,10 @@ impl BlockIndexWriter for VectorIndexBlockWriter {
 
     fn finish(mut self: Box<Self>) -> Result<PendingBlockIndexOutput> {
         Ok(PendingBlockIndexOutput {
-            vector: Some(self.builder.finalize_block(&self.locations)?),
+            vector: Some(
+                self.builder
+                    .finalize_block(&self.locations, self.table_meta_timestamps)?,
+            ),
             ..Default::default()
         })
     }
@@ -296,6 +302,7 @@ impl VectorIndexBuilder {
     pub(crate) fn finalize_block(
         &mut self,
         locations: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<PendingVectorIndex> {
         let start = Instant::now();
         let columns = self.take_concated_columns()?;
@@ -344,7 +351,8 @@ impl VectorIndexBuilder {
                 }
             }
             let file = PendingIndexFile {
-                location: locations.gen_vector_index_v2_location(&param.index_version),
+                location: locations
+                    .gen_vector_index_v2_location(&param.index_version, table_meta_timestamps),
                 data: Buffer::from(bundle.finish()?),
             };
             let meta = BlockIndexMeta {

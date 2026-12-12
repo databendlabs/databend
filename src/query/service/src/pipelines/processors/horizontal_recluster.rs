@@ -1379,6 +1379,7 @@ mod tests {
             let context = BlockIndexMergeContext {
                 operator: fuse.get_operator(),
                 locations: fuse.meta_location_generator().clone(),
+                table_meta_timestamps: TestFixture::default_table_meta_timestamps(),
                 abort_checker: ctx.clone().get_abort_checker(),
                 partition_bytes: 1,
             };

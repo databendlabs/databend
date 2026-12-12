@@ -443,7 +443,13 @@ impl Recluster {
         };
         // The merge is a branch next to the one that writes the blocks; the two share this.
         let index_merge = index_merge.map(|inputs| {
-            ReclusterIndexMergeState::create(builder.ctx.clone(), table, inputs, max_threads)
+            ReclusterIndexMergeState::create(
+                builder.ctx.clone(),
+                table,
+                inputs,
+                max_threads,
+                self.table_meta_timestamps,
+            )
         });
         if multiway_merge {
             if !cluster_stats_gen.is_linear() {

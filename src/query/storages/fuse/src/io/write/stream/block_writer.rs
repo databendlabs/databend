@@ -74,7 +74,7 @@ use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::BlockIndexWriter;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
-use crate::io::write::block_index::collect_inverted_index_metas;
+use crate::io::write::block_index::collect_block_index_metas;
 use crate::io::write::block_index::create_block_index_specs;
 use crate::io::write::stream::ColumnStatisticsState;
 use crate::io::write::stream::cluster_statistics::ClusterStatisticsBuilder;
@@ -151,6 +151,7 @@ impl FuseBlockWriter {
             physical_schema: properties.source_schema.clone(),
             block_location: block_location.clone(),
             meta_locations: properties.meta_locations.clone(),
+            table_meta_timestamps: properties.table_meta_timestamps,
             bloom_location: properties
                 .meta_locations
                 .block_bloom_index_location(&block_id),
@@ -472,7 +473,7 @@ impl FuseBlockWriter {
             Some(index) => (
                 (!index.files.is_empty())
                     .then(|| index.files.iter().map(|(_, file)| file.size()).sum()),
-                collect_inverted_index_metas(index.files.iter().map(|(meta, _)| meta.clone())),
+                collect_block_index_metas(index.files.iter().map(|(meta, _)| meta.clone())),
                 index.statistics.clone(),
             ),
             None => (None, Vec::new(), None),
@@ -518,7 +519,7 @@ impl FuseBlockWriter {
             inverted_index_metas.push(index.to_block_index_meta());
         }
         let inverted_index_size = (inverted_index_size > 0).then_some(inverted_index_size);
-        let inverted_index_metas = collect_inverted_index_metas(inverted_index_metas);
+        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
         let perfect = self.properties.block_thresholds.check_perfect_block(
             self.row_count,
             self.block_size,

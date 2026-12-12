@@ -73,6 +73,7 @@ impl FuseTable {
         if blocks.is_empty() {
             return Ok(0);
         }
+        let timestamps = ctx.get_table_meta_timestamps(self, Some(snapshot.clone()))?;
         let operator = self.get_operator();
         let count = blocks.len();
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
@@ -117,6 +118,7 @@ impl FuseTable {
                             spec.clone(),
                             operator.clone(),
                             self.meta_location_generator().clone(),
+                            timestamps,
                         ),
                     )),
                     vec![input],
@@ -167,7 +169,6 @@ impl FuseTable {
         );
         pipeline.add_async_transformer(|| assembler.clone());
         pipeline.try_resize(1)?;
-        let timestamps = ctx.get_table_meta_timestamps(self, Some(snapshot.clone()))?;
         pipeline.add_async_accumulating_transformer(|| {
             TableMutationAggregator::create(
                 self,
