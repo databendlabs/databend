@@ -1937,7 +1937,7 @@ evaluation (internal):
 | Column | Data                                                                                |
 +--------+-------------------------------------------------------------------------------------+
 | a      | Column(NullableColumn { column: StringColumn[a, b, c, d], validity: [0b____1011] }) |
-| Output | NullableColumn { column: StringColumn[a3, b3, c3, d3], validity: [0b____1011] }     |
+| Output | NullableColumn { column: StringColumn[a3, b3, , d3], validity: [0b____1011] }       |
 +--------+-------------------------------------------------------------------------------------+
 
 

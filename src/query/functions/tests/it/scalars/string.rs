@@ -14,7 +14,15 @@
 
 use std::io::Write;
 
+use databend_common_expression::Column;
+use databend_common_expression::DataBlock;
+use databend_common_expression::EvaluateOptions;
+use databend_common_expression::Evaluator;
 use databend_common_expression::FromData;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::Value;
+use databend_common_expression::type_check;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::Decimal128Type;
 use databend_common_expression::types::Decimal256Type;
@@ -22,8 +30,10 @@ use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::i256;
 use databend_common_expression::types::number::*;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use goldenfile::Mint;
 
+use super::parser;
 use super::run_ast;
 
 #[test]
@@ -844,4 +854,119 @@ fn test_to_uuid(file: &mut impl Write) {
             Some(DecimalSize::new(40, 0).unwrap()),
         ),
     )]);
+}
+
+#[test]
+fn test_concat_skips_inactive_rows() {
+    // The rows that select another branch, e.g. of a `CASE`, must not copy the wide
+    // argument into the result.
+    let wide = "x".repeat(4096);
+    let columns = [
+        ("s", StringType::from_data(vec!["a", "b", "c", "d"])),
+        (
+            "n",
+            StringType::from_data_with_validity(vec!["a", "b", "c", "d"], vec![
+                true, true, false, true,
+            ]),
+        ),
+        (
+            "sep",
+            StringType::from_data_with_validity(vec!["-", "-", "-", "-"], vec![
+                true, true, true, false,
+            ]),
+        ),
+    ];
+    let active = Bitmap::from_iter([true, false, true, true]);
+    let cases = [
+        (format!("concat('{wide}', s)"), vec![
+            Some(format!("{wide}a")),
+            None,
+            Some(format!("{wide}c")),
+            Some(format!("{wide}d")),
+        ]),
+        (format!("concat('{wide}', n)"), vec![
+            Some(format!("{wide}a")),
+            None,
+            None,
+            Some(format!("{wide}d")),
+        ]),
+        (format!("concat_ws(',', '{wide}', s)"), vec![
+            Some(format!("{wide},a")),
+            None,
+            Some(format!("{wide},c")),
+            Some(format!("{wide},d")),
+        ]),
+        (format!("concat_ws(',', '{wide}', n)"), vec![
+            Some(format!("{wide},a")),
+            None,
+            Some(wide.clone()),
+            Some(format!("{wide},d")),
+        ]),
+        (format!("concat_ws(sep, '{wide}', s)"), vec![
+            Some(format!("{wide}-a")),
+            None,
+            Some(format!("{wide}-c")),
+            None,
+        ]),
+    ];
+
+    let block = DataBlock::new(
+        columns
+            .iter()
+            .map(|(_, column)| column.clone().into())
+            .collect(),
+        4,
+    );
+    let func_ctx = FunctionContext::default();
+    let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+    for (text, expected) in cases {
+        let raw_expr = parser::parse_raw_expr(
+            &text,
+            &columns
+                .iter()
+                .map(|(name, column)| (*name, column.data_type()))
+                .collect::<Vec<_>>(),
+            &BUILTIN_FUNCTIONS,
+        );
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+        let Value::Column(result) = evaluator
+            .partial_run(
+                &expr,
+                Some(active.clone()),
+                &mut EvaluateOptions::default(),
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected a column result for {}", &text[..12]);
+        };
+
+        // Only the active rows hold the expected values; inactive rows are unspecified.
+        for (row, expected) in expected.iter().enumerate() {
+            if !active.get_bit(row) {
+                continue;
+            }
+            let value = result.index(row).unwrap();
+            assert_eq!(
+                value.as_string().map(|s| s.to_string()),
+                expected.clone(),
+                "{}.., row {row}",
+                &text[..12]
+            );
+        }
+
+        let Column::String(strings) = result.remove_nullable() else {
+            panic!("expected a string column for {}", &text[..12]);
+        };
+        let active_bytes: usize = (0..strings.len())
+            .filter(|row| active.get_bit(*row))
+            .map(|row| strings.index(row).unwrap().len())
+            .sum();
+        assert_eq!(
+            strings.total_bytes_len(),
+            active_bytes,
+            "{}.. copies inactive rows",
+            &text[..12]
+        );
+    }
 }
