@@ -65,6 +65,7 @@ use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::MGET_OWNERSHIP_BATCH_SIZE;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
+use databend_common_users::role_util::privilege_denied;
 use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -650,15 +651,12 @@ impl PrivilegeAccess {
                                     .join(",")
                             };
 
-                            return Err(ErrorCode::PermissionDenied(format!(
-                                "Permission denied: privilege [{:?}] is required on '{}'.'{}'.* for user {} with roles [{}]. \
-                                Note: Please ensure that your current role have the appropriate permissions to create a new Object",
-                                privileges,
-                                catalog_name,
-                                db_name,
-                                current_user.identity().display(),
-                                roles_name,
-                            )));
+                            return Err(privilege_denied(
+                                &privileges,
+                                &format!("'{catalog_name}'.'{db_name}'.*"),
+                                &current_user.identity(),
+                                &roles_name,
+                            ));
                         }
                     }
                     Err(e) => match e.code() {
@@ -1602,13 +1600,12 @@ impl PrivilegeAccess {
                 match grant_object {
                     GrantObject::TableById(_, _, _) => Err(ErrorCode::PermissionDenied("")),
                     GrantObject::DatabaseById(_, _) => Err(ErrorCode::PermissionDenied("")),
-                    GrantObject::Procedure(_) => Err(ErrorCode::PermissionDenied(format!(
-                        "Permission denied: privilege [{:?}] is required on PROCEDURE for user {} with roles [{}]. \
-                        Note: Please ensure that your current role have the appropriate permissions to create a new Object",
-                        privilege,
-                        current_user.identity().display(),
-                        roles_name,
-                    ))),
+                    GrantObject::Procedure(_) => Err(privilege_denied(
+                        &privilege,
+                        &"PROCEDURE",
+                        &current_user.identity(),
+                        &roles_name,
+                    )),
                     GrantObject::Global
                     | GrantObject::UDF(_)
                     | GrantObject::Warehouse(_)
@@ -1619,14 +1616,12 @@ impl PrivilegeAccess {
                     | GrantObject::Table(_, _, _)
                     | GrantObject::MaskingPolicy(_)
                     | GrantObject::Integration(_)
-                    | GrantObject::RowAccessPolicy(_) => Err(ErrorCode::PermissionDenied(format!(
-                        "Permission denied: privilege [{:?}] is required on {} for user {} with roles [{}]. \
-                        Note: Please ensure that your current role have the appropriate permissions to create a new Object",
-                        privilege,
+                    | GrantObject::RowAccessPolicy(_) => Err(privilege_denied(
+                        &privilege,
                         grant_object,
-                        current_user.identity().display(),
-                        roles_name,
-                    ))),
+                        &current_user.identity(),
+                        &roles_name,
+                    )),
                 }
             }
         }
@@ -3267,13 +3262,16 @@ impl AccessChecker for PrivilegeAccess {
             Plan::UnassignWarehouseNodes(plan) => {
                 self.validate_warehouse_ownership(plan.warehouse.clone(), identity).await.transpose()?;
             }
-            // TODO: rbac for workload
             Plan::ShowWorkloadGroups => {}
-            Plan::CreateWorkloadGroup(_) => {}
-            Plan::DropWorkloadGroup(_) => {}
-            Plan::RenameWorkloadGroup(_) => {}
-            Plan::SetWorkloadGroupQuotas(_) => {}
-            Plan::UnsetWorkloadGroupQuotas(_) => {}
+            // Workload groups are tenant-wide resource limits: only administrators may change them.
+            Plan::CreateWorkloadGroup(_)
+            | Plan::DropWorkloadGroup(_)
+            | Plan::RenameWorkloadGroup(_)
+            | Plan::SetWorkloadGroupQuotas(_)
+            | Plan::UnsetWorkloadGroupQuotas(_) => {
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false)
+                    .await?;
+            }
             Plan::AlterDatabase(plan) => {
                 self
                     .validate_db_access(
