@@ -26,10 +26,12 @@ use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::aggregator::CountDistinctPipeline;
 use crate::pipelines::processors::transforms::aggregator::GroupLayout;
 use crate::pipelines::processors::transforms::aggregator::build_count_distinct_pipeline;
+use crate::pipelines::processors::transforms::aggregator::count_distinct_hashes_key;
 use crate::pipelines::processors::transforms::aggregator::count_distinct_key_bits;
 
-/// `COUNT` of the distinct values of one integer, Date or Timestamp column on one node, in total
-/// or per group of such columns that pack into 64 bits.
+/// `COUNT` of the distinct values of one integer, Date, Timestamp or string column on one node,
+/// in total or per group of integer, Date or Timestamp columns that pack into 64 bits. Strings
+/// are counted by their 128-bit hash.
 ///
 /// `COUNT(DISTINCT key)` is planned as a count of the groups of `GROUP BY key`, or with
 /// `GROUP BY g`, a count per `g` of the groups of `GROUP BY g, key`, see
@@ -42,6 +44,8 @@ pub struct CountDistinct {
     input: PhysicalPlan,
     group_by: Vec<Symbol>,
     key: Symbol,
+    /// Whether the key is a string, counted by its 128-bit hash.
+    string_key: bool,
     /// Whether a NULL key counts as one value, as in a count of all groups. Otherwise NULL keys
     /// are skipped, as in a count of the group keys. Only without group keys.
     count_null: bool,
@@ -104,7 +108,10 @@ impl CountDistinct {
             Some(field.data_type().clone())
         };
         let key_type = data_type(key)?;
-        count_distinct_key_bits(&key_type)?;
+        let string_key = count_distinct_hashes_key(&key_type);
+        if !string_key {
+            count_distinct_key_bits(&key_type)?;
+        }
         let group_types = group_by.iter().map(data_type).collect::<Option<Vec<_>>>()?;
         GroupLayout::try_create(group_types)?;
         let count_null = match count.arg_indices.as_slice() {
@@ -121,6 +128,7 @@ impl CountDistinct {
             input: group_partial.input.clone(),
             group_by: group_by.clone(),
             key: *key,
+            string_key,
             count_null,
             estimated_keys: group_final
                 .stat_info
@@ -153,6 +161,7 @@ impl CountDistinct {
         self.input.build_pipeline(builder)?;
         build_count_distinct_pipeline(&mut builder.main_pipeline, CountDistinctPipeline {
             key,
+            string_key: self.string_key,
             groups,
             layout,
             count_null: self.count_null,

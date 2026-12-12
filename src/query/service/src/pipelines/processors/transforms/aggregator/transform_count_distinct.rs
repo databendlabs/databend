@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Counts the distinct values of one fixed-size column, in total or per group of fixed-size
-//! group keys, without merging hash tables of keys, see [`build_count_distinct_pipeline`].
+//! Counts the distinct values of one fixed-size or string column, in total or per group of
+//! fixed-size group keys, without merging hash tables of keys, see
+//! [`build_count_distinct_pipeline`].
 //!
-//! Every key is mapped to a 64-bit hash with a bijection, so two keys are equal exactly when
-//! their hashes are, and the group keys of a row are packed into a `u64` with [`GroupLayout`].
+//! Every fixed-size key is mapped to a 64-bit hash with a bijection, so two keys are equal
+//! exactly when their hashes are. A string is mapped to its XXH3 128-bit hash, which two distinct
+//! strings share with a probability of 2^-128. The group keys of a row are packed into a `u64`
+//! with [`GroupLayout`].
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -41,6 +44,8 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_hashtable::PrehashedKey;
+use databend_common_hashtable::PrehashedTable;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
@@ -83,6 +88,15 @@ pub fn count_distinct_key_bits(data_type: &DataType) -> Option<u32> {
         }
         _ => None,
     }
+}
+
+/// Whether the distinct values of a key of this type are counted by their 128-bit hash: strings
+/// and binaries, also inside `Nullable`.
+pub fn count_distinct_hashes_key(data_type: &DataType) -> bool {
+    matches!(
+        data_type.remove_nullable(),
+        DataType::String | DataType::Binary
+    )
 }
 
 /// Appends the bits of the values of `column`, zero-extended to `u64`. NULL rows are read as
@@ -269,47 +283,148 @@ fn pair_hash(group: u64, key_hash: u64) -> u64 {
     key_hash ^ hash_key(group)
 }
 
-/// The partition of a hash, from its high 32 bits. [`HashTable`] places it by its low bits.
+/// The partition of a hash, from its high 32 bits. [`PrehashedTable`] places it by its low bits.
 #[inline(always)]
 fn partition_of(hash: u64, partitions: u64) -> usize {
     (((hash >> 32) * partitions) >> 32) as usize
 }
 
-/// A key of [`HashTable`].
-trait TableKey: Copy + Eq {
-    /// Marks an empty slot. Not zero, so that the slots are not allocated zeroed: the first write
-    /// to a lazily zeroed page copies the shared zero page, and every copy flushes the TLBs of
-    /// all the threads of the process.
-    const EMPTY: Self;
+/// The hash of a counted key: of an integer, Date or Timestamp by the bijection [`hash_key`], so
+/// that it stands for the key, or of a string by a 128-bit hash, which two distinct strings
+/// share with a probability of 2^-128.
+trait KeyHash: Copy + Eq + Send + 'static {
+    /// The hash of the empty slot.
+    const MAX: Self;
+    /// The `u64` words of the hash, as spilled.
+    const WORDS: usize;
 
-    fn slot_hash(&self) -> u64;
+    /// 64 bits of the hash that place it.
+    fn fold(&self) -> u64;
+
+    fn word(&self, i: usize) -> u64;
+
+    fn from_words(words: &[u64]) -> Self;
+
+    /// Appends the hashes of the values of `column`. NULL rows are hashed as whatever value they
+    /// hold.
+    fn hash_column(column: &Column, hashes: &mut Vec<Self>) -> Result<()>;
 }
 
-/// The hash of a key, already mixed by [`hash_key`].
-impl TableKey for u64 {
-    const EMPTY: Self = u64::MAX;
+impl KeyHash for u64 {
+    const MAX: Self = u64::MAX;
+    const WORDS: usize = 1;
 
     #[inline(always)]
-    fn slot_hash(&self) -> u64 {
+    fn fold(&self) -> u64 {
         *self
+    }
+
+    fn word(&self, _i: usize) -> u64 {
+        *self
+    }
+
+    fn from_words(words: &[u64]) -> Self {
+        words[0]
+    }
+
+    fn hash_column(column: &Column, hashes: &mut Vec<Self>) -> Result<()> {
+        let start = hashes.len();
+        read_bits(column, hashes)?;
+        for hash in &mut hashes[start..] {
+            *hash = hash_key(*hash);
+        }
+        Ok(())
+    }
+}
+
+/// The XXH3 128-bit hash of a string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hash128 {
+    low: u64,
+    high: u64,
+}
+
+impl Hash128 {
+    #[inline(always)]
+    fn of(bytes: &[u8]) -> Self {
+        let hash = twox_hash_v2::XxHash3_128::oneshot(bytes);
+        Hash128 {
+            low: hash as u64,
+            high: (hash >> 64) as u64,
+        }
+    }
+}
+
+impl KeyHash for Hash128 {
+    const MAX: Self = Hash128 {
+        low: u64::MAX,
+        high: u64::MAX,
+    };
+    const WORDS: usize = 2;
+
+    #[inline(always)]
+    fn fold(&self) -> u64 {
+        self.low
+    }
+
+    fn word(&self, i: usize) -> u64 {
+        [self.low, self.high][i]
+    }
+
+    fn from_words(words: &[u64]) -> Self {
+        Hash128 {
+            low: words[0],
+            high: words[1],
+        }
+    }
+
+    fn hash_column(column: &Column, hashes: &mut Vec<Self>) -> Result<()> {
+        // A value often repeats the one of the previous row, and comparing them costs less than
+        // hashing a long one again.
+        fn hash_all<'a>(values: impl Iterator<Item = &'a [u8]>, hashes: &mut Vec<Hash128>) {
+            let mut previous: Option<(&[u8], Hash128)> = None;
+            hashes.extend(values.map(|value| match previous {
+                Some((bytes, hash)) if bytes == value => hash,
+                _ => {
+                    let hash = Hash128::of(value);
+                    previous = Some((value, hash));
+                    hash
+                }
+            }));
+        }
+        match column {
+            Column::String(column) => hash_all(column.iter().map(str::as_bytes), hashes),
+            Column::Binary(column) => hash_all(column.iter(), hashes),
+            column => {
+                return Err(ErrorCode::Internal(format!(
+                    "CountDistinct cannot hash keys of type {}",
+                    column.data_type()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
 /// A routed key: the hash of a key, or with group keys, a pair of a group packed by
-/// [`GroupLayout`] and the hash of a key. Its `slot_hash` is `pair_hash(group, key_hash)`, with
-/// a group of 0 without group keys, as the hash of 0 is 0.
-trait RouteKey: TableKey + Send + 'static {
+/// [`GroupLayout`] and the hash of a key. Its `slot_hash` is `pair_hash(group, key_hash.fold())`,
+/// with a group of 0 without group keys, as the hash of 0 is 0.
+trait RouteKey: PrehashedKey + Send + 'static {
+    type Hash: KeyHash;
+
     /// Whether the key pairs a group with the hash of a key.
     const GROUPED: bool;
 
-    fn new(group: u64, key_hash: u64) -> Self;
+    fn new(group: u64, key_hash: Self::Hash) -> Self;
 
     fn group(&self) -> u64;
 
-    fn key_hash(&self) -> u64;
+    fn key_hash(&self) -> Self::Hash;
 }
 
 impl RouteKey for u64 {
+    type Hash = u64;
+
     const GROUPED: bool = false;
 
     #[inline(always)]
@@ -328,31 +443,83 @@ impl RouteKey for u64 {
     }
 }
 
-/// A pair of a group packed in at most 32 bits, in 12 bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(C, packed(4))]
-struct Pair32 {
-    group: u32,
-    key_hash: u64,
+impl PrehashedKey for Hash128 {
+    const EMPTY: Self = <Self as KeyHash>::MAX;
+
+    #[inline(always)]
+    fn slot_hash(&self) -> u64 {
+        self.fold()
+    }
 }
 
-impl TableKey for Pair32 {
+impl RouteKey for Hash128 {
+    type Hash = Hash128;
+
+    const GROUPED: bool = false;
+
+    #[inline(always)]
+    fn new(_group: u64, key_hash: Hash128) -> Self {
+        key_hash
+    }
+
+    #[inline(always)]
+    fn group(&self) -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    fn key_hash(&self) -> Hash128 {
+        *self
+    }
+}
+
+/// A pair of a group packed in at most 32 bits and the hash of a key, in 12 or 20 bytes.
+#[repr(C, packed(4))]
+struct Pair32<H> {
+    group: u32,
+    key_hash: H,
+}
+
+impl<H: Copy> Clone for Pair32<H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<H: Copy> Copy for Pair32<H> {}
+
+impl<H: KeyHash> PartialEq for Pair32<H> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        // Copied out of the packed fields.
+        let (group, key_hash) = (self.group, self.key_hash);
+        let (other_group, other_key_hash) = (other.group, other.key_hash);
+        group == other_group && key_hash == other_key_hash
+    }
+}
+
+impl<H: KeyHash> Eq for Pair32<H> {}
+
+impl<H: KeyHash> PrehashedKey for Pair32<H> {
     const EMPTY: Self = Pair32 {
         group: u32::MAX,
-        key_hash: u64::MAX,
+        key_hash: H::MAX,
     };
 
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
-        pair_hash(self.group as u64, self.key_hash)
+        let key_hash = self.key_hash;
+        pair_hash(self.group as u64, key_hash.fold())
     }
 }
 
-impl RouteKey for Pair32 {
+impl<H: KeyHash> RouteKey for Pair32<H> {
+    type Hash = H;
+
     const GROUPED: bool = true;
 
     #[inline(always)]
-    fn new(group: u64, key_hash: u64) -> Self {
+    fn new(group: u64, key_hash: H) -> Self {
         Pair32 {
             group: group as u32,
             key_hash,
@@ -365,35 +532,37 @@ impl RouteKey for Pair32 {
     }
 
     #[inline(always)]
-    fn key_hash(&self) -> u64 {
+    fn key_hash(&self) -> H {
         self.key_hash
     }
 }
 
-/// A pair of a group packed in at most 64 bits.
+/// A pair of a group packed in at most 64 bits and the hash of a key.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Pair64 {
+struct Pair64<H> {
     group: u64,
-    key_hash: u64,
+    key_hash: H,
 }
 
-impl TableKey for Pair64 {
+impl<H: KeyHash> PrehashedKey for Pair64<H> {
     const EMPTY: Self = Pair64 {
         group: u64::MAX,
-        key_hash: u64::MAX,
+        key_hash: H::MAX,
     };
 
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
-        pair_hash(self.group, self.key_hash)
+        pair_hash(self.group, self.key_hash.fold())
     }
 }
 
-impl RouteKey for Pair64 {
+impl<H: KeyHash> RouteKey for Pair64<H> {
+    type Hash = H;
+
     const GROUPED: bool = true;
 
     #[inline(always)]
-    fn new(group: u64, key_hash: u64) -> Self {
+    fn new(group: u64, key_hash: H) -> Self {
         Pair64 { group, key_hash }
     }
 
@@ -403,7 +572,7 @@ impl RouteKey for Pair64 {
     }
 
     #[inline(always)]
-    fn key_hash(&self) -> u64 {
+    fn key_hash(&self) -> H {
         self.key_hash
     }
 }
@@ -412,157 +581,12 @@ impl RouteKey for Pair64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Group(u64);
 
-impl TableKey for Group {
+impl PrehashedKey for Group {
     const EMPTY: Self = Group(u64::MAX);
 
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
         hash_key(self.0)
-    }
-}
-
-/// An open addressing hash table with linear probing. It places a key by the low 32 bits of its
-/// hash, scaled to any number of slots, and grows before it is more than half full.
-struct HashTable<K: TableKey, V: Copy + Default> {
-    slots: Vec<(K, V)>,
-    len: usize,
-    /// The value of `K::EMPTY`, which no slot can hold.
-    empty: Option<V>,
-}
-
-impl<K: TableKey, V: Copy + Default> HashTable<K, V> {
-    /// Prefetching the slot of the key this many keys ahead hides most memory latency of a
-    /// table that exceeds the caches.
-    const PREFETCH_DISTANCE: usize = 16;
-
-    /// The most slots: an index is scaled from 32 bits.
-    const MAX_SLOTS: usize = 1 << 32;
-
-    fn with_slots(slots: usize) -> Self {
-        HashTable {
-            slots: vec![(K::EMPTY, V::default()); slots.clamp(16, Self::MAX_SLOTS)],
-            len: 0,
-            empty: None,
-        }
-    }
-
-    /// The first slot to probe for a hash, among `slots`.
-    #[inline(always)]
-    fn index_of(hash: u64, slots: usize) -> usize {
-        ((hash as u32 as u64 * slots as u64) >> 32) as usize
-    }
-
-    fn len(&self) -> usize {
-        self.len + self.empty.is_some() as usize
-    }
-
-    /// Empties the table, to `slots` slots unless it has between them and four times as many.
-    fn reset(&mut self, slots: usize) {
-        let slots = slots.clamp(16, Self::MAX_SLOTS);
-        if self.slots.len() < slots || self.slots.len() > slots * 4 {
-            self.slots = vec![(K::EMPTY, V::default()); slots];
-        } else {
-            self.slots.fill((K::EMPTY, V::default()));
-        }
-        self.len = 0;
-        self.empty = None;
-    }
-
-    /// The value of `key`, inserted with the default value if absent.
-    #[inline(always)]
-    fn value_mut(&mut self, key: K) -> &mut V {
-        self.entry(key, key.slot_hash()).0
-    }
-
-    /// The value of `key` whose `slot_hash` is `hash`, inserted with the default value if
-    /// absent, and whether it was inserted.
-    #[inline(always)]
-    fn entry(&mut self, key: K, hash: u64) -> (&mut V, bool) {
-        if key == K::EMPTY {
-            let inserted = self.empty.is_none();
-            return (self.empty.get_or_insert_with(V::default), inserted);
-        }
-        if (self.len + 1) * 2 > self.slots.len() {
-            self.grow();
-        }
-        let slots = self.slots.len();
-        let mut index = Self::index_of(hash, slots);
-        let inserted = loop {
-            // SAFETY: `index_of` and the wrap below keep `index` below `slots`.
-            let slot = unsafe { self.slots.get_unchecked_mut(index) };
-            if slot.0 == K::EMPTY {
-                slot.0 = key;
-                self.len += 1;
-                break true;
-            }
-            if slot.0 == key {
-                break false;
-            }
-            index += 1;
-            if index == slots {
-                index = 0;
-            }
-        };
-        // SAFETY: as above.
-        (
-            unsafe { &mut self.slots.get_unchecked_mut(index).1 },
-            inserted,
-        )
-    }
-
-    /// Hints the CPU to load the slot of a key whose `slot_hash` is `hash`.
-    #[inline(always)]
-    fn prefetch(&self, hash: u64) {
-        // SAFETY: `index_of` is below `slots.len()`.
-        let slot = unsafe {
-            self.slots
-                .get_unchecked(Self::index_of(hash, self.slots.len()))
-        };
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: a prefetch is only a hint, of a valid address.
-        unsafe {
-            use std::arch::x86_64::_MM_HINT_T0;
-            use std::arch::x86_64::_mm_prefetch;
-            _mm_prefetch::<_MM_HINT_T0>(slot as *const (K, V) as *const i8);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = slot;
-    }
-
-    fn grow(&mut self) {
-        let slots = (self.slots.len() * 2).min(Self::MAX_SLOTS);
-        let old = std::mem::replace(&mut self.slots, vec![(K::EMPTY, V::default()); slots]);
-        for (key, value) in old.into_iter().filter(|(key, _)| *key != K::EMPTY) {
-            let mut index = Self::index_of(key.slot_hash(), slots);
-            while self.slots[index].0 != K::EMPTY {
-                index = (index + 1) % slots;
-            }
-            self.slots[index] = (key, value);
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (K, V)> + '_ {
-        let empty = self.empty.map(|value| (K::EMPTY, value));
-        self.slots
-            .iter()
-            .copied()
-            .filter(|(key, _)| *key != K::EMPTY)
-            .chain(empty)
-    }
-}
-
-impl<K: TableKey> HashTable<K, ()> {
-    /// Inserts `keys` whose `slot_hash` are `hashes`, and calls `inserted` with each key that
-    /// was absent.
-    fn insert_all(&mut self, keys: &[K], hashes: &[u64], mut inserted: impl FnMut(K)) {
-        for (i, (key, hash)) in keys.iter().zip(hashes).enumerate() {
-            if let Some(ahead) = hashes.get(i + Self::PREFETCH_DISTANCE) {
-                self.prefetch(*ahead);
-            }
-            if self.entry(*key, *hash).1 {
-                inserted(*key);
-            }
-        }
     }
 }
 
@@ -637,7 +661,9 @@ impl SpillContext {
         if K::GROUPED {
             fields.push(DataField::new("group", uint64.clone()));
         }
-        fields.push(DataField::new("key_hash", uint64));
+        for word in 0..K::Hash::WORDS {
+            fields.push(DataField::new(&format!("key_hash_{word}"), uint64.clone()));
+        }
         let table_ctx: Arc<dyn TableContext> = ctx.clone();
         let read_settings = ReadSettings::from_settings(&table_ctx.get_settings())?;
         let writer_pool_bytes = settings
@@ -692,9 +718,13 @@ impl SpillWriter {
                 keys.clone().map(RouteKey::group).collect::<Vec<_>>(),
             ));
         }
-        columns.push(UInt64Type::from_data(
-            keys.map(RouteKey::key_hash).collect::<Vec<_>>(),
-        ));
+        for word in 0..K::Hash::WORDS {
+            columns.push(UInt64Type::from_data(
+                keys.clone()
+                    .map(|key| key.key_hash().word(word))
+                    .collect::<Vec<_>>(),
+            ));
+        }
         let block = DataBlock::new_from_columns(columns);
         self.keys += block.num_rows();
         self.writer.write(block)?;
@@ -712,7 +742,7 @@ struct SpilledFile {
 }
 
 /// Leaves the distinct keys of `keys` in it, with `scratch` as the set.
-fn drop_repeated<K: TableKey>(keys: &mut Vec<K>, scratch: &mut HashTable<K, ()>) {
+fn drop_repeated<K: PrehashedKey>(keys: &mut Vec<K>, scratch: &mut PrehashedTable<K, ()>) {
     if keys.len() > 1 {
         scratch.reset(keys.len() * 2);
         for key in keys.iter() {
@@ -790,7 +820,7 @@ struct Route<K: RouteKey> {
     layout: GroupLayout,
     count_null: bool,
     /// The set of the stream, until it outgrows `LOCAL_SET_BYTES`.
-    local: Option<HashTable<K, ()>>,
+    local: Option<PrehashedTable<K, ()>>,
     buffers: Vec<Vec<K>>,
     buffered: usize,
     /// The keys buffered before the next pass that drops the repeated ones, `usize::MAX` once
@@ -798,10 +828,10 @@ struct Route<K: RouteKey> {
     budget: usize,
     recent: Vec<K>,
     null_groups: Vec<u64>,
-    key_bits: Vec<u64>,
+    key_hashes: Vec<K::Hash>,
     packed_groups: Vec<u64>,
     bits: Vec<u64>,
-    scratch: HashTable<K, ()>,
+    scratch: PrehashedTable<K, ()>,
     /// The spill file of the stream, once it spilled.
     writer: Option<SpillWriter>,
     /// The bytes of the buffers before the next check of the memory.
@@ -829,16 +859,16 @@ impl<K: RouteKey> Route<K> {
             groups,
             layout,
             count_null,
-            local: Some(HashTable::with_slots(LOCAL_SET_BYTES / size_of::<K>())),
+            local: Some(PrehashedTable::with_slots(LOCAL_SET_BYTES / size_of::<K>())),
             buffers: (0..buckets).map(|_| vec![]).collect(),
             buffered: 0,
             budget: INITIAL_BUFFER_BUDGET,
             recent: vec![K::EMPTY; RECENT_KEYS],
             null_groups: vec![],
-            key_bits: vec![],
+            key_hashes: vec![],
             packed_groups: vec![],
             bits: vec![],
-            scratch: HashTable::with_slots(0),
+            scratch: PrehashedTable::with_slots(0),
             writer: None,
             next_spill_check,
         }
@@ -847,7 +877,7 @@ impl<K: RouteKey> Route<K> {
     #[inline(always)]
     fn route(&mut self, key: K, hash: u64) {
         if let Some(local) = &mut self.local {
-            if (local.len() + 1) * 2 <= local.slots.len() {
+            if (local.len() + 1) * 2 <= local.capacity() {
                 local.entry(key, hash);
                 return;
             }
@@ -977,17 +1007,17 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
         if validity.is_some() && self.count_null {
             self.state.null_seen.store(true, Ordering::Release);
         }
-        self.key_bits.clear();
-        read_bits(column, &mut self.key_bits)?;
+        self.key_hashes.clear();
+        K::Hash::hash_column(column, &mut self.key_hashes)?;
         let grouped = !self.groups.is_empty();
         if grouped {
             let (groups, bits) = (&mut self.packed_groups, &mut self.bits);
             self.layout.encode(&data, &self.groups, groups, bits)?;
         }
 
-        let key_bits = std::mem::take(&mut self.key_bits);
+        let key_hashes = std::mem::take(&mut self.key_hashes);
         let mut group_hash = (0, 0);
-        for (row, bits) in key_bits.iter().enumerate() {
+        for (row, key_hash) in key_hashes.iter().enumerate() {
             let group = if grouped { self.packed_groups[row] } else { 0 };
             if validity.is_some_and(|validity| !validity.get_bit(row)) {
                 // A group still counts 0 when all its keys are NULL.
@@ -996,12 +1026,11 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
                 }
                 continue;
             }
-            let key_hash = hash_key(*bits);
             if group_hash.0 != group {
                 group_hash = (group, hash_key(group));
             }
-            let key = K::new(group, key_hash);
-            let hash = key_hash ^ group_hash.1;
+            let key = K::new(group, *key_hash);
+            let hash = key_hash.fold() ^ group_hash.1;
             // Skip a key that repeats a recent one: its first occurrence was routed.
             let recent = &mut self.recent[(hash >> 32) as usize & (RECENT_KEYS - 1)];
             if *recent == key && key != K::EMPTY {
@@ -1010,7 +1039,7 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
             *recent = key;
             self.route(key, hash);
         }
-        self.key_bits = key_bits;
+        self.key_hashes = key_hashes;
         self.check_spill()?;
         Ok(vec![])
     }
@@ -1039,8 +1068,8 @@ struct Build<K: RouteKey> {
     state: Arc<RouteState<K>>,
     grouped: bool,
     partitions: usize,
-    set: HashTable<K, ()>,
-    counts: HashTable<Group, u64>,
+    set: PrehashedTable<K, ()>,
+    counts: PrehashedTable<Group, u64>,
     total: u64,
     keys: Vec<Vec<K>>,
     hashes: Vec<u64>,
@@ -1067,7 +1096,7 @@ impl<K: RouteKey> Build<K> {
         let counts = &mut self.counts;
         for keys in &self.keys {
             self.hashes.clear();
-            self.hashes.extend(keys.iter().map(TableKey::slot_hash));
+            self.hashes.extend(keys.iter().map(PrehashedKey::slot_hash));
             self.set.insert_all(keys, &self.hashes, |key| {
                 if run.0 != key.group() {
                     if run.1 > 0 {
@@ -1140,16 +1169,24 @@ impl<K: RouteKey> Build<K> {
             }
             while let Some(block) = reader.read()? {
                 check_interrupt()?;
-                let hashes = uint64_column(&block, block.num_columns() - 1)?;
+                // The group, if any, then the words of the key hash.
+                let first_word = K::GROUPED as usize;
+                let words = (0..K::Hash::WORDS)
+                    .map(|word| uint64_column(&block, first_word + word))
+                    .collect::<Result<Vec<_>>>()?;
+                let groups = match K::GROUPED {
+                    true => Some(uint64_column(&block, 0)?),
+                    false => None,
+                };
                 self.spilled_keys.clear();
-                if K::GROUPED {
-                    let groups = uint64_column(&block, 0)?;
-                    let keys = groups.iter().zip(hashes.iter());
-                    self.spilled_keys
-                        .extend(keys.map(|(group, hash)| K::new(*group, *hash)));
-                } else {
-                    self.spilled_keys
-                        .extend(hashes.iter().map(|hash| K::new(0, *hash)));
+                let mut key_words = [0; 2];
+                for row in 0..block.num_rows() {
+                    for (word, column) in words.iter().enumerate() {
+                        key_words[word] = column[row];
+                    }
+                    let group = groups.map_or(0, |groups| groups[row]);
+                    let key_hash = K::Hash::from_words(&key_words[..K::Hash::WORDS]);
+                    self.spilled_keys.push(K::new(group, key_hash));
                 }
                 for key in &self.spilled_keys {
                     restored[state.bucket_of(key.slot_hash()) - first_bucket].push(*key);
@@ -1204,13 +1241,13 @@ impl<K: RouteKey> AccumulatingTransform for Build<K> {
                 self.build_bucket(unit, vec![]);
             }
         }
-        self.set = HashTable::with_slots(0);
+        self.set = PrehashedTable::with_slots(0);
         if !self.grouped {
             return Ok(vec![DataBlock::new_from_columns(vec![
                 UInt64Type::from_data(vec![self.total]),
             ])]);
         }
-        let counts = std::mem::replace(&mut self.counts, HashTable::with_slots(0));
+        let counts = std::mem::replace(&mut self.counts, PrehashedTable::with_slots(0));
         let (groups, counts): (Vec<u64>, Vec<u64>) = counts
             .iter()
             .map(|(Group(group), count)| (group, count))
@@ -1223,6 +1260,9 @@ impl<K: RouteKey> AccumulatingTransform for Build<K> {
 pub struct CountDistinctPipeline {
     /// The offset of the counted key in the input.
     pub key: usize,
+    /// Whether the key is a string, counted by its 128-bit hash, see
+    /// [`count_distinct_hashes_key`].
+    pub string_key: bool,
     /// The offsets of the group keys in the input, packed by `layout`.
     pub groups: Vec<usize>,
     pub layout: GroupLayout,
@@ -1252,12 +1292,17 @@ pub fn build_count_distinct_pipeline(
     pipeline: &mut Pipeline,
     plan: CountDistinctPipeline,
 ) -> Result<()> {
-    if plan.groups.is_empty() {
-        build::<u64>(pipeline, plan)
-    } else if plan.layout.bits() <= 32 {
-        build::<Pair32>(pipeline, plan)
-    } else {
-        build::<Pair64>(pipeline, plan)
+    match (
+        plan.string_key,
+        plan.groups.is_empty(),
+        plan.layout.bits() <= 32,
+    ) {
+        (false, true, _) => build::<u64>(pipeline, plan),
+        (false, false, true) => build::<Pair32<u64>>(pipeline, plan),
+        (false, false, false) => build::<Pair64<u64>>(pipeline, plan),
+        (true, true, _) => build::<Hash128>(pipeline, plan),
+        (true, false, true) => build::<Pair32<Hash128>>(pipeline, plan),
+        (true, false, false) => build::<Pair64<Hash128>>(pipeline, plan),
     }
 }
 
@@ -1304,8 +1349,8 @@ fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> R
                 state: state.clone(),
                 grouped,
                 partitions: builds,
-                set: HashTable::with_slots(0),
-                counts: HashTable::with_slots(0),
+                set: PrehashedTable::with_slots(0),
+                counts: PrehashedTable::with_slots(0),
                 total: 0,
                 keys: vec![],
                 hashes: vec![],
@@ -1380,7 +1425,7 @@ fn uint64_column(data: &DataBlock, offset: usize) -> Result<&Buffer<u64>> {
 pub struct CountDistinctCombine {
     layout: GroupLayout,
     max_block_rows: usize,
-    counts: HashTable<Group, u64>,
+    counts: PrehashedTable<Group, u64>,
 }
 
 impl CountDistinctCombine {
@@ -1388,7 +1433,7 @@ impl CountDistinctCombine {
         CountDistinctCombine {
             layout,
             max_block_rows,
-            counts: HashTable::with_slots(0),
+            counts: PrehashedTable::with_slots(0),
         }
     }
 }
@@ -1406,8 +1451,8 @@ impl AccumulatingTransform for CountDistinctCombine {
     }
 
     fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
-        let counts = std::mem::replace(&mut self.counts, HashTable::with_slots(0));
-        if !output || counts.len() == 0 {
+        let counts = std::mem::replace(&mut self.counts, PrehashedTable::with_slots(0));
+        if !output || counts.is_empty() {
             return Ok(vec![]);
         }
         let (groups, counts): (Vec<u64>, Vec<u64>) = counts
@@ -1468,42 +1513,39 @@ mod tests {
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int8Type;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
     use databend_common_expression::types::UInt16Type;
 
     use super::GroupLayout;
-    use super::HashTable;
+    use super::Hash128;
+    use super::KeyHash;
     use super::Pair32;
     use super::Pair64;
+    use super::PrehashedKey;
+    use super::PrehashedTable;
     use super::RouteKey;
-    use super::TableKey;
     use super::bucket_bits;
     use super::hash_key;
 
     #[test]
-    fn test_hash_table_counts_distinct_keys_across_growth() {
-        let mut set = HashTable::<u64, ()>::with_slots(0);
-        let mut hashes = (0..10_000u64).map(hash_key).collect::<Vec<_>>();
-        hashes.extend((0..10_000u64).rev().map(hash_key));
-        // The key that marks empty slots, and one placed in the last slots at every size.
-        hashes.extend([u64::EMPTY, u64::EMPTY, u64::MAX - 1, u64::MAX - 1]);
-        set.insert_all(&hashes, &hashes, |_| ());
-        assert_eq!(set.len(), 10_002);
-        assert!(set.slots.len() >= 2 * set.len);
-
-        count_pairs::<Pair32>();
-        count_pairs::<Pair64>();
+    fn test_hash_table_counts_distinct_pairs_across_growth() {
+        count_pairs::<Pair32<u64>>(hash_key);
+        count_pairs::<Pair64<u64>>(hash_key);
+        let string_hash = |key: u64| Hash128::of(key.to_string().as_bytes());
+        count_pairs::<Pair32<Hash128>>(string_hash);
+        count_pairs::<Pair64<Hash128>>(string_hash);
     }
 
-    fn count_pairs<P: RouteKey>() {
-        let mut pairs = HashTable::<P, ()>::with_slots(0);
+    fn count_pairs<P: RouteKey>(key_hash: impl Fn(u64) -> P::Hash + Copy) {
+        let mut pairs = PrehashedTable::<P, ()>::with_slots(0);
         let keys =
-            (0..3u64).flat_map(|group| (0..1000u64).map(move |key| P::new(group, hash_key(key))));
+            (0..3u64).flat_map(|group| (0..1000u64).map(move |key| P::new(group, key_hash(key))));
         let keys = keys
             .clone()
             .chain(keys)
             .chain([P::EMPTY])
             .collect::<Vec<_>>();
-        let hashes = keys.iter().map(TableKey::slot_hash).collect::<Vec<_>>();
+        let hashes = keys.iter().map(PrehashedKey::slot_hash).collect::<Vec<_>>();
         let mut inserted = 0;
         pairs.insert_all(&keys, &hashes, |_| inserted += 1);
         assert_eq!(inserted, 3001);
@@ -1534,6 +1576,39 @@ mod tests {
             .map(|key| hash_key(*key))
             .collect::<StdHashSet<_>>();
         assert_eq!(hashes.len(), keys.len());
+    }
+
+    #[test]
+    fn test_string_hashes_round_trip_their_words() {
+        // The last pairs collide in the XXH3 of twox-hash 1.x, which is not the reference one.
+        let strings = [
+            "",
+            "a",
+            "ab",
+            "a\0",
+            "\0a",
+            &"x".repeat(1000),
+            "шарах",
+            "шарарах",
+            "мадада в",
+            "мада в",
+        ];
+        let column = StringType::from_data(strings.to_vec());
+        let mut hashes = vec![];
+        Hash128::hash_column(&column, &mut hashes).unwrap();
+        assert_eq!(hashes.len(), strings.len());
+        let distinct = hashes
+            .iter()
+            .map(|hash| (hash.low, hash.high))
+            .collect::<StdHashSet<_>>();
+        assert_eq!(distinct.len(), strings.len());
+        for hash in &hashes {
+            let words = (0..Hash128::WORDS)
+                .map(|i| hash.word(i))
+                .collect::<Vec<_>>();
+            assert!(Hash128::from_words(&words) == *hash);
+            assert_eq!(hash.slot_hash(), hash.fold());
+        }
     }
 
     #[test]

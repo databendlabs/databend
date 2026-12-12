@@ -5778,6 +5778,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "twox-hash 2.1.0",
  "typetag",
  "url",
  "uuid",

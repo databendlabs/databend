@@ -190,7 +190,64 @@ digraph {
     9 -> 11 [ label = "" ]
 }
 
-# String keys keep the aggregation pipeline.
+# A string key counts by its 128-bit hash in the same pipeline.
+query T
+settings (max_threads = 2) explain pipeline select count(distinct s) from t
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+query T
+settings (max_threads = 2) explain pipeline select g, count(distinct s) from t group by g
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "ExchangeShuffleTransform" ]
+    8 [ label = "CountDistinctCombine" ]
+    9 [ label = "CountDistinctCombine" ]
+    10 [ label = "CompoundBlockOperator(Project)" ]
+    11 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "from: 0, to: 0" ]
+    7 -> 9 [ label = "from: 1, to: 0" ]
+    8 -> 10 [ label = "" ]
+    9 -> 11 [ label = "" ]
+}
+
+# String group keys keep the aggregation pipeline.
 query T
 settings (max_threads = 2) explain pipeline select s, count(distinct i64) from t group by s
 ----

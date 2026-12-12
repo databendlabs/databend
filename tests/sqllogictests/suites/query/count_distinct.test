@@ -1,5 +1,5 @@
-# COUNT(DISTINCT k) of one integer, Date or Timestamp column on one node, in total or GROUP BY
-# such columns, routes each key and group by their hash to buckets and adds up the counts of the
+# COUNT(DISTINCT k) of one integer, Date, Timestamp or string column on one node, in total or
+# GROUP BY integer, Date or Timestamp columns, routes each key and group by their hash to buckets and adds up the counts of the
 # hash sets of the buckets. Every result here must equal the aggregation pipeline it replaces,
 # run at the end with the setting off.
 
@@ -136,11 +136,56 @@ select count() from (select k from empty_t group by k)
 ----
 0
 
-# Strings keep the GROUP BY plan.
+# Strings and binaries are counted by their 128-bit hash, also nullable, empty and long ones.
 query I
 select count(distinct s) from t
 ----
 300
+
+query I
+select count(distinct if(i32 is null, null, s)) from t
+----
+300
+
+query I
+select count() from (select if(i32 is null, null, s) x from t group by x)
+----
+301
+
+query I
+select count(distinct if(tiny < 0, '', repeat(s, 40))) from t
+----
+301
+
+query I
+select count(distinct to_binary(s)) from t
+----
+300
+
+query I
+select count(distinct s) from (select unnest(['шарах', 'шарарах', 'шарари', 'шарарари', 'мадада в', 'мада в', 'шарах']) s)
+----
+6
+
+query II
+select tiny, count(distinct s) from t group by tiny order by tiny limit 3
+----
+-100 3
+-99 3
+-98 3
+
+query II
+select sum(c), count() from (select k3, tiny, count(distinct s) c from t group by k3, tiny)
+----
+1200 800
+
+query II
+select k3, count(distinct if(i32 is null, null, s)) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
 
 # GROUP BY keys that pack into 64 bits, with NULL groups and NULL keys.
 query II
@@ -259,6 +304,16 @@ settings (max_threads = 2) select sum(c), count() from (select g, count(distinct
 900003 3
 
 query I
+settings (max_threads = 2) select count(distinct n::string) from spill
+----
+1000000
+
+query II
+settings (max_threads = 2) select sum(c), count() from (select g, count(distinct k::string) c from spill group by g)
+----
+900003 3
+
+query I
 settings (max_threads = 2) select count(distinct if(n % 5 = 0, null, n)) from spill
 ----
 800000
@@ -279,6 +334,56 @@ unset force_aggregate_data_spill
 
 statement ok
 set enable_partitioned_count_distinct = 0
+
+query I
+select count(distinct s) from t
+----
+300
+
+query I
+select count(distinct if(i32 is null, null, s)) from t
+----
+300
+
+query I
+select count() from (select if(i32 is null, null, s) x from t group by x)
+----
+301
+
+query I
+select count(distinct if(tiny < 0, '', repeat(s, 40))) from t
+----
+301
+
+query I
+select count(distinct to_binary(s)) from t
+----
+300
+
+query I
+select count(distinct s) from (select unnest(['шарах', 'шарарах', 'шарари', 'шарарари', 'мадада в', 'мада в', 'шарах']) s)
+----
+6
+
+query II
+select tiny, count(distinct s) from t group by tiny order by tiny limit 3
+----
+-100 3
+-99 3
+-98 3
+
+query II
+select sum(c), count() from (select k3, tiny, count(distinct s) c from t group by k3, tiny)
+----
+1200 800
+
+query II
+select k3, count(distinct if(i32 is null, null, s)) from t where i32 is null group by k3 order by k3
+----
+0 0
+1 0
+2 0
+NULL 0
 
 query IIIIIII
 select count(distinct i64), count(distinct tiny), count(distinct i32), count(distinct u64), count(distinct d), count(distinct ts), count(distinct s) from t
