@@ -18,7 +18,9 @@ use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeSet;
+use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CreateOption;
+use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
 use poem::IntoResponse;
 use poem::error::BadRequest;
@@ -66,8 +68,18 @@ pub struct UserItem {
 async fn handle(ctx: &HttpQueryContext) -> Result<ListUsersResponse> {
     let tenant = ctx.session.get_current_tenant();
     let user_api = UserApiProvider::instance();
+    // Same visibility as `system.users`: without a global GRANT privilege
+    // the caller only sees its own entry.
+    let view_all = ctx
+        .session
+        .has_privilege(&GrantObject::Global, UserPrivilegeType::Grant, false)
+        .await?;
+    let current_user = ctx.session.get_current_user()?;
     let mut users = vec![];
     for user in user_api.get_users(&tenant).await? {
+        if !view_all && (user.name != current_user.name || user.hostname != current_user.hostname) {
+            continue;
+        }
         users.push(UserItem {
             name: user.name.clone(),
             hostname: user.hostname.clone(),
@@ -94,7 +106,20 @@ pub async fn list_users_handler(ctx: &HttpQueryContext) -> PoemResult<impl IntoR
 #[async_backtrace::framed]
 async fn create_user(ctx: &HttpQueryContext, req: CreateUserRequest) -> Result<()> {
     let user = ctx.session.get_current_user()?;
-    if !user.is_account_admin() {
+    // Same as `PrivilegeAccess::check`: a user who must change the password can not do
+    // anything else before that.
+    if user.auth_info.get_need_change() {
+        return Err(ErrorCode::NeedChangePasswordDenied(
+            "[HTTP-USERS] Must change password before execute other operations",
+        ));
+    }
+    // Check the roles in effect for the session rather than the roles granted to the user:
+    // an auth role (e.g. the `role` claim of a JWT) restricts the session to that role.
+    let effective_roles = ctx.session.get_all_effective_roles().await?;
+    if !effective_roles
+        .iter()
+        .any(|role| role.name == BUILTIN_ROLE_ACCOUNT_ADMIN)
+    {
         return Err(ErrorCode::PermissionDenied(
             "[HTTP-USERS] Permission denied: only account admin can create or update users",
         ));
@@ -140,7 +165,7 @@ pub async fn create_user_handler(
     Json(req): Json<CreateUserRequest>,
 ) -> PoemResult<impl IntoResponse> {
     create_user(ctx, req).await.map_err(|e| match e.code() {
-        ErrorCode::PERMISSION_DENIED => Forbidden(e),
+        ErrorCode::PERMISSION_DENIED | ErrorCode::NEED_CHANGE_PASSWORD_DENIED => Forbidden(e),
         ErrorCode::INVALID_ARGUMENT => BadRequest(e),
         _ => InternalServerError(e),
     })?;
