@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::ident_opt_quote;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_cluster_key_exprs;
@@ -28,6 +29,13 @@ use databend_common_sql::NameResolutionContext;
 use databend_common_sql::normalize_identifier;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
+
+/// `name` as an identifier of SQL that is built to be parsed again: quoted with backticks,
+/// which every dialect accepts, and with its own backticks doubled, so that a name cannot
+/// end the quoting and add SQL.
+pub fn quote_ident(name: &str) -> String {
+    QuotedIdent(name, '`').to_string()
+}
 
 #[derive(VisitorMut)]
 #[visitor(ColumnRef(enter))]

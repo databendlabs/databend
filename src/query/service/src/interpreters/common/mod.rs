@@ -54,6 +54,7 @@ pub use notification::get_notification_client_config;
 pub use query_log::InterpreterQueryLog;
 pub use result_cache::result_cache_key;
 pub use stream::build_update_stream_reqs;
+pub use table::check_computed_column_reads_no_masked_column;
 pub(crate) use table::check_expected_table_id;
 pub use table::check_referenced_computed_columns;
 pub use table::stored_computed_column_references;
