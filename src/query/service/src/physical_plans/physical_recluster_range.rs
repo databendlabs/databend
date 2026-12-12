@@ -41,11 +41,14 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::ChunkIndex;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
@@ -1453,32 +1456,92 @@ fn column_has_var_width(col: &Column) -> bool {
         | Column::Geometry(_)
         | Column::Geography(_)
         | Column::Array(_)
-        | Column::Map(_) => true,
+        | Column::Map(_)
+        | Column::Encoded(_) => true,
         Column::Nullable(c) => column_has_var_width(c.column()),
         Column::Tuple(fs) => fs.iter().any(column_has_var_width),
         _ => false,
     }
 }
 
-fn column_row_bytes(col: &Column, row: usize) -> usize {
+/// Logical payload bytes for rows `[start..end)` of `col`, excluding shared
+/// backing buffers so nested slices (`ARRAY(STRING)`, `MAP`, etc.) never
+/// double-count parent buffers per row.
+fn column_slice_logical_bytes(col: &Column, start: usize, end: usize) -> usize {
+    let n = end.saturating_sub(start);
+    if n == 0 {
+        return 0;
+    }
     match col {
-        Column::String(c) => 16 + c.index(row).map_or(0, str::len),
+        Column::String(c) => c.views()[start..end]
+            .iter()
+            .map(|v| 16usize.saturating_add(v.length as usize))
+            .sum(),
         Column::Binary(c) | Column::Variant(c) | Column::Bitmap(c) | Column::Geometry(c) => {
-            8 + c.index(row).map_or(0, <[u8]>::len)
+            let offs = c.offsets();
+            n.saturating_mul(8)
+                .saturating_add((offs[end] - offs[start]) as usize)
         }
-        Column::Geography(c) => 8 + c.0.index(row).map_or(0, <[u8]>::len),
+        Column::Geography(c) => {
+            let offs = c.0.offsets();
+            n.saturating_mul(8)
+                .saturating_add((offs[end] - offs[start]) as usize)
+        }
         Column::Array(c) | Column::Map(c) => {
-            8 + c.index(row).map_or(0, |sub| sub.memory_size(false))
+            let offs = c.offsets();
+            let s = offs[start] as usize;
+            let e = offs[end] as usize;
+            n.saturating_mul(8)
+                .saturating_add(column_slice_logical_bytes(c.values(), s, e))
         }
-        Column::Nullable(c) => 1 + column_row_bytes(c.column(), row),
-        Column::Tuple(fs) => fs.iter().map(|f| column_row_bytes(f, row)).sum(),
-        other => other.memory_size(false) / other.len().max(1),
+        Column::Nullable(c) => {
+            if n == 1 && !c.validity().get_bit(start) {
+                1
+            } else {
+                n.saturating_add(column_slice_logical_bytes(c.column(), start, end))
+            }
+        }
+        Column::Tuple(fs) => fs
+            .iter()
+            .map(|f| column_slice_logical_bytes(f, start, end))
+            .sum(),
+        Column::Encoded(enc) => (start..end)
+            .map(|r| enc.with_row(r, |v, idx| column_slice_logical_bytes(v, idx, idx + 1)))
+            .sum(),
+        other => n.saturating_mul(other.memory_size(true) / other.len().max(1)),
     }
 }
 
+fn column_row_bytes(col: &Column, row: usize) -> usize {
+    column_slice_logical_bytes(col, row, row + 1)
+}
+
+fn scalar_logical_bytes(scalar: &Scalar) -> usize {
+    match scalar {
+        Scalar::String(s) => 16usize.saturating_add(s.len()),
+        Scalar::Binary(b) | Scalar::Variant(b) | Scalar::Bitmap(b) | Scalar::Geometry(b) => {
+            8usize.saturating_add(b.len())
+        }
+        Scalar::Geography(g) => 8usize.saturating_add(g.0.len()),
+        Scalar::Array(col) | Scalar::Map(col) => {
+            8usize.saturating_add(column_slice_logical_bytes(col, 0, col.len()))
+        }
+        Scalar::Tuple(fs) => fs.iter().map(scalar_logical_bytes).sum(),
+        other => other.as_ref().memory_size(),
+    }
+}
+
+fn gather_slice(blocks: &DataBlockVec, indices: &[BlockIndex]) -> DataBlock {
+    let mut chunk_idx = ChunkIndex::default();
+    for &(bi, ri) in indices {
+        chunk_idx.push_merge(bi, ri);
+    }
+    blocks.take(&chunk_idx)
+}
+
 /// Split any base slice whose actual per-row payload exceeds `bytes_per_block`,
-/// returning `(start, end, actual_bytes)` tuples so `DataBlock::take_blocks`
-/// cannot spike memory on skewed variable-width payloads.
+/// returning `(start, end, actual_bytes)` tuples so `DataBlockVec::take`
+/// cannot spike memory on skewed variable-width payloads or mixed constant columns.
 fn bound_slices_by_actual_bytes(
     blocks: &[DataBlock],
     order: &[BlockIndex],
@@ -1486,19 +1549,37 @@ fn bound_slices_by_actual_bytes(
     bytes_per_block: usize,
 ) -> Vec<(usize, usize, usize)> {
     let max_bytes = bytes_per_block.max(1);
+    let num_cols = blocks.first().map_or(0, DataBlock::num_columns);
+    let all_same_const: Vec<bool> = (0..num_cols)
+        .map(|ci| {
+            let first = blocks[0].get_by_offset(ci);
+            matches!(first.value(), Value::Scalar(_))
+                && blocks[1..]
+                    .iter()
+                    .all(|b| b.get_by_offset(ci).value() == first.value())
+        })
+        .collect();
     let mut fixed_per_row = Vec::with_capacity(blocks.len());
     let mut var_cols: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
     let mut any_var = false;
     for blk in blocks {
         let nr = blk.num_rows().max(1);
         let (mut fixed, mut vars) = (0usize, Vec::new());
-        for entry in blk.columns() {
-            if let Value::Column(col) = entry.value() {
-                if column_has_var_width(&col) {
-                    any_var = true;
-                    vars.push(col);
-                } else {
-                    fixed = fixed.saturating_add(col.memory_size(false) / nr);
+        for (ci, entry) in blk.columns().iter().enumerate() {
+            if all_same_const[ci] {
+                continue;
+            }
+            match entry.value() {
+                Value::Column(col) => {
+                    if column_has_var_width(&col) {
+                        any_var = true;
+                        vars.push(col);
+                    } else {
+                        fixed = fixed.saturating_add(col.memory_size(true) / nr);
+                    }
+                }
+                Value::Scalar(scalar) => {
+                    fixed = fixed.saturating_add(scalar_logical_bytes(&scalar));
                 }
             }
         }
@@ -1545,7 +1626,7 @@ fn bound_slices_by_actual_bytes(
 struct ActiveSortedBucket {
     phase_a_bytes: usize,
     tight_bytes: usize,
-    blocks: Vec<DataBlock>,
+    blocks: DataBlockVec,
     order: Vec<BlockIndex>,
     slices: Vec<(usize, usize, usize)>,
     next_slice: usize,
@@ -1745,10 +1826,11 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     self.shared
                         .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
                 } else {
+                    let block_vec = DataBlockVec::from_blocks(inputs.blocks)?;
                     self.state = WorkerState::PhaseBGather(ActiveSortedBucket {
                         phase_a_bytes: inputs.phase_a_bytes,
                         tight_bytes: inputs.tight_bytes,
-                        blocks: inputs.blocks,
+                        blocks: block_vec,
                         order,
                         slices,
                         next_slice: 0,
@@ -1773,7 +1855,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     self.release_active(active);
                     return Err(err);
                 }
-                let out = DataBlock::take_blocks(&active.blocks, &active.order[s..e]);
+                let out = gather_slice(&active.blocks, &active.order[s..e]);
                 self.pending_out = Some((out, gather_guard));
                 if active.next_slice < active.slices.len() {
                     self.state = WorkerState::PhaseBGather(active);
@@ -1844,9 +1926,14 @@ impl Processor for ReclusterStreamingBucketProcessor {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_column::buffer::Buffer;
+    use databend_common_expression::BlockEntry;
     use databend_common_expression::DataField;
     use databend_common_expression::FromData;
     use databend_common_expression::SortColumnDescription;
+    use databend_common_expression::types::AnyType;
+    use databend_common_expression::types::ArrayColumn;
+    use databend_common_expression::types::BinaryType;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
@@ -1928,6 +2015,53 @@ mod tests {
         assert!(bounded.iter().all(|&(_, _, b)| b <= 200 << 10));
         assert_eq!(bounded.first().unwrap().0, 0);
         assert_eq!(bounded.last().unwrap().1, 100);
+
+        // Nested ARRAY(STRING) with a shared backing buffer must measure logical row bytes,
+        // not re-charge the entire backing buffer for every row.
+        let arr_strs: Vec<String> = (0..128).map(|i| format!("{:064}", i)).collect();
+        let str_col = StringType::from_data(arr_strs);
+        let offsets: Vec<u64> = (0..=128).map(|i| i as u64).collect();
+        let arr_col = Column::Array(Box::new(ArrayColumn::<AnyType>::new(
+            str_col,
+            Buffer::from(offsets),
+        )));
+        assert!(column_row_bytes(&arr_col, 0) < 256);
+        let arr_blk = DataBlock::new_from_columns(vec![arr_col]);
+        let arr_order: Vec<BlockIndex> = (0..128).map(|i| (0u32, i as u32)).collect();
+        let arr_slices =
+            bound_slices_by_actual_bytes(&[arr_blk], &arr_order, vec![(0, 128)], 64 << 10);
+        assert_eq!(arr_slices.len(), 1);
+        assert_eq!((arr_slices[0].0, arr_slices[0].1), (0, 128));
+
+        // Mixed scalar default (4 KiB binary) + materialized binary column: slices are bounded by
+        // actual bytes and constant-aware gather keeps pure-constant slices constant.
+        let const_blk = DataBlock::new(
+            vec![BlockEntry::new_const_column(
+                DataType::Binary,
+                Scalar::Binary(vec![b'd'; 4096]),
+                100,
+            )],
+            100,
+        );
+        let mat_blk = DataBlock::new_from_columns(vec![BinaryType::from_data(vec![
+            vec![b'm'; 16],
+            vec![b'm'; 16],
+        ])]);
+        let mix_order: Vec<BlockIndex> = (0..100)
+            .map(|i| (0u32, i as u32))
+            .chain([(1, 0), (1, 1)])
+            .collect();
+        let mix_blocks = vec![const_blk, mat_blk];
+        let mix_slices =
+            bound_slices_by_actual_bytes(&mix_blocks, &mix_order, vec![(0, 102)], 64 << 10);
+        assert!(mix_slices.len() >= 7);
+        assert!(mix_slices.iter().all(|&(_, _, b)| b <= 64 << 10));
+        let bv = DataBlockVec::from_blocks(mix_blocks).unwrap();
+        let first_out = gather_slice(&bv, &mix_order[mix_slices[0].0..mix_slices[0].1]);
+        assert!(first_out.get_by_offset(0).as_const().is_some());
+        let last = mix_slices.last().unwrap();
+        let last_out = gather_slice(&bv, &mix_order[last.0..last.1]);
+        assert_eq!(last_out.num_rows(), last.1 - last.0);
     }
 
     #[test]
