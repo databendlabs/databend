@@ -936,6 +936,10 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         "CREATE OR REPLACE FUNCTION agg_udf AS (x) -> sum(x)",
         "CREATE OR REPLACE FUNCTION agg_udf2 AS (x, y) -> sum(x) + y",
     ];
+    const T_SQL_UDF: &[&str] = &[
+        "CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)",
+        "CREATE OR REPLACE FUNCTION inc AS (x) -> x + 1",
+    ];
     const T_SCRIPT_UDF: &[&str] = &[
         "CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)",
         TEST_SCRIPT_UDF_SQL,
@@ -1000,8 +1004,8 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT unnest([1, 2]), unnest([10, 20, 30]), count(*) FROM t GROUP BY unnest([1, 2])",
         },
         SqlTestCase {
-            name: "constant_srf_rollup_keys_and_grouping_read_key_outputs",
-            description: "Constant set-returning keys are expanded once below the aggregate and read as nullable outputs, including in GROUPING arguments.",
+            name: "constant_srf_rollup_key_is_rejected",
+            description: "A set-returning function cannot be a key of grouping sets; it is expanded in a subquery instead.",
             setup_sqls: T,
             sql: "SELECT unnest([1, 2]), unnest([10, 20, 30]), grouping(unnest([1, 2]), unnest([10, 20, 30])), count(*) FROM t GROUP BY ROLLUP(unnest([1, 2]), unnest([10, 20, 30]))",
         },
@@ -1012,16 +1016,10 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY unnest([1, 2]) + 10",
         },
         SqlTestCase {
-            name: "constant_srf_inside_rollup_key_cannot_expand_again",
-            description: "The same restriction applies to composite keys of grouping sets.",
+            name: "constant_srf_inside_rollup_key_is_rejected",
+            description: "A key of grouping sets with a set-returning function in it is rejected too.",
             setup_sqls: T,
             sql: "SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY ROLLUP(unnest([1, 2]) + 10)",
-        },
-        SqlTestCase {
-            name: "srf_inside_rollup_key_compares_with_key_folding_policy",
-            description: "The unsupported composite key is rejected using its preserved input form, even when normal binding would fold an SRF argument.",
-            setup_sqls: T,
-            sql: "SELECT unnest([1 + 1, 3]) + 10, count(*) FROM t GROUP BY ROLLUP(unnest([1 + 1, 3]) + 10)",
         },
         SqlTestCase {
             name: "order_by_srf_inside_composite_key_cannot_expand_again",
@@ -1051,11 +1049,11 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             name: "where_alias_of_srf_key_is_above_project_set",
             description: "WHERE over the alias of a set-returning key is above the ProjectSet below the aggregate.",
             setup_sqls: T,
-            sql: "SELECT unnest([a, a + 10]) AS s, count(*) FROM t WHERE s > 2 GROUP BY ROLLUP(s)",
+            sql: "SELECT unnest([a, a + 10]) AS s, count(*) FROM t WHERE s > 2 GROUP BY s",
         },
         SqlTestCase {
-            name: "where_alias_of_grouping_sets_key_keeps_structure",
-            description: "An alias in WHERE binds the pre-aggregate form of its item first, with the policy of the grouping-sets keys, so the form stays unfolded and is the key `a + (1 + 1)`.",
+            name: "where_alias_of_grouping_sets_key_is_the_key",
+            description: "An alias in WHERE binds the pre-aggregate form of its item first, which is the key the item names in ROLLUP, folded as every expression is.",
             setup_sqls: T,
             sql: "SELECT a + (1 + 1) AS k, count(*) FROM t WHERE k > 0 GROUP BY ROLLUP(k)",
         },
@@ -1116,13 +1114,13 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         },
         SqlTestCase {
             name: "ordinary_key_is_folded",
-            description: "An ordinary key folds like any expression, here to a constant, while grouping-set keys keep their column structure.",
+            description: "An ordinary key folds like any expression, here to a constant.",
             setup_sqls: T,
             sql: "SELECT a IS NULL, count(*) FROM t GROUP BY a IS NULL",
         },
         SqlTestCase {
             name: "constant_grouping_set_key_is_read_as_its_output",
-            description: "`1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, as the key is not folded. The literal `2` is a constant above the aggregate.",
+            description: "`1 + 1` reads the output of the grouping-set key `1 + 1`, which is NULL in the sets without it, and `coalesce(1 + 1, 100)` is an expression over that output, though the key folds to 2. The literal `2` is a constant above the aggregate.",
             setup_sqls: T,
             sql: "SELECT 2, 1 + 1, coalesce(1 + 1, 100), count(*) FROM t GROUP BY ROLLUP(1 + 1)",
         },
@@ -1151,8 +1149,8 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT agg_udf2(a, b) FROM t GROUP BY ROLLUP(b)",
         },
         SqlTestCase {
-            name: "srf_key_by_alias_reads_key_output",
-            description: "A set-returning function named by its alias as a key is evaluated once, below the aggregate, and read as the key output.",
+            name: "srf_key_of_grouping_sets_by_alias_is_rejected",
+            description: "A SELECT item with a set-returning function cannot be a key of grouping sets by alias either.",
             setup_sqls: T,
             sql: "SELECT unnest([a, a + 1]) AS s, count(*) FROM t GROUP BY ROLLUP(s)",
         },
@@ -1170,9 +1168,21 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         },
         SqlTestCase {
             name: "script_udf_key_reads_key_output",
-            description: "A script UDF call that is a key is read as the key output, not called again.",
+            description: "A script UDF call that is an ordinary key is read as the key output, not called again.",
+            setup_sqls: T_SCRIPT_UDF,
+            sql: "SELECT add_one(a), count(*) FROM t GROUP BY add_one(a)",
+        },
+        SqlTestCase {
+            name: "script_udf_key_of_grouping_sets_is_rejected",
+            description: "A user-defined function cannot be a key of grouping sets.",
             setup_sqls: T_SCRIPT_UDF,
             sql: "SELECT add_one(a), count(*) FROM t GROUP BY ROLLUP(add_one(a))",
+        },
+        SqlTestCase {
+            name: "sql_udf_key_of_grouping_sets_is_rejected",
+            description: "A SQL UDF cannot be a key of grouping sets, though its body could.",
+            setup_sqls: T_SQL_UDF,
+            sql: "SELECT inc(a), count(*) FROM t GROUP BY ROLLUP(inc(a))",
         },
         SqlTestCase {
             name: "nondeterministic_key_reads_key_output",
@@ -1181,22 +1191,215 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT rand(), count(*) FROM t GROUP BY rand()",
         },
         SqlTestCase {
-            name: "async_function_key_reads_key_output",
-            description: "An async function call that is a key is read as the key output.",
+            name: "async_function_key_of_grouping_sets_is_rejected",
+            description: "An async function call cannot be a key of grouping sets.",
             setup_sqls: T,
             sql: "SELECT sleep(a), count(*) FROM t GROUP BY ROLLUP(sleep(a))",
         },
         SqlTestCase {
             name: "lambda_key_reads_key_output",
-            description: "A lambda function that is a key is read as the key output: its body refers to the parameter by position, so the SELECT item equals the key.",
+            description: "A lambda function that is an ordinary key is read as the key output: its body refers to the parameter by position, so the SELECT item equals the key.",
+            setup_sqls: T,
+            sql: "SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)",
+        },
+        SqlTestCase {
+            name: "lambda_key_of_grouping_sets_is_rejected",
+            description: "A lambda function cannot be a key of grouping sets.",
             setup_sqls: T,
             sql: "SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY ROLLUP(array_transform([a], x -> x + 1))",
+        },
+        SqlTestCase {
+            name: "function_with_parameters_key_of_grouping_sets_is_rejected",
+            description: "A function with parameters cannot be a key of grouping sets.",
+            setup_sqls: T,
+            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(round(1)(a))",
+        },
+        SqlTestCase {
+            name: "session_function_key_of_grouping_sets_is_rejected",
+            description: "A function that depends on the session cannot be a key of grouping sets.",
+            setup_sqls: T,
+            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(current_user())",
         },
         SqlTestCase {
             name: "internal_column_key_reads_key_output",
             description: "An internal column that is a key is read as the key output.",
             setup_sqls: T,
             sql: "SELECT _row_id, count(*) FROM t GROUP BY ROLLUP(_row_id)",
+        },
+        // Which nodes are keys of grouping sets: those written as a key.
+        SqlTestCase {
+            name: "grouping_sets_key_written_otherwise_is_no_key",
+            description: "`a::INT32` is not the key `to_int32(a)`, though both bind to `a`, so its column `a` is not grouped; with an ordinary key it would be.",
+            setup_sqls: T,
+            sql: "SELECT a::INT32, count(*) FROM t GROUP BY ROLLUP(to_int32(a))",
+        },
+        SqlTestCase {
+            name: "grouping_sets_key_with_qualified_names_is_the_key",
+            description: "Names resolve to columns before keys are compared, so `t.a + 1` is the key `a + 1`, while `1 + a` is `1` plus the key `a`.",
+            setup_sqls: T,
+            sql: "SELECT t.a + 1, 1 + a, count(*) FROM t GROUP BY GROUPING SETS ((a + 1), (a))",
+        },
+        SqlTestCase {
+            name: "grouping_sets_key_folds",
+            description: "A key of grouping sets folds like any expression: the shift amount `1 - 1` folds to a UInt8, which bit_shift_left takes, and the key reads as its output.",
+            setup_sqls: T,
+            sql: "SELECT bit_shift_left(1, 1 - 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)",
+        },
+        SqlTestCase {
+            name: "grouping_sets_key_with_folded_constant_argument",
+            description: "The sort order of `array_sort` folds to a constant in a key of grouping sets too.",
+            setup_sqls: T,
+            sql: "SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(array_sort([2, 1], concat('A', 'SC')))",
+        },
+        SqlTestCase {
+            name: "session_function_key_binds_before_rejection",
+            description: "A key that depends on the session is bound, folding its argument, and then rejected as a key.",
+            setup_sqls: T,
+            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))",
+        },
+        SqlTestCase {
+            name: "unrelated_projection_binds_after_aggregate",
+            description: "A projection that is no key is bound after the aggregate only.",
+            setup_sqls: T,
+            sql: "SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(a)",
+        },
+        SqlTestCase {
+            name: "star_column_is_the_key_that_is_the_column",
+            description: "A column expanded from `*` reads the output of the key that is the column.",
+            setup_sqls: T,
+            sql: "SELECT * FROM t GROUP BY ROLLUP(a, b)",
+        },
+        SqlTestCase {
+            name: "star_column_is_no_key_written_otherwise",
+            description: "A column expanded from `*` is not the key `to_int32(a)`, which binds to it, as an explicit `a` is not.",
+            setup_sqls: T,
+            sql: "SELECT * FROM t GROUP BY ROLLUP(to_int32(a), b)",
+        },
+        SqlTestCase {
+            name: "having_alias_of_same_name_column_is_the_column",
+            description: "HAVING sees aliases first, and the alias of the item `a AS a` stands for the column, so `a + 1` is the key `a + 1`.",
+            setup_sqls: T,
+            sql: "SELECT a AS a, a + 1 FROM t GROUP BY ROLLUP(a + 1), a HAVING a + 1 > 0",
+        },
+        SqlTestCase {
+            name: "outer_key_is_read_through_global_aggregate",
+            description: "A subquery that aggregates without keys has no key to match, so `t.a + 1` after its aggregate is the key of the enclosing SELECT, and its own columns are still checked.",
+            setup_sqls: T_U,
+            sql: "SELECT a + 1, (SELECT count(*) + (t.a + 1) FROM u) FROM t GROUP BY a + 1",
+        },
+        SqlTestCase {
+            name: "global_aggregate_in_subquery_checks_its_columns",
+            description: "An ungrouped column of a subquery that aggregates without keys is rejected.",
+            setup_sqls: T_U,
+            sql: "SELECT a + 1, (SELECT n + count(*) FROM u) FROM t GROUP BY a + 1",
+        },
+        SqlTestCase {
+            name: "outer_composite_key_is_read_in_subquery",
+            description: "`t.a + 1` in a correlated subquery is the key `a + 1` of the enclosing SELECT, NULL in the sets without it, rather than the key `a` plus one.",
+            setup_sqls: T_U,
+            sql: "SELECT a, (SELECT max(n) FROM u WHERE n = t.a + 1) FROM t GROUP BY ROLLUP(a + 1), a",
+        },
+        SqlTestCase {
+            name: "subquery_item_named_by_position_is_the_key",
+            description: "A SELECT item that GROUP BY names by position is the key though it holds a subquery: the subquery is evaluated below the aggregate, and the item reads the key output.",
+            setup_sqls: T_U,
+            sql: "SELECT (SELECT max(n) FROM u) AS m, a, grouping(m) FROM t GROUP BY ROLLUP(1, a)",
+        },
+        SqlTestCase {
+            name: "constant_is_no_key_of_enclosing_select",
+            description: "`1 + 1` in a subquery does not refer to the enclosing SELECT, so it is not its key `1 + 1`.",
+            setup_sqls: T_U,
+            sql: "SELECT 1 + 1, (SELECT 1 + 1 FROM u LIMIT 1), count(*) FROM t GROUP BY ROLLUP(1 + 1)",
+        },
+        SqlTestCase {
+            name: "window_partition_by_grouping_reads_key_outputs",
+            description: "A window partitioned by `grouping()` and a CASE over a key reads the key outputs, as in TPC-DS Q70.",
+            setup_sqls: T,
+            sql: "SELECT a, b, sum(a), rank() OVER (PARTITION BY grouping(a) + grouping(b), CASE WHEN grouping(b) = 0 THEN a END ORDER BY sum(a) DESC) FROM t GROUP BY ROLLUP(a, b)",
+        },
+        SqlTestCase {
+            name: "grouping_alias_of_item_written_as_key",
+            description: "A bare alias in `grouping()` names its SELECT item as GROUP BY would; the item `t.a + 1` is written as the key `a + 1`, though GROUP BY does not name it, so `grouping(k)` reads the bit of that key, in HAVING and ORDER BY too.",
+            setup_sqls: T,
+            sql: "SELECT t.a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1) HAVING grouping(k) >= 0 ORDER BY grouping(k)",
+        },
+        SqlTestCase {
+            name: "grouping_alias_of_item_written_otherwise",
+            description: "The item `1 + a`, valid over the key `a`, is not written as the key `a + 1`, so its alias is no key in `grouping()`.",
+            setup_sqls: T,
+            sql: "SELECT 1 + a AS k, grouping(k) FROM t GROUP BY ROLLUP(a + 1), a",
+        },
+        SqlTestCase {
+            name: "grouping_alias_inside_argument",
+            description: "An argument of `grouping()` is written as a key or is, as a whole, an alias of an item written as one; `k + 0` is neither.",
+            setup_sqls: T,
+            sql: "SELECT a + 1 AS k, grouping(k + 0) FROM t GROUP BY ROLLUP(a + 1)",
+        },
+        SqlTestCase {
+            name: "grouping_alias_item_names_resolve_as_in_group_by",
+            description: "The names in the item of a `grouping()` alias resolve as in GROUP BY, a column first, though HAVING sees the alias `a` of `b` first: the item `a + 1` is the key `a + 1`.",
+            setup_sqls: T,
+            sql: "SELECT b AS a, a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1, b) HAVING grouping(k) = 0",
+        },
+        SqlTestCase {
+            name: "grouping_name_is_column_first",
+            description: "In `grouping()`, as in GROUP BY, a name is an input column first: `a` is the key `a`, not the item aliased `a`.",
+            setup_sqls: T,
+            sql: "SELECT b AS a, grouping(a) FROM t GROUP BY ROLLUP(a, b)",
+        },
+        SqlTestCase {
+            name: "access_below_access_key_reads_its_output",
+            description: "An access that extends the paths of a key that is an access reads the key output and takes the rest of its paths from it, rather than the key `j`.",
+            setup_sqls: V,
+            sql: "SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j))",
+        },
+        SqlTestCase {
+            name: "colon_access_below_access_key_reads_its_output",
+            description: "`:` writes the same access as brackets.",
+            setup_sqls: V,
+            sql: "SELECT j:x:y FROM v GROUP BY ROLLUP(j['x'])",
+        },
+        SqlTestCase {
+            name: "cast_over_access_below_key_reads_its_output",
+            description: "A cast is bound over its argument, an access below the key, which reads the key output.",
+            setup_sqls: V,
+            sql: "SELECT j['x']['y']::INT FROM v GROUP BY ROLLUP(j['x'])",
+        },
+        SqlTestCase {
+            name: "longer_access_that_is_a_key_reads_its_output",
+            description: "A longer access that is a key itself is that key.",
+            setup_sqls: V,
+            sql: "SELECT j['x']['y'] FROM v GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))",
+        },
+        SqlTestCase {
+            name: "access_over_column_key_reads_its_output",
+            description: "A key that is a column is no access, so an access over it reads its output.",
+            setup_sqls: V,
+            sql: "SELECT j['x']['y'] FROM v GROUP BY ROLLUP(j)",
+        },
+        SqlTestCase {
+            name: "get_chain_over_get_key_reads_its_output",
+            description: "`get` is an ordinary call: the inner call is the key `get(j, 'x')`, whose output the outer call reads, NULL in the sets without it, rather than the key `j`.",
+            setup_sqls: V,
+            sql: "SELECT get(get(j, 'x'), 'y') FROM v GROUP BY GROUPING SETS ((get(j, 'x')), (j))",
+        },
+        SqlTestCase {
+            name: "get_is_not_access_key",
+            description: "`get(j, 'x')` is not written as the key `j['x']`, so it is a call over the ungrouped `j`.",
+            setup_sqls: V,
+            sql: "SELECT get(j, 'x') FROM v GROUP BY ROLLUP(j['x'])",
+        },
+        SqlTestCase {
+            name: "get_over_access_key_reads_its_output",
+            description: "A call over the key `j['x']`, `get` or `get_by_keypath`, reads its output.",
+            setup_sqls: V,
+            sql: "SELECT get(j['x'], 'y'), j['x'] -> 'y', get_by_keypath(j['x'], '{\"y\"}') FROM v GROUP BY ROLLUP(j['x'])",
+        },
+        SqlTestCase {
+            name: "ordinary_get_chain_is_unchanged",
+            description: "An ordinary GROUP BY is unchanged: binding takes the whole `get` chain, so the key `get(j, 'x')` in it is skipped and `j` is ungrouped.",
+            setup_sqls: V,
+            sql: "SELECT get(get(j, 'x'), 'y') FROM v GROUP BY get(j, 'x')",
         },
         SqlTestCase {
             name: "variant_cast_over_key_reads_key_output",
@@ -1276,12 +1479,6 @@ async fn test_grouping_sets_binds_select_subqueries_once() -> Result<()> {
             "SELECT a, (SELECT max(n) FROM t3) AS m FROM t1 GROUP BY ROLLUP(a) HAVING m > 0",
             2,
         ),
-        // A key referenced by position is bound once, before the aggregate.
-        (
-            "subquery_key_by_position",
-            "SELECT (SELECT max(n) FROM t3) AS m, a FROM t1 GROUP BY ROLLUP(1, a)",
-            2,
-        ),
     ];
 
     for (name, sql, tables) in cases {
@@ -1299,6 +1496,53 @@ async fn test_grouping_sets_binds_select_subqueries_once() -> Result<()> {
         assert_eq!(metadata.read().tables().len(), tables, "{name}");
     }
 
+    Ok(())
+}
+
+/// The sets of the grouping-sets Aggregate in a plan, as the positions of
+/// their keys among its group items.
+fn grouping_sets_by_key_position(s_expr: &SExpr) -> Option<Vec<Vec<usize>>> {
+    if let RelOperator::Aggregate(aggregate) = s_expr.plan()
+        && let Some(grouping_sets) = &aggregate.grouping_sets
+    {
+        let position = |index| {
+            aggregate
+                .group_items
+                .iter()
+                .position(|item| item.index == index)
+                .unwrap()
+        };
+        return Some(
+            grouping_sets
+                .sets
+                .iter()
+                .map(|set| set.iter().map(|index| position(*index)).collect())
+                .collect(),
+        );
+    }
+    s_expr.children().find_map(grouping_sets_by_key_position)
+}
+
+/// A GROUP BY item that ROLLUP or CUBE repeats in sets is the same key in
+/// each, as is the same key written elsewhere, by alias, position or
+/// expression.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_grouping_sets_members_are_keys() -> Result<()> {
+    let case = SqlTestCase {
+        name: "grouping_sets_members_are_keys",
+        description: "",
+        setup_sqls: &["CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)"],
+        sql: "SELECT a + 1 AS k, b, count(*) FROM t GROUP BY CUBE(k, 2), ROLLUP(a + 1)",
+    };
+    let ctx = setup_context(&case).await?;
+    let Plan::Query { s_expr, .. } = ctx.bind_sql(case.sql).await? else {
+        panic!("expected a query plan");
+    };
+    // CUBE(k, 2) times ROLLUP(a + 1), where `k` and `a + 1` are one key.
+    assert_eq!(
+        grouping_sets_by_key_position(s_expr.logical()?),
+        Some(vec![vec![0], vec![], vec![0, 1], vec![1]])
+    );
     Ok(())
 }
 

@@ -531,10 +531,10 @@ where A: TypeCheckAdapter
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> Result<BoundScalar> {
-        if let Some(position) = self.grouping_key_input_scope() {
-            return self.resolve_grouping_key_input_node(arena, id, position);
+        match self.grouping_key_input_scope() {
+            Some(scope) => self.resolve_grouping_key_form_node(arena, id, scope),
+            None => self.resolve_core_bound_node(arena, id),
         }
-        self.resolve_core_bound_node(arena, id)
     }
 
     /// Bind below the input memo boundary, still matching enclosing scopes.
@@ -565,21 +565,14 @@ where A: TypeCheckAdapter
                 if let Some(result) = self.try_resolve_call(arena, *span, func_name, args) {
                     return result.map(|pair| self.bind_derived_pair(pair));
                 }
-                let is_grouping = func_name.eq_ignore_ascii_case("grouping");
-                let bound_args = if is_grouping {
-                    self.resolve_grouping_arguments(arena, args)?
-                } else {
-                    args.iter()
-                        .map(|arg| self.resolve_core_bound(arena, *arg))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let result = self.resolve_call(*span, func_name, bound_args)?;
-                if !is_grouping {
-                    return Ok(result);
+                if func_name.eq_ignore_ascii_case("grouping") {
+                    return self.resolve_grouping(arena, *span, func_name, args);
                 }
-                let mut scalar = result.scalar;
-                self.rewrite_grouped_output(&mut scalar)?;
-                return Ok(self.bind_derived(scalar, result.data_type));
+                let bound_args = args
+                    .iter()
+                    .map(|arg| self.resolve_core_bound(arena, *arg))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.resolve_call(*span, func_name, bound_args);
             }
             CoreExpr::ScalarFunction {
                 span,
@@ -601,8 +594,9 @@ where A: TypeCheckAdapter
                 target_type,
             } => {
                 // The pushdown binds the base of the access directly, which
-                // would skip matching the access itself to a grouping key.
-                if !self.matches_grouping_keys()
+                // would skip matching the access itself to a grouping key, and
+                // checking that the column it reads is grouped.
+                if !self.in_active_grouping_scope()
                     && let Some(result) = self.try_resolve_variant_cast_pushdown(
                         arena,
                         *span,
