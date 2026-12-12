@@ -1,0 +1,167 @@
+## Copyright 2026 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+## Written blocks hold no virtual computed columns. A cluster key column after a virtual
+## computed column is sorted and summarized at its offset in the written block.
+
+statement ok
+DROP DATABASE IF EXISTS computed_cluster_key_after_virtual
+
+statement ok
+CREATE DATABASE computed_cluster_key_after_virtual
+
+statement ok
+USE computed_cluster_key_after_virtual
+
+statement ok
+CREATE TABLE t(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO t (id, k) VALUES (1, 30), (2, 20), (3, 10)
+
+query III
+SELECT id, v, k FROM t ORDER BY _row_id
+----
+3 6 10
+2 4 20
+1 2 30
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 't')
+----
+[10] [30]
+
+statement ok
+UPDATE t SET k = 1 WHERE id = 1
+
+statement ok
+DELETE FROM t WHERE id = 2
+
+query III
+SELECT id, v, k FROM t ORDER BY _row_id
+----
+1 2 1
+3 6 10
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 't')
+----
+[1] [10]
+
+statement ok
+INSERT ALL INTO t (id, k) VALUES (id, k) SELECT 4 AS id, 7 AS k UNION ALL SELECT 5, 6
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+query III
+SELECT id, v, k FROM t ORDER BY _row_id
+----
+1 2 1
+5 10 6
+4 8 7
+3 6 10
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 't')
+----
+[1] [10]
+
+## MERGE INTO with matched and not matched rows.
+statement ok
+CREATE TABLE m(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO m (id, k) VALUES (1, 30), (2, 20), (3, 10)
+
+query II
+MERGE INTO m USING (SELECT 9 AS id, 0 AS k UNION ALL SELECT 1, 7) s ON m.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k WHEN NOT MATCHED THEN INSERT (id, k) VALUES (s.id, s.k)
+----
+1 1
+
+query II
+MERGE INTO m USING (SELECT 8 AS id, 40 AS k UNION ALL SELECT 2, 5) s ON m.id = s.id WHEN MATCHED THEN UPDATE SET k = s.k WHEN NOT MATCHED THEN INSERT (id, k) VALUES (s.id, s.k)
+----
+1 1
+
+query I
+MERGE INTO m USING (SELECT 3 AS id) s ON m.id = s.id WHEN MATCHED THEN DELETE
+----
+1
+
+query III
+SELECT id, v, k FROM m ORDER BY id
+----
+1 2 7
+2 4 5
+8 16 40
+9 18 0
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 'm') ORDER BY min
+----
+[0] [7]
+[5] [40]
+
+## REPLACE INTO inserts new rows and rewrites the block that holds a replaced row.
+statement ok
+CREATE TABLE r(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT) CLUSTER BY (k)
+
+statement ok
+REPLACE INTO r (id, k) ON (id) VALUES (1, 30), (2, 20), (3, 10)
+
+query III
+SELECT id, v, k FROM r ORDER BY _row_id
+----
+3 6 10
+2 4 20
+1 2 30
+
+statement ok
+REPLACE INTO r (id, k) ON (id) VALUES (1, 5)
+
+query III
+SELECT id, v, k FROM r ORDER BY id
+----
+1 2 5
+2 4 20
+3 6 10
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 'r') ORDER BY min
+----
+[10] [20]
+[5] [5]
+
+## A cluster key expression is evaluated on the written block.
+statement ok
+CREATE TABLE e(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT) CLUSTER BY (k + 1, (k + 1) * 2)
+
+statement ok
+INSERT INTO e (id, k) VALUES (1, 30), (2, 20), (3, 10)
+
+query III
+SELECT id, v, k FROM e ORDER BY _row_id
+----
+3 6 10
+2 4 20
+1 2 30
+
+query TT
+SELECT min, max FROM clustering_statistics('computed_cluster_key_after_virtual', 'e')
+----
+[11, 22] [31, 62]
+
+statement ok
+DROP DATABASE computed_cluster_key_after_virtual
