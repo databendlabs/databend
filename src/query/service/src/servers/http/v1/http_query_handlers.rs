@@ -19,6 +19,7 @@ use databend_common_ast::parser::mask_raw_sql_with_secrets;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::headers::HEADER_AUTH_METHOD;
 use databend_common_base::headers::HEADER_CLIENT_CAPABILITIES;
+use databend_common_base::headers::HEADER_QUERY_ATTEMPT;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_QUERY_PAGE_ROWS;
 use databend_common_base::headers::HEADER_QUERY_STATE;
@@ -37,11 +38,13 @@ use databend_common_exception::ErrorCode;
 use databend_common_expression::DataSchema;
 use databend_common_management::WorkloadGroupResourceManager;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
+use databend_storages_common_session::TxnState;
 use fastrace::prelude::*;
 use headers::Header;
 use headers::HeaderMapExt;
 use http::HeaderMap;
 use http::HeaderValue;
+use http::Method;
 use http::StatusCode;
 use itertools::Itertools;
 use log::error;
@@ -65,6 +68,7 @@ use poem::web::Json;
 use poem::web::Path;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use super::query::CloseReason;
@@ -72,7 +76,12 @@ use super::query::ExecuteStateKind;
 use super::query::HttpQuery;
 use super::query::HttpQueryRequest;
 use super::query::HttpQueryResponseInternal;
+use super::query::PageManager;
+use super::query::QueryOwner;
+use super::query::QueryStart;
+use super::query::ReplayRefusal;
 use super::query::ResponseState;
+use super::query::check_replay_safe;
 use super::query::execute_state::ARROW_FEATURE_NEGOTIATION_VERSION;
 use super::query::execute_state::LEGACY_ARROW_RESULT_VERSION;
 use super::query::execute_state::SERVER_MAX_ARROW_RESULT_VERSION;
@@ -584,10 +593,12 @@ async fn query_cancel_handler(
 #[poem::handler]
 async fn query_state_handler(
     ctx: &HttpQueryContext,
+    attempt: QueryAttempt,
     Path(query_id): Path<String>,
 ) -> PoemResult<Response> {
+    attempt.log_read_retry("poll", &query_id, None);
     ctx.check_node_id(&query_id)?;
-    let root = get_http_tracing_span("http::query_state_handler", ctx, &query_id);
+    let root = attempt.span("http::query_state_handler", ctx, &query_id);
 
     async {
         match ctx.get_query(&query_id)? {
@@ -611,8 +622,10 @@ async fn query_state_handler(
 async fn query_page_handler(
     ctx: &HttpQueryContext,
     query_result_format: QueryResultFormat,
+    attempt: QueryAttempt,
     Path((query_id, page_no)): Path<(String, usize)>,
 ) -> PoemResult<impl IntoResponse> {
+    attempt.log_read_retry("fetch_page", &query_id, Some(page_no));
     ctx.check_node_id(&query_id)?;
 
     let Some(query) = ctx.get_query(&query_id)? else {
@@ -636,7 +649,7 @@ async fn query_page_handler(
                 );
                 Err(query_id_closed(&query_id, st.reason))
             } else {
-                query.update_expire_time(true, false).await;
+                let reader = query.begin_read();
                 let resp = query.get_response_page(page_no).await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
@@ -656,9 +669,7 @@ async fn query_page_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: resp.state.arrow_features.clone(),
                 };
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query_id, resp, false, encoding,
                 ))
@@ -667,7 +678,7 @@ async fn query_page_handler(
     };
 
     let query_page_handle = {
-        let root = get_http_tracing_span("http::query_page_handler", ctx, &query_id);
+        let root = attempt.span("http::query_page_handler", ctx, &query_id);
         let _t = SlowRequestLogTracker::new(ctx);
         query_page_handle.in_span(root)
     };
@@ -687,9 +698,10 @@ async fn query_page_handler(
 async fn get_initial_query_response(
     ctx: &HttpQueryContext,
     query: &Arc<HttpQuery>,
+    page_manager: OwnedMutexGuard<PageManager>,
     sql: &str,
 ) -> PoemResult<HttpQueryResponseInternal> {
-    match query.get_response_page(0).await {
+    match query.get_initial_response(page_manager).await {
         Ok(response) => Ok(response),
         Err(err) => {
             // Bind cleanup to the query we just registered, not a replacement
@@ -729,8 +741,14 @@ fn log_start_query_error(err: &ErrorCode, sql: &str) {
 pub(crate) async fn query_handler(
     ctx: &HttpQueryContext,
     query_result_format: QueryResultFormat,
+    attempt: QueryAttempt,
     Json(mut req): Json<HttpQueryRequest>,
 ) -> PoemResult<impl IntoResponse> {
+    check_attempt_query_id(
+        attempt.0,
+        ctx.is_query_id_from_client.then_some(&ctx.query_id),
+    )
+    .map_err(HttpErrorCode::bad_request)?;
     let session = ctx.session.clone();
     let query_handle = async {
         let agent_info = ctx
@@ -744,41 +762,53 @@ pub(crate) async fn query_handler(
             .as_ref()
             .map(|s| format!("(client_session_id={s})"))
             .unwrap_or("".to_string());
-        info!(query_id = ctx.query_id; "New query request{}{}", agent_info, client_session_id_info);
-        let sql = req.sql.clone();
+        info!(query_id = ctx.query_id, attempt:? = attempt.0;
+            "New query request{}{}", agent_info, client_session_id_info);
 
         let http_query_manager = HttpQueryManager::instance();
-        if ctx.is_query_id_from_client {
-            if let Some(query) = http_query_manager.get_query(&ctx.query_id) {
-                query.check_owner(ctx)?;
-                info!("get retry to start query: {}", ctx.query_id);
-                let resp = query.get_response_page(0).await.map_err(|err| {
-                    info!(
-                        "/query/{}/page/{} - get response page error (reason: {})",
-                        ctx.query_id,
-                        0,
-                        err.message()
-                    );
-                    poem::Error::from_string(format!("{}", err.message()), StatusCode::NOT_FOUND)
-                })?;
-                let encoding = ResponseEncoding {
-                    format: query_result_format,
-                    arrow_result_version: require_negotiated_arrow_result_version(
-                        &ctx.query_id,
-                        query_result_format,
-                        resp.state.arrow_result_version,
-                    )
-                    .map_err(HttpErrorCode::bad_request)?,
-                    arrow_features: resp.state.arrow_features.clone(),
-                };
-                return Ok(QueryResponse::from_internal(
-                    ctx.query_id.clone(),
-                    resp,
-                    false,
-                    encoding,
+        let mut reservation = match http_query_manager
+            .reserve_query(&ctx.query_id, QueryOwner::of(ctx))
+        {
+            QueryStart::Reserved(reservation) => reservation,
+            QueryStart::Existing(query) => {
+                return recover_submitted_query(ctx, query_result_format, attempt, &query).await;
+            }
+            QueryStart::Preparing(owner) => {
+                // As for a registered query in `recover_submitted_query`.
+                owner.check(ctx, attempt.0.is_some())?;
+                return Ok(submission_outcome_unknown(
+                    ctx,
+                    attempt,
+                    "initial response is still pending",
                 ));
-            };
+            }
+        };
+        // A retry that finds no retained submission runs only a statement
+        // without side effects: the original may have run elsewhere.
+        let require_read_only = attempt.is_retry();
+        // Refuse before `try_create` takes the stored transaction, so the
+        // session can continue it with its next statement.
+        if require_read_only
+            && req
+                .session
+                .as_ref()
+                .is_some_and(|s| s.txn_state == Some(TxnState::Active))
+        {
+            return Ok(submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission in an active transaction",
+            ));
         }
+        // Restoring such a session drops its temporary tables, which a refusal must keep.
+        if require_read_only && ctx.resets_worksheet_session(&req.session) {
+            return Ok(submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission, and restoring the session would reset it",
+            ));
+        }
+        let sql = req.sql.clone();
 
         let arrow_result_version =
             negotiate_arrow_result_version(&req, query_result_format, ctx.user_agent.as_deref())
@@ -786,29 +816,64 @@ pub(crate) async fn query_handler(
         let arrow_features = negotiate_arrow_features(&req, arrow_result_version);
 
         match HttpQuery::try_create(ctx, &req, arrow_result_version, arrow_features.clone()).await {
+            // The original may have run: a failure to restore its session says nothing about it.
+            Err(err) if require_read_only => {
+                // The message may quote SQL.
+                info!(query_id = ctx.query_id;
+                    "Cannot restore the session of a retried submission: {} ({})", err.name(), err.code());
+                Ok(submission_outcome_unknown(
+                    ctx,
+                    attempt,
+                    "no retained submission, and the session cannot be restored",
+                ))
+            }
             Err(err) => {
                 let err = err.display_with_sql(&sql);
                 log_start_query_error(&err, &sql);
                 ctx.set_fail();
                 Ok(req.fail_to_start_sql(err).into_response())
             }
-            Ok(mut query) => {
-                if let Err(err) = query.start_query(sql.clone(), req.params.take()).await {
-                    let err = err.display_with_sql(&sql);
-                    log_start_query_error(&err, &sql);
-                    ctx.set_fail();
-                    return Ok(req.fail_to_start_sql(err).into_response());
-                }
-
-                let query = Arc::new(query);
-                let query = match http_query_manager.add_query(query.clone()).await {
-                    Err(err) => {
-                        query.kill(err.clone()).await;
-                        return Err(HttpErrorCode::bad_request(err).into());
+            Ok(query) => {
+                if require_read_only {
+                    // Decided before the query starts, so the response is 409 or the query runs.
+                    let query_ctx = query
+                        .starting_context()
+                        .map_err(HttpErrorCode::server_error)?;
+                    if let Err(refusal) =
+                        check_replay_safe(&query_ctx, &sql, req.params.as_ref()).await
+                    {
+                        return Ok(replay_refused(ctx, attempt, refusal));
                     }
-                    Ok(query) => query,
+                    // In case the binder still finds SQL to run.
+                    query_ctx.forbid_nested_execution();
+                }
+                let query = match reservation.start(
+                    query,
+                    sql.clone(),
+                    req.params.take(),
+                    require_read_only,
+                ) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        let err = err.display_with_sql(&sql);
+                        log_start_query_error(&err, &sql);
+                        ctx.set_fail();
+                        return Ok(req.fail_to_start_sql(err).into_response());
+                    }
                 };
-                let resp = get_initial_query_response(ctx, &query, &sql).await?;
+                let (query, page_manager) = query;
+                let reader = query.begin_read();
+                let resp = get_initial_query_response(ctx, &query, page_manager, &sql).await?;
+                if is_outcome_unknown(&resp) {
+                    // Refused by `check_replay_safe_plan` after the syntax check passed.
+                    // Retained, so later retries are refused too, but expires as a finished query.
+                    reader.finish(true);
+                    return Ok(submission_outcome_unknown(
+                        ctx,
+                        attempt,
+                        "no retained submission, and the statement is not replay safe",
+                    ));
+                }
                 if matches!(resp.state.state, ExecuteStateKind::Failed) {
                     ctx.set_fail();
                 }
@@ -822,9 +887,7 @@ pub(crate) async fn query_handler(
                     "Initial response for query_id={}, state={:?}, rows={}, next_page={:?}",
                     query.id, resp.state.state, rows, next_page
                 );
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query.id.to_string(),
                     resp,
@@ -841,7 +904,7 @@ pub(crate) async fn query_handler(
     };
 
     let query_handle = {
-        let root = get_http_tracing_span("http::query_handler", ctx, &ctx.query_id);
+        let root = attempt.span("http::query_handler", ctx, &ctx.query_id);
         let _t = SlowRequestLogTracker::new(ctx);
         query_handle.in_span(root)
     };
@@ -896,6 +959,130 @@ pub(crate) async fn query_handler(
     };
 
     query_handle.await
+}
+
+async fn recover_submitted_query(
+    ctx: &HttpQueryContext,
+    format: QueryResultFormat,
+    attempt: QueryAttempt,
+    query: &Arc<HttpQuery>,
+) -> PoemResult<Response> {
+    query.check_owner(ctx)?;
+    if attempt.0.is_some() {
+        query.check_client_session_id(&ctx.client_session_id)?;
+    }
+    // A legacy duplicate reads page 0 as before; only a marked one needs the original.
+    if attempt.0.is_some() && query.check_closed().is_some() {
+        return Ok(submission_outcome_unknown(
+            ctx,
+            attempt,
+            "original query is closed",
+        ));
+    }
+
+    let response = if attempt.0.is_some() {
+        // Reading page 0 again may wait for data as long as a page request,
+        // and is kept from expiring the same way.
+        let reader = query.begin_read();
+        let response = query.recover_initial_response().await;
+        reader.finish(response.as_ref().is_ok_and(|resp| resp.is_data_drained()));
+        response
+    } else {
+        query.get_response_page(0).await
+    };
+    let resp = match response {
+        Ok(resp) => resp,
+        Err(_) if attempt.0.is_some() => {
+            return Ok(submission_outcome_unknown(
+                ctx,
+                attempt,
+                "initial response is unavailable",
+            ));
+        }
+        Err(err) => {
+            return Err(PoemError::from_string(err.message(), StatusCode::NOT_FOUND));
+        }
+    };
+    // An earlier retry was registered but refused to run the statement.
+    if attempt.0.is_some() && is_outcome_unknown(&resp) {
+        return Ok(submission_outcome_unknown(
+            ctx,
+            attempt,
+            "no retained submission, and the statement is not replay safe",
+        ));
+    }
+    // As the original response was encoded, even if the query failed to start
+    // and so reports no response settings. A JSON submission cannot switch to Arrow.
+    let (arrow_result_version, arrow_features) = query.submission_arrow_encoding();
+    let encoding = ResponseEncoding {
+        format,
+        arrow_result_version: require_negotiated_arrow_result_version(
+            &ctx.query_id,
+            format,
+            arrow_result_version,
+        )
+        .map_err(HttpErrorCode::bad_request)?,
+        arrow_features,
+    };
+    info!(query_id = ctx.query_id, attempt:? = attempt.0, state:? = resp.state.state;
+        "Recovered existing query submission");
+    Ok(QueryResponse::from_internal(
+        ctx.query_id.clone(),
+        resp,
+        false,
+        encoding,
+    ))
+}
+
+/// The initial response of a retry that was refused by `check_replay_safe_plan`.
+fn is_outcome_unknown(resp: &HttpQueryResponseInternal) -> bool {
+    resp.state
+        .error
+        .as_ref()
+        .is_some_and(|err| err.code() == ErrorCode::QUERY_SUBMISSION_OUTCOME_UNKNOWN)
+}
+
+fn replay_refused(
+    ctx: &HttpQueryContext,
+    attempt: QueryAttempt,
+    refusal: ReplayRefusal,
+) -> Response {
+    match refusal {
+        ReplayRefusal::Statement(reason) => submission_outcome_unknown(
+            ctx,
+            attempt,
+            &format!("no retained submission, and the statement is not replay safe: {reason}"),
+        ),
+        // The check ran before privileges were checked: keep what it found from the client.
+        ReplayRefusal::Hidden(detail) => {
+            info!(query_id = ctx.query_id; "Retried submission is not replayed: {detail}");
+            submission_outcome_unknown(
+                ctx,
+                attempt,
+                "no retained submission, and the statement cannot be shown to be replay safe",
+            )
+        }
+    }
+}
+
+fn submission_outcome_unknown(
+    ctx: &HttpQueryContext,
+    attempt: QueryAttempt,
+    reason: &str,
+) -> Response {
+    info!(query_id = ctx.query_id, node_id = ctx.node_id, attempt:? = attempt.0;
+        "Query submission outcome unknown: {reason}");
+    outcome_unknown_response(ErrorCode::QuerySubmissionOutcomeUnknown(format!(
+        "Query submission outcome unknown: {reason}"
+    )))
+}
+
+/// The response to a submission whose earlier sends may have run, counted
+/// like the errors of other responses.
+pub(crate) fn outcome_unknown_response(err: ErrorCode) -> Response {
+    metrics_incr_http_response_errors_count(err.name(), err.code());
+    // Return the actual error code rather than letting json_response flatten it to the HTTP status.
+    HttpErrorCode::new(err, StatusCode::CONFLICT).as_response()
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1227,6 +1414,84 @@ pub(crate) fn get_http_tracing_span(
         .with_properties(|| ctx.to_fastrace_properties())
 }
 
+#[derive(Clone, Copy)]
+struct QueryAttempt(Option<u32>);
+
+impl QueryAttempt {
+    fn span(self, name: &'static str, ctx: &HttpQueryContext, query_id: &str) -> Span {
+        let span = get_http_tracing_span(name, ctx, query_id);
+        if let Some(attempt) = self.0 {
+            span.add_property(|| ("query_attempt", attempt.to_string()));
+        }
+        span
+    }
+
+    fn is_retry(self) -> bool {
+        self.0.is_some_and(|n| n > 0)
+    }
+
+    fn log_read_retry(self, phase: &str, query_id: &str, page_no: Option<usize>) {
+        if let Some(attempt) = self.0.filter(|&n| n > 0) {
+            info!(query_id, phase, page_no:?, attempt; "Retrying query result request");
+        }
+    }
+}
+
+impl<'a> FromRequest<'a> for QueryAttempt {
+    async fn from_request(req: &'a Request, _body: &mut RequestBody) -> PoemResult<Self> {
+        match parse_query_attempt(req.headers()) {
+            Ok(attempt) => Ok(Self(attempt)),
+            Err(err) if req.method() == Method::POST => Err(HttpErrorCode::bad_request(err).into()),
+            // On result GETs this header is telemetry only.
+            Err(_) => Ok(Self(None)),
+        }
+    }
+}
+
+/// `X-DATABEND-QUERY-ATTEMPT`: absent, or a single unsigned 32-bit decimal integer.
+fn parse_query_attempt(headers: &HeaderMap) -> Result<Option<u32>, ErrorCode> {
+    let mut values = headers.get_all(HEADER_QUERY_ATTEMPT).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .filter(|_| values.next().is_none())
+        .map(Some)
+        .ok_or_else(|| {
+            ErrorCode::BadArguments(format!(
+                "{HEADER_QUERY_ATTEMPT} must be a single unsigned 32-bit decimal integer"
+            ))
+        })
+}
+
+/// An attempt requires the stable query ID the client sent.
+fn check_attempt_query_id(
+    attempt: Option<u32>,
+    client_query_id: Option<&String>,
+) -> Result<(), ErrorCode> {
+    if attempt.is_some() && client_query_id.is_none_or(|id| id.is_empty()) {
+        return Err(ErrorCode::BadArguments(format!(
+            "{HEADER_QUERY_ATTEMPT} requires a non-empty {HEADER_QUERY_ID}"
+        )));
+    }
+    Ok(())
+}
+
+/// The attempt of a `POST /v1/query`, validated as `query_handler` does, for
+/// a path that answers before it, such as a lost sticky node.
+pub(crate) fn submission_attempt(
+    headers: &HeaderMap,
+    client_query_id: Option<&String>,
+) -> Result<Option<u32>, ErrorCode> {
+    let attempt = parse_query_attempt(headers)?;
+    check_attempt_query_id(attempt, client_query_id)?;
+    Ok(attempt)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum QueryResultFormat {
     Json,
@@ -1371,6 +1636,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn test_query_attempt_does_not_start_while_reserved() -> anyhow::Result<()> {
+        let _fixture = TestFixture::setup().await?;
+        let ep = Route::new().nest("/v1", query_route());
+        let manager = HttpQueryManager::instance();
+        let query_id = "pending-submission-test";
+        let reserve = |user_name: &str| {
+            let owner = QueryOwner {
+                tenant: GlobalConfig::instance().query.tenant_id.clone(),
+                user_name: user_name.to_string(),
+                client_session_id: None,
+            };
+            let QueryStart::Reserved(reservation) = manager.reserve_query(query_id, owner) else {
+                panic!("initial reservation must succeed");
+            };
+            reservation
+        };
+
+        let submit = |attempt| {
+            ep.call(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/query".parse().unwrap())
+                    .header("authorization", "Basic cm9vdDo=")
+                    .header("content-type", "application/json")
+                    .header(HEADER_QUERY_ID, query_id)
+                    .header(HEADER_QUERY_ATTEMPT, attempt)
+                    .body(r#"{"sql":"SELECT 1"}"#),
+            )
+        };
+        // Another user does not learn that the ID is in use.
+        let reservation = reserve("other_user");
+        let error = submit("1").await.err().unwrap();
+        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        drop(reservation);
+
+        // Hold the same registry entry that the first handler owns across try_create.
+        let reservation = reserve("root");
+        for attempt in ["0", "1"] {
+            let response = submit(attempt).await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(manager.get_query(query_id).is_none());
+            assert_eq!(manager.status().0, 0);
+        }
+        // Cancellation before spawn releases the reservation.
+        drop(reservation);
+        assert_eq!(submit("0").await?.status(), StatusCode::OK);
+        assert_eq!(manager.status().0, 1);
+        assert_eq!(submit("1").await?.status(), StatusCode::OK);
+        assert_eq!(manager.status().0, 1);
+        manager
+            .close_query(query_id, CloseReason::Canceled, None)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn test_initial_page_error_closes_registered_query() -> anyhow::Result<()> {
         let _fixture = TestFixture::setup().await?;
         let captured = Arc::new(Mutex::new(None));
@@ -1410,10 +1731,15 @@ mod tests {
         // This deterministically exercises the initial-read error cleanup
         // without a production failpoint or a mock page reader.
         query.get_response_page(1).await?;
-        let error = get_initial_query_response(&ctx, &query, "SELECT number FROM numbers(3)")
-            .await
-            .err()
-            .unwrap();
+        let error = get_initial_query_response(
+            &ctx,
+            &query,
+            query.page_manager.clone().lock_owned().await,
+            "SELECT number FROM numbers(3)",
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
         assert!(error.to_string().contains("Invalid page number"));
         assert!(query.check_closed().is_some());
@@ -1437,9 +1763,14 @@ mod tests {
         assert_eq!(manager.status().0, 1);
         // Repeated cleanup must not decrement another query's active count.
         assert!(
-            get_initial_query_response(&ctx, &query, "SELECT 1")
-                .await
-                .is_err()
+            get_initial_query_response(
+                &ctx,
+                &query,
+                query.page_manager.clone().lock_owned().await,
+                "SELECT 1"
+            )
+            .await
+            .is_err()
         );
         assert_eq!(manager.status().0, 1);
         assert!(other.check_closed().is_none());
@@ -1578,10 +1909,15 @@ mod tests {
         assert!(!Arc::ptr_eq(&old_query, &current));
 
         // An old initial-page failure must not cancel a same-ID replacement.
-        let error = get_initial_query_response(&basic, &old_query, "SELECT 1")
-            .await
-            .err()
-            .unwrap();
+        let error = get_initial_query_response(
+            &basic,
+            &old_query,
+            old_query.page_manager.clone().lock_owned().await,
+            "SELECT 1",
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.status(), StatusCode::NOT_FOUND);
         assert!(current.check_closed().is_none());
         assert_eq!(manager.status().0, 1);

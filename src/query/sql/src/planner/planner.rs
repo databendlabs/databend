@@ -174,13 +174,18 @@ impl Planner {
             true => {
                 let options = prqlc::Options::default();
                 match prqlc::compile(sql, &options) {
+                    // Neither the SQL nor the diagnostic is logged: both quote the
+                    // statement, which may hold credentials.
                     Ok(res) => {
-                        info!("PRQL to SQL conversion successful: {}", res);
+                        info!("PRQL to SQL conversion successful");
                         prql_converted = true;
                         res
                     }
                     Err(e) => {
-                        warn!("PRQL to SQL conversion failed, fallback to raw SQL parsing: {e}");
+                        warn!(
+                            "PRQL to SQL conversion failed ({} diagnostics), fallback to raw SQL parsing",
+                            e.inner.len()
+                        );
                         sql.to_string()
                     }
                 }

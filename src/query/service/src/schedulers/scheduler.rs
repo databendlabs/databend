@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_sql::DefinitionScope;
@@ -178,6 +179,13 @@ impl QueryExecutor for ServiceQueryExecutor {
         query_sql: &str,
         scope: DefinitionScope,
     ) -> Result<Vec<DataBlock>> {
+        if self.ctx.is_nested_execution_forbidden() {
+            // A replayed submission was approved by its syntax, which allows no
+            // construct that runs SQL while planning. Refuse rather than run it.
+            return Err(ErrorCode::QuerySubmissionOutcomeUnknown(
+                "Query submission outcome unknown: a replayed statement may not run SQL while planning",
+            ));
+        }
         let result = async {
             let mut planner = Planner::new(self.ctx.clone()).with_definition_scope(scope);
             let (plan, _) = planner.plan_sql(query_sql).await?;
