@@ -22,7 +22,6 @@ use std::time::Instant;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::RetainedBlockMeta;
@@ -132,10 +131,10 @@ pub fn route_key_to_bucket(split_keys: &[Vec<u8>], key: &[u8], salt: usize) -> u
     let lo = split_keys.partition_point(|b| b.as_slice() < key);
     let hi = split_keys.partition_point(|b| b.as_slice() <= key);
     let eq = hi - lo;
-    if eq <= 1 {
-        hi
-    } else if lo == 0 && hi == split_keys.len() {
+    if lo == 0 && hi == split_keys.len() {
         salt % (split_keys.len() + 1)
+    } else if eq <= 1 {
+        hi
     } else {
         (lo + 1) + (salt % eq)
     }
@@ -243,6 +242,7 @@ pub(crate) fn range_wave_budgets(
     sort_spilling_memory_ratio: usize,
     max_query_memory_usage: usize,
     enable_sort_spill: bool,
+    flight_compressed: bool,
 ) -> RangeWaveBudgets {
     let min_c = memory_threshold.saturating_mul(nodes).max(memory_threshold);
     let ratio = if sort_spilling_memory_ratio > 0 {
@@ -271,16 +271,24 @@ pub(crate) fn range_wave_budgets(
     };
     let per_wave = (limit * 48 / 100).max(memory_threshold);
     let per_single = (limit * 52 / 100).max(per_wave);
-    let comp_node = limit * 30 / 100;
+    let (wave_comp_bytes, single_wave_comp_bytes) = if flight_compressed {
+        let comp_node = limit * 30 / 100;
+        (
+            comp_node.saturating_mul(nodes),
+            (limit * 35 / 100).max(comp_node).saturating_mul(nodes),
+        )
+    } else {
+        (0, 0)
+    };
     RangeWaveBudgets {
         in_mem_wave: per_wave.saturating_mul(nodes),
         in_mem_single: per_single.saturating_mul(nodes),
         max_uncomp: limit
-            .saturating_mul(32)
+            .saturating_mul(5)
             .max(per_single)
             .saturating_mul(nodes),
-        wave_comp_bytes: comp_node.saturating_mul(nodes),
-        single_wave_comp_bytes: (limit * 35 / 100).max(comp_node).saturating_mul(nodes),
+        wave_comp_bytes,
+        single_wave_comp_bytes,
     }
 }
 
@@ -408,7 +416,6 @@ fn classify_wave_blocks(
         phase_a_comp = phase_a_comp.saturating_add(estimate_block_comp(blk));
         phase_a.push(blk.meta.clone());
     }
-    phase_a.sort_unstable_by_key(|m| std::cmp::Reverse(m.block_size));
     for t in &mut tight_by_node {
         t.sort_unstable_by_key(|(_, lo, hi)| (*lo, *hi));
     }
@@ -747,6 +754,7 @@ impl FuseTable {
             return Ok(None);
         }
 
+        let flight_compressed = settings.get_query_flight_compression()?.is_some();
         let budgets = range_wave_budgets(
             nodes,
             mutator.properties.memory_threshold,
@@ -754,7 +762,10 @@ impl FuseTable {
             settings.get_sort_spilling_memory_ratio()?,
             settings.get_max_query_memory_usage()? as usize,
             ctx.get_enable_sort_spill(),
+            flight_compressed,
         );
+        let coord_sample_budget =
+            (budgets.in_mem_wave / nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
         let min_blocks = (nodes * 4).max(8);
         let (decode_rt, decode_sem) = (
             carry.decode_runtime(max_threads)?,
@@ -819,9 +830,29 @@ impl FuseTable {
                 let bpn =
                     choose_buckets_per_node(nodes, max_threads, tot_b, tot_r.div_ceil(rpb.max(1)));
                 let num_b = nodes.saturating_mul(bpn);
-                let splits = self
-                    .sample_cluster_key_splits(ctx.clone(), &mutator, &metas, num_b)
-                    .await?;
+                ctx.set_status_info(&format!(
+                    "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
+                    scan_start,
+                    scan_end,
+                    snapshot.segments.len(),
+                    metas.len(),
+                    tot_b as f64 / (1u64 << 30) as f64,
+                    num_b,
+                ));
+                let splits = match self
+                    .sample_cluster_key_splits(
+                        ctx.clone(),
+                        &mutator,
+                        &metas,
+                        num_b,
+                        coord_sample_budget,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT => return Ok(None),
+                    Err(e) => return Err(e),
+                };
                 let (phase_a, tight_by_node, phase_a_comp) = classify_wave_blocks(
                     &sel,
                     &blocks,
@@ -900,9 +931,8 @@ impl FuseTable {
             let schema = self.schema_with_stream();
             let col_nodes = ColumnNodes::new_from_schema(&schema.as_ref().into(), Some(&schema));
             let pa_metas: Vec<_> = phase_a.into_iter().map(|m| (None, m)).collect();
-            let (stats, mut parts) =
+            let (stats, parts) =
                 FuseTable::to_partitions(Some(&schema), &pa_metas, &col_nodes, None, None);
-            parts.kind = PartitionsShuffleKind::Mod;
             let tight_blocks_by_node: Vec<_> = tight_by_node
                 .into_iter()
                 .map(|nt| {
@@ -1003,6 +1033,7 @@ impl FuseTable {
         mutator: &ReclusterMutator,
         metas: &[Arc<BlockMeta>],
         num_buckets: usize,
+        coord_budget: usize,
     ) -> Result<Vec<Vec<u8>>> {
         let non_empty: Vec<_> = metas.iter().filter(|m| m.row_count > 0).cloned().collect();
         if num_buckets <= 1 || non_empty.is_empty() {
@@ -1039,12 +1070,19 @@ impl FuseTable {
                 .map(|i| non_empty[(i * non_empty.len()) / SAMPLE_MAX_BLOCKS].clone())
                 .collect()
         };
-        let bytes_per_sample = (sample_blks
+        let total_sample_bytes: usize = sample_blks
             .iter()
             .map(|m| (m.block_size as usize).max(m.row_count as usize))
-            .sum::<usize>()
-            / SAMPLE_TARGET_ROWS)
-            .max(1);
+            .sum();
+        let bytes_per_sample = (total_sample_bytes / SAMPLE_TARGET_ROWS).max(1);
+        let total_cols = self.schema().fields().len().max(1);
+        let avg_blk_bytes = total_sample_bytes / sample_blks.len().max(1);
+        let est_key_blk_bytes =
+            (avg_blk_bytes.saturating_mul(used_cols.len().max(1)) / total_cols).max(4 << 20);
+        let max_conc =
+            ((ctx.get_settings().get_max_threads()? as usize).clamp(1, 32) * 4).clamp(8, 32);
+        let conc = (coord_budget / est_key_blk_bytes).clamp(1, max_conc);
+
         let reader = BlockReader::create(
             ctx.clone(),
             self.file_owner(),
@@ -1058,8 +1096,6 @@ impl FuseTable {
             self.get_storage_format(),
             ctx.get_function_context()?,
         );
-        let conc =
-            ((ctx.get_settings().get_max_threads()? as usize).clamp(1, 32) * 4).clamp(16, 32);
 
         let futs = sample_blks.into_iter().map(|meta| {
             let (reader, exprs, key_desc, fctx) = (
@@ -1069,24 +1105,26 @@ impl FuseTable {
                 fctx.clone(),
             );
             async move {
-                let blk = reader.read_by_meta(&read_settings, &meta, &fmt).await?;
+                let mut blk = reader.read_by_meta(&read_settings, &meta, &fmt).await?;
                 let n = blk.num_rows();
                 if n == 0 {
                     return Ok::<_, ErrorCode>(Vec::new());
                 }
+                let step =
+                    (bytes_per_sample / ((meta.block_size as usize).max(n) / n).max(1)).max(1);
+                if step > 1 {
+                    let indices: Vec<u32> = (0..n).step_by(step).map(|r| r as u32).collect();
+                    blk = blk.take(indices.as_slice())?;
+                }
+                let m = blk.num_rows();
                 let eval = Evaluator::new(&blk, &fctx, &BUILTIN_FUNCTIONS);
                 let entries = exprs
                     .iter()
-                    .map(|(e, ty)| Ok(BlockEntry::new(eval.run(e)?, || (ty.clone(), n))))
+                    .map(|(e, ty)| Ok(BlockEntry::new(eval.run(e)?, || (ty.clone(), m))))
                     .collect::<Result<Vec<_>>>()?;
                 let enc =
-                    VariableRowConverter::new(key_desc)?.convert(&DataBlock::new(entries, n))?;
-                let step =
-                    (bytes_per_sample / ((meta.block_size as usize).max(n) / n).max(1)).max(1);
-                Ok((0..enc.len())
-                    .step_by(step)
-                    .map(|r| enc.row(r).to_vec())
-                    .collect())
+                    VariableRowConverter::new(key_desc)?.convert(&DataBlock::new(entries, m))?;
+                Ok((0..enc.len()).map(|r| enc.row(r).to_vec()).collect())
             }
         });
         let mut samples = Vec::new();
@@ -1210,15 +1248,32 @@ mod tests {
                 .collect::<HashSet<_>>(),
             HashSet::from([0, 1, 2, 3, 4, 5])
         );
+        // 2-bucket all-identical single boundary must spread across both buckets {0, 1}.
+        let two_bucket_eq = vec![vec![7]];
+        assert_eq!(
+            (0..6)
+                .map(|salt| route_key_to_bucket(&two_bucket_eq, &[7], salt))
+                .collect::<HashSet<_>>(),
+            HashSet::from([0, 1])
+        );
+        assert_eq!(route_key_to_bucket(&two_bucket_eq, &[3], 0), 0);
+        assert_eq!(route_key_to_bucket(&two_bucket_eq, &[9], 0), 1);
     }
 
     #[test]
     fn test_range_wave_budgets_and_buckets() {
-        let b = range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, true);
+        let b = range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, true, true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 30 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 10 << 30, false));
+        // Overly compressible wave exceeding 5x per-node max_uncomp is rejected.
+        assert!(!b.fits(150 << 30, 1 << 30, false));
+        // Disabled Flight compression disables compressed-budget expansion.
         assert_eq!(
-            range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, false).wave_comp_bytes,
+            range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, true, false).wave_comp_bytes,
+            0
+        );
+        assert_eq!(
+            range_wave_budgets(4, 1 << 30, 12 << 30, 60, 6 << 30, false, true).wave_comp_bytes,
             0
         );
         assert_eq!(
@@ -1264,7 +1319,7 @@ mod tests {
         let mut keys: Vec<Vec<u8>> = (0..enc.len()).map(|i| enc.row(i).to_vec()).collect();
         let splits = compute_split_keys(&mut keys, 8);
 
-        let owned = vec![
+        let owned = [
             make_blk(0, 0, 5, 10, 100, 0, false),
             make_blk(0, 1, 80, 95, 200, 2, false),
             make_blk(1, 2, 10, 90, 500, 1, false),
@@ -1273,15 +1328,7 @@ mod tests {
         let refs: Vec<&ReclusterBlock> = owned.iter().collect();
         let (phase_a, tight, _) =
             classify_wave_blocks(&[0, 1, 2, 3], &refs, &key_types, &splits, 2, 4, true).unwrap();
-        assert_eq!(
-            (
-                tight[0].len(),
-                tight[1].len(),
-                phase_a.len(),
-                phase_a[0].block_size
-            ),
-            (1, 1, 2, 500)
-        );
+        assert_eq!((tight[0].len(), tight[1].len(), phase_a.len()), (1, 1, 2));
         assert_eq!(cross_level_base_level(&[0, 1, 2], &refs), 1);
 
         let budgets = RangeWaveBudgets {

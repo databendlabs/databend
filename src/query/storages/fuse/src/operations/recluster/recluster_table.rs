@@ -309,8 +309,6 @@ impl FuseTable {
     ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>)>> {
         let start = Instant::now();
 
-        ctx.set_status_info("[FUSE-RECLUSTER] Starting recluster operation");
-
         if self.cluster_key_id().is_none() {
             return Ok(None);
         }
@@ -463,7 +461,6 @@ impl FuseTable {
             let mut scan_had_compact_segments = false;
 
             if !scan_locations.is_empty() {
-                let scan_segments = scan_locations.len();
                 if recluster_segment_pruner.is_none() {
                     recluster_segment_pruner = Some(Self::create_recluster_segment_pruner(
                         &ctx,
@@ -490,15 +487,18 @@ impl FuseTable {
                 )
                 .await?;
 
+                let pct = if number_segments > 0 {
+                    scan_end as f64 * 100.0 / number_segments as f64
+                } else {
+                    100.0
+                };
                 let status = format!(
-                    "[FUSE-RECLUSTER] Scanned segment range: scan_start={} scan_end={} scanned_segments={} probe_segments={} segment_progress={}/{} elapsed={:?}",
-                    scan_start,
-                    scan_end,
-                    scan_segments,
-                    probe_segments.len(),
+                    "[FUSE-RECLUSTER] stage=scan | segs={}/{} ({:.1}%) probe={} | elapsed={}s",
                     scan_end,
                     number_segments,
-                    start.elapsed()
+                    pct,
+                    probe_segments.len(),
+                    start.elapsed().as_secs()
                 );
                 ctx.set_status_info(&status);
 
@@ -718,10 +718,6 @@ impl FuseTable {
             block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>();
             "Recluster planned"
         );
-        ctx.set_status_info(&format!(
-            "[FUSE-RECLUSTER] Task planning completed: elapsed={:?}",
-            elapsed_time,
-        ));
         metrics_inc_recluster_build_task_milliseconds(elapsed_time.as_millis() as u64);
         metrics_inc_recluster_segment_nums_scheduled(recluster_seg_num);
 

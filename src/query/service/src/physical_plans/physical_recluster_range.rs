@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering;
 use arrow_flight::FlightData;
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema as ArrowSchema;
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -103,9 +105,11 @@ use crate::servers::flight::v1::scatter::FlightScatter;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPartitionStats;
+use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
 
 const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+pub const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
 
 /// Map node-local bucket `0..buckets_per_node` onto a contiguous receive channel `0..num_channels`.
 pub(crate) fn bucket_to_local_channel(local_b: usize, bpn: usize, channels: usize) -> usize {
@@ -657,6 +661,7 @@ impl Drop for AbortTasks {
 
 struct TightPrefetchCtx {
     abort_checker: AbortChecker,
+    scan_progress: Arc<Progress>,
     block_reader: Arc<BlockReader>,
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
@@ -674,6 +679,7 @@ struct NodeReclusterState {
     rows_per_block: usize,
     bytes_per_block: usize,
     spill_limit: usize,
+    max_bucket_bytes: usize,
     unpack_trigger: usize,
     num_workers: usize,
     live_workers: AtomicUsize,
@@ -766,8 +772,10 @@ impl NodeReclusterState {
             s.get_sort_spilling_memory_ratio()?,
         );
         let (ready_tx, ready_rx) = async_channel::unbounded();
+        let scan_progress = ctx.get_scan_progress();
         let prefetch_ctx = (!tight_blocks.parts.is_empty()).then(|| TightPrefetchCtx {
             abort_checker: ctx.get_abort_checker(),
+            scan_progress,
             block_reader,
             read_settings,
             storage_format: table.get_storage_format(),
@@ -785,6 +793,9 @@ impl NodeReclusterState {
             rows_per_block: rows_per_block.max(1),
             bytes_per_block: bytes_per_block.max(1 << 20),
             spill_limit,
+            max_bucket_bytes: (spill_limit * 65 / 100)
+                .max(256 << 20)
+                .min(spill_limit.max(64 << 20)),
             unpack_trigger: (spill_limit * 6 / 100).clamp(192 << 20, 384 << 20),
             num_workers,
             live_workers: AtomicUsize::new(num_workers),
@@ -940,8 +951,13 @@ impl NodeReclusterState {
                 let sz = sub.memory_size();
                 self.live_unpacked_bytes.fetch_add(sz, Ordering::Relaxed);
                 let mut b = self.buckets[local_b].lock().unwrap();
-                b.blocks.push(sub);
                 b.phase_a_bytes = b.phase_a_bytes.saturating_add(sz);
+                check_bucket_cap(
+                    local_b,
+                    b.phase_a_bytes + b.tight_bytes,
+                    self.max_bucket_bytes,
+                )?;
+                b.blocks.push(sub);
             }
         }
         let finished = {
@@ -996,6 +1012,12 @@ impl NodeReclusterState {
         let mut next = 0usize;
 
         while next < total || !in_flight.0.is_empty() {
+            // Register and enable wakeup BEFORE checking readiness/budget predicates so
+            // concurrent `finish_bucket()` / `shutdown()` notifications cannot be lost.
+            let fut = self.tight_tracker.notify.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
+
             if self.ready_tx.is_closed() || self.live_workers.load(Ordering::Acquire) == 0 {
                 return;
             }
@@ -1042,9 +1064,6 @@ impl NodeReclusterState {
             if in_flight.0.is_empty() && next >= total {
                 break;
             }
-            let fut = self.tight_tracker.notify.notified();
-            tokio::pin!(fut);
-            fut.as_mut().enable();
             tokio::select! {
                 Some(joined) = in_flight.0.next(), if !in_flight.0.is_empty() => match joined {
                     Ok(Ok(())) => {}
@@ -1087,6 +1106,10 @@ impl NodeReclusterState {
                 reservation.commit(0);
                 return Ok(());
             }
+            pctx.scan_progress.incr(&ProgressValues {
+                rows: block.num_rows(),
+                bytes: block.memory_size(),
+            });
             for op in &shared.cluster_stats_gen.eval_operators {
                 block = op.execute(&shared.cluster_stats_gen.func_ctx, block)?;
             }
@@ -1104,8 +1127,13 @@ impl NodeReclusterState {
                 let sz = sub.memory_size();
                 actual = actual.saturating_add(sz);
                 let mut b = shared.buckets[local_b].lock().unwrap();
-                b.blocks.push(sub);
                 b.tight_bytes = b.tight_bytes.saturating_add(sz);
+                check_bucket_cap(
+                    local_b,
+                    b.phase_a_bytes + b.tight_bytes,
+                    shared.max_bucket_bytes,
+                )?;
+                b.blocks.push(sub);
             }
             reservation.commit(actual);
             Ok(())
@@ -1132,6 +1160,15 @@ impl NodeReclusterState {
         self.tight_tracker.notify.notify_waiters();
         self.unpack_notify.notify_waiters();
     }
+}
+
+fn check_bucket_cap(bucket_id: usize, bucket_bytes: usize, max_bucket_bytes: usize) -> Result<()> {
+    if bucket_bytes > max_bucket_bytes {
+        return Err(ErrorCode::Internal(format!(
+            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: bucket {bucket_id} bytes {bucket_bytes} exceeded cap {max_bucket_bytes}"
+        )));
+    }
+    Ok(())
 }
 
 fn compress_blocks_to_flight(
@@ -1722,5 +1759,23 @@ mod tests {
             )]))
             .unwrap();
         assert!(slices.len() >= 3 && slices.iter().map(DataBlock::num_rows).sum::<usize>() == 1000);
+
+        assert!(check_bucket_cap(0, 100, 100).is_ok());
+        let err = check_bucket_cap(3, 101, 100).unwrap_err();
+        assert!(err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
+    }
+
+    #[tokio::test]
+    async fn test_tight_notify_enabled_before_budget_check_never_loses_wakeup() {
+        let tracker = Arc::new(TightBudgetTracker::default());
+        let guard = TightReservationGuard::new(tracker.clone(), 100);
+        let fut = tracker.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        drop(guard);
+        assert_eq!(tracker.live.load(Ordering::Relaxed), 0);
+        tokio::time::timeout(std::time::Duration::from_millis(200), fut)
+            .await
+            .expect("enabled notification must observe drop before await");
     }
 }

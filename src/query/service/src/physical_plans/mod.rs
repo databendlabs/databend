@@ -116,6 +116,7 @@ pub use physical_project_set::ProjectSet;
 pub use physical_r_cte_scan::RecursiveCteScan;
 pub use physical_range_join::*;
 pub use physical_recluster::Recluster;
+pub use physical_recluster_range::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 pub use physical_recluster_range::ReclusterRangeSink;
 pub use physical_recluster_range::ReclusterRangeSource;
 pub use physical_refresh_source::RefreshSource;

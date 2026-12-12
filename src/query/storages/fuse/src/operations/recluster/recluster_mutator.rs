@@ -300,6 +300,17 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = vector_full_pass;
     }
 
+    /// Current segment scan cursor in the snapshot for progress reporting.
+    pub fn scan_cursor(&self) -> usize {
+        self.scan_cursor
+    }
+
+    /// Mark the current scan cursor as exhausted for distributed range planning
+    /// so the next round falls back to spill-capable linear recluster.
+    pub fn mark_range_exhausted(&mut self) {
+        self.range_exhausted_cursor = Some(self.scan_cursor);
+    }
+
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
     pub(crate) fn decode_runtime(&mut self, workers: usize) -> Result<Arc<Runtime>> {
         if self.decode_runtime.is_none() {
