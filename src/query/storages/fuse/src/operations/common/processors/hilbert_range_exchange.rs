@@ -143,6 +143,23 @@ struct HilbertRangePlan {
     hot_keys: HashMap<u32, HotKeyRange>,
 }
 
+impl HilbertRangePlan {
+    /// One range, with the bounds `build_plan` gives a dimension that has no value.
+    fn empty() -> Self {
+        Self {
+            dimensions: from_fn(|_| DimensionBounds {
+                data_type: None,
+                coarse: TypedRangeBounds::from_scalars(Vec::new()),
+                fine: TypedRangeBounds::from_scalars(Vec::new()),
+                fine_offsets: vec![0, 0],
+                max_coarse_rank: 0,
+            }),
+            exchange_bounds: Vec::new(),
+            hot_keys: HashMap::new(),
+        }
+    }
+}
+
 enum HilbertRangeState {
     Collecting(Vec<Option<LocalSketch>>),
     Resampling {
@@ -238,6 +255,9 @@ fn allocate_sample_targets(rows: &[usize], target_sample_size: usize) -> Result<
 /// Task-local weighted samples and the immutable plan derived from them.
 pub struct HilbertRangeExchange {
     collector_count: usize,
+    /// The rows of one output block: the rows that arrive are split into
+    /// `ceil(rows / rows_per_block)` ranges, at most one per collector.
+    rows_per_block: usize,
     target_sample_size: usize,
     local_sample_size: usize,
     dimension_offsets: [usize; HILBERT_CLUSTER_DIMENSIONS],
@@ -300,6 +320,7 @@ impl HilbertRangeExchange {
     pub fn create(
         dimension_offsets: [usize; HILBERT_CLUSTER_DIMENSIONS],
         task_rows: usize,
+        rows_per_block: usize,
         worker_count: usize,
         collector_count: usize,
     ) -> Arc<Self> {
@@ -313,6 +334,7 @@ impl HilbertRangeExchange {
             .max(1);
         Arc::new(Self {
             collector_count,
+            rows_per_block,
             target_sample_size: target_samples,
             local_sample_size,
             dimension_offsets,
@@ -521,7 +543,9 @@ impl HilbertRangeExchange {
                 (rows, samples)
             })
             .collect::<Vec<_>>();
-        let result = build_plan(sketches, self.collector_count);
+        let rows = sketches.iter().map(|(rows, _)| *rows).sum::<usize>();
+        let ranges = range_count(self.collector_count, self.rows_per_block, rows);
+        let result = build_plan(sketches, ranges);
         let mut inner = self.inner.lock();
         // Preserve a task-wide failure published while the sample was sorted outside the lock.
         if matches!(&*inner, HilbertRangeState::Building) {
@@ -628,6 +652,12 @@ impl Exchange for HilbertRangeExchange {
     }
 }
 
+/// The ranges the arriving rows are split into. When the TTL removed rows, fewer rows
+/// than planned arrive, and the collectors beyond the ranges get none.
+fn range_count(collector_count: usize, rows_per_block: usize, rows: usize) -> usize {
+    collector_count.min(rows.div_ceil(rows_per_block.max(1)).max(1))
+}
+
 fn build_plan(sketches: Vec<LocalSketch>, collector_count: usize) -> Result<HilbertRangePlan> {
     let mut samples = Vec::new();
     for (rows, sketch) in sketches {
@@ -643,8 +673,9 @@ fn build_plan(sketches: Vec<LocalSketch>, collector_count: usize) -> Result<Hilb
         }
         samples.extend(sketch.into_iter().map(|coordinates| (coordinates, weight)));
     }
+    // No samples: no worker received a row, as when the TTL removed them all.
     if samples.is_empty() {
-        return Err(ErrorCode::Internal("Hilbert recluster sampled no rows"));
+        return Ok(HilbertRangePlan::empty());
     }
 
     let dimensions = from_fn(|dimension| {
@@ -882,11 +913,11 @@ mod tests {
     #[test]
     fn test_sample_budget_and_worker_quotas() {
         let task_rows = MAX_PLAN_SAMPLES * 10;
-        let sampling_exchange = HilbertRangeExchange::create([0, 1], task_rows, 4, 2);
+        let sampling_exchange = HilbertRangeExchange::create([0, 1], task_rows, 1, 4, 2);
         assert_eq!(sampling_exchange.target_sample_size, MAX_PLAN_SAMPLES);
         assert_eq!(sampling_exchange.local_sample_size, MAX_PLAN_SAMPLES / 2);
 
-        let exchange = HilbertRangeExchange::create([0, 1], task_rows, 2, 2);
+        let exchange = HilbertRangeExchange::create([0, 1], task_rows, 1, 2, 2);
         exchange.submit_initial(0, task_rows * 9 / 10, vec![[int(0), int(0)]; 100]);
         assert!(!exchange.should_build_plan());
         exchange.submit_initial(1, task_rows / 10, vec![[int(1), int(1)]; 100]);
@@ -899,7 +930,7 @@ mod tests {
             Some(MAX_PLAN_SAMPLES / 10)
         );
 
-        let exchange = HilbertRangeExchange::create([0, 1], MAX_PLAN_SAMPLES + 2, 3, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], MAX_PLAN_SAMPLES + 2, 1, 3, 1);
         for worker_id in 0..3 {
             exchange.submit_initial(worker_id, [1, 1, MAX_PLAN_SAMPLES][worker_id], vec![[
                 int(worker_id as i32),
@@ -918,7 +949,7 @@ mod tests {
         use std::sync::Barrier;
 
         for iteration in 0..100 {
-            let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1);
+            let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1, 1);
             exchange.submit_initial(0, 1, vec![[int(1), int(1)]]);
             let barrier = Arc::new(Barrier::new(3));
             std::thread::scope(|scope| {
@@ -956,7 +987,7 @@ mod tests {
 
     #[test]
     fn test_empty_worker_does_not_block_nonempty_plan() -> Result<()> {
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         exchange.submit_initial(0, 0, Vec::new());
         assert!(!exchange.should_build_plan());
         exchange.submit_initial(1, 1, vec![[int(1), int(1)]]);
@@ -984,7 +1015,7 @@ mod tests {
             "Hilbert dimension 0 samples have inconsistent data types"
         );
 
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1, 1);
         exchange.submit_initial(0, 1, vec![[int(1), int(1)]]);
         exchange.publish_plan();
         let input = DataBlock::new_from_columns(vec![
@@ -1119,7 +1150,7 @@ mod tests {
 
             let hot_keys = !plan.hot_keys.is_empty();
             let exchange =
-                HilbertRangeExchange::create([0, 1], total_rows, worker_count, collector_count);
+                HilbertRangeExchange::create([0, 1], total_rows, 1, worker_count, collector_count);
             *exchange.inner.lock() = HilbertRangeState::Ready(Arc::new(plan));
             let x = (0..97).map(|_| rng.gen_range(-40..=40)).collect::<Vec<_>>();
             let y = (0..97).map(|_| rng.gen_range(-40..=40)).collect::<Vec<_>>();
@@ -1168,28 +1199,38 @@ mod tests {
 
     fn empty_plan(hot_keys: HashMap<u32, HotKeyRange>) -> Arc<HilbertRangePlan> {
         Arc::new(HilbertRangePlan {
-            dimensions: from_fn(|_| DimensionBounds {
-                data_type: None,
-                coarse: TypedRangeBounds::from_scalars(Vec::new()),
-                fine: TypedRangeBounds::from_scalars(Vec::new()),
-                fine_offsets: vec![0, 0],
-                max_coarse_rank: 0,
-            }),
             exchange_bounds: vec![0],
             hot_keys,
+            ..HilbertRangePlan::empty()
         })
+    }
+
+    #[test]
+    fn test_task_without_rows_publishes_empty_plan() -> Result<()> {
+        let exchange = HilbertRangeExchange::create([0, 1], 8, 2, 2, 4);
+        exchange.submit_initial(0, 0, Vec::new());
+        exchange.submit_initial(1, 0, Vec::new());
+        assert!(exchange.should_build_plan());
+
+        exchange.publish_plan();
+        let plan = exchange.ready_plan()?;
+        assert!(plan.exchange_bounds.is_empty());
+        assert!(plan.hot_keys.is_empty());
+        let output = exchange.partition(block(Vec::new(), Vec::new()), 4)?;
+        assert_eq!(output.iter().map(DataBlock::num_rows).sum::<usize>(), 0);
+        Ok(())
     }
 
     #[test]
     fn test_partition_rejects_unready_and_failed_plan() {
         let input = || block(vec![1], vec![1]);
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1, 1);
         assert_eq!(
             exchange.partition(input(), 1).unwrap_err().message(),
             "Hilbert range plan is not ready"
         );
 
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 1, 1);
         exchange.fail(ErrorCode::Internal("routing failed"));
         assert_eq!(
             exchange.partition(input(), 1).unwrap_err().message(),
@@ -1199,12 +1240,12 @@ mod tests {
 
     #[test]
     fn test_exchange_uses_salt_only_for_hot_keys() -> Result<()> {
-        let exchange = HilbertRangeExchange::create([0, 1], 2, 1, 2);
+        let exchange = HilbertRangeExchange::create([0, 1], 2, 1, 1, 2);
         *exchange.inner.lock() = HilbertRangeState::Ready(empty_plan(HashMap::new()));
         let output = exchange.partition(block(vec![1, 2], vec![3, 4]), 2)?;
         assert!(output.iter().all(|block| block.num_columns() == 3));
 
-        let exchange = HilbertRangeExchange::create([0, 1], 4, 1, 2);
+        let exchange = HilbertRangeExchange::create([0, 1], 4, 1, 1, 2);
         *exchange.inner.lock() =
             HilbertRangeState::Ready(empty_plan(HashMap::from([(0, HotKeyRange {
                 first_owner: 0,

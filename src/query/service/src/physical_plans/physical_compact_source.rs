@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
+use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -41,10 +42,14 @@ use databend_common_storages_fuse::operations::CompactSource as FuseCompactSourc
 use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
+use databend_common_storages_fuse::operations::TtlDrop;
+use databend_common_storages_fuse::operations::TtlRowFilter;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use crate::interpreters::common::MaintenanceTtl;
 use crate::interpreters::common::check_expected_table_id;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
@@ -65,6 +70,9 @@ pub struct CompactSource {
     pub table_info: TableInfo,
     pub column_ids: HashSet<ColumnId>,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The TTL predicate, by which nodes drop expired blocks and filter expired rows.
+    #[serde(default)]
+    pub ttl: Option<Filters>,
 }
 
 #[typetag::serde]
@@ -88,6 +96,7 @@ impl IPhysicalPlan for CompactSource {
             table_info: self.table_info.clone(),
             column_ids: self.column_ids.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            ttl: self.ttl.clone(),
         })
     }
 
@@ -114,6 +123,18 @@ impl IPhysicalPlan for CompactSource {
             let dal = table.get_operator();
             let column_defaults =
                 Arc::new(ColumnDefaults::new(builder.ctx.clone(), table.schema()));
+            let ttl = self
+                .ttl
+                .as_ref()
+                .map(|filters| {
+                    TtlDrop::try_create(
+                        builder.ctx.get_function_context()?,
+                        filters,
+                        table.schema(),
+                    )
+                    .map(Arc::new)
+                })
+                .transpose()?;
 
             let lazy_parts = self
                 .parts
@@ -142,6 +163,7 @@ impl IPhysicalPlan for CompactSource {
                                 virtual_column_layout_policy,
                                 lazy_parts,
                                 column_defaults,
+                                ttl,
                             )
                             .await?;
 
@@ -183,12 +205,28 @@ impl IPhysicalPlan for CompactSource {
             max_threads,
         )?;
         let storage_format = table.get_storage_format();
+        let ttl_filter = self
+            .ttl
+            .as_ref()
+            .map(|filters| {
+                TtlRowFilter::try_create(
+                    builder.ctx.get_function_context()?,
+                    filters,
+                    &block_reader.schema(),
+                )
+                .map(TransformTtlFilter::new)
+            })
+            .transpose()?;
+        // The serializers report the rows the filter removes, so the count does not depend on
+        // how later steps cut the blocks.
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(
                 builder.ctx.clone(),
                 block_reader.clone(),
                 storage_format,
                 stream_ctx.clone(),
+                ttl_filter.clone(),
             )
         });
         add_aggregate_state_reaggregate_transform(
@@ -214,7 +252,8 @@ impl IPhysicalPlan for CompactSource {
                 MutationKind::Compact,
                 self.table_meta_timestamps,
             )?;
-            proc.into_processor()
+            proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                .into_processor()
         })?;
 
         if is_lazy {
@@ -256,10 +295,24 @@ impl PhysicalPlanBuilder {
         let tbl = catalog.get_table(&tenant, database, table).await?;
         check_expected_table_id(tbl.get_id(), *expected_table_id)?;
         tbl.check_mutable_for_maintenance()?;
+        let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
+            ErrorCode::Unimplemented(format!(
+                "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+                tbl.name(),
+                tbl.engine(),
+            ))
+        })?;
 
         let table_info = tbl.get_table_info().clone();
 
-        let Some((parts, snapshot)) = tbl.compact_blocks(self.ctx.clone(), limit.clone()).await?
+        let ttl = MaintenanceTtl::bind(&self.ctx, &tbl);
+        let Some((parts, snapshot)) = fuse_table
+            .compact_blocks(
+                self.ctx.clone(),
+                limit.clone(),
+                ttl.as_ref().map(|ttl| ttl.drop.clone()),
+            )
+            .await?
         else {
             return Err(ErrorCode::NoNeedToCompact(format!(
                 "No need to do compact for '{database}'.'{table}'"
@@ -276,6 +329,7 @@ impl PhysicalPlanBuilder {
             table_info: table_info.clone(),
             column_ids: snapshot.schema.to_leaf_column_id_set(),
             table_meta_timestamps,
+            ttl: ttl.as_ref().map(|ttl| ttl.filters.clone()),
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });
 
@@ -303,7 +357,7 @@ impl PhysicalPlanBuilder {
             recluster_info: None,
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
+            expected_ttl: ttl.map(|ttl| ttl.definition),
         });
 
         root.adjust_plan_id(&mut 0);

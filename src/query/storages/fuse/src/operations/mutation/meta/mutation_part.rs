@@ -72,7 +72,7 @@ pub struct DeletedSegmentInfo {
 }
 
 impl DeletedSegmentInfo {
-    fn hash(&self) -> u64 {
+    pub(crate) fn hash(&self) -> u64 {
         let mut s = DefaultHasher::new();
         self.index.hash(&mut s);
         s.finish()

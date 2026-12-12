@@ -66,6 +66,12 @@ pub enum MutationLogEntry {
         index: BlockMetaIndex,
         block_meta: Arc<ExtendedBlockMeta>,
     },
+    /// A ReplacedBlock the TTL removed rows from, which may leave it too small to count
+    /// as perfect. Only COMPACT writes it.
+    ReplacedFilteredBlock {
+        index: BlockMetaIndex,
+        block_meta: Arc<ExtendedBlockMeta>,
+    },
     /// New values of some columns of the block at `index`, in a new column group file.
     AppendColumnGroup {
         index: BlockMetaIndex,

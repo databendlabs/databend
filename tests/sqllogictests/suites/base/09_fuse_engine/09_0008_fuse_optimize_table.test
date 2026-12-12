@@ -812,5 +812,15 @@ select segment_count, block_count from fuse_snapshot('db_09_0008', 't17') limit 
 statement ok
 drop table t17 all;
 
+# Only FUSE tables are compacted.
+statement ok
+create table t_memory(a int) engine = Memory
+
+statement error 1002
+optimize table t_memory compact
+
+statement ok
+drop table t_memory
+
 statement ok
 DROP DATABASE db_09_0008

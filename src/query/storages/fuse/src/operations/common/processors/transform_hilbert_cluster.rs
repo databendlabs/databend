@@ -708,7 +708,7 @@ mod tests {
     async fn test_spill_replay_preserves_order_and_rows() -> Result<()> {
         let ports = TestPorts::new();
         let spiller = MockSpiller::default();
-        let exchange = HilbertRangeExchange::create([0, 1], 12, 1, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 12, 1, 1, 1);
         let mut processor = TransformHilbertCluster::create(
             ports.input,
             ports.output,
@@ -784,7 +784,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_downstream_cancellation_wakes_preplan_barrier() -> Result<()> {
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         let (_, mut waiting) = waiting_processor(exchange.clone(), 0);
         let (cancelled_ports, mut cancelled) = test_processor(exchange, 1, MockSpiller::default());
 
@@ -803,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_input_error_wakes_barrier() -> Result<()> {
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         let (_, mut waiting) = waiting_processor(exchange.clone(), 0);
         let (failing_ports, mut failing) = test_processor(exchange, 1, MockSpiller::default());
 
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_routing_failure_blocks_peer_replay_output() {
-        let exchange = HilbertRangeExchange::create([0, 1], 2, 2, 2);
+        let exchange = HilbertRangeExchange::create([0, 1], 2, 1, 2, 2);
         exchange.submit_initial(0, 1, vec![[Scalar::from(1), Scalar::from(1)]]);
         exchange.submit_initial(1, 1, vec![[Scalar::from(1), Scalar::from(1)]]);
         exchange.publish_plan();
@@ -849,7 +849,7 @@ mod tests {
     async fn test_peer_failure_during_io_stops_local_progress() {
         let spill_block = block(vec![1], vec![1]);
         let spill_bytes = spill_block.memory_size();
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         let (_, mut processor) = processor_with_io(
             exchange.clone(),
             PeerFailingSpiller {
@@ -868,7 +868,7 @@ mod tests {
         assert_eq!(processor.buffer.memory_bytes, spill_bytes);
         assert!(processor.buffer.chunks.is_empty());
 
-        let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+        let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
         let (_, mut processor) = processor_with_io(
             exchange.clone(),
             PeerFailingSpiller {
@@ -910,7 +910,7 @@ mod tests {
                 "forced restore failure",
             ),
         ] {
-            let exchange = HilbertRangeExchange::create([0, 1], 1, 2, 1);
+            let exchange = HilbertRangeExchange::create([0, 1], 1, 1, 2, 1);
             let (_, mut processor) = processor_with_io(exchange.clone(), FailingSpiller, io);
             let processor = hilbert_processor::<FailingSpiller>(&mut processor);
             if matches!(&processor.io, Some(PendingIo::Restore(_))) {
