@@ -41,10 +41,12 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::Value;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
@@ -1442,12 +1444,110 @@ fn compute_balanced_output_slices(
         .collect()
 }
 
+fn column_has_var_width(col: &Column) -> bool {
+    match col {
+        Column::String(_)
+        | Column::Binary(_)
+        | Column::Variant(_)
+        | Column::Bitmap(_)
+        | Column::Geometry(_)
+        | Column::Geography(_)
+        | Column::Array(_)
+        | Column::Map(_) => true,
+        Column::Nullable(c) => column_has_var_width(c.column()),
+        Column::Tuple(fs) => fs.iter().any(column_has_var_width),
+        _ => false,
+    }
+}
+
+fn column_row_bytes(col: &Column, row: usize) -> usize {
+    match col {
+        Column::String(c) => 16 + c.index(row).map_or(0, str::len),
+        Column::Binary(c) | Column::Variant(c) | Column::Bitmap(c) | Column::Geometry(c) => {
+            8 + c.index(row).map_or(0, <[u8]>::len)
+        }
+        Column::Geography(c) => 8 + c.0.index(row).map_or(0, <[u8]>::len),
+        Column::Array(c) | Column::Map(c) => {
+            8 + c.index(row).map_or(0, |sub| sub.memory_size(false))
+        }
+        Column::Nullable(c) => 1 + column_row_bytes(c.column(), row),
+        Column::Tuple(fs) => fs.iter().map(|f| column_row_bytes(f, row)).sum(),
+        other => other.memory_size(false) / other.len().max(1),
+    }
+}
+
+/// Split any base slice whose actual per-row payload exceeds `bytes_per_block`,
+/// returning `(start, end, actual_bytes)` tuples so `DataBlock::take_blocks`
+/// cannot spike memory on skewed variable-width payloads.
+fn bound_slices_by_actual_bytes(
+    blocks: &[DataBlock],
+    order: &[BlockIndex],
+    base_slices: Vec<(usize, usize)>,
+    bytes_per_block: usize,
+) -> Vec<(usize, usize, usize)> {
+    let max_bytes = bytes_per_block.max(1);
+    let mut fixed_per_row = Vec::with_capacity(blocks.len());
+    let mut var_cols: Vec<Vec<Column>> = Vec::with_capacity(blocks.len());
+    let mut any_var = false;
+    for blk in blocks {
+        let nr = blk.num_rows().max(1);
+        let (mut fixed, mut vars) = (0usize, Vec::new());
+        for entry in blk.columns() {
+            if let Value::Column(col) = entry.value() {
+                if column_has_var_width(&col) {
+                    any_var = true;
+                    vars.push(col);
+                } else {
+                    fixed = fixed.saturating_add(col.memory_size(false) / nr);
+                }
+            }
+        }
+        fixed_per_row.push(fixed.max(1));
+        var_cols.push(vars);
+    }
+    if !any_var
+        && fixed_per_row
+            .first()
+            .is_none_or(|&f| fixed_per_row.iter().all(|&x| x == f))
+    {
+        let r_sz = fixed_per_row.first().copied().unwrap_or(1);
+        return base_slices
+            .into_iter()
+            .map(|(s, e)| (s, e, (e - s).saturating_mul(r_sz)))
+            .collect();
+    }
+    let mut out = Vec::with_capacity(base_slices.len());
+    for (s, e) in base_slices {
+        let (mut sub_s, mut cur_b) = (s, 0usize);
+        for (i, &(bi, ri)) in order.iter().enumerate().take(e).skip(s) {
+            let bi = bi as usize;
+            let ri = ri as usize;
+            let r_sz = fixed_per_row[bi].saturating_add(
+                var_cols[bi]
+                    .iter()
+                    .map(|c| column_row_bytes(c, ri))
+                    .sum::<usize>(),
+            );
+            if cur_b > 0 && cur_b.saturating_add(r_sz) > max_bytes {
+                out.push((sub_s, i, cur_b));
+                sub_s = i;
+                cur_b = 0;
+            }
+            cur_b = cur_b.saturating_add(r_sz);
+        }
+        if sub_s < e {
+            out.push((sub_s, e, cur_b));
+        }
+    }
+    out
+}
+
 struct ActiveSortedBucket {
     phase_a_bytes: usize,
     tight_bytes: usize,
     blocks: Vec<DataBlock>,
     order: Vec<BlockIndex>,
-    slices: Vec<(usize, usize)>,
+    slices: Vec<(usize, usize, usize)>,
     next_slice: usize,
     _sort_guard: SortMemGuard,
     _permit: OwnedSemaphorePermit,
@@ -1471,7 +1571,7 @@ struct ReclusterStreamingBucketProcessor {
     converter: VariableRowConverter,
     local_buf: Vec<DataBlock>,
     local_buf_bytes: usize,
-    pending_out: Option<DataBlock>,
+    pending_out: Option<(DataBlock, SortMemGuard)>,
     state: WorkerState,
 }
 
@@ -1531,11 +1631,12 @@ impl Processor for ReclusterStreamingBucketProcessor {
             }
             return Ok(Event::Finished);
         }
-        if let Some(block) = self.pending_out.take() {
+        if let Some((block, gather_guard)) = self.pending_out.take() {
             if !self.output.can_push() {
-                self.pending_out = Some(block);
+                self.pending_out = Some((block, gather_guard));
                 return Ok(Event::NeedConsume);
             }
+            drop(gather_guard);
             self.output.push_data(Ok(block));
             return Ok(Event::NeedConsume);
         }
@@ -1627,11 +1728,17 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         Ok(self.shared.total_live_bytes())
                     },
                 )?;
-                let slices = compute_balanced_output_slices(
+                let base_slices = compute_balanced_output_slices(
                     rows,
                     bytes,
                     self.shared.rows_per_block,
                     self.shared.min_rows_per_block,
+                    self.shared.bytes_per_block,
+                );
+                let slices = bound_slices_by_actual_bytes(
+                    &inputs.blocks,
+                    &order,
+                    base_slices,
                     self.shared.bytes_per_block,
                 );
                 if slices.is_empty() {
@@ -1651,10 +1758,23 @@ impl Processor for ReclusterStreamingBucketProcessor {
                 }
             }
             WorkerState::PhaseBGather(mut active) => {
-                let (s, e) = active.slices[active.next_slice];
+                let (s, e, slice_bytes) = active.slices[active.next_slice];
                 active.next_slice += 1;
-                self.pending_out =
-                    Some(DataBlock::take_blocks(&active.blocks, &active.order[s..e]));
+                let gather_guard =
+                    SortMemGuard::reserve(self.shared.live_sort_bytes.clone(), slice_bytes);
+                if let Err(err) = self.shared.check_node_headroom(slice_bytes).and_then(|()| {
+                    check_bucket_cap(
+                        0,
+                        self.shared.total_live_bytes(),
+                        self.shared.max_live_bytes,
+                    )
+                }) {
+                    drop(gather_guard);
+                    self.release_active(active);
+                    return Err(err);
+                }
+                let out = DataBlock::take_blocks(&active.blocks, &active.order[s..e]);
+                self.pending_out = Some((out, gather_guard));
                 if active.next_slice < active.slices.len() {
                     self.state = WorkerState::PhaseBGather(active);
                 } else {
@@ -1797,6 +1917,17 @@ mod tests {
         let wide =
             compute_balanced_output_slices(60_000, 60_000 * 10_240, 1_000_000, 800_000, 200 << 20);
         assert_eq!((wide.len(), wide[0].0, wide[2].1), (3, 0, 60_000));
+
+        // Skewed payload width (tiny rows followed by huge strings) splits tail slices by actual bytes.
+        let mut vals: Vec<String> = vec!["x".repeat(16); 90];
+        vals.extend(vec!["y".repeat(64 << 10); 10]);
+        let blk = DataBlock::new_from_columns(vec![StringType::from_data(vals)]);
+        let order: Vec<BlockIndex> = (0..100).map(|i| (0u32, i as u32)).collect();
+        let bounded = bound_slices_by_actual_bytes(&[blk], &order, vec![(0, 100)], 200 << 10);
+        assert!(bounded.len() >= 4);
+        assert!(bounded.iter().all(|&(_, _, b)| b <= 200 << 10));
+        assert_eq!(bounded.first().unwrap().0, 0);
+        assert_eq!(bounded.last().unwrap().1, 100);
     }
 
     #[test]

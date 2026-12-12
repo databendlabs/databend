@@ -18,12 +18,14 @@ use std::sync::atomic::Ordering;
 
 use databend_common_base::JoinHandle;
 use databend_common_base::runtime::Runtime;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use futures_util::future::Either;
 use futures_util::future::select;
 use tokio::sync::broadcast::Sender;
 use tokio::sync::broadcast::channel;
 
+use crate::physical_plans::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::v1::packets::DataPacket;
 use crate::servers::flight::v1::packets::ProgressInfo;
@@ -79,7 +81,7 @@ impl StatisticsReceiver {
                                         return Ok(());
                                     }
                                     Err(cause) => {
-                                        ctx.get_current_session().force_kill_query(cause.clone());
+                                        Self::handle_remote_error(&ctx, &cause);
                                         return Err(cause);
                                     }
                                     _ => loop {
@@ -93,8 +95,7 @@ impl StatisticsReceiver {
                                                 return Ok(());
                                             }
                                             Err(cause) => {
-                                                ctx.get_current_session()
-                                                    .force_kill_query(cause.clone());
+                                                Self::handle_remote_error(&ctx, &cause);
                                                 return Err(cause);
                                             }
                                             _ => {}
@@ -117,7 +118,7 @@ impl StatisticsReceiver {
                                         recv = Box::pin(rx.recv());
                                     }
                                     Err(cause) => {
-                                        ctx.get_current_session().force_kill_query(cause.clone());
+                                        Self::handle_remote_error(&ctx, &cause);
                                         return Err(cause);
                                     }
                                 };
@@ -133,6 +134,14 @@ impl StatisticsReceiver {
             _runtime: runtime,
             shutdown_tx: Some(shutdown_tx),
         })
+    }
+
+    fn handle_remote_error(ctx: &Arc<QueryContext>, cause: &ErrorCode) {
+        if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
+            ctx.finish_round_executor(cause.clone());
+        } else {
+            ctx.get_current_session().force_kill_query(cause.clone());
+        }
     }
 
     fn recv_data(

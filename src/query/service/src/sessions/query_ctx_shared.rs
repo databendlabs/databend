@@ -153,6 +153,9 @@ pub struct QueryContextShared {
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
     executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
+    /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
+    /// delivered before `set_executor` attaches; never poisons `aborting`.
+    pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -294,6 +297,7 @@ impl QueryContextShared {
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
+            pending_round_error: Arc::new(Mutex::new(None)),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
@@ -886,6 +890,10 @@ impl QueryContextShared {
 
     pub fn set_executor(&self, executor: Arc<QueryPipelineExecutor>) -> Result<()> {
         let mut guard = self.executor.write();
+        if let Some(err) = self.pending_round_error.lock().take() {
+            executor.finish(Some(err.clone()));
+            return Err(err);
+        }
         match self.check_aborting() {
             Ok(_) => {
                 *guard = Arc::downgrade(&executor);
@@ -896,6 +904,21 @@ impl QueryContextShared {
                 Err(err.with_context("failed to set executor"))
             }
         }
+    }
+
+    /// Cancel only the current pipeline executor for a round-scoped retryable
+    /// error without permanently poisoning `aborting` / `error` on the shared context.
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        let guard = self.executor.write();
+        if let Some(executor) = guard.upgrade() {
+            executor.finish(Some(cause));
+        } else {
+            *self.pending_round_error.lock() = Some(cause);
+        }
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        *self.pending_round_error.lock() = None;
     }
 
     pub fn get_stage_attachment(&self) -> Option<StageAttachment> {

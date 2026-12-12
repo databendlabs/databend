@@ -595,6 +595,14 @@ impl QueryContext {
         self.shared.set_executor(weak_ptr)
     }
 
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        self.shared.finish_round_executor(cause)
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        self.shared.clear_pending_round_error()
+    }
+
     pub(crate) fn kill<C>(&self, cause: ErrorCode<C>) {
         self.shared.kill(cause)
     }

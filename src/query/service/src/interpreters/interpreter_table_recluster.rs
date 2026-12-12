@@ -469,6 +469,7 @@ impl ReclusterTableInterpreter {
         progress: &mut ReclusterProgress,
     ) -> Result<ReclusterRoundOutcome> {
         self.ctx.clear_table_meta_timestamps_cache();
+        self.ctx.clear_pending_round_error();
         let start = SystemTime::now();
         let settings = self.ctx.get_settings();
 
@@ -629,29 +630,31 @@ impl ReclusterTableInterpreter {
 
         let complete_executor =
             PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-        self.ctx.set_executor(complete_executor.get_inner())?;
-        progress.emit_running(
-            &self.ctx,
-            round,
-            &round_info,
-            linear_final_carry.scan_cursor(),
-            "",
-        );
-        let execution_result = {
-            let exec_fut = complete_executor.execute();
-            tokio::pin!(exec_fut);
-            let mut ticker = tokio::time::interval(RECLUSTER_PROGRESS_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    res = &mut exec_fut => break res,
-                    _ = ticker.tick() => {
-                        let cur = self.ctx.get_status_info();
-                        progress.emit_running(&self.ctx, round, &round_info, linear_final_carry.scan_cursor(), &cur);
+        let execution_result = match self.ctx.set_executor(complete_executor.get_inner()) {
+            Ok(()) => {
+                progress.emit_running(
+                    &self.ctx,
+                    round,
+                    &round_info,
+                    linear_final_carry.scan_cursor(),
+                    "",
+                );
+                let exec_fut = complete_executor.execute();
+                tokio::pin!(exec_fut);
+                let mut ticker = tokio::time::interval(RECLUSTER_PROGRESS_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        res = &mut exec_fut => break res,
+                        _ = ticker.tick() => {
+                            let cur = self.ctx.get_status_info();
+                            progress.emit_running(&self.ctx, round, &round_info, linear_final_carry.scan_cursor(), &cur);
+                        }
                     }
                 }
             }
+            Err(err) => Err(err),
         };
 
         // Make sure the executor and any pipeline-held claim start releasing before an error is
@@ -660,6 +663,7 @@ impl ReclusterTableInterpreter {
         // window is acceptable: refresh and task planning normally outlast claim cleanup, and any
         // skipped work remains eligible for a later recluster.
         drop(complete_executor);
+        self.ctx.clear_pending_round_error();
 
         if let Err(err) = &execution_result
             && is_range
