@@ -1222,6 +1222,7 @@ impl NodeReclusterState {
             for b in lo..hi {
                 self.release_bucket_blocker(b);
             }
+            self.tight_tracker.notify.notify_waiters();
             self.unpack_notify.notify_waiters();
         }
         Ok(())
@@ -1245,17 +1246,17 @@ impl NodeReclusterState {
             .checked_div(total as u64)
             .unwrap_or(0);
         let io_conc = if avg >= 64 << 20 {
-            if init_comp <= (512 << 20) { 6 } else { 4 }
+            self.num_workers.clamp(4, 12)
         } else {
-            self.num_workers.clamp(4, 8)
+            self.num_workers.clamp(4, 16)
         };
-        let tight_base = (self.spill_limit * 12 / 100).clamp(384 << 20, 880 << 20);
+        let tight_base = (self.spill_limit * 18 / 100).min(8 << 30);
         let tight_budget = if init_comp <= (512 << 20) {
-            (self.spill_limit * 28 / 100).max(tight_base)
+            (self.spill_limit * 35 / 100).min(12 << 30).max(tight_base)
         } else {
             tight_base
         };
-        let decode_permits = Arc::new(Semaphore::new(2));
+        let decode_permits = Arc::new(Semaphore::new((self.num_workers / 2).clamp(2, 8)));
         let mut in_flight = AbortTasks(FuturesUnordered::new());
         let mut next = 0usize;
 
@@ -1289,12 +1290,14 @@ impl NodeReclusterState {
                     && lo <= first_unready
                     && self.ready_rx.is_empty()
                     && in_flight.0.is_empty();
-                if self
+                if (self
                     .tight_tracker
                     .live
                     .load(Ordering::Relaxed)
                     .saturating_add(est)
                     > tight_budget
+                    || self.total_live_bytes().saturating_add(est)
+                        > self.max_live_bytes.saturating_mul(75) / 100)
                     && !must_read
                 {
                     break;
