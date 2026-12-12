@@ -53,6 +53,7 @@ use crate::hnsw_index::point_scorer::OriginalRawScorer;
 use crate::hnsw_index::point_scorer::QuantizedRawScorer;
 use crate::hnsw_index::point_scorer::RawScorer;
 use crate::hnsw_index::quantization::DistanceType;
+use crate::hnsw_index::quantization::EncodedQueryU8;
 use crate::hnsw_index::quantization::EncodedVectorsU8;
 use crate::hnsw_index::quantization::VectorParameters;
 use crate::hnsw_index::quantization::encoded_vectors::EncodedVectors;
@@ -132,6 +133,8 @@ pub fn hnsw_component_names(column_id: ColumnId, distance_type: DistanceType) ->
 pub struct HNSWIndex {
     graph_layers: GraphLayers,
     distance_type: DistanceType,
+    // Vector dimension of the encoded vectors; queries must have this length.
+    dim: usize,
     encoded_vectors: EncodedVectorsU8<HugePageBytes>,
     // Column validity, present only when the column has NULLs (none in old files).
     // Only `generate_scores` needs it: NULL rows are not linked into the graph.
@@ -181,6 +184,13 @@ impl HNSWIndex {
             return Err(ErrorCode::StorageOther("Expected four HNSW components"));
         };
         let graph_layers = GraphLayers::open(graph_links.as_ref(), graph_data.as_ref())?;
+        // Graph point ids index the encoded vectors.
+        if graph_layers.num_points() != count {
+            return Err(ErrorCode::StorageOther(format!(
+                "HNSW graph has {} points, expected {count}",
+                graph_layers.num_points()
+            )));
+        }
 
         let invert = match distance_type {
             DistanceType::Dot => false,
@@ -208,9 +218,23 @@ impl HNSWIndex {
         Ok(Self {
             graph_layers,
             distance_type,
+            dim,
             encoded_vectors,
             validity,
         })
+    }
+
+    /// The SQ8 code of `query_values`, which must have the dimension of the index:
+    /// scoring reads as many codes from the query as from each vector.
+    fn encode_query(&self, query_values: &[f32]) -> Result<EncodedQueryU8> {
+        if query_values.len() != self.dim {
+            return Err(ErrorCode::BadArguments(format!(
+                "Query vector dimension {} does not match the vector index dimension {}",
+                query_values.len(),
+                self.dim
+            )));
+        }
+        Ok(self.encoded_vectors.encode_query(query_values))
     }
 
     /// Column validity; `None` when every row is valid.
@@ -321,7 +345,7 @@ impl HNSWIndex {
         rows: Option<&Bitmap>,
         algorithm: SearchAlgorithm,
     ) -> Result<Vec<ScoredPointOffset>> {
-        let query_encode = self.encoded_vectors.encode_query(query_values);
+        let query_encode = self.encode_query(query_values)?;
 
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
@@ -376,7 +400,7 @@ impl HNSWIndex {
         query_values: &[f32],
         filter: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
-        let query_encode = self.encoded_vectors.encode_query(query_values);
+        let query_encode = self.encode_query(query_values)?;
 
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
@@ -860,6 +884,46 @@ mod tests {
         let mut ids: Vec<_> = found.iter().map(|point| point.idx).collect();
         ids.sort_unstable();
         assert_eq!(ids, [8, 9, 10, 11, 12]);
+        Ok(())
+    }
+
+    /// An index opens only with the dimension and row count it was built with, and
+    /// scores only queries of its dimension.
+    #[test]
+    fn test_open_and_search_check_dimension() -> Result<()> {
+        let (dim, rows) = (8, 16);
+        let values: Vec<F32> = (0..dim * rows)
+            .map(|i| F32::from((i as f32 * 0.37).sin()))
+            .collect();
+        let column = Column::Vector(VectorColumn::Float32((values.into(), dim)));
+        let (_, entries) = HNSWIndex::build(4, 16, 0, column, DistanceType::L2)?;
+        let columns: Vec<_> = entries.iter().map(|entry| entry.to_column()).collect();
+        let components: Vec<_> = columns
+            .iter()
+            .map(|column| column.as_binary().unwrap().index(0).unwrap())
+            .collect();
+
+        // Dimensions 4 and 8 pad to the same code length, so the encoded data alone
+        // has the expected size.
+        for (open_dim, open_rows) in [(4, rows), (dim, rows / 2)] {
+            let opened = HNSWIndex::open(DistanceType::L2, open_dim, open_rows, &components, None);
+            assert!(opened.is_err(), "dim {open_dim}, rows {open_rows}");
+        }
+        let opened = HNSWIndex::open(DistanceType::Dot, dim, rows, &components, None);
+        assert!(opened.is_err());
+
+        let index = HNSWIndex::open(DistanceType::L2, dim, rows, &components, None)?;
+        for len in [4, dim + 1] {
+            let query = vec![0.5; len];
+            assert!(index.search_with_ef(4, None, &query, false, None).is_err());
+            assert!(index.generate_scores(rows as u32, &query, None).is_err());
+        }
+        let query = vec![0.5; dim];
+        assert_eq!(index.search_with_ef(4, None, &query, false, None)?.len(), 4);
+        assert_eq!(
+            index.generate_scores(rows as u32, &query, None)?.len(),
+            rows
+        );
         Ok(())
     }
 

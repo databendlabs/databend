@@ -375,6 +375,23 @@ impl<TStorage: EncodedStorage> EncodedVectors<EncodedQueryU8> for EncodedVectors
     fn load(data: &[u8], meta: &[u8], vector_parameters: &VectorParameters) -> Result<Self> {
         let contents = std::str::from_utf8(meta)?;
         let metadata: Metadata = serde_json::from_str(contents)?;
+        // Scoring reads `metadata.actual_dim` codes per vector and per query, so the
+        // stored layout must be the one the caller expects.
+        let stored = &metadata.vector_parameters;
+        if stored != vector_parameters
+            || metadata.actual_dim != Self::get_actual_dim(vector_parameters)
+        {
+            return Err(ErrorCode::StorageOther(format!(
+                "Encoded vectors (dim {}, actual dim {}, count {}, distance {}) do not match the expected dim {}, count {}, distance {}",
+                stored.dim,
+                metadata.actual_dim,
+                stored.count,
+                stored.distance_type,
+                vector_parameters.dim,
+                vector_parameters.count,
+                vector_parameters.distance_type,
+            )));
+        }
         let quantized_vector_size = Self::get_quantized_vector_size(vector_parameters);
         let encoded_vectors =
             TStorage::from_slice(data, quantized_vector_size, vector_parameters.count)?;

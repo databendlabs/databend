@@ -106,12 +106,13 @@ impl VectorIndexLoader {
     }
 
     /// Index files are immutable and uniquely named, so the storage backend, path,
-    /// column and distance identify a decoded HNSW object. The namespace is per
-    /// process, which suits this memory-only cache.
-    fn cache_key(&self, location: &str) -> String {
+    /// column and distance identify the stored HNSW data. The dimension and row
+    /// count it is opened with are part of the decoded object, so they are part of
+    /// the key too. The namespace is per process, which suits this memory-only cache.
+    fn cache_key(&self, location: &str, row_count: usize) -> String {
         format!(
-            "{}:{location}:{}:{}",
-            self.namespace, self.identity.column_id, self.distance_type
+            "{}:{location}:{}:{}:{}:{row_count}",
+            self.namespace, self.identity.column_id, self.distance_type, self.dim
         )
     }
 
@@ -127,7 +128,7 @@ impl VectorIndexLoader {
         let cache = FuseCaches::instance()
             .vector_indexes
             .with_policy(self.policy);
-        let key = self.cache_key(location.path());
+        let key = self.cache_key(location.path(), row_count);
         load_cached_index(cache, key, || {
             let loader = self.clone();
             let location = location.clone();
