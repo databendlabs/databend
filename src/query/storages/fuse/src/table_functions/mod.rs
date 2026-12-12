@@ -39,6 +39,7 @@ mod fuse_virtual_column_segment_schema;
 mod set_cache_capacity;
 
 pub use authorization::check_shared_table_select;
+pub use authorization::check_table_metadata_access;
 pub use clustering_information::ClusteringInformationFunc;
 pub use clustering_information::ClusteringInformationResponse;
 pub use clustering_information::get_clustering_information;

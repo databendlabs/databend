@@ -31,7 +31,7 @@ use databend_common_meta_app::schema::ListTableTagsReq;
 use crate::operations::check_table_ref_access;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::parse_db_tb_args;
 use crate::table_functions::string_literal;
 
@@ -81,7 +81,7 @@ impl SimpleTableFunc for FuseTagFunc {
             .await?
             .get_table(&tenant, &self.args.database_name, &self.args.table_name)
             .await?;
-        check_shared_table_select(
+        check_table_metadata_access(
             ctx.as_ref(),
             &catalog,
             &self.args.database_name,

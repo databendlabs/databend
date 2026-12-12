@@ -34,7 +34,7 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::snapshot_history;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::parse_db_tb_args;
 use crate::table_functions::string_literal;
 
@@ -86,7 +86,7 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
                 self.args.table_name.as_str(),
             )
             .await?;
-        check_shared_table_select(
+        check_table_metadata_access(
             ctx.as_ref(),
             CATALOG_DEFAULT,
             &self.args.database_name,

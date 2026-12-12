@@ -31,7 +31,7 @@ use crate::io::FuseCaches;
 use crate::io::snapshot_history;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::parse_db_tb_opt_args;
 use crate::table_functions::string_literal;
 
@@ -147,7 +147,7 @@ where
                 args.table_name.as_str(),
             )
             .await?;
-        check_shared_table_select(
+        check_table_metadata_access(
             ctx.as_ref(),
             CATALOG_DEFAULT,
             &args.database_name,
