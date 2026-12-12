@@ -53,6 +53,10 @@ use crate::plans::Visitor;
 /// Preserve the original plan structure, but write eligible Filter.predicates and
 /// secure predicates into Scan.prewhere. Secure predicates remain on Scan for the
 /// final secure filter fallback and redacted plan display.
+///
+/// The two are never written into the same prewhere: on a Scan with secure
+/// predicates, Filter.predicates stay in the Filter, which only sees the rows the
+/// row access policy lets through.
 pub struct RulePushDownPrewhere {
     id: RuleID,
     matchers: Vec<Matcher>,
@@ -243,6 +247,17 @@ impl RulePushDownPrewhere {
         let mut scan: Scan = child.plan().clone().try_into()?;
 
         if scan.update_stream_columns {
+            return Ok(s_expr.clone());
+        }
+        // Filter.predicates must not be evaluated on rows the row access policy hides:
+        // they may fail on such a row and quote its values in the error. Prewhere does
+        // not guarantee the order its conjuncts are evaluated in, so keep them in the
+        // Filter above the scan.
+        if scan
+            .secure_predicates
+            .as_ref()
+            .is_some_and(|predicates| !predicates.is_empty())
+        {
             return Ok(s_expr.clone());
         }
         // New predicates would filter the input of the scan's predicates.
