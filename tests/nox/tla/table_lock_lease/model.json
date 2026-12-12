@@ -1,0 +1,70 @@
+{
+  "module": "TableLockLease",
+  "constants": {
+    "N": 3,
+    "KillOwner": true,
+    "Relist": true
+  },
+  "invariants": [
+    "TypeOK",
+    "AtMostOneLiveHolder",
+    "NoCommitAfterLeaseLoss",
+    "NoOrphanKeeper",
+    "ReleaseDeletes"
+  ],
+  "matrix": {
+    "N": [
+      2,
+      3,
+      4
+    ]
+  },
+  "cases": {
+    "regression_lease_loss_does_not_kill_holder": {
+      "constants": {
+        "N": 2,
+        "KillOwner": false
+      },
+      "violation": "NoCommitAfterLeaseLoss"
+    },
+    "mutation_no_relist_after_wake": {
+      "constants": {
+        "Relist": false
+      },
+      "violation": "AtMostOneLiveHolder"
+    },
+    "witness_holder_acquires": {
+      "witness": "NeverHolds"
+    },
+    "witness_waiter_acquires_after_predecessor": {
+      "witness": "NeverWaitThenHold"
+    },
+    "witness_lease_loss_kills_holder": {
+      "witness": "NeverLeaseLost"
+    },
+    "witness_stale_holder_overlaps_new_holder": {
+      "witness": "NoStaleHolderOverlap"
+    }
+  },
+  "scope": [
+    "One table and N in {2,3} queries; each query takes the lock once (create_lock_revision, then the acquire loop) and commits any number of times while it holds it. LockNoRetry is covered by GiveUp from the first check.",
+    "Meta is atomic and linearizable: PutSequential, list, extend and delete are single steps. watch_deletion is registered before get_lock, so a predecessor deleted in between is observed by the get; the model folds watch, get and the delete event into Check and Wake.",
+    "TTL expiry is the environment: a row whose keeper is running may expire at any time (a renewal outage longer than the TTL). Clock values, the renewal delay range ttl/3..2ttl/3 and backoff are abstracted; a keeper whose row is gone fails its next renewal with LeaseExpired (not retryable).",
+    "on_renew_failed is modeled as an atomic kill that sets the query's aborting flag; a killed holder stops committing at once and later drops its guard. The real kill is asynchronous, so a commit already past its abort check can still land; table-version OCC then decides it.",
+    "The guard drop goes through CoordinationManager's unlock channel to LockHolder::shutdown; that hop is folded into DropHolder. Segment claims are modeled separately in tla/segment_claim."
+  ],
+  "source_map": {
+    "Create": "src/query/service/src/locks/lock_holder.rs::LockHolder::start; src/meta/api/src/api_impl/lock_api2.rs::create_lock_revision_v2",
+    "Check,Wake,GiveUp": "src/query/service/src/locks/lock_holder.rs::LockHolder::acquire; src/meta/api/src/api_impl/lock_api2.rs::list_lock_revisions_v2, extend_lock_revision_v2",
+    "Commit,Finish,Unwind": "src/query/service/src/locks/coordination_manager.rs::CoordinationManager::try_table_lock (LockGuard, unlock channel); the statement holding the guard",
+    "Expire": "Meta TTL expiry of __fd_table_lock_v2/<tenant>/<table_id>/<revision> (environment)",
+    "RenewFail": "src/query/service/src/locks/lease_keeper.rs::LeaseKeeper::run, try_extend, finish_renew_failure; on_renew_failed built in src/query/service/src/locks/coordination_manager.rs::try_table_lock",
+    "Release,DropHolder": "src/query/service/src/locks/lease_keeper.rs::LeaseKeeper::shutdown, try_delete; src/query/service/src/locks/lock_holder.rs::Drop for LockHolder"
+  },
+  "audit": [
+    "tl-01 (code before the fix): NoCommitAfterLeaseLoss violated. on_renew_failed called SessionManager::get_session_by_id(query_id). Sessions are keyed by session id (a separate UUID), and Dummy sessions are not tracked at all, so the lookup found nothing and the holder kept running and committing after its lease was gone and another query owned the lock. The fix captures a weak handle to the QueryContextShared that holds the lock (QueryContext::weak_killer) and kills exactly that statement.",
+    "Confirmed natively: src/query/service/tests/it/sessions/query_ctx.rs::test_lost_table_lock_lease_kills_holder_query fails before the fix and passes after it.",
+    "tl-02 (mutation): without relisting after the wake-up, a waiter whose predecessor was another waiter that gave up becomes a second live holder (N=3); the code relists, so this is a sensitivity check.",
+    "tl-03 (witness, with the fix): a holder whose lease expired can still commit before its next renewal fails and the kill lands, while another query holds the lock. This is inherent to TTL leases without a fencing token; the commit is still checked by table-version OCC."
+  ]
+}
