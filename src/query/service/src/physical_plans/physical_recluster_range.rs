@@ -821,6 +821,15 @@ impl TightReservationGuard {
         }
     }
 
+    fn grow_to(&mut self, actual: usize) {
+        if actual > self.reserved {
+            self.tracker
+                .live
+                .fetch_add(actual - self.reserved, Ordering::Relaxed);
+            self.reserved = actual;
+        }
+    }
+
     fn commit(mut self, actual: usize) {
         if actual > self.reserved {
             self.tracker
@@ -1419,7 +1428,7 @@ impl NodeReclusterState {
         let shared = self.clone();
         spawn_blocking(move || -> Result<()> {
             let part = FuseBlockPartInfo::from_part(&part_ptr)?;
-            let mut block = pctx.block_reader.deserialize_files(
+            let block = pctx.block_reader.deserialize_files(
                 part.nums_rows,
                 &part.data_files(),
                 data.columns_chunks()?,
@@ -1433,31 +1442,56 @@ impl NodeReclusterState {
                 rows: block.num_rows(),
                 bytes: block.memory_size(),
             });
-            for op in &shared.cluster_stats_gen.eval_operators {
-                block = op.execute(&shared.cluster_stats_gen.func_ctx, block)?;
-            }
+            let mut reservation = reservation;
             let encoder = KeyEncoder::new(shared.key_desc.clone())?;
             let mut actual = 0usize;
-            for (local_b, sub) in route_and_scatter_rows(
-                block,
-                lo,
-                hi,
-                shared.node_bucket_start,
-                &shared.split_keys,
-                &encoder,
-                &shared.salt,
-            )? {
-                let (sz, nr) = (sub.memory_size(), sub.num_rows());
-                actual = actual.saturating_add(sz);
-                let mut b = shared.buckets[local_b].lock().unwrap();
-                b.tight_bytes = b.tight_bytes.saturating_add(sz);
-                b.rows = b.rows.saturating_add(nr);
-                check_bucket_cap(
-                    local_b,
-                    bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
+            let mut push_chunk = |chunk: DataBlock| -> Result<()> {
+                for (local_b, sub) in route_and_scatter_rows(
+                    chunk,
+                    lo,
+                    hi,
+                    shared.node_bucket_start,
+                    &shared.split_keys,
+                    &encoder,
+                    &shared.salt,
+                )? {
+                    let (sz, nr) = (sub.memory_size(), sub.num_rows());
+                    actual = actual.saturating_add(sz);
+                    reservation.grow_to(actual);
+                    let mut b = shared.buckets[local_b].lock().unwrap();
+                    b.tight_bytes = b.tight_bytes.saturating_add(sz);
+                    b.rows = b.rows.saturating_add(nr);
+                    check_bucket_cap(
+                        local_b,
+                        bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
+                        shared.max_bucket_bytes,
+                    )?;
+                    b.blocks.push(sub);
+                }
+                shared.check_node_headroom(0)?;
+                check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)?;
+                Ok(())
+            };
+            if shared.cluster_stats_gen.eval_operators.is_empty() {
+                push_chunk(block)?;
+            } else {
+                eval_tight_block_chunks(
+                    block,
+                    lo,
                     shared.max_bucket_bytes,
+                    shared.max_live_bytes,
+                    |mut chunk| {
+                        for op in &shared.cluster_stats_gen.eval_operators {
+                            chunk = op.execute(&shared.cluster_stats_gen.func_ctx, chunk)?;
+                        }
+                        Ok(chunk)
+                    },
+                    |extra| {
+                        shared.check_node_headroom(extra)?;
+                        Ok(shared.total_live_bytes().saturating_add(extra))
+                    },
+                    &mut push_chunk,
                 )?;
-                b.blocks.push(sub);
             }
             reservation.commit(actual);
             shared.check_node_headroom(0)?;
@@ -1486,6 +1520,58 @@ impl NodeReclusterState {
         self.tight_tracker.notify.notify_waiters();
         self.unpack_notify.notify_waiters();
     }
+}
+
+const TIGHT_EVAL_PROBE_ROWS: usize = 256;
+const TIGHT_EVAL_MAX_CHUNK_ROWS: usize = 8192;
+const TIGHT_EVAL_TARGET_CHUNK_BYTES: usize = 48 << 20;
+
+/// Evaluate cluster-key expressions on a tight block in bounded chunks: probe
+/// the first 256 rows, reject with `RECLUSTER_RANGE_BUCKET_OVERFLOW` before
+/// evaluating the rest if the projected expansion exceeds bucket/live caps,
+/// and bound subsequent chunks to `<= 48 MiB` / `8192` rows.
+fn eval_tight_block_chunks(
+    block: DataBlock,
+    lo: usize,
+    max_bucket_bytes: usize,
+    max_live_bytes: usize,
+    mut eval_chunk: impl FnMut(DataBlock) -> Result<DataBlock>,
+    mut check_extra: impl FnMut(usize) -> Result<usize>,
+    mut on_chunk: impl FnMut(DataBlock) -> Result<()>,
+) -> Result<()> {
+    let total_rows = block.num_rows();
+    let mut offset = 0usize;
+    let mut chunk_rows = TIGHT_EVAL_PROBE_ROWS.min(total_rows);
+    while offset < total_rows {
+        let end = (offset + chunk_rows).min(total_rows);
+        let slice = block.slice(offset..end);
+        let evaluated = eval_chunk(slice).map_err(|e| {
+            if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT {
+                ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: {e}"))
+            } else {
+                e
+            }
+        })?;
+        let chunk_n = (end - offset).max(1);
+        let chunk_bytes = block_materialized_bytes(&evaluated).max(evaluated.memory_size());
+        let bpr = chunk_bytes / chunk_n;
+        let rem_rows = total_rows.saturating_sub(end);
+        if rem_rows > 0 {
+            let est_rem = bpr.saturating_mul(rem_rows);
+            let live_with_rem = check_extra(est_rem)?;
+            check_bucket_cap(lo, live_with_rem, max_live_bytes)?;
+            check_bucket_cap(
+                lo,
+                bucket_sort_footprint(chunk_bytes.saturating_add(est_rem), total_rows),
+                max_bucket_bytes,
+            )?;
+            chunk_rows = (TIGHT_EVAL_TARGET_CHUNK_BYTES / bpr.max(1))
+                .clamp(TIGHT_EVAL_PROBE_ROWS, TIGHT_EVAL_MAX_CHUNK_ROWS);
+        }
+        on_chunk(evaluated)?;
+        offset = end;
+    }
+    Ok(())
 }
 
 /// Peak auxiliary sort bytes per row: `keyed` (16 B) + `order` (8 B) +
@@ -2729,5 +2815,45 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), fut)
             .await
             .expect("dropping UnpackGuard must wake unpack waiters");
+    }
+
+    #[test]
+    fn test_eval_tight_block_chunks_rejects_expanding_expression_on_probe() {
+        let narrow = DataBlock::new_from_columns(vec![
+            Int64Type::from_data((0i64..500_000).collect::<Vec<_>>()),
+            Int64Type::from_data((0i64..500_000).collect::<Vec<_>>()),
+        ]);
+        let wide_val = "x".repeat(16 << 10);
+        let mut eval_calls = 0usize;
+        let err = eval_tight_block_chunks(
+            narrow,
+            0,
+            4 << 30,
+            4 << 30,
+            |chunk| {
+                eval_calls += 1;
+                let n = chunk.num_rows();
+                Ok(DataBlock::new_from_columns(vec![
+                    Int64Type::from_data((0i64..n as i64).collect::<Vec<_>>()),
+                    StringType::from_data(vec![wide_val.as_str(); n]),
+                ]))
+            },
+            Ok,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
+        assert_eq!(eval_calls, 1, "must abort right after 256-row probe");
+
+        let small = DataBlock::new_from_columns(vec![Int64Type::from_data(
+            (0i64..20_000).collect::<Vec<_>>(),
+        )]);
+        let mut total_out = 0usize;
+        eval_tight_block_chunks(small, 0, 64 << 20, 64 << 20, Ok, Ok, |c| {
+            total_out += c.num_rows();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(total_out, 20_000);
     }
 }
