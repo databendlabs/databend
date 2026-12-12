@@ -91,7 +91,7 @@ impl HashJoinFactory {
                 self.desc.clone(),
                 basic_state,
             )?)),
-            JoinType::Left => Ok(Box::new(OuterLeftHashJoin::create(
+            JoinType::Left | JoinType::LeftSingle => Ok(Box::new(OuterLeftHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),
@@ -112,7 +112,7 @@ impl HashJoinFactory {
                 self.desc.clone(),
                 basic_state,
             )?)),
-            JoinType::Right => Ok(Box::new(OuterRightHashJoin::create(
+            JoinType::Right | JoinType::RightSingle => Ok(Box::new(OuterRightHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),

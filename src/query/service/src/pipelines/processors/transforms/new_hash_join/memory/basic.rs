@@ -35,6 +35,7 @@ use databend_common_settings::Settings;
 use databend_common_sql::plans::JoinType;
 use ethnum::U256;
 
+use super::single_row::SingleRowProbeStream;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::FixedKeyHashJoinHashTable;
@@ -66,6 +67,8 @@ pub(crate) struct PreparedProbe<'a> {
     pub both_batch_limit: BatchRowLimit,
     pub probe_batch_limit: BatchRowLimit,
     pub full_batch_limit: BatchRowLimit,
+    /// `probe_stream` already marks every matched build row in `scan_map`.
+    pub scan_map_marked: bool,
 }
 
 pub struct BasicHashJoin {
@@ -184,6 +187,9 @@ impl BasicHashJoin {
             }
             HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
         })?;
+        let probe_stream =
+            SingleRowProbeStream::wrap(&desc, &state, probe_block.num_rows(), probe_stream);
+        let scan_map_marked = SingleRowProbeStream::marks_build_rows(&desc);
 
         Ok(PreparedProbe {
             desc,
@@ -195,6 +201,7 @@ impl BasicHashJoin {
             both_batch_limit,
             probe_batch_limit,
             full_batch_limit,
+            scan_map_marked,
         })
     }
 
@@ -220,6 +227,9 @@ impl BasicHashJoin {
             return Ok(None);
         };
 
+        // A join converted from RIGHT SINGLE marks its build rows to find a second match.
+        let scan_map = SCAN_MAP || SingleRowProbeStream::marks_build_rows(&self.desc);
+
         let mut chunk_block = DataBlock::empty();
 
         // take storage block
@@ -243,7 +253,7 @@ impl BasicHashJoin {
             if bitmap.true_count() != bitmap.len() {
                 keys_block = keys_block.filter_with_bitmap(&bitmap)?;
 
-                chunk_block = match SCAN_MAP {
+                chunk_block = match scan_map {
                     true => {
                         let null_keys = chunk_block.clone().filter_with_bitmap(&(!(&bitmap)))?;
                         DataBlock::concat(&[chunk_block.filter_with_bitmap(&bitmap)?, null_keys])?
@@ -252,7 +262,7 @@ impl BasicHashJoin {
                 };
 
                 if let Some(id_blk) = row_id_block.take() {
-                    row_id_block = Some(match SCAN_MAP {
+                    row_id_block = Some(match scan_map {
                         true => {
                             let null_ids = id_blk.clone().filter_with_bitmap(&(!(&bitmap)))?;
                             DataBlock::concat(&[id_blk.filter_with_bitmap(&bitmap)?, null_ids])?
@@ -272,10 +282,10 @@ impl BasicHashJoin {
         {
             let chunks = self.state.chunks.as_mut();
 
-            if SCAN_MAP {
-                let mut scan_map = vec![0; chunk_block.num_rows()];
+            if scan_map {
+                let mut flags = vec![0; chunk_block.num_rows()];
                 let scan_maps = self.state.scan_map.as_mut();
-                std::mem::swap(&mut scan_maps[chunk_index], &mut scan_map);
+                std::mem::swap(&mut scan_maps[chunk_index], &mut flags);
 
                 if let Some(id_blk) = row_id_block {
                     let mut ids = id_blk

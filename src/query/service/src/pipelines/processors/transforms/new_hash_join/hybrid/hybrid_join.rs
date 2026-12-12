@@ -233,6 +233,7 @@ impl Join for HybridHashJoin {
             JoinType::Inner
                 | JoinType::LeftSemi
                 | JoinType::Right
+                | JoinType::RightSingle
                 | JoinType::RightSemi
                 | JoinType::RightAnti
         )

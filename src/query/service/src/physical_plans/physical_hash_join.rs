@@ -275,15 +275,16 @@ impl IPhysicalPlan for HashJoin {
         let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
 
         // Joins without anything to hash stream all pairs on this executor.
-        if desc.single_to_inner.is_none()
-            && !desc.probes_all_pairs()
+        if !desc.probes_all_pairs()
             && matches!(
                 self.join_type,
                 JoinType::Inner
                     | JoinType::Left
+                    | JoinType::LeftSingle
                     | JoinType::LeftSemi
                     | JoinType::LeftAnti
                     | JoinType::Right
+                    | JoinType::RightSingle
                     | JoinType::RightSemi
                     | JoinType::RightAnti
             )
