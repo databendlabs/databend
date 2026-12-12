@@ -1,0 +1,84 @@
+# A catalog dropped and created again under the same name must use the storage
+# options of the new catalog, not the ones kept by tables the dropped catalog cached.
+
+statement ok
+DROP CATALOG IF EXISTS ctl_recreate;
+
+statement ok
+CREATE CATALOG ctl_recreate
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+statement ok
+use catalog ctl_recreate;
+
+statement ok
+use test;
+
+statement ok
+drop table if exists t_catalog_recreate;
+
+statement ok
+create table t_catalog_recreate(id int) engine=ICEBERG;
+
+statement ok
+insert into t_catalog_recreate values (1);
+
+# Loads the table into the cache of the first catalog.
+query I
+select * from t_catalog_recreate;
+----
+1
+
+statement ok
+use catalog default;
+
+statement ok
+DROP CATALOG ctl_recreate;
+
+# Nothing listens on the new endpoint, so the read below can only succeed with the endpoint
+# of the dropped catalog.
+statement ok
+CREATE CATALOG ctl_recreate
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:19999'
+);
+
+statement error 127\.0\.0\.1:19999
+select * from ctl_recreate.test.t_catalog_recreate;
+
+statement ok
+DROP CATALOG ctl_recreate;
+
+statement ok
+CREATE CATALOG ctl_recreate
+TYPE=ICEBERG
+CONNECTION=(
+    TYPE='rest'
+    ADDRESS='http://127.0.0.1:8181'
+    WAREHOUSE='s3://iceberg-tpch/'
+    "s3.region"='us-east-1'
+    "s3.endpoint"='http://127.0.0.1:9002'
+);
+
+query I
+select * from ctl_recreate.test.t_catalog_recreate;
+----
+1
+
+statement ok
+drop table ctl_recreate.test.t_catalog_recreate;
+
+statement ok
+DROP CATALOG ctl_recreate;

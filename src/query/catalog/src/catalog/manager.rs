@@ -162,13 +162,7 @@ impl CatalogManager {
             return self.get_default_catalog(session_state);
         }
 
-        let tid = std::thread::current().id();
-        let key = format!(
-            "{:?}_{}_{:?}",
-            info.catalog_name(),
-            info.meta.created_on.timestamp(),
-            tid
-        );
+        let key = catalog_cache_key(&info, std::thread::current().id());
 
         {
             let r = self.catalog_caches.read();
@@ -303,5 +297,53 @@ impl CatalogManager {
         }
 
         Ok(catalogs)
+    }
+}
+
+/// Built catalogs are cached per thread, by the catalog's name, id and creation time. The id is
+/// new each time a catalog is created, so a catalog dropped and created again under the same name
+/// is not served the one built for the dropped catalog, nor its id.
+fn catalog_cache_key(info: &CatalogInfo, tid: std::thread::ThreadId) -> String {
+    format!(
+        "{:?}_{}_{}_{:?}",
+        info.catalog_name(),
+        info.id.catalog_id,
+        info.meta.created_on.timestamp(),
+        tid
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
+
+    use super::*;
+
+    fn catalog_info(catalog_id: u64) -> CatalogInfo {
+        CatalogInfo::new(
+            CatalogNameIdent::new(Tenant::new_literal("test"), "ctl"),
+            CatalogId::new(catalog_id),
+            CatalogMeta {
+                catalog_option: CatalogOption::Hive(HiveCatalogOption {
+                    address: "127.0.0.1:9083".to_string(),
+                    storage_params: None,
+                }),
+                created_on: DateTime::from_timestamp(1_000, 0).unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn test_catalog_cache_key_differs_by_catalog_id() {
+        let tid = std::thread::current().id();
+        assert_eq!(
+            catalog_cache_key(&catalog_info(1), tid),
+            catalog_cache_key(&catalog_info(1), tid)
+        );
+        assert_ne!(
+            catalog_cache_key(&catalog_info(1), tid),
+            catalog_cache_key(&catalog_info(2), tid)
+        );
     }
 }

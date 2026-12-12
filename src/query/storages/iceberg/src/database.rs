@@ -100,8 +100,7 @@ impl Database for IcebergDatabase {
 
     #[async_backtrace::framed]
     async fn get_table(&self, table_name: &str) -> Result<Arc<dyn Table>> {
-        let cache_key =
-            cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
+        let cache_key = cache::table_cache_key(&self.ctl.info(), self.name(), table_name);
         let reader =
             super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog(), self.ctl.info());
         reader.read(&cache_key).await.map(|v| v.table())
@@ -116,8 +115,7 @@ impl Database for IcebergDatabase {
 
     #[async_backtrace::framed]
     async fn refresh_table(&self, table_name: &str) -> Result<()> {
-        let cache_key =
-            cache::table_cache_key(self.ctl.info().catalog_name(), self.name(), table_name);
+        let cache_key = cache::table_cache_key(&self.ctl.info(), self.name(), table_name);
         let reader =
             super::cache::iceberg_table_cache_reader(self.ctl.iceberg_catalog(), self.ctl.info());
         reader.refresh(&cache_key).await?;
@@ -296,11 +294,7 @@ impl Database for IcebergDatabase {
                 Err(err)
             }
         } else {
-            let cache_key = cache::table_cache_key(
-                self.ctl.info().catalog_name(),
-                self.name(),
-                &req.table_name,
-            );
+            let cache_key = cache::table_cache_key(&self.ctl.info(), self.name(), &req.table_name);
             let reader = super::cache::iceberg_table_cache_reader(
                 self.ctl.iceberg_catalog(),
                 self.ctl.info(),
