@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_schema::Field;
+use chrono::Duration;
 use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnMatchMode;
 use databend_common_ast::ast::CopySchemaEvolutionOptions;
@@ -56,10 +57,12 @@ use databend_common_storage::StageFileInfo;
 use databend_common_storage::init_stage_operator;
 use databend_common_storage::parquet::infer_schema_with_extension;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_parquet::read_metas_in_parallel_for_copy;
 use databend_query_storage_stage_support::StageTable;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
+use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use itertools::Itertools;
 use log::debug;
 use log::info;
@@ -872,13 +875,18 @@ impl CopyIntoTableInterpreter {
                 .into();
             }
 
-            let copied_files_meta_req = PipelineBuilder::build_upsert_copied_files_to_meta_req(
-                ctx.clone(),
-                to_table.as_ref(),
-                &files_to_copy,
-                &plan.stage_table_info.copy_into_table_options,
-                path_prefix,
-            )?;
+            // Only FUSE tables keep load history; the binder requires FORCE for the others.
+            let copied_files_meta_req = if is_fuse_backed_engine(to_table.engine()) {
+                PipelineBuilder::build_upsert_copied_files_to_meta_req(
+                    ctx.clone(),
+                    to_table.as_ref(),
+                    &files_to_copy,
+                    &plan.stage_table_info.copy_into_table_options,
+                    path_prefix,
+                )?
+            } else {
+                None
+            };
 
             to_table.commit_insertion(
                 ctx.clone(),
@@ -988,18 +996,34 @@ impl Interpreter for CopyIntoTableInterpreter {
 
             to_table.check_mutable()?;
 
+            // INSERT routes the rows of a fixed-bucket primary-key Paimon table so that each
+            // bucket is written by one lane; COPY appends without that route, and the commit
+            // would reject the buckets written by several lanes after writing data files.
+            if let Ok(paimon) = PaimonTable::try_from_table(to_table.as_ref())
+                && paimon.is_fixed_bucket_primary_key()
+            {
+                return Err(ErrorCode::TableEngineNotSupported(format!(
+                    "COPY INTO is not supported for the Paimon primary-key table {}.{} with fixed buckets, use INSERT INTO ... SELECT instead",
+                    plan.database_name, plan.table_name
+                )));
+            }
+
             if self.plan.no_file_to_copy {
                 self.ctx.attach_query_lineage(None);
                 info!("no file to copy");
                 return self.on_no_files_to_copy().await;
             }
 
-            let snapshot = FuseTable::try_from_table(to_table.as_ref())?
-                .read_table_snapshot()
-                .await?;
-            let table_meta_timestamps = self
-                .ctx
-                .get_table_meta_timestamps(to_table.as_ref(), snapshot)?;
+            let table_meta_timestamps = if is_fuse_backed_engine(to_table.engine()) {
+                let snapshot = FuseTable::try_from_table(to_table.as_ref())?
+                    .read_table_snapshot()
+                    .await?;
+                self.ctx
+                    .get_table_meta_timestamps(to_table.as_ref(), snapshot)?
+            } else {
+                // Other engines (e.g. Iceberg) ignore the timestamps, as in INSERT.
+                TableMetaTimestamps::new(None, Duration::hours(1))
+            };
 
             let (physical_plan, update_stream_meta, new_schema) = self
                 .build_physical_plan(

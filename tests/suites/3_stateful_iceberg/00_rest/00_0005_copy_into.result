@@ -1,0 +1,41 @@
+>>>> COPY INTO iceberg_copy_into.t FROM 'fs:///tmp/iceberg_copy_into/csv/' FILE_FORMAT = (TYPE = CSV)
+Error: APIError: QueryFailed: [1006]COPY INTO table iceberg_copy_into.t with engine iceberg requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
+<<<<
+>>>> COPY INTO iceberg_copy_into.t FROM 'fs:///tmp/iceberg_copy_into/csv/' FILE_FORMAT = (TYPE = CSV) PURGE = TRUE
+Error: APIError: QueryFailed: [1006]COPY INTO table iceberg_copy_into.t with engine iceberg requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
+<<<<
+f1.csv	2	0	NULL	NULL
+f2.csv	1	0	NULL	NULL
+new snapshots: 1
+1	a
+2	b
+3	c
+f1.csv	2	0	NULL	NULL
+f2.csv	1	0	NULL	NULL
+1	a
+2	b
+3	c
+11	A
+12	B
+13	C
+f3.csv	2	1	Invalid value 'x' for column 0 (a Int64 NULL): invalid text for number	2
+4	d
+5	f
+>>>> COPY INTO iceberg_copy_into.t FROM 'fs:///tmp/iceberg_copy_into/abort/' FILE_FORMAT = (TYPE = CSV) FORCE = TRUE
+Error: APIError: QueryFailed: [1046]Invalid value 'x' for column 0 (a Int64 NULL): invalid text for number
+at file 'f6.csv', line 100000
+<<<<
+new snapshots after a failed COPY: 0
+8
+f4.csv	1	0	NULL	NULL
+files left after purge: 0
+9
+a	1
+b	2
+c	3
+d	4
+f	5
+g	6
+A	11
+B	12
+C	13
