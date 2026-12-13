@@ -270,6 +270,10 @@ pub struct ReclusterFinalCarry {
     // Next scan-range start in the latest snapshot. A successful task resets this to the current
     // range start so the next round can continue reclustering replacement segments.
     pub(crate) scan_cursor: usize,
+    // Scan-range start where distributed range planning already confirmed no
+    // range-sized wave exists; avoids rescanning the same clean/tail chunk on
+    // subsequent fallback rounds until `scan_cursor` advances.
+    pub(crate) range_exhausted_cursor: Option<usize>,
     // Cached candidates must match this cluster key.
     pub(crate) cluster_key_id: u32,
     // Reuse block-meta decode workers across rounds of one FINAL statement.
@@ -296,6 +300,17 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = vector_full_pass;
     }
 
+    /// Current segment scan cursor in the snapshot for progress reporting.
+    pub fn scan_cursor(&self) -> usize {
+        self.scan_cursor
+    }
+
+    /// Mark the current scan cursor as exhausted for distributed range planning
+    /// so the next round falls back to spill-capable linear recluster.
+    pub fn mark_range_exhausted(&mut self) {
+        self.range_exhausted_cursor = Some(self.scan_cursor);
+    }
+
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
     pub(crate) fn decode_runtime(&mut self, workers: usize) -> Result<Arc<Runtime>> {
         if self.decode_runtime.is_none() {
@@ -320,10 +335,10 @@ pub struct ReclusterMutator {
     // Batch placement shares input-byte and task-count limits per executor.
     pub(crate) task_budget: Option<ReclusterTaskBudget>,
     pub(crate) properties: ReclusterProperties,
-    strategy: Arc<dyn ReclusterStrategy>,
-    virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    pub(super) strategy: Arc<dyn ReclusterStrategy>,
+    pub(super) virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Completes the summaries of the removed segments from their blocks.
-    column_defaults: Arc<ColumnDefaults>,
+    pub(super) column_defaults: Arc<ColumnDefaults>,
 }
 
 /// Caps the selected block bytes of one recluster task.
@@ -331,7 +346,7 @@ pub struct ReclusterMutator {
 /// Takes the tighter of the node-global (`GLOBAL_MEM_STAT`) and query-local
 /// remaining-memory views; logs when pressure shrinks the task below the
 /// nominal `recluster_block_size`.
-fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
+pub(super) fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
     let settings = ctx.get_settings();
     let recluster_block_size = settings.get_recluster_block_size()? as usize;
     let max_memory_usage = settings.get_max_memory_usage()? as usize;
@@ -340,8 +355,8 @@ fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
         return Ok(recluster_block_size);
     }
     let global_memory_usage = GLOBAL_MEM_STAT.get_memory_usage();
-    let query_memory_usage = ctx.get_nodes_memory_usage();
-    // The tighter view wins: the larger of the two usages.
+    let query_memory_usage = ctx.get_max_node_memory_usage();
+    // The tighter view wins: the larger of the two per-node usages.
     let memory_usage = global_memory_usage.max(query_memory_usage);
     let memory_budget = max_memory_usage.saturating_sub(memory_usage) * 30 / 100;
     if memory_budget == 0 {
@@ -631,7 +646,7 @@ impl ReclusterMutator {
         Ok(candidate_window)
     }
 
-    fn bin_blocks_into_groups(
+    pub(super) fn bin_blocks_into_groups(
         &self,
         blocks: &[&ReclusterBlock],
     ) -> BTreeMap<(ReclusterGroup, Vec<Scalar>), Vec<usize>> {
@@ -1518,7 +1533,7 @@ impl ReclusterMutator {
     }
 
     #[async_backtrace::framed]
-    async fn gather_blocks(
+    pub(super) async fn gather_blocks(
         &self,
         compact_segments: Vec<(usize, Location, Arc<CompactSegmentInfo>)>,
         decode_runtime: Arc<Runtime>,
@@ -1586,7 +1601,7 @@ impl ReclusterMutator {
     }
 
     #[async_backtrace::framed]
-    async fn gather_retained_blocks(
+    pub(super) async fn gather_retained_blocks(
         &self,
         retained: Vec<(usize, Arc<SegmentInfo>, Vec<usize>)>,
     ) -> Result<Vec<RetainedBlockMeta>> {

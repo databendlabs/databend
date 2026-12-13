@@ -1,0 +1,274 @@
+statement ok
+DROP DATABASE IF EXISTS test_refresh_index_limit;
+
+statement ok
+CREATE DATABASE test_refresh_index_limit;
+
+statement ok
+USE test_refresh_index_limit;
+
+statement ok
+SET enable_compact_after_write = 0;
+
+statement ok
+CREATE TABLE t (
+    id INT,
+    body STRING,
+    vec VECTOR(3),
+    geom GEOMETRY
+);
+
+# Insert 4 separate blocks.
+statement ok
+INSERT INTO t VALUES (1, 'alpha databend storage', [1, 0, 0], to_geometry('POINT(0 0)'));
+
+statement ok
+INSERT INTO t VALUES (2, 'beta distributed refresh', [0, 1, 0], to_geometry('POINT(1 1)'));
+
+statement ok
+INSERT INTO t VALUES (3, 'gamma inverted index', [0, 0, 1], to_geometry('POINT(2 2)'));
+
+statement ok
+INSERT INTO t VALUES (4, 'delta parallel plan', [1, 1, 0], to_geometry('POINT(3 3)'));
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_idx ON t(body);
+
+statement ok
+CREATE ASYNC NGRAM INDEX ngram_idx ON t(body);
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_idx ON t(vec) distance='l2';
+
+statement ok
+CREATE ASYNC SPATIAL INDEX geo_idx ON t(geom);
+
+# Validation still runs even when LIMIT is 0.
+statement error 1602
+REFRESH INVERTED INDEX no_such_idx ON t LIMIT 0;
+
+statement error 1602
+REFRESH INVERTED INDEX geo_idx ON t LIMIT 0;
+
+# LIMIT 0 refreshes 0 blocks and publishes no snapshot.
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 0;
+----
+0
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_refresh_index_limit', 't');
+----
+4
+
+# Incremental INVERTED index refresh with LIMIT: 1 + 2 + 1 = 4, then 0.
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 1;
+----
+1
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 2;
+----
+2
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 10;
+----
+1
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t;
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE match(body, 'distributed');
+----
+1
+
+# Incremental NGRAM index refresh with LIMIT.
+query I
+REFRESH NGRAM INDEX ngram_idx ON t LIMIT 2;
+----
+2
+
+query I
+REFRESH NGRAM INDEX ngram_idx ON t LIMIT 5;
+----
+2
+
+query I
+REFRESH NGRAM INDEX ngram_idx ON t;
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE body LIKE '%parallel%';
+----
+1
+
+# Incremental VECTOR index refresh with LIMIT.
+query I
+REFRESH VECTOR INDEX vec_idx ON t LIMIT 2;
+----
+2
+
+query I
+REFRESH VECTOR INDEX vec_idx ON t;
+----
+2
+
+query I
+REFRESH VECTOR INDEX vec_idx ON t;
+----
+0
+
+query I
+SELECT id FROM t ORDER BY l2_distance(vec, [0, 1, 0]::VECTOR(3)) LIMIT 1;
+----
+2
+
+# Incremental SPATIAL index refresh with LIMIT.
+query I
+REFRESH SPATIAL INDEX geo_idx ON t LIMIT 3;
+----
+3
+
+query I
+REFRESH SPATIAL INDEX geo_idx ON t;
+----
+1
+
+query I
+REFRESH SPATIAL INDEX geo_idx ON t;
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE ST_INTERSECTS(geom, to_geometry('POINT(2 2)'));
+----
+1
+
+# Snapshot-level inverted/vector index sizes match block sums and all blocks have spatial indexes.
+query I
+SELECT count_if(spatial_index_size > 0) FROM fuse_block('test_refresh_index_limit', 't');
+----
+4
+
+query BB
+SELECT s.inv = b.inv, s.vec = b.vec
+FROM (
+    SELECT coalesce(inverted_index_size, 0) AS inv, coalesce(vector_index_size, 0) AS vec
+    FROM fuse_snapshot('test_refresh_index_limit', 't')
+    LIMIT 1
+) s
+CROSS JOIN (
+    SELECT sum(coalesce(inverted_index_size, 0)) AS inv, sum(coalesce(vector_index_size, 0)) AS vec
+    FROM fuse_block('test_refresh_index_limit', 't')
+) b;
+----
+1 1
+
+# Multiple NGRAM indexes: replacing one keeps the other queryable without stale bloom offsets.
+statement ok
+CREATE TABLE t_ngram (id INT, a STRING, b STRING);
+
+statement ok
+INSERT INTO t_ngram VALUES (1, 'alpha_needle_x', 'first_tag_1');
+
+statement ok
+INSERT INTO t_ngram VALUES (2, 'beta_other_y', 'second_tag_2');
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_a ON t_ngram(a) gram_size = 3 bloom_size = 1024;
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_b ON t_ngram(b) gram_size = 3 bloom_size = 1024;
+
+query I
+REFRESH NGRAM INDEX ng_a ON t_ngram;
+----
+2
+
+query I
+REFRESH NGRAM INDEX ng_b ON t_ngram;
+----
+2
+
+statement ok
+DROP NGRAM INDEX ng_a ON t_ngram;
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_a ON t_ngram(a) gram_size = 4 bloom_size = 1024;
+
+query I
+REFRESH NGRAM INDEX ng_a ON t_ngram;
+----
+2
+
+query I
+SELECT count(*) FROM t_ngram WHERE a LIKE '%needle%';
+----
+1
+
+query I
+SELECT count(*) FROM t_ngram WHERE b LIKE '%second%';
+----
+1
+
+# Post-DML refresh after DELETE / UPDATE / INSERT and index replacement.
+statement ok
+DELETE FROM t WHERE id = 1;
+
+statement ok
+UPDATE t SET body = 'updated searchable phrase' WHERE id = 2;
+
+statement ok
+INSERT INTO t VALUES (5, 'new appended document', [0, 0, 0], to_geometry('POINT(5 5)'));
+
+statement ok
+DROP INVERTED INDEX inv_idx ON t;
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_idx ON t(body);
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 2;
+----
+2
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t;
+----
+2
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t;
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE match(body, 'updated appended');
+----
+2
+
+query B
+SELECT s.inv = b.inv
+FROM (
+    SELECT coalesce(inverted_index_size, 0) AS inv
+    FROM fuse_snapshot('test_refresh_index_limit', 't')
+    LIMIT 1
+) s
+CROSS JOIN (
+    SELECT sum(coalesce(inverted_index_size, 0)) AS inv
+    FROM fuse_block('test_refresh_index_limit', 't')
+) b;
+----
+1
+
+statement ok
+USE default;
+
+statement ok
+DROP DATABASE test_refresh_index_limit;

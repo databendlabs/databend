@@ -394,6 +394,18 @@ impl InvertedIndexWriter {
         sink.close()?;
         Ok(sizes)
     }
+
+    /// Finalizes the Tantivy segment and serializes the inline bundle into memory
+    /// so an async pipeline stage can upload it without blocking a CPU worker thread.
+    pub fn finalize_to_bytes(self) -> Result<(Vec<u8>, BundleSizes)> {
+        let index = self.index_writer.finalize()?;
+        let external_files = self.directory.external_files();
+        let builder =
+            InvertedIndexBundleBuilder::try_create(self.directory, index, external_files)?;
+        let mut data = Vec::new();
+        let sizes = builder.write_to(&mut data)?;
+        Ok((data, sizes))
+    }
 }
 
 // Create tokenizers for English, Chinese, and Japanese.

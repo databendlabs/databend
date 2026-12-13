@@ -113,7 +113,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 max: None,
                             }))
                         }),
-                        eval: scalar_evaluator(|args, _| {
+                        eval: scalar_evaluator(|args, ctx| {
                             let len = args.iter().find_map(|arg| match arg {
                                 Value::Column(col) => Some(col.len()),
                                 _ => None,
@@ -124,11 +124,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 .collect::<Vec<_>>();
 
                             let size = len.unwrap_or(1);
+                            let active_rows = string_active_rows(len, ctx);
+                            let inactive = |idx: usize| {
+                                active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx))
+                            };
                             let mut builder = StringColumnBuilder::with_capacity(size);
 
                             match &args[0] {
                                 Value::Scalar(sep) => {
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (arg_index, arg) in args.iter().skip(1).enumerate() {
                                             if arg_index != 0 {
                                                 builder.put_str(sep);
@@ -140,6 +148,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 }
                                 Value::Column(c) => {
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (arg_index, arg) in args.iter().skip(1).enumerate() {
                                             if arg_index != 0 {
                                                 builder.put_str(unsafe { c.index_unchecked(idx) });
@@ -179,7 +191,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     },
                     eval: FunctionEval::Scalar {
                         calc_domain: Box::new(FunctionDomain::Full),
-                        eval: scalar_evaluator(|args, _| {
+                        eval: scalar_evaluator(|args, ctx| {
                             type T = NullableType<StringType>;
                             let len = args.iter().find_map(|arg| match arg {
                                 Value::Column(col) => Some(col.len()),
@@ -187,6 +199,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                             });
 
                             let size = len.unwrap_or(1);
+                            let active_rows = string_active_rows(len, ctx);
+                            let inactive = |idx: usize| {
+                                active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx))
+                            };
                             let new_args = args
                                 .iter()
                                 .map(|arg| arg.try_downcast::<T>().unwrap())
@@ -202,6 +218,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     nullable_builder.validity.extend_constant(size, true);
 
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (i, s) in new_args
                                             .iter()
                                             .skip(1)
@@ -221,6 +241,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     let validity = &mut nullable_builder.validity;
 
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            validity.push(false);
+                                            continue;
+                                        }
                                         unsafe {
                                             match new_args[0].index_unchecked(idx) {
                                                 Some(sep) => {
@@ -700,7 +725,14 @@ fn inner_regexp_extract(
     }
 }
 
-fn concat_fn(args: &[Value<AnyType>], _: &mut EvalContext) -> Value<AnyType> {
+// Rows of a column call that the caller reads, `None` if it reads all of them.
+// Rows outside it (e.g. rows of a `CASE` branch that select another branch)
+// get an empty string, so a wide argument is not copied into every row.
+fn string_active_rows(len: Option<usize>, ctx: &EvalContext) -> Option<Bitmap> {
+    len.and_then(|_| PartialEvalPolicy::SkipInactiveRows.active_rows(ctx))
+}
+
+fn concat_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
     let len = args.iter().find_map(|arg| match arg {
         Value::Column(col) => Some(col.len()),
         _ => None,
@@ -711,8 +743,13 @@ fn concat_fn(args: &[Value<AnyType>], _: &mut EvalContext) -> Value<AnyType> {
         .collect::<Vec<_>>();
 
     let size = len.unwrap_or(1);
+    let active_rows = string_active_rows(len, ctx);
     let mut builder = StringColumnBuilder::with_capacity(size);
     for idx in 0..size {
+        if active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx)) {
+            builder.commit_row();
+            continue;
+        }
         for arg in &args {
             builder.put_str(unsafe { arg.index_unchecked(idx) });
         }

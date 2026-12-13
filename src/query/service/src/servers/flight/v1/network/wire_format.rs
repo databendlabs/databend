@@ -22,6 +22,7 @@
 //!
 //! Items for one node may be packed into a batch frame, see [`merge_flight_data_batch`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -218,6 +219,35 @@ pub(crate) fn serialize_block_for_thread(
         .collect())
 }
 
+/// Internal whole-body compression codec for hash-shuffle Flight items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyCompression {
+    Lz4,
+    Zstd,
+    /// Fast C `zstd` negative level (e.g. `-5` or `-10`) using a thread-local
+    /// `ZSTD_CCtx` + scratch buffer and standard `ZSTD_BODY_MARKER` framing
+    /// (backward-compatible with all receivers).
+    FastZstd(i32),
+}
+
+impl From<FlightCompression> for BodyCompression {
+    fn from(value: FlightCompression) -> Self {
+        match value {
+            FlightCompression::Lz4 => Self::Lz4,
+            FlightCompression::Zstd => Self::Zstd,
+        }
+    }
+}
+
+pub(crate) const FLIGHT_FAST_ZSTD_LEVEL: i32 = -5;
+
+thread_local! {
+    static FLIGHT_ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static FLIGHT_ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
 /// Encode `block` for thread `tid` of a remote node, in the same format as
 /// [`serialize_block_for_thread`], with `arrow_schema` built once by the caller.
 ///
@@ -229,7 +259,7 @@ pub(crate) fn encode_block_for_thread(
     block: DataBlock,
     arrow_schema: &Arc<ArrowSchema>,
     ipc_options: &IpcWriteOptions,
-    compression: Option<FlightCompression>,
+    compression: Option<BodyCompression>,
 ) -> Result<FlightData> {
     let mut app_metadata = Vec::with_capacity(16);
     app_metadata.extend_from_slice(&(tid as u16).to_le_bytes());
@@ -266,17 +296,28 @@ pub(crate) fn encode_block_for_thread(
 }
 
 /// Compress a whole IPC body. Returns the compressed body and its marker.
-fn compress_body(compression: FlightCompression, body: &[u8]) -> Result<(Vec<u8>, u8)> {
+fn compress_body(compression: BodyCompression, body: &[u8]) -> Result<(Vec<u8>, u8)> {
     match compression {
-        FlightCompression::Lz4 => Ok((
+        BodyCompression::Lz4 => Ok((
             lz4_flex::block::compress_prepend_size(body),
             LZ4_BODY_MARKER,
         )),
-        FlightCompression::Zstd => {
+        BodyCompression::Zstd | BodyCompression::FastZstd(_) => {
+            let level = match compression {
+                BodyCompression::FastZstd(l) => l,
+                _ => zstd::DEFAULT_COMPRESSION_LEVEL,
+            };
             let size = u32::try_from(body.len()).map_err(|_| {
                 ErrorCode::Internal(format!("IPC body of {} bytes is too large", body.len()))
             })?;
-            let compressed = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+            let compressed = FLIGHT_ZSTD_COMPRESSOR.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let c = match guard.as_mut() {
+                    Some((lvl, c)) if *lvl == level => c,
+                    _ => &mut guard.insert((level, zstd::bulk::Compressor::new(level)?)).1,
+                };
+                c.compress(body)
+            })?;
             let mut data = Vec::with_capacity(4 + compressed.len());
             data.extend_from_slice(&size.to_le_bytes());
             data.extend_from_slice(&compressed);
@@ -489,9 +530,22 @@ fn decode_compressed_body(
             let Some((size, frame)) = data.split_first_chunk::<4>() else {
                 return Err(ErrorCode::BadBytes("truncated ZSTD arrow batch"));
             };
-            zstd::bulk::decompress(frame, u32::from_le_bytes(*size) as usize).map_err(|e| {
-                ErrorCode::BadBytes(format!("failed to decompress arrow batch: {}", e))
-            })?
+            let target_len = u32::from_le_bytes(*size) as usize;
+            FLIGHT_ZSTD_DECOMPRESSOR
+                .with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    let decompressor = match guard.as_mut() {
+                        Some(d) => d,
+                        None => {
+                            let d = zstd::bulk::Decompressor::new()?;
+                            guard.insert(d)
+                        }
+                    };
+                    decompressor.decompress(frame, target_len)
+                })
+                .map_err(|e| {
+                    ErrorCode::BadBytes(format!("failed to decompress arrow batch: {}", e))
+                })?
         }
     };
 
@@ -589,5 +643,33 @@ mod tests {
         for item in split_batch_flight_data(batch) {
             assert!(!frame_range.contains(&item.data_body.as_ptr()));
         }
+    }
+
+    #[test]
+    fn test_encode_decode_fast_zstd_roundtrip() {
+        use databend_common_expression::DataField;
+        use databend_common_expression::DataSchemaRefExt;
+        use databend_common_expression::FromData;
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::Int64Type;
+        use databend_common_expression::types::NumberDataType;
+
+        let schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int64),
+        )]);
+        let arrow = Arc::new(ArrowSchema::from(schema.as_ref()));
+        let block = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![1i64, 2, 3, 4])]);
+        let fd = encode_block_for_thread(
+            5,
+            block,
+            &arrow,
+            &IpcWriteOptions::default(),
+            Some(BodyCompression::FastZstd(FLIGHT_FAST_ZSTD_LEVEL)),
+        )
+        .unwrap();
+        assert_eq!(extract_tid(&fd), 5);
+        let decoded = deserialize_flight_data(strip_tid(fd), &schema, &arrow).unwrap();
+        assert_eq!(decoded.num_rows(), 4);
     }
 }

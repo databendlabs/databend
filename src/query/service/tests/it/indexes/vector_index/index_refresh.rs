@@ -135,6 +135,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         table: fixture.default_table_name(),
         index_name: index_name1.clone(),
         segment_locs: None,
+        limit: None,
     };
 
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
@@ -155,6 +156,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         table: fixture.default_table_name(),
         index_name: index_name2.clone(),
         segment_locs: None,
+        limit: None,
     };
 
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
@@ -196,6 +198,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         table: fixture.default_table_name(),
         index_name: index_name1.clone(),
         segment_locs: None,
+        limit: None,
     };
 
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan3)?;
