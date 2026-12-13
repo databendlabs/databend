@@ -24,6 +24,7 @@ use ethnum::i256;
 use super::quote::QuotedString;
 use crate::Span;
 use crate::ast::quote::QuotedIdent;
+use crate::parser::token::is_ident_token;
 
 // Identifier of table name or column name.
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -41,6 +42,11 @@ pub enum IdentifierType {
     None,
     Hole,
     Variable,
+    /// Bound as an unquoted name, but not necessarily a single SQL token.
+    /// Map keys never fold, even when unquoted names are case insensitive.
+    VariableValue {
+        folds: bool,
+    },
 }
 
 impl Identifier {
@@ -54,6 +60,23 @@ impl Identifier {
 
     pub fn is_variable(&self) -> bool {
         self.ident_type == IdentifierType::Variable
+    }
+
+    /// SQL spelling of a variable value, shared by scripts and the planner.
+    /// Fold before quoting, since adding quotes can change case resolution.
+    pub fn variable_value_as_written(span: Span, name: &str, folds: bool) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        if is_ident_token(name) {
+            return Some(Self::from_name(span, name));
+        }
+        let name = if folds {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        };
+        Some(Self::from_name_with_quoted(span, name, Some('`')))
     }
 
     pub fn from_name(span: Span, name: impl Into<String>) -> Self {

@@ -14,8 +14,12 @@
 
 mod indent_format;
 mod pretty_format;
+mod to_sql;
 
 use std::fmt::Display;
+
+pub use to_sql::to_sql;
+pub use to_sql::to_sql_alternate;
 
 #[derive(Clone)]
 pub struct FormatTreeNode<T: Display + Clone = String> {

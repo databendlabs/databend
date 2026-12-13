@@ -250,7 +250,6 @@ impl Display for SetWorkloadGroupQuotasStmt {
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct UnsetWorkloadGroupQuotasStmt {
     pub name: Identifier,
-    #[drive(skip)]
     pub quotas: Vec<Identifier>,
 }
 
