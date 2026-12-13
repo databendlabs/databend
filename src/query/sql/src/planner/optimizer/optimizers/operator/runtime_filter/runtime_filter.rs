@@ -16,8 +16,12 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use crate::MetadataRef;
+use crate::binder::JoinPredicate;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::RelExpr;
+use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::RuleFactory;
 use crate::optimizer::optimizers::rule::RuleID;
@@ -27,9 +31,11 @@ use crate::plans::Filter;
 use crate::plans::JoinRuntimeFilter;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
+use crate::plans::RuntimeFilterOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScanRuntimeFilter;
 use crate::plans::as_runtime_filter_predicate;
+use crate::plans::range_runtime_filter_common_type;
 use crate::plans::runtime_filter_predicate;
 
 /// Filter push-down rules that move runtime filter predicates towards scans.
@@ -79,8 +85,9 @@ impl RuntimeFilterOptimizer {
                 rules.push(rule);
             }
         }
+        let metadata = self.opt_ctx.get_metadata();
         RuntimeFilterPlanner {
-            opt_ctx: &self.opt_ctx,
+            metadata: &metadata,
             rules,
         }
         .optimize_expr(s_expr)
@@ -88,7 +95,7 @@ impl RuntimeFilterOptimizer {
 }
 
 struct RuntimeFilterPlanner<'a> {
-    opt_ctx: &'a OptimizerContext,
+    metadata: &'a MetadataRef,
     rules: Vec<RulePtr>,
 }
 
@@ -123,17 +130,56 @@ impl RuntimeFilterPlanner<'_> {
             if probe_key.used_columns().len() != 1 || probe_key.depends_on_other_rows() {
                 continue;
             }
-            let id = self
-                .opt_ctx
-                .get_metadata()
-                .write()
-                .next_join_runtime_filter_key();
+            let id = self.metadata.write().next_join_runtime_filter_key();
             join.runtime_filters.push(JoinRuntimeFilter {
                 id,
+                op: RuntimeFilterOp::Eq,
                 probe_key: probe_key.clone(),
                 build_key: build_key.clone(),
             });
             predicates.push(runtime_filter_predicate(id, probe_key.clone())?);
+        }
+
+        if supported_range_join_type(&join.join_type) && !join.non_equi_conditions.is_empty() {
+            let rel_expr = RelExpr::with_s_expr(&s_expr);
+            let probe_prop = rel_expr.derive_relational_prop_child(0)?;
+            let build_prop = rel_expr.derive_relational_prop_child(1)?;
+            for condition in join.non_equi_conditions.iter() {
+                let Some((op, probe_key, build_key)) =
+                    extract_range_condition(condition, &probe_prop, &build_prop)
+                else {
+                    continue;
+                };
+                // The bound is evaluated once per build row, separately from the join
+                // predicate, so both operands must be deterministic.
+                if probe_key.used_columns().len() != 1
+                    || probe_key.depends_on_other_rows()
+                    || !probe_key.is_deterministic()
+                    || build_key.used_columns().is_empty()
+                    || build_key.depends_on_other_rows()
+                    || !build_key.is_deterministic()
+                    || build_key.has_subquery()
+                {
+                    continue;
+                }
+                if range_runtime_filter_common_type(
+                    op,
+                    probe_key.data_type().as_ref(),
+                    build_key.data_type().as_ref(),
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                let id = self.metadata.write().next_join_runtime_filter_key();
+                join.runtime_filters.push(JoinRuntimeFilter {
+                    id,
+                    op,
+                    probe_key: probe_key.clone(),
+                    build_key: build_key.clone(),
+                });
+                predicates.push(runtime_filter_predicate(id, probe_key.clone())?);
+            }
         }
         if predicates.is_empty() {
             return Ok(s_expr);
@@ -243,6 +289,39 @@ fn supported_join_type(join_type: &JoinType) -> bool {
     )
 }
 
+fn supported_range_join_type(join_type: &JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::LeftSemi
+            | JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+    )
+}
+
+fn extract_range_condition<'a>(
+    expr: &'a ScalarExpr,
+    probe_prop: &RelationalProperty,
+    build_prop: &RelationalProperty,
+) -> Option<(RuntimeFilterOp, &'a ScalarExpr, &'a ScalarExpr)> {
+    let ScalarExpr::FunctionCall(func) = expr else {
+        return None;
+    };
+    let op = RuntimeFilterOp::from_range_func_name(&func.func_name)?;
+    let [lhs, rhs] = func.arguments.as_slice() else {
+        return None;
+    };
+    match (
+        JoinPredicate::new(lhs, probe_prop, build_prop),
+        JoinPredicate::new(rhs, probe_prop, build_prop),
+    ) {
+        (JoinPredicate::Left(_), JoinPredicate::Right(_)) => Some((op, lhs, rhs)),
+        (JoinPredicate::Right(_), JoinPredicate::Left(_)) => Some((op.reverse(), rhs, lhs)),
+        _ => None,
+    }
+}
+
 fn split_runtime_filters(predicates: &[ScalarExpr]) -> (Vec<ScalarExpr>, Vec<ScalarExpr>) {
     predicates
         .iter()
@@ -268,5 +347,151 @@ impl Optimizer for RuntimeFilterOptimizer {
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
         self.optimize_sync(s_expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+    use crate::ColumnBindingBuilder;
+    use crate::ColumnSet;
+    use crate::Metadata;
+    use crate::Symbol;
+    use crate::Visibility;
+    use crate::plans::BoundColumnRef;
+    use crate::plans::FunctionCall;
+    use crate::plans::Join;
+    use crate::plans::Scan;
+
+    fn col(sym: usize, ty: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                format!("c{sym}"),
+                Symbol::new(sym),
+                Box::new(ty),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    fn prop(cols: &[usize]) -> RelationalProperty {
+        RelationalProperty {
+            output_columns: cols.iter().copied().map(Symbol::new).collect::<ColumnSet>(),
+            outer_columns: ColumnSet::new(),
+            used_columns: ColumnSet::new(),
+            orderings: vec![],
+            partition_orderings: None,
+        }
+    }
+
+    #[test]
+    fn test_range_condition_extraction_and_planner_guards() -> Result<()> {
+        let i64_ty = DataType::Number(NumberDataType::Int64);
+        let (p, b) = (col(0, DataType::Timestamp), col(1, DataType::Timestamp));
+        let gte: ScalarExpr =
+            FunctionCall::new(None, "gte", vec![], vec![p.clone(), b.clone()])?.into();
+        let rev_lte: ScalarExpr =
+            FunctionCall::new(None, "lte", vec![], vec![b.clone(), p.clone()])?.into();
+        let rev_lt: ScalarExpr =
+            FunctionCall::new(None, "lt", vec![], vec![b.clone(), p.clone()])?.into();
+        assert_eq!(
+            extract_range_condition(&gte, &prop(&[0]), &prop(&[1])),
+            Some((RuntimeFilterOp::Gte, &p, &b))
+        );
+        assert_eq!(
+            extract_range_condition(&rev_lte, &prop(&[0]), &prop(&[1])),
+            Some((RuntimeFilterOp::Gte, &p, &b))
+        );
+        assert_eq!(
+            extract_range_condition(&rev_lt, &prop(&[0]), &prop(&[1])),
+            Some((RuntimeFilterOp::Gt, &p, &b))
+        );
+
+        let (a, a2, fp, lo, fb, sb) = (
+            col(0, i64_ty.clone()),
+            col(1, i64_ty.clone()),
+            col(2, DataType::Boolean),
+            col(3, i64_ty),
+            col(4, DataType::Boolean),
+            col(5, DataType::String),
+        );
+        let mixed: ScalarExpr = FunctionCall::new(None, "gt", vec![], vec![
+            FunctionCall::new(None, "plus", vec![], vec![a.clone(), lo.clone()])?.into(),
+            a.clone(),
+        ])?
+        .into();
+        assert!(extract_range_condition(&mixed, &prop(&[0]), &prop(&[3])).is_none());
+
+        let probe = SExpr::create_leaf(Scan {
+            table_index: 0,
+            columns: [0, 1, 2].into_iter().map(Symbol::new).collect(),
+            ..Default::default()
+        });
+        let build = SExpr::create_leaf(Scan {
+            table_index: 1,
+            columns: [3, 4, 5].into_iter().map(Symbol::new).collect(),
+            ..Default::default()
+        });
+        let metadata = Metadata::default_ref();
+        let planner = RuntimeFilterPlanner {
+            metadata: &metadata,
+            rules: vec![],
+        };
+
+        // Reject multi-col probe, unsupported Boolean, and nondeterministic build operand (`rand()`).
+        let multi: ScalarExpr = FunctionCall::new(None, "gte", vec![], vec![
+            FunctionCall::new(None, "plus", vec![], vec![a.clone(), a2])?.into(),
+            lo.clone(),
+        ])?
+        .into();
+        let bool_cmp: ScalarExpr = FunctionCall::new(None, "gt", vec![], vec![fp, fb])?.into();
+        let mixed_int_str: ScalarExpr =
+            FunctionCall::new(None, "lt", vec![], vec![a.clone(), sb])?.into();
+        let nondet: ScalarExpr = FunctionCall::new(None, "lt", vec![], vec![
+            a.clone(),
+            FunctionCall::new(None, "plus", vec![], vec![
+                lo.clone(),
+                FunctionCall::new(None, "rand", vec![], vec![])?.into(),
+            ])?
+            .into(),
+        ])?
+        .into();
+        let valid: ScalarExpr = FunctionCall::new(None, "gte", vec![], vec![a, lo])?.into();
+
+        for join in [
+            Join {
+                join_type: JoinType::Inner,
+                non_equi_conditions: vec![multi, bool_cmp, mixed_int_str, nondet],
+                ..Default::default()
+            },
+            Join {
+                join_type: JoinType::LeftMark,
+                non_equi_conditions: vec![valid.clone()],
+                ..Default::default()
+            },
+            Join {
+                join_type: JoinType::Left,
+                non_equi_conditions: vec![valid.clone()],
+                ..Default::default()
+            },
+            Join {
+                join_type: JoinType::Full,
+                non_equi_conditions: vec![valid],
+                ..Default::default()
+            },
+        ] {
+            let out = planner.optimize_expr(SExpr::create_binary(
+                Arc::new(join.into()),
+                Arc::new(probe.clone()),
+                Arc::new(build.clone()),
+            ))?;
+            assert!(matches!(out.plan(), RelOperator::Join(j) if j.runtime_filters.is_empty()));
+        }
+        Ok(())
     }
 }

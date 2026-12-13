@@ -68,6 +68,7 @@ pub use type_check::UdfAdapter;
 pub(crate) use type_check::adjacent_day_function;
 pub(crate) use type_check::extract_function;
 pub(crate) use type_check::is_context_function;
+pub(crate) use type_check::is_vector_distance_function;
 pub(crate) use type_check::last_day_function;
 pub(crate) use type_check::sql_udf_aggregates;
 pub(crate) use type_check::sql_udf_body;

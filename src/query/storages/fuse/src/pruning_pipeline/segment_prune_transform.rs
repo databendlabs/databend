@@ -24,8 +24,10 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
+use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
 
 use super::PrunedSegmentMeta;
+use super::RuntimeFilterPruneContext;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentPruner;
 use crate::pruning_pipeline::LazySegmentMeta;
@@ -33,6 +35,7 @@ use crate::pruning_pipeline::LazySegmentMeta;
 pub struct SegmentPruneTransform<T: PrunedSegmentMeta> {
     pub segment_pruner: Arc<SegmentPruner>,
     pub pruning_ctx: Arc<PruningContext>,
+    runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
     pub _marker: std::marker::PhantomData<T>,
 }
 
@@ -42,6 +45,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
         output: Arc<OutputPort>,
         segment_pruner: Arc<SegmentPruner>,
         pruning_context: Arc<PruningContext>,
+        runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncAccumulatingTransformer::create(
             input,
@@ -49,6 +53,7 @@ impl<T: PrunedSegmentMeta> SegmentPruneTransform<T> {
             SegmentPruneTransform::<T> {
                 segment_pruner,
                 pruning_ctx: pruning_context,
+                runtime_filter_prune_context,
                 _marker: std::marker::PhantomData,
             },
         )))
@@ -68,6 +73,15 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                         return Ok(None);
                     }
                 }
+                let runtime_stats_pruner = match self.runtime_filter_prune_context.as_ref() {
+                    Some(context) => context.runtime_stats_pruner().await?,
+                    None => None,
+                };
+                if let Some(pruner) = &runtime_stats_pruner
+                    && pruner.is_always_false()
+                {
+                    return Ok(None);
+                }
                 let mut pruned_segments = self
                     .segment_pruner
                     .pruning_generic::<T>(vec![location])
@@ -78,10 +92,19 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                 }
 
                 debug_assert!(pruned_segments.len() == 1);
+                let segment = pruned_segments.pop().unwrap();
+                if let Some(pruner) = &runtime_stats_pruner {
+                    let summary = segment.1.summary();
+                    if pruner.should_prune_with_parts(
+                        Some(&summary.col_stats),
+                        summary.row_count as usize,
+                        summary.block_count as usize,
+                    ) {
+                        return Ok(None);
+                    }
+                }
 
-                return Ok(Some(DataBlock::empty_with_meta(T::create(
-                    pruned_segments.pop().unwrap(),
-                ))));
+                return Ok(Some(DataBlock::empty_with_meta(T::create(segment))));
             }
         }
         Err(ErrorCode::Internal(

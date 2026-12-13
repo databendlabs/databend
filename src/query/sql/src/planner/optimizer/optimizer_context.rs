@@ -51,7 +51,6 @@ pub struct OptimizerContext {
     enable_top_n: RwLock<bool>,
     enable_aggregate_final_top_n: RwLock<bool>,
     skip_list: HashSet<String>,
-    skip_list_str: String,
     grouping_sets_to_union: bool,
 
     #[educe(Debug(ignore))]
@@ -75,15 +74,12 @@ impl OptimizerContext {
         let settings = table_ctx.get_settings();
         let grouping_sets_to_union = settings.get_grouping_sets_to_union().unwrap_or_default();
 
-        let (skip_list_str, skip_list) = match settings.get_optimizer_skip_list() {
-            Ok(skip_list_str) if !skip_list_str.is_empty() => {
-                let skip_list = skip_list_str
-                    .split(',')
-                    .map(|item| item.trim().to_lowercase())
-                    .collect::<HashSet<_>>();
-                (skip_list_str, skip_list)
-            }
-            _ => ("".to_string(), HashSet::new()),
+        let skip_list = match settings.get_optimizer_skip_list() {
+            Ok(skip_list_str) if !skip_list_str.is_empty() => skip_list_str
+                .split(',')
+                .map(|item| item.trim().to_lowercase())
+                .collect::<HashSet<_>>(),
+            _ => HashSet::new(),
         };
 
         Arc::new(Self {
@@ -101,7 +97,6 @@ impl OptimizerContext {
             enable_aggregate_final_top_n: RwLock::new(false),
             sample_executor: RwLock::new(None),
             skip_list,
-            skip_list_str,
             grouping_sets_to_union,
             flags: RwLock::new(HashMap::new()),
             enable_trace: RwLock::new(false),
@@ -242,15 +237,6 @@ impl OptimizerContext {
             return false;
         }
 
-        let name_lower = name.to_lowercase();
-        let is_disabled = self.skip_list.contains(&name_lower);
-        if is_disabled {
-            log::warn!(
-                "Skipping optimizer component: {} (found in optimizer_skip_list: {})",
-                name,
-                self.skip_list_str
-            );
-        }
-        is_disabled
+        self.skip_list.contains(&name.to_lowercase())
     }
 }

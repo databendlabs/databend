@@ -469,7 +469,6 @@ impl HashJoinProbeState {
                     };
                 }
             }
-            self.merge_into_check_and_set_matched(build_indexes, matched_idx, None)?;
             return Ok(());
         }
 
@@ -495,7 +494,6 @@ impl HashJoinProbeState {
                     };
                 }
             }
-            self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
         } else if !all_false {
             result_blocks.push(result_block);
             // The selection is not sorted when other conditions contain OR, so each
@@ -515,8 +513,6 @@ impl HashJoinProbeState {
                             .get_unchecked_mut(row_ptr.row_index as usize) = true;
                     }
                 }
-            } else {
-                self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
             }
         }
 

@@ -263,7 +263,7 @@ mod string_min_max {
     }
 
     fn bench_aggr(bencher: divan::Bencher, name: &str, shape: &str, with_arg: bool) {
-        let values = StringType::from_data((0..ROWS).map(|row| value(shape, row)).collect());
+        let values = StringType::from_data((0..ROWS).map(|row| value(shape, row)));
         let mut entries = Vec::new();
         if with_arg {
             entries.push(BlockEntry::from(Int64Type::from_data(
@@ -389,7 +389,7 @@ mod bitmap {
 
     fn build_bitmap_column(rows: u64, seed: u64) -> Column {
         let mut rng = SmallRng::seed_from_u64(seed);
-        let bitmaps = (0..rows)
+        let bitmaps: Vec<_> = (0..rows)
             .map(|_| {
                 let rb = create_bitmap(&mut rng);
 
@@ -403,7 +403,7 @@ mod bitmap {
     }
 
     fn build_disjoint_bitmap_column(rows: u64) -> Column {
-        let bitmaps = (0..rows)
+        let bitmaps: Vec<_> = (0..rows)
             .map(|number| {
                 let mut rb = HybridBitmap::new();
                 let base = number * 2;

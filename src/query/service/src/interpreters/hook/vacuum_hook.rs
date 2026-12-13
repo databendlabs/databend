@@ -34,7 +34,6 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextCte;
 use crate::sessions::TableContextLicense;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 
@@ -52,7 +51,7 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
         let handler = get_vacuum_handler();
 
         let cluster = query_ctx.get_cluster();
-        let query_id = query_ctx.get_id();
+        let query_id = query_ctx.get_exchange_query_id();
         let abort_checker = query_ctx.clone().get_abort_checker();
         let mut node_files = HashMap::new();
         for node in cluster.nodes.iter() {
@@ -95,7 +94,9 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
 pub fn hook_disk_temp_dir(query_ctx: &Arc<QueryContext>) -> Result<()> {
     let mgr = TempDirManager::instance();
 
-    if mgr.drop_disk_spill_dir(&query_ctx.get_id())? && rand::thread_rng().gen_ratio(1, 10) {
+    if mgr.drop_disk_spill_dir(&query_ctx.get_exchange_query_id())?
+        && rand::thread_rng().gen_ratio(1, 10)
+    {
         let limit = query_ctx
             .get_settings()
             .get_spilling_to_disk_vacuum_unknown_temp_dirs_limit()?;
@@ -109,18 +110,13 @@ pub fn hook_disk_temp_dir(query_ctx: &Arc<QueryContext>) -> Result<()> {
 }
 
 pub fn hook_clear_m_cte_temp_table(query_ctx: &Arc<QueryContext>) -> Result<()> {
-    let (m_cte_cleanup_result, recursive_cte_cleanup_result) = GlobalIORuntime::instance()
-        .block_on(async move {
-            let m_cte_cleanup_result = query_ctx.drop_m_cte_temp_table().await;
-            let recursive_cte_cleanup_result = query_ctx.drop_recursive_cte_temp_table().await;
-            Ok::<_, ErrorCode>((m_cte_cleanup_result, recursive_cte_cleanup_result))
-        })?;
+    // Recursive CTE working tables are query-private and need no catalog cleanup.
+    query_ctx.clear_recursive_cte_tables();
+    let m_cte_cleanup_result = GlobalIORuntime::instance()
+        .block_on(async move { Ok::<_, ErrorCode>(query_ctx.drop_m_cte_temp_table().await) })?;
 
     if let Err(err) = m_cte_cleanup_result {
         warn!("failed to clean up materialized CTE temp tables: {:?}", err);
-    }
-    if let Err(err) = recursive_cte_cleanup_result {
-        warn!("failed to clean up recursive CTE temp tables: {:?}", err);
     }
     Ok(())
 }

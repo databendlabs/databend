@@ -534,16 +534,8 @@ mod tests {
             broadcast_row_id_offset: None,
             broadcast_right_sync_id: None,
         };
-        let state = HashJoinState::try_create(
-            ctx.clone(),
-            schema,
-            &build_projection,
-            desc,
-            &[],
-            false,
-            false,
-            None,
-        )?;
+        let state =
+            HashJoinState::try_create(ctx.clone(), schema, &build_projection, desc, &[], None)?;
         HashJoinBuildState::try_create(
             ctx.clone(),
             ctx.get_function_context()?,

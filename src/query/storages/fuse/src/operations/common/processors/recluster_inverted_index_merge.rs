@@ -27,6 +27,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseBlockPartInfo;
 use crate::FuseTable;
@@ -118,6 +119,7 @@ pub struct TransformReclusterIndexMerge {
     table: FuseTable,
     ctx: Arc<dyn TableContext>,
     merge: ReclusterIndexMergeInputs,
+    table_meta_timestamps: TableMetaTimestamps,
     abort_checker: AbortChecker,
     outputs: Vec<ReclusterIndexOutput>,
 }
@@ -127,8 +129,10 @@ impl TransformReclusterIndexMerge {
         ctx: Arc<dyn TableContext>,
         table: FuseTable,
         merge: ReclusterIndexMergeInputs,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> Self {
         Self {
+            table_meta_timestamps,
             abort_checker: ctx.clone().get_abort_checker(),
             ctx,
             table,
@@ -240,6 +244,7 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
                 let context = BlockIndexMergeContext {
                     operator: self.table.get_operator(),
                     locations: locations.clone(),
+                    table_meta_timestamps: self.table_meta_timestamps,
                     outputs,
                     check_interrupt: check,
                 };

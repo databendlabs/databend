@@ -390,6 +390,10 @@ impl Settings {
         Ok(self.try_get_u64("quoted_ident_case_sensitive")? != 0)
     }
 
+    pub fn get_allow_unsupported_ident_case_settings(&self) -> Result<bool> {
+        Ok(self.try_get_u64("allow_unsupported_ident_case_settings")? != 0)
+    }
+
     pub fn get_max_result_rows(&self) -> Result<u64> {
         self.try_get_u64("max_result_rows")
     }
@@ -821,6 +825,10 @@ impl Settings {
 
     pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
+    }
+
+    pub fn get_enable_range_recluster(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_range_recluster")? != 0)
     }
 
     pub fn get_recluster_depth_reduction(&self) -> Result<u64> {

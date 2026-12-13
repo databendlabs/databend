@@ -100,7 +100,11 @@ impl HybridHashJoin {
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
         // Clear other BasicHashJoinState fields
+        self.basic_state
+            .columns_finalized
+            .store(false, Ordering::Release);
         *self.basic_state.build_rows.as_mut() = 0;
+        *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
@@ -271,17 +275,7 @@ impl GraceMemoryJoin for HybridHashJoin {
             }
             HybridJoinMode::Grace(_) => {
                 // Grace mode: need to reset back to Memory mode on the same basic_state
-
-                // Ensure basic_state is clean
-                {
-                    let locked = self.basic_state.mutex.lock();
-                    let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-                    self.basic_state.chunks.as_mut().clear();
-                    *self.basic_state.build_rows.as_mut() = 0;
-                    self.basic_state.build_queue.as_mut().clear();
-                    self.basic_state.scan_map.as_mut().clear();
-                    self.basic_state.scan_queue.as_mut().clear();
-                }
+                self.basic_state.reset();
 
                 // Create new memory join
                 let new_memory_join = self

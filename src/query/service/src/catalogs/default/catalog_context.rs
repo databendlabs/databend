@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_meta_store::MetaStore;
 
+use crate::catalogs::default::TableIdHints;
 use crate::databases::DatabaseFactory;
 use crate::storages::StorageFactory;
 
@@ -24,4 +25,5 @@ pub struct CatalogContext {
     pub meta: MetaStore,
     pub storage_factory: Arc<StorageFactory>,
     pub database_factory: Arc<DatabaseFactory>,
+    pub table_id_hints: Arc<TableIdHints>,
 }

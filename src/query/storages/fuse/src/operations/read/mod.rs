@@ -40,5 +40,4 @@ pub use read_state::BlockScanStats;
 pub use read_state::ReadState;
 pub use read_state::ReadStateOutput;
 pub use read_state::RuntimeFilterPredicateRef;
-pub use util::need_reserve_block_info;
 pub use util::selected_row_offsets;

@@ -62,6 +62,10 @@ pub const MAX_NESTING_DEPTH: usize = 512;
 
 /// Pre-encoded JSONB bytes for top-level scalar `null`.
 pub const JSONB_NULL_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+/// Pre-encoded JSONB bytes for top-level scalar `false`.
+pub const JSONB_FALSE_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00];
+/// Pre-encoded JSONB bytes for top-level scalar `true`.
+pub const JSONB_TRUE_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00];
 
 /// Result of looking up a member inside a raw JSONB container.
 pub enum MemberLookup<'a> {
@@ -286,8 +290,26 @@ pub fn get_array_member<'a>(raw: &'a [u8], len: usize, idx: i32) -> MemberLookup
     }
 }
 
-#[recursive::recursive]
-fn validate_container(x: &[u8], depth: usize) -> Option<()> {
+/// Depth below which [`validate_container`] recurses directly without invoking
+/// `#[recursive::recursive]` (`stacker::maybe_grow`), avoiding per-container
+/// stack-probe overhead on shallow JSONB documents while keeping deep
+/// containers stack-safe up to [`MAX_NESTING_DEPTH`].
+const VALIDATE_STACK_CHECK_DEPTH: usize = 32;
+
+/// Recursively validates an array or object JSONB container in-place without
+/// heap allocations, enforcing `MAX_NESTING_DEPTH`, UTF-8 keys/strings, sorted
+/// unique object keys, and valid number/extension payload lengths.
+#[inline]
+pub fn validate_container(x: &[u8], depth: usize) -> Option<()> {
+    if depth < VALIDATE_STACK_CHECK_DEPTH {
+        validate_container_inner(x, depth)
+    } else {
+        validate_container_deep(x, depth)
+    }
+}
+
+#[inline]
+fn validate_container_inner(x: &[u8], depth: usize) -> Option<()> {
     if depth >= MAX_NESTING_DEPTH {
         return None;
     }
@@ -304,8 +326,13 @@ fn validate_container(x: &[u8], depth: usize) -> Option<()> {
             let mut ko = 4 + 8 * n;
             let mut prev_key: Option<&[u8]> = None;
             for i in 0..n {
-                let (tc, kp, next) = val_mem(x, read_be_u32(x, 4 + 4 * i)?, ko, next_depth)?;
-                if tc != STRING_TAG || prev_key.is_some_and(|prev| prev >= kp) {
+                let (tc, kl) = decode_jentry(read_be_u32(x, 4 + 4 * i)?)?;
+                if tc != STRING_TAG {
+                    return None;
+                }
+                let next = ko.checked_add(kl)?;
+                let kp = x.get(ko..next)?;
+                if !validate_utf8(kp) || prev_key.is_some_and(|prev| prev >= kp) {
                     return None;
                 }
                 prev_key = Some(kp);
@@ -319,6 +346,12 @@ fn validate_container(x: &[u8], depth: usize) -> Option<()> {
         }
         _ => None,
     }
+}
+
+#[cold]
+#[recursive::recursive]
+fn validate_container_deep(x: &[u8], depth: usize) -> Option<()> {
+    validate_container_inner(x, depth)
 }
 
 #[inline]
@@ -570,6 +603,12 @@ mod tests {
         let depth_513 = mk_nested(513);
         assert!(jsonb::from_slice(&depth_512).is_ok());
         assert!(jsonb::from_slice(&depth_513).is_err());
+        // Shallow/deep `validate_container` boundary (depth 0, 31, 32, 512 vs 513).
+        assert!(validate_container(&mk_nested(31), 0).is_some());
+        assert!(validate_container(&mk_nested(32), 0).is_some());
+        assert!(validate_container(&mk_nested(33), 0).is_some());
+        assert!(validate_container(&depth_512, 0).is_some());
+        assert!(validate_container(&depth_513, 0).is_none());
 
         let mut ab = BinaryColumnBuilder::with_capacity(4, 32);
         assert!(slice_array(&depth_512, &mut ab).is_some());
@@ -624,5 +663,119 @@ mod tests {
             jsonb::from_slice(vs.as_variant().unwrap().index(0).unwrap()).unwrap(),
             expected_obj["k"]
         );
+    }
+
+    #[test]
+    fn test_validate_container_deep_object_corruption_and_bool_constants() {
+        assert_eq!(
+            jsonb::from_slice(&JSONB_FALSE_BYTES).unwrap(),
+            jsonb::Value::Bool(false)
+        );
+        assert_eq!(
+            jsonb::from_slice(&JSONB_TRUE_BYTES).unwrap(),
+            jsonb::Value::Bool(true)
+        );
+
+        let w = |ws: &[u32], t: &[u8]| {
+            let mut v: Vec<u8> = ws.iter().flat_map(|x| x.to_be_bytes()).collect();
+            v.extend_from_slice(t);
+            v
+        };
+        let wrap_in_nested_objects = |inner: Vec<u8>, inner_is_container: bool, levels: usize| {
+            let mut cur = inner;
+            let mut is_ct = inner_is_container;
+            for i in 0..levels {
+                let val_je = if is_ct {
+                    CONTAINER_TAG | (cur.len() as u32)
+                } else {
+                    cur.len() as u32
+                };
+                if i % 3 == 1 {
+                    cur = w(&[ARRAY_CONTAINER_TAG | 1, val_je], &cur);
+                } else {
+                    let mut payload = vec![b'k'];
+                    payload.extend_from_slice(&cur);
+                    cur = w(
+                        &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, val_je],
+                        &payload,
+                    );
+                }
+                is_ct = true;
+            }
+            cur
+        };
+
+        // Valid mixed object/array chains crossing VALIDATE_STACK_CHECK_DEPTH (31, 32, 33, 48).
+        let empty_obj = w(&[OBJECT_CONTAINER_TAG], &[]);
+        for depth in [1usize, 31, 32, 33, 48] {
+            let doc = wrap_in_nested_objects(empty_obj.clone(), true, depth - 1);
+            assert!(
+                validate_container(&doc, 0).is_some(),
+                "valid depth={depth} rejected"
+            );
+            assert!(jsonb::from_slice(&doc).is_ok());
+        }
+
+        // Corrupt payloads placed at depth > VALIDATE_STACK_CHECK_DEPTH (40) must all be rejected.
+        let unsorted_keys = w(
+            &[
+                OBJECT_CONTAINER_TAG | 2,
+                STRING_TAG | 1,
+                STRING_TAG | 1,
+                TRUE_JENTRY,
+                FALSE_JENTRY,
+            ],
+            b"ba",
+        );
+        let dup_keys = w(
+            &[
+                OBJECT_CONTAINER_TAG | 2,
+                STRING_TAG | 1,
+                STRING_TAG | 1,
+                TRUE_JENTRY,
+                FALSE_JENTRY,
+            ],
+            b"aa",
+        );
+        let bad_utf8_key = w(&[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 2, TRUE_JENTRY], &[
+            0xFF, 0xFE,
+        ]);
+        let bad_utf8_val = w(
+            &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, STRING_TAG | 2],
+            &[b'k', 0xFF, 0xFE],
+        );
+        let bad_num = w(
+            &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, NUMBER_TAG | 4],
+            &[b'k', NUMBER_INT, 1, 2, 3],
+        );
+        let bad_ext = w(
+            &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, EXTENSION_TAG | 2],
+            &[b'k', EXTENSION_TIMESTAMP, 0],
+        );
+        let truncated_val = w(
+            &[OBJECT_CONTAINER_TAG | 1, STRING_TAG | 1, STRING_TAG | 5],
+            b"khi",
+        );
+
+        for (name, bad_inner, invalid_wire) in [
+            ("unsorted_keys", unsorted_keys, false),
+            ("dup_keys", dup_keys, false),
+            ("bad_utf8_key", bad_utf8_key, true),
+            ("bad_utf8_val", bad_utf8_val, true),
+            ("bad_num", bad_num, true),
+            ("bad_ext", bad_ext, true),
+            ("truncated_val", truncated_val, true),
+        ] {
+            assert_eq!(
+                jsonb::from_slice(&bad_inner).is_err(),
+                invalid_wire,
+                "{name}"
+            );
+            let deep_bad = wrap_in_nested_objects(bad_inner, true, 40);
+            assert!(
+                validate_container(&deep_bad, 0).is_none(),
+                "deep {name} must fail validate_container"
+            );
+        }
     }
 }

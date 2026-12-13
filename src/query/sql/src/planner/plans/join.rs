@@ -487,6 +487,11 @@ impl Join {
 
     fn supports_broadcast_build(&self, s: &databend_common_settings::Settings) -> Result<bool> {
         use JoinType::*;
+        // Broadcasting the build side distributes the probe side across workers, which would
+        // split a `RightSingle` scalar subquery and miss multi-row cardinality violations.
+        if self.single_to_inner == Some(RightSingle) {
+            return Ok(false);
+        }
         match self.join_type {
             Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
             | RightAsof | FullAsof => Ok(false),

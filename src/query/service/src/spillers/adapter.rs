@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use databend_common_base::base::ProgressValues;
-use databend_common_catalog::table_context::TableContextQueryIdentity;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -221,7 +220,7 @@ impl ReclusterSpiller {
         let disk_bytes_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
         let enable_dio = settings.get_enable_dio()?;
         let disk_spill = TempDirManager::instance()
-            .get_disk_spill_dir(disk_bytes_limit, &ctx.get_id())
+            .get_disk_spill_dir(disk_bytes_limit, &ctx.get_exchange_query_id())
             .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
             .transpose()?;
         let config = SpillerConfig {

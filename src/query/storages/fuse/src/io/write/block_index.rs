@@ -35,6 +35,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -52,6 +53,7 @@ pub struct BlockIndexWriteContext {
     pub func_ctx: FunctionContext,
     pub physical_schema: TableSchemaRef,
     pub meta_locations: TableMetaLocationGenerator,
+    pub table_meta_timestamps: TableMetaTimestamps,
     pub bloom_location: Location,
     pub operator: Operator,
     pub write_settings: WriteSettings,
@@ -106,8 +108,9 @@ impl WrittenInvertedIndex {
     }
 }
 
-/// Builds the per-block inverted index metas in the deterministic order `BlockMeta` expects.
-pub fn collect_inverted_index_metas(
+/// Builds the per-block metas of inverted or vector indexes in the deterministic order
+/// `BlockMeta` expects.
+pub fn collect_block_index_metas(
     metas: impl IntoIterator<Item = BlockIndexMeta>,
 ) -> Vec<BlockIndexMeta> {
     let mut metas = metas.into_iter().collect::<Vec<_>>();
@@ -184,6 +187,7 @@ pub type BlockIndexMergeCheck = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
+    pub table_meta_timestamps: TableMetaTimestamps,
     pub outputs: Vec<Vec<BlockIndexSourceRows>>,
     pub check_interrupt: BlockIndexMergeCheck,
 }

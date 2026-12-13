@@ -25,6 +25,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_base::runtime::spawn;
+use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
@@ -33,14 +34,17 @@ use databend_common_exception::ResultExt;
 use databend_common_expression::DataBlock;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
 use databend_common_storage::DataOperator;
+use databend_common_storage::HistoryLogStorage;
 use databend_common_storage::init_operator;
 use databend_common_tracing::GlobalLogger;
 use databend_common_tracing::HistoryTable;
 use databend_common_tracing::get_all_history_table_names;
 use databend_common_tracing::init_history_tables;
+use databend_common_users::UserApiProvider;
 use databend_meta_client::MetaGrpcClient;
 use futures_util::TryStreamExt;
 use futures_util::future::join_all;
@@ -69,6 +73,7 @@ use crate::interpreters::common::QueryFinishHooks;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextTableAccess;
 
 const DEAD_IN_SECS: u64 = 60;
 
@@ -81,6 +86,7 @@ pub struct GlobalHistoryLog {
     retention_interval: usize,
     tables: Vec<Arc<HistoryTable>>,
     connection: Option<ExternalStorageConnection>,
+    expected_storage: HistoryLogStorage,
     current_params: Mutex<Option<StorageParams>>,
     version: BuildInfoRef,
     _runtime: Arc<Runtime>,
@@ -112,6 +118,7 @@ impl GlobalHistoryLog {
             retention_interval: cfg.log.history.retention_interval,
             tables: init_history_tables(&cfg.log.history)?,
             connection,
+            expected_storage: HistoryLogStorage::init(),
             current_params: Mutex::new(None),
             version,
             _runtime: runtime.clone(),
@@ -144,7 +151,25 @@ impl GlobalHistoryLog {
     /// GlobalHistoryLog rely on other services, so we need to wait
     /// for all services to be initialized before starting the work.
     pub async fn initialized(&self, log_only: bool) -> Result<()> {
-        match async { should_reset(self.create_context().await?, &self.connection).await }.await {
+        // Before any history table is loaded, so it gets its storage trust.
+        if let Err(e) = self.set_expected_storage().await {
+            if log_only {
+                return Err(e);
+            }
+            warn!(
+                "Failed to resolve log.history.storage with {}, background initialization will retry",
+                e
+            );
+        }
+        match async {
+            should_reset(
+                self.create_context().await?,
+                self.expected_log_table()?.as_ref(),
+            )
+            .await
+        }
+        .await
+        {
             // Preserve startup rejection of incompatible storage configurations.
             Err(e) if log_only || e.code() == ErrorCode::INVALID_CONFIG => return Err(e),
             Err(e) => warn!(
@@ -251,16 +276,20 @@ impl GlobalHistoryLog {
         let prepare_key = format!("{}/history_log_prepare/lock", self.tenant_id);
         let _guard = self.meta_handle.acquire(&prepare_key, 0).await?;
 
-        if should_reset(self.create_context().await?, &self.connection).await? {
+        self.set_expected_storage().await?;
+        let expected_log_table = self.expected_log_table()?;
+        if should_reset(self.create_context().await?, expected_log_table.as_ref()).await? {
             self.reset().await?;
         }
 
-        let create_stage = if let Some(connection) = &self.connection {
-            connection.to_create_stage_sql(&self.stage_name)
+        if let Some(connection) = &self.connection {
+            self.execute_sql(&connection.to_create_stage_sql(&self.stage_name))
+                .await?;
+            self.check_stage_storage(connection).await?;
         } else {
-            format!("CREATE STAGE IF NOT EXISTS {}", self.stage_name)
-        };
-        self.execute_sql(&create_stage).await?;
+            let create_stage = format!("CREATE STAGE IF NOT EXISTS {}", self.stage_name);
+            self.execute_sql(&create_stage).await?;
+        }
 
         let create_db = "CREATE DATABASE IF NOT EXISTS system_history";
         self.execute_sql(create_db).await?;
@@ -279,8 +308,109 @@ impl GlobalHistoryLog {
                 info!("executing alter table: {}", alter_sql);
                 self.execute_sql(&alter_sql).await?;
             }
+
+            // CREATE TABLE IF NOT EXISTS keeps an existing table as is.
+            if !self.is_history_table(&table.name).await? {
+                warn!(
+                    "system_history.{} does not match log.history.storage, its log transform will not run",
+                    table.name
+                );
+            }
         }
         Ok(())
+    }
+
+    /// The storage params of `log_history` expected from `log.history.storage`,
+    /// `None` without external storage.
+    fn expected_log_table(&self) -> Result<Option<StorageParams>> {
+        if self.connection.is_none() {
+            return Ok(None);
+        }
+        let expected = self
+            .expected_storage
+            .table("log_history")
+            .ok_or_else(|| ErrorCode::Internal("log.history.storage has not been resolved yet"))?;
+        Ok(Some(expected))
+    }
+
+    /// Whether `system_history.<table_name>` is a history log table this node
+    /// maintains: a fuse table, and on `log.history.storage` if configured.
+    async fn is_history_table(&self, table_name: &str) -> Result<bool> {
+        let context = self.create_context().await?;
+        let mut payload = ThreadTracker::new_tracking_payload();
+        payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
+        let table = payload
+            .tracking(context.get_table(CATALOG_DEFAULT, SENSITIVE_SYSTEM_RESOURCE, table_name))
+            .await?;
+        let info = table.get_table_info();
+        if info.engine() != "FUSE" {
+            return Ok(false);
+        }
+        if self.connection.is_none() {
+            return Ok(true);
+        }
+        Ok(info.meta.storage_params.as_ref().is_some_and(|params| {
+            self.expected_storage
+                .matches_table(SENSITIVE_SYSTEM_RESOURCE, table_name, params)
+        }))
+    }
+
+    /// Checks the tables a transform of `table_name` writes and reads.
+    async fn check_transform_tables(&self, table_name: &str) -> Result<()> {
+        for name in [table_name, "log_history"] {
+            if !self.is_history_table(name).await? {
+                return Err(ErrorCode::Internal(format!(
+                    "system_history.{name} is not a history log table on the configured storage, skip the log transform"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the stage and table storage params expected from
+    /// `log.history.storage`.
+    async fn set_expected_storage(&self) -> Result<()> {
+        let Some(connection) = &self.connection else {
+            return Ok(());
+        };
+        // All predefined tables, including ones this node does not maintain.
+        let expected = connection
+            .resolve_storage_params(&self.stage_name, get_all_history_table_names())
+            .await?;
+        self.expected_storage
+            .set_stage(self.stage_name.clone(), expected.stage);
+        self.expected_storage.set_tables(expected.tables);
+        Ok(())
+    }
+
+    /// Recreates the stage from `log.history.storage` when the stored one no
+    /// longer matches it, e.g. after the configured storage changed. The
+    /// stage is fully derived from server config, so nothing else is lost.
+    async fn check_stage_storage(&self, connection: &ExternalStorageConnection) -> Result<()> {
+        if self.stage_matches().await? {
+            return Ok(());
+        }
+        info!(
+            "Stage {} does not match log.history.storage, recreating it",
+            self.stage_name
+        );
+        self.execute_sql(&connection.to_create_or_replace_stage_sql(&self.stage_name))
+            .await?;
+        if !self.stage_matches().await? {
+            warn!(
+                "Stage {} still does not match log.history.storage after recreating it",
+                self.stage_name
+            );
+        }
+        Ok(())
+    }
+
+    async fn stage_matches(&self) -> Result<bool> {
+        let tenant = self.create_context().await?.get_tenant();
+        let stage = UserApiProvider::instance()
+            .get_stage(&tenant, &self.stage_name)
+            .await?;
+        Ok(self.expected_storage.matches_stage(&stage))
     }
 
     pub async fn reset(&self) -> Result<()> {
@@ -300,6 +430,8 @@ impl GlobalHistoryLog {
     }
 
     pub async fn transform(&self, table: &HistoryTable, meta_key: &str) -> Result<()> {
+        self.check_transform_tables(&table.name).await?;
+
         // stage operator need to update when the params changed
         // this will happen when another node has updated the configuration
         if table.name == "log_history" {
@@ -352,6 +484,19 @@ impl GlobalHistoryLog {
         let log_history_table = get_log_table(self.create_context().await?).await?;
         if let Some(t) = log_history_table {
             let params_from_meta = t.get_table_info().meta.storage_params.clone();
+            if let Some(params) = &params_from_meta
+                && self.connection.is_some()
+                && !self.expected_storage.matches_table(
+                    SENSITIVE_SYSTEM_RESOURCE,
+                    "log_history",
+                    params,
+                )
+            {
+                warn!(
+                    "log_history table storage does not match log.history.storage, keep the current log operator"
+                );
+                return Ok(());
+            }
             {
                 let mut params = self.current_params.lock();
                 if params.as_ref() != params_from_meta.as_ref() || force {
@@ -546,4 +691,174 @@ pub async fn setup_operator(params: &Option<StorageParams>) -> Result<()> {
     };
     GlobalLogger::instance().set_operator(op).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use databend_common_base::runtime::Runtime;
+    use databend_common_config::GlobalConfig;
+    use databend_common_exception::Result;
+    use databend_common_meta_app::principal::StageInfo;
+    use databend_common_meta_app::storage::StorageFsConfig;
+    use databend_common_meta_app::storage::StorageParams;
+    use databend_common_meta_app::tenant::Tenant;
+    use databend_common_meta_store::MetaStore;
+    use databend_common_storage::HistoryLogStorage;
+    use databend_common_storage::is_history_log_table;
+    use databend_common_tracing::HistoryTableConfig;
+    use databend_common_tracing::init_history_tables;
+    use databend_common_users::UserApiProvider;
+    use databend_common_version::BUILD_INFO;
+    use databend_meta_runtime::DatabendRuntime;
+    use parking_lot::Mutex;
+
+    use super::GlobalHistoryLog;
+    use crate::history_tables::external::get_external_storage_connection;
+    use crate::history_tables::meta::HistoryMetaHandle;
+    use crate::sessions::TableContextTableAccess;
+    use crate::test_kits::ConfigBuilder;
+    use crate::test_kits::TestFixture;
+
+    fn fs_storage(dir: &tempfile::TempDir) -> StorageParams {
+        StorageParams::Fs(StorageFsConfig {
+            root: format!("{}/", dir.path().display()),
+        })
+    }
+
+    async fn history_log(
+        tenant: &Tenant,
+        stage_name: &str,
+        storage: StorageParams,
+    ) -> Result<(GlobalHistoryLog, MetaStore)> {
+        let store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        // log_history and a table transformed from it.
+        let mut history_config = GlobalConfig::instance().log.history.clone();
+        history_config.on = true;
+        history_config.log_only = false;
+        if !history_config
+            .tables
+            .iter()
+            .any(|t| t.table_name == "query_history")
+        {
+            history_config.tables.push(HistoryTableConfig {
+                table_name: "query_history".to_string(),
+                retention: None,
+                invisible: false,
+            });
+        }
+        let history_log = GlobalHistoryLog {
+            meta_handle: HistoryMetaHandle::new(store.inner().clone(), "node".to_string()),
+            interval: 1,
+            tenant_id: tenant.tenant_name().to_string(),
+            stage_name: stage_name.to_string(),
+            initialized: AtomicBool::new(true),
+            retention_interval: 1,
+            tables: init_history_tables(&history_config)?,
+            connection: Some(get_external_storage_connection(&storage)),
+            expected_storage: HistoryLogStorage::init(),
+            current_params: Mutex::new(None),
+            version: &BUILD_INFO,
+            _runtime: Arc::new(Runtime::with_worker_threads(1, None)?),
+        };
+        Ok((history_log, store))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_transform_requires_history_tables_on_configured_storage() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let history_dir = tempfile::tempdir()?;
+        let (history_log, _store) =
+            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+        history_log.prepare().await?;
+        assert!(history_log.tables.len() > 1);
+        for table in history_log.tables.iter() {
+            history_log.check_transform_tables(&table.name).await?;
+        }
+
+        // log_history replaced by a view, or by a table on other storage.
+        for (drop, create) in [
+            (
+                "DROP TABLE system_history.log_history",
+                "CREATE VIEW system_history.log_history AS SELECT 1 AS a",
+            ),
+            (
+                "DROP VIEW system_history.log_history",
+                "CREATE TABLE system_history.log_history (a INT)",
+            ),
+        ] {
+            history_log.execute_sql(drop).await?;
+            history_log.execute_sql(create).await?;
+            // Every transform reads or writes log_history.
+            for table in history_log.tables.iter() {
+                let err = history_log
+                    .check_transform_tables(&table.name)
+                    .await
+                    .expect_err(create);
+                assert!(err.message().contains("log_history"), "{create}: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_prepare_recreates_stage_and_trusts_history_tables() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let stage_name = "history_stage";
+
+        let history_dir = tempfile::tempdir()?;
+        let other_dir = tempfile::tempdir()?;
+        // A stage left with other storage, e.g. before the configured
+        // storage changed.
+        let other_stage = StageInfo::new_external_stage(fs_storage(&other_dir), false)
+            .with_stage_name(stage_name);
+        UserApiProvider::instance()
+            .add_stage(&tenant, other_stage, false, None)
+            .await?;
+
+        let (history_log, _store) =
+            history_log(&tenant, stage_name, fs_storage(&history_dir)).await?;
+        history_log.prepare().await?;
+
+        let stage = UserApiProvider::instance()
+            .get_stage(&tenant, stage_name)
+            .await?;
+        assert!(
+            history_log.expected_storage.matches_stage(&stage),
+            "{stage:?}"
+        );
+
+        let catalog = fixture.new_query_ctx().await?.get_default_catalog()?;
+        for table in history_log.tables.iter() {
+            let table = catalog
+                .get_table(&tenant, "system_history", &table.name)
+                .await?;
+            let info = table.get_table_info();
+            let storage = info.meta.storage_params.as_ref().unwrap();
+            assert!(
+                is_history_log_table("system_history", &info.name, storage),
+                "{}: {storage:?}",
+                info.name
+            );
+        }
+
+        // The log operator only follows a log_history table on the
+        // configured storage.
+        history_log.expected_storage.set_tables(HashMap::new());
+        history_log.update_operator(true).await?;
+        assert!(history_log.current_params.lock().is_none());
+        history_log.set_expected_storage().await?;
+        history_log.update_operator(true).await?;
+        assert!(history_log.current_params.lock().is_some());
+        Ok(())
+    }
 }

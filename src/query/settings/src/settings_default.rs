@@ -415,6 +415,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("allow_unsupported_ident_case_settings", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Set to 1 to allow unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0, which is not supported: its behavior is undefined and can change in any version.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("sql_dialect", DefaultSettingValue {
                     value: UserSettingValue::String("PostgreSQL".to_owned()),
                     desc: "Sets the SQL dialect. Available values include \"PostgreSQL\", \"MySQL\",  \"Experimental\", \"Prql\", and \"Hive\".",
@@ -1080,6 +1087,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_range_recluster", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_depth_reduction", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
@@ -1691,7 +1705,7 @@ impl DefaultSettings {
                     range: None,
                 }),
                 ("enable_condition_cache", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,

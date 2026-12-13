@@ -31,10 +31,6 @@ use jsonb::RawJsonb;
 
 use super::jsonb_codec::*;
 
-/// Pre-encoded JSONB bytes for top-level scalar `false`.
-const JSONB_FALSE_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00];
-/// Pre-encoded JSONB bytes for top-level scalar `true`.
-const JSONB_TRUE_BYTES: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00];
 /// Pre-encoded JSONB bytes for empty array `[]`.
 const JSONB_EMPTY_ARRAY_BYTES: [u8; 4] = ARRAY_CONTAINER_TAG.to_be_bytes();
 /// Pre-encoded JSONB bytes for empty object `{}`.

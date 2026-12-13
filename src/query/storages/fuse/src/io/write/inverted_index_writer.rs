@@ -39,6 +39,7 @@ use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_FILTERS;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_INDEX_RECORD;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_MODE;
@@ -102,8 +103,9 @@ impl InvertedIndexBuilder {
     pub fn gen_inverted_index_location(
         &self,
         location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> String {
-        location_generator.gen_inverted_index_v2_location(&self.version)
+        location_generator.gen_inverted_index_v2_location(&self.version, table_meta_timestamps)
     }
 
     pub(crate) fn into_write_spec(self) -> InvertedIndexWriteSpec {
@@ -129,8 +131,10 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         let location = (
-            self.builder
-                .gen_inverted_index_location(&context.meta_locations),
+            self.builder.gen_inverted_index_location(
+                &context.meta_locations,
+                context.table_meta_timestamps,
+            ),
             INVERTED_INDEX_FILE_FORMAT_VERSION,
         );
         Ok(Box::new(InvertedIndexBlockWriter {
@@ -389,6 +393,18 @@ impl InvertedIndexWriter {
         let sizes = builder.write_to(&mut sink)?;
         sink.close()?;
         Ok(sizes)
+    }
+
+    /// Finalizes the Tantivy segment and serializes the inline bundle into memory
+    /// so an async pipeline stage can upload it without blocking a CPU worker thread.
+    pub fn finalize_to_bytes(self) -> Result<(Vec<u8>, BundleSizes)> {
+        let index = self.index_writer.finalize()?;
+        let external_files = self.directory.external_files();
+        let builder =
+            InvertedIndexBundleBuilder::try_create(self.directory, index, external_files)?;
+        let mut data = Vec::new();
+        let sizes = builder.write_to(&mut data)?;
+        Ok((data, sizes))
     }
 }
 
