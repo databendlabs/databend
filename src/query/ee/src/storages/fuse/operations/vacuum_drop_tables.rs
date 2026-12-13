@@ -13,13 +13,20 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::pin::pin;
+use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::runtime::execute_futures_in_parallel;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::parse_clone_group_id;
+use databend_common_storage::AdaptiveConcurrencyConfig;
+use databend_common_storage::AdaptiveDeleter;
+use databend_common_storage::RetryStats;
 use databend_common_storages_fuse::FuseTable;
 use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
@@ -27,24 +34,74 @@ use log::error;
 use log::info;
 use opendal::Operator;
 
+fn check_aborting(ctx: Option<&dyn TableContext>) -> Result<()> {
+    if let Some(ctx) = ctx {
+        ctx.check_aborting()
+            .with_context(|| "vacuum drop table aborted")?;
+    }
+    Ok(())
+}
+
 #[async_backtrace::framed]
-pub async fn do_vacuum_drop_table(tables: Vec<(TableInfo, Operator)>) -> VacuumDropTablesResult {
+pub async fn do_vacuum_drop_table(
+    ctx: Option<Arc<dyn TableContext>>,
+    tables: Vec<(TableInfo, Operator)>,
+) -> VacuumDropTablesResult {
+    do_vacuum_drop_table_inner(ctx, tables, true).await
+}
+
+#[async_backtrace::framed]
+async fn do_vacuum_drop_table_inner(
+    ctx: Option<Arc<dyn TableContext>>,
+    tables: Vec<(TableInfo, Operator)>,
+    report_per_table_status: bool,
+) -> VacuumDropTablesResult {
     let mut failed_tables = HashSet::new();
     for (table_info, operator) in tables {
-        let result = vacuum_drop_single_table(&table_info, operator).await;
-        if result.is_err() {
-            let table_id = table_info.ident.table_id;
-            failed_tables.insert(table_id);
+        check_aborting(ctx.as_deref())?;
+        match vacuum_drop_single_table(
+            ctx.as_deref(),
+            &table_info,
+            operator,
+            report_per_table_status,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err) => {
+                // Never swallow query abort into failed_tables; exit immediately so the caller
+                // skips metadata GC and leaves un-vacuumed tables intact for the next run.
+                if err.is_abort() {
+                    return Err(err);
+                }
+                check_aborting(ctx.as_deref())?;
+                let table_id = table_info.ident.table_id;
+                failed_tables.insert(table_id);
+            }
         }
     }
     Ok(failed_tables)
 }
 
-async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) -> Result<()> {
+async fn vacuum_drop_single_table(
+    ctx: Option<&dyn TableContext>,
+    table_info: &TableInfo,
+    operator: Operator,
+    report_per_table_status: bool,
+) -> Result<()> {
     let dir = format!(
         "{}/",
         FuseTable::parse_storage_prefix_from_table_info(table_info)?
     );
+
+    if report_per_table_status {
+        if let Some(ctx) = ctx {
+            ctx.set_status_info(&format!(
+                "Vacuuming dropped table {:?} dir {:?}",
+                table_info.name, dir
+            ));
+        }
+    }
 
     info!(
         "vacuum drop table {:?} dir {:?}, is_external_table:{:?}",
@@ -55,7 +112,35 @@ async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) ->
 
     let start = Instant::now();
 
-    operator.remove_all(&dir).await.inspect_err(|err| {
+    // Use single-request AdaptiveDeleter so each batch is deduplicated before OpenDAL's
+    // Deleter without adding inner request concurrency on top of the outer worker pool.
+    let deleter = AdaptiveDeleter::new(
+        operator,
+        Arc::new(RetryStats::default()),
+        AdaptiveConcurrencyConfig {
+            initial: 1,
+            min: 1,
+            max: 1,
+            ..Default::default()
+        },
+    )
+    .expect("single-request adaptive delete bounds must be valid");
+
+    let remove_fut = deleter.remove_all(&dir);
+    let res = if let Some(ctx) = ctx {
+        let abort_notify = ctx.get_abort_notify();
+        match futures::future::select(pin!(abort_notify.notified()), pin!(remove_fut)).await {
+            futures::future::Either::Left(((), _)) => {
+                check_aborting(Some(ctx))?;
+                return Err(ErrorCode::aborting().with_context("vacuum drop table aborted"));
+            }
+            futures::future::Either::Right((res, _)) => res,
+        }
+    } else {
+        remove_fut.await
+    };
+
+    res.inspect_err(|err| {
         error!("failed to remove all in directory {}: {}", dir, err);
     })?;
 
@@ -70,9 +155,11 @@ async fn vacuum_drop_single_table(table_info: &TableInfo, operator: Operator) ->
 
 #[async_backtrace::framed]
 pub async fn vacuum_drop_tables_by_table_info(
+    ctx: Option<Arc<dyn TableContext>>,
     num_threads: usize,
     table_infos: Vec<(TableInfo, Operator)>,
 ) -> VacuumDropTablesResult {
+    check_aborting(ctx.as_deref())?;
     let start = Instant::now();
     let num_tables = table_infos.len();
 
@@ -90,13 +177,20 @@ pub async fn vacuum_drop_tables_by_table_info(
     );
 
     let failed_tables = if batch_size >= table_infos.len() {
-        do_vacuum_drop_table(table_infos).await?
+        do_vacuum_drop_table_inner(ctx, table_infos, true).await?
     } else {
+        if let Some(ctx) = ctx.as_deref() {
+            ctx.set_status_info(&format!(
+                "Vacuuming dropped tables in parallel ({} tables)",
+                num_tables
+            ));
+        }
+
         let mut chunks = table_infos.chunks(batch_size);
         let tasks = std::iter::from_fn(move || {
             chunks
                 .next()
-                .map(|tables| do_vacuum_drop_table(tables.to_vec()))
+                .map(|tables| do_vacuum_drop_table_inner(ctx.clone(), tables.to_vec(), false))
         });
 
         let result = execute_futures_in_parallel(
@@ -138,16 +232,19 @@ pub async fn vacuum_drop_tables_by_table_info(
 /// choice rather than a default.
 #[async_backtrace::framed]
 pub async fn vacuum_drop_tables(
+    ctx: Arc<dyn TableContext>,
     threads_nums: usize,
     tables: Vec<TableInfo>,
     safe_clone_table_ids: HashSet<u64>,
 ) -> VacuumDropTablesResult {
+    check_aborting(Some(ctx.as_ref()))?;
     let num_tables = tables.len();
     info!("vacuum_drop_tables {} tables", num_tables);
 
     let mut table_infos = Vec::with_capacity(num_tables);
     let mut failed_tables = HashSet::new();
     for table_info in tables {
+        check_aborting(Some(ctx.as_ref()))?;
         // Attached/shared tables do not own their physical data. Materialized
         // views and dynamic tables do, even though they reject user mutations.
         if table_info.is_shared()
@@ -195,7 +292,7 @@ pub async fn vacuum_drop_tables(
         }
     }
 
-    let failed = vacuum_drop_tables_by_table_info(threads_nums, table_infos).await?;
+    let failed = vacuum_drop_tables_by_table_info(Some(ctx), threads_nums, table_infos).await?;
     failed_tables.extend(failed);
     Ok(failed_tables)
 }

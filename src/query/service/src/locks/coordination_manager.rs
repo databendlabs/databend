@@ -132,6 +132,28 @@ impl CoordinationManager {
             .collect())
     }
 
+    /// Waits briefly for this query's dropped segment claims to be removed from Meta so an
+    /// immediate `RECLUSTER FINAL` fallback retry does not skip its own segments.
+    pub async fn wait_query_segment_claims_released(&self, ctx: &dyn TableContext, table_id: u64) {
+        let query_id = ctx.get_id();
+        let tenant = ctx.get_tenant();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let still_held = UserApiProvider::instance()
+                .get_meta_store_client()
+                .list_segment_claims(ListSegmentClaimsReq {
+                    tenant: tenant.clone(),
+                    table_id,
+                })
+                .await
+                .is_ok_and(|claims| claims.into_iter().any(|(_, m)| m.query_id == query_id));
+            if !still_held || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     pub async fn try_segment_claim(
         &self,
         ctx: Arc<QueryContext>,
