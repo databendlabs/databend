@@ -884,7 +884,7 @@ impl Binder {
             catalog,
             database,
             table,
-            limit: _,
+            limit,
         } = stmt;
 
         let (catalog, database, table) =
@@ -898,6 +898,7 @@ impl Binder {
             table,
             index_name,
             segment_locs: None,
+            limit: *limit,
         };
         Ok(Plan::RefreshTableIndex(Box::new(plan)))
     }

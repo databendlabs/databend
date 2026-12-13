@@ -153,6 +153,11 @@ pub struct QueryContextShared {
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
     executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
+    /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
+    /// delivered before `set_executor` attaches; never poisons `aborting`.
+    pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
+    /// Monotonic generation for isolating distributed exchange rounds under one query.
+    exchange_generation: AtomicUsize,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -294,6 +299,8 @@ impl QueryContextShared {
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
+            pending_round_error: Arc::new(Mutex::new(None)),
+            exchange_generation: AtomicUsize::new(0),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
@@ -886,6 +893,10 @@ impl QueryContextShared {
 
     pub fn set_executor(&self, executor: Arc<QueryPipelineExecutor>) -> Result<()> {
         let mut guard = self.executor.write();
+        if let Some(err) = self.pending_round_error.lock().take() {
+            executor.finish(Some(err.clone()));
+            return Err(err);
+        }
         match self.check_aborting() {
             Ok(_) => {
                 *guard = Arc::downgrade(&executor);
@@ -896,6 +907,35 @@ impl QueryContextShared {
                 Err(err.with_context("failed to set executor"))
             }
         }
+    }
+
+    /// Cancel only the current pipeline executor for a round-scoped retryable
+    /// error without permanently poisoning `aborting` / `error` on the shared context.
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        let guard = self.executor.write();
+        if let Some(executor) = guard.upgrade() {
+            executor.finish(Some(cause));
+        } else {
+            *self.pending_round_error.lock() = Some(cause);
+        }
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        *self.pending_round_error.lock() = None;
+    }
+
+    pub fn get_exchange_query_id(&self) -> String {
+        let id = self.init_query_id.read().clone();
+        let round = self.exchange_generation.load(Ordering::Relaxed);
+        if round == 0 {
+            id
+        } else {
+            format!("{id}-r{round}")
+        }
+    }
+
+    pub fn next_exchange_generation(&self) {
+        self.exchange_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn get_stage_attachment(&self) -> Option<StageAttachment> {
@@ -1004,6 +1044,28 @@ impl QueryContextShared {
         }
 
         memory_usage
+    }
+
+    pub fn get_max_node_memory_usage(&self) -> usize {
+        let mut max_usage = match self.mem_stat.read().as_ref() {
+            None => 0,
+            Some(mem_stat) => mem_stat.get_memory_usage(),
+        };
+
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            max_usage = max_usage.max(node_memory_updater.memory_usage.load(Ordering::Relaxed));
+        }
+
+        max_usage
+    }
+
+    /// Clear current remote node memory watermarks after a sub-round finishes
+    /// (preserving `peek_memory_usage` for query telemetry) so stale remote
+    /// heartbeats do not poison subsequent round planning.
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            node_memory_updater.memory_usage.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn get_nodes_peek_memory_usage(&self) -> HashMap<String, usize> {

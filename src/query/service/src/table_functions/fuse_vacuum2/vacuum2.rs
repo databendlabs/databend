@@ -179,6 +179,7 @@ mod tests {
 
         async fn do_vacuum_drop_tables(
             &self,
+            _ctx: Arc<dyn TableContext>,
             _threads_nums: usize,
             _tables: Vec<TableInfo>,
             _safe_clone_table_ids: HashSet<u64>,

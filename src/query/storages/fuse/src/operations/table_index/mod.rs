@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Table-index refresh entry points, planning and pipeline execution.
+//! Table-index refresh entry points, parallel planning, and 3-stage pipeline execution.
 
 use std::sync::Arc;
 
@@ -33,6 +33,11 @@ mod meta;
 mod plan;
 mod processors;
 mod refresh;
+
+pub use meta::IndexRefreshPartInfo;
+pub use meta::PlannedTableIndexRefresh;
+pub use plan::plan_refresh_table_index;
+pub use processors::IndexRefreshPartSource;
 
 pub async fn do_refresh_table_index(
     table: &FuseTable,

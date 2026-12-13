@@ -95,14 +95,22 @@ pub const LOCAL_CHANNEL_MAX_BYTES: usize = 20 * 1024 * 1024;
 pub fn create_local_block_senders(
     receive_channels: &ExchangeReceiveChannels,
 ) -> Vec<Arc<LocalBlockSender>> {
-    let semaphore = Arc::new(Semaphore::new(LOCAL_CHANNEL_MAX_BYTES));
+    create_local_block_senders_with_limit(receive_channels, LOCAL_CHANNEL_MAX_BYTES)
+}
+
+pub fn create_local_block_senders_with_limit(
+    receive_channels: &ExchangeReceiveChannels,
+    max_bytes_local_channel: usize,
+) -> Vec<Arc<LocalBlockSender>> {
+    let max_bytes_local_channel = max_bytes_local_channel.max(1);
+    let semaphore = Arc::new(Semaphore::new(max_bytes_local_channel));
 
     let mut outbound = Vec::<Arc<LocalBlockSender>>::with_capacity(receive_channels.senders.len());
     for sender in &receive_channels.senders {
         outbound.push(Arc::new(LocalBlockSender {
             semaphore: semaphore.clone(),
             sender: sender.clone(),
-            max_bytes_local_channel: LOCAL_CHANNEL_MAX_BYTES,
+            max_bytes_local_channel,
         }));
     }
 
