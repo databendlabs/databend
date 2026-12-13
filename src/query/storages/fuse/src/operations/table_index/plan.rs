@@ -165,8 +165,12 @@ pub async fn plan_refresh_table_index(
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
     let io_concurrency = (max_threads * 4).clamp(32, 128);
     let user_limit = limit.map(|v| v as usize);
+    let expected_checks = user_limit
+        .unwrap_or(snapshot.summary.block_count as usize)
+        .max(1);
+    let max_list_entries = expected_checks.saturating_mul(8).clamp(4_096, 1_000_000);
 
-    let mut presence = IndexPresence::new(operator.clone(), Some(ctx.clone()));
+    let mut presence = IndexPresence::new(operator.clone(), Some(ctx.clone()), max_list_entries);
     let mut part_infos = Vec::new();
     let mut offset = 0usize;
 
@@ -329,7 +333,7 @@ pub async fn plan_refresh_table_index(
         part_infos.len(),
         specs.len(),
         start.elapsed().as_millis(),
-        presence.listed.len(),
+        presence.listed_count(),
     );
     if part_infos.is_empty() {
         return Ok(None);
@@ -414,25 +418,36 @@ pub(crate) async fn load_existing_spatial_meta(
 }
 
 /// Verifies inverted/vector index objects exist with expected sizes, promoting hot v2
-/// directory prefixes from per-object `stat` to a single paginated `LIST`.
+/// directory prefixes from per-object `stat` to a bounded paginated `LIST`.
 struct IndexPresence {
     operator: Operator,
     ctx: Option<Arc<dyn TableContext>>,
-    /// Cached `prefix -> { path -> size }` (`0` means LIST omitted size and falls back to `stat`).
-    listed: HashMap<String, HashMap<String, u64>>,
+    /// Cached `prefix -> Some({ path -> size })` (`0` means LIST omitted size and falls back to
+    /// `stat`), or `None` when the prefix exceeded `max_list_entries` and stays on targeted `stat`.
+    listed: HashMap<String, Option<HashMap<String, u64>>>,
     seen: HashMap<String, usize>,
     threshold: usize,
+    max_list_entries: usize,
 }
 
 impl IndexPresence {
-    fn new(operator: Operator, ctx: Option<Arc<dyn TableContext>>) -> Self {
+    fn new(
+        operator: Operator,
+        ctx: Option<Arc<dyn TableContext>>,
+        max_list_entries: usize,
+    ) -> Self {
         Self {
             operator,
             ctx,
             listed: HashMap::new(),
             seen: HashMap::new(),
             threshold: PREFIX_LIST_THRESHOLD,
+            max_list_entries,
         }
+    }
+
+    fn listed_count(&self) -> usize {
+        self.listed.values().filter(|v| v.is_some()).count()
     }
 
     async fn find_missing(
@@ -461,7 +476,13 @@ impl IndexPresence {
                 .collect();
             to_list.sort_unstable();
             for prefix in to_list {
-                let entries = list_prefix_sizes(&self.operator, &prefix, self.ctx.as_ref()).await?;
+                let entries = list_prefix_sizes(
+                    &self.operator,
+                    &prefix,
+                    self.ctx.as_ref(),
+                    self.max_list_entries,
+                )
+                .await?;
                 self.listed.insert(prefix, entries);
             }
         }
@@ -470,8 +491,9 @@ impl IndexPresence {
         let mut stat_jobs = Vec::new();
         for (slot, spec_idx, path, expected_size) in checks {
             if let Some(prefix) = index_v2_prefix(path) {
-                if let Some(entries) = self.listed.get(prefix) {
-                    match entries.get(path.trim_start_matches('/')).copied() {
+                match self.listed.get(prefix) {
+                    Some(Some(entries)) => match entries.get(path.trim_start_matches('/')).copied()
+                    {
                         None => {
                             missing.push((*slot, *spec_idx));
                             continue;
@@ -483,9 +505,11 @@ impl IndexPresence {
                             continue;
                         }
                         Some(_) => {}
+                    },
+                    Some(None) => {}
+                    None => {
+                        *self.seen.entry(prefix.to_string()).or_insert(0) += 1;
                     }
-                } else {
-                    *self.seen.entry(prefix.to_string()).or_insert(0) += 1;
                 }
             }
             stat_jobs.push((*slot, *spec_idx, path.clone(), *expected_size));
@@ -526,10 +550,11 @@ async fn list_prefix_sizes(
     operator: &Operator,
     prefix: &str,
     ctx: Option<&Arc<dyn TableContext>>,
-) -> Result<HashMap<String, u64>> {
+    max_entries: usize,
+) -> Result<Option<HashMap<String, u64>>> {
     let mut lister = match operator.lister_with(prefix).await {
         Ok(lister) => lister,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Some(HashMap::new())),
         Err(error) => return Err(error.into()),
     };
     let mut sizes = HashMap::new();
@@ -543,13 +568,16 @@ async fn list_prefix_sizes(
                 .map_err(|e| e.with_context("planning table index refresh"))?;
         }
         if !entry.metadata().is_dir() {
+            if sizes.len() >= max_entries {
+                return Ok(None);
+            }
             sizes.insert(
                 entry.path().trim_start_matches('/').to_string(),
                 entry.metadata().content_length(),
             );
         }
     }
-    Ok(sizes)
+    Ok(Some(sizes))
 }
 
 async fn index_file_present(operator: &Operator, path: &str, expected_size: u64) -> Result<bool> {
@@ -590,7 +618,7 @@ mod tests {
         operator.write(&p1_c, vec![9]).await?;
         operator.write(&p2_a, vec![7, 8]).await?;
 
-        let mut presence = IndexPresence::new(operator.clone(), None);
+        let mut presence = IndexPresence::new(operator.clone(), None, 100);
         presence.threshold = 3;
         // Small non-eager batch stays on `stat`; wrong expected size marks slot 1 missing.
         let m1 = presence
@@ -601,7 +629,7 @@ mod tests {
             )
             .await?;
         assert_eq!(m1, vec![(1, 0)]);
-        assert_eq!(presence.listed.len(), 0);
+        assert_eq!(presence.listed_count(), 0);
 
         // Next batch promotes table 42's prefix to LIST while leaving clone source (1 check) on stat.
         let m2 = presence
@@ -618,7 +646,42 @@ mod tests {
             )
             .await?;
         assert_eq!(m2, vec![(3, 0)]);
-        assert_eq!(presence.listed.len(), 1);
+        assert_eq!(presence.listed_count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_presence_checker_bounds_oversized_prefix_list_and_falls_back_to_stat()
+    -> Result<()> {
+        let operator = Operator::new(Memory::default())?.finish();
+        let ts = TableMetaTimestamps::new(None, Duration::zero());
+        let src = TableMetaLocationGenerator::new("1/7".to_string());
+
+        let mut paths = Vec::new();
+        for _ in 0..6 {
+            let p = src.gen_inverted_index_v2_location("v1", ts);
+            operator.write(&p, vec![1, 2]).await?;
+            paths.push(p);
+        }
+        let absent = src.gen_inverted_index_v2_location("v1", ts);
+
+        let mut presence = IndexPresence::new(operator, None, 4);
+        presence.threshold = 2;
+        let missing = presence
+            .find_missing(
+                &[
+                    (0, 0, paths[0].clone(), 2),
+                    (1, 0, paths[1].clone(), 99),
+                    (2, 0, absent, 2),
+                ],
+                4,
+                true,
+            )
+            .await?;
+        assert_eq!(missing, vec![(1, 0), (2, 0)]);
+        // Oversized prefix (>4 entries) bailed out of LIST and cached `None` to avoid re-listing.
+        assert_eq!(presence.listed_count(), 0);
+        assert_eq!(presence.listed.get("1/7/_i_i_v2/v1/"), Some(&None));
         Ok(())
     }
 

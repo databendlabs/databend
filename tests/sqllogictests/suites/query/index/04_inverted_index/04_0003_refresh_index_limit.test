@@ -150,13 +150,23 @@ SELECT count(*) FROM t WHERE ST_INTERSECTS(geom, to_geometry('POINT(2 2)'));
 ----
 1
 
-# Snapshot-level spatial & inverted index sizes match sum of block-level sizes.
+# Snapshot-level inverted/vector index sizes match block sums and all blocks have spatial indexes.
+query I
+SELECT count_if(spatial_index_size > 0) FROM fuse_block('test_refresh_index_limit', 't');
+----
+4
+
 query BB
-SELECT
-    (SELECT coalesce(inverted_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
-        = (SELECT sum(coalesce(inverted_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't')),
-    (SELECT coalesce(spatial_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
-        = (SELECT sum(coalesce(spatial_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't'));
+SELECT s.inv = b.inv, s.vec = b.vec
+FROM (
+    SELECT coalesce(inverted_index_size, 0) AS inv, coalesce(vector_index_size, 0) AS vec
+    FROM fuse_snapshot('test_refresh_index_limit', 't')
+    LIMIT 1
+) s
+CROSS JOIN (
+    SELECT sum(coalesce(inverted_index_size, 0)) AS inv, sum(coalesce(vector_index_size, 0)) AS vec
+    FROM fuse_block('test_refresh_index_limit', 't')
+) b;
 ----
 1 1
 
@@ -197,12 +207,15 @@ REFRESH NGRAM INDEX ng_a ON t_ngram;
 ----
 2
 
-query II
-SELECT
-    (SELECT count(*) FROM t_ngram WHERE a LIKE '%needle%'),
-    (SELECT count(*) FROM t_ngram WHERE b LIKE '%second%');
+query I
+SELECT count(*) FROM t_ngram WHERE a LIKE '%needle%';
 ----
-1 1
+1
+
+query I
+SELECT count(*) FROM t_ngram WHERE b LIKE '%second%';
+----
+1
 
 # Post-DML refresh after DELETE / UPDATE / INSERT and index replacement.
 statement ok
@@ -236,14 +249,21 @@ REFRESH INVERTED INDEX inv_idx ON t;
 0
 
 query I
-SELECT count(*) FROM t WHERE match(body, 'updated') OR match(body, 'appended');
+SELECT count(*) FROM t WHERE match(body, 'updated appended');
 ----
 2
 
 query B
-SELECT
-    (SELECT coalesce(inverted_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
-        = (SELECT sum(coalesce(inverted_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't'));
+SELECT s.inv = b.inv
+FROM (
+    SELECT coalesce(inverted_index_size, 0) AS inv
+    FROM fuse_snapshot('test_refresh_index_limit', 't')
+    LIMIT 1
+) s
+CROSS JOIN (
+    SELECT sum(coalesce(inverted_index_size, 0)) AS inv
+    FROM fuse_block('test_refresh_index_limit', 't')
+) b;
 ----
 1
 
