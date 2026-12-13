@@ -27,12 +27,13 @@ pub enum ConflictResolveContext {
     None,
     AppendOnly((SnapshotMerged, TableSchemaRef)),
     ModifiedSegmentExistsInLatest(SnapshotChanges),
+    RefreshSegments(RefreshSnapshotChanges),
 }
 
 impl ConflictResolveContext {
     pub fn logical_insert_rows(&self, deleted_rows: u64) -> u64 {
         match self {
-            ConflictResolveContext::None => 0,
+            ConflictResolveContext::None | ConflictResolveContext::RefreshSegments(_) => 0,
             ConflictResolveContext::AppendOnly((merged, _)) => merged.merged_statistics.row_count,
             ConflictResolveContext::ModifiedSegmentExistsInLatest(changes) => changes
                 .merged_statistics
@@ -91,6 +92,29 @@ impl ConflictResolveContext {
             }
         }
         Some((removed, replaced))
+    }
+
+    /// Maps refreshed segments from `base_segments` onto `latest_segments`, silently skipping
+    /// any segment that was concurrently replaced or removed (e.g. by auto-compact or DML).
+    pub fn resolve_refresh_segments<'a>(
+        base_segments: &[Location],
+        latest_segments: &[Location],
+        replaced_segments: &'a HashMap<usize, RefreshSegmentChange>,
+    ) -> Vec<(usize, &'a RefreshSegmentChange)> {
+        let latest_positions = latest_segments
+            .iter()
+            .enumerate()
+            .map(|(i, loc)| (loc, i))
+            .collect::<HashMap<_, usize>>();
+        let mut surviving = Vec::with_capacity(replaced_segments.len());
+        for (&base_pos, change) in replaced_segments {
+            if let Some(origin_segment) = base_segments.get(base_pos)
+                && let Some(&latest_pos) = latest_positions.get(origin_segment)
+            {
+                surviving.push((latest_pos, change));
+            }
+        }
+        surviving
     }
 
     pub fn merge_segments(
@@ -167,4 +191,100 @@ impl SnapshotChanges {
 pub struct SnapshotMerged {
     pub merged_segments: Vec<Location>,
     pub merged_statistics: Statistics,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
+pub struct RefreshSegmentStats {
+    pub perfect_block_count: u64,
+    pub index_size: u64,
+    pub bloom_index_size: u64,
+    pub ngram_index_size: u64,
+    pub inverted_index_size: u64,
+    pub vector_index_size: u64,
+    pub spatial_index_size: u64,
+    pub virtual_column_size: u64,
+    pub virtual_block_count: u64,
+}
+
+impl RefreshSegmentStats {
+    pub fn from_statistics(stats: &Statistics) -> Self {
+        Self {
+            perfect_block_count: stats.perfect_block_count,
+            index_size: stats.index_size,
+            bloom_index_size: stats.bloom_index_size.unwrap_or_default(),
+            ngram_index_size: stats.ngram_index_size.unwrap_or_default(),
+            inverted_index_size: stats.inverted_index_size.unwrap_or_default(),
+            vector_index_size: stats.vector_index_size.unwrap_or_default(),
+            spatial_index_size: stats.spatial_index_size.unwrap_or_default(),
+            virtual_column_size: stats.virtual_column_size.unwrap_or_default(),
+            virtual_block_count: stats.virtual_block_count.unwrap_or_default(),
+        }
+    }
+
+    pub fn apply_delta_to(&self, new: &Self, target: &mut Statistics) {
+        fn apply_opt(cur: &mut Option<u64>, origin: u64, new: u64) {
+            let updated = cur
+                .unwrap_or_default()
+                .saturating_add(new)
+                .saturating_sub(origin);
+            *cur = (updated > 0).then_some(updated);
+        }
+
+        target.perfect_block_count = target
+            .perfect_block_count
+            .saturating_add(new.perfect_block_count)
+            .saturating_sub(self.perfect_block_count)
+            .min(target.block_count);
+        target.index_size = target
+            .index_size
+            .saturating_add(new.index_size)
+            .saturating_sub(self.index_size);
+        apply_opt(
+            &mut target.bloom_index_size,
+            self.bloom_index_size,
+            new.bloom_index_size,
+        );
+        apply_opt(
+            &mut target.ngram_index_size,
+            self.ngram_index_size,
+            new.ngram_index_size,
+        );
+        apply_opt(
+            &mut target.inverted_index_size,
+            self.inverted_index_size,
+            new.inverted_index_size,
+        );
+        apply_opt(
+            &mut target.vector_index_size,
+            self.vector_index_size,
+            new.vector_index_size,
+        );
+        apply_opt(
+            &mut target.spatial_index_size,
+            self.spatial_index_size,
+            new.spatial_index_size,
+        );
+        apply_opt(
+            &mut target.virtual_column_size,
+            self.virtual_column_size,
+            new.virtual_column_size,
+        );
+        apply_opt(
+            &mut target.virtual_block_count,
+            self.virtual_block_count,
+            new.virtual_block_count,
+        );
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+pub struct RefreshSegmentChange {
+    pub location: Location,
+    pub origin_stats: RefreshSegmentStats,
+    pub new_stats: RefreshSegmentStats,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
+pub struct RefreshSnapshotChanges {
+    pub replaced_segments: HashMap<usize, RefreshSegmentChange>,
 }

@@ -106,6 +106,18 @@ impl TransformMergeCommitMeta {
                     l_schema,
                 )))
             }
+            (
+                ConflictResolveContext::RefreshSegments(mut l),
+                ConflictResolveContext::RefreshSegments(r),
+            ) => {
+                for (pos, change) in r.replaced_segments {
+                    assert!(
+                        l.replaced_segments.insert(pos, change).is_none(),
+                        "overlapping refresh segment index {pos}"
+                    );
+                }
+                Ok(ConflictResolveContext::RefreshSegments(l))
+            }
             (ConflictResolveContext::None, ctx) | (ctx, ConflictResolveContext::None) => Ok(ctx),
             _ => Err(ErrorCode::Internal(
                 "conflict resolve context types do not match".to_string(),

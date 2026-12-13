@@ -403,6 +403,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     && changes.replaced_segments.is_empty()
                     && changes.removed_segment_indexes.is_empty()
             }
+            ConflictResolveContext::RefreshSegments(changes) => {
+                changes.replaced_segments.is_empty()
+            }
             ConflictResolveContext::AppendOnly((merged, _)) => {
                 allow_append_only_skip && merged.merged_segments.is_empty()
             }
@@ -577,6 +580,20 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // - or change-tracking state is NOT changed.
                 //    in this case, we only need standard conflict resolution.
                 // therefore, we can safely proceed.
+
+                if self.snapshot_gen.is_noop_against(&previous) {
+                    info!(
+                        event = "commit.refresh_noop",
+                        table_id = table_info.ident.table_id,
+                        retries = self.retries;
+                        "All refreshed segments were concurrently superseded; skipping commit"
+                    );
+                    self.ctx.set_status_info(
+                        "All refreshed segments were concurrently superseded, skip commit",
+                    );
+                    self.state = State::Finish;
+                    return Ok(());
+                }
 
                 let mut table_statistics = table_stats_gen.take_table_statistics();
                 let logical_delta = self.snapshot_gen.logical_change_delta(&previous);

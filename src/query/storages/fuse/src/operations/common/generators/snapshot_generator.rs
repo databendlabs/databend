@@ -45,6 +45,12 @@ pub trait SnapshotGenerator {
         false
     }
 
+    /// Returns true if rebasing against `previous` leaves no effective segment mutations
+    /// to publish (e.g. every refreshed segment was concurrently replaced or removed).
+    fn is_noop_against(&self, _previous: &Option<Arc<TableSnapshot>>) -> bool {
+        false
+    }
+
     fn generate_new_snapshot(
         &self,
         table_info: &TableInfo,

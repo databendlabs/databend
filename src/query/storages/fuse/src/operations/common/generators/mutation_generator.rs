@@ -76,6 +76,20 @@ impl SnapshotGenerator for MutationGenerator {
         matches!(self.mutation_kind, MutationKind::Recluster)
     }
 
+    fn is_noop_against(&self, previous: &Option<Arc<TableSnapshot>>) -> bool {
+        match &self.conflict_resolve_ctx {
+            ConflictResolveContext::RefreshSegments(ctx) => {
+                ConflictResolveContext::resolve_refresh_segments(
+                    self.base_snapshot.segments(),
+                    previous.segments(),
+                    &ctx.replaced_segments,
+                )
+                .is_empty()
+            }
+            _ => false,
+        }
+    }
+
     fn do_generate_new_snapshot(
         &self,
         table_info: &TableInfo,
@@ -85,6 +99,64 @@ impl SnapshotGenerator for MutationGenerator {
         table_stats_gen: TableStatsGenerator,
     ) -> Result<TableSnapshot> {
         match &self.conflict_resolve_ctx {
+            ConflictResolveContext::RefreshSegments(ctx) => {
+                let surviving = ConflictResolveContext::resolve_refresh_segments(
+                    self.base_snapshot.segments(),
+                    previous.segments(),
+                    &ctx.replaced_segments,
+                );
+                if surviving.is_empty() {
+                    metrics_inc_commit_mutation_unresolvable_conflict();
+                    return Err(ErrorCode::UnresolvableConflict(format!(
+                        "conflict resolve context:{:?}",
+                        self.conflict_resolve_ctx
+                    )));
+                }
+                let snapshot_changed = self.base_snapshot.snapshot_id() != previous.snapshot_id();
+                let skipped_segment_count = ctx.replaced_segments.len() - surviving.len();
+                if snapshot_changed || skipped_segment_count > 0 {
+                    info!(
+                        event = "commit.refresh_segments_rebased",
+                        table_id = table_info.ident.table_id,
+                        operation = self.mutation_kind.to_string().to_ascii_lowercase().as_str(),
+                        snapshot_changed,
+                        surviving_segment_count = surviving.len(),
+                        skipped_segment_count;
+                        "Refresh segments rebased against latest snapshot"
+                    );
+                }
+                metrics_inc_commit_mutation_modified_segment_exists_in_latest();
+
+                let mut new_segments = previous.segments().to_vec();
+                let mut new_summary = previous.summary();
+                new_summary.virtual_segment_schema = None;
+                new_summary.virtual_col_stats = None;
+                new_summary.spatial_stats = None;
+                for (latest_pos, change) in surviving {
+                    new_segments[latest_pos] = change.location.clone();
+                    change
+                        .origin_stats
+                        .apply_delta_to(&change.new_stats, &mut new_summary);
+                }
+
+                let table_statistics_location = table_stats_gen.table_statistics_location();
+                for (id, ndv) in table_stats_gen.column_distinct_values() {
+                    if let Some(stats) = new_summary.col_stats.get_mut(&id) {
+                        stats.distinct_of_values = Some(ndv);
+                    }
+                }
+                new_summary.additional_stats_meta = table_stats_gen.additional_stats_meta();
+                TableSnapshot::try_new(
+                    Some(table_info.ident.seq),
+                    previous.clone(),
+                    table_info.schema().as_ref().clone(),
+                    new_summary,
+                    new_segments,
+                    cluster_key_info,
+                    table_statistics_location,
+                    table_meta_timestamps,
+                )
+            }
             ConflictResolveContext::ModifiedSegmentExistsInLatest(ctx) => {
                 if let Some((removed, replaced)) =
                     ConflictResolveContext::is_modified_segments_exists_in_latest(

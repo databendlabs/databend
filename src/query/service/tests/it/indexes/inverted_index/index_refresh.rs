@@ -664,6 +664,134 @@ async fn test_refresh_rebases_over_concurrent_insert_and_unrelated_index() -> an
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refresh_rebases_when_subset_or_all_segments_superseded() -> anyhow::Result<()> {
+    let fixture = refresh_batch_fixture(RefreshBatchMode::StaleAndValid).await?;
+    let (before, _) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(before.segments.len(), 3);
+    let table_fqn = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+
+    // 1. Partial supersession: DELETE removes one of the 3 segments while REFRESH is in flight.
+    // The 2 surviving segments must still rebase and publish with exact summary index sizes.
+    let ctx = fixture.new_query_ctx().await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse = FuseTable::try_from_table(table.as_ref())?;
+    let names = vec!["inv1".to_string()];
+    let mut pipeline = Pipeline::create();
+    assert_eq!(
+        fuse.do_refresh_indexes(
+            ctx.clone(),
+            &names,
+            Some(before.segments.clone()),
+            &mut pipeline,
+        )
+        .await?,
+        3
+    );
+
+    fixture
+        .execute_command(&format!("DELETE FROM {table_fqn} WHERE a = 'alpha'"))
+        .await?;
+    let (after_delete, _) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(after_delete.summary.row_count, 5);
+    assert_eq!(after_delete.segments.len(), 3);
+    assert_eq!(
+        after_delete
+            .segments
+            .iter()
+            .filter(|seg| before.segments.contains(seg))
+            .count(),
+        2
+    );
+
+    let rewritten_segment = after_delete
+        .segments
+        .iter()
+        .find(|seg| !before.segments.contains(seg))
+        .expect("DELETE must rewrite one segment")
+        .clone();
+
+    PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx)?)?
+        .execute()
+        .await?;
+
+    let (after_partial, blocks) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(
+        after_partial.prev_snapshot_id.unwrap().0,
+        after_delete.snapshot_id
+    );
+    assert_eq!(after_partial.summary.row_count, 5);
+    assert_eq!(blocks.len(), 3);
+    assert!(
+        after_partial.segments.contains(&rewritten_segment),
+        "concurrently rewritten segment must be preserved untouched"
+    );
+    assert_eq!(
+        after_partial
+            .segments
+            .iter()
+            .filter(|seg| before.segments.contains(seg))
+            .count(),
+        0,
+        "all surviving base segments must be replaced by refreshed segments"
+    );
+    let latest_table = fixture.latest_default_table().await?;
+    let inv1_ver = &latest_table.get_table_info().meta.indexes["inv1"].version;
+    for block in &blocks {
+        assert_eq!(
+            block
+                .inverted_index_meta("inv1")
+                .map(|m| m.index_version.as_str()),
+            Some(inv1_ver.as_str())
+        );
+    }
+    let expected_inv_size: u64 = blocks.iter().filter_map(|b| b.inverted_index_size).sum();
+    assert_eq!(
+        after_partial
+            .summary
+            .inverted_index_size
+            .unwrap_or_default(),
+        expected_inv_size
+    );
+
+    // 2. Full supersession: OPTIMIZE COMPACT replaces every remaining segment while another
+    // REFRESH is in flight -> CommitSink treats 0 surviving segments as a clean no-op.
+    let ctx2 = fixture.new_query_ctx().await?;
+    let table2 = fixture.latest_default_table().await?;
+    let fuse2 = FuseTable::try_from_table(table2.as_ref())?;
+    let names2 = vec!["vec1".to_string()];
+    let mut pipeline2 = Pipeline::create();
+    assert_eq!(
+        fuse2
+            .do_refresh_indexes(
+                ctx2.clone(),
+                &names2,
+                Some(after_partial.segments.clone()),
+                &mut pipeline2,
+            )
+            .await?,
+        2
+    );
+
+    fixture
+        .execute_command(&format!("OPTIMIZE TABLE {table_fqn} COMPACT"))
+        .await?;
+    let (after_compact, _) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(after_compact.segments.len(), 1);
+
+    PipelineCompleteExecutor::try_create(pipeline2, ExecutorSettings::try_create(ctx2)?)?
+        .execute()
+        .await?;
+
+    let (after_noop, _) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(after_noop.snapshot_id, after_compact.snapshot_id);
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefreshBatchMode {
     VirtualMetadata,
