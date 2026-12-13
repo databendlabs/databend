@@ -23,6 +23,7 @@ use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::to_sql;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
@@ -141,6 +142,11 @@ impl Planner {
             .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
             .collect::<Vec<_>>();
 
+        // The key must tell different statements apart, which `Display` does not
+        // guarantee. A statement that cannot be written as SQL is not cached.
+        let Ok(stmt_sql) = to_sql(stmt) else {
+            return Ok(None);
+        };
         let func_ctx = self.ctx.get_function_context()?;
         let params =
             LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
@@ -153,19 +159,15 @@ impl Planner {
             )
         };
         let (cache_key, params) = match params {
-            Some(params) => {
-                // The statement is formatted once, for its key and for the plans of its values.
-                let formatted_stmt = stmt.to_string();
-                (
-                    key_of(&formatted_stmt)?,
-                    Some(BoundParams {
-                        cache_key: key_of(&params.key)?,
-                        params: params.params,
-                        formatted_stmt,
-                    }),
-                )
-            }
-            None => (key_of(stmt)?, None),
+            Some(params) => (
+                key_of(&stmt_sql)?,
+                Some(BoundParams {
+                    cache_key: key_of(&params.key)?,
+                    params: params.params,
+                    formatted_stmt: stmt_sql,
+                }),
+            ),
+            None => (key_of(&stmt_sql)?, None),
         };
         Ok(Some(PlanCacheContext {
             cache_key,

@@ -28,6 +28,7 @@ use databend_common_ast::ast::ScheduleOptions;
 use databend_common_ast::ast::ShowTasksStmt;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TaskSql;
+use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::parse_sql;
@@ -213,7 +214,7 @@ impl Binder {
             schedule_opts: schedule_opts.clone(),
             suspend_task_after_num_failures: *suspend_task_after_num_failures,
             after: after.clone(),
-            when_condition: when_condition.as_ref().map(|expr| expr.to_string()),
+            when_condition: when_condition.as_ref().map(to_sql).transpose()?,
             comment: comments.clone(),
             session_parameters: session_parameters.clone(),
             error_integration: error_integration.clone(),

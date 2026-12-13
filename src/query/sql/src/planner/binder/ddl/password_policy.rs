@@ -106,7 +106,7 @@ impl Binder {
         bind_context: &mut BindContext,
         show_options: &Option<ShowOptions>,
     ) -> Result<Plan> {
-        let (show_limit, limit_str) = get_show_options(show_options, None);
+        let (show_limit, limit_str) = get_show_options(show_options, None)?;
         let query = format!(
             "SELECT name, comment, options FROM default.system.password_policies {} order by name {}",
             show_limit, limit_str,

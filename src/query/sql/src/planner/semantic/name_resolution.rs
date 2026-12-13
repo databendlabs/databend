@@ -14,14 +14,17 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::MapAccessor;
+use databend_common_ast::ast::quote::NamePosition;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::ast::quote::ident_needs_quote;
-use databend_common_ast::ast::quote::ident_opt_quote;
-use databend_common_ast::parser::Dialect;
+use databend_common_ast::ast::quote::ident_needs_quote_at;
+use databend_common_ast::ast::quote::stored_key_column_quote;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -79,6 +82,33 @@ impl NameResolutionContext {
                 ident_type: ident.ident_type,
             }
         }
+    }
+
+    /// Invert `normalize_identifier` for an already resolved name under the same
+    /// session settings. Quote only when needed: quoted and unquoted names can
+    /// have different case rules.
+    pub fn resolved_identifier(
+        &self,
+        span: Span,
+        name: impl Into<String>,
+        position: NamePosition,
+    ) -> Result<Identifier> {
+        let name = name.into();
+        let lowercase = name == name.to_lowercase();
+        let quote = if !ident_needs_quote_at(&name, position)
+            && (self.unquoted_ident_case_sensitive || lowercase)
+        {
+            None
+        } else if self.quoted_ident_case_sensitive || lowercase {
+            Some('`')
+        } else {
+            return Err(ErrorCode::SemanticError(format!(
+                "no identifier names {} with the identifier case settings of this session",
+                QuotedString(&name, '\'')
+            ))
+            .set_span(span));
+        };
+        Ok(Identifier::from_name_with_quoted(span, name, quote))
     }
 
     pub fn not_found_suggest(&self, ident: &Identifier) -> Option<NameResolutionSuggest> {
@@ -178,7 +208,7 @@ impl<'a> IdentifierNormalizer<'a> {
 }
 
 #[derive(VisitorMut)]
-#[visitor(Identifier(enter))]
+#[visitor(Identifier(enter), MapAccessor(enter))]
 pub struct VariableNormalizer<'a> {
     pub ctx: &'a NameResolutionContext,
     pub table_ctx: Arc<dyn TableContext>,
@@ -201,27 +231,42 @@ impl<'a> VariableNormalizer<'a> {
         }
     }
 
+    // A map key is not folded, so its value is resolved here, before its identifier is
+    // entered.
+    fn enter_map_accessor(&mut self, accessor: &mut MapAccessor) {
+        if let MapAccessor::Colon { key } = accessor
+            && key.is_variable()
+        {
+            self.resolve_variable(key, false);
+        }
+    }
+
     fn enter_identifier(&mut self, ident: &mut Identifier) {
         if ident.is_variable() {
-            let mut normalized_ident = self.ctx.normalize_identifier(ident);
-
-            let scalar = self.table_ctx.get_variable(&normalized_ident.name);
-            if let Some(Scalar::String(s)) = scalar {
-                normalized_ident.name = s;
-                normalized_ident.ident_type = IdentifierType::None;
-            } else {
-                self.error = Some(ErrorCode::SemanticError(format!(
-                    "invalid variable identifier {} in session",
-                    normalized_ident.name
-                )));
-            }
-            *ident = normalized_ident;
+            self.resolve_variable(ident, !self.ctx.unquoted_ident_case_sensitive);
         } else if ident.is_hole() {
             self.error = Some(ErrorCode::SemanticError(format!(
                 "invalid hole identifier {}, maybe you want to use ${}",
                 ident.name, ident.name,
             )));
         }
+    }
+
+    fn resolve_variable(&mut self, ident: &mut Identifier, folds: bool) {
+        let mut normalized_ident = self.ctx.normalize_identifier(ident);
+
+        let scalar = self.table_ctx.get_variable(&normalized_ident.name);
+        if let Some(Scalar::String(s)) = scalar {
+            // Preserve the raw name for binding and Display; only to_sql quotes it.
+            normalized_ident.name = s;
+            normalized_ident.ident_type = IdentifierType::VariableValue { folds };
+        } else {
+            self.error = Some(ErrorCode::SemanticError(format!(
+                "invalid variable identifier {} in session",
+                normalized_ident.name
+            )));
+        }
+        *ident = normalized_ident;
     }
 }
 
@@ -242,6 +287,6 @@ impl<'a> StoredKeyNormalizer<'a> {
             return;
         };
         *ident = self.ctx.normalize_identifier(ident);
-        ident.quote = ident_opt_quote(&ident.name, false, true, Dialect::default());
+        ident.quote = stored_key_column_quote(&ident.name);
     }
 }

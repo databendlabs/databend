@@ -22,6 +22,7 @@ use databend_common_ast::ast::ShowViewsStmt;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
+use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::WalkMut;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
@@ -79,7 +80,7 @@ impl Binder {
             .collect::<Vec<_>>();
         let mut visitor = ViewRewriter::new(&database, self.name_resolution_ctx.clone());
         query.walk_mut(&mut visitor)?;
-        let subquery = format!("{}", query);
+        let subquery = to_sql(&query)?;
         let query_plan = if lineage_enabled() {
             match self.view_query_plan(&query, &catalog, &database).await {
                 Ok(plan) => Some(Box::new(plan)),
@@ -211,7 +212,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
                 select_builder.build()
             }
         };

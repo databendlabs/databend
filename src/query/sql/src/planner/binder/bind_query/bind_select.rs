@@ -38,6 +38,7 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::Walk;
@@ -656,7 +657,7 @@ impl SelectRewriter {
                 )?;
             }
             PivotValues::Subquery(subquery) => {
-                let query_sql = subquery.to_string();
+                let query_sql = to_sql(subquery)?;
                 if let Some(subquery_executor) = &self.subquery_executor {
                     let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
@@ -686,7 +687,7 @@ impl SelectRewriter {
                     // Build a query to get all distinct values from the pivot column
                     let mut query_sql = format!(
                         "SELECT DISTINCT {} FROM ({}) AS pivot_source",
-                        pivot.value_column,
+                        to_sql(&pivot.value_column)?,
                         self.build_pivot_source_query(stmt)?
                     );
 
@@ -697,7 +698,7 @@ impl SelectRewriter {
                             if i > 0 {
                                 query_sql.push_str(", ");
                             }
-                            query_sql.push_str(&order_expr.to_string());
+                            query_sql.push_str(&to_sql(order_expr)?);
                         }
                     }
 
@@ -895,7 +896,7 @@ impl SelectRewriter {
                 }
                 let mut from_item = from_item.clone();
                 Self::strip_pivot(&mut from_item);
-                source_query.push_str(&from_item.to_string());
+                source_query.push_str(&to_sql(&from_item)?);
             }
         } else {
             return Err(ErrorCode::SemanticError(
@@ -906,19 +907,19 @@ impl SelectRewriter {
         // Add WHERE clause if present
         if let Some(where_clause) = &stmt.selection {
             source_query.push_str(" WHERE ");
-            source_query.push_str(&where_clause.to_string());
+            source_query.push_str(&to_sql(where_clause)?);
         }
 
         // Add GROUP BY clause if present
         if let Some(group_by) = &stmt.group_by {
             source_query.push_str(" GROUP BY ");
-            source_query.push_str(&group_by.to_string());
+            source_query.push_str(&to_sql(group_by)?);
         }
 
         // Add HAVING clause if present
         if let Some(having) = &stmt.having {
             source_query.push_str(" HAVING ");
-            source_query.push_str(&having.to_string());
+            source_query.push_str(&to_sql(having)?);
         }
 
         Ok(source_query)

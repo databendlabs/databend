@@ -21,6 +21,7 @@ use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Query;
+use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::VisitResult;
 use databend_common_ast::visit::Visitor;
@@ -63,7 +64,7 @@ pub(crate) fn execute_subquery_for_scalar(
     expr: &Expr,
     definition_scope: &DefinitionScope,
 ) -> Result<Scalar> {
-    let sql = format!("SELECT {}", expr);
+    let sql = format!("SELECT {}", to_sql(expr)?);
     let scope = definition_scope.clone();
     let data_blocks = databend_common_base::runtime::block_on(async {
         subquery_executor.execute_query_in_scope(&sql, scope).await

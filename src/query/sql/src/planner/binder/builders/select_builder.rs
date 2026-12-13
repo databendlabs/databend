@@ -16,6 +16,10 @@
 
 use core::fmt::Write;
 
+use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::to_sql;
+use databend_common_exception::Result;
+
 pub struct SelectBuilder {
     from: String,
     columns: Vec<String>,
@@ -40,6 +44,16 @@ impl SelectBuilder {
     pub fn with_filter(&mut self, col_name: impl Into<String>) -> &mut Self {
         self.filters.push(col_name.into());
         self
+    }
+
+    /// Add `expr`, a condition from the AST, such as the `WHERE` of `SHOW ... WHERE`.
+    ///
+    /// It is written as SQL text parsed again in this session, in parentheses: the
+    /// filters are joined with `AND`, which binds tighter than an `OR` in `expr`.
+    pub fn with_filter_expr(&mut self, expr: &Expr) -> Result<&mut Self> {
+        let expr = to_sql(expr)?;
+        self.filters.push(format!("({expr})"));
+        Ok(self)
     }
 
     pub fn with_order_by(&mut self, order_by: &str) -> &mut Self {

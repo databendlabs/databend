@@ -15,6 +15,9 @@
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::TableAlias;
+use databend_common_ast::ast::quote::NamePosition;
+use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
@@ -31,6 +34,7 @@ use databend_common_meta_app::principal::UserInfo;
 use databend_common_script::Client;
 use databend_common_script::ir::ColumnAccess;
 use databend_common_sql::Metadata;
+use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
 use databend_common_version::BUILD_INFO;
 use futures_util::TryStreamExt;
@@ -209,6 +213,10 @@ impl Client for ScriptClient {
         Ok(QueryResult { schema, block })
     }
 
+    fn unquoted_ident_case_sensitive(&self) -> databend_common_exception::Result<bool> {
+        self.ctx.get_settings().get_unquoted_ident_case_sensitive()
+    }
+
     fn var_to_ast(&self, scalar: &Self::Var) -> databend_common_exception::Result<Expr> {
         let scalar = scalar.to_string();
         let ast = parse_expr(&tokenize_sql(&scalar)?, Dialect::PostgreSQL)?;
@@ -282,6 +290,36 @@ impl Client for ScriptClient {
             _ => scalar_ref_to_string(&value.as_ref()),
         })
     }
+}
+
+/// Wrap the binder's SQL only when the view supplies an explicit column list.
+/// The alias and columns are resolved names, not SQL fragments.
+pub(super) fn view_definition(
+    ctx: &QueryContext,
+    subquery: &str,
+    view_name: &str,
+    column_names: &[String],
+    field_count: usize,
+) -> databend_common_exception::Result<String> {
+    if column_names.is_empty() {
+        return Ok(subquery.to_owned());
+    }
+    if field_count != column_names.len() {
+        return Err(ErrorCode::BadDataArrayLength(format!(
+            "column name length mismatch, expect {field_count}, got {}",
+            column_names.len(),
+        )));
+    }
+    let names = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let alias = TableAlias {
+        name: names.resolved_identifier(None, view_name, NamePosition::AfterAs)?,
+        columns: column_names
+            .iter()
+            .map(|name| names.resolved_identifier(None, name, NamePosition::Ident))
+            .collect::<databend_common_exception::Result<_>>()?,
+        keep_database_name: false,
+    };
+    Ok(format!("SELECT * FROM ({subquery}) AS {}", to_sql(&alias)?))
 }
 
 /// Check if a view's subquery references itself (directly or indirectly),

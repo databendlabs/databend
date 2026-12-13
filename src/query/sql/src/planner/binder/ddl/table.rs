@@ -70,6 +70,8 @@ use databend_common_ast::ast::VacuumTablesStmt;
 use databend_common_ast::ast::VacuumTemporaryFiles;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
+use databend_common_ast::ast::to_sql;
+use databend_common_ast::ast::to_sql_alternate;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_base::runtime::GlobalIORuntime;
@@ -497,7 +499,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
                 select_builder.build()
             }
         };
@@ -683,7 +685,7 @@ impl Binder {
                 select_cols,
                 QuotedIdent(&default_catalog, '`'),
                 QuotedString(&database, '\''),
-                selection
+                to_sql(selection)?
             ),
         };
 
@@ -738,7 +740,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
                 select_builder.build()
             }
         };
@@ -2745,10 +2747,7 @@ impl Binder {
                     // test check expr bindable
                     let scalar_expr = binder.bind(expr)?;
 
-                    (
-                        Constraint::Check(expr.to_string()),
-                        scalar_expr.used_columns(),
-                    )
+                    (Constraint::Check(to_sql(expr)?), scalar_expr.used_columns())
                 }
             };
             let name = constraint_def
@@ -3018,7 +3017,7 @@ impl Binder {
         // Resolve names with the defining session, then store them canonically.
         let mut normalized = ttl_expr.clone();
         normalized.drive_mut(&mut StoredKeyNormalizer::new(&self.name_resolution_ctx));
-        Ok(format!("{normalized:#}"))
+        Ok(to_sql_alternate(&normalized)?)
     }
 
     #[async_backtrace::framed]
@@ -3196,7 +3195,7 @@ impl Binder {
             }
 
             stored_key.drive_mut(&mut normalizer);
-            table_keys.push(format!("{stored_key:#}"));
+            table_keys.push(to_sql_alternate(&stored_key)?);
         }
 
         Ok(table_keys)

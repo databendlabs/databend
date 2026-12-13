@@ -173,7 +173,7 @@ impl Binder {
                         .with_filter(format!("name LIKE {}", QuotedString(pattern, '\'')));
                 }
                 ShowLimit::Where { selection } => {
-                    select_builder.with_filter(format!("({selection})"));
+                    select_builder.with_filter_expr(selection)?;
                 }
             }
         }
