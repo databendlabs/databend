@@ -23,9 +23,12 @@ use arrow_array::StructArray;
 use databend_common_catalog::plan::Projection;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FilterVisitor;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::Value;
@@ -56,6 +59,12 @@ use dict_chunk::read_string_dictionary_chunk;
 pub use encode::ColumnEncoding;
 use length_chunk::StringLengths;
 use length_chunk::read_string_lengths_chunk;
+pub use page_header::DATA_PAGE;
+pub use page_header::DATA_PAGE_V2;
+pub use page_header::DICTIONARY_PAGE;
+pub use page_header::PageCut;
+pub use page_header::PageHeader;
+pub use page_header::cut_page;
 use page_header::dictionary_len;
 use parquet::basic::Compression as ParquetCompression;
 pub use row_selection::RowSelection;
@@ -71,6 +80,75 @@ impl BlockReader {
     /// by a caller that reads many blocks.
     pub fn field_levels_cache(&self) -> FieldLevelsCache {
         FieldLevelsCache::new(self.parquet_read_schema.clone())
+    }
+
+    /// The Parquet leaves of projected field `index`, each with whether it is repeated, i.e.
+    /// whether the headers of its pages leave the rows of the pages unknown.
+    pub fn field_leaves(&self, index: usize) -> Vec<(ColumnId, bool)> {
+        self.projected_schema.fields[index]
+            .leaf_column_ids()
+            .into_iter()
+            .map(|column_id| {
+                let repeated = self
+                    .parquet_read_schema
+                    .is_repeated_leaf(column_id)
+                    .unwrap_or(false);
+                (column_id, repeated)
+            })
+            .collect()
+    }
+
+    /// The value of projected field `index` in a block that does not store it.
+    pub fn default_value(&self, index: usize) -> &Scalar {
+        &self.default_vals[index]
+    }
+
+    /// Decodes projected field `index` from chunks of its leaves that each hold whole pages
+    /// from a row boundary on: the dictionary page, if any, then some data pages. Each chunk
+    /// comes with the codec of its file. `max_rows` is at least the rows of the pages; the
+    /// column returned holds as many rows as the pages do.
+    pub fn decode_field_pages(
+        &self,
+        index: usize,
+        max_rows: usize,
+        chunks: &[(ColumnId, Buffer, Compression)],
+    ) -> databend_common_exception::Result<Column> {
+        let data_type: DataType = self.projected_schema.fields[index].data_type().into();
+        let default_compression = chunks
+            .first()
+            .map_or(Compression::None, |(_, _, compression)| *compression);
+        let codecs = chunks
+            .iter()
+            .map(|(column_id, _, compression)| (*column_id, *compression))
+            .collect::<HashMap<_, _>>();
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            None,
+            max_rows,
+            chunks
+                .iter()
+                .map(|(column_id, chunk, _)| (column_id, chunk)),
+            default_compression,
+            |column_id| {
+                codecs
+                    .get(&column_id)
+                    .copied()
+                    .unwrap_or(default_compression)
+            },
+            None,
+            max_rows.max(1),
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        for batch in reader {
+            let array = column_by_name(&batch?, &self.parquet_name_paths[index]);
+            columns.push(Column::from_arrow_rs(array, &data_type)?);
+        }
+        match columns.len() {
+            0 => Ok(ColumnBuilder::with_capacity(&data_type, 0).build()),
+            1 => Ok(columns.pop().unwrap()),
+            _ => Column::concat_columns(columns),
+        }
     }
 
     /// The projected non-nullable string columns kept as dictionaries whose chunk is

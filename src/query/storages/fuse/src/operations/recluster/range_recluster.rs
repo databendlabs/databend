@@ -33,6 +33,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnBuilder;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
@@ -86,6 +87,549 @@ const TARGET_BUCKET_UNCOMP_BYTES: usize = 640 << 20;
 const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 << 30;
 const MAX_BUCKETS_PER_NODE: usize = 256;
 const MAX_TIGHT_BUCKET_SPAN: usize = 4;
+const LINEAGE_COL_OVERSHOOT_CAP: usize = 8 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineageStreamCosts {
+    avg_blk: usize,
+    avg_over: usize,
+    avg_key: usize,
+}
+
+/// Maximum point overlap across sorted blocks using their cluster-key `[min, max]` intervals.
+fn max_overlap_depth(idxs: &[usize], blocks: &[&ReclusterBlock]) -> usize {
+    let mut unbounded = 0usize;
+    let mut events: Vec<(&[Scalar], u8)> = Vec::with_capacity(idxs.len() * 2);
+    for &i in idxs {
+        let s = blocks[i].stats();
+        if s.min().is_empty()
+            || s.min().len() != s.max().len()
+            || cmp_scalars(s.min(), s.max()).is_gt()
+        {
+            unbounded += 1;
+            continue;
+        }
+        events.push((s.min().as_slice(), 0));
+        events.push((s.max().as_slice(), 1));
+    }
+    events.sort_unstable_by(|a, b| cmp_scalars(a.0, b.0).then(a.1.cmp(&b.1)));
+    let (mut cur, mut peak) = (0usize, 0usize);
+    for (_, kind) in events {
+        if kind == 0 {
+            cur += 1;
+            peak = peak.max(cur);
+        } else {
+            cur -= 1;
+        }
+    }
+    unbounded.saturating_add(peak)
+}
+
+/// Estimate per-block streaming page overshoot and key column bytes for key-first
+/// lineage gather when all candidate blocks are already sorted (`Original`).
+/// Returns `Some` only when page-level streaming cuts per-block working set by >= 2x.
+fn estimate_lineage_stream_costs(
+    group_idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+    key_leaf_ids: &HashSet<ColumnId>,
+) -> Option<LineageStreamCosts> {
+    if group_idxs.is_empty()
+        || !group_idxs
+            .iter()
+            .all(|&i| matches!(blocks[i].stats, ReclusterBlockStats::Original))
+    {
+        return None;
+    }
+    let step = (group_idxs.len() / 32).max(1);
+    let (mut samples, mut sum_blk, mut sum_over, mut sum_key) = (0usize, 0u128, 0u128, 0u128);
+    for &i in group_idxs.iter().step_by(step).take(32) {
+        let m = &blocks[i].meta;
+        if m.row_count == 0 || m.block_size == 0 {
+            continue;
+        }
+        let exp = m.block_size as f64 / m.file_size.max(1) as f64;
+        let (mut over, mut key_b) = (0u128, 0u128);
+        let mut visit = |id: &ColumnId, len: u64| {
+            let uncomp = (len as f64 * exp) as u128;
+            if key_leaf_ids.contains(id) {
+                key_b += uncomp;
+            } else {
+                over += uncomp.min(LINEAGE_COL_OVERSHOOT_CAP as u128);
+            }
+        };
+        if m.column_groups.is_empty() {
+            for (id, cm) in &m.col_metas {
+                visit(id, cm.offset_length().1);
+            }
+        } else {
+            for g in &m.column_groups {
+                for (id, cm) in &g.leaf_column_metas {
+                    visit(id, cm.offset_length().1);
+                }
+            }
+        }
+        if over == 0 && key_b == 0 {
+            return None;
+        }
+        sum_blk += m.block_size as u128;
+        sum_over += over;
+        sum_key += key_b;
+        samples += 1;
+    }
+    if samples == 0 {
+        return None;
+    }
+    let avg_blk = (sum_blk / samples as u128) as usize;
+    let avg_over = (sum_over / samples as u128) as usize;
+    let avg_key = (sum_key / samples as u128) as usize;
+    (avg_over.saturating_mul(2) <= avg_blk).then_some(LineageStreamCosts {
+        avg_blk,
+        avg_over: avg_over.max(1 << 20),
+        avg_key,
+    })
+}
+
+fn lineage_peak_mem(
+    idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+    costs: LineageStreamCosts,
+    window_outputs: usize,
+    window_bytes: usize,
+) -> usize {
+    if idxs.is_empty() {
+        return 0;
+    }
+    let rows: usize = idxs
+        .iter()
+        .map(|&i| blocks[i].meta.row_count as usize)
+        .fold(0, usize::saturating_add);
+    let lineage_bytes = rows.saturating_mul(8);
+    let key_mem = idxs
+        .len()
+        .saturating_mul(costs.avg_key)
+        .saturating_add(lineage_bytes);
+    let overlap = max_overlap_depth(idxs, blocks);
+    let active_runs = overlap
+        .saturating_add(window_outputs.saturating_mul(2))
+        .min(idxs.len());
+    let gather_mem = window_bytes
+        .saturating_add(active_runs.saturating_mul(costs.avg_over))
+        .saturating_add(lineage_bytes);
+    gather_mem.max(key_mem)
+}
+
+fn cap_indices_by_segments(
+    idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+    max_segs: usize,
+) -> Vec<usize> {
+    let mut segs = HashSet::new();
+    let mut out = Vec::with_capacity(idxs.len());
+    for &idx in idxs {
+        let seg = blocks[idx].index.segment_idx;
+        if !segs.contains(&seg) && segs.len() >= max_segs {
+            continue;
+        }
+        segs.insert(seg);
+        out.push(idx);
+    }
+    out
+}
+
+fn select_lineage_wave_indices(
+    group_idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+    costs: LineageStreamCosts,
+    window_outputs: usize,
+    window_bytes: usize,
+    mem_budget: usize,
+    max_segs: usize,
+) -> Vec<usize> {
+    let mut cands = cap_indices_by_segments(group_idxs, blocks, max_segs);
+    if cands.is_empty()
+        || lineage_peak_mem(&cands, blocks, costs, window_outputs, window_bytes) <= mem_budget
+    {
+        return cands;
+    }
+    if lineage_peak_mem(&cands[..1], blocks, costs, window_outputs, window_bytes) > mem_budget {
+        return Vec::new();
+    }
+    // `lineage_peak_mem` is monotonically non-decreasing with prefix length.
+    let (mut lo, mut hi) = (1usize, cands.len());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if lineage_peak_mem(&cands[..mid], blocks, costs, window_outputs, window_bytes)
+            <= mem_budget
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cands.truncate(lo);
+    cands
+}
+
+type EncodedKeyRange = (Vec<u8>, Vec<u8>);
+type LineageWavePlan = (Vec<usize>, Vec<Vec<usize>>);
+
+fn encode_block_min_max_keys(
+    indices: &[usize],
+    blocks: &[&ReclusterBlock],
+    key_types: &[DataType],
+) -> Result<Vec<Option<EncodedKeyRange>>> {
+    let mut out = vec![None; indices.len()];
+    if key_types.is_empty() || indices.is_empty() {
+        return Ok(out);
+    }
+    let mut enc_pos = Vec::with_capacity(indices.len());
+    let mut builders: Vec<_> = key_types
+        .iter()
+        .map(|ty| ColumnBuilder::with_capacity(ty, indices.len() * 2))
+        .collect();
+    for (pos, &idx) in indices.iter().enumerate() {
+        let s = blocks[idx].stats();
+        let ok = matches!(blocks[idx].stats, ReclusterBlockStats::Original)
+            && s.level >= 0
+            && s.min().len() == key_types.len()
+            && s.max().len() == key_types.len()
+            && s.min()
+                .iter()
+                .chain(s.max())
+                .zip(key_types.iter().cycle())
+                .all(|(sc, ty)| !matches!(sc, Scalar::Null) || ty.is_nullable());
+        if !ok {
+            continue;
+        }
+        for (b, (mn, mx)) in builders.iter_mut().zip(s.min().iter().zip(s.max())) {
+            b.push(mn.as_ref());
+            b.push(mx.as_ref());
+        }
+        enc_pos.push(pos);
+    }
+    if !enc_pos.is_empty() {
+        let conv = VariableRowConverter::new(build_key_desc(key_types)?)?;
+        let entries = builders
+            .into_iter()
+            .map(|b| BlockEntry::Column(b.build()))
+            .collect();
+        let enc = conv.convert(&DataBlock::new(entries, enc_pos.len() * 2))?;
+        for (i, &pos) in enc_pos.iter().enumerate() {
+            let (mn, mx) = (enc.row(i * 2), enc.row(i * 2 + 1));
+            if mn <= mx {
+                out[pos] = Some((mn.to_vec(), mx.to_vec()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Cap per-node selections to a shared global segment budget in round-robin order,
+/// dropping any node whose final selection no longer has overlapping blocks.
+fn cap_per_node_by_segments(
+    mut per_node: Vec<Vec<usize>>,
+    blocks: &[&ReclusterBlock],
+    max_segs: usize,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let nodes = per_node.len();
+    let mut cursors = vec![0usize; nodes];
+    let mut kept = vec![Vec::new(); nodes];
+    let mut used_segs = HashSet::new();
+    loop {
+        let mut progressed = false;
+        for n in 0..nodes {
+            while cursors[n] < per_node[n].len() {
+                let idx = per_node[n][cursors[n]];
+                cursors[n] += 1;
+                let seg = blocks[idx].index.segment_idx;
+                if !used_segs.contains(&seg) && used_segs.len() >= max_segs {
+                    continue;
+                }
+                used_segs.insert(seg);
+                kept[n].push(idx);
+                progressed = true;
+                break;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    for (n, v) in kept.iter_mut().enumerate() {
+        if v.len() < 2 || max_overlap_depth(v, blocks) < 2 {
+            v.clear();
+        }
+        per_node[n] = std::mem::take(v);
+    }
+    let all: Vec<usize> = per_node.iter().flatten().copied().collect();
+    (all, per_node)
+}
+
+/// Partition encoded `(idx, mn, mx)` blocks (sorted by `(mn, mx)`) into maximal
+/// overlapping connected components, splitting at strict zero-overlap gaps
+/// (`prefix_max < next_mn`). Blocks in separate components can never share a key
+/// range with already-clean blocks lying inside the gap.
+fn connected_key_components<'a>(sorted: &[(usize, &'a [u8], &'a [u8])]) -> Vec<Vec<usize>> {
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    let mut comps = Vec::new();
+    let mut cur = vec![sorted[0].0];
+    let mut cur_max = sorted[0].2;
+    for &(idx, mn, mx) in &sorted[1..] {
+        if cur_max < mn {
+            comps.push(std::mem::take(&mut cur));
+            cur_max = mx;
+        } else if mx > cur_max {
+            cur_max = mx;
+        }
+        cur.push(idx);
+    }
+    comps.push(cur);
+    comps
+}
+
+/// When all candidate blocks are sorted (`Original`) and separate into multiple
+/// disconnected key-range components, keep only the single component covering the
+/// hotspot so a single merged output stream never creates a bridge block across
+/// already-clean blocks in the gap.
+fn restrict_to_hotspot_component(
+    group_idxs: &[usize],
+    peak_set: Option<&HashSet<usize>>,
+    blocks: &[&ReclusterBlock],
+    key_types: &[DataType],
+) -> Result<Vec<usize>> {
+    let encoded = encode_block_min_max_keys(group_idxs, blocks, key_types)?;
+    if encoded.iter().any(Option::is_none) {
+        return Ok(group_idxs.to_vec());
+    }
+    let mut sorted: Vec<(usize, &[u8], &[u8])> = encoded
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, kv)| {
+            kv.as_ref()
+                .map(|(mn, mx)| (group_idxs[pos], mn.as_slice(), mx.as_slice()))
+        })
+        .collect();
+    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1).then(a.2.cmp(b.2)));
+    let comps = connected_key_components(&sorted);
+    if comps.len() <= 1 {
+        return Ok(group_idxs.to_vec());
+    }
+    let best: HashSet<usize> = comps
+        .into_iter()
+        .max_by_key(|c| {
+            let hits = peak_set.map_or(0, |pc| c.iter().filter(|i| pc.contains(i)).count());
+            (hits, c.len())
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    Ok(group_idxs
+        .iter()
+        .copied()
+        .filter(|i| best.contains(i))
+        .collect())
+}
+
+/// Plan a zero-shuffle multi-node lineage-gather wave (`nodes >= 2`).
+/// Mode 1A: disconnected components — place up to `nodes` components 1-per-node (zero bridge blocks).
+/// Mode 1B: node-local range partition (when >= 80% of bytes fall strictly inside single nodes).
+/// Mode 2: block-sharded pre-merge (for giant-column all-overlapping waves with >= 6x page savings).
+#[allow(clippy::too_many_arguments)]
+fn plan_multi_node_lineage_wave(
+    group_opt: Option<ReclusterGroup>,
+    group_idxs: &[usize],
+    peak_set: Option<&HashSet<usize>>,
+    blocks: &[&ReclusterBlock],
+    key_types: &[DataType],
+    costs: LineageStreamCosts,
+    nodes: usize,
+    window_outputs: usize,
+    window_bytes: usize,
+    mem_budget: usize,
+    min_blocks: usize,
+    max_segs: usize,
+) -> Result<Option<LineageWavePlan>> {
+    let covers_hotspot = |sel: &[usize]| {
+        sel.len() >= min_blocks
+            && peak_set.is_none_or(|pc| sel.iter().filter(|i| pc.contains(i)).count() >= 2)
+    };
+
+    // Mode 1: Node-local partition using encoded block `[min, max]` stats (zero S3 sampling).
+    let encoded = encode_block_min_max_keys(group_idxs, blocks, key_types)?;
+    let mut valid: Vec<(usize, &[u8], &[u8])> = encoded
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, kv)| {
+            kv.as_ref()
+                .map(|(mn, mx)| (group_idxs[pos], mn.as_slice(), mx.as_slice()))
+        })
+        .collect();
+    if valid.len() >= min_blocks {
+        valid.sort_unstable_by(|a, b| a.1.cmp(b.1).then(a.2.cmp(b.2)));
+
+        // Mode 1A: Multiple disconnected overlapping components (e.g. boundary pockets left by
+        // an earlier node-local wave). Assign at most one component per node so no node can merge
+        // across clean blocks sitting between components.
+        let comps = connected_key_components(&valid);
+        if comps.len() >= 2 && valid.len() == group_idxs.len() {
+            let mut active: Vec<Vec<usize>> = comps
+                .into_iter()
+                .filter(|c| c.len() >= 2 && max_overlap_depth(c, blocks) >= 2)
+                .collect();
+            active.sort_unstable_by_key(|c| {
+                let hits = peak_set.map_or(0, |pc| c.iter().filter(|i| pc.contains(i)).count());
+                let bytes: u128 = c.iter().map(|&i| blocks[i].meta.block_size as u128).sum();
+                std::cmp::Reverse((hits, bytes))
+            });
+            let mut per_node = vec![Vec::new(); nodes];
+            for (n, comp) in active.into_iter().take(nodes).enumerate() {
+                per_node[n] = select_lineage_wave_indices(
+                    &comp,
+                    blocks,
+                    costs,
+                    window_outputs,
+                    window_bytes,
+                    mem_budget,
+                    max_segs,
+                );
+            }
+            let (sel, per_node) = cap_per_node_by_segments(per_node, blocks, max_segs);
+            if covers_hotspot(&sel) {
+                return Ok(Some((sel, per_node)));
+            }
+            // Fall through cleanly rather than splitting inside disconnected pockets.
+            return Ok(None);
+        }
+
+        // Mode 1B: Single connected overlapping range — partition across nodes by key quantiles.
+        let mut prefix_max: Vec<&[u8]> = Vec::with_capacity(valid.len());
+        let mut cur_max = valid[0].2;
+        for &(_, _, mx) in &valid {
+            if mx > cur_max {
+                cur_max = mx;
+            }
+            prefix_max.push(cur_max);
+        }
+        let mut node_splits: Vec<Vec<u8>> = Vec::with_capacity(nodes - 1);
+        let span = (valid.len() / (nodes * 2)).max(1);
+        let mut prev_pos = 0usize;
+        for s in 1..nodes {
+            let target = (valid.len() * s) / nodes;
+            if target == 0 || target >= valid.len() {
+                continue;
+            }
+            let lo = target.saturating_sub(span).max(prev_pos + 1);
+            let hi = (target + span).min(valid.len() - 1);
+            let gap = (lo..=hi)
+                .filter(|&k| prefix_max[k - 1] < valid[k].1)
+                .min_by_key(|&k| k.abs_diff(target));
+            let (pos, key) = match gap {
+                Some(k) => (k, prefix_max[k - 1].to_vec()),
+                None => {
+                    let p = target.max(prev_pos + 1).min(valid.len() - 1);
+                    (p, valid[p].1.to_vec())
+                }
+            };
+            prev_pos = pos;
+            node_splits.push(key);
+        }
+        node_splits.sort_unstable();
+        node_splits.dedup();
+
+        if !node_splits.is_empty() {
+            let mut node_buckets = vec![Vec::new(); nodes];
+            let mut node_bytes = vec![0u128; nodes];
+            let mut local_bytes = 0u128;
+            let total_bytes: u128 = group_idxs
+                .iter()
+                .map(|&i| blocks[i].meta.block_size as u128)
+                .sum();
+            for &(idx, mn, mx) in &valid {
+                let lo_n = node_splits
+                    .partition_point(|s| s.as_slice() < mn)
+                    .min(nodes - 1);
+                let hi_n = node_splits
+                    .partition_point(|s| s.as_slice() < mx)
+                    .min(nodes - 1);
+                if lo_n == hi_n {
+                    let sz = blocks[idx].meta.block_size as u128;
+                    node_buckets[lo_n].push(idx);
+                    node_bytes[lo_n] += sz;
+                    local_bytes += sz;
+                }
+            }
+            let max_share_pct = (100 / nodes + 30).min(80) as u128;
+            let max_node_b = node_bytes.iter().copied().max().unwrap_or(0);
+            if local_bytes > 0
+                && local_bytes * 100 >= total_bytes * 80
+                && max_node_b * 100 <= local_bytes * max_share_pct
+            {
+                let per_node: Vec<Vec<usize>> = node_buckets
+                    .into_iter()
+                    .map(|b| {
+                        if b.len() < 2 || max_overlap_depth(&b, blocks) < 2 {
+                            Vec::new()
+                        } else {
+                            select_lineage_wave_indices(
+                                &b,
+                                blocks,
+                                costs,
+                                window_outputs,
+                                window_bytes,
+                                mem_budget,
+                                max_segs,
+                            )
+                        }
+                    })
+                    .collect();
+                let (sel, per_node) = cap_per_node_by_segments(per_node, blocks, max_segs);
+                if covers_hotspot(&sel) {
+                    return Ok(Some((sel, per_node)));
+                }
+            }
+        }
+    }
+
+    // Mode 2: Block-sharded parallel lineage pre-merge for giant-column high-overlap waves.
+    if costs.avg_over.saturating_mul(6) <= costs.avg_blk
+        && max_overlap_depth(group_idxs, blocks) >= nodes.saturating_mul(4)
+    {
+        let cands = cap_indices_by_segments(group_idxs, blocks, max_segs);
+        let mut shards = vec![Vec::new(); nodes];
+        for (pos, &idx) in cands.iter().enumerate() {
+            shards[pos % nodes].push(idx);
+        }
+        let per_node: Vec<Vec<usize>> = shards
+            .into_iter()
+            .map(|s| {
+                let chosen = select_lineage_wave_indices(
+                    &s,
+                    blocks,
+                    costs,
+                    window_outputs,
+                    window_bytes,
+                    mem_budget,
+                    max_segs,
+                );
+                if chosen.len() < 2 || max_overlap_depth(&chosen, blocks) < 2 {
+                    Vec::new()
+                } else {
+                    chosen
+                }
+            })
+            .collect();
+        let sel: Vec<usize> = per_node.iter().flatten().copied().collect();
+        let partial_ok =
+            matches!(group_opt, Some(ReclusterGroup::Level(0))) || sel.len() == cands.len();
+        if partial_ok && covers_hotspot(&sel) {
+            return Ok(Some((sel, per_node)));
+        }
+    }
+
+    Ok(None)
+}
 
 /// Single-node localized input blocks streamed directly from S3 in Phase B.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -107,6 +651,7 @@ pub struct DistributedRangeReclusterPlan {
     pub num_buckets: usize,
     pub buckets_per_node: usize,
     pub tight_blocks_by_node: Vec<NodeTightBlocks>,
+    pub use_lineage_gather: bool,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     pub remained_blocks: Vec<RetainedBlockMeta>,
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
@@ -375,49 +920,20 @@ fn classify_wave_blocks(
     let total_buckets = nodes.saturating_mul(bpn).max(1);
     let mut bounds = vec![None; selected.len()];
     if allow_tight && !split_keys.is_empty() && !key_types.is_empty() {
-        let mut enc_pos = Vec::with_capacity(selected.len());
-        let mut builders: Vec<_> = key_types
-            .iter()
-            .map(|ty| ColumnBuilder::with_capacity(ty, selected.len() * 2))
-            .collect();
-        for (pos, &idx) in selected.iter().enumerate() {
-            let s = blocks[idx].stats();
-            let ok = matches!(blocks[idx].stats, ReclusterBlockStats::Original)
-                && s.level >= 0
-                && s.min().len() == key_types.len()
-                && s.max().len() == key_types.len()
-                && s.min()
-                    .iter()
-                    .chain(s.max())
-                    .zip(key_types.iter().cycle())
-                    .all(|(sc, ty)| !matches!(sc, Scalar::Null) || ty.is_nullable());
-            if !ok {
-                continue;
-            }
-            for (b, (mn, mx)) in builders.iter_mut().zip(s.min().iter().zip(s.max())) {
-                b.push(mn.as_ref());
-                b.push(mx.as_ref());
-            }
-            enc_pos.push(pos);
-        }
-        if !enc_pos.is_empty() {
-            let conv = VariableRowConverter::new(build_key_desc(key_types)?)?;
-            let entries = builders
-                .into_iter()
-                .map(|b| BlockEntry::Column(b.build()))
-                .collect();
-            let enc = conv.convert(&DataBlock::new(entries, enc_pos.len() * 2))?;
-            let max_b = total_buckets - 1;
-            for (i, &pos) in enc_pos.iter().enumerate() {
-                let (mn, mx) = (enc.row(i * 2), enc.row(i * 2 + 1));
-                if mn <= mx {
-                    let lo = split_keys.partition_point(|b| b.as_slice() < mn).min(max_b);
-                    let hi = split_keys
-                        .partition_point(|b| b.as_slice() <= mx)
-                        .min(max_b);
-                    if lo <= hi {
-                        bounds[pos] = Some((lo, hi));
-                    }
+        let max_b = total_buckets - 1;
+        for (pos, kv) in encode_block_min_max_keys(selected, blocks, key_types)?
+            .into_iter()
+            .enumerate()
+        {
+            if let Some((mn, mx)) = kv {
+                let lo = split_keys
+                    .partition_point(|b| b.as_slice() < mn.as_slice())
+                    .min(max_b);
+                let hi = split_keys
+                    .partition_point(|b| b.as_slice() <= mx.as_slice())
+                    .min(max_b);
+                if lo <= hi {
+                    bounds[pos] = Some((lo, hi));
                 }
             }
         }
@@ -561,6 +1077,7 @@ fn pick_best_wave_group(
     nodes: usize,
     budgets: RangeWaveBudgets,
     min_blocks: usize,
+    cross_level_fits: impl Fn(&[usize]) -> bool,
 ) -> Option<WaveGroupChoice> {
     let mut best: Option<((bool, bool, usize), WaveGroupChoice)> = None;
     let is_unord = |idxs: &[usize]| {
@@ -602,7 +1119,7 @@ fn pick_best_wave_group(
                 .collect::<HashSet<_>>()
                 .len();
             let prio = (false, true, peak);
-            if budgets.fits(tot_u, tot_c, true)
+            if (budgets.fits(tot_u, tot_c, true) || cross_level_fits(&cands))
                 && segs <= MAX_SEGMENT_LOCATIONS_PER_CLAIM
                 && best.as_ref().is_none_or(|(bp, _)| prio > *bp)
             {
@@ -775,19 +1292,34 @@ impl FuseTable {
             return Ok(None);
         }
 
+        let max_mem = settings.get_max_memory_usage()? as usize;
+        let used_mem = GLOBAL_MEM_STAT
+            .get_memory_usage()
+            .max(ctx.get_max_node_memory_usage());
+        let max_query_mem = settings.get_max_query_memory_usage()? as usize;
         let budgets = range_wave_budgets(
             nodes,
             max_threads,
             mutator.properties.memory_threshold,
-            settings.get_max_memory_usage()? as usize,
-            GLOBAL_MEM_STAT
-                .get_memory_usage()
-                .max(ctx.get_max_node_memory_usage()),
+            max_mem,
+            used_mem,
             settings.get_sort_spilling_memory_ratio()?,
-            settings.get_max_query_memory_usage()? as usize,
+            max_query_mem,
             ctx.get_enable_sort_spill(),
             nodes == 1 || settings.get_query_flight_compression()?.is_some(),
         );
+        let per_node_in_mem = budgets.in_mem_single / nodes.max(1);
+        let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
+            (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
+            (true, false) => max_mem.saturating_sub(used_mem),
+            (false, true) => max_query_mem,
+            (false, false) => per_node_in_mem,
+        };
+        let lineage_window_outputs = max_threads.max(1) + 1;
+        let lineage_out_blk =
+            (mutator.properties.block_thresholds.max_bytes_per_block / 5).max(100 << 20);
+        let lineage_win_mem = (lineage_window_outputs + 1).saturating_mul(lineage_out_blk);
+        let lineage_mem_budget = (avail_node_mem * 40 / 100).max(per_node_in_mem);
         let coord_sample_budget =
             (budgets.in_mem_wave / nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
         let min_blocks = (nodes * 4).max(8);
@@ -797,6 +1329,25 @@ impl FuseTable {
         );
         let key_types: Vec<_> = prepared.iter().map(|k| k.data_type.clone()).collect();
         let allow_tight = !self.change_tracking_enabled();
+        let table_supports_lineage =
+            matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
+                && !self.change_tracking_enabled()
+                && !is_materialized_view_engine(self.engine())
+                && !self.schema().fields().iter().any(|f| {
+                    matches!(f.data_type(), TableDataType::AggregateState { .. })
+                        || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                });
+        let key_leaf_ids: HashSet<ColumnId> = if table_supports_lineage {
+            let table_schema = self.schema();
+            prepared
+                .iter()
+                .flat_map(|k| k.column_refs.iter().map(|&(c, _, _)| c))
+                .filter_map(|col_idx| table_schema.fields().get(col_idx))
+                .flat_map(|f| f.leaf_column_ids())
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         for win_segs in windows {
             let win_seg_idxs: Vec<_> = win_segs.iter().map(|s| s.loc.segment_idx).collect();
@@ -818,18 +1369,88 @@ impl FuseTable {
                 nodes,
                 budgets,
                 min_blocks,
+                |cands| {
+                    table_supports_lineage
+                        && estimate_lineage_stream_costs(cands, &blocks, &key_leaf_ids).is_some_and(
+                            |costs| {
+                                lineage_peak_mem(
+                                    cands,
+                                    &blocks,
+                                    costs,
+                                    lineage_window_outputs,
+                                    lineage_win_mem,
+                                ) <= lineage_mem_budget
+                            },
+                        )
+                },
             ) else {
                 continue;
             };
 
-            let est_comp = estimate_candidates_phase_a_comp(&group_idxs, &blocks, nodes);
-            let sel = select_wave_block_indices(
-                &group_idxs,
-                &est_comp,
-                &blocks,
-                budgets,
-                MAX_SEGMENT_LOCATIONS_PER_CLAIM,
-            );
+            let lineage_costs = table_supports_lineage
+                .then(|| estimate_lineage_stream_costs(&group_idxs, &blocks, &key_leaf_ids))
+                .flatten();
+            let lineage_plan: Option<LineageWavePlan> = match lineage_costs {
+                Some(costs) if nodes == 1 => {
+                    let comp_idxs = restrict_to_hotspot_component(
+                        &group_idxs,
+                        peak_set.as_ref(),
+                        &blocks,
+                        &key_types,
+                    )?;
+                    let l_sel = select_lineage_wave_indices(
+                        &comp_idxs,
+                        &blocks,
+                        costs,
+                        lineage_window_outputs,
+                        lineage_win_mem,
+                        lineage_mem_budget,
+                        MAX_SEGMENT_LOCATIONS_PER_CLAIM,
+                    );
+                    (l_sel.len() >= min_blocks
+                        && peak_set
+                            .as_ref()
+                            .is_none_or(|pc| l_sel.iter().filter(|i| pc.contains(i)).count() >= 2))
+                    .then(|| (l_sel.clone(), vec![l_sel]))
+                }
+                Some(costs) => plan_multi_node_lineage_wave(
+                    group_opt,
+                    &group_idxs,
+                    peak_set.as_ref(),
+                    &blocks,
+                    &key_types,
+                    costs,
+                    nodes,
+                    lineage_window_outputs,
+                    lineage_win_mem,
+                    lineage_mem_budget,
+                    min_blocks,
+                    MAX_SEGMENT_LOCATIONS_PER_CLAIM,
+                )?,
+                None => None,
+            };
+            let (sel, lineage_by_node) = match lineage_plan {
+                Some((l_sel, per_node)) => (l_sel, Some(per_node)),
+                None => {
+                    let comp_idxs = restrict_to_hotspot_component(
+                        &group_idxs,
+                        peak_set.as_ref(),
+                        &blocks,
+                        &key_types,
+                    )?;
+                    let est_comp = estimate_candidates_phase_a_comp(&comp_idxs, &blocks, nodes);
+                    (
+                        select_wave_block_indices(
+                            &comp_idxs,
+                            &est_comp,
+                            &blocks,
+                            budgets,
+                            MAX_SEGMENT_LOCATIONS_PER_CLAIM,
+                        ),
+                        None,
+                    )
+                }
+            };
             if sel.len() < min_blocks
                 || peak_set
                     .as_ref()
@@ -850,54 +1471,96 @@ impl FuseTable {
             {
                 continue;
             }
-            let (rpb, _) = mutator.properties.block_thresholds.calc_rows_for_recluster(
-                total_rows,
-                total_bytes,
-                total_compressed,
-            );
-            let target_bucket_bytes = (budgets.in_mem_single / nodes.max(1) / max_threads.max(1))
-                .saturating_mul(2)
-                .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
-            let buckets_per_node = choose_buckets_per_node(
-                nodes,
-                max_threads,
-                total_bytes,
-                total_rows.div_ceil(rpb.max(1)),
-                target_bucket_bytes,
-            );
-            let num_buckets = nodes.saturating_mul(buckets_per_node);
-            ctx.set_status_info(&format!(
-                "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
-                scan_start,
-                scan_end,
-                snapshot.segments.len(),
-                metas.len(),
-                total_bytes as f64 / (1u64 << 30) as f64,
-                num_buckets,
-            ));
-            let split_keys = match self
-                .sample_cluster_key_splits(
-                    ctx.clone(),
-                    &mutator,
-                    &metas,
-                    num_buckets,
-                    coord_sample_budget,
-                )
-                .await
+            let mut use_lineage_gather = lineage_by_node.is_some();
+            let (split_keys, buckets_per_node, num_buckets, phase_a, tight_by_node) = if let Some(
+                per_node,
+            ) =
+                lineage_by_node
             {
-                Ok(s) => s,
-                Err(e) if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT => return Ok(None),
-                Err(e) => return Err(e),
+                let tight = per_node
+                    .into_iter()
+                    .map(|idxs| {
+                        idxs.into_iter()
+                            .map(|i| (blocks[i].meta.clone(), 0u16, 0u16))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                (Vec::new(), 1usize, nodes, Vec::new(), tight)
+            } else {
+                let (rpb, _) = mutator.properties.block_thresholds.calc_rows_for_recluster(
+                    total_rows,
+                    total_bytes,
+                    total_compressed,
+                );
+                let target_bucket_bytes =
+                    (budgets.in_mem_single / nodes.max(1) / max_threads.max(1))
+                        .saturating_mul(2)
+                        .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
+                let buckets_per_node = choose_buckets_per_node(
+                    nodes,
+                    max_threads,
+                    total_bytes,
+                    total_rows.div_ceil(rpb.max(1)),
+                    target_bucket_bytes,
+                );
+                let num_buckets = nodes.saturating_mul(buckets_per_node);
+                ctx.set_status_info(&format!(
+                        "[FUSE-RECLUSTER] stage=sample | segs={}..{}/{} wave={}blks({:.1}GiB) buckets={}",
+                        scan_start,
+                        scan_end,
+                        snapshot.segments.len(),
+                        metas.len(),
+                        total_bytes as f64 / (1u64 << 30) as f64,
+                        num_buckets,
+                    ));
+                let split_keys = match self
+                    .sample_cluster_key_splits(
+                        ctx.clone(),
+                        &mutator,
+                        &metas,
+                        num_buckets,
+                        coord_sample_budget,
+                    )
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                let (phase_a, tight_by_node) = classify_wave_blocks(
+                    &sel,
+                    &blocks,
+                    &key_types,
+                    &split_keys,
+                    nodes,
+                    buckets_per_node,
+                    allow_tight,
+                )?;
+                if phase_a.is_empty()
+                    && let Some(costs) = lineage_costs
+                    && tight_by_node.iter().all(|nt| {
+                        let rows: usize = nt.iter().map(|(m, _, _)| m.row_count as usize).sum();
+                        let lineage_b = rows.saturating_mul(8);
+                        let key_m = nt
+                            .len()
+                            .saturating_mul(costs.avg_key)
+                            .saturating_add(lineage_b);
+                        let gather_m = lineage_win_mem
+                            .saturating_add(nt.len().saturating_mul(costs.avg_over))
+                            .saturating_add(lineage_b);
+                        gather_m.max(key_m) <= lineage_mem_budget
+                    })
+                {
+                    use_lineage_gather = true;
+                }
+                (
+                    split_keys,
+                    buckets_per_node,
+                    num_buckets,
+                    phase_a,
+                    tight_by_node,
+                )
             };
-            let (phase_a, tight_by_node) = classify_wave_blocks(
-                &sel,
-                &blocks,
-                &key_types,
-                &split_keys,
-                nodes,
-                buckets_per_node,
-                allow_tight,
-            )?;
 
             let level = match group_opt {
                 Some(g) => g.base_level(&sel, &blocks),
@@ -985,7 +1648,7 @@ impl FuseTable {
             info!(
                 event = "recluster.range_planned", table_id = self.get_id(), nodes, buckets = num_buckets,
                 phase_a = parts.len(), tight = tight_blocks_by_node.iter().map(|t| t.parts.len()).sum::<usize>(),
-                bytes = total_bytes, plan_ms = start.elapsed().as_millis() as u64;
+                lineage_gather = use_lineage_gather, bytes = total_bytes, plan_ms = start.elapsed().as_millis() as u64;
                 "Distributed range recluster wave planned"
             );
             return Ok(Some(DistributedRangeReclusterPlan {
@@ -999,6 +1662,7 @@ impl FuseTable {
                 num_buckets,
                 buckets_per_node,
                 tight_blocks_by_node,
+                use_lineage_gather,
                 virtual_column_layout: vc_planner.build(),
                 remained_blocks,
                 virtual_schemas: vc_schemas,
@@ -1253,5 +1917,159 @@ mod tests {
                 .sum::<usize>()
                 <= RANGE_WINDOW_MAX_BLOCKS
         }));
+    }
+
+    #[test]
+    fn test_lineage_overlap_sizing_and_multi_node_fusion() {
+        // 1. Sweep-line overlap depth and single-node Pass-2 sizing.
+        let low_overlap: Vec<ReclusterBlock> = (0..400)
+            .map(|i| {
+                let s = (i / 4) as i64 * 100;
+                make_blk(i % 10, i, s, s + 99, 200 << 20, 1, false)
+            })
+            .collect();
+        let low_refs: Vec<&ReclusterBlock> = low_overlap.iter().collect();
+        let all_low: Vec<usize> = (0..400).collect();
+        assert_eq!(max_overlap_depth(&all_low, &low_refs), 4);
+        let wide_costs = LineageStreamCosts {
+            avg_blk: 200 << 20,
+            avg_over: 55 << 20,
+            avg_key: 1 << 20,
+        };
+        // All 400 low-overlap blocks fit easily in one 12 GiB wave (active runs = 4 + 34 = 38).
+        let sel_low = select_lineage_wave_indices(
+            &all_low,
+            &low_refs,
+            wide_costs,
+            17,
+            1800 << 20,
+            12 << 30,
+            1024,
+        );
+        assert_eq!(sel_low.len(), 400);
+
+        // High-overlap blocks (all overlapping) cap cleanly via binary search.
+        let high_overlap: Vec<ReclusterBlock> = (0..300)
+            .map(|i| make_blk(i % 10, i, 0, 10_000, 200 << 20, 0, false))
+            .collect();
+        let high_refs: Vec<&ReclusterBlock> = high_overlap.iter().collect();
+        let all_high: Vec<usize> = (0..300).collect();
+        assert_eq!(max_overlap_depth(&all_high, &high_refs), 300);
+        let sel_high = select_lineage_wave_indices(
+            &all_high,
+            &high_refs,
+            wide_costs,
+            17,
+            1800 << 20,
+            12 << 30,
+            1024,
+        );
+        assert!(sel_high.len() > 150 && sel_high.len() < 220);
+
+        // 2. Multi-node Mode 1B: single connected range partitioned cleanly across 4 nodes.
+        // Build overlapping chain (each group of 4 overlaps the next by 10 keys).
+        let chained: Vec<ReclusterBlock> = (0..400)
+            .map(|i| {
+                let s = (i / 4) as i64 * 90;
+                make_blk(i % 10, i, s, s + 99, 200 << 20, 1, false)
+            })
+            .collect();
+        let chained_refs: Vec<&ReclusterBlock> = chained.iter().collect();
+        let key_types = vec![DataType::Number(NumberDataType::Int64)];
+        let (sel_m1, per_node_m1) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::LowMaturity),
+            &all_low,
+            None,
+            &chained_refs,
+            &key_types,
+            wide_costs,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .expect("Mode 1B should plan zero-shuffle localized wave");
+        assert_eq!(sel_m1.len(), 376);
+        assert!(per_node_m1.iter().all(|n| n.len() >= 90));
+
+        // 2B. Multi-node Mode 1A: 3 disconnected boundary pockets on 4 nodes -> 1 pocket per node.
+        let mut pockets = Vec::new();
+        for (p, base) in [1_000i64, 5_000, 9_000].into_iter().enumerate() {
+            for j in 0..7 {
+                pockets.push(make_blk(p, p * 7 + j, base, base + 50, 200 << 20, 1, false));
+            }
+        }
+        let pocket_refs: Vec<&ReclusterBlock> = pockets.iter().collect();
+        let all_pockets: Vec<usize> = (0..21).collect();
+        let (sel_m1a, per_node_m1a) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::LowMaturity),
+            &all_pockets,
+            None,
+            &pocket_refs,
+            &key_types,
+            wide_costs,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .expect("Mode 1A should assign each disconnected pocket to its own node");
+        assert_eq!(sel_m1a.len(), 21);
+        assert_eq!(per_node_m1a.iter().map(Vec::len).collect::<Vec<_>>(), vec![
+            7, 7, 7, 0
+        ]);
+        // Single-stream fallback restricts to one connected component to prevent bridge blocks.
+        let single_comp =
+            restrict_to_hotspot_component(&all_pockets, None, &pocket_refs, &key_types).unwrap();
+        assert_eq!(single_comp.len(), 7);
+
+        // 3. Multi-node Mode 2: giant-column all-overlapping Wave 1 block sharding.
+        let giant_costs = LineageStreamCosts {
+            avg_blk: 180 << 20,
+            avg_over: 10 << 20,
+            avg_key: 1 << 20,
+        };
+        let (sel_m2, per_node_m2) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::Level(0)),
+            &all_high[..168],
+            None,
+            &high_refs,
+            &key_types,
+            giant_costs,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .expect("Mode 2 should shard giant-column all-overlapping wave");
+        assert_eq!(sel_m2.len(), 168);
+        assert!(per_node_m2.iter().all(|n| n.len() == 42));
+
+        // Non-giant all-overlapping wave should stay on Phase A (returns None).
+        let none_wide = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::Level(0)),
+            &all_high[..168],
+            None,
+            &high_refs,
+            &key_types,
+            wide_costs,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap();
+        assert!(none_wide.is_none());
     }
 }

@@ -867,6 +867,7 @@ impl ReclusterTableInterpreter {
                     buckets_per_node: plan.buckets_per_node,
                     node_ids,
                     tight_blocks_by_node: plan.tight_blocks_by_node,
+                    use_lineage_gather: plan.use_lineage_gather,
                     virtual_column_layout: plan.virtual_column_layout,
                     is_local: !is_dist,
                 });
