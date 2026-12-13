@@ -33,6 +33,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableLvtCheck;
 use databend_common_meta_app::schema::TruncateTableReq;
@@ -137,6 +138,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     // refresh, sequence validation, and metadata CAS.
     acquire_commit_lock: bool,
     expected_ttl: Option<String>,
+    expected_indexes: Vec<TableIndex>,
 }
 
 #[derive(Debug)]
@@ -161,6 +163,37 @@ where F: SnapshotGenerator + Send + Sync + 'static
         table_meta_timestamps: TableMetaTimestamps,
         acquire_commit_lock: bool,
         expected_ttl: Option<String>,
+    ) -> Result<ProcessorPtr> {
+        Self::try_create_with_expected_indexes(
+            table,
+            ctx,
+            copied_files,
+            update_stream_meta,
+            snapshot_gen,
+            input,
+            max_retry_elapsed,
+            prev_snapshot_id,
+            table_meta_timestamps,
+            acquire_commit_lock,
+            expected_ttl,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_create_with_expected_indexes(
+        table: &FuseTable,
+        ctx: Arc<dyn TableContext>,
+        copied_files: Option<UpsertTableCopiedFileReq>,
+        update_stream_meta: Vec<UpdateStreamMetaReq>,
+        snapshot_gen: F,
+        input: Arc<InputPort>,
+        max_retry_elapsed: Option<Duration>,
+        prev_snapshot_id: Option<SnapshotId>,
+        table_meta_timestamps: TableMetaTimestamps,
+        acquire_commit_lock: bool,
+        expected_ttl: Option<String>,
+        expected_indexes: Vec<TableIndex>,
     ) -> Result<ProcessorPtr> {
         let purge_mode = Self::purge_mode(ctx.as_ref(), table, &snapshot_gen)?;
         let enable_auto_analyze = Self::enable_auto_analyze(ctx.clone(), table, &snapshot_gen);
@@ -201,6 +234,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             pending_noop_commit: false,
             acquire_commit_lock,
             expected_ttl,
+            expected_indexes,
         })))
     }
 
@@ -911,6 +945,23 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         return Err(ErrorCode::SemanticError(
                             "TTL definition changed; retry MATERIALIZE TTL",
                         ));
+                    }
+                }
+                if !self.expected_indexes.is_empty() {
+                    let indexes = &self.table.get_table_info().meta.indexes;
+                    for expected in &self.expected_indexes {
+                        let unchanged = indexes.get(&expected.name).is_some_and(|cur| {
+                            cur.index_type == expected.index_type
+                                && cur.version == expected.version
+                                && cur.column_ids == expected.column_ids
+                                && cur.options == expected.options
+                        });
+                        if !unchanged {
+                            return Err(ErrorCode::RefreshIndexError(format!(
+                                "Index {} definition changed during refresh",
+                                expected.name
+                            )));
+                        }
                     }
                 }
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();

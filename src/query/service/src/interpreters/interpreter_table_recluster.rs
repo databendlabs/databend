@@ -910,6 +910,7 @@ impl ReclusterTableInterpreter {
             }),
             meta: PhysicalPlanMeta::new("CommitSink"),
             expected_ttl: None,
+            expected_indexes: vec![],
         }))
     }
 

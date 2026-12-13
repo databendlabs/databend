@@ -18,6 +18,7 @@ use std::sync::Arc;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
+use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_pipeline::core::ExecutionInfo;
@@ -57,6 +58,9 @@ pub struct CommitSink {
     /// Present only for materializing a row-level TTL definition.
     #[serde(default)]
     pub expected_ttl: Option<String>,
+    /// Present only for table-index refresh to reject concurrent index DDL changes on OCC retry.
+    #[serde(default)]
+    pub expected_indexes: Vec<TableIndex>,
 }
 
 #[typetag::serde]
@@ -98,6 +102,7 @@ impl IPhysicalPlan for CommitSink {
             table_meta_timestamps: self.table_meta_timestamps,
             recluster_info: self.recluster_info.clone(),
             expected_ttl: self.expected_ttl.clone(),
+            expected_indexes: self.expected_indexes.clone(),
         })
     }
 
@@ -196,7 +201,7 @@ impl IPhysicalPlan for CommitSink {
 
                 let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), *kind);
                 builder.main_pipeline.add_sink(|input| {
-                    FuseCommitSink::try_create(
+                    FuseCommitSink::try_create_with_expected_indexes(
                         table,
                         builder.ctx.clone(),
                         None,
@@ -208,6 +213,7 @@ impl IPhysicalPlan for CommitSink {
                         self.table_meta_timestamps,
                         acquire_commit_lock,
                         self.expected_ttl.clone(),
+                        self.expected_indexes.clone(),
                     )
                 })
             }

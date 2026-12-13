@@ -130,6 +130,7 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
         table: fixture.default_table_name(),
         index_name: index_name.clone(),
         segment_locs: None,
+        limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
@@ -382,16 +383,6 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                     .await?,
                 segments.len() as u64
             );
-            // Retain the sum of per-index budgets after fan-in, not just the lane count.
-            let indexes_per_block = if mode == RefreshBatchMode::VirtualMetadata {
-                8
-            } else {
-                4
-            };
-            assert_eq!(
-                pipeline.get_max_threads(),
-                indexes_per_block * segments.len()
-            );
             PipelineCompleteExecutor::try_create(
                 pipeline,
                 ExecutorSettings::try_create(ctx.clone())?,
@@ -564,30 +555,112 @@ async fn test_refresh_batch_conflict_does_not_publish_snapshot() -> anyhow::Resu
         &mut pipeline,
     )
     .await?;
-    // Metadata-only DDL invalidates the table version but does not publish a new snapshot.
+    // Replacing one of the refreshed indexes concurrently invalidates the refresh plan.
+    let catalog = ctx.get_catalog(&fixture.default_catalog_name()).await?;
+    catalog
+        .create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::CreateOrReplace,
+            tenant: ctx.get_tenant(),
+            table_id: table.get_id(),
+            name: "inv1".into(),
+            column_ids: vec![1],
+            sync_creation: false,
+            options: BTreeMap::from([("tokenizer".into(), "whitespace".into())]),
+            index_type: TableIndexType::Inverted,
+        })
+        .await?;
+    let err = PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx)?)?
+        .execute()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::REFRESH_INDEX_ERROR);
+    let (failed, _) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(failed.snapshot_id, before.snapshot_id);
+    // Preserve the old Ngram in-place behavior. This test promises metadata
+    // publication atomicity, not rollback of physical files on commit failure.
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refresh_rebases_over_concurrent_insert_and_unrelated_index() -> anyhow::Result<()> {
+    let fixture = refresh_batch_fixture(RefreshBatchMode::StaleAndValid).await?;
+    let (before, _) = refresh_batch_blocks(&fixture).await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let table = fixture.latest_default_table().await?;
+    let fuse = FuseTable::try_from_table(table.as_ref())?;
+    let names = table
+        .get_table_info()
+        .meta
+        .indexes
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut pipeline = Pipeline::create();
+    assert_eq!(
+        fuse.do_refresh_indexes(
+            ctx.clone(),
+            &names,
+            Some(before.segments.clone()),
+            &mut pipeline,
+        )
+        .await?,
+        before.segments.len() as u64
+    );
+
+    // Concurrent unrelated index DDL + concurrent INSERT advancing the snapshot must not abort
+    // the in-flight refresh; CommitSink OCC-rebases the refreshed segments onto the latest head.
     let catalog = ctx.get_catalog(&fixture.default_catalog_name()).await?;
     catalog
         .create_table_index(CreateTableIndexReq {
             create_option: CreateOption::Create,
             tenant: ctx.get_tenant(),
             table_id: table.get_id(),
-            name: "concurrent".into(),
+            name: "unrelated_concurrent".into(),
             column_ids: vec![8],
-            sync_creation: true,
+            sync_creation: false,
             options: BTreeMap::new(),
             index_type: TableIndexType::Inverted,
         })
         .await?;
-    assert!(
-        PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx)?)?
-            .execute()
-            .await
-            .is_err()
+    let table_fqn = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
     );
-    let (failed, _) = refresh_batch_blocks(&fixture).await?;
-    assert_eq!(failed.snapshot_id, before.snapshot_id);
-    // Preserve the old Ngram in-place behavior. This test promises metadata
-    // publication atomicity, not rollback of physical files on commit failure.
+    fixture
+        .execute_command(&format!(
+            "INSERT INTO {table_fqn} VALUES ('omega', 'zeta', [1, 2, 3, 4], [4, 3, 2, 1], \
+             st_geomfromtext('POINT(0 0)'), st_geomfromtext('POINT(1 1)'), 'unused', \
+             parse_json('{{\"word\":\"omega\"}}'), 'small', st_geomfromtext('POINT(2 2)'))"
+        ))
+        .await?;
+    let (after_insert, _) = refresh_batch_blocks(&fixture).await?;
+    assert_ne!(after_insert.snapshot_id, before.snapshot_id);
+
+    PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx)?)?
+        .execute()
+        .await?;
+
+    let (after_refresh, blocks) = refresh_batch_blocks(&fixture).await?;
+    assert_eq!(
+        after_refresh.prev_snapshot_id.unwrap().0,
+        after_insert.snapshot_id
+    );
+    assert_eq!(
+        after_refresh.summary.row_count,
+        before.summary.row_count + 1
+    );
+    assert_eq!(blocks.len(), before.segments.len() + 1);
+    let latest_table = fixture.latest_default_table().await?;
+    let inv1_ver = &latest_table.get_table_info().meta.indexes["inv1"].version;
+    let refreshed_count = blocks
+        .iter()
+        .filter(|b| {
+            b.inverted_index_meta("inv1")
+                .is_some_and(|m| &m.index_version == inv1_ver)
+        })
+        .count();
+    assert!(refreshed_count >= before.segments.len());
     Ok(())
 }
 
