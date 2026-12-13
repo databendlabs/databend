@@ -61,6 +61,7 @@ use databend_storages_common_table_meta::meta::IndexFileLocation;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
 use log::debug;
 use log::info;
+use log::warn;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::FuseStorageFormat;
@@ -240,7 +241,8 @@ pub struct VectorIndexPruner {
     schema: TableSchemaRef,
     read_settings: ReadSettings,
     distance_type: DistanceType,
-    /// `vector_index_build_threshold`: blocks from it on must have an index file.
+    /// `vector_index_build_threshold` of this session: larger blocks without an index
+    /// file are reported, as REFRESH would build one.
     build_threshold: usize,
     query_values: Vec<f32>,
     vector_distance_type: VectorDistanceType,
@@ -999,19 +1001,17 @@ impl VectorIndexPruner {
     {
         let index = &self.vector_index;
         let mut column_reader: Option<Arc<VectorColumnReader>> = None;
-        let (mut column_blocks, mut column_rows) = (0, 0);
+        let (mut column_blocks, mut column_rows, mut unbuilt_blocks) = (0, 0, 0);
         let mut sources = Vec::with_capacity(metas.len());
         for (_, block_meta) in &metas {
             let source = match block_meta.vector_index_file(&index.index_name, &index.index_version)
             {
                 Some(location) => BlockVectors::Index(location),
                 None => {
-                    // Only blocks below the build threshold have no index file by design.
+                    // The writer skipped the file with its own build threshold, which the
+                    // block does not record: any block without one is scored from the column.
                     if block_meta.row_count as usize >= self.build_threshold {
-                        return Err(ErrorCode::StorageUnavailable(format!(
-                            "vector index {} file don't exist, need refresh",
-                            index.index_name
-                        )));
+                        unbuilt_blocks += 1;
                     }
                     column_blocks += 1;
                     column_rows += block_meta.row_count;
@@ -1026,7 +1026,14 @@ impl VectorIndexPruner {
             };
             sources.push(source);
         }
-        if column_blocks > 0 {
+        if unbuilt_blocks > 0 {
+            warn!(
+                "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column; {unbuilt_blocks} blocks have {} rows or more, REFRESH VECTOR INDEX builds their index",
+                index.index_name,
+                metas.len(),
+                self.build_threshold
+            );
+        } else if column_blocks > 0 {
             info!(
                 "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column",
                 index.index_name,
@@ -1275,8 +1282,8 @@ impl BlockVectors {
 }
 
 /// Scores the vector column of blocks without an index file. It is read on every
-/// query and not cached: such blocks are small and wait for compaction or recluster,
-/// and their vectors would evict those of indexed blocks.
+/// query and not cached: such blocks wait for compaction, recluster or REFRESH, and
+/// their vectors would evict those of indexed blocks.
 struct VectorColumnReader {
     /// Reads the vector column alone.
     reader: Arc<BlockReader>,

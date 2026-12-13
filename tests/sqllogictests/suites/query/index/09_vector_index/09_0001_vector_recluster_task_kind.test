@@ -110,10 +110,11 @@ select count() > 1, sum(row_count) from fuse_block('vector_recluster_task_kind',
 1 1000
 
 # A vector TopN on the cluster key searches far blocks with a quarter of the
-# candidates. 11 blocks of 1 row near the query and a far block of 100 rows: the
-# far block returns 13 candidates for LIMIT 50, 24 in all, so the blocks are
-# searched again in full and the 39 other rows of the far block get their distance,
-# not the placeholder of unscored rows.
+# candidates. 11 blocks of 1 row near the query and a far block of 100 rows. The
+# index has no refinement, so LIMIT 50 takes 50 candidates a block: the far block
+# returns 13, 24 in all, and the blocks are searched again in full. The TopN is
+# then the 11 near rows and the 39 nearest of the far block, ids 100 to 138, with
+# their distances, not the placeholder of unscored rows.
 statement ok
 set enable_compact_after_write = 0
 
@@ -163,10 +164,10 @@ select count() >= 12, count_if(vector_index_size > 0) = count() from fuse_block(
 ----
 1 1
 
-query IIB
-select count(), count_if(id <= 11), max(d) < 200 from (select id, l2_distance(embedding, [0, 0]::vector(2)) as d from far_block order by d limit 50)
+query IIIB
+select count(), count_if(id <= 11), max(id), max(d) < 200 from (select id, l2_distance(embedding, [0, 0]::vector(2)) as d from far_block order by d limit 50)
 ----
-50 11 1
+50 11 138 1
 
 statement ok
 set enable_compact_after_write = 1
