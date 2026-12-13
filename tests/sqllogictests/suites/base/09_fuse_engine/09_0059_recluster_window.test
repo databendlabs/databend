@@ -128,6 +128,38 @@ SELECT (info:max_depth::INT <= 10)::INT FROM clustering_information('db_recluste
 ----
 1
 
+# Each fixed window contains one sign of zero. Growing across the cut can
+# merge both signs and produce a too-small upper bound for s, hiding s=40.
+statement ok
+CREATE TABLE zeros(k DOUBLE NULL, s INT NOT NULL) CLUSTER BY (k, s) row_per_block=100 block_per_segment=1 recluster_depth=10
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    FOR i IN 0 TO 63 DO
+        INSERT INTO zeros SELECT if(:i < 32, '-0.0', '0.0')::DOUBLE,
+            if(:i < 32, 10 + 30 * n, 15 + 15 * n) FROM generate_series(0, 1) AS t(n);
+    END FOR;
+    RETURN 64;
+END;
+$$
+----
+64
+
+statement ok
+ALTER TABLE zeros RECLUSTER
+
+# One round merges 32 blocks into one and leaves the other 32 untouched.
+query I
+SELECT block_count FROM fuse_snapshot('db_recluster_window', 'zeros') LIMIT 1
+----
+33
+
+query I
+SELECT count() FROM zeros WHERE s = 40
+----
+32
+
 # Exercise the same NULL/0 boundary in Range, with enough overlapping blocks
 # per partition to plan a wave on both single-node and distributed clusters.
 statement ok

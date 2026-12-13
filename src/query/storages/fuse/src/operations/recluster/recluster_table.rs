@@ -356,7 +356,16 @@ impl FuseTable {
         // Only scalar Linear uses shared placement. Range builds a separate mutator
         // and keeps its fixed windows and wave budgets.
         let cap = segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM);
-        if mutator.task_budget.is_some() && cap > max_seg_num {
+        // Scalar sorting equates signed zeros, but row merging separates them.
+        // Keep fixed windows when that difference can invalidate a later key's bounds.
+        let has_float_prefix = mutator
+            .properties
+            .scalar_cluster_key_types
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|ty| ty.remove_nullable_ref().is_floating());
+        if mutator.task_budget.is_some() && cap > max_seg_num && !has_float_prefix {
             mutator.properties.max_window_segments = Some(cap);
         }
         let mutator = Arc::new(mutator);
