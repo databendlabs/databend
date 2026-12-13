@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn degenerate_models_and_invalid_values_do_not_drop_rows() -> Result<()> {
-        for samples in [vec![], vec![1.0, 0.0], vec![1.0, 0.0].repeat(16)] {
+        for samples in [vec![], vec![1.0, 0.0], [1.0, 0.0].repeat(16)] {
             let model = VectorLayoutModel::train(samples, 2, VectorDistanceType::Dot, 4096)?;
             assert_eq!(model.leaf_count(), 1);
             let col = column(vec![1.0, 0.0, 0.0, 0.0, f32::NAN, 1.0], 2);

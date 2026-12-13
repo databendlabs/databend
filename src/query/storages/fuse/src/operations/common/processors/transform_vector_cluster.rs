@@ -326,7 +326,7 @@ mod tests {
         let workers: Vec<_> = (0..4)
             .map(|worker| {
                 let layout = layout.clone();
-                std::thread::spawn(move || -> Result<Vec<DataBlock>> {
+                databend_common_base::runtime::Thread::spawn(move || -> Result<Vec<DataBlock>> {
                     let mut lane = TransformVectorCluster::new(1, layout);
                     let mut output = lane.transform(rows(worker * 8, 8))?;
                     output.extend(lane.on_finish(true)?);
@@ -336,7 +336,7 @@ mod tests {
             .collect();
         let mut output = Vec::new();
         for worker in workers {
-            output.extend(worker.join().unwrap()?);
+            output.extend(worker.join()??);
         }
         let keys = keys(&output);
         assert_eq!(keys.len(), 32);

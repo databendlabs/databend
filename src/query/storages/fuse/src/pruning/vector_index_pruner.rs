@@ -257,6 +257,9 @@ const FAR_PERCENT: usize = 25;
 /// The HNSW ef of a block grows up to this many times with its rows.
 const MAX_EF_FACTOR: f64 = 4.0;
 
+/// `(limit, ef)` of each block.
+type BlockSearchBudgets = Arc<Vec<(usize, usize)>>;
+
 /// HNSW search budget of each block of a vector TopN:
 /// - the ef grows by `1 + log2(rows / base_rows)`, up to [`MAX_EF_FACTOR`];
 /// - above [`MAX_BLOCKS_WITHOUT_BUDGET`] blocks, the [`NEAR_BLOCK_PERCENT`] with the
@@ -875,7 +878,7 @@ impl VectorIndexPruner {
         &self,
         metas: &[(BlockMetaIndex, Arc<BlockMeta>)],
         candidate_limit: usize,
-    ) -> Result<Option<Arc<Vec<(usize, usize)>>>> {
+    ) -> Result<Option<BlockSearchBudgets>> {
         let Some(budget) = self.centroid_budget else {
             return Ok(None);
         };
