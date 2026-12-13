@@ -360,22 +360,24 @@ fn cap_per_node_by_segments(
     (all, kept)
 }
 
+type EncodedRange<'a> = (usize, &'a [u8], &'a [u8]);
+
 /// Splits sorted `(idx, mn, mx)` blocks at strict zero-overlap gaps (`prefix_max < next_mn`).
-fn connected_key_components<'a>(sorted: &[(usize, &'a [u8], &'a [u8])]) -> Vec<Vec<usize>> {
+fn connected_key_components<'a, 'b>(sorted: &'b [EncodedRange<'a>]) -> Vec<&'b [EncodedRange<'a>]> {
     if sorted.is_empty() {
         return Vec::new();
     }
-    let (mut comps, mut cur, mut cur_max) = (Vec::new(), vec![sorted[0].0], sorted[0].2);
-    for &(idx, mn, mx) in &sorted[1..] {
+    let (mut comps, mut start, mut cur_max) = (Vec::new(), 0usize, sorted[0].2);
+    for (pos, &(_, mn, mx)) in sorted.iter().enumerate().skip(1) {
         if cur_max < mn {
-            comps.push(std::mem::take(&mut cur));
+            comps.push(&sorted[start..pos]);
+            start = pos;
             cur_max = mx;
         } else if mx > cur_max {
             cur_max = mx;
         }
-        cur.push(idx);
     }
-    comps.push(cur);
+    comps.push(&sorted[start..]);
     comps
 }
 
@@ -399,12 +401,13 @@ fn restrict_to_hotspot_component(
         .into_iter()
         .max_by_key(|c| {
             (
-                peak_set.map_or(0, |pc| c.iter().filter(|i| pc.contains(i)).count()),
+                peak_set.map_or(0, |pc| c.iter().filter(|(i, _, _)| pc.contains(i)).count()),
                 c.len(),
             )
         })
         .unwrap_or_default()
-        .into_iter()
+        .iter()
+        .map(|&(i, _, _)| i)
         .collect();
     Ok(group_idxs
         .iter()
@@ -416,7 +419,7 @@ fn restrict_to_hotspot_component(
 fn sorted_encoded_ranges<'a>(
     idxs: &[usize],
     encoded: &'a [Option<EncodedKeyRange>],
-) -> Vec<(usize, &'a [u8], &'a [u8])> {
+) -> Vec<EncodedRange<'a>> {
     let mut out: Vec<_> = encoded
         .iter()
         .enumerate()
@@ -429,9 +432,80 @@ fn sorted_encoded_ranges<'a>(
     out
 }
 
+/// Byte-weighted range partition of one sorted slice into `k >= 2` strictly disjoint node buckets.
+/// Prefers clean zero-overlap cuts within ±25% of each node's byte target and requires >= 80%
+/// node-local bytes and balanced per-node share.
+fn partition_range_for_nodes(
+    sorted: &[EncodedRange<'_>],
+    blocks: &[&ReclusterBlock],
+    k: usize,
+) -> Option<(Vec<Vec<usize>>, u128)> {
+    if k < 2 || sorted.len() < k * 2 {
+        return None;
+    }
+    let mut prefix_bytes = Vec::with_capacity(sorted.len());
+    let mut prefix_max = Vec::with_capacity(sorted.len());
+    let (mut total_b, mut cur_max) = (0u128, sorted[0].2);
+    for &(idx, _, mx) in sorted {
+        total_b += blocks[idx].meta.block_size as u128;
+        cur_max = cur_max.max(mx);
+        prefix_bytes.push(total_b);
+        prefix_max.push(cur_max);
+    }
+    if total_b == 0 {
+        return None;
+    }
+    let slack_b = total_b / (k as u128 * 4);
+    let (mut splits, mut prev) = (Vec::with_capacity(k - 1), 0usize);
+    for s in 1..k {
+        if prev + 1 >= sorted.len() {
+            break;
+        }
+        let target_b = (total_b * s as u128) / k as u128;
+        let target_pos =
+            (prefix_bytes.partition_point(|&b| b < target_b) + 1).clamp(prev + 1, sorted.len() - 1);
+        let lo = (prefix_bytes.partition_point(|&b| b < target_b.saturating_sub(slack_b)) + 1)
+            .clamp(prev + 1, sorted.len() - 1);
+        let hi = (prefix_bytes.partition_point(|&b| b <= target_b.saturating_add(slack_b)) + 1)
+            .clamp(lo, sorted.len() - 1);
+        let (pos, key) = match (lo..=hi)
+            .filter(|&p| prefix_max[p - 1] < sorted[p].1)
+            .min_by_key(|&p| prefix_bytes[p - 1].abs_diff(target_b))
+        {
+            Some(p) => (p, prefix_max[p - 1]),
+            None => (target_pos, sorted[target_pos].1),
+        };
+        prev = pos;
+        splits.push(key);
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    if splits.is_empty() {
+        return None;
+    }
+    let (mut buckets, mut node_b, mut local_b) = (vec![Vec::new(); k], vec![0u128; k], 0u128);
+    for &(idx, mn, mx) in sorted {
+        let lo_n = splits.partition_point(|&s| s < mn).min(k - 1);
+        let hi_n = splits.partition_point(|&s| s < mx).min(k - 1);
+        if lo_n == hi_n {
+            let sz = blocks[idx].meta.block_size as u128;
+            buckets[lo_n].push(idx);
+            node_b[lo_n] += sz;
+            local_b += sz;
+        }
+    }
+    let max_share = (100 / k + 20).min(75) as u128;
+    let active_buckets = buckets.iter().filter(|b| b.len() >= 2).count();
+    (local_b > 0
+        && active_buckets >= 2
+        && local_b * 100 >= total_b * 80
+        && node_b.into_iter().max().unwrap_or(0) * 100 <= local_b * max_share)
+        .then_some((buckets, local_b))
+}
+
 /// Plans a zero-shuffle multi-node lineage wave (`nodes >= 2`):
-/// Mode 1A (disconnected components 1-per-node), Mode 1B (node-local key range partition >= 80%
-/// bytes), or Mode 2 (block-sharded pre-merge for giant-column all-overlapping waves).
+/// Mode 1 (proportional component/range partition with byte-weighted node balance >= 80% local)
+/// or Mode 2 (block-sharded pre-merge for giant-column all-overlapping waves).
 #[allow(clippy::too_many_arguments)]
 fn plan_multi_node_lineage_wave(
     group_opt: Option<ReclusterGroup>,
@@ -475,80 +549,97 @@ fn plan_multi_node_lineage_wave(
     let encoded = encode_block_min_max_keys(group_idxs, blocks, key_types)?;
     let valid = sorted_encoded_ranges(group_idxs, &encoded);
     if valid.len() >= min_blocks {
-        let comps = connected_key_components(&valid);
-        if comps.len() >= 2 && valid.len() == group_idxs.len() {
-            let mut active: Vec<_> = comps
-                .into_iter()
-                .filter(|c| c.len() >= 2 && max_overlap_depth(c, blocks) >= 2)
-                .collect();
-            active.sort_unstable_by_key(|c| {
-                let hits = peak_set.map_or(0, |pc| c.iter().filter(|i| pc.contains(i)).count());
-                let bytes: u128 = c.iter().map(|&i| blocks[i].meta.block_size as u128).sum();
-                std::cmp::Reverse((hits, bytes))
-            });
-            let mut buckets = vec![Vec::new(); nodes];
-            for (n, comp) in active.into_iter().take(nodes).enumerate() {
-                buckets[n] = comp;
+        let all_valid = valid.len() == group_idxs.len();
+        let raw_comps = if all_valid {
+            connected_key_components(&valid)
+        } else {
+            vec![valid.as_slice()]
+        };
+        let mut active: Vec<(&[EncodedRange<'_>], usize, u128)> = raw_comps
+            .into_iter()
+            .filter(|c| c.len() >= 2)
+            .map(|c| {
+                let hits =
+                    peak_set.map_or(0, |pc| c.iter().filter(|(i, _, _)| pc.contains(i)).count());
+                let bytes: u128 = c
+                    .iter()
+                    .map(|&(i, _, _)| blocks[i].meta.block_size as u128)
+                    .sum();
+                (c, hits, bytes)
+            })
+            .collect();
+        if !active.is_empty() {
+            active.sort_unstable_by_key(|&(_, hits, bytes)| std::cmp::Reverse((hits, bytes)));
+            // Highest-average (D'Hondt) slot allocation by component bytes: guarantees the top
+            // peak component gets slot 0 while splitting dominant components across multiple nodes.
+            let mut slots = vec![0usize; active.len()];
+            slots[0] = 1;
+            for _ in 1..nodes {
+                let Some(best) = active
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &(c, _, _))| slots[i] == 0 || c.len() >= (slots[i] + 1) * 4)
+                    .max_by_key(|&(i, &(_, hits, bytes))| {
+                        (
+                            bytes / (slots[i] as u128 + 1),
+                            usize::from(slots[i] == 0),
+                            hits,
+                        )
+                    })
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                slots[best] += 1;
             }
-            return Ok(finalize(buckets));
-        }
-
-        let mut prefix_max = Vec::with_capacity(valid.len());
-        let mut cur_max = valid[0].2;
-        for &(_, _, mx) in &valid {
-            cur_max = cur_max.max(mx);
-            prefix_max.push(cur_max);
-        }
-        let span = (valid.len() / (nodes * 2)).max(1);
-        let (mut splits, mut prev) = (Vec::with_capacity(nodes - 1), 0usize);
-        for s in 1..nodes {
-            let target = (valid.len() * s) / nodes;
-            if target == 0 || target >= valid.len() {
-                continue;
-            }
-            let (lo, hi) = (
-                target.saturating_sub(span).max(prev + 1),
-                (target + span).min(valid.len() - 1),
-            );
-            let (pos, key) = match (lo..=hi)
-                .filter(|&k| prefix_max[k - 1] < valid[k].1)
-                .min_by_key(|&k| k.abs_diff(target))
-            {
-                Some(k) => (k, prefix_max[k - 1].to_vec()),
-                None => {
-                    let p = target.max(prev + 1).min(valid.len() - 1);
-                    (p, valid[p].1.to_vec())
+            let (mut buckets, mut selected_b, mut local_b) =
+                (Vec::with_capacity(nodes), 0u128, 0u128);
+            for (&(comp, _, comp_b), &k) in active.iter().zip(&slots) {
+                if k == 0 {
+                    continue;
                 }
+                selected_b += comp_b;
+                if k == 1 {
+                    buckets.push(comp.iter().map(|&(i, _, _)| i).collect());
+                    local_b += comp_b;
+                } else if let Some((parts, part_b)) = partition_range_for_nodes(comp, blocks, k) {
+                    buckets.extend(parts);
+                    local_b += part_b;
+                } else {
+                    // Component is internally all-overlapping; keep unsplit and let the cluster
+                    // balance gate below reject skewed single-node dominance.
+                    buckets.push(comp.iter().map(|&(i, _, _)| i).collect());
+                    local_b += comp_b;
+                }
+            }
+            buckets.resize_with(nodes, Vec::new);
+            let base_b = if all_valid {
+                selected_b
+            } else {
+                group_idxs
+                    .iter()
+                    .map(|&i| blocks[i].meta.block_size as u128)
+                    .sum()
             };
-            prev = pos;
-            splits.push(key);
-        }
-        splits.sort_unstable();
-        splits.dedup();
-        if !splits.is_empty() {
-            let (mut buckets, mut node_b, mut local_b) =
-                (vec![Vec::new(); nodes], vec![0u128; nodes], 0u128);
-            let total_b: u128 = group_idxs
-                .iter()
-                .map(|&i| blocks[i].meta.block_size as u128)
-                .sum();
-            for &(idx, mn, mx) in &valid {
-                let lo_n = splits.partition_point(|s| s.as_slice() < mn).min(nodes - 1);
-                let hi_n = splits.partition_point(|s| s.as_slice() < mx).min(nodes - 1);
-                if lo_n == hi_n {
-                    let sz = blocks[idx].meta.block_size as u128;
-                    buckets[lo_n].push(idx);
-                    node_b[lo_n] += sz;
-                    local_b += sz;
-                }
-            }
-            let max_share = (100 / nodes + 30).min(80) as u128;
+            let max_share = (100 / nodes + 25).min(75) as u128;
             if local_b > 0
-                && local_b * 100 >= total_b * 80
-                && node_b.into_iter().max().unwrap_or(0) * 100 <= local_b * max_share
-                && let Some(plan) = finalize(buckets)
+                && local_b * 100 >= base_b * 80
+                && let Some((sel, per_node)) = finalize(buckets)
             {
-                return Ok(Some(plan));
+                let per_node_b: Vec<u128> = per_node
+                    .iter()
+                    .map(|v| {
+                        v.iter()
+                            .map(|&i| blocks[i].meta.block_size as u128)
+                            .sum::<u128>()
+                    })
+                    .collect();
+                let final_b: u128 = per_node_b.iter().copied().sum();
+                if final_b > 0
+                    && per_node_b.into_iter().max().unwrap_or(0) * 100 <= final_b * max_share
+                {
+                    return Ok(Some((sel, per_node)));
+                }
             }
         }
     }
@@ -2021,6 +2112,149 @@ mod tests {
             .unwrap()
             .is_none()
         );
+
+        // Skewed multi-component (88% dominant + 12% secondary on 4 nodes): proportional
+        // allocation splits the dominant component across all 4 nodes instead of stranding 3 idle.
+        let mut skewed: Vec<_> = (0..320)
+            .map(|i| {
+                make_blk(
+                    i % 8,
+                    i,
+                    (i / 4) as i64 * 90,
+                    (i / 4) as i64 * 90 + 99,
+                    200 << 20,
+                    1,
+                    false,
+                )
+            })
+            .collect();
+        for j in 0..44 {
+            skewed.push(make_blk(
+                8,
+                320 + j,
+                100_000 + (j / 4) as i64 * 90,
+                100_000 + (j / 4) as i64 * 90 + 99,
+                200 << 20,
+                1,
+                false,
+            ));
+        }
+        let skewed_refs: Vec<_> = skewed.iter().collect();
+        let all_skewed: Vec<usize> = (0..skewed.len()).collect();
+        let (skew_sel, skew_per_node) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::LowMaturity),
+            &all_skewed,
+            None,
+            &skewed_refs,
+            &key_types,
+            wide,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(skew_sel.len() >= 280);
+        assert!(skew_per_node.iter().all(|n| n.len() >= 65 && n.len() <= 85));
+
+        // Moderate 4-component skew (200, 100, 96, 80 blocks on 4 nodes): largest component gets
+        // 2 nodes (~100 each) and next two get 1 node each, balancing all 4 nodes.
+        let mut multi_comp = Vec::new();
+        for (c_idx, (base, cnt)) in [
+            (0i64, 200usize),
+            (50_000, 100),
+            (100_000, 96),
+            (150_000, 80),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for j in 0..cnt {
+                multi_comp.push(make_blk(
+                    c_idx,
+                    multi_comp.len(),
+                    base + (j / 4) as i64 * 90,
+                    base + (j / 4) as i64 * 90 + 99,
+                    200 << 20,
+                    1,
+                    false,
+                ));
+            }
+        }
+        let multi_refs: Vec<_> = multi_comp.iter().collect();
+        let all_multi: Vec<usize> = (0..multi_comp.len()).collect();
+        let (multi_sel, multi_per_node) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::LowMaturity),
+            &all_multi,
+            None,
+            &multi_refs,
+            &key_types,
+            wide,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(multi_sel.len() >= 380);
+        assert!(
+            multi_per_node
+                .iter()
+                .all(|n| n.len() >= 85 && n.len() <= 105)
+        );
+
+        // Skewed all-overlapping dominant component (160 all-overlapping + 20 secondary): Mode 1
+        // rejects single-node dominance (89% > 50%), falling through to Mode 2 (giant) or None (wide).
+        let mut skew_overlap: Vec<_> = (0..160)
+            .map(|i| make_blk(i % 4, i, 0, 10_000, 200 << 20, 0, false))
+            .collect();
+        for j in 0..20 {
+            skew_overlap.push(make_blk(4, 160 + j, 50_000, 60_000, 200 << 20, 0, false));
+        }
+        let skew_overlap_refs: Vec<_> = skew_overlap.iter().collect();
+        let all_skew_overlap: Vec<usize> = (0..skew_overlap.len()).collect();
+        assert!(
+            plan_multi_node_lineage_wave(
+                Some(ReclusterGroup::Level(0)),
+                &all_skew_overlap,
+                None,
+                &skew_overlap_refs,
+                &key_types,
+                wide,
+                4,
+                8,
+                900 << 20,
+                4800 << 20,
+                16,
+                1024,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (overlap_sel, overlap_per_node) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::Level(0)),
+            &all_skew_overlap,
+            None,
+            &skew_overlap_refs,
+            &key_types,
+            giant,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(overlap_sel.len(), 180);
+        assert!(overlap_per_node.iter().all(|n| n.len() == 45));
     }
 
     #[test]
