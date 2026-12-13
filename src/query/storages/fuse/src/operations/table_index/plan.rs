@@ -48,6 +48,8 @@ use log::info;
 use opendal::ErrorKind;
 use opendal::Operator;
 
+use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
+use crate::FUSE_TBL_VECTOR_INDEX_PREFIX_V2;
 use crate::FuseTable;
 use crate::io::FuseCaches;
 use crate::io::SegmentInfoReader;
@@ -357,6 +359,12 @@ pub async fn plan_refresh_table_index(
     }
 
     if raw_parts.is_empty() {
+        info!(
+            "Planned 0 blocks across {} index(es) in {} ms (listed {} prefix(es))",
+            specs.len(),
+            start.elapsed().as_millis(),
+            presence.listed_prefix_count(),
+        );
         return Ok(None);
     }
 
@@ -626,14 +634,13 @@ impl IndexFilePresenceChecker {
 }
 
 /// Extracts the v2 index version directory prefix (up to and including the trailing `/`)
-/// for paths under `_ii_v2/` or `_vi_v2/`. Non-standard paths return `None` and stay on `stat`.
+/// for paths under `_i_i_v2/` or `_i_v_v2/`. Non-standard paths return `None` and stay on `stat`.
 fn index_v2_prefix(path: &str) -> Option<&str> {
     let slash = path.rfind('/')?;
     let prefix = &path[..=slash];
-    let is_v2_index_dir = prefix.contains("/_ii_v2/")
-        || prefix.contains("/_vi_v2/")
-        || prefix.starts_with("_ii_v2/")
-        || prefix.starts_with("_vi_v2/");
+    let has_marker = |marker: &str| prefix.split('/').any(|segment| segment == marker);
+    let is_v2_index_dir = has_marker(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)
+        || has_marker(FUSE_TBL_VECTOR_INDEX_PREFIX_V2);
     is_v2_index_dir.then_some(prefix)
 }
 
@@ -706,13 +713,16 @@ fn abort_error(ctx: &Arc<dyn TableContext>) -> ErrorCode {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Duration;
     use databend_common_exception::Result;
+    use databend_storages_common_table_meta::meta::TableMetaTimestamps;
     use opendal::Operator;
     use opendal::services::Memory;
 
     use super::IndexFilePresenceChecker;
     use super::index_file_present;
     use super::index_v2_prefix;
+    use crate::io::TableMetaLocationGenerator;
 
     #[tokio::test]
     async fn test_index_file_present() -> Result<()> {
@@ -727,21 +737,25 @@ mod tests {
     #[tokio::test]
     async fn test_presence_checker_switches_to_prefix_list_and_handles_clones() -> Result<()> {
         let operator = Operator::new(Memory::default())?.finish();
+        let timestamps = TableMetaTimestamps::new(None, Duration::zero());
+        let owner_gen = TableMetaLocationGenerator::new("1/42".to_string());
+        let clone_src_gen = TableMetaLocationGenerator::new("1/7".to_string());
+
         // Table 42 inverted index prefix + cloned source table 7 prefix.
-        let p1_a = "1/42/_ii_v2/v1/h01.index";
-        let p1_b = "1/42/_ii_v2/v1/h02.index";
-        let p1_c = "1/42/_ii_v2/v1/h03.index";
-        let p1_missing = "1/42/_ii_v2/v1/h04.index";
-        let p2_a = "1/7/_ii_v2/v1/h99.index";
-        operator.write(p1_a, vec![1, 2, 3]).await?;
-        operator.write(p1_b, vec![1, 2, 3, 4]).await?;
-        operator.write(p1_c, vec![9]).await?;
-        operator.write(p2_a, vec![7, 8]).await?;
+        let p1_a = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let p1_b = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let p1_c = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let p1_missing = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let p2_a = clone_src_gen.gen_inverted_index_v2_location("v1", timestamps);
+        operator.write(&p1_a, vec![1, 2, 3]).await?;
+        operator.write(&p1_b, vec![1, 2, 3, 4]).await?;
+        operator.write(&p1_c, vec![9]).await?;
+        operator.write(&p2_a, vec![7, 8]).await?;
 
         let mut checker = IndexFilePresenceChecker::with_threshold(operator.clone(), None, 3);
         // Small batch with allow_eager_list=false stays on `stat`.
         let r1 = checker
-            .check_batch(vec![(p1_a.into(), 3), (p1_b.into(), 99)], 4, false)
+            .check_batch(vec![(p1_a.clone(), 3), (p1_b.clone(), 99)], 4, false)
             .await?;
         assert_eq!(r1, vec![true, false]);
         assert_eq!(checker.listed_prefix_count(), 0);
@@ -749,13 +763,7 @@ mod tests {
         // Next batch pushes prefix 1 past threshold (2 prior + 3 pending >= 3) with eager LIST.
         let r2 = checker
             .check_batch(
-                vec![
-                    (p1_a.into(), 3),
-                    (p1_b.into(), 4),
-                    (p1_c.into(), 1),
-                    (p1_missing.into(), 1),
-                    (p2_a.into(), 2),
-                ],
+                vec![(p1_a, 3), (p1_b, 4), (p1_c, 1), (p1_missing, 1), (p2_a, 2)],
                 4,
                 true,
             )
@@ -768,15 +776,15 @@ mod tests {
 
     #[test]
     fn test_index_v2_prefix_extracts_version_directories() {
-        assert_eq!(
-            index_v2_prefix("1/42/_ii_v2/v1/h01a2.index"),
-            Some("1/42/_ii_v2/v1/")
-        );
-        assert_eq!(
-            index_v2_prefix("1/42/_vi_v2/v2/h01a2.index"),
-            Some("1/42/_vi_v2/v2/")
-        );
+        let timestamps = TableMetaTimestamps::new(None, Duration::zero());
+        let loc_gen = TableMetaLocationGenerator::new("1/42".to_string());
+        let inv_path = loc_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let (vec_path, _) = loc_gen.gen_vector_index_v2_location("v2", timestamps);
+        let ((blk_path, _), _) = loc_gen.gen_block_location(timestamps);
+
+        assert_eq!(index_v2_prefix(&inv_path), Some("1/42/_i_i_v2/v1/"));
+        assert_eq!(index_v2_prefix(&vec_path), Some("1/42/_i_v_v2/v2/"));
         assert_eq!(index_v2_prefix("bundle"), None);
-        assert_eq!(index_v2_prefix("1/42/_b/h01a2.parquet"), None);
+        assert_eq!(index_v2_prefix(&blk_path), None);
     }
 }
