@@ -400,6 +400,65 @@ impl HotspotScan {
             .collect();
         pack_peak_order(order, contiguous, limit, budget)
     }
+
+    const PASS2_LEFT_SWEEP_MAX_DEPTH: usize = 64;
+
+    /// Return hotspot-overlapping block indices ordered for one range-recluster wave,
+    /// paired with whether each block covers the selected anchor point.
+    pub(super) fn range_wave_candidates(
+        &self,
+        indices: &[usize],
+        depth_threshold: f64,
+    ) -> Option<(usize, Vec<(usize, bool)>)> {
+        let &(peak_pos, peak_depth, _) = self.peaks.first()?;
+        let left_sweep = peak_depth <= Self::PASS2_LEFT_SWEEP_MAX_DEPTH;
+        let mut anchor = peak_pos;
+        if left_sweep {
+            while anchor > 0 && (self.point_depths[anchor - 1] as f64) > depth_threshold {
+                anchor -= 1;
+            }
+        }
+        let tree = RangeMaxTree::build(&self.point_depths);
+        let mut ranked = Vec::new();
+        for (li, &idx) in indices.iter().enumerate() {
+            let (open, close) = (self.open_pos[li], self.close_pos[li]);
+            if open == usize::MAX
+                || close == usize::MAX
+                || close < open
+                || (tree.range_max(open, close) as f64) <= depth_threshold
+            {
+                continue;
+            }
+            let covers = open <= anchor && anchor <= close;
+            let key = if left_sweep {
+                if covers {
+                    (0u8, close, open, li)
+                } else if open > anchor {
+                    (1u8, open, close, li)
+                } else {
+                    (2u8, anchor - close, open, li)
+                }
+            } else {
+                let dist = if close < anchor {
+                    anchor - close
+                } else {
+                    open.saturating_sub(anchor)
+                };
+                (
+                    u8::from(!covers),
+                    dist,
+                    open.abs_diff(anchor).max(close.abs_diff(anchor)),
+                    li,
+                )
+            };
+            ranked.push((key, idx, covers));
+        }
+        ranked.sort_unstable_by_key(|&(k, _, _)| k);
+        Some((
+            peak_depth,
+            ranked.into_iter().map(|(_, i, c)| (i, c)).collect(),
+        ))
+    }
 }
 
 fn pack_peak_order(
@@ -696,5 +755,53 @@ mod tests {
             (vec![1, 3], 10)
         ]);
         assert_eq!(pack_peak_order(order, true, 2, 10), vec![(vec![1, 2], 10)]);
+    }
+
+    #[test]
+    fn test_range_wave_candidates_sweeps_by_open_without_leaving_stragglers() {
+        // Plateau spans positions 0..=10 (depth >= 3 everywhere):
+        //   block 0: [0, 2]  (covers anchor 0)
+        //   block 1: [0, 5]  (covers anchor 0)
+        //   block 2: [1, 10] (starts inside [0, 8], extends to 10 - MUST come before [4, 5])
+        //   block 3: [4, 5]  (starts at 4, ends at 5)
+        let scan = super::HotspotScan {
+            point_depths: vec![3; 11],
+            open_pos: vec![0, 0, 1, 4],
+            close_pos: vec![2, 5, 10, 5],
+            average_depth: 3.0,
+            peaks: vec![(5, 3, 11)],
+        };
+        let (peak_depth, ordered) = scan
+            .range_wave_candidates(&[10, 11, 12, 13], 2.0)
+            .expect("hotspot should produce wave candidates");
+        assert_eq!(peak_depth, 3);
+        assert_eq!(ordered, vec![
+            (10, true),
+            (11, true),
+            (12, false),
+            (13, false)
+        ]);
+    }
+
+    #[test]
+    fn test_range_wave_candidates_deep_hotspot_targets_peak_directly() {
+        // Deep hotspot with peak depth 100 at pos 5 inside a plateau 0..=10:
+        //   block 0: [0, 2]  (left edge, does not cover peak 5)
+        //   block 1: [4, 6]  (covers peak 5, tightest span = 1)
+        //   block 2: [0, 10] (covers peak 5, wide span = 5)
+        let mut point_depths = vec![10; 11];
+        point_depths[5] = 100;
+        let scan = super::HotspotScan {
+            point_depths,
+            open_pos: vec![0, 4, 0],
+            close_pos: vec![2, 6, 10],
+            average_depth: 50.0,
+            peaks: vec![(5, 100, 11)],
+        };
+        let (peak_depth, ordered) = scan
+            .range_wave_candidates(&[20, 21, 22], 4.0)
+            .expect("deep hotspot should produce wave candidates");
+        assert_eq!(peak_depth, 100);
+        assert_eq!(ordered, vec![(21, true), (22, true), (20, false)]);
     }
 }

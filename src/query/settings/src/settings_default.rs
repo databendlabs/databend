@@ -1087,6 +1087,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_distributed_range_recluster", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable distributed range-partitioned shuffle for linear RECLUSTER FINAL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("recluster_depth_reduction", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",

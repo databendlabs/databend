@@ -17,15 +17,24 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
+use bytesize::ByteSize;
+use databend_common_base::base::ProgressValues;
+use databend_common_catalog::plan::BlockMetaOptions;
+use databend_common_catalog::plan::DataSourceInfo;
+use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_catalog::plan::ReclusterParts;
 use databend_common_catalog::table::Table;
+use databend_common_catalog::table_context::TableContextCachePolicy;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataSchema;
+use databend_common_expression::DataSchemaRefExt;
 use databend_common_functions::local_fn;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -41,6 +50,7 @@ use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::ReclusterPlan;
 use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::DistributedRangeReclusterPlan;
 use databend_common_storages_fuse::operations::ReclusterFinalCarry;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::VectorFinalPlan;
@@ -55,6 +65,7 @@ use log::info;
 use log::warn;
 use rand::Rng;
 
+use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
 use crate::interpreters::common::check_expected_table_id;
@@ -68,7 +79,10 @@ use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanMeta;
+use crate::physical_plans::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::ReclusterRangeSink;
+use crate::physical_plans::ReclusterRangeSource;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
@@ -76,6 +90,7 @@ use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
@@ -86,12 +101,19 @@ const MAX_SEGMENT_CLAIM_RETRIES: usize = 3;
 /// Committed FINAL rounds between two segment zone map refreshes; the rounds
 /// after the last refresh are covered once the statement ends.
 const ZONE_MAP_REFRESH_ROUNDS: usize = 10;
+/// Live status update cadence while a recluster round pipeline is executing.
+const RECLUSTER_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReclusterRoundOutcome {
     Committed,
     NoParts,
     ClaimRetriesExhausted,
+}
+
+enum ReclusterCandidate {
+    Linear(ReclusterParts),
+    DistributedRange(Box<DistributedRangeReclusterPlan>),
 }
 
 impl ReclusterRoundOutcome {
@@ -183,6 +205,9 @@ impl Interpreter for ReclusterTableInterpreter {
                 };
             let mut committed_rounds = 0;
             let mut zone_map_rounds = 0;
+            let mut progress = ReclusterProgress::new(
+                is_final && self.plan.selection.is_none() && self.plan.limit.is_none(),
+            );
             let (result, stop_reason) = loop {
                 if let Err(err) = ctx.check_aborting() {
                     error!(
@@ -200,7 +225,12 @@ impl Interpreter for ReclusterTableInterpreter {
 
                 rounds += 1;
                 let res = self
-                    .execute_recluster(&mut push_downs, &mut linear_final_carry)
+                    .execute_recluster(
+                        rounds,
+                        &mut push_downs,
+                        &mut linear_final_carry,
+                        &mut progress,
+                    )
                     .await;
 
                 match res {
@@ -210,22 +240,36 @@ impl Interpreter for ReclusterTableInterpreter {
                             break (Ok(()), reason);
                         }
                         committed_rounds += 1;
+                        progress.emit(
+                            &ctx,
+                            "round_done",
+                            rounds,
+                            linear_final_carry.scan_cursor(),
+                            None,
+                        );
                         // A FINAL recluster may run for a long time, so the segment
                         // zone map is refreshed along the way, not only at the end.
                         if committed_rounds % ZONE_MAP_REFRESH_ROUNDS == 0 {
+                            progress.emit(
+                                &ctx,
+                                "refresh_zonemap",
+                                rounds,
+                                linear_final_carry.scan_cursor(),
+                                None,
+                            );
                             self.refresh_segment_zone_map().await;
                             zone_map_rounds = committed_rounds;
                         }
                     }
                     Err(e) => {
                         if is_final
-                            && matches!(
+                            && (matches!(
                                 e.code(),
                                 ErrorCode::LEASE_EXPIRED
                                     | ErrorCode::TABLE_ALREADY_LOCKED
                                     | ErrorCode::TABLE_VERSION_MISMATCHED
                                     | ErrorCode::UNRESOLVABLE_CONFLICT
-                            )
+                            ) || e.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW))
                         {
                             // Keep FINAL carry across retryable conflicts. FINAL is
                             // a bounded fixed scan and does not restart from table
@@ -252,10 +296,6 @@ impl Interpreter for ReclusterTableInterpreter {
                 }
 
                 let elapsed_time = SystemTime::now().duration_since(start).unwrap_or_default();
-                ctx.set_status_info(&format!(
-                    "[FUSE-RECLUSTER] Executed rounds={} committed_rounds={} elapsed={:?}",
-                    rounds, committed_rounds, elapsed_time,
-                ));
 
                 if !is_final {
                     break (Ok(()), "single_round_completed");
@@ -287,10 +327,33 @@ impl Interpreter for ReclusterTableInterpreter {
             );
 
             if committed_rounds > zone_map_rounds {
+                progress.emit(
+                    &ctx,
+                    "refresh_zonemap",
+                    rounds,
+                    linear_final_carry.scan_cursor(),
+                    None,
+                );
                 self.refresh_segment_zone_map().await;
             }
             if committed_rounds > 0 {
+                progress.emit(
+                    &ctx,
+                    "vacuum",
+                    rounds,
+                    linear_final_carry.scan_cursor(),
+                    None,
+                );
                 self.vacuum_table_history().await;
+            }
+            if result.is_ok() {
+                progress.emit(
+                    &ctx,
+                    &format!("done({stop_reason})"),
+                    rounds,
+                    linear_final_carry.scan_cursor(),
+                    None,
+                );
             }
 
             result?;
@@ -400,10 +463,13 @@ impl ReclusterTableInterpreter {
 
     async fn execute_recluster(
         &self,
+        round: usize,
         push_downs: &mut Option<PushDownInfo>,
         linear_final_carry: &mut ReclusterFinalCarry,
+        progress: &mut ReclusterProgress,
     ) -> Result<ReclusterRoundOutcome> {
         self.ctx.clear_table_meta_timestamps_cache();
+        self.ctx.clear_pending_round_error();
         let start = SystemTime::now();
         let settings = self.ctx.get_settings();
 
@@ -425,6 +491,14 @@ impl ReclusterTableInterpreter {
         }
         let mut tbl = self.ctx.get_table(catalog, database, table).await?;
         check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        progress.init_from_table(&self.ctx, tbl.as_ref()).await;
+        progress.emit(
+            &self.ctx,
+            "plan",
+            round,
+            linear_final_carry.scan_cursor(),
+            None,
+        );
         // Temporary tables are session-local, and their IDs are intentionally unsupported by
         // the segment-claim and lock catalog APIs.
         let claim_manager =
@@ -491,9 +565,25 @@ impl ReclusterTableInterpreter {
             tbl = self.ctx.get_table(catalog, database, table).await?;
             check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         };
+        progress.table_segments = snapshot.segments.len();
+        let round_info = RoundProgressInfo::from_candidate(
+            &parts,
+            self.ctx.get_scan_progress_value().bytes as u64,
+            self.ctx.get_write_progress_value().bytes as u64,
+        );
+        if !progress.track_whole_table && (round_info.rows > 0 || round_info.bytes > 0) {
+            self.ctx.incr_total_scan_value(ProgressValues {
+                rows: round_info.rows,
+                bytes: round_info.bytes as usize,
+            });
+        }
+        let is_range = round_info.is_range;
         let mut physical_plan =
             self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?;
         physical_plan.adjust_plan_id(&mut 0);
+        if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
+            self.ctx.next_exchange_generation();
+        }
         let mut build_res =
             build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
         build_res.main_pipeline.add_lock_guard(claim_guard);
@@ -543,8 +633,32 @@ impl ReclusterTableInterpreter {
 
         let complete_executor =
             PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-        self.ctx.set_executor(complete_executor.get_inner())?;
-        let execution_result = complete_executor.execute().await;
+        let execution_result = match self.ctx.set_executor(complete_executor.get_inner()) {
+            Ok(()) => {
+                progress.emit_running(
+                    &self.ctx,
+                    round,
+                    &round_info,
+                    linear_final_carry.scan_cursor(),
+                    "",
+                );
+                let exec_fut = complete_executor.execute();
+                tokio::pin!(exec_fut);
+                let mut ticker = tokio::time::interval(RECLUSTER_PROGRESS_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        res = &mut exec_fut => break res,
+                        _ = ticker.tick() => {
+                            let cur = self.ctx.get_status_info();
+                            progress.emit_running(&self.ctx, round, &round_info, linear_final_carry.scan_cursor(), &cur);
+                        }
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        };
 
         // Make sure the executor and any pipeline-held claim start releasing before an error is
         // returned to the FINAL loop for another round. Claim release remains asynchronous, so a
@@ -552,7 +666,15 @@ impl ReclusterTableInterpreter {
         // window is acceptable: refresh and task planning normally outlast claim cleanup, and any
         // skipped work remains eligible for a later recluster.
         drop(complete_executor);
+        self.ctx.clear_pending_round_error();
+        self.ctx.reset_remote_nodes_memory_usage();
 
+        if let Err(err) = &execution_result
+            && is_range
+            && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+        {
+            linear_final_carry.mark_range_exhausted();
+        }
         execution_result?;
         Ok(ReclusterRoundOutcome::Committed)
     }
@@ -564,7 +686,7 @@ impl ReclusterTableInterpreter {
         limit: Option<usize>,
         linear_final_carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
-    ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>, Vec<String>)>> {
+    ) -> Result<Option<(ReclusterCandidate, Arc<TableSnapshot>, Vec<String>)>> {
         let fuse_table = FuseTable::try_from_table(tbl)?;
         // Missing `aggressive_recluster` marks a pre-option clustered table. Keep
         // those tables on the conservative strategy until CREATE/ALTER CLUSTER BY
@@ -576,25 +698,53 @@ impl ReclusterTableInterpreter {
         } else {
             ReclusterMode::Conservative
         };
-        let Some((parts, snapshot)) = fuse_table
-            .do_recluster(
-                self.ctx.clone(),
-                push_downs.clone(),
-                limit,
-                mode,
-                linear_final_carry,
-                claimed_segments,
+        let use_dist_range = self.plan.is_final
+            && self.ctx.get_cluster().nodes.len() > 1
+            && self
+                .ctx
+                .get_settings()
+                .get_enable_distributed_range_recluster()?;
+        let (candidate, snapshot, removed_segment_indexes) = if use_dist_range
+            && let Some(plan) = fuse_table
+                .plan_distributed_range_recluster(
+                    self.ctx.clone(),
+                    push_downs.clone(),
+                    limit,
+                    mode,
+                    linear_final_carry,
+                    claimed_segments,
+                )
+                .await?
+        {
+            let snapshot = plan.snapshot.clone();
+            let removed = plan.removed_segment_indexes.clone();
+            (
+                ReclusterCandidate::DistributedRange(Box::new(plan)),
+                snapshot,
+                removed,
             )
-            .await?
-        else {
-            return Ok(None);
+        } else {
+            let Some((parts, snapshot)) = fuse_table
+                .do_recluster(
+                    self.ctx.clone(),
+                    push_downs.clone(),
+                    limit,
+                    mode,
+                    linear_final_carry,
+                    claimed_segments,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            let removed = parts.removed_segment_indexes.clone();
+            (ReclusterCandidate::Linear(parts), snapshot, removed)
         };
-        if parts.is_empty() {
-            return Ok(None);
-        }
 
-        let claimed_sources = parts
-            .removed_segment_indexes
+        let claimed_sources = removed_segment_indexes
             .iter()
             .map(|index| {
                 snapshot
@@ -608,13 +758,13 @@ impl ReclusterTableInterpreter {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Some((parts, snapshot, claimed_sources)))
+        Ok(Some((candidate, snapshot, claimed_sources)))
     }
 
     fn build_linear_plan(
         &self,
         tbl: &dyn Table,
-        parts: ReclusterParts,
+        candidate: ReclusterCandidate,
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
     ) -> Result<PhysicalPlan> {
@@ -622,26 +772,109 @@ impl ReclusterTableInterpreter {
             .ctx
             .get_table_meta_timestamps(tbl, Some(snapshot.clone()))?;
         let table_info = tbl.get_table_info().clone();
-        let ReclusterParts {
-            tasks,
-            task_batches,
+        let (
+            mut input,
+            is_distributed,
             remained_blocks,
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
-        } = parts;
-        // Keep a single batch local, even if it contains multiple tasks.
-        // Distributed placement preserves whole batches; unbatched strategies
-        // route one task per node.
-        let placements = task_batches.as_ref().map_or(tasks.len(), Vec::len);
-        let is_distributed = !self.ctx.get_cluster().is_empty() && placements > 1;
-        let mut input = PhysicalPlan::new(Recluster {
-            tasks,
-            task_batches,
-            table_meta_timestamps,
-            table_info: table_info.clone(),
-            meta: PhysicalPlanMeta::new("Recluster"),
-        });
+        ) = match candidate {
+            ReclusterCandidate::Linear(parts) => {
+                let placements = parts
+                    .task_batches
+                    .as_ref()
+                    .map_or(parts.tasks.len(), Vec::len);
+                let is_dist = !self.ctx.get_cluster().is_empty() && placements > 1;
+                let plan = PhysicalPlan::new(Recluster {
+                    tasks: parts.tasks,
+                    task_batches: parts.task_batches,
+                    table_meta_timestamps,
+                    table_info: table_info.clone(),
+                    meta: PhysicalPlanMeta::new("Recluster"),
+                });
+                (
+                    plan,
+                    is_dist,
+                    parts.remained_blocks,
+                    parts.virtual_schemas,
+                    parts.removed_segment_indexes,
+                    parts.removed_segment_summary,
+                )
+            }
+            ReclusterCandidate::DistributedRange(plan) => {
+                let fuse = FuseTable::try_from_table(tbl)?;
+                let schema = fuse.schema_with_stream();
+                let stats_gen = fuse.get_cluster_stats_gen(
+                    self.ctx.clone(),
+                    plan.level + 1,
+                    fuse.get_block_thresholds(),
+                    DataSchema::from(schema.clone()).into(),
+                )?;
+                let src_plan = DataSourcePlan {
+                    source_info: DataSourceInfo::TableSource(table_info.clone()),
+                    output_schema: schema,
+                    description: plan.stats.get_description(&table_info.desc),
+                    parts: plan.parts,
+                    statistics: plan.stats,
+                    tbl_args: fuse.table_args(),
+                    push_downs: None,
+                    internal_columns: None,
+                    base_block_ids: None,
+                    block_meta_options: BlockMetaOptions::default()
+                        .set_update_stream_columns(fuse.change_tracking_enabled()),
+                    table_index: usize::MAX,
+                    scan_id: usize::MAX,
+                };
+                let source = PhysicalPlan::new(ReclusterRangeSource {
+                    meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
+                    source: Box::new(src_plan),
+                    table_info: table_info.clone(),
+                    level: plan.level,
+                    split_keys: plan.split_keys.clone(),
+                    num_buckets: plan.num_buckets,
+                    output_schema: DataSchemaRefExt::create(stats_gen.out_fields),
+                });
+                let shuffled = PhysicalPlan::new(Exchange {
+                    input: source,
+                    kind: FragmentKind::GlobalShuffle,
+                    keys: vec![],
+                    allow_adjust_parallelism: false,
+                    ignore_exchange: false,
+                    meta: PhysicalPlanMeta::new("Exchange"),
+                });
+                let node_ids = self
+                    .ctx
+                    .get_cluster()
+                    .get_nodes()
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                let sink = PhysicalPlan::new(ReclusterRangeSink {
+                    meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
+                    input: shuffled,
+                    table_info: table_info.clone(),
+                    table_meta_timestamps,
+                    level: plan.level,
+                    total_rows: plan.total_rows,
+                    total_bytes: plan.total_bytes,
+                    total_compressed: plan.total_compressed,
+                    split_keys: plan.split_keys,
+                    buckets_per_node: plan.buckets_per_node,
+                    node_ids,
+                    tight_blocks_by_node: plan.tight_blocks_by_node,
+                    virtual_column_layout: plan.virtual_column_layout,
+                });
+                (
+                    sink,
+                    true,
+                    plan.remained_blocks,
+                    plan.virtual_schemas,
+                    plan.removed_segment_indexes,
+                    plan.removed_segment_summary,
+                )
+            }
+        };
         if is_distributed {
             input = PhysicalPlan::new(Exchange {
                 input,
@@ -710,5 +943,195 @@ impl ReclusterTableInterpreter {
             }
         }
         Ok(())
+    }
+}
+
+struct RoundProgressInfo {
+    is_range: bool,
+    blocks: usize,
+    rows: usize,
+    bytes: u64,
+    scan_base: u64,
+    write_base: u64,
+    started_at: Instant,
+}
+
+impl RoundProgressInfo {
+    fn from_candidate(candidate: &ReclusterCandidate, scan_base: u64, write_base: u64) -> Self {
+        let (is_range, blocks, rows, bytes) = match candidate {
+            ReclusterCandidate::DistributedRange(p) => (
+                true,
+                p.parts.len()
+                    + p.tight_blocks_by_node
+                        .iter()
+                        .map(|t| t.parts.len())
+                        .sum::<usize>(),
+                p.total_rows,
+                p.total_bytes as u64,
+            ),
+            ReclusterCandidate::Linear(p) => (
+                false,
+                p.tasks.iter().map(|t| t.parts.len()).sum(),
+                p.tasks.iter().map(|t| t.total_rows).sum(),
+                p.tasks.iter().map(|t| t.total_bytes as u64).sum(),
+            ),
+        };
+        Self {
+            is_range,
+            blocks,
+            rows,
+            bytes,
+            scan_base,
+            write_base,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn sub_stage(&self, write_bytes: u64, cur_status: &str) -> &'static str {
+        if cur_status == "begin commit" || cur_status.starts_with("[FUSE-RECLUSTER] stage=commit") {
+            "commit"
+        } else if self.blocks == 0 {
+            "run(linear/repack)"
+        } else {
+            match (self.is_range, write_bytes > self.write_base) {
+                (true, false) => "run(range/shuffle)",
+                (true, true) => "run(range/sort_write)",
+                (false, false) => "run(linear/scan_sort)",
+                (false, true) => "run(linear/write)",
+            }
+        }
+    }
+}
+
+struct ReclusterProgress {
+    start: Instant,
+    track_whole_table: bool,
+    initialized: bool,
+    table_bytes: u64,
+    table_segments: usize,
+}
+
+impl ReclusterProgress {
+    fn new(track_whole_table: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            track_whole_table,
+            initialized: false,
+            table_bytes: 0,
+            table_segments: 0,
+        }
+    }
+
+    async fn init_from_table(&mut self, ctx: &Arc<QueryContext>, tbl: &dyn Table) {
+        if !self.track_whole_table || self.initialized {
+            return;
+        }
+        self.initialized = true;
+        let Ok(fuse) = FuseTable::try_from_table(tbl) else {
+            return;
+        };
+        let Ok(Some(snap)) = fuse
+            .read_table_snapshot_with_policy(ctx.cache_policy())
+            .await
+        else {
+            return;
+        };
+        self.table_bytes = snap.summary.uncompressed_byte_size;
+        self.table_segments = snap.segments.len();
+        if snap.summary.row_count > 0 || self.table_bytes > 0 {
+            ctx.incr_total_scan_value(ProgressValues {
+                rows: snap.summary.row_count as usize,
+                bytes: self.table_bytes as usize,
+            });
+        }
+    }
+
+    fn emit_running(
+        &self,
+        ctx: &QueryContext,
+        round: usize,
+        r: &RoundProgressInfo,
+        seg_cursor: usize,
+        cur_status: &str,
+    ) {
+        let write = ctx.get_write_progress_value().bytes as u64;
+        self.emit(
+            ctx,
+            r.sub_stage(write, cur_status),
+            round,
+            seg_cursor,
+            Some(r),
+        );
+    }
+
+    fn emit(
+        &self,
+        ctx: &QueryContext,
+        stage: &str,
+        round: usize,
+        seg_cursor: usize,
+        r: Option<&RoundProgressInfo>,
+    ) {
+        let scan = ctx.get_scan_progress_value().bytes as u64;
+        let write = ctx.get_write_progress_value().bytes as u64;
+        let elapsed = self.start.elapsed();
+        let is_done = stage.starts_with("done");
+        let (done, target, rate_elapsed) = if self.track_whole_table && self.table_bytes > 0 {
+            (scan.saturating_add(write) / 2, self.table_bytes, elapsed)
+        } else if let Some(ri) = r {
+            let rs = scan.saturating_sub(ri.scan_base).min(ri.bytes);
+            let rw = write.saturating_sub(ri.write_base).min(ri.bytes);
+            (rs.saturating_add(rw) / 2, ri.bytes, ri.started_at.elapsed())
+        } else {
+            (scan.saturating_add(write) / 2, 0, elapsed)
+        };
+        let fmt_b = |b: u64| ByteSize::b(b).display().iec().to_string();
+        let mut parts = vec![format!("[FUSE-RECLUSTER] stage={stage} round={round}")];
+        if !is_done && target > 0 {
+            if done <= target {
+                parts.push(format!(
+                    "{:.1}% ({}/{})",
+                    done as f64 * 100.0 / target as f64,
+                    fmt_b(done),
+                    fmt_b(target),
+                ));
+            } else {
+                parts.push(format!("table={}", fmt_b(target)));
+            }
+        }
+        if let Some(ri) = r
+            && ri.blocks > 0
+        {
+            parts.push(format!("wave={}blks({})", ri.blocks, fmt_b(ri.bytes)));
+        }
+        if self.table_segments > 0 && !is_done {
+            parts.push(format!(
+                "segs={}/{}",
+                seg_cursor.min(self.table_segments),
+                self.table_segments
+            ));
+        }
+        let mut tail = String::new();
+        if scan > 0 || write > 0 {
+            tail.push_str(&format!("scan={} write={} ", fmt_b(scan), fmt_b(write)));
+            let secs = rate_elapsed.as_secs_f64();
+            if secs >= 2.0 && done > 0 {
+                let rate = done as f64 / secs;
+                tail.push_str(&format!("{}/s ", fmt_b(rate as u64)));
+                if !is_done && target > done && rate > 1.0 {
+                    let eta = ((target - done) as f64 / rate).ceil() as u64;
+                    tail.push_str(&format!(
+                        "eta={} ",
+                        humantime::format_duration(Duration::from_secs(eta))
+                    ));
+                }
+            }
+        }
+        tail.push_str(&format!(
+            "elapsed={}",
+            humantime::format_duration(Duration::from_secs(elapsed.as_secs()))
+        ));
+        parts.push(tail);
+        ctx.set_status_info(&parts.join(" | "));
     }
 }
