@@ -20,12 +20,13 @@ use databend_common_io::constants::DEFAULT_BLOCK_ROW_COUNT;
 const MAX_BYTES_PER_BLOCK_FACTOR: usize = 2;
 /// Bytes of a vector value: an `f32`, as the index and k-means hold it.
 const VECTOR_VALUE_BYTES: usize = 4;
-/// Default vector block size: near the 1 GB segments of Doris and StarRocks. On
-/// Cohere 768-dim, such blocks (about 300,000 rows) cut vector TopN CPU to a quarter
+/// Default vector block size, all columns together: the 1 GB segments of Doris and
+/// StarRocks. On Cohere 768-dim, 300,000-row blocks cut vector TopN CPU to a quarter
 /// of 40,000-row blocks at the same recall.
-pub const DEFAULT_VECTOR_BLOCK_SIZE: usize = 900 * 1024 * 1024;
-/// Cap of the default rows: low-dimension blocks do not grow beyond it.
-const MAX_DEFAULT_VECTOR_MIN_ROWS: usize = 400_000;
+pub const DEFAULT_VECTOR_BLOCK_SIZE: usize = 1 << 30;
+/// Most rows the default size targets, cut from 400,000: low-dimension blocks do
+/// not grow beyond it.
+const MAX_DEFAULT_VECTOR_BLOCK_ROWS: usize = 500_000;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BlockThresholds {
@@ -191,43 +192,49 @@ impl BlockThresholds {
             .set_bytes_per_block(bytes_per_block.max(table_bytes_per_block))
     }
 
-    /// Fewest rows of the blocks recluster writes for a vector cluster key: 80% of the
-    /// rows of `block_size` bytes of `dimension`-dim `f32` vectors, up to
-    /// `DEFAULT_BLOCK_ROW_COUNT`. 0 for a `block_size` of 0: block thresholds apply.
+    /// `(bytes, most rows)` that the blocks recluster writes for a vector cluster key
+    /// target, for the `vector_block_size` table option (`None` when unset). `None`
+    /// for 0: block thresholds apply.
     #[inline]
-    pub fn vector_min_rows(block_size: usize, dimension: usize) -> usize {
-        if block_size == 0 {
-            return 0;
+    pub fn vector_block_targets(block_size: Option<usize>) -> Option<(usize, usize)> {
+        match block_size {
+            Some(0) => None,
+            Some(size) => Some((size, DEFAULT_BLOCK_ROW_COUNT)),
+            None => Some((DEFAULT_VECTOR_BLOCK_SIZE, MAX_DEFAULT_VECTOR_BLOCK_ROWS)),
         }
-        let rows = block_size / dimension.max(1).saturating_mul(VECTOR_VALUE_BYTES);
-        Self::min_block_threshold(rows).clamp(1, DEFAULT_BLOCK_ROW_COUNT)
     }
 
-    /// [`Self::vector_min_rows`] for `DEFAULT_VECTOR_BLOCK_SIZE`, up to
-    /// `MAX_DEFAULT_VECTOR_MIN_ROWS`.
+    /// Fewest rows of a default-size block of a table with only a `dimension`-dim
+    /// `f32` vector: 80% of the targeted rows.
     #[inline]
     pub fn default_vector_min_rows(dimension: usize) -> usize {
-        Self::vector_min_rows(DEFAULT_VECTOR_BLOCK_SIZE, dimension).min(MAX_DEFAULT_VECTOR_MIN_ROWS)
+        let rows = DEFAULT_VECTOR_BLOCK_SIZE / dimension.max(1).saturating_mul(VECTOR_VALUE_BYTES);
+        Self::min_block_threshold(rows.clamp(1, MAX_DEFAULT_VECTOR_BLOCK_ROWS))
     }
 
-    /// Raises the `(rows, bytes)` per block `targets` so that blocks cut at 80% of them
-    /// have at least `min_rows` rows, or all `total_rows` in one block; bytes scale too.
+    /// Raises the `(rows, bytes)` per block `targets` to blocks of about the bytes of
+    /// `vector_targets` (see [`Self::vector_block_targets`]), with at most its rows:
+    /// wide rows give fewer rows a block. Never below `targets`; bytes scale too.
     #[inline]
     pub fn raise_recluster_targets(
         total_rows: usize,
         total_bytes: usize,
         targets: (usize, usize),
-        min_rows: usize,
+        vector_targets: Option<(usize, usize)>,
     ) -> (usize, usize) {
-        let target_rows = min_rows.saturating_add(min_rows / 4);
-        if targets.0 >= target_rows {
+        let Some((block_bytes, max_rows)) = vector_targets else {
+            return targets;
+        };
+        let block_bytes = block_bytes.max(1);
+        // The nearest number of blocks, so blocks average `block_bytes`.
+        let block_nums = (total_bytes.saturating_add(block_bytes / 2) / block_bytes)
+            .max(total_rows.div_ceil(max_rows.max(1)))
+            .max(1);
+        let rows = total_rows.div_ceil(block_nums);
+        if rows <= targets.0 {
             return targets;
         }
-        let block_nums = (total_rows / target_rows).max(1);
-        (
-            total_rows.div_ceil(block_nums),
-            total_bytes.div_ceil(block_nums),
-        )
+        (rows, total_bytes.div_ceil(block_nums))
     }
 
     /// Calculates the optimal rows and bytes per block based on total data size and row count.

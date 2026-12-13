@@ -91,18 +91,11 @@ impl VectorIndexReader {
         location: &IndexFileLocation,
         filter: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
-        self.prune_with_ef(
-            limit,
-            self.options.search_ef,
-            keep_ties,
-            row_count,
-            location,
-            filter,
-        )
-        .await
+        self.prune_with_ef(limit, None, keep_ties, row_count, location, filter)
+            .await
     }
 
-    /// [`Self::prune`] with the HNSW `search_ef` instead of the one of the options.
+    /// [`Self::prune`] with the HNSW `search_ef`, if any, instead of the one of the options.
     pub async fn prune_with_ef(
         &self,
         limit: usize,
@@ -118,7 +111,9 @@ impl VectorIndexReader {
         let index = self.loader.load(row_count, location).await?;
         index.index().search_with_ef(
             limit.min(row_count),
-            search_ef.map(|ef| ef.min(row_count)),
+            search_ef
+                .or(self.options.search_ef)
+                .map(|ef| ef.min(row_count)),
             &self.query_values,
             keep_ties,
             filter,

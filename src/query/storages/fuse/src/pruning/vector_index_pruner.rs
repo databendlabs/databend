@@ -239,6 +239,8 @@ pub struct VectorIndexPruner {
     schema: TableSchemaRef,
     read_settings: ReadSettings,
     distance_type: DistanceType,
+    /// `vector_index_build_threshold`: blocks from it on must have an index file.
+    build_threshold: usize,
     query_values: Vec<f32>,
     vector_distance_type: VectorDistanceType,
     vector_topn_param: Option<VectorTopNParam>,
@@ -266,13 +268,16 @@ type BlockSearchBudgets = Arc<Vec<(usize, usize)>>;
 ///   nearest centroids (at least [`MIN_NEAR_BLOCKS`]) search fully, the others with
 ///   [`FAR_PERCENT`] of the candidates and of the ef.
 ///
-/// Only for the vector cluster key column, and only the blocks with packed vector
-/// statistics (one k-means cluster each) are ranked; other blocks search as near
-/// ones. Saves 21% to 34% CPU at equal recall on Cohere, GIST and Bioasq.
+/// Only for the vector cluster key column, and only the blocks written under that
+/// cluster key (one region of the layout model each) with packed vector statistics
+/// are ranked; other blocks search as near ones. Saves 21% to 34% CPU at equal
+/// recall on Cohere, GIST and Bioasq.
 #[derive(Clone, Copy, Debug)]
 struct CentroidSearchBudget {
     /// Default rows per block for the vector dimension.
     base_rows: usize,
+    /// The table's cluster key: blocks written under another, or none, are not ranked.
+    cluster_key_id: u32,
 }
 
 impl CentroidSearchBudget {
@@ -343,7 +348,7 @@ impl VectorIndexPruner {
         filters: Option<Filters>,
         sort: Vec<(RemoteExpr<String>, bool, bool)>,
         limit: Option<usize>,
-        cluster_column: Option<ColumnId>,
+        cluster_column: Option<(ColumnId, u32)>,
     ) -> Result<Self> {
         let func_ctx = pruning_ctx.ctx.get_function_context()?;
 
@@ -360,10 +365,13 @@ impl VectorIndexPruner {
 
         let query_settings = pruning_ctx.ctx.get_settings();
         // See `CentroidSearchBudget` for why only the vector cluster key column.
-        let clustered = cluster_column == Some(vector_index.column_id);
-        let centroid_budget = clustered.then(|| CentroidSearchBudget {
-            base_rows: BlockThresholds::default_vector_min_rows(query_values.len()),
-        });
+        let centroid_budget = cluster_column
+            .filter(|(column_id, _)| *column_id == vector_index.column_id)
+            .map(|(_, cluster_key_id)| CentroidSearchBudget {
+                base_rows: BlockThresholds::default_vector_min_rows(query_values.len()),
+                cluster_key_id,
+            });
+        let build_threshold = query_settings.get_vector_index_build_threshold()? as usize;
         let refine_options = VectorIndexSearchOptions::new(
             &vector_index.index_options,
             query_settings.get_vector_refine_factor()?,
@@ -421,6 +429,7 @@ impl VectorIndexPruner {
             schema,
             read_settings: settings,
             distance_type,
+            build_threshold,
             query_values,
             vector_distance_type,
             vector_topn_param,
@@ -538,25 +547,10 @@ impl VectorIndexPruner {
                     {
                         let budget = budgets.as_ref().map(|budgets| budgets[block_idx]);
                         let limit = budget.map_or(candidate_limit, |(limit, _)| limit);
-                        let found = match budget {
-                            Some((_, ef)) => {
-                                reader
-                                    .prune_with_ef(
-                                        limit,
-                                        Some(ef),
-                                        keep_ties,
-                                        row_count,
-                                        location,
-                                        rows,
-                                    )
-                                    .await?
-                            }
-                            None => {
-                                reader
-                                    .prune(limit, keep_ties, row_count, location, rows)
-                                    .await?
-                            }
-                        };
+                        let ef = budget.map(|(_, ef)| ef);
+                        let found = reader
+                            .prune_with_ef(limit, ef, keep_ties, row_count, location, rows)
+                            .await?;
                         // A filtered search may miss passing rows: score all of them instead.
                         if rows.is_none() || found.len() >= limit {
                             return Ok(found);
@@ -886,6 +880,9 @@ impl VectorIndexPruner {
             .iter()
             .map(|(_, block_meta)| {
                 let rows = block_meta.row_count as usize;
+                if !written_under_cluster_key(block_meta, budget.cluster_key_id) {
+                    return Ok((None, rows));
+                }
                 let Some(stats) = block_meta.packed_vector_column_statistics(
                     self.vector_index.column_id,
                     self.vector_distance_type,
@@ -971,6 +968,13 @@ impl VectorIndexPruner {
             {
                 Some(location) => BlockVectors::Index(location),
                 None => {
+                    // Only blocks below the build threshold have no index file by design.
+                    if block_meta.row_count as usize >= self.build_threshold {
+                        return Err(ErrorCode::StorageUnavailable(format!(
+                            "vector index {} file don't exist, need refresh",
+                            index.index_name
+                        )));
+                    }
                     column_blocks += 1;
                     column_rows += block_meta.row_count;
                     let column_reader = match &column_reader {
@@ -1194,6 +1198,15 @@ impl BlockSearchMode {
     }
 }
 
+/// Whether `block_meta` was written under the cluster key `cluster_key_id`, so its
+/// rows were laid out by the vector layout model.
+fn written_under_cluster_key(block_meta: &BlockMeta, cluster_key_id: u32) -> bool {
+    block_meta
+        .cluster_stats
+        .as_ref()
+        .is_some_and(|stats| stats.cluster_key_id == cluster_key_id)
+}
+
 /// A block's index file, or its vector column when it has none.
 #[derive(Clone)]
 enum BlockVectors {
@@ -1223,7 +1236,9 @@ impl BlockVectors {
     }
 }
 
-/// Scores the vector column of blocks without an index file.
+/// Scores the vector column of blocks without an index file. It is read on every
+/// query and not cached: such blocks are small and wait for compaction or recluster,
+/// and their vectors would evict those of indexed blocks.
 struct VectorColumnReader {
     /// Reads the vector column alone.
     reader: Arc<BlockReader>,
@@ -1439,6 +1454,7 @@ mod tests {
     use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::VectorColumn;
     use databend_storages_common_index::HNSWIndex;
+    use databend_storages_common_table_meta::meta::ClusterStatistics;
     use databend_storages_common_table_meta::meta::Compression;
 
     use super::*;
@@ -1745,9 +1761,22 @@ mod tests {
         }
     }
 
+    /// Only blocks written under the table's cluster key are ranked by centroid.
+    #[test]
+    fn test_written_under_cluster_key() {
+        let mut block_meta = (*prune_result(0).block_meta).clone();
+        assert!(!written_under_cluster_key(&block_meta, 3));
+        block_meta.cluster_stats = Some(ClusterStatistics::new(3, vec![], vec![], 0));
+        assert!(written_under_cluster_key(&block_meta, 3));
+        assert!(!written_under_cluster_key(&block_meta, 4));
+    }
+
     #[test]
     fn test_centroid_search_budgets() {
-        let budget = CentroidSearchBudget { base_rows: 1000 };
+        let budget = CentroidSearchBudget {
+            base_rows: 1000,
+            cluster_key_id: 0,
+        };
         // The ef grows with the log of the rows beyond 1000, up to 4 times.
         assert_eq!(budget.block_ef(40, 500), 40);
         assert_eq!(budget.block_ef(40, 1000), 40);

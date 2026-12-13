@@ -338,7 +338,7 @@ pub fn is_valid_row_per_block(
     Ok(())
 }
 
-/// `vector_block_size` is in bytes; the rows it gives are capped.
+/// `vector_block_size` is in bytes of all columns.
 pub fn is_valid_vector_block_size(
     options: &BTreeMap<String, String>,
 ) -> databend_common_exception::Result<()> {

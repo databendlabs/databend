@@ -60,10 +60,10 @@ select count(), sum(id) from mixed
 6 21
 
 # `vector_block_size` raises the blocks recluster writes for a vector cluster key
-# above the block thresholds, 100 rows here: 4,000 bytes are 500 rows of 2-dim
-# vectors, cut from 400 rows.
+# above the block thresholds, 100 rows here: the 1,000 rows are less than
+# 1,000,000 bytes and take one block.
 statement ok
-create table big_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100 vector_block_size=4000
+create table big_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100 vector_block_size=1000000
 
 statement ok
 insert into big_blocks select number, [number % 7, number % 11]::vector(2) from numbers(500)
@@ -79,8 +79,8 @@ select count() <= 2, min(row_count) >= 400, sum(row_count) from fuse_block('vect
 ----
 1 1 1000
 
-# Unset, the default size gives 400,000 rows of 2 dimensions (capped), so the
-# 1,000 rows take one block. 0 leaves the blocks to the block thresholds.
+# Unset, the default size is 1 GiB, so the 1,000 rows take one block. 0 leaves
+# the blocks to the block thresholds.
 statement ok
 create table default_blocks(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding) row_per_block=100
 

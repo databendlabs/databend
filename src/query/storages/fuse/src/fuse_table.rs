@@ -836,8 +836,10 @@ impl FuseTable {
             .is_some()
     }
 
-    /// The vector column of `CLUSTER BY (v)`, if any: one k-means cluster per block.
-    pub fn vector_cluster_column_id(&self, ctx: Arc<dyn TableContext>) -> Option<ColumnId> {
+    /// The vector column of `CLUSTER BY (v)`, if any, with the cluster key id: blocks
+    /// written under it hold one region of the vector layout each.
+    pub fn vector_cluster_column_id(&self, ctx: Arc<dyn TableContext>) -> Option<(ColumnId, u32)> {
+        let cluster_key_id = self.cluster_key_id()?;
         let key_exprs = self.resolve_cluster_keys()?;
         let ClusterKeys::Vector { keys, vector_index } =
             parse_cluster_keys(ctx, Arc::new(self.clone()), key_exprs).ok()?
@@ -847,7 +849,7 @@ impl FuseTable {
         let Expr::ColumnRef(ColumnRef { id, .. }) = keys.get(vector_index)? else {
             return None;
         };
-        Some(self.schema().field(*id).column_id())
+        Some((self.schema().field(*id).column_id(), cluster_key_id))
     }
 
     pub fn cluster_key_types(&self, ctx: Arc<dyn TableContext>) -> Vec<DataType> {

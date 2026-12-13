@@ -444,8 +444,9 @@ pub struct FusePruner {
     pub push_down: Option<PushDownInfo>,
     pub inverse_range_index: Option<RangeIndex>,
     pub deleted_segments: Vec<DeletedSegmentInfo>,
-    /// The vector cluster key column, whose vector TopN may use a centroid budget.
-    pub vector_cluster_column: Option<ColumnId>,
+    /// The vector cluster key column and the cluster key id: its vector TopN may use
+    /// a centroid budget.
+    pub vector_cluster_column: Option<(ColumnId, u32)>,
 }
 
 impl FusePruner {

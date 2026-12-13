@@ -476,27 +476,20 @@ impl Recluster {
         // including a constant-key one, is large enough to be judged complete.
         // The layout pipelines keep the task-scaled `rows_per_block`: Hilbert sizes
         // its partitions and vector clustering sizes its layout model with it.
-        // A vector cluster key raises the cut lines only, to the rows of
-        // `vector_block_size`: a larger model budget would give coarser leaves.
-        let vector_min_rows = match cluster_stats_gen.vector_operator() {
-            Some(vector_operator) => {
-                let dimension = vector_operator.info.dimension;
-                match table_info
-                    .options()
-                    .get(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE)
-                    .and_then(|size| size.parse::<usize>().ok())
-                {
-                    Some(size) => BlockThresholds::vector_min_rows(size, dimension),
-                    None => BlockThresholds::default_vector_min_rows(dimension),
-                }
-            }
-            None => 0,
-        };
+        // A vector cluster key raises the cut lines only, to blocks of
+        // `vector_block_size` bytes: a larger model budget would give coarser leaves.
+        let vector_targets = cluster_stats_gen.vector_operator().and_then(|_| {
+            let block_size = table_info
+                .options()
+                .get(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE)
+                .and_then(|size| size.parse::<usize>().ok());
+            BlockThresholds::vector_block_targets(block_size)
+        });
         let (output_rows, output_bytes) = BlockThresholds::raise_recluster_targets(
             task.total_rows,
             task.total_bytes,
             (rows_per_block, bytes_per_block),
-            vector_min_rows,
+            vector_targets,
         );
         let compact_thresholds =
             block_thresholds.recluster_output_thresholds(output_rows, output_bytes);

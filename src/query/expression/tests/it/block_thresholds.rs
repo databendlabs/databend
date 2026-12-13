@@ -151,48 +151,71 @@ fn test_calc_rows_for_recluster() {
 }
 
 #[test]
-fn test_vector_min_rows() {
-    // 4,000 bytes of 2-dim vectors are 500 rows; cut from 80%.
-    assert_eq!(BlockThresholds::vector_min_rows(4_000, 2), 400);
-    // 0 leaves the block thresholds; under one row is 1 row.
-    assert_eq!(BlockThresholds::vector_min_rows(0, 768), 0);
-    assert_eq!(BlockThresholds::vector_min_rows(100, 768), 1);
-    // The rows are capped at `DEFAULT_BLOCK_ROW_COUNT`.
-    assert_eq!(BlockThresholds::vector_min_rows(1 << 40, 2), 1_000_000);
+fn test_vector_block_targets() {
+    // Unset: 1 GiB, up to 500,000 rows. 0 leaves the block thresholds.
+    assert_eq!(
+        BlockThresholds::vector_block_targets(None),
+        Some((1 << 30, 500_000))
+    );
+    assert_eq!(BlockThresholds::vector_block_targets(Some(0)), None);
+    assert_eq!(
+        BlockThresholds::vector_block_targets(Some(4000)),
+        Some((4000, 1_000_000))
+    );
 }
 
 #[test]
 fn test_default_vector_min_rows() {
-    // 900 MiB: 307,200 rows of 768 dimensions, cut from 80%.
-    assert_eq!(BlockThresholds::default_vector_min_rows(768), 245_760);
-    assert_eq!(BlockThresholds::default_vector_min_rows(1536), 122_880);
-    assert_eq!(BlockThresholds::default_vector_min_rows(3072), 61_440);
-    // Low dimensions are capped.
+    // 1 GiB: 349,525 rows of 768 dimensions, cut from 80%.
+    assert_eq!(BlockThresholds::default_vector_min_rows(768), 279_620);
+    assert_eq!(BlockThresholds::default_vector_min_rows(1536), 139_810);
+    assert_eq!(BlockThresholds::default_vector_min_rows(3072), 69_905);
+    // Low dimensions are capped at 500,000 rows.
     assert_eq!(BlockThresholds::default_vector_min_rows(128), 400_000);
     assert_eq!(BlockThresholds::default_vector_min_rows(0), 400_000);
 }
 
 #[test]
 fn test_raise_recluster_targets() {
-    // Targets of 1250 rows or more cut blocks of at least 1000 rows.
-    let raise =
-        |targets| BlockThresholds::raise_recluster_targets(10_000, 2_000_000, targets, 1000);
-    assert_eq!(raise((2000, 400_000)), (2000, 400_000));
-    assert_eq!(raise((1250, 250_000)), (1250, 250_000));
-    // 8 blocks of 1250 rows; the bytes in proportion.
-    assert_eq!(raise((834, 166_667)), (1250, 250_000));
-    // Fewer rows than the targets of one block: all in one.
+    // 10,000 rows of 200 bytes.
+    let raise = |targets, vector_targets| {
+        BlockThresholds::raise_recluster_targets(10_000, 2_000_000, targets, vector_targets)
+    };
+    const ROWS: usize = usize::MAX;
+    // 8 blocks of 250,000 bytes: 1250 rows each.
     assert_eq!(
-        BlockThresholds::raise_recluster_targets(1100, 220_000, (500, 100_000), 1000),
+        raise((834, 166_667), Some((250_000, ROWS))),
+        (1250, 250_000)
+    );
+    // The nearest number of blocks: 2.5 blocks of 800,000 bytes are 3.
+    assert_eq!(
+        raise((834, 166_667), Some((800_000, ROWS))),
+        (3334, 666_667)
+    );
+    // Never below the targets.
+    assert_eq!(
+        raise((2000, 400_000), Some((250_000, ROWS))),
+        (2000, 400_000)
+    );
+    // At most 1000 rows a block: 10 blocks.
+    assert_eq!(
+        raise((834, 166_667), Some((250_000, 1000))),
+        (1000, 200_000)
+    );
+    // Without vector targets, the targets are left.
+    assert_eq!(raise((834, 166_667), None), (834, 166_667));
+    // Less than one block: all in one.
+    assert_eq!(
+        BlockThresholds::raise_recluster_targets(
+            1100,
+            220_000,
+            (500, 100_000),
+            Some((250_000, ROWS))
+        ),
         (1100, 220_000)
     );
-    // 0 leaves the targets.
-    assert_eq!(
-        BlockThresholds::raise_recluster_targets(10_000, 2_000_000, (834, 166_667), 0),
-        (834, 166_667)
-    );
-    // The row cut line of the raised targets is the minimum.
-    let (rows, bytes) = raise((834, 166_667));
+    // Blocks are cut from 80% of the raised targets.
+    let (rows, bytes) = raise((834, 166_667), Some((250_000, ROWS)));
     let out = default_thresholds().recluster_output_thresholds(rows, bytes);
     assert_eq!(out.min_rows_per_block, 1000);
 }
