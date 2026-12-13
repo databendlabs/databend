@@ -634,6 +634,69 @@ DROP TABLE t_bcast_lim_l
 statement ok
 DROP TABLE t_bcast_lim_r
 
+# Multi-block distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI covering dense bitset sync
+# (high match rate), sparse ID sync (low match rate), and zero matches, verified against shuffle.
+statement ok
+CREATE TABLE t_sync_probe (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_sync_probe SELECT number FROM numbers(200)
+
+statement ok
+INSERT INTO t_sync_probe SELECT number + 200 FROM numbers(200)
+
+statement ok
+CREATE TABLE t_sync_build (k INT NOT NULL, v VARCHAR NOT NULL)
+
+statement ok
+INSERT INTO t_sync_build SELECT number, concat('r0_', number::VARCHAR) FROM numbers(250)
+
+statement ok
+INSERT INTO t_sync_build SELECT number + 250, concat('r1_', (number + 250)::VARCHAR) FROM numbers(250)
+
+query II
+SELECT count(*), count(l.k) FROM t_sync_probe l RIGHT OUTER JOIN t_sync_build r ON l.k = r.k
+----
+500 400
+
+query I
+SELECT count(*) FROM t_sync_probe l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+400
+
+query II
+SELECT count(*), min(r.k) FROM t_sync_probe l RIGHT ANTI JOIN t_sync_build r ON l.k = r.k
+----
+100 400
+
+# Sparse match rate (2 matched out of 500 build rows -> sparse ID sync path)
+query II
+SELECT count(*), sum(r.k) FROM (SELECT k FROM t_sync_probe WHERE k IN (5, 395)) l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+2 400
+
+query II
+SELECT count(*), count(l.k) FROM (SELECT k FROM t_sync_probe WHERE k IN (5, 395)) l RIGHT OUTER JOIN t_sync_build r ON l.k = r.k
+----
+500 2
+
+# Zero matches (empty sync path)
+query I
+SELECT count(*) FROM (SELECT k FROM t_sync_probe WHERE k < 0) l RIGHT ANTI JOIN t_sync_build r ON l.k = r.k
+----
+500
+
+query I
+SELECT count(*) FROM (SELECT k FROM t_sync_probe WHERE k < 0) l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+0
+
+statement ok
+DROP TABLE t_sync_probe
+
+statement ok
+DROP TABLE t_sync_build
+
 statement ok
 SET disable_join_reorder = 0
 

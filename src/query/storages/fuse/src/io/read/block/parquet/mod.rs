@@ -288,9 +288,6 @@ impl BlockReader {
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
-        // Cap the reader batch size by the selected/total row count so sparse pushdowns
-        // do not over-allocate output column buffers retained downstream.
-        let reader_batch_rows = rows.min(batch_rows);
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(
@@ -301,6 +298,24 @@ impl BlockReader {
         )?;
         // The reader decodes the other chunks; the length-only columns are built from `lengths`.
         column_chunks.retain(|column_id, _| !lengths.contains_key(column_id));
+        // Cap the reader batch size by the selected/total row count so sparse pushdowns
+        // do not over-allocate output column buffers retained downstream. When a sparse
+        // RowSelection spans an oversized block decoding StringView columns, also scale
+        // the batch down so each Arrow decode covers roughly `batch_rows` raw rows instead
+        // of pinning every decompressed Parquet data page of the whole block simultaneously.
+        let cap = rows.min(batch_rows);
+        let reader_batch_rows = if selection.is_some()
+            && part.nums_rows > batch_rows
+            && self.projected_schema.fields.iter().any(|f| {
+                column_chunks.contains_key(&f.column_id)
+                    && table_data_type_contains_string(f.data_type())
+            }) {
+            let scaled =
+                ((batch_rows as u128 * rows as u128) / part.nums_rows.max(1) as u128) as usize;
+            scaled.max(1024).min(cap)
+        } else {
+            cap
+        };
         // With every chunk read for its lengths, the reader reads no column but still counts
         // the rows of each batch.
         let reader = column_chunks_record_reader(
@@ -563,6 +578,19 @@ impl<'a> DataFileLookup<'a> {
         self.files
             .first()
             .map_or(Compression::None, |file| file.compression)
+    }
+}
+
+fn table_data_type_contains_string(ty: &TableDataType) -> bool {
+    match ty {
+        TableDataType::String => true,
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => table_data_type_contains_string(inner),
+        TableDataType::Tuple { fields_type, .. } => {
+            fields_type.iter().any(table_data_type_contains_string)
+        }
+        _ => false,
     }
 }
 

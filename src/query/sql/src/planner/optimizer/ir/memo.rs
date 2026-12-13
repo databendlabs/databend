@@ -19,9 +19,11 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::optimizer::ir::Group;
 use crate::optimizer::ir::GroupState;
+use crate::optimizer::ir::RequiredColumns;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::expr::ImplementationState;
 use crate::optimizer::ir::expr::MExpr;
@@ -83,6 +85,80 @@ impl Memo {
         let root = self.insert(None, s_expr)?;
         self.set_root(root);
 
+        Ok(())
+    }
+
+    /// Seed the root group's top-down required columns from the query/mutation output list.
+    /// When `root_output` is `None`, the root conservatively requires all of its output columns.
+    pub(crate) fn seed_root_required_columns(&mut self, root_output: Option<ColumnSet>) {
+        let Some(root_index) = self.root else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(root_index) else {
+            return;
+        };
+        let seeded = match root_output {
+            Some(mut cols) => {
+                cols.retain(|c| group.relational_prop.output_columns.contains(c));
+                cols
+            }
+            None => group.relational_prop.output_columns.clone(),
+        };
+        group.required_columns.merge_subset(&seeded);
+    }
+
+    /// Propagate a parent group's required columns into the child groups of a physical `MExpr`.
+    pub(crate) fn propagate_required_columns(
+        &mut self,
+        group_index: IndexType,
+        m_expr: &MExpr,
+    ) -> Result<()> {
+        if m_expr.children.is_empty() {
+            return Ok(());
+        }
+        let Some(op) = m_expr.plan.physical() else {
+            return Ok(());
+        };
+        let parent_req = match &self.group(group_index)?.required_columns {
+            RequiredColumns::Subset(cols) => cols.clone(),
+            RequiredColumns::Unset => return Ok(()),
+            RequiredColumns::All => {
+                for &child in &m_expr.children {
+                    if child != group_index {
+                        self.group_mut(child)?.required_columns.mark_all();
+                    }
+                }
+                return Ok(());
+            }
+        };
+
+        let child_reqs: Vec<Option<ColumnSet>> = match op.as_ref() {
+            // Sequence child 0 is a MaterializedCTE producer consumed elsewhere: keep all its
+            // columns conservatively, while propagating parent_req into child 1 (body).
+            PhysicalRelOperator::Sequence(_) => vec![None, Some(parent_req)],
+            PhysicalRelOperator::MaterializedCTE(_)
+            | PhysicalRelOperator::Mutation(_)
+            | PhysicalRelOperator::CompactBlock(_)
+            | PhysicalRelOperator::MutationSource(_) => vec![None; m_expr.children.len()],
+            other => other
+                .derive_children_required_columns(m_expr.children.len(), &parent_req)
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        for (&child, req) in m_expr.children.iter().zip(child_reqs) {
+            if child == group_index {
+                continue;
+            }
+            let child_group = self.group_mut(child)?;
+            match req {
+                Some(mut cols) => {
+                    cols.retain(|c| child_group.relational_prop.output_columns.contains(c));
+                    child_group.required_columns.merge_subset(&cols);
+                }
+                None => child_group.required_columns.mark_all(),
+            }
+        }
         Ok(())
     }
 
