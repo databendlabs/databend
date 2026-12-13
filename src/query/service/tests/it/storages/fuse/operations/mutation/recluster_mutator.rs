@@ -933,6 +933,8 @@ async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     assert_eq!(parts.tasks.len(), 1);
     assert_eq!(parts.tasks[0].kind, ReclusterTaskKind::MergeBlocks);
     assert_eq!(task_part_counts(&parts), vec![3]);
+    // Compaction ranks all three blocks together, but at most two cover any key.
+    assert_eq!(parts.tasks[0].overlap_depth, 2);
 
     Ok(())
 }
