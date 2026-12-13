@@ -31,15 +31,12 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
-use databend_common_expression::FixedLengthEncoding;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::types::number::NumberScalar;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_storage::ColumnNodes;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
-use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
@@ -344,42 +341,6 @@ impl ReclusterFinalCarry {
         }
 
         Ok(self.decode_runtime.as_ref().unwrap().clone())
-    }
-}
-
-/// Compare composite bounds in merge-row order. Scalar comparison collapses
-/// signed zeros, which can let a later column reverse the endpoint order.
-pub(super) fn cmp_merge_endpoints(left: &[Scalar], right: &[Scalar]) -> cmp::Ordering {
-    use NumberScalar::Float32;
-    use NumberScalar::Float64;
-
-    if left.len() == 1 {
-        return ScalarSlice(left).cmp(&ScalarSlice(right));
-    }
-    for (a, b) in left.iter().zip(right) {
-        let order = match (a, b) {
-            (Scalar::Number(Float32(a)), Scalar::Number(Float32(b))) => a.encode().cmp(&b.encode()),
-            (Scalar::Number(Float64(a)), Scalar::Number(Float64(b))) => a.encode().cmp(&b.encode()),
-            _ => a.as_ref().cmp(&b.as_ref()),
-        };
-        if !order.is_eq() {
-            return order;
-        }
-    }
-    cmp::Ordering::Equal
-}
-
-/// A scalar-sorted run may have the opposite orientation from a row merge.
-pub(super) fn merge_bounds<'a>(
-    min: &'a [Scalar],
-    max: &'a [Scalar],
-) -> Result<(&'a [Scalar], &'a [Scalar])> {
-    if !cmp_merge_endpoints(min, max).is_gt() {
-        Ok((min, max))
-    } else if ScalarSlice(min) <= ScalarSlice(max) {
-        Ok((max, min))
-    } else {
-        Err(ErrorCode::Internal("Invalid recluster block range"))
     }
 }
 
@@ -1184,22 +1145,27 @@ impl ReclusterMutator {
 
     /// Size parallel outputs from the winning inputs' closed intervals (starts before ends).
     fn merge_overlap_depth<'a>(
-        inputs: impl ExactSizeIterator<Item = Option<&'a ClusterStatistics>>,
+        &self,
+        blocks: impl ExactSizeIterator<Item = &'a BlockMeta>,
     ) -> Result<usize> {
-        let mut events = Vec::with_capacity(2 * inputs.len());
-        for input in inputs {
-            let Some(stats) = input else {
+        let mut events = Vec::with_capacity(2 * blocks.len());
+        for block in blocks {
+            let Some(stats) = block.cluster_stats.as_ref().filter(|stats| {
+                self.strategy
+                    .can_reuse_cluster_stats(&self.properties, stats)
+            }) else {
                 return Err(ErrorCode::Internal(
                     "MergeBlocks requires sources ordered by the current cluster key",
                 ));
             };
-            let (min, max) = merge_bounds(stats.min(), stats.max())?;
+            let (min, max) = (ScalarSlice(stats.min()), ScalarSlice(stats.max()));
+            if min > max {
+                return Err(ErrorCode::Internal("Invalid recluster block range"));
+            }
             events.push((min, false));
             events.push((max, true));
         }
-        events.sort_unstable_by(|(a, a_end), (b, b_end)| {
-            cmp_merge_endpoints(a, b).then_with(|| a_end.cmp(b_end))
-        });
+        events.sort_unstable();
         let (mut depth, mut peak) = (0usize, 0usize);
         for (_, end) in events {
             if end {
@@ -1277,13 +1243,7 @@ impl ReclusterMutator {
                 }
 
                 let overlap_depth = if candidate.kind == ReclusterTaskKind::MergeBlocks {
-                    let inputs = block_metas.iter().map(|(_, meta)| {
-                        meta.cluster_stats.as_ref().filter(|stats| {
-                            self.strategy
-                                .can_reuse_cluster_stats(&self.properties, stats)
-                        })
-                    });
-                    Self::merge_overlap_depth(inputs)?
+                    self.merge_overlap_depth(block_metas.iter().map(|(_, meta)| meta.as_ref()))?
                 } else {
                     candidate.score.max_depth
                 };
@@ -1736,27 +1696,5 @@ impl ReclusterMutator {
             .into_iter()
             .flatten()
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_merge_overlap_depth_with_signed_zero_prefix() -> Result<()> {
-        let key = |k: f64, s: &str| vec![Scalar::from(k), Scalar::String(s.into())];
-        let (lo, hi) = (key(-0.0, "z"), key(0.0, "a"));
-        // Row merges and scalar sorts can persist opposite bounds. Only (+0, a) is shared.
-        for (min, max) in [(lo.clone(), hi.clone()), (hi, lo)] {
-            let stats = [
-                ClusterStatistics::new(0, min, max, 0),
-                ClusterStatistics::new(0, key(0.0, "a"), key(0.0, "b"), 0),
-                ClusterStatistics::new(0, key(-0.0, "a"), key(-0.0, "b"), 0),
-            ];
-            let depth = ReclusterMutator::merge_overlap_depth(stats.iter().map(Some))?;
-            assert_eq!(depth, 2);
-        }
-        Ok(())
     }
 }

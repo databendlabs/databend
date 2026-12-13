@@ -29,8 +29,6 @@ use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use log::debug;
 
-use super::recluster_mutator::cmp_merge_endpoints;
-use super::recluster_mutator::merge_bounds;
 use crate::SegmentLocation;
 use crate::operations::recluster::ReclusterBlock;
 use crate::operations::recluster::ReclusterGroup;
@@ -244,30 +242,6 @@ fn index_depth_ranges<T: AsRef<[Scalar]>>(
     ranges: &[(T, T)],
     key_types: &[DataType],
 ) -> Result<(Vec<(usize, usize)>, usize)> {
-    // Scalar equality would deduplicate (-0, s) and (+0, s) before sorting.
-    if key_types.len() > 1
-        && key_types
-            .iter()
-            .any(|ty| ty.remove_nullable_ref().is_floating())
-    {
-        let mut indexed = vec![(0, 0); ranges.len()];
-        let mut endpoints = Vec::with_capacity(2 * ranges.len());
-        for ((min, max), (start, end)) in ranges.iter().zip(&mut indexed) {
-            let (min, max) = merge_bounds(min.as_ref(), max.as_ref())?;
-            endpoints.push((min, start));
-            endpoints.push((max, end));
-        }
-        endpoints.sort_unstable_by(|a, b| cmp_merge_endpoints(a.0, b.0));
-        let mut points = 0;
-        for group in endpoints.chunk_by_mut(|a, b| cmp_merge_endpoints(a.0, b.0).is_eq()) {
-            for (_, pos) in group {
-                **pos = points;
-            }
-            points += 1;
-        }
-        return Ok((indexed, points));
-    }
-
     let mut positions = HashMap::new();
     for (min, max) in ranges {
         positions.entry(min.as_ref()).or_insert(0usize);
@@ -747,7 +721,6 @@ mod tests {
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
-    use databend_common_expression::types::NumberDataType;
     use databend_storages_common_table_meta::meta::ClusterKeyInfo;
     use databend_storages_common_table_meta::table::ClusterType;
 
@@ -784,21 +757,6 @@ mod tests {
             props.prepared_cluster_key_exprs[0].data_type,
             DataType::String
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_depth_ranges_with_signed_zero_prefix() -> Result<()> {
-        let types = [DataType::Number(NumberDataType::Float64), DataType::String];
-        let key = |k: f64, s: &str| vec![Scalar::from(k), Scalar::String(s.into())];
-        let bounds = [
-            (key(-0.0, "z"), key(0.0, "a")),
-            (key(0.0, "a"), key(-0.0, "z")),
-            (key(-0.0, "a"), key(-0.0, "z")),
-        ];
-        let (ranges, _) = index_depth_ranges(&bounds, &types)?;
-        assert_eq!(ranges, [(1, 2), (1, 2), (0, 1)]);
-        assert!(index_depth_ranges(&[(key(0.0, "z"), key(0.0, "a"))], &types).is_err());
         Ok(())
     }
 
