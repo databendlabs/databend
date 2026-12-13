@@ -1081,7 +1081,6 @@ mod tests {
                     ..Default::default()
                 }),
                 expected_ttl: None,
-                expected_indexes: vec![],
             });
             plan.adjust_plan_id(&mut 0);
             let pipeline = PipelineBuilder::create(

@@ -27,7 +27,7 @@ pub enum ConflictResolveContext {
     None,
     AppendOnly((SnapshotMerged, TableSchemaRef)),
     ModifiedSegmentExistsInLatest(SnapshotChanges),
-    RefreshSegments(RefreshSnapshotChanges),
+    RefreshSegments(HashMap<usize, RefreshSegmentChange>),
 }
 
 impl ConflictResolveContext {
@@ -193,98 +193,144 @@ pub struct SnapshotMerged {
     pub merged_statistics: Statistics,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
-pub struct RefreshSegmentStats {
-    pub perfect_block_count: u64,
-    pub index_size: u64,
-    pub bloom_index_size: u64,
-    pub ngram_index_size: u64,
-    pub inverted_index_size: u64,
-    pub vector_index_size: u64,
-    pub spatial_index_size: u64,
-    pub virtual_column_size: u64,
-    pub virtual_block_count: u64,
-}
-
-impl RefreshSegmentStats {
-    pub fn from_statistics(stats: &Statistics) -> Self {
-        Self {
-            perfect_block_count: stats.perfect_block_count,
-            index_size: stats.index_size,
-            bloom_index_size: stats.bloom_index_size.unwrap_or_default(),
-            ngram_index_size: stats.ngram_index_size.unwrap_or_default(),
-            inverted_index_size: stats.inverted_index_size.unwrap_or_default(),
-            vector_index_size: stats.vector_index_size.unwrap_or_default(),
-            spatial_index_size: stats.spatial_index_size.unwrap_or_default(),
-            virtual_column_size: stats.virtual_column_size.unwrap_or_default(),
-            virtual_block_count: stats.virtual_block_count.unwrap_or_default(),
-        }
-    }
-
-    pub fn apply_delta_to(&self, new: &Self, target: &mut Statistics) {
-        fn apply_opt(cur: &mut Option<u64>, origin: u64, new: u64) {
-            let updated = cur
-                .unwrap_or_default()
-                .saturating_add(new)
-                .saturating_sub(origin);
-            *cur = (updated > 0).then_some(updated);
-        }
-
-        target.perfect_block_count = target
-            .perfect_block_count
-            .saturating_add(new.perfect_block_count)
-            .saturating_sub(self.perfect_block_count)
-            .min(target.block_count);
-        target.index_size = target
-            .index_size
-            .saturating_add(new.index_size)
-            .saturating_sub(self.index_size);
-        apply_opt(
-            &mut target.bloom_index_size,
-            self.bloom_index_size,
-            new.bloom_index_size,
-        );
-        apply_opt(
-            &mut target.ngram_index_size,
-            self.ngram_index_size,
-            new.ngram_index_size,
-        );
-        apply_opt(
-            &mut target.inverted_index_size,
-            self.inverted_index_size,
-            new.inverted_index_size,
-        );
-        apply_opt(
-            &mut target.vector_index_size,
-            self.vector_index_size,
-            new.vector_index_size,
-        );
-        apply_opt(
-            &mut target.spatial_index_size,
-            self.spatial_index_size,
-            new.spatial_index_size,
-        );
-        apply_opt(
-            &mut target.virtual_column_size,
-            self.virtual_column_size,
-            new.virtual_column_size,
-        );
-        apply_opt(
-            &mut target.virtual_block_count,
-            self.virtual_block_count,
-            new.virtual_block_count,
-        );
-    }
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
 pub struct RefreshSegmentChange {
     pub location: Location,
-    pub origin_stats: RefreshSegmentStats,
-    pub new_stats: RefreshSegmentStats,
+    /// Signed deltas for `[perfect_block_count, index_size, bloom, ngram, inverted, vector,
+    /// spatial, virtual_column_size, virtual_block_count]`.
+    pub stats_delta: [i64; 9],
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq, Default)]
-pub struct RefreshSnapshotChanges {
-    pub replaced_segments: HashMap<usize, RefreshSegmentChange>,
+impl RefreshSegmentChange {
+    pub fn new(location: Location, origin: &Statistics, new: &Statistics) -> Self {
+        let d = |a: u64, b: u64| {
+            (b as i128 - a as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        };
+        let opt = |a: Option<u64>, b: Option<u64>| d(a.unwrap_or_default(), b.unwrap_or_default());
+        Self {
+            location,
+            stats_delta: [
+                d(origin.perfect_block_count, new.perfect_block_count),
+                d(origin.index_size, new.index_size),
+                opt(origin.bloom_index_size, new.bloom_index_size),
+                opt(origin.ngram_index_size, new.ngram_index_size),
+                opt(origin.inverted_index_size, new.inverted_index_size),
+                opt(origin.vector_index_size, new.vector_index_size),
+                opt(origin.spatial_index_size, new.spatial_index_size),
+                opt(origin.virtual_column_size, new.virtual_column_size),
+                opt(origin.virtual_block_count, new.virtual_block_count),
+            ],
+        }
+    }
+
+    pub fn apply_to(&self, target: &mut Statistics) {
+        let add = |cur: u64, delta: i64| {
+            if delta >= 0 {
+                cur.saturating_add(delta as u64)
+            } else {
+                cur.saturating_sub(delta.unsigned_abs())
+            }
+        };
+        let apply_opt = |cur: &mut Option<u64>, delta: i64| {
+            let v = add(cur.unwrap_or_default(), delta);
+            *cur = (v > 0).then_some(v);
+        };
+        let d = &self.stats_delta;
+        target.perfect_block_count = add(target.perfect_block_count, d[0]).min(target.block_count);
+        target.index_size = add(target.index_size, d[1]);
+        apply_opt(&mut target.bloom_index_size, d[2]);
+        apply_opt(&mut target.ngram_index_size, d[3]);
+        apply_opt(&mut target.inverted_index_size, d[4]);
+        apply_opt(&mut target.vector_index_size, d[5]);
+        apply_opt(&mut target.spatial_index_size, d[6]);
+        apply_opt(&mut target.virtual_column_size, d[7]);
+        apply_opt(&mut target.virtual_block_count, d[8]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(name: &str) -> Location {
+        (name.to_string(), 1)
+    }
+
+    fn stats_with(
+        inv: Option<u64>,
+        vec: Option<u64>,
+        spa: Option<u64>,
+        bloom: Option<u64>,
+    ) -> Statistics {
+        Statistics {
+            block_count: 10,
+            perfect_block_count: 4,
+            index_size: bloom.unwrap_or(0),
+            bloom_index_size: bloom,
+            inverted_index_size: inv,
+            vector_index_size: vec,
+            spatial_index_size: spa,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_resolve_refresh_segments_append_partial_and_full_supersession() {
+        let base = vec![seg("s0"), seg("s1"), seg("s2")];
+        let mut replaced = HashMap::new();
+        replaced.insert(
+            0,
+            RefreshSegmentChange::new(
+                seg("s0_ref"),
+                &stats_with(Some(10), None, None, Some(5)),
+                &stats_with(Some(40), Some(20), Some(15), Some(8)),
+            ),
+        );
+        replaced.insert(
+            2,
+            RefreshSegmentChange::new(
+                seg("s2_ref"),
+                &stats_with(Some(50), Some(30), None, None),
+                &stats_with(Some(35), Some(30), None, None),
+            ),
+        );
+
+        // Concurrent append shifts base segments to the right; both refreshed segments survive.
+        let latest_append = vec![seg("new_append"), seg("s0"), seg("s1"), seg("s2")];
+        let mut surviving =
+            ConflictResolveContext::resolve_refresh_segments(&base, &latest_append, &replaced);
+        surviving.sort_by_key(|(pos, _)| *pos);
+        assert_eq!(surviving.len(), 2);
+        assert_eq!(surviving[0].0, 1);
+        assert_eq!(surviving[1].0, 3);
+
+        // Concurrent DML/compaction supersedes s0 while s2 survives with a negative delta.
+        let latest_partial = vec![seg("compacted_s0"), seg("s1"), seg("s2")];
+        let surviving =
+            ConflictResolveContext::resolve_refresh_segments(&base, &latest_partial, &replaced);
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].0, 2);
+        assert_eq!(surviving[0].1.location, seg("s2_ref"));
+
+        let mut summary = stats_with(Some(100), Some(50), Some(10), Some(20));
+        surviving[0].1.apply_to(&mut summary);
+        assert_eq!(summary.inverted_index_size, Some(85));
+        assert_eq!(summary.vector_index_size, Some(50));
+        assert_eq!(summary.spatial_index_size, Some(10));
+
+        // Applying positive deltas updates all index counters accurately.
+        replaced[&0].apply_to(&mut summary);
+        assert_eq!(summary.inverted_index_size, Some(115));
+        assert_eq!(summary.vector_index_size, Some(70));
+        assert_eq!(summary.spatial_index_size, Some(25));
+        assert_eq!(summary.bloom_index_size, Some(23));
+        assert_eq!(summary.index_size, 23);
+
+        // All refreshed segments superseded -> empty surviving list (clean no-op).
+        let latest_all_gone = vec![seg("compacted_all")];
+        assert!(
+            ConflictResolveContext::resolve_refresh_segments(&base, &latest_all_gone, &replaced)
+                .is_empty()
+        );
+    }
 }

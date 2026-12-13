@@ -150,6 +150,103 @@ SELECT count(*) FROM t WHERE ST_INTERSECTS(geom, to_geometry('POINT(2 2)'));
 ----
 1
 
+# Snapshot-level spatial & inverted index sizes match sum of block-level sizes.
+query BB
+SELECT
+    (SELECT coalesce(inverted_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
+        = (SELECT sum(coalesce(inverted_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't')),
+    (SELECT coalesce(spatial_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
+        = (SELECT sum(coalesce(spatial_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't'));
+----
+1 1
+
+# Multiple NGRAM indexes: replacing one keeps the other queryable without stale bloom offsets.
+statement ok
+CREATE TABLE t_ngram (id INT, a STRING, b STRING);
+
+statement ok
+INSERT INTO t_ngram VALUES (1, 'alpha_needle_x', 'first_tag_1');
+
+statement ok
+INSERT INTO t_ngram VALUES (2, 'beta_other_y', 'second_tag_2');
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_a ON t_ngram(a) gram_size = 3 bloom_size = 1024;
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_b ON t_ngram(b) gram_size = 3 bloom_size = 1024;
+
+query I
+REFRESH NGRAM INDEX ng_a ON t_ngram;
+----
+2
+
+query I
+REFRESH NGRAM INDEX ng_b ON t_ngram;
+----
+2
+
+statement ok
+DROP NGRAM INDEX ng_a ON t_ngram;
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_a ON t_ngram(a) gram_size = 4 bloom_size = 1024;
+
+query I
+REFRESH NGRAM INDEX ng_a ON t_ngram;
+----
+2
+
+query II
+SELECT
+    (SELECT count(*) FROM t_ngram WHERE a LIKE '%needle%'),
+    (SELECT count(*) FROM t_ngram WHERE b LIKE '%second%');
+----
+1 1
+
+# Post-DML refresh after DELETE / UPDATE / INSERT and index replacement.
+statement ok
+DELETE FROM t WHERE id = 1;
+
+statement ok
+UPDATE t SET body = 'updated searchable phrase' WHERE id = 2;
+
+statement ok
+INSERT INTO t VALUES (5, 'new appended document', [0, 0, 0], to_geometry('POINT(5 5)'));
+
+statement ok
+DROP INVERTED INDEX inv_idx ON t;
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_idx ON t(body);
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t LIMIT 2;
+----
+2
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t;
+----
+2
+
+query I
+REFRESH INVERTED INDEX inv_idx ON t;
+----
+0
+
+query I
+SELECT count(*) FROM t WHERE match(body, 'updated') OR match(body, 'appended');
+----
+2
+
+query B
+SELECT
+    (SELECT coalesce(inverted_index_size, 0) FROM fuse_snapshot('test_refresh_index_limit', 't') LIMIT 1)
+        = (SELECT sum(coalesce(inverted_index_size, 0)) FROM fuse_block('test_refresh_index_limit', 't'));
+----
+1
+
 statement ok
 USE default;
 

@@ -76,8 +76,6 @@ use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
 use crate::operations::common::RefreshSegmentChange;
-use crate::operations::common::RefreshSegmentStats;
-use crate::operations::common::RefreshSnapshotChanges;
 use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
@@ -655,14 +653,15 @@ impl TableMutationAggregator {
                     // replace the old segment location with the new one.
                     let new_segment_loc = location;
                     new_segment_locs.push(new_segment_loc.clone());
-                    if is_refresh {
-                        if let Some(origin_summary) = &result.origin_summary {
-                            refresh_replaced_segments.insert(result.index, RefreshSegmentChange {
-                                location: new_segment_loc.clone(),
-                                origin_stats: RefreshSegmentStats::from_statistics(origin_summary),
-                                new_stats: RefreshSegmentStats::from_statistics(&summary),
-                            });
-                        }
+                    if is_refresh && let Some(origin_summary) = &result.origin_summary {
+                        refresh_replaced_segments.insert(
+                            result.index,
+                            RefreshSegmentChange::new(
+                                new_segment_loc.clone(),
+                                origin_summary,
+                                &summary,
+                            ),
+                        );
                     }
                     merge_statistics_mut(
                         &mut merged_statistics,
@@ -709,9 +708,7 @@ impl TableMutationAggregator {
             && refresh_replaced_segments.len() == replaced_segments.len()
         {
             return Ok(ConflictResolveContext::RefreshSegments(
-                RefreshSnapshotChanges {
-                    replaced_segments: refresh_replaced_segments,
-                },
+                refresh_replaced_segments,
             ));
         }
 

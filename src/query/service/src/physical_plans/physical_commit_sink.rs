@@ -58,9 +58,6 @@ pub struct CommitSink {
     /// Present only for materializing a row-level TTL definition.
     #[serde(default)]
     pub expected_ttl: Option<String>,
-    /// Present only for table-index refresh to reject concurrent index DDL changes on OCC retry.
-    #[serde(default)]
-    pub expected_indexes: Vec<TableIndex>,
 }
 
 #[typetag::serde]
@@ -102,7 +99,6 @@ impl IPhysicalPlan for CommitSink {
             table_meta_timestamps: self.table_meta_timestamps,
             recluster_info: self.recluster_info.clone(),
             expected_ttl: self.expected_ttl.clone(),
-            expected_indexes: self.expected_indexes.clone(),
         })
     }
 
@@ -154,13 +150,20 @@ impl IPhysicalPlan for CommitSink {
                     )
                 })
             }
-            CommitType::Mutation { kind, merge_meta } => {
+            CommitType::Mutation { .. } | CommitType::Refresh { .. } => {
+                let (kind, merge_meta, expected_indexes) = match &self.commit_type {
+                    CommitType::Mutation { kind, merge_meta } => (*kind, *merge_meta, &[][..]),
+                    CommitType::Refresh { expected_indexes } => {
+                        (MutationKind::Refresh, false, expected_indexes.as_slice())
+                    }
+                    CommitType::Truncate { .. } => unreachable!(),
+                };
                 let cluster_key_info = table.cluster_key_info();
                 let acquire_commit_lock = self
                     .recluster_info
                     .as_ref()
                     .is_some_and(|info| info.acquire_commit_lock);
-                if *merge_meta {
+                if merge_meta {
                     builder.main_pipeline.add_accumulating_transformer(move || {
                         TransformMergeCommitMeta::create(cluster_key_info.clone())
                     });
@@ -189,7 +192,7 @@ impl IPhysicalPlan for CommitSink {
                                 vec![],
                                 recluster_info.removed_segment_indexes,
                                 recluster_info.removed_statistics,
-                                *kind,
+                                kind,
                                 self.table_meta_timestamps,
                             )
                             .with_retained_blocks(
@@ -199,9 +202,10 @@ impl IPhysicalPlan for CommitSink {
                         });
                 }
 
-                let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), *kind);
+                let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), kind)
+                    .with_expected_indexes(expected_indexes.to_vec());
                 builder.main_pipeline.add_sink(|input| {
-                    FuseCommitSink::try_create_with_expected_indexes(
+                    FuseCommitSink::try_create(
                         table,
                         builder.ctx.clone(),
                         None,
@@ -213,7 +217,6 @@ impl IPhysicalPlan for CommitSink {
                         self.table_meta_timestamps,
                         acquire_commit_lock,
                         self.expected_ttl.clone(),
-                        self.expected_indexes.clone(),
                     )
                 })
             }
@@ -229,5 +232,9 @@ pub enum CommitType {
     Mutation {
         kind: MutationKind,
         merge_meta: bool,
+    },
+    Refresh {
+        #[serde(default)]
+        expected_indexes: Vec<TableIndex>,
     },
 }

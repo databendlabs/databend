@@ -172,9 +172,10 @@ impl FuseTable {
                 table_meta_timestamps,
             )
         });
-        let generator = MutationGenerator::new(Some(snapshot), MutationKind::Refresh);
+        let generator = MutationGenerator::new(Some(snapshot), MutationKind::Refresh)
+            .with_expected_indexes(indexes);
         pipeline.add_sink(|input| {
-            CommitSink::try_create_with_expected_indexes(
+            CommitSink::try_create(
                 self,
                 ctx.clone(),
                 None,
@@ -186,7 +187,6 @@ impl FuseTable {
                 table_meta_timestamps,
                 false,
                 None,
-                indexes.clone(),
             )
         })?;
         Ok(count as u64)

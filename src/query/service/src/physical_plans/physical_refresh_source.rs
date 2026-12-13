@@ -26,12 +26,12 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::FragmentKind;
-use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::VirtualColumnBuilder;
 use databend_common_storages_fuse::operations::BuildVirtualColumnTransform;
@@ -81,6 +81,21 @@ pub struct RefreshSource {
     pub kind: RefreshKind,
 }
 
+/// Whether a refresh plan can fan out across cluster workers.
+///
+/// NGRAM refresh rewrites fixed-path `_i_b/` files in place and only invalidates caches on the
+/// writing node, so it stays local on the coordinator to prevent stale bloom-footer offsets.
+fn should_distribute_refresh(
+    cluster_non_empty: bool,
+    part_count: usize,
+    expected_indexes: &[TableIndex],
+) -> bool {
+    let has_in_place_ngram = expected_indexes
+        .iter()
+        .any(|idx| idx.index_type == TableIndexType::Ngram);
+    !has_in_place_ngram && cluster_non_empty && part_count > 1
+}
+
 /// Builds the shared local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
 /// physical plan used by both `REFRESH VIRTUAL COLUMN` and `REFRESH <type> INDEX`.
 pub fn build_refresh_physical_plan(
@@ -93,7 +108,11 @@ pub fn build_refresh_physical_plan(
     table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PhysicalPlan> {
     let table_info = fuse_table.get_table_info().clone();
-    let is_distributed = !ctx.get_cluster().is_empty() && parts.len() > 1;
+    let is_distributed = should_distribute_refresh(
+        !ctx.get_cluster().is_empty(),
+        parts.len(),
+        &expected_indexes,
+    );
 
     let mut root = PhysicalPlan::new(RefreshSource {
         meta: PhysicalPlanMeta::new("RefreshSource"),
@@ -115,16 +134,12 @@ pub fn build_refresh_physical_plan(
         input: root,
         table_info,
         snapshot: Some(snapshot),
-        commit_type: CommitType::Mutation {
-            kind: MutationKind::Refresh,
-            merge_meta: false,
-        },
+        commit_type: CommitType::Refresh { expected_indexes },
         update_stream_meta: vec![],
         recluster_info: None,
         table_meta_timestamps,
         meta: PhysicalPlanMeta::new("CommitSink"),
         expected_ttl: None,
-        expected_indexes,
     });
     commit_plan.adjust_plan_id(&mut 0);
     Ok(commit_plan)
@@ -517,5 +532,32 @@ mod tests {
             let info = IndexRefreshPartInfo::from_part(part).unwrap();
             assert!(!info.missing.is_empty());
         }
+    }
+
+    #[test]
+    fn test_should_distribute_refresh_keeps_in_place_ngram_local() {
+        let mk = |index_type| TableIndex {
+            name: "idx".to_string(),
+            column_ids: vec![1],
+            sync_creation: false,
+            options: Default::default(),
+            index_type,
+            version: "v1".to_string(),
+        };
+        assert!(should_distribute_refresh(true, 4, &[]));
+        assert!(should_distribute_refresh(true, 4, &[
+            mk(TableIndexType::Inverted),
+            mk(TableIndexType::Vector),
+            mk(TableIndexType::Spatial)
+        ]));
+        assert!(!should_distribute_refresh(true, 4, &[mk(
+            TableIndexType::Ngram
+        )]));
+        assert!(!should_distribute_refresh(true, 1, &[mk(
+            TableIndexType::Inverted
+        )]));
+        assert!(!should_distribute_refresh(false, 4, &[mk(
+            TableIndexType::Inverted
+        )]));
     }
 }

@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,12 +35,10 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexMeta;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::SpatialIndexMeta;
-use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use futures::StreamExt;
 use futures::TryStreamExt;
-use futures::future::Either;
 use futures::future::try_join_all;
 use futures::stream::iter;
 use log::info;
@@ -63,9 +60,8 @@ use crate::operations::table_index::meta::IndexRefreshPartInfo;
 use crate::operations::table_index::meta::IndexSpec;
 use crate::operations::table_index::meta::PlannedTableIndexRefresh;
 
-/// Switch an index-v2 directory prefix from individual `HEAD` (`stat`) calls to a single
-/// paginated `LIST` (1,000 objects per S3 request) once this many objects in that prefix
-/// need verification.
+/// Switch an index-v2 directory prefix from individual `stat` calls to a paginated `LIST`
+/// (1,000 objects per request) once this many objects in that prefix need verification.
 const PREFIX_LIST_THRESHOLD: usize = 128;
 
 /// Builds sorted, deduplicated [`IndexSpec`]s from `index_names`.
@@ -142,7 +138,7 @@ pub async fn plan_refresh_table_index(
         return Ok(None);
     };
 
-    let targets = segment_locs.map(|locations| locations.into_iter().collect::<HashSet<_>>());
+    let targets = segment_locs.map(|locs| locs.into_iter().collect::<HashSet<_>>());
     let candidate_segments: Vec<(usize, Location)> = snapshot
         .segments
         .iter()
@@ -156,14 +152,13 @@ pub async fn plan_refresh_table_index(
 
     let check_bloom = specs
         .iter()
-        .any(|spec| spec.index.index_type == TableIndexType::Ngram);
+        .any(|s| s.index.index_type == TableIndexType::Ngram);
     let check_spatial = specs
         .iter()
-        .any(|spec| spec.index.index_type == TableIndexType::Spatial);
+        .any(|s| s.index.index_type == TableIndexType::Spatial);
 
     let operator = table.get_operator();
-    let schema = table.schema();
-    let segment_reader = SegmentInfoReader::new(operator.clone(), schema);
+    let segment_reader = SegmentInfoReader::new(operator.clone(), table.schema());
     let file_owner = table.file_owner();
     let cache = FuseCaches::instance().segments.with_policy(policy);
     let check_policy = ctx.cache_policy();
@@ -171,139 +166,111 @@ pub async fn plan_refresh_table_index(
     let io_concurrency = (max_threads * 4).clamp(32, 128);
     let user_limit = limit.map(|v| v as usize);
 
-    let mut presence = IndexFilePresenceChecker::new(operator.clone(), Some(ctx.clone()));
-    let mut raw_parts: Vec<(BlockMetaIndex, Arc<BlockMeta>, Vec<u16>)> = Vec::new();
+    let mut presence = IndexPresence::new(operator.clone(), Some(ctx.clone()));
+    let mut part_infos = Vec::new();
     let mut offset = 0usize;
 
     while offset < candidate_segments.len() {
-        check_aborted(&ctx)?;
-        let remaining = user_limit.map(|lim| lim.saturating_sub(raw_parts.len()));
+        ctx.check_aborting()
+            .map_err(|e| e.with_context("planning table index refresh"))?;
+        let remaining = user_limit.map(|lim| lim.saturating_sub(part_infos.len()));
         if remaining == Some(0) {
             break;
         }
-        let seg_window = match remaining {
-            Some(rem) => rem.div_ceil(16).clamp(1, 16),
-            None => (max_threads * 2).clamp(16, 64),
-        };
+        let seg_window = remaining.map_or((max_threads * 2).clamp(16, 64), |rem| {
+            rem.div_ceil(16).clamp(1, 16)
+        });
         let end = (offset + seg_window).min(candidate_segments.len());
         let batch = &candidate_segments[offset..end];
         offset = end;
 
-        // 1. Load the window of segments concurrently in snapshot order.
-        let loaded_segments = race_abort(
-            &ctx,
-            try_join_all(batch.iter().map(|(segment_idx, location)| {
-                let cache = cache.clone();
-                let file_owner = file_owner.clone();
-                let segment_reader = segment_reader.clone();
-                let segment_idx = *segment_idx;
-                let location = location.clone();
-                async move {
-                    let segment = cache
-                        .get_for_table(&file_owner, &segment_reader, &location)
-                        .await?;
-                    let metas = segment.block_metas()?;
-                    Ok::<_, ErrorCode>((segment_idx, metas))
-                }
-            })),
-        )
+        // 1. Load a window of segments concurrently in snapshot order.
+        let loaded = try_join_all(batch.iter().map(|(segment_idx, location)| {
+            let (cache, file_owner, segment_reader) =
+                (cache.clone(), file_owner.clone(), segment_reader.clone());
+            async move {
+                let seg = cache
+                    .get_for_table(&file_owner, &segment_reader, location)
+                    .await?;
+                Ok::<_, ErrorCode>((*segment_idx, seg.block_metas()?))
+            }
+        }))
         .await?;
 
-        // Flatten blocks in deterministic `(segment_idx, block_idx)` order.
-        let mut window_blocks: Vec<(BlockMetaIndex, Arc<BlockMeta>)> = Vec::new();
-        for (segment_idx, metas) in loaded_segments {
-            for (block_idx, meta) in metas.into_iter().enumerate() {
-                window_blocks.push((
-                    BlockMetaIndex {
-                        segment_idx,
-                        block_idx,
-                    },
-                    meta,
-                ));
-            }
-        }
-        if window_blocks.is_empty() {
+        let mut blocks: Vec<(BlockMetaIndex, Arc<BlockMeta>)> = loaded
+            .into_iter()
+            .flat_map(|(segment_idx, metas)| {
+                metas.into_iter().enumerate().map(move |(block_idx, meta)| {
+                    (
+                        BlockMetaIndex {
+                            segment_idx,
+                            block_idx,
+                        },
+                        meta,
+                    )
+                })
+            })
+            .collect();
+        if blocks.is_empty() {
             continue;
         }
 
-        // 2. Check Inverted / Vector metadata in memory first; only blocks with valid
-        // metadata require file-presence verification (stat or adaptive prefix LIST).
-        let mut per_block_missing: Vec<Vec<u16>> = vec![Vec::new(); window_blocks.len()];
+        // 2. Check Inverted / Vector metadata in memory; defer valid entries to batch presence check.
+        let mut per_block_missing = vec![Vec::new(); blocks.len()];
         let mut file_checks: Vec<(usize, u16, String, u64)> = Vec::new();
-        let mut guaranteed_selected = 0usize;
-        let mut effective_blocks = window_blocks.len();
-        for (slot, (_, meta)) in window_blocks.iter().enumerate() {
+        let mut guaranteed = 0usize;
+        for (slot, (_, meta)) in blocks.iter().enumerate() {
             for (spec_idx, spec) in specs.iter().enumerate() {
-                match spec.index.index_type {
+                let check = match spec.index.index_type {
                     TableIndexType::Inverted => {
-                        match inverted_index_file_to_verify(meta, &spec.index) {
-                            Some(index_meta) => file_checks.push((
-                                slot,
-                                spec_idx as u16,
-                                index_meta.location.0.clone(),
-                                index_meta.size,
-                            )),
-                            None => per_block_missing[slot].push(spec_idx as u16),
-                        }
+                        meta.inverted_index_meta(&spec.index.name).filter(|m| {
+                            !m.location.0.is_empty()
+                                && m.index_version == spec.index.version
+                                && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
+                        })
                     }
-                    TableIndexType::Vector => {
-                        match vector_index_file_to_verify(meta, &spec.index) {
-                            Some(index_meta) => file_checks.push((
-                                slot,
-                                spec_idx as u16,
-                                index_meta.location.0.clone(),
-                                index_meta.size,
-                            )),
-                            None => per_block_missing[slot].push(spec_idx as u16),
-                        }
+                    TableIndexType::Vector => meta
+                        .vector_index_meta(&spec.index.name)
+                        .filter(|m| m.index_version == spec.index.version),
+                    _ => continue,
+                };
+                match check {
+                    Some(m) => {
+                        file_checks.push((slot, spec_idx as u16, m.location.0.clone(), m.size))
                     }
-                    TableIndexType::Ngram | TableIndexType::Spatial | TableIndexType::Bloom => {}
+                    None => per_block_missing[slot].push(spec_idx as u16),
                 }
             }
             if !per_block_missing[slot].is_empty() {
-                guaranteed_selected += 1;
-                if remaining.is_some_and(|rem| guaranteed_selected >= rem) {
-                    effective_blocks = slot + 1;
+                guaranteed += 1;
+                if remaining.is_some_and(|rem| guaranteed >= rem) {
+                    blocks.truncate(slot + 1);
+                    per_block_missing.truncate(slot + 1);
                     break;
                 }
             }
         }
-        window_blocks.truncate(effective_blocks);
-        per_block_missing.truncate(effective_blocks);
 
         if !file_checks.is_empty() {
-            let allow_eager_list = remaining.is_none_or(|rem| rem >= PREFIX_LIST_THRESHOLD);
-            let check_inputs: Vec<(String, u64)> = file_checks
-                .iter()
-                .map(|(_, _, path, size)| (path.clone(), *size))
-                .collect();
-            let present = race_abort(
-                &ctx,
-                presence.check_batch(check_inputs, io_concurrency, allow_eager_list),
-            )
-            .await?;
-            for ((slot, spec_idx, _, _), is_present) in file_checks.into_iter().zip(present) {
-                if !is_present {
-                    per_block_missing[slot].push(spec_idx);
-                }
+            let eager = remaining.is_none_or(|rem| rem >= presence.threshold);
+            for (slot, spec_idx) in presence
+                .find_missing(&file_checks, io_concurrency, eager)
+                .await?
+            {
+                per_block_missing[slot].push(spec_idx);
             }
         }
 
-        // 3. Check Ngram / Spatial across the entire segment window concurrently.
+        // 3. Check Ngram / Spatial across the window concurrently.
         if check_bloom || check_spatial {
-            let specs_owned = specs.clone();
-            let extra_missing = race_abort(
-                &ctx,
-                iter(
-                    window_blocks
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, (_, meta))| (slot, meta.clone()))
-                        .collect::<Vec<_>>(),
-                )
+            let jobs: Vec<(usize, Arc<BlockMeta>)> = blocks
+                .iter()
+                .enumerate()
+                .map(|(slot, (_, meta))| (slot, meta.clone()))
+                .collect();
+            let extra = iter(jobs)
                 .map(|(slot, meta)| {
-                    let specs = specs_owned.clone();
-                    let operator = operator.clone();
+                    let (operator, specs) = (operator.clone(), specs.clone());
                     async move {
                         let bloom = if check_bloom {
                             load_existing_bloom_meta(&operator, &meta, check_policy).await?
@@ -336,99 +303,46 @@ pub async fn plan_refresh_table_index(
                     }
                 })
                 .buffered(io_concurrency)
-                .try_collect::<Vec<_>>(),
-            )
-            .await?;
-            for (slot, extra) in extra_missing {
-                per_block_missing[slot].extend(extra);
+                .try_collect::<Vec<_>>()
+                .await?;
+            for (slot, missing) in extra {
+                per_block_missing[slot].extend(missing);
             }
         }
 
-        // 4. Collect blocks needing at least one index refresh, honoring `LIMIT`.
-        for ((index, meta), mut missing) in window_blocks.into_iter().zip(per_block_missing) {
+        // 4. Emit selected blocks in deterministic snapshot order, honoring `LIMIT`.
+        for ((index, meta), mut missing) in blocks.into_iter().zip(per_block_missing) {
             if missing.is_empty() {
                 continue;
             }
             missing.sort_unstable();
             missing.dedup();
-            raw_parts.push((index, meta, missing));
-            if user_limit.is_some_and(|lim| raw_parts.len() >= lim) {
+            part_infos.push(IndexRefreshPartInfo::create(index, meta, missing));
+            if user_limit.is_some_and(|lim| part_infos.len() >= lim) {
                 break;
             }
         }
     }
 
-    if raw_parts.is_empty() {
-        info!(
-            "Planned 0 blocks across {} index(es) in {} ms (listed {} prefix(es))",
-            specs.len(),
-            start.elapsed().as_millis(),
-            presence.listed_prefix_count(),
-        );
+    info!(
+        "Planned {} blocks across {} index(es) in {} ms (listed {} prefix(es))",
+        part_infos.len(),
+        specs.len(),
+        start.elapsed().as_millis(),
+        presence.listed.len(),
+    );
+    if part_infos.is_empty() {
         return Ok(None);
     }
 
-    // Compact `specs` to only indexes actually referenced by selected blocks, and remap
-    // per-block `missing` indices to match the compacted sorted list.
-    let mut used = vec![false; specs.len()];
-    for (_, _, missing) in &raw_parts {
-        for &idx in missing {
-            used[idx as usize] = true;
-        }
-    }
-    let mut remap = vec![0u16; specs.len()];
-    let mut active_indexes = Vec::new();
-    for (old_idx, spec) in specs.iter().enumerate() {
-        if used[old_idx] {
-            remap[old_idx] = active_indexes.len() as u16;
-            active_indexes.push(spec.index.clone());
-        }
-    }
-
-    let part_infos = raw_parts
-        .into_iter()
-        .map(|(index, meta, missing)| {
-            let remapped = missing.into_iter().map(|old| remap[old as usize]).collect();
-            IndexRefreshPartInfo::create(index, meta, remapped)
-        })
-        .collect::<Vec<_>>();
-    let planned_blocks = part_infos.len();
+    let indexes = specs.iter().map(|s| s.index.clone()).collect();
     let table_meta_timestamps = ctx.get_table_meta_timestamps(table, Some(snapshot.clone()))?;
-
-    info!(
-        "Planned {} blocks across {} active index(es) in {} ms (listed {} prefix(es))",
-        planned_blocks,
-        active_indexes.len(),
-        start.elapsed().as_millis(),
-        presence.listed_prefix_count(),
-    );
-
     Ok(Some(PlannedTableIndexRefresh {
         snapshot,
-        indexes: active_indexes,
+        indexes,
         parts: Partitions::create(PartitionsShuffleKind::Mod, part_infos),
         table_meta_timestamps,
     }))
-}
-
-fn inverted_index_file_to_verify<'a>(
-    block: &'a BlockMeta,
-    index: &TableIndex,
-) -> Option<&'a BlockIndexMeta> {
-    block.inverted_index_meta(&index.name).filter(|meta| {
-        !meta.location.0.is_empty()
-            && meta.index_version == index.version
-            && meta.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
-    })
-}
-
-fn vector_index_file_to_verify<'a>(
-    block: &'a BlockMeta,
-    index: &TableIndex,
-) -> Option<&'a BlockIndexMeta> {
-    block
-        .vector_index_meta(&index.name)
-        .filter(|meta| meta.index_version == index.version)
 }
 
 fn needs_ngram_refresh(
@@ -461,8 +375,6 @@ fn needs_spatial_refresh(
     spatial: Option<&SpatialIndexMeta>,
 ) -> bool {
     let stats = block.spatial_stats.as_ref();
-    // Match the existing refresh contract: require persisted statistics and a current file
-    // containing every indexed column. A false validity flag does not prove completion.
     let Some(meta) = spatial else {
         return true;
     };
@@ -480,12 +392,11 @@ pub(crate) async fn load_existing_bloom_meta(
 ) -> Result<Option<Arc<BloomIndexMeta>>> {
     let path =
         TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(&block.location.0);
-    // Match the original Ngram check: stat failures are treated as absent.
     let Ok(stat) = operator.stat(&path).await else {
         return Ok(None);
     };
-    let size = stat.content_length();
-    let meta = load_index_meta(operator.clone(), &path, size, None, policy).await?;
+    let meta =
+        load_index_meta(operator.clone(), &path, stat.content_length(), None, policy).await?;
     Ok(Some(meta))
 }
 
@@ -502,159 +413,125 @@ pub(crate) async fn load_existing_spatial_meta(
     }
 }
 
-/// Checks whether inverted/vector index objects exist with their recorded sizes.
-///
-/// For small batches, issues concurrent `stat` calls. Once a v2 index directory prefix
-/// exceeds [`PREFIX_LIST_THRESHOLD`] checks, switches that prefix to a single paginated
-/// `LIST` with `Metakey::ContentLength` (1,000 objects per S3 request) and answers all
-/// subsequent checks under that prefix from memory.
-struct IndexFilePresenceChecker {
+/// Verifies inverted/vector index objects exist with expected sizes, promoting hot v2
+/// directory prefixes from per-object `stat` to a single paginated `LIST`.
+struct IndexPresence {
     operator: Operator,
     ctx: Option<Arc<dyn TableContext>>,
-    prefix_stat_counts: HashMap<String, usize>,
-    /// Maps directory prefix -> `{ object_path -> Some(content_length) }` when `list`
-    /// populates sizes natively, or `None` when `list` returned `0` and requires `stat`.
-    listed_prefixes: HashMap<String, HashMap<String, Option<u64>>>,
-    list_threshold: usize,
+    /// Cached `prefix -> { path -> size }` (`0` means LIST omitted size and falls back to `stat`).
+    listed: HashMap<String, HashMap<String, u64>>,
+    seen: HashMap<String, usize>,
+    threshold: usize,
 }
 
-impl IndexFilePresenceChecker {
+impl IndexPresence {
     fn new(operator: Operator, ctx: Option<Arc<dyn TableContext>>) -> Self {
-        Self::with_threshold(operator, ctx, PREFIX_LIST_THRESHOLD)
-    }
-
-    fn with_threshold(
-        operator: Operator,
-        ctx: Option<Arc<dyn TableContext>>,
-        list_threshold: usize,
-    ) -> Self {
         Self {
             operator,
             ctx,
-            prefix_stat_counts: HashMap::new(),
-            listed_prefixes: HashMap::new(),
-            list_threshold,
+            listed: HashMap::new(),
+            seen: HashMap::new(),
+            threshold: PREFIX_LIST_THRESHOLD,
         }
     }
 
-    fn listed_prefix_count(&self) -> usize {
-        self.listed_prefixes.len()
-    }
-
-    async fn check_batch(
+    async fn find_missing(
         &mut self,
-        checks: Vec<(String, u64)>,
+        checks: &[(usize, u16, String, u64)],
         concurrency: usize,
-        allow_eager_list: bool,
-    ) -> Result<Vec<bool>> {
-        // Local `fs` `readdir` leaves `content_length == 0` and serves `stat` locally in
-        // microseconds; object stores (S3/GCS/OSS/Azblob) and Memory return sizes in `LIST`.
-        let allow_prefix_list = self.operator.info().scheme() != "fs";
-        if allow_prefix_list {
-            // Count how many uncached checks fall into each v2 index directory prefix.
-            let mut pending_by_prefix: HashMap<String, usize> = HashMap::new();
-            for (path, _) in &checks {
+        eager: bool,
+    ) -> Result<Vec<(usize, u16)>> {
+        // Local `fs` `readdir` leaves `content_length == 0` and serves `stat` locally.
+        if self.operator.info().scheme() != "fs" {
+            let mut pending: HashMap<&str, usize> = HashMap::new();
+            for (_, _, path, _) in checks {
                 if let Some(prefix) = index_v2_prefix(path)
-                    && !self.listed_prefixes.contains_key(prefix)
+                    && !self.listed.contains_key(prefix)
                 {
-                    *pending_by_prefix.entry(prefix.to_string()).or_insert(0) += 1;
+                    *pending.entry(prefix).or_insert(0) += 1;
                 }
             }
-
-            // Promote hot prefixes to a single LIST pass.
-            let mut prefixes_to_list = Vec::new();
-            for (prefix, pending) in pending_by_prefix {
-                let prior = self.prefix_stat_counts.get(&prefix).copied().unwrap_or(0);
-                let should_list = if allow_eager_list {
-                    prior + pending >= self.list_threshold
-                } else {
-                    prior >= self.list_threshold
-                };
-                if should_list {
-                    prefixes_to_list.push(prefix);
-                }
-            }
-            prefixes_to_list.sort_unstable();
-            for prefix in prefixes_to_list {
-                let listed = list_prefix_sizes(&self.operator, &prefix, self.ctx.as_ref()).await?;
-                self.listed_prefixes.insert(prefix, listed);
+            let mut to_list: Vec<String> = pending
+                .into_iter()
+                .filter(|(prefix, count)| {
+                    let prior = self.seen.get(*prefix).copied().unwrap_or(0);
+                    prior + usize::from(eager) * count >= self.threshold
+                })
+                .map(|(prefix, _)| prefix.to_string())
+                .collect();
+            to_list.sort_unstable();
+            for prefix in to_list {
+                let entries = list_prefix_sizes(&self.operator, &prefix, self.ctx.as_ref()).await?;
+                self.listed.insert(prefix, entries);
             }
         }
 
-        // Resolve cached checks in memory and collect the remainder for concurrent `stat`.
-        let mut results = vec![false; checks.len()];
-        let mut stat_jobs: Vec<(usize, String, u64)> = Vec::new();
-        for (idx, (path, expected_size)) in checks.into_iter().enumerate() {
-            if let Some(prefix) = index_v2_prefix(&path)
-                && let Some(entries) = self.listed_prefixes.get(prefix)
-            {
-                let key = path.trim_start_matches('/');
-                match entries.get(key) {
-                    None => {
-                        results[idx] = false;
-                        continue;
+        let mut missing = Vec::new();
+        let mut stat_jobs = Vec::new();
+        for (slot, spec_idx, path, expected_size) in checks {
+            if let Some(prefix) = index_v2_prefix(path) {
+                if let Some(entries) = self.listed.get(prefix) {
+                    match entries.get(path.trim_start_matches('/')).copied() {
+                        None => {
+                            missing.push((*slot, *spec_idx));
+                            continue;
+                        }
+                        Some(size) if size > 0 => {
+                            if size != *expected_size {
+                                missing.push((*slot, *spec_idx));
+                            }
+                            continue;
+                        }
+                        Some(_) => {}
                     }
-                    Some(Some(size)) => {
-                        results[idx] = *size == expected_size;
-                        continue;
-                    }
-                    // Backend `list` did not populate size (or file is empty): verify with `stat`.
-                    Some(None) => {}
+                } else {
+                    *self.seen.entry(prefix.to_string()).or_insert(0) += 1;
                 }
             }
-            if let Some(prefix) = index_v2_prefix(&path) {
-                *self
-                    .prefix_stat_counts
-                    .entry(prefix.to_string())
-                    .or_insert(0) += 1;
-            }
-            stat_jobs.push((idx, path, expected_size));
+            stat_jobs.push((*slot, *spec_idx, path.clone(), *expected_size));
         }
 
         if !stat_jobs.is_empty() {
             let operator = self.operator.clone();
-            let stat_results = iter(stat_jobs)
-                .map(|(idx, path, expected_size)| {
+            let results = iter(stat_jobs)
+                .map(|(slot, spec_idx, path, expected_size)| {
                     let operator = operator.clone();
                     async move {
                         let present = index_file_present(&operator, &path, expected_size).await?;
-                        Ok::<_, ErrorCode>((idx, present))
+                        Ok::<_, ErrorCode>((slot, spec_idx, present))
                     }
                 })
                 .buffered(concurrency)
                 .try_collect::<Vec<_>>()
                 .await?;
-            for (idx, present) in stat_results {
-                results[idx] = present;
+            for (slot, spec_idx, present) in results {
+                if !present {
+                    missing.push((slot, spec_idx));
+                }
             }
         }
-
-        Ok(results)
+        Ok(missing)
     }
 }
 
-/// Extracts the v2 index version directory prefix (up to and including the trailing `/`)
-/// for paths under `_i_i_v2/` or `_i_v_v2/`. Non-standard paths return `None` and stay on `stat`.
 fn index_v2_prefix(path: &str) -> Option<&str> {
-    let slash = path.rfind('/')?;
-    let prefix = &path[..=slash];
-    let has_marker = |marker: &str| prefix.split('/').any(|segment| segment == marker);
-    let is_v2_index_dir = has_marker(FUSE_TBL_INVERTED_INDEX_PREFIX_V2)
-        || has_marker(FUSE_TBL_VECTOR_INDEX_PREFIX_V2);
-    is_v2_index_dir.then_some(prefix)
+    let prefix = &path[..=path.rfind('/')?];
+    prefix
+        .split('/')
+        .any(|s| s == FUSE_TBL_INVERTED_INDEX_PREFIX_V2 || s == FUSE_TBL_VECTOR_INDEX_PREFIX_V2)
+        .then_some(prefix)
 }
 
 async fn list_prefix_sizes(
     operator: &Operator,
     prefix: &str,
     ctx: Option<&Arc<dyn TableContext>>,
-) -> Result<HashMap<String, Option<u64>>> {
+) -> Result<HashMap<String, u64>> {
     let mut lister = match operator.lister_with(prefix).await {
         Ok(lister) => lister,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(error.into()),
     };
-
     let mut sizes = HashMap::new();
     let mut seen = 0usize;
     while let Some(entry) = lister.try_next().await? {
@@ -662,52 +539,24 @@ async fn list_prefix_sizes(
         if seen.is_multiple_of(1000)
             && let Some(ctx) = ctx
         {
-            check_aborted(ctx)?;
+            ctx.check_aborting()
+                .map_err(|e| e.with_context("planning table index refresh"))?;
         }
-        if entry.metadata().is_dir() {
-            continue;
+        if !entry.metadata().is_dir() {
+            sizes.insert(
+                entry.path().trim_start_matches('/').to_string(),
+                entry.metadata().content_length(),
+            );
         }
-        let key = entry.path().trim_start_matches('/').to_string();
-        let len = entry.metadata().content_length();
-        sizes.insert(key, (len > 0).then_some(len));
     }
     Ok(sizes)
 }
 
-/// Whether an inverted or vector index object exists with the recorded byte length.
 async fn index_file_present(operator: &Operator, path: &str, expected_size: u64) -> Result<bool> {
     match operator.stat(path).await {
         Ok(stat) => Ok(stat.content_length() == expected_size),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
-    }
-}
-
-fn check_aborted(ctx: &Arc<dyn TableContext>) -> Result<()> {
-    ctx.check_aborting()
-        .map_err(|error| error.with_context("planning table index refresh"))
-}
-
-async fn race_abort<T>(
-    ctx: &Arc<dyn TableContext>,
-    fut: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    let abort_notify = ctx.get_abort_notify();
-    if ctx.check_aborting().is_err() || abort_notify.has_notified() {
-        return Err(abort_error(ctx));
-    }
-    let notified = pin!(abort_notify.notified());
-    let fut = pin!(fut);
-    match futures::future::select(fut, notified).await {
-        Either::Left((res, _)) => res,
-        Either::Right((_, _)) => Err(abort_error(ctx)),
-    }
-}
-
-fn abort_error(ctx: &Arc<dyn TableContext>) -> ErrorCode {
-    match ctx.check_aborting() {
-        Err(cause) => cause.with_context("planning table index refresh"),
-        Ok(()) => ErrorCode::aborting(),
     }
 }
 
@@ -719,72 +568,71 @@ mod tests {
     use opendal::Operator;
     use opendal::services::Memory;
 
-    use super::IndexFilePresenceChecker;
-    use super::index_file_present;
-    use super::index_v2_prefix;
+    use super::*;
     use crate::io::TableMetaLocationGenerator;
-
-    #[tokio::test]
-    async fn test_index_file_present() -> Result<()> {
-        let operator = Operator::new(Memory::default())?.finish();
-        assert!(!index_file_present(&operator, "bundle", 3).await?);
-        operator.write("bundle", vec![1, 2, 3]).await?;
-        assert!(index_file_present(&operator, "bundle", 3).await?);
-        assert!(!index_file_present(&operator, "bundle", 4).await?);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn test_presence_checker_switches_to_prefix_list_and_handles_clones() -> Result<()> {
         let operator = Operator::new(Memory::default())?.finish();
-        let timestamps = TableMetaTimestamps::new(None, Duration::zero());
-        let owner_gen = TableMetaLocationGenerator::new("1/42".to_string());
-        let clone_src_gen = TableMetaLocationGenerator::new("1/7".to_string());
+        let ts = TableMetaTimestamps::new(None, Duration::zero());
+        let owner = TableMetaLocationGenerator::new("1/42".to_string());
+        let clone_src = TableMetaLocationGenerator::new("1/7".to_string());
 
-        // Table 42 inverted index prefix + cloned source table 7 prefix.
-        let p1_a = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
-        let p1_b = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
-        let p1_c = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
-        let p1_missing = owner_gen.gen_inverted_index_v2_location("v1", timestamps);
-        let p2_a = clone_src_gen.gen_inverted_index_v2_location("v1", timestamps);
+        let (p1_a, p1_b, p1_c, p1_missing) = (
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+            owner.gen_inverted_index_v2_location("v1", ts),
+        );
+        let p2_a = clone_src.gen_inverted_index_v2_location("v1", ts);
         operator.write(&p1_a, vec![1, 2, 3]).await?;
         operator.write(&p1_b, vec![1, 2, 3, 4]).await?;
         operator.write(&p1_c, vec![9]).await?;
         operator.write(&p2_a, vec![7, 8]).await?;
 
-        let mut checker = IndexFilePresenceChecker::with_threshold(operator.clone(), None, 3);
-        // Small batch with allow_eager_list=false stays on `stat`.
-        let r1 = checker
-            .check_batch(vec![(p1_a.clone(), 3), (p1_b.clone(), 99)], 4, false)
+        let mut presence = IndexPresence::new(operator.clone(), None);
+        presence.threshold = 3;
+        // Small non-eager batch stays on `stat`; wrong expected size marks slot 1 missing.
+        let m1 = presence
+            .find_missing(
+                &[(0, 0, p1_a.clone(), 3), (1, 0, p1_b.clone(), 99)],
+                4,
+                false,
+            )
             .await?;
-        assert_eq!(r1, vec![true, false]);
-        assert_eq!(checker.listed_prefix_count(), 0);
+        assert_eq!(m1, vec![(1, 0)]);
+        assert_eq!(presence.listed.len(), 0);
 
-        // Next batch pushes prefix 1 past threshold (2 prior + 3 pending >= 3) with eager LIST.
-        let r2 = checker
-            .check_batch(
-                vec![(p1_a, 3), (p1_b, 4), (p1_c, 1), (p1_missing, 1), (p2_a, 2)],
+        // Next batch promotes table 42's prefix to LIST while leaving clone source (1 check) on stat.
+        let m2 = presence
+            .find_missing(
+                &[
+                    (0, 0, p1_a, 3),
+                    (1, 0, p1_b, 4),
+                    (2, 0, p1_c, 1),
+                    (3, 0, p1_missing, 1),
+                    (4, 0, p2_a, 2),
+                ],
                 4,
                 true,
             )
             .await?;
-        assert_eq!(r2, vec![true, true, true, false, true]);
-        // Only table 42's prefix promoted to LIST; table 7 had only 1 object so stayed on stat.
-        assert_eq!(checker.listed_prefix_count(), 1);
+        assert_eq!(m2, vec![(3, 0)]);
+        assert_eq!(presence.listed.len(), 1);
         Ok(())
     }
 
     #[test]
     fn test_index_v2_prefix_extracts_version_directories() {
-        let timestamps = TableMetaTimestamps::new(None, Duration::zero());
+        let ts = TableMetaTimestamps::new(None, Duration::zero());
         let loc_gen = TableMetaLocationGenerator::new("1/42".to_string());
-        let inv_path = loc_gen.gen_inverted_index_v2_location("v1", timestamps);
-        let (vec_path, _) = loc_gen.gen_vector_index_v2_location("v2", timestamps);
-        let ((blk_path, _), _) = loc_gen.gen_block_location(timestamps);
+        let inv = loc_gen.gen_inverted_index_v2_location("v1", ts);
+        let (vec, _) = loc_gen.gen_vector_index_v2_location("v2", ts);
+        let ((blk, _), _) = loc_gen.gen_block_location(ts);
 
-        assert_eq!(index_v2_prefix(&inv_path), Some("1/42/_i_i_v2/v1/"));
-        assert_eq!(index_v2_prefix(&vec_path), Some("1/42/_i_v_v2/v2/"));
+        assert_eq!(index_v2_prefix(&inv), Some("1/42/_i_i_v2/v1/"));
+        assert_eq!(index_v2_prefix(&vec), Some("1/42/_i_v_v2/v2/"));
         assert_eq!(index_v2_prefix("bundle"), None);
-        assert_eq!(index_v2_prefix(&blk_path), None);
+        assert_eq!(index_v2_prefix(&blk), None);
     }
 }

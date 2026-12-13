@@ -543,7 +543,6 @@ impl PhysicalPlanBuilder {
                 meta: PhysicalPlanMeta::new("CommitSink"),
                 table_meta_timestamps: mutation_build_info.table_meta_timestamps,
                 expected_ttl: mutation.expected_ttl.clone(),
-                expected_indexes: vec![],
             });
             plan.adjust_plan_id(&mut 0);
             return Ok(plan);
@@ -646,7 +645,6 @@ impl PhysicalPlanBuilder {
                 recluster_info: None,
                 table_meta_timestamps: mutation_build_info.table_meta_timestamps,
                 expected_ttl: mutation.expected_ttl.clone(),
-                expected_indexes: vec![],
             });
 
             plan.adjust_plan_id(&mut 0);
@@ -935,7 +933,6 @@ impl PhysicalPlanBuilder {
             meta: PhysicalPlanMeta::new("CommitSink"),
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
             expected_ttl: mutation.expected_ttl.clone(),
-            expected_indexes: vec![],
         });
 
         physical_plan.adjust_plan_id(&mut 0);

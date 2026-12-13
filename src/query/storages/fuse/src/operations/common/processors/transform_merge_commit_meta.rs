@@ -110,9 +110,9 @@ impl TransformMergeCommitMeta {
                 ConflictResolveContext::RefreshSegments(mut l),
                 ConflictResolveContext::RefreshSegments(r),
             ) => {
-                for (pos, change) in r.replaced_segments {
+                for (pos, change) in r {
                     assert!(
-                        l.replaced_segments.insert(pos, change).is_none(),
+                        l.insert(pos, change).is_none(),
                         "overlapping refresh segment index {pos}"
                     );
                 }

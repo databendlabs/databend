@@ -304,7 +304,6 @@ impl PhysicalPlanBuilder {
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CommitSink"),
             expected_ttl: None,
-            expected_indexes: vec![],
         });
 
         root.adjust_plan_id(&mut 0);

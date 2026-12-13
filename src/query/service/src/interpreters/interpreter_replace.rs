@@ -379,7 +379,6 @@ impl ReplaceInterpreter {
             recluster_info: None,
             meta: PhysicalPlanMeta::new("CommitSink"),
             expected_ttl: None,
-            expected_indexes: vec![],
         });
 
         root.adjust_plan_id(&mut 0);
