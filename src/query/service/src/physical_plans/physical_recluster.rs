@@ -25,7 +25,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
-use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
@@ -37,6 +36,7 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
@@ -100,7 +100,7 @@ pub struct Recluster {
     pub table_meta_timestamps: TableMetaTimestamps,
     /// The TTL predicate of the tasks marked `ttl_filter`.
     #[serde(default)]
-    pub ttl: Option<Filters>,
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -307,12 +307,8 @@ impl Recluster {
             .ttl
             .as_ref()
             .filter(|_| task.ttl_filter)
-            .map(|filters| {
-                TransformTtlFilter::try_create(
-                    builder.ctx.get_function_context()?,
-                    filters,
-                    &schema,
-                )
+            .map(|ttl| {
+                TransformTtlFilter::try_create(builder.ctx.get_function_context()?, ttl, &schema)
             })
             .transpose()?;
         let add_ttl_filter = |pipeline: &mut Pipeline| {
@@ -442,7 +438,6 @@ impl Recluster {
                 index_merge.is_some(),
                 max_threads,
             )?;
-            // The merged rows stay ordered without the removed ones.
             add_ttl_filter(&mut builder.main_pipeline);
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
@@ -850,7 +845,6 @@ fn recluster_sorted_outputs(
 #[cfg(test)]
 mod tests {
     use databend_common_catalog::plan::ReclusterInfoSideCar;
-    use databend_common_expression::RemoteExpr;
     use databend_common_expression::Scalar;
     use databend_common_expression::ScalarRef;
     use databend_common_sql::executor::physical_plans::FragmentKind;
@@ -975,7 +969,8 @@ mod tests {
             let column_nodes = ColumnNodes::new_from_schema(&schema.as_ref().into(), Some(&schema));
             let tasks = blocks
                 .chunks(blocks_per_task)
-                .map(|blocks| {
+                .enumerate()
+                .map(|(idx, blocks)| {
                     let metas = blocks
                         .iter()
                         .map(|block| (None, block.clone()))
@@ -993,25 +988,17 @@ mod tests {
                         kind: ReclusterTaskKind::MergeBlocks,
                         overlap_depth: blocks.len(),
                         virtual_column_layout: None,
-                        ttl_filter: false,
+                        ttl_filter: idx % 2 == 0,
                         inverted_index_sources: vec![],
                     }
                 })
                 .collect::<Vec<_>>();
             let task_count = tasks.len();
             let table_meta_timestamps = TestFixture::default_table_meta_timestamps();
-            // Workers need the TTL predicate for the tasks that remove expired rows.
-            let ttl = Filters {
-                filter: RemoteExpr::Constant {
-                    span: None,
-                    scalar: Scalar::Boolean(false),
-                    data_type: DataType::Boolean,
-                },
-                inverted_filter: RemoteExpr::Constant {
-                    span: None,
-                    scalar: Scalar::Boolean(true),
-                    data_type: DataType::Boolean,
-                },
+            let ttl = RemoteExpr::Constant {
+                span: None,
+                scalar: Scalar::Boolean(false),
+                data_type: DataType::Boolean,
             };
             let source = Recluster {
                 meta: PhysicalPlanMeta::new("Recluster"),
@@ -1110,6 +1097,7 @@ mod tests {
             assert_eq!(worker.task_batches, Some(vec![(0..task_count).collect()]));
             assert_eq!(worker.ttl, source.ttl);
             for (task, original) in worker.tasks.iter().zip(source.tasks.iter().rev()) {
+                assert_eq!(task.ttl_filter, original.ttl_filter);
                 assert_eq!(
                     FuseBlockPartInfo::from_part(&task.parts.partitions[0])?.location,
                     FuseBlockPartInfo::from_part(&original.parts.partitions[0])?.location,

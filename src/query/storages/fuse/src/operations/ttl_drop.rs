@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use databend_common_catalog::plan::Filters;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
@@ -32,75 +31,72 @@ use databend_common_pipeline_transforms::processors::Transform;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangePruner;
+use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 
-/// What COMPACT and RECLUSTER delete by the table TTL, decided from statistics: the
-/// segments and blocks proven expired, and which of the blocks RECLUSTER rewrites anyway
-/// may hold expired rows. Unexpired, NULL and unknown TTL values are kept.
-#[derive(Clone)]
+use crate::statistics::ColumnDefaults;
+
+/// The predicate selects expired rows, so only `KeepAll` permits deletion without a read.
 pub struct TtlDrop {
-    /// Built on NOT(predicate): a range that cannot keep a row has expired.
-    expired: RangeIndex,
-    /// Built on the predicate: a range it may select may hold expired rows.
-    has_expired: RangeIndex,
+    index: RangeIndex,
 }
 
 impl TtlDrop {
     pub fn try_create(
         func_ctx: FunctionContext,
-        filters: &Filters,
+        predicate: &RemoteExpr<String>,
         schema: TableSchemaRef,
     ) -> Result<Self> {
-        let index = |expr: &RemoteExpr<String>| {
-            RangeIndex::try_create(
-                func_ctx.clone(),
-                &expr.as_expr(&BUILTIN_FUNCTIONS),
-                schema.clone(),
-                StatisticsOfColumns::default(),
-            )
-        };
-        Ok(Self {
-            expired: index(&filters.inverted_filter)?,
-            has_expired: index(&filters.filter)?,
-        })
+        let index = RangeIndex::try_create(
+            func_ctx,
+            &predicate.as_expr(&BUILTIN_FUNCTIONS),
+            schema,
+            StatisticsOfColumns::default(),
+        )?;
+        Ok(Self { index })
     }
 
-    /// Whether every row of `segment` expired. Its blocks must prove it too: a summary
-    /// written before #21267 can leave out blocks (#21305).
-    pub fn segment_expired(&self, segment: &CompactSegmentInfo) -> Result<bool> {
-        if self
-            .expired
-            .should_keep(&Self::summary_input(&segment.summary), None)
-        {
-            return Ok(false);
-        }
-        Ok(segment
-            .block_metas()?
-            .iter()
-            .all(|block| self.block_expired(block)))
-    }
-
-    pub fn block_expired(&self, block: &BlockMeta) -> bool {
-        !self
-            .expired
-            .should_keep(&RangeIndexInput::from_block_meta(block, None, None), None)
-    }
-
-    /// Whether rewriting `block` may remove expired rows.
-    pub fn block_has_expired_rows(&self, block: &BlockMeta) -> bool {
-        self.has_expired
-            .should_keep(&RangeIndexInput::from_block_meta(block, None, None), None)
-    }
-
-    fn summary_input(summary: &Statistics) -> RangeIndexInput<'_> {
-        RangeIndexInput::new(
+    pub(super) fn segment_expiry_candidate(&self, summary: &Statistics) -> bool {
+        let input = RangeIndexInput::new(
             &summary.col_stats,
             summary.row_count,
             summary.spatial_stats.as_ref(),
-        )
+        );
+        self.index.evaluate(&input, None) == RangeResult::KeepAll
+    }
+
+    // Summaries written before #21267 may omit blocks (#21305). Verify each block
+    // before using its defaults to complete the statistics of the removed segment.
+    pub(super) fn verify_expired_segment(
+        &self,
+        segment: &CompactSegmentInfo,
+        defaults: &ColumnDefaults,
+    ) -> Result<Option<Statistics>> {
+        let blocks = segment.block_metas()?;
+        if !blocks.iter().all(|block| self.block_expired(block)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            defaults
+                .segment_summary(&segment.summary, &blocks)
+                .into_owned(),
+        ))
+    }
+
+    fn evaluate_block(&self, block: &BlockMeta) -> RangeResult {
+        self.index
+            .evaluate(&RangeIndexInput::from_block_meta(block, None, None), None)
+    }
+
+    pub(super) fn block_expired(&self, block: &BlockMeta) -> bool {
+        self.evaluate_block(block) == RangeResult::KeepAll
+    }
+
+    pub(super) fn block_may_have_expired_rows(&self, block: &BlockMeta) -> bool {
+        self.evaluate_block(block) != RangeResult::Drop
     }
 }
 
@@ -109,7 +105,6 @@ impl TtlDrop {
 #[derive(Clone)]
 pub struct TransformTtlFilter {
     func_ctx: FunctionContext,
-    /// The TTL predicate over the columns of the rewritten blocks.
     expired: Expr,
     deleted_rows: Arc<AtomicU64>,
 }
@@ -118,11 +113,10 @@ impl TransformTtlFilter {
     /// `schema` describes the blocks to filter; columns after its fields are ignored.
     pub fn try_create(
         func_ctx: FunctionContext,
-        filters: &Filters,
+        predicate: &RemoteExpr<String>,
         schema: &TableSchema,
     ) -> Result<Self> {
-        let expired = filters
-            .filter
+        let expired = predicate
             .as_expr(&BUILTIN_FUNCTIONS)
             .project_column_ref(|name| schema.index_of(name))?;
         Ok(Self {
@@ -137,8 +131,6 @@ impl TransformTtlFilter {
         self.deleted_rows.clone()
     }
 
-    /// `block` without the rows the predicate selects, so a NULL TTL value is kept. The
-    /// rows removed are counted.
     pub fn filter(&self, block: DataBlock) -> Result<DataBlock> {
         if block.is_empty() {
             return Ok(block);

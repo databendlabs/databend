@@ -14,8 +14,6 @@
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ScalarRef;
-use databend_common_expression::types::number::NumberScalar;
 use databend_common_sql::Planner;
 use databend_common_storages_fuse::FuseTable;
 use databend_query::interpreters::InterpreterFactory;
@@ -222,33 +220,6 @@ async fn test_alter_ttl_does_not_create_snapshot() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_ttl_rejects_non_column_definitions() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-
-    let err = Planner::new(ctx.clone())
-        .plan_sql(
-            "CREATE TABLE default.ttl_lambda (times ARRAY(TIMESTAMP)) \
-             TTL array_max(array_transform(times, v -> v + INTERVAL 1 DAY))",
-        )
-        .await
-        .expect_err("TTL lambda must be rejected");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    assert!(err.message().contains("TTL must be a time column"), "{err}");
-
-    // JSON extraction and function calls are not restricted TTL definitions.
-    let err = Planner::new(ctx)
-        .plan_sql(
-            "CREATE TABLE default.ttl_json_arrow (payload VARIANT) \
-             TTL try_to_timestamp(payload -> 'expires_at')",
-        )
-        .await
-        .expect_err("TTL must use a time column");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_table_keys_preserve_json_keys() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     // Stored keys preserve JSON path keys through normalization and display.
@@ -395,55 +366,4 @@ async fn test_ttl_schema_compatibility() -> Result<()> {
         plan.ttl.as_deref().expect("CREATE TTL"),
     )?;
     Ok(())
-}
-
-/// Each statement that deletes rows by the TTL adds them to `fuse_ttl_deleted_rows`, under
-/// its `operation`. Checked here rather than in the logic tests: the files of a logic test
-/// run share a server, and some truncate `system.metrics`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_ttl_deleted_rows_metric() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture
-        .default_session()
-        .get_settings()
-        .set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
-    fixture
-        .execute_command(
-            "CREATE TABLE default.ttl_metric (id INT, expires TIMESTAMP) CLUSTER BY (id) TTL expires",
-        )
-        .await?;
-    for (statement, operation) in [
-        ("OPTIMIZE TABLE default.ttl_metric COMPACT", "compact"),
-        ("ALTER TABLE default.ttl_metric RECLUSTER", "recluster"),
-        (
-            "ALTER TABLE default.ttl_metric MATERIALIZE TTL",
-            "materialize_ttl",
-        ),
-    ] {
-        // An expired row in a segment of its own: every statement deletes it.
-        fixture
-            .execute_command("INSERT INTO default.ttl_metric VALUES (1, '2000-01-01 00:00:00')")
-            .await?;
-        let before = ttl_deleted_rows(&fixture, operation).await?;
-        fixture.execute_command(statement).await?;
-        let after = ttl_deleted_rows(&fixture, operation).await?;
-        assert!(after > before, "{statement}: {before} -> {after}");
-    }
-    Ok(())
-}
-
-async fn ttl_deleted_rows(fixture: &TestFixture, operation: &str) -> Result<u64> {
-    let blocks = fixture
-        .execute_query(&format!(
-            "SELECT sum(value::UINT64) FROM system.metrics \
-             WHERE metric = 'fuse_ttl_deleted_rows_total' \
-             AND labels LIKE '%\"operation\":\"{operation}\"%'"
-        ))
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(match blocks[0].get_by_offset(0).index(0) {
-        Some(ScalarRef::Number(NumberScalar::UInt64(rows))) => rows,
-        _ => 0,
-    })
 }

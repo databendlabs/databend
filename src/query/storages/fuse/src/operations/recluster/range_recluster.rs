@@ -1668,7 +1668,7 @@ impl FuseTable {
                 expired_segments,
                 &mut removed_idxs,
                 &mut removed_summary,
-            )?;
+            );
             let remained_blocks = mutator.gather_retained_blocks(retained).await?;
             carry.pending.clear();
             (carry.scan_cursor, carry.range_exhausted_cursor) = (scan_start, None);

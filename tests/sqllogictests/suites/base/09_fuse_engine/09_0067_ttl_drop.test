@@ -1,5 +1,4 @@
-# COMPACT and RECLUSTER drop what the table TTL proves expired and filter the blocks
-# they rewrite anyway. NULL TTL values never expire.
+# Maintenance drops expired data and keeps NULL TTL values.
 
 statement ok
 create or replace database db_09_0067
@@ -13,8 +12,7 @@ set enable_compact_after_write = 0
 statement ok
 set max_threads = 1
 
-# With maintenance TTL off, COMPACT and RECLUSTER still merge small blocks,
-# keeping both fully expired and mixed inputs. MATERIALIZE TTL remains explicit.
+# Disabling TTL cleanup still allows merges and explicit MATERIALIZE TTL.
 statement error 2803
 SET enable_maintenance_ttl = 2
 
@@ -60,9 +58,7 @@ SELECT id FROM t_switch
 statement ok
 UNSET enable_maintenance_ttl
 
-# COMPACT drops an expired segment and filters the blocks it merges; NULL rows stay.
-# With change tracking, the rows it drops are deletes in the changes of the table, and
-# the rows it moves are no change.
+# CHANGES reports segment and row deletions, not rows moved by COMPACT.
 statement ok
 CREATE TABLE t_compact (id INT, expires TIMESTAMP) TTL expires CHANGE_TRACKING = true
 
@@ -117,9 +113,7 @@ SELECT count(*) FROM t_settled
 ----
 4
 
-# The expired block of a compacted group is dropped. With two expired segments, that
-# makes three parts, as many as nodes times max_threads on a cluster of three nodes:
-# the nodes build the compact tasks.
+# One group plus two expired segments triggers lazy planning on three nodes (max_threads = 1).
 statement ok
 CREATE TABLE t_compact_group (id INT, expires TIMESTAMP) TTL expires
 
@@ -155,12 +149,31 @@ SELECT count(*), sum(row_count) FROM fuse_block('db_09_0067', 't_compact_group')
 ----
 1 2
 
-# The only block of a table is dropped when its DATE statistics prove it expired.
+# LIMIT applies to expired segments too. The final single block is still eligible.
 statement ok
 CREATE TABLE t_single (id INT, expires DATE) TTL expires
 
 statement ok
 INSERT INTO t_single VALUES (1, '2000-01-01')
+
+statement ok
+OPTIMIZE TABLE t_single COMPACT LIMIT 0
+
+query II
+SELECT (SELECT count(*) FROM t_single), (SELECT count(*) FROM fuse_snapshot('db_09_0067', 't_single'))
+----
+1 1
+
+statement ok
+INSERT INTO t_single VALUES (2, '2000-01-01')
+
+statement ok
+OPTIMIZE TABLE t_single COMPACT LIMIT 1
+
+query I
+SELECT count(*) FROM t_single
+----
+1
 
 statement ok
 OPTIMIZE TABLE t_single COMPACT
@@ -170,8 +183,7 @@ SELECT count(*) FROM t_single
 ----
 0
 
-# Statistics do not prove that an added column's default expired: the task merging
-# the blocks removes every row and writes nothing.
+# An expired ADD COLUMN default filters both blocks to empty at read time.
 statement ok
 CREATE TABLE t_default (id INT)
 
@@ -195,20 +207,17 @@ SELECT count(*) FROM t_default
 ----
 0
 
-# The summary of a segment written before ADD COLUMN has no statistics of the column.
-# COMPACT and RECLUSTER complete it with the default when they drop the segment, so
-# the table keeps the statistics of the column.
+# Dropping a pre-ADD COLUMN segment must preserve statistics for the added column.
 statement ok
 CREATE TABLE t_added_compact (id INT, expires TIMESTAMP) TTL expires
 
 statement ok
 CREATE TABLE t_added_recluster (id INT, expires TIMESTAMP) CLUSTER BY (id) TTL expires
 
-statement ok
-INSERT INTO t_added_compact VALUES (1, '2000-01-01 00:00:00')
-
-statement ok
-INSERT INTO t_added_recluster VALUES (1, '2000-01-01 00:00:00')
+query II
+INSERT ALL INTO t_added_compact INTO t_added_recluster SELECT 1, '2000-01-01'::TIMESTAMP
+----
+1 1
 
 statement ok
 ALTER TABLE t_added_compact ADD COLUMN y INT DEFAULT 1
@@ -216,11 +225,10 @@ ALTER TABLE t_added_compact ADD COLUMN y INT DEFAULT 1
 statement ok
 ALTER TABLE t_added_recluster ADD COLUMN y INT DEFAULT 1
 
-statement ok
-INSERT INTO t_added_compact VALUES (2, '2099-01-01 00:00:00', 5)
-
-statement ok
-INSERT INTO t_added_recluster VALUES (2, '2099-01-01 00:00:00', 5)
+query II
+INSERT ALL INTO t_added_compact INTO t_added_recluster SELECT 2, '2099-01-01'::TIMESTAMP, 5
+----
+1 1
 
 statement ok
 OPTIMIZE TABLE t_added_compact COMPACT
@@ -229,9 +237,9 @@ statement ok
 ALTER TABLE t_added_recluster RECLUSTER
 
 query II
-SELECT (SELECT count(*) FROM t_added_compact), (SELECT count(*) FROM t_added_recluster)
+SELECT (SELECT id FROM t_added_compact), (SELECT id FROM t_added_recluster)
 ----
-1 1
+2 2
 
 query T
 SELECT column_name FROM fuse_statistic('db_09_0067', 't_added_compact') ORDER BY column_name
@@ -247,8 +255,7 @@ expires
 id
 y
 
-# Statistics do not prove that a TIMESTAMP_TZ value expired either: the blocks COMPACT
-# and RECLUSTER rewrite lose their expired rows by the filter.
+# TIMESTAMP_TZ requires row filtering rather than metadata-only deletion.
 statement ok
 CREATE TABLE t_tz_compact (id INT, expires TIMESTAMP_TZ) TTL expires
 
@@ -267,7 +274,7 @@ SELECT id FROM t_tz_compact ORDER BY id
 2
 3
 
-# A RECLUSTER task whose rows all expired writes no block, and still reports them.
+# RECLUSTER leaves no rows when all TIMESTAMP_TZ values have expired.
 statement ok
 CREATE TABLE t_tz_expired (id INT, expires TIMESTAMP_TZ) CLUSTER BY (id) TTL expires
 
@@ -314,10 +321,7 @@ SELECT count(*), sum(row_count) FROM fuse_block('db_09_0067', 't_shrink')
 ----
 3 32
 
-# Compaction after a write applies the TTL. The expired segments it drops count toward
-# its block limit by their imperfect blocks. A threshold of 1 sets the limit to 2: the
-# segments of 5 and 4 reach it, it takes the segment of 3 as one more, and leaves the
-# segment of 2.
+# The write-time budget covers segments 5 and 4, plus one extra (3).
 statement ok
 CREATE TABLE t_auto_limit (id INT, expires TIMESTAMP) TTL expires
 
@@ -355,7 +359,7 @@ SELECT id FROM t_auto_limit ORDER BY id
 2
 5
 
-# An explicit transaction does not drop: its commit is deferred.
+# COMPACT inside the transaction skips TTL.
 statement ok
 CREATE TABLE t_txn (id INT, expires TIMESTAMP) TTL expires
 
@@ -409,13 +413,38 @@ SELECT id FROM t_recluster ORDER BY id
 3
 6
 
-# A round drops at most as many expired segments as one claim holds.
+# Each fully expired segment has one perfect block. COMPACT takes two plus
+# the usual extra segment at the block limit.
 statement ok
 CREATE TABLE t_claim (id INT, expires TIMESTAMP) CLUSTER BY (id) TTL expires ROW_PER_BLOCK = 1 BLOCK_PER_SEGMENT = 1
 
 statement ok
-INSERT INTO t_claim SELECT number, '2000-01-01 00:00:00'::TIMESTAMP FROM numbers(130)
+INSERT INTO t_claim SELECT number, '2000-01-01 00:00:00'::TIMESTAMP FROM numbers(133)
 
+statement ok
+SET compact_max_block_selection = 2
+
+statement ok
+OPTIMIZE TABLE t_claim COMPACT
+
+statement ok
+UNSET compact_max_block_selection
+
+query I
+SELECT count(*) FROM t_claim
+----
+130
+
+# RECLUSTER WHERE must not apply TTL, even within the selected range.
+statement ok
+ALTER TABLE t_claim RECLUSTER WHERE id >= 0
+
+query I
+SELECT count(*) FROM t_claim
+----
+130
+
+# One claim holds 128 segments. A subsequent FINAL picks up the remaining two.
 statement ok
 ALTER TABLE t_claim RECLUSTER
 
@@ -423,6 +452,14 @@ query II
 SELECT count(*), sum(row_count) FROM fuse_segment('db_09_0067', 't_claim')
 ----
 2 2
+
+statement ok
+ALTER TABLE t_claim RECLUSTER FINAL
+
+query I
+SELECT count(*) FROM t_claim
+----
+0
 
 # A range wave can fit these overlapping blocks, but a linear task cannot fit even one.
 statement ok
@@ -512,8 +549,7 @@ SELECT count(*), sum(id) FROM t_vector
 ----
 90 4905
 
-# On a vector-clustered table, COMPACT counts each row its tasks filter out once,
-# whatever the vector layout does with their blocks.
+# COMPACT keeps only the unexpired rows on a vector-clustered table.
 statement ok
 CREATE TABLE t_vector_compact (id INT, embedding VECTOR(2), expires TIMESTAMP, VECTOR INDEX idx(embedding) distance='l2') CLUSTER BY (embedding) TTL expires ROW_PER_BLOCK = 4
 
@@ -581,9 +617,17 @@ statement ok
 set max_threads = 1
 
 query II
-SELECT count(*), sum(b + c) FROM t_hilbert
+SELECT b, c FROM t_hilbert ORDER BY b, c
 ----
-9 1000
+55 45
+60 40
+70 30
+75 25
+80 20
+85 15
+90 10
+95 5
+100 100
 
 query II
 SELECT count(*), sum(row_count) FROM fuse_block('db_09_0067', 't_hilbert')
@@ -598,10 +642,10 @@ statement ok
 CREATE TABLE t_index (id INT, content STRING, expires TIMESTAMP, INVERTED INDEX idx(content)) CLUSTER BY (id) TTL expires
 
 statement ok
-INSERT INTO t_index VALUES (1, 'apple', '2000-01-01 00:00:00'), (3, 'apple', '2099-01-01 00:00:00')
+INSERT INTO t_index VALUES (1, 'expired', '2000-01-01'), (3, 'apple', '2099-01-01')
 
 statement ok
-INSERT INTO t_index VALUES (2, 'apple', '2099-01-01 00:00:00'), (4, 'apple', '2000-01-01 00:00:00')
+INSERT INTO t_index VALUES (2, 'banana', '2099-01-01'), (4, 'expired', '2000-01-01')
 
 statement ok
 ALTER TABLE t_index RECLUSTER
@@ -615,10 +659,19 @@ SELECT sum(row_count) FROM fuse_block('db_09_0067', 't_index') WHERE inverted_in
 2
 
 query I
-SELECT id FROM t_index WHERE match(content, 'apple') ORDER BY id
+SELECT id FROM t_index WHERE match(content, 'apple')
+----
+3
+
+query I
+SELECT id FROM t_index WHERE match(content, 'banana')
 ----
 2
-3
+
+query I
+SELECT count(*) FROM t_index WHERE match(content, 'expired')
+----
+0
 
 statement ok
 drop database db_09_0067

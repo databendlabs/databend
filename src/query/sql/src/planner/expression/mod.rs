@@ -17,7 +17,9 @@ mod ttl;
 mod udf_validator;
 
 pub use expression_parser::*;
+pub use ttl::TtlBinding;
 pub(crate) use ttl::bind_ttl_definition;
 pub use ttl::materialize_ttl_predicate;
+pub use ttl::ttl_column_name;
 pub use udf_validator::UDFValidator;
 pub use udf_validator::UdfValidationConfig;

@@ -62,8 +62,6 @@ pub struct SerializeBlock {
     pub logical_updated_rows: u64,
     #[serde(default)]
     pub logical_deleted_rows: u64,
-    /// The TTL removed rows from the block, which may leave it too small to count as
-    /// perfect.
     #[serde(default)]
     pub ttl_filtered: bool,
 }

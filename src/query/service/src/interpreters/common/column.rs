@@ -58,19 +58,6 @@ pub fn cluster_key_referenced_columns(cluster_key: &str) -> Result<HashSet<Strin
     Ok(collector.columns)
 }
 
-/// Columns referenced by a row-level TTL expression.
-///
-/// Unlike a cluster key, a TTL is a single expression rather than a comma
-/// separated list, so it must not go through the tuple-unwrapping done by
-/// `parse_cluster_key_exprs`: `TTL (a, b)` is not valid TTL and should not be
-/// silently split into two expressions.
-pub fn ttl_referenced_columns(ttl: &str) -> Result<HashSet<String>> {
-    let mut expr = parse_expr(&tokenize_sql(ttl)?, Dialect::default())?;
-    let mut collector = ColumnRefCollector::new();
-    expr.drive_mut(&mut collector);
-    Ok(collector.columns)
-}
-
 #[derive(VisitorMut)]
 #[visitor(ColumnRef(enter))]
 struct ColumnRenamer<'a> {

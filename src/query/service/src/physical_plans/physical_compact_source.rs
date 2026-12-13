@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
-use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -28,6 +27,7 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::RemoteExpr;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
@@ -69,9 +69,8 @@ pub struct CompactSource {
     pub table_info: TableInfo,
     pub column_ids: HashSet<ColumnId>,
     pub table_meta_timestamps: TableMetaTimestamps,
-    /// The TTL predicate, by which nodes drop expired blocks and filter expired rows.
     #[serde(default)]
-    pub ttl: Option<Filters>,
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -125,13 +124,9 @@ impl IPhysicalPlan for CompactSource {
             let ttl = self
                 .ttl
                 .as_ref()
-                .map(|filters| {
-                    TtlDrop::try_create(
-                        builder.ctx.get_function_context()?,
-                        filters,
-                        table.schema(),
-                    )
-                    .map(Arc::new)
+                .map(|ttl| {
+                    TtlDrop::try_create(builder.ctx.get_function_context()?, ttl, table.schema())
+                        .map(Arc::new)
                 })
                 .transpose()?;
 
@@ -207,16 +202,14 @@ impl IPhysicalPlan for CompactSource {
         let ttl_filter = self
             .ttl
             .as_ref()
-            .map(|filters| {
+            .map(|ttl| {
                 TransformTtlFilter::try_create(
                     builder.ctx.get_function_context()?,
-                    filters,
+                    ttl,
                     &block_reader.schema(),
                 )
             })
             .transpose()?;
-        // The serializers report the rows the filter removes, so the count does not depend on
-        // how later steps cut the blocks.
         let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(
@@ -327,7 +320,7 @@ impl PhysicalPlanBuilder {
             table_info: table_info.clone(),
             column_ids: snapshot.schema.to_leaf_column_id_set(),
             table_meta_timestamps,
-            ttl: ttl.as_ref().map(|ttl| ttl.filters.clone()),
+            ttl: ttl.as_ref().map(|ttl| ttl.predicate.clone()),
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });
 
@@ -355,7 +348,7 @@ impl PhysicalPlanBuilder {
             recluster_info: None,
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: ttl.map(|ttl| ttl.definition),
+            expected_ttl: ttl.map(|ttl| ttl.binding.definition),
         });
 
         root.adjust_plan_id(&mut 0);

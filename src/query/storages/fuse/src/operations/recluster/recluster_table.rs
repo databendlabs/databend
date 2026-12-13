@@ -465,7 +465,6 @@ impl FuseTable {
             let mut pending_windows = valid_carry;
             // Tracks whether LIMIT has consumed a non-pruned scan range.
             let mut scan_had_compact_segments = false;
-            // Scanned segments that expired as a whole: they form no task.
             let mut expired_segments = Vec::new();
 
             if !scan_locations.is_empty() {
@@ -679,12 +678,11 @@ impl FuseTable {
                     .await?
             };
 
-            // Expired segments take the claim capacity the tasks leave.
             parts.deleted_rows += mutator.drop_expired_segments(
                 expired_segments,
                 &mut parts.removed_segment_indexes,
                 &mut parts.removed_segment_summary,
-            )?;
+            );
 
             if parts.removed_segment_indexes.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM {
                 return Err(ErrorCode::Internal(format!(

@@ -674,7 +674,6 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
-    /// The rewrite removes the rows that expired by the TTL.
     #[serde(default)]
     pub ttl_filter: bool,
     /// Index metadata in original input-block order; absent when reuse is disabled.
@@ -703,7 +702,7 @@ pub struct ReclusterParts {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_segment_summary: Statistics,
-    /// Rows of the expired blocks and segments the round drops without reading them.
+    /// Rows dropped by metadata, excluding rows filtered by workers.
     pub deleted_rows: u64,
 }
 
@@ -722,8 +721,7 @@ pub struct ReclusterInfoSideCar {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_statistics: Statistics,
-    /// Rows of the expired blocks and segments the plan drops; the tasks report the rows
-    /// they filter out.
+    /// Initial count from planning, before workers report their deletions.
     #[serde(default)]
     pub deleted_rows: u64,
     /// Acquire the table lock only around refresh, sequence validation, and CAS publish.

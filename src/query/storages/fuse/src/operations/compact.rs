@@ -155,6 +155,9 @@ impl FuseTable {
         ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
         self.check_format_supported()?;
+        if limits.segment_limit == Some(0) {
+            return Ok(None);
+        }
         // A single block needs no compaction, but may still have expired.
         let min_blocks = if ttl.is_some() { 1 } else { 2 };
         let compact_options = if let Some(v) = self

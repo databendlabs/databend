@@ -57,6 +57,7 @@ use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::ModifyTableColumnPlan;
 use databend_common_sql::plans::Plan;
+use databend_common_sql::ttl_column_name;
 use databend_common_sql::validate_stored_ttl_expr;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
@@ -92,7 +93,6 @@ use crate::interpreters::common::check_policy_target_without_materialized_view;
 use crate::interpreters::common::check_referenced_computed_columns;
 use crate::interpreters::common::cluster_key_referenced_columns;
 use crate::interpreters::common::stored_computed_column_references;
-use crate::interpreters::common::ttl_referenced_columns;
 use crate::interpreters::common::update_materialized_view_validity;
 use crate::interpreters::interpreter_table_add_column::commit_table_meta;
 use crate::interpreters::interpreter_table_add_column::update_table_meta;
@@ -355,23 +355,15 @@ impl ModifyTableColumnInterpreter {
                     )));
                 }
             }
-            // A TTL must stay evaluable as a TIMESTAMP/DATE. Re-validate it
-            // against the new schema rather than assuming the old type holds,
-            // otherwise a type change would leave a TTL that can never be
-            // applied.
-            if let Some(ttl) = &table_info.meta.ttl {
-                let referenced = ttl_referenced_columns(ttl)?;
-                if referenced.iter().any(|v| modified_cols.contains(v)) {
-                    if let Err(e) =
-                        validate_stored_ttl_expr(self.ctx.clone(), new_schema.clone(), ttl)
-                    {
-                        return Err(ErrorCode::AlterTableError(format!(
-                            "Cannot modify column data type, because it is referenced by TTL '{}': {}",
-                            ttl,
-                            e.message()
-                        )));
-                    }
-                }
+            if let Some(ttl) = &table_info.meta.ttl
+                && modified_cols.contains(&ttl_column_name(ttl)?)
+                && let Err(e) = validate_stored_ttl_expr(self.ctx.clone(), new_schema.clone(), ttl)
+            {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot modify column data type, because it is referenced by TTL '{}': {}",
+                    ttl,
+                    e.message()
+                )));
             }
         }
 

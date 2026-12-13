@@ -209,8 +209,7 @@ pub struct TableMutationAggregator {
     logical_updated_rows: u64,
     logical_deleted_rows: u64,
     write_segment_ctx: WriteSegmentCtx,
-    /// How many new blocks of each compacted segment the TTL left too small: they stay
-    /// imperfect.
+    /// Per-segment count of blocks shrunk below the small-block threshold by TTL.
     ttl_small_blocks: HashMap<SegmentIndex, u64>,
 
     processed_log_entries: usize,
@@ -412,18 +411,21 @@ impl TableMutationAggregator {
 
     pub fn accumulate_log_entry(&mut self, log_entry: MutationLogEntry) -> Result<()> {
         match log_entry {
-            MutationLogEntry::ReplacedFilteredBlock { index, block_meta } => {
+            MutationLogEntry::ReplacedBlock {
+                index,
+                block_meta,
+                ttl_filtered,
+            } => {
                 let meta = &block_meta.block_meta;
-                if self.write_segment_ctx.thresholds.check_too_small(
-                    meta.row_count as usize,
-                    meta.block_size as usize,
-                    meta.file_size as usize,
-                ) {
+                if ttl_filtered
+                    && self.write_segment_ctx.thresholds.check_too_small(
+                        meta.row_count as usize,
+                        meta.block_size as usize,
+                        meta.file_size as usize,
+                    )
+                {
                     *self.ttl_small_blocks.entry(index.segment_idx).or_default() += 1;
                 }
-                self.accumulate_log_entry(MutationLogEntry::ReplacedBlock { index, block_meta })?;
-            }
-            MutationLogEntry::ReplacedBlock { index, block_meta } => {
                 // UPDATE replacement blocks contain its after-images. MERGE/REPLACE
                 // replacement blocks only preserve unmatched rows; their added
                 // images arrive as AppendBlock entries.
@@ -891,8 +893,7 @@ impl TableMutationAggregator {
                         )));
                     }
                     assert!(segment_mutation.deleted_blocks.is_empty());
-                    // No block replaces the group, as when the TTL dropped them all: no
-                    // segment takes its place.
+                    // A fully expired compact group has no replacement segment.
                     if segment_mutation.replaced_blocks.is_empty() {
                         return Ok(SegmentLite {
                             index,

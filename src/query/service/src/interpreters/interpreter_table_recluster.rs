@@ -480,7 +480,7 @@ impl ReclusterTableInterpreter {
     }
 
     async fn maintenance_ttl(&self) -> Option<MaintenanceTtl> {
-        // `RECLUSTER WHERE` rewrites only the selected rows and does not apply TTL.
+        // Do not apply table-wide expiration to RECLUSTER WHERE.
         if self.plan.selection.is_some() {
             return None;
         }
@@ -557,7 +557,7 @@ impl ReclusterTableInterpreter {
                 HashSet::new()
             };
             // The round selects, plans and commits by the same TTL.
-            let round_ttl = ttl.filter(|ttl| ttl.applies_to(tbl.as_ref()));
+            let round_ttl = ttl.filter(|ttl| ttl.binding.validate(tbl.get_table_info()).is_ok());
             let candidate = self
                 .build_linear_candidate(
                     tbl.as_ref(),
@@ -857,7 +857,7 @@ impl ReclusterTableInterpreter {
                     task_batches: parts.task_batches,
                     table_meta_timestamps,
                     table_info: table_info.clone(),
-                    ttl: ttl.map(|ttl| ttl.filters.clone()),
+                    ttl: ttl.map(|ttl| ttl.predicate.clone()),
                     meta: PhysicalPlanMeta::new("Recluster"),
                 });
                 (
@@ -896,7 +896,7 @@ impl ReclusterTableInterpreter {
                 };
                 let ttl_filter = ttl
                     .filter(|_| plan.ttl_filter)
-                    .map(|ttl| ttl.filters.clone());
+                    .map(|ttl| ttl.predicate.clone());
                 let source = PhysicalPlan::new(ReclusterRangeSource {
                     meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
                     source: Box::new(src_plan),
@@ -989,7 +989,7 @@ impl ReclusterTableInterpreter {
                 acquire_commit_lock,
             }),
             meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: ttl.map(|ttl| ttl.definition.clone()),
+            expected_ttl: ttl.map(|ttl| ttl.binding.definition.clone()),
         }))
     }
 

@@ -1141,7 +1141,7 @@ impl DefaultSettings {
                 }),
                 ("compact_max_block_selection", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Limits the maximum number of imperfect blocks that can be selected during a compact operation.",
+                    desc: "Sets the imperfect block budget for compaction. Each segment dropped by TTL costs at least one block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),

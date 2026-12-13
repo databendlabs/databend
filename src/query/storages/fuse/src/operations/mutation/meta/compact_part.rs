@@ -40,7 +40,7 @@ use crate::operations::mutation::SegmentIndex;
 pub struct CompactLazyPartInfo {
     pub segment_indices: Vec<SegmentIndex>,
     pub compact_segments: Vec<Arc<CompactSegmentInfo>>,
-    /// A segment the TTL drops as a whole: `compact_segments` is empty, no task is built.
+    /// Mutually exclusive with non-empty `compact_segments`.
     #[serde(default)]
     pub deleted_segment: Option<DeletedSegmentInfo>,
 }
@@ -115,7 +115,7 @@ pub struct CompactExtraInfo {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<SegmentIndex>,
     pub removed_segment_summary: Statistics,
-    /// Rows of the expired blocks the removed segments drop without a task reading them.
+    /// Rows in expired blocks skipped by compact tasks.
     #[serde(default)]
     pub deleted_rows: u64,
 }

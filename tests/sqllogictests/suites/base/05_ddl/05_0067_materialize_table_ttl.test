@@ -167,7 +167,7 @@ SELECT id FROM ttl_materialize_quoted ORDER BY id
 
 # COMPACT resolves the stored "ExpireAt" the same way.
 statement ok
-INSERT INTO ttl_materialize_quoted VALUES (4, '2000-01-01', '2000-01-01')
+INSERT INTO ttl_materialize_quoted VALUES (4, '2099-01-01', '2000-01-01')
 
 statement ok
 OPTIMIZE TABLE ttl_materialize_quoted COMPACT

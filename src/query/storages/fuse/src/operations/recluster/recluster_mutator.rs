@@ -62,6 +62,7 @@ use crate::io::FuseCaches;
 use crate::io::SegmentStatsReader;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::operations::DeletedSegmentInfo;
 use crate::operations::TtlDrop;
 use crate::operations::common::BlockMetaIndex as BlockIndex;
 use crate::operations::recluster::CandidateScore;
@@ -362,8 +363,6 @@ pub struct ReclusterMutator {
     pub(super) virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Completes the summaries of the removed segments from their blocks.
     pub(super) column_defaults: Arc<ColumnDefaults>,
-    /// The table TTL: what it proves expired is dropped, and the tasks whose blocks may
-    /// hold expired rows filter them.
     ttl: Option<Arc<TtlDrop>>,
 }
 
@@ -501,28 +500,38 @@ impl ReclusterMutator {
         self
     }
 
-    /// Apply the table TTL to the candidates and tasks of the round.
     pub fn with_ttl(mut self, ttl: Option<Arc<TtlDrop>>) -> Self {
         self.ttl = ttl;
         self
     }
 
-    /// Split before selecting candidates: a partly expired segment stays one.
     pub(super) fn split_expired_segments(
         &self,
         segments: Vec<ProbedSegment>,
-    ) -> Result<(Vec<ProbedSegment>, Vec<ProbedSegment>)> {
+    ) -> Result<(Vec<ProbedSegment>, Vec<DeletedSegmentInfo>)> {
         let Some(ttl) = &self.ttl else {
             return Ok((segments, Vec::new()));
         };
         let mut live = Vec::with_capacity(segments.len());
         let mut expired = Vec::new();
-        for segment in segments {
-            if ttl.segment_expired(&segment.1)? {
-                expired.push(segment);
-            } else {
-                live.push(segment);
+        for (location, segment) in segments {
+            if ttl.segment_expiry_candidate(&segment.summary) {
+                // Only confirmed deletions count. FINAL revisits this range after a
+                // nonempty round; keep scanning for ordinary tasks behind the backlog.
+                if expired.len() == MAX_SEGMENT_LOCATIONS_PER_CLAIM {
+                    continue;
+                }
+                if let Some(summary) =
+                    ttl.verify_expired_segment(&segment, &self.column_defaults)?
+                {
+                    expired.push(DeletedSegmentInfo {
+                        index: location.segment_idx,
+                        summary,
+                    });
+                    continue;
+                }
             }
+            live.push((location, segment));
         }
         Ok((live, expired))
     }
@@ -555,7 +564,7 @@ impl ReclusterMutator {
     ) -> bool {
         self.ttl
             .as_ref()
-            .is_some_and(|ttl| blocks.any(|block| ttl.block_has_expired_rows(block)))
+            .is_some_and(|ttl| blocks.any(|block| ttl.block_may_have_expired_rows(block)))
     }
 
     /// Build a recluster mutator directly for tests.
@@ -1449,28 +1458,26 @@ impl ReclusterMutator {
     }
 
     /// Drop whole expired segments within the claim capacity the selected tasks leave.
-    /// Complete their summaries as for the segments the tasks replace.
     pub(super) fn drop_expired_segments(
         &self,
-        expired: Vec<ProbedSegment>,
+        expired: Vec<DeletedSegmentInfo>,
         removed_indexes: &mut Vec<usize>,
         removed_summary: &mut Statistics,
-    ) -> Result<u64> {
+    ) -> u64 {
         let capacity = MAX_SEGMENT_LOCATIONS_PER_CLAIM.saturating_sub(removed_indexes.len());
         if expired.is_empty() || capacity == 0 {
-            return Ok(0);
+            return 0;
         }
         let mut deleted_rows = 0;
         let cluster_key_info = Some(&self.properties.cluster_key_info);
-        for (location, info) in expired.into_iter().take(capacity) {
-            debug_assert!(!removed_indexes.contains(&location.segment_idx));
-            let summary = self.column_defaults.summary_of(&info)?;
-            removed_indexes.push(location.segment_idx);
+        for DeletedSegmentInfo { index, summary } in expired.into_iter().take(capacity) {
+            debug_assert!(!removed_indexes.contains(&index));
+            removed_indexes.push(index);
             deleted_rows += summary.row_count;
             merge_statistics_mut(removed_summary, &summary, cluster_key_info);
         }
         removed_indexes.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(deleted_rows)
+        deleted_rows
     }
 
     // Capture group selection time in tracing without duplicating strategy summaries.

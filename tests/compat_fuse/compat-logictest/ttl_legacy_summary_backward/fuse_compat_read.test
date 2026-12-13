@@ -4,12 +4,6 @@
 statement ok
 SET enable_compact_after_write = 0;
 
-# Pruning on the old summary misses the row of the first block (#21305).
-query I
-SELECT count(*) FROM compat_ttl_compact WHERE expires IS NULL;
-----
-0
-
 statement ok
 ALTER TABLE compat_ttl_compact SET TTL expires;
 
@@ -27,18 +21,13 @@ SELECT count(*) FROM compat_ttl_compact WHERE expires IS NULL;
 ----
 1
 
-query I
-SELECT count(*) FROM compat_ttl_recluster WHERE expires IS NULL;
-----
-0
-
 statement ok
 ALTER TABLE compat_ttl_recluster SET TTL expires;
 
 statement ok
 ALTER TABLE compat_ttl_recluster RECLUSTER FINAL;
 
-query I
-SELECT id FROM compat_ttl_recluster WHERE id < 2;
+query IT
+SELECT id, expires FROM compat_ttl_recluster WHERE id < 2;
 ----
-1
+1 NULL

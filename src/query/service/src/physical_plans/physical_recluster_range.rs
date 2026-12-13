@@ -31,7 +31,6 @@ use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
-use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::VirtualColumnLayout;
@@ -50,6 +49,7 @@ use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
@@ -394,7 +394,7 @@ pub struct ReclusterRangeSource {
     pub num_buckets: usize,
     pub output_schema: DataSchemaRef,
     #[serde(default)]
-    pub ttl: Option<Filters>,
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -526,7 +526,7 @@ pub struct ReclusterRangeSink {
     #[serde(default)]
     pub is_local: bool,
     #[serde(default)]
-    pub ttl: Option<Filters>,
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
