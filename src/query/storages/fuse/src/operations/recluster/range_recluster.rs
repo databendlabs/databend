@@ -1925,7 +1925,7 @@ mod tests {
             })
             .collect();
         let chain_r: Vec<_> = chain.iter().collect();
-        let (sel_1b, pn_1b) = plan_multi_node_lineage_wave(
+        let (sel_1b, per_node_1b) = plan_multi_node_lineage_wave(
             Some(ReclusterGroup::LowMaturity),
             &all400,
             None,
@@ -1942,7 +1942,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(sel_1b.len(), 376);
-        assert!(pn_1b.iter().all(|n| n.len() >= 90));
+        assert!(per_node_1b.iter().all(|n| n.len() >= 90));
 
         // Mode 1A: 3 disconnected pockets -> 1 pocket per node; single-stream keeps 1 component.
         let pockets: Vec<_> = [1_000i64, 5_000, 9_000]
@@ -1954,7 +1954,7 @@ mod tests {
             .collect();
         let pocket_r: Vec<_> = pockets.iter().collect();
         let all21: Vec<usize> = (0..21).collect();
-        let (sel_1a, pn_1a) = plan_multi_node_lineage_wave(
+        let (sel_1a, per_node_1a) = plan_multi_node_lineage_wave(
             Some(ReclusterGroup::LowMaturity),
             &all21,
             None,
@@ -1971,7 +1971,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            (sel_1a.len(), pn_1a.iter().map(Vec::len).collect::<Vec<_>>()),
+            (
+                sel_1a.len(),
+                per_node_1a.iter().map(Vec::len).collect::<Vec<_>>(),
+            ),
             (21, vec![7, 7, 7, 0])
         );
         assert_eq!(
@@ -1982,7 +1985,7 @@ mod tests {
         );
 
         // Mode 2: giant-column all-overlapping sharding vs wide rejection.
-        let (sel_2, pn_2) = plan_multi_node_lineage_wave(
+        let (sel_2, per_node_2) = plan_multi_node_lineage_wave(
             Some(ReclusterGroup::Level(0)),
             &all300[..168],
             None,
@@ -1999,7 +2002,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(sel_2.len(), 168);
-        assert!(pn_2.iter().all(|n| n.len() == 42));
+        assert!(per_node_2.iter().all(|n| n.len() == 42));
         assert!(
             plan_multi_node_lineage_wave(
                 Some(ReclusterGroup::Level(0)),
