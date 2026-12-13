@@ -127,11 +127,15 @@ fn max_overlap_depth(idxs: &[usize], blocks: &[&ReclusterBlock]) -> usize {
 
 /// Estimate per-block streaming page overshoot and key column bytes for key-first
 /// lineage gather when all candidate blocks are already sorted (`Original`).
+/// Leaves in `whole_field_leaf_ids` belong to multi-leaf fields (e.g. `Map`/`Tuple`)
+/// that may switch to `CutMode::Whole` when page headers omit row counts, so they are
+/// charged at full uncompressed size rather than capped at `LINEAGE_COL_OVERSHOOT_CAP`.
 /// Returns `Some` only when page-level streaming cuts per-block working set by >= 2x.
 fn estimate_lineage_stream_costs(
     group_idxs: &[usize],
     blocks: &[&ReclusterBlock],
     key_leaf_ids: &HashSet<ColumnId>,
+    whole_field_leaf_ids: &HashSet<ColumnId>,
 ) -> Option<LineageStreamCosts> {
     if group_idxs.is_empty()
         || !group_idxs
@@ -153,6 +157,8 @@ fn estimate_lineage_stream_costs(
             let uncomp = (len as f64 * exp) as u128;
             if key_leaf_ids.contains(id) {
                 key_b += uncomp;
+            } else if whole_field_leaf_ids.contains(id) {
+                over += uncomp;
             } else {
                 over += uncomp.min(LINEAGE_COL_OVERSHOOT_CAP as u128);
             }
@@ -182,7 +188,7 @@ fn estimate_lineage_stream_costs(
     let avg_blk = (sum_blk / samples as u128) as usize;
     let avg_over = (sum_over / samples as u128) as usize;
     let avg_key = (sum_key / samples as u128) as usize;
-    (avg_over.saturating_mul(2) <= avg_blk).then_some(LineageStreamCosts {
+    (avg_over.saturating_add(avg_key).saturating_mul(2) <= avg_blk).then_some(LineageStreamCosts {
         avg_blk,
         avg_over: avg_over.max(1 << 20),
         avg_key,
@@ -1337,17 +1343,28 @@ impl FuseTable {
                     matches!(f.data_type(), TableDataType::AggregateState { .. })
                         || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
                 });
-        let key_leaf_ids: HashSet<ColumnId> = if table_supports_lineage {
-            let table_schema = self.schema();
-            prepared
-                .iter()
-                .flat_map(|k| k.column_refs.iter().map(|&(c, _, _)| c))
-                .filter_map(|col_idx| table_schema.fields().get(col_idx))
-                .flat_map(|f| f.leaf_column_ids())
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let (key_leaf_ids, whole_field_leaf_ids): (HashSet<ColumnId>, HashSet<ColumnId>) =
+            if table_supports_lineage {
+                let table_schema = self.schema();
+                let keys = prepared
+                    .iter()
+                    .flat_map(|k| k.column_refs.iter().map(|&(c, _, _)| c))
+                    .filter_map(|col_idx| table_schema.fields().get(col_idx))
+                    .flat_map(|f| f.leaf_column_ids())
+                    .collect();
+                let whole = table_schema
+                    .fields()
+                    .iter()
+                    .filter_map(|f| {
+                        let leaves = f.leaf_column_ids();
+                        (leaves.len() > 1).then_some(leaves)
+                    })
+                    .flatten()
+                    .collect();
+                (keys, whole)
+            } else {
+                (HashSet::new(), HashSet::new())
+            };
 
         for win_segs in windows {
             let win_seg_idxs: Vec<_> = win_segs.iter().map(|s| s.loc.segment_idx).collect();
@@ -1371,24 +1388,35 @@ impl FuseTable {
                 min_blocks,
                 |cands| {
                     table_supports_lineage
-                        && estimate_lineage_stream_costs(cands, &blocks, &key_leaf_ids).is_some_and(
-                            |costs| {
-                                lineage_peak_mem(
-                                    cands,
-                                    &blocks,
-                                    costs,
-                                    lineage_window_outputs,
-                                    lineage_win_mem,
-                                ) <= lineage_mem_budget
-                            },
+                        && estimate_lineage_stream_costs(
+                            cands,
+                            &blocks,
+                            &key_leaf_ids,
+                            &whole_field_leaf_ids,
                         )
+                        .is_some_and(|costs| {
+                            lineage_peak_mem(
+                                cands,
+                                &blocks,
+                                costs,
+                                lineage_window_outputs,
+                                lineage_win_mem,
+                            ) <= lineage_mem_budget
+                        })
                 },
             ) else {
                 continue;
             };
 
             let lineage_costs = table_supports_lineage
-                .then(|| estimate_lineage_stream_costs(&group_idxs, &blocks, &key_leaf_ids))
+                .then(|| {
+                    estimate_lineage_stream_costs(
+                        &group_idxs,
+                        &blocks,
+                        &key_leaf_ids,
+                        &whole_field_leaf_ids,
+                    )
+                })
                 .flatten();
             let lineage_plan: Option<LineageWavePlan> = match lineage_costs {
                 Some(costs) if nodes == 1 => {
@@ -2071,5 +2099,81 @@ mod tests {
         )
         .unwrap();
         assert!(none_wide.is_none());
+    }
+
+    #[test]
+    fn test_estimate_lineage_stream_costs_whole_fields() {
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::SingleColumnMeta;
+
+        let make_col_blk = |cols: &[(ColumnId, u64)], block_size: u64| {
+            let file_size: u64 = cols.iter().map(|(_, l)| *l).sum::<u64>().max(1);
+            let col_metas: HashMap<ColumnId, ColumnMeta> = cols
+                .iter()
+                .map(|&(id, len)| (id, ColumnMeta::Parquet(SingleColumnMeta::new(0, len, 100))))
+                .collect();
+            let cs =
+                ClusterStatistics::new(0, vec![Scalar::from(0i64)], vec![Scalar::from(10i64)], 0);
+            let meta = Arc::new(BlockMeta::new(
+                100,
+                block_size,
+                file_size,
+                HashMap::new(),
+                col_metas,
+                Some(cs),
+                ("b.parquet".to_string(), 0),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Compression::Zstd,
+                None,
+            ));
+            ReclusterBlock {
+                index: BlockMetaIndex {
+                    segment_idx: 0,
+                    block_idx: 0,
+                },
+                meta,
+                stats: ReclusterBlockStats::Original,
+            }
+        };
+
+        let keys = HashSet::from([0u32]);
+        let no_whole = HashSet::new();
+        let map_whole = HashSet::from([1u32, 2u32]);
+
+        // Single-leaf giant payload (180 MiB): capped at 8 MiB -> eligible.
+        let giant_str = make_col_blk(&[(0, 1 << 20), (1, 180 << 20)], 181 << 20);
+        let refs = [&giant_str];
+        let c = estimate_lineage_stream_costs(&[0], &refs, &keys, &no_whole).unwrap();
+        assert_eq!(c.avg_over, LINEAGE_COL_OVERSHOOT_CAP);
+
+        // Multi-leaf giant MAP (two 90 MiB leaves in whole_field_leaf_ids): charged at full
+        // 180 MiB (no 8 MiB cap), so lineage gather is rejected to avoid CutMode::Whole OOM.
+        let giant_map = make_col_blk(&[(0, 1 << 20), (1, 90 << 20), (2, 90 << 20)], 181 << 20);
+        let refs = [&giant_map];
+        assert!(estimate_lineage_stream_costs(&[0], &refs, &keys, &map_whole).is_none());
+
+        // Hybrid: 180 MiB single-leaf payload (col 3) + 20 MiB multi-leaf MAP (cols 1, 2).
+        // Eligible, with overshoot charging full 20 MiB for the MAP + 8 MiB for col 3.
+        let hybrid = make_col_blk(
+            &[(0, 1 << 20), (1, 10 << 20), (2, 10 << 20), (3, 180 << 20)],
+            201 << 20,
+        );
+        let refs = [&hybrid];
+        let c = estimate_lineage_stream_costs(&[0], &refs, &keys, &map_whole).unwrap();
+        assert_eq!(c.avg_over, (20 << 20) + LINEAGE_COL_OVERSHOOT_CAP);
+
+        // Key-dominated / tiny block: (avg_over + avg_key) * 2 > avg_blk -> rejected.
+        let tiny = make_col_blk(&[(0, 12 << 10), (1, 12 << 10)], 24 << 10);
+        let refs = [&tiny];
+        assert!(estimate_lineage_stream_costs(&[0], &refs, &keys, &no_whole).is_none());
     }
 }

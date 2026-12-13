@@ -19,9 +19,6 @@ statement ok
 SET enable_range_recluster = 1
 
 statement ok
-SET recluster_block_size = 8192
-
-statement ok
 CREATE TABLE t(k int not null, payload string not null) CLUSTER BY(k) row_per_block=1000
 
 statement ok
@@ -91,9 +88,13 @@ SELECT count(), sum(k), count(DISTINCT (k, payload)), count_if(extra = 'default-
 ----
 9000 4495500 9000 9000
 
-# Wide rows with a large multi-page string column (>= 18 MiB/block) across 8 overlapping blocks
-# exercise the streaming key-first lineage gather path directly, covering variants, arrays, maps,
-# tuples, nulls, and dictionary-encoded columns.
+# Wide rows with a large multi-page string column (~19 MiB/block) across 12 overlapping blocks
+# (~235 MiB total > 64 MiB recluster_block_size) exercise the streaming key-first lineage gather
+# path on both single-node and multi-node clusters, covering variants, arrays, maps, tuples,
+# nulls, and dictionary-encoded columns.
+statement ok
+SET recluster_block_size = 67108864
+
 statement ok
 CREATE TABLE w(
     k int not null,
@@ -130,6 +131,18 @@ INSERT INTO w SELECT (number * 7919 + 6) % 6000, s, v, a, m, hm, tup, n, d FROM 
 
 statement ok
 INSERT INTO w SELECT (number * 7919 + 7) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 8) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 9) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 10) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 11) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
 
 statement ok
 CREATE TABLE w_before AS SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))) AS chk FROM w
@@ -173,28 +186,40 @@ statement ok
 SET max_threads = 1
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 0
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 0
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 1
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 1
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 2
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 2
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 3
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 3
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 4
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 4
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 5
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 5
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 6
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 6
 
 statement ok
-INSERT INTO w2 SELECT * FROM w WHERE k % 8 = 7
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 7
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 8
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 9
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 10
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 11
 
 statement ok
 SET max_threads = 4
