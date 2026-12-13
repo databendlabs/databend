@@ -211,17 +211,14 @@ fn lineage_peak_mem(
         .map(|&i| blocks[i].meta.row_count as usize)
         .fold(0usize, usize::saturating_add)
         .saturating_mul(8);
-    let key_mem = idxs
-        .len()
-        .saturating_mul(costs.avg_key)
-        .saturating_add(lineage_bytes);
+    let key_bytes = idxs.len().saturating_mul(costs.avg_key);
     let active_runs = max_overlap_depth(idxs, blocks)
         .saturating_add(window_outputs.saturating_mul(2))
         .min(idxs.len());
-    let gather_mem = window_bytes
+    window_bytes
         .saturating_add(active_runs.saturating_mul(costs.avg_over))
-        .saturating_add(lineage_bytes);
-    gather_mem.max(key_mem)
+        .saturating_add(key_bytes)
+        .saturating_add(lineage_bytes)
 }
 
 fn cap_indices_by_segments(
@@ -1985,6 +1982,10 @@ mod tests {
         let low_r: Vec<_> = low.iter().collect();
         let all400: Vec<usize> = (0..400).collect();
         assert_eq!(max_overlap_depth(&all400, &low_r), 4);
+        assert_eq!(
+            lineage_peak_mem(&all400[..10], &low_r, wide, 2, 100 << 20),
+            (100 << 20) + 8 * wide.avg_over + 10 * wide.avg_key + 10 * 100 * 8
+        );
         assert_eq!(
             select_lineage_wave_indices(&all400, &low_r, wide, 17, 1800 << 20, 12 << 30, 1024)
                 .len(),
