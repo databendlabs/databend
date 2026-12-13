@@ -275,6 +275,15 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                ("storage_io_merge_equivalent_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1024 * 1024),
+                    desc: "Sets the target minimum effective bytes per storage request when coalescing scattered \
+                granule reads on object storage; scattered ranges merge across data holes while the average \
+                request stays below this. 0 disables cost-based coalescing. Only applies to granule reads.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
                     value: UserSettingValue::UInt64(512 * 1024),
                     desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
@@ -1087,6 +1096,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_recluster_lineage_gather", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable recluster MergeBlocks tasks to merge only the cluster keys into a row lineage, then read and decode the other columns page by page while the output blocks are gathered and written.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_range_recluster", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
@@ -1100,6 +1116,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
+                }),
+                ("enable_recluster_compact_window_segments", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Makes each recluster round also repack, in the same commit, every candidate window of the scan range whose blocks fit in fewer segments, whether a task of it is selected or not, claiming its segments in several segment claims. Has no effect on partitioned tables.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),

@@ -150,6 +150,7 @@ use crate::DefaultExprBinder;
 use crate::Planner;
 use crate::SelectBuilder;
 use crate::StoredKeyNormalizer;
+use crate::bind_selection_to_filters;
 use crate::bind_ttl_definition;
 use crate::binder::Binder;
 use crate::binder::ConstraintExprBinder;
@@ -2279,8 +2280,20 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, table);
         let limit = limit.map(|v| v as usize);
         let plan = match ast_action {
-            AstOptimizeTableAction::Compact { target } => match target {
+            AstOptimizeTableAction::Compact { target, selection } => match target {
                 CompactTarget::Block => {
+                    let selection = match selection {
+                        Some(selection) => {
+                            let target_table =
+                                self.ctx.get_table(&catalog, &database, &table).await?;
+                            Some(bind_selection_to_filters(
+                                self.ctx.clone(),
+                                target_table,
+                                selection,
+                            )?)
+                        }
+                        None => None,
+                    };
                     let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
                         catalog,
                         database,
@@ -2290,6 +2303,7 @@ impl Binder {
                             segment_limit: limit,
                             block_limit: None,
                         },
+                        selection,
                     });
                     let s_expr = SExpr::create_leaf(Arc::new(compact_block));
                     Plan::OptimizeCompactBlock {
@@ -2297,6 +2311,11 @@ impl Binder {
                     }
                 }
                 CompactTarget::Segment => {
+                    if selection.is_some() {
+                        return Err(ErrorCode::Unimplemented(
+                            "COMPACT SEGMENT WHERE is not supported",
+                        ));
+                    }
                     Plan::OptimizeCompactSegment(Box::new(OptimizeCompactSegmentPlan {
                         catalog,
                         database,
@@ -2787,6 +2806,13 @@ impl Binder {
         let mut index_user_dictionaries: Option<BTreeMap<String, IndexUserDictionary>> = None;
         for table_index_def in table_index_defs {
             let name = self.normalize_object_identifier(&table_index_def.index_name);
+            if matches!(table_index_def.index_type, AstTableIndexType::Bloom)
+                && !table_index_def.sync_creation
+            {
+                return Err(ErrorCode::UnsupportedIndex(
+                    "ASYNC BLOOM INDEX is not supported".to_string(),
+                ));
+            }
             if table_indexes.contains_key(&name) {
                 return Err(ErrorCode::BadArguments(format!(
                     "Duplicated index name: {}",
@@ -2845,6 +2871,15 @@ impl Binder {
                     let options =
                         Self::validate_spatial_index_options(&table_index_def.index_options)?;
                     (TableIndexType::Spatial, column_ids, options)
+                }
+                AstTableIndexType::Bloom => {
+                    let column_ids = Self::validate_bloom_index_columns(
+                        table_schema.clone(),
+                        &table_index_def.columns,
+                    )?;
+                    let options =
+                        Self::validate_bloom_index_options(&table_index_def.index_options)?;
+                    (TableIndexType::Bloom, column_ids, options)
                 }
             };
 

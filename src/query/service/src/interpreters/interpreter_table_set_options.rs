@@ -75,6 +75,7 @@ use crate::interpreters::common::table_option_validation::is_valid_analyze_histo
 use crate::interpreters::common::table_option_validation::is_valid_analyze_top_n_size;
 use crate::interpreters::common::table_option_validation::is_valid_approx_distinct_columns;
 use crate::interpreters::common::table_option_validation::is_valid_block_per_segment;
+use crate::interpreters::common::table_option_validation::is_valid_block_thresholds;
 use crate::interpreters::common::table_option_validation::is_valid_bloom_index_columns;
 use crate::interpreters::common::table_option_validation::is_valid_bloom_index_type;
 use crate::interpreters::common::table_option_validation::is_valid_create_opt;
@@ -84,9 +85,9 @@ use crate::interpreters::common::table_option_validation::is_valid_data_retentio
 use crate::interpreters::common::table_option_validation::is_valid_fuse_parquet_dictionary_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_partial_update_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_virtual_column_opt;
+use crate::interpreters::common::table_option_validation::is_valid_index_granularity;
 use crate::interpreters::common::table_option_validation::is_valid_option_of_type;
 use crate::interpreters::common::table_option_validation::is_valid_recluster_depth;
-use crate::interpreters::common::table_option_validation::is_valid_row_per_block;
 use crate::interpreters::common::table_option_validation::is_valid_s3_storage_class;
 use crate::interpreters::common::table_option_validation::is_valid_string_dictionary_page_size;
 use crate::interpreters::common::table_option_validation::is_valid_virtual_column_layout_options;
@@ -126,8 +127,7 @@ impl Interpreter for SetOptionsInterpreter {
             let mut options_map = HashMap::new();
             // check block_per_segment
             is_valid_block_per_segment(&self.plan.set_options)?;
-            // check row_per_block
-            is_valid_row_per_block(&self.plan.set_options)?;
+            is_valid_block_thresholds(&self.plan.set_options)?;
             is_valid_recluster_depth(&self.plan.set_options)?;
             // check data_retention_period
             is_valid_data_retention_period(&self.plan.set_options)?;
@@ -222,6 +222,9 @@ impl Interpreter for SetOptionsInterpreter {
                 &self.plan.target,
                 self.plan.set_options.keys(),
             )?;
+            let mut effective_options = table.get_table_info().meta.options.clone();
+            effective_options.extend(self.plan.set_options.clone());
+            is_valid_index_granularity(&effective_options)?;
             is_valid_s3_storage_class(
                 &self.plan.set_options,
                 table.get_table_info().meta.storage_params.as_ref(),

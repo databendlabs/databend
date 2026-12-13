@@ -14,13 +14,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
-use chrono::Utc;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::LimitMemGuard;
+use databend_common_base::runtime::MemoryMeter;
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -31,6 +32,7 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::local_block_meta_serde;
+use databend_common_metrics::storage::metrics_inc_block_index_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_index_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_index_write_nums;
 use databend_common_metrics::storage::metrics_inc_block_spatial_index_write_bytes;
@@ -42,10 +44,11 @@ use databend_common_metrics::storage::metrics_inc_block_vector_index_write_nums;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_nums;
+use databend_common_metrics::storage::metrics_inc_block_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_write_nums;
 use databend_storages_common_blocks::SerializedParquet;
-use databend_storages_common_blocks::blocks_to_parquet_with_stats;
+use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
@@ -57,29 +60,30 @@ use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::encode_column_hll;
 use opendal::Buffer;
 use opendal::Operator;
 
+use super::FuseBlockWriteOptions;
+use super::FuseBlockWriter;
+use super::parquet_block_writer::ParquetBlockWriter;
 use crate::FuseStorageFormat;
-use crate::io::BlockStatsBuilder;
 use crate::io::BloomIndexState;
 use crate::io::FuseCaches;
 use crate::io::TableMetaLocationGenerator;
+use crate::io::granule_index::GranuleIndexSpec;
+use crate::io::granule_index::materialize_cluster_key_columns;
+use crate::io::write::GranuleIndexState;
 use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
 use crate::io::write::VirtualColumnBuilder;
 use crate::io::write::VirtualColumnState;
 use crate::io::write::WriteSettings;
 use crate::io::write::block_index::BlockIndexSpec;
-use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
-use crate::io::write::block_index::collect_block_index_metas;
 use crate::operations::column_parquet_metas;
 use crate::statistics::ClusterStatsGenerator;
 use crate::statistics::ClusterStatsState;
-use crate::statistics::gen_columns_statistics;
 
 pub fn serialize_block(
     write_settings: &WriteSettings,
@@ -98,17 +102,23 @@ pub fn serialize_block_with_column_stats(
     let schema = Arc::new(schema.remove_virtual_computed_fields());
     match write_settings.storage_format {
         FuseStorageFormat::Parquet => {
-            let SerializedParquet { payload, metadata } = blocks_to_parquet_with_stats(
-                &schema,
-                vec![block],
+            // Plain write: `granule_rows = None`, no page-boundary forcing, no granule index.
+            let props = Arc::new(build_parquet_writer_properties(
                 write_settings.table_compression,
                 write_settings.enable_parquet_dictionary,
-                None,
                 column_stats,
+                None,
+                block.num_rows(),
+                &schema,
                 write_settings.data_page_rows,
                 write_settings.data_page_bytes,
                 write_settings.string_dictionary_page_size,
-            )?;
+            ));
+            let mut writer = ParquetBlockWriter::new(props, schema.clone(), None);
+            writer.write(block)?;
+            let SerializedParquet {
+                payload, metadata, ..
+            } = writer.finish_plain()?;
             let meta = column_parquet_metas(&metadata, &schema)?;
             Ok((meta, Buffer::from(payload)))
         }
@@ -129,15 +139,235 @@ pub async fn write_data(
     Ok(())
 }
 
+/// Blocks whose build and upload take at least this long log their stage timings.
+const SLOW_BLOCK_WRITE: Duration = Duration::from_secs(1);
+
+/// The time each stage of building one block took, for the log of slow block writes.
+#[derive(Debug, Default)]
+pub struct BlockWriteTimings {
+    stages: Vec<(String, Duration)>,
+    /// `(stage, peak, retained)` bytes the stage allocated less what it freed, counted on
+    /// the threads that ran it and on this node only: the most at once, and what was left
+    /// when the block was built. `build` covers the whole build. A stage that frees what an
+    /// earlier stage allocated counts less than it holds; what other threads allocate for a
+    /// stage, as uploads do, is not counted, and what they free is still counted as held.
+    memory: Vec<(String, usize, usize)>,
+    /// Bytes of the rows written into the block, as the writer received them.
+    input_bytes: usize,
+    /// Memory of the query and the process at the points of the build and the upload.
+    snapshots: Vec<(&'static str, MemorySnapshot)>,
+}
+
+/// The memory each stage of building one block allocates, by stage name.
+#[derive(Default)]
+pub struct BlockWriteMeters {
+    meters: Vec<(String, MemoryMeter)>,
+}
+
+impl BlockWriteMeters {
+    /// Runs `f` with its allocations accounted to the stage `name`.
+    pub fn track<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        let index = match self.meters.iter().position(|(stage, _)| stage == name) {
+            Some(index) => index,
+            None => {
+                self.meters.push((name.to_string(), MemoryMeter::default()));
+                self.meters.len() - 1
+            }
+        };
+        self.meters[index].1.track(f)
+    }
+
+    /// Moves the peak and retained bytes of every stage into `timings`, renaming the stages
+    /// `rename` maps.
+    pub fn report_into(self, timings: &mut BlockWriteTimings, rename: impl Fn(&str) -> String) {
+        for (name, meter) in self.meters {
+            timings.add_memory(&rename(&name), meter.peak_bytes(), meter.bytes());
+        }
+    }
+}
+
+impl BlockWriteTimings {
+    /// Adds `elapsed` to the stage `name`.
+    pub fn add(&mut self, name: &str, elapsed: Duration) {
+        match self.stages.iter_mut().find(|(stage, _)| stage == name) {
+            Some((_, total)) => *total += elapsed,
+            None => self.stages.push((name.to_string(), elapsed)),
+        }
+    }
+
+    /// Runs `f` and adds its time to the stage `name`.
+    pub fn time<T>(&mut self, name: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = f();
+        self.add(name, start.elapsed());
+        result
+    }
+
+    fn total(&self) -> Duration {
+        self.stages.iter().map(|(_, elapsed)| *elapsed).sum()
+    }
+
+    /// Adds the peak and retained bytes of the stage `name`.
+    pub fn add_memory(&mut self, name: &str, peak: usize, retained: usize) {
+        match self.memory.iter_mut().find(|(stage, _, _)| stage == name) {
+            Some((_, total_peak, total_retained)) => {
+                *total_peak = (*total_peak).max(peak);
+                *total_retained += retained;
+            }
+            None => self.memory.push((name.to_string(), peak, retained)),
+        }
+    }
+
+    pub fn add_input_bytes(&mut self, bytes: usize) {
+        self.input_bytes += bytes;
+    }
+
+    /// Records the memory of the query and the process at `point`.
+    pub fn snapshot(&mut self, point: &'static str) {
+        self.snapshots.push((point, MemorySnapshot::current()));
+    }
+
+    /// `stage=peak/retained` MiB of every stage that allocated, the largest peak first.
+    fn report_memory(&self) -> String {
+        let mut stages = self
+            .memory
+            .iter()
+            .filter(|(_, peak, retained)| *peak > 0 || *retained > 0)
+            .collect::<Vec<_>>();
+        stages.sort_by_key(|(_, peak, _)| std::cmp::Reverse(*peak));
+        stages
+            .iter()
+            .map(|(name, peak, retained)| format!("{name}={}/{}", peak >> 20, retained >> 20))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// `[point: query=.. query_peak=.. process=..]` MiB of every snapshot, in order.
+    fn report_snapshots(&self) -> String {
+        self.snapshots
+            .iter()
+            .map(|(point, snapshot)| format!("[{point}: {snapshot}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// `stage=milliseconds` of every stage, the longest first.
+    fn report(&self) -> String {
+        let mut stages = self.stages.iter().collect::<Vec<_>>();
+        stages.sort_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+        stages
+            .iter()
+            .map(|(name, elapsed)| format!("{name}={}", elapsed.as_millis()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 #[derive(Debug)]
-pub struct BlockSerialization {
-    pub block_raw_data: Buffer,
-    pub block_meta: BlockMeta,
-    pub block_indexes: PendingBlockIndexOutput,
-    pub virtual_column_state: Option<VirtualColumnState>,
-    pub path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
-    pub column_hlls: Option<BlockHLLState>,
-    pub column_top_n: Option<BlockTopN>,
+#[doc(hidden)]
+pub struct PendingBlockSerialization {
+    pub(crate) block_raw_data: Buffer,
+    pub(crate) block_meta: BlockMeta,
+    pub(crate) block_indexes: crate::io::write::block_index::PendingBlockIndexOutput,
+    pub(crate) virtual_column_state: Option<VirtualColumnState>,
+    pub(crate) path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    pub(crate) granule_index_state: Option<GranuleIndexState>,
+    pub(crate) granule_index_payloads: Vec<crate::io::granule_index::PendingGranuleIndexPayload>,
+    pub(crate) column_hlls: Option<BlockHLLState>,
+    pub(crate) column_top_n: Option<BlockTopN>,
+    pub(crate) timings: BlockWriteTimings,
+}
+
+impl PendingBlockSerialization {
+    /// Uploads the block and the files it refers to. `concurrent` uploads them in parallel,
+    /// timed as a single stage.
+    async fn write_down(self, dal: &Operator, concurrent: bool) -> Result<ExtendedBlockMeta> {
+        let block_location = self.block_meta.location.0.clone();
+        let mut build = self.timings;
+        let mut upload = BlockWriteTimings::default();
+        let file_size = self.block_raw_data.len();
+        let virtual_columns = self
+            .virtual_column_state
+            .as_ref()
+            .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone());
+        let virtual_column_size = virtual_columns
+            .as_ref()
+            .map_or(0, |meta| meta.virtual_column_size);
+
+        let data = BlockWriter::write_down_data_block(dal, self.block_raw_data, &block_location);
+        let indexes = BlockWriter::write_down_indexes(dal, self.block_indexes);
+        let granule_index = BlockWriter::write_down_granule_index_files(
+            dal,
+            self.granule_index_state,
+            self.granule_index_payloads,
+        );
+        let virtual_column =
+            BlockWriter::write_down_virtual_column_state(dal, self.virtual_column_state);
+        if concurrent {
+            let start = Instant::now();
+            tokio::try_join!(data, indexes, granule_index, virtual_column)?;
+            upload.add("upload_concurrent", start.elapsed());
+        } else {
+            let start = Instant::now();
+            data.await?;
+            upload.add("upload_data", start.elapsed());
+
+            let start = Instant::now();
+            indexes.await?;
+            upload.add("upload_indexes", start.elapsed());
+
+            let start = Instant::now();
+            granule_index.await?;
+            upload.add("upload_granule_index", start.elapsed());
+
+            let start = Instant::now();
+            virtual_column.await?;
+            upload.add("upload_virtual_columns", start.elapsed());
+        }
+        build.snapshot("uploaded");
+
+        if build.total() + upload.total() >= SLOW_BLOCK_WRITE {
+            log::info!(
+                event = "fuse.block_write_stages",
+                location = block_location,
+                rows = self.block_meta.row_count,
+                block_size = self.block_meta.block_size,
+                file_size,
+                virtual_column_size,
+                inverted_index_size = self.block_meta.inverted_index_size.unwrap_or(0),
+                bloom_index_size = self.block_meta.bloom_filter_index_size,
+                build_ms = build.total().as_millis() as u64,
+                upload_ms = upload.total().as_millis() as u64,
+                build_stages = build.report(),
+                upload_stages = upload.report(),
+                input_bytes = build.input_bytes,
+                build_memory_peak_retained_mib = build.report_memory(),
+                memory_mib = build.report_snapshots();
+                "Block write stages"
+            );
+        }
+        let draft_virtual_block_meta = match (virtual_columns, self.path_statistics) {
+            (None, None) => None,
+            (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
+                virtual_columns,
+                path_statistics,
+            }),
+        };
+
+        Ok(ExtendedBlockMeta {
+            block_meta: self.block_meta,
+            draft_virtual_block_meta,
+            column_hlls: self.column_hlls,
+            column_top_n: self.column_top_n,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum BlockSerialization {
+    #[doc(hidden)]
+    Pending(PendingBlockSerialization),
+    Written(ExtendedBlockMeta),
 }
 
 local_block_meta_serde!(BlockSerialization);
@@ -156,13 +386,13 @@ pub struct BlockBuilder {
     pub bloom_columns_map: BTreeMap<FieldIndex, TableField>,
     pub ndv_columns_map: BTreeMap<FieldIndex, TableField>,
     pub top_n: Option<(BTreeMap<FieldIndex, TableField>, usize)>,
+    /// One spec per declared granule-level index; empty makes the granule-level write path a no-op.
+    pub granule_index_specs: Vec<Arc<dyn GranuleIndexSpec>>,
     pub block_index_specs: Vec<Arc<dyn BlockIndexSpec>>,
     pub virtual_column_builder: Option<VirtualColumnBuilder>,
     pub json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     pub table_meta_timestamps: TableMetaTimestamps,
-    /// Indicates whether column_hlls should be serialized into RawBlockHLL
-    /// - true: Output as BlockHLLState::Serialized(RawBlockHLL)
-    /// - false: Output as BlockHLLState::Deserialized(BlockHLL)
+    /// Indicates whether column_hlls should be serialized into RawBlockHLL.
     pub serialize_hll: bool,
     /// Writes column group files, under the column group prefix, instead of block files.
     pub column_group_file: bool,
@@ -171,297 +401,75 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     pub fn build<F>(&self, data_block: DataBlock, f: F) -> Result<BlockSerialization>
     where F: Fn(DataBlock, &ClusterStatsGenerator) -> Result<ClusterStatsState> {
+        let prepare_start = Instant::now();
         let partition_stats = self
             .cluster_stats_gen
             .extract_partition_stats(&data_block)?;
+        // `column_min_max` short-circuits the inline `gen_columns_statistics` pass; the
+        // streaming `ColumnStatisticsState` used by `FuseBlockWriter` does not consume it.
         let ClusterStatsState {
             cluster_stats,
             data_block,
-            column_min_max,
+            column_min_max: _,
         } = f(data_block, &self.cluster_stats_gen)?;
-        let (block_location, block_id) = if self.column_group_file {
-            self.meta_locations
-                .gen_column_group_location(self.table_meta_timestamps)
-        } else {
-            self.meta_locations
-                .gen_block_location(self.table_meta_timestamps)
-        };
-
-        let index_context = BlockIndexWriteContext {
-            func_ctx: self.ctx.get_function_context()?,
-            physical_schema: self.source_schema.clone(),
-            meta_locations: self.meta_locations.clone(),
-            table_meta_timestamps: self.table_meta_timestamps,
-            bloom_location: self.meta_locations.block_bloom_index_location(&block_id),
-            operator: self.operator.clone(),
-            write_settings: self.write_settings.clone(),
-        };
-        let index_writers = self
-            .block_index_specs
-            .iter()
-            .map(|spec| spec.new_writer(index_context.clone()))
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut block_indexes = PendingBlockIndexOutput::default();
-        for mut index_writer in index_writers {
-            index_writer.write(&data_block)?;
-            block_indexes.merge(index_writer.finish()?)?;
-        }
-
-        let mut column_distinct_count = block_indexes
-            .bloom
-            .as_ref()
-            .map(|i| i.column_distinct_count.clone())
-            .unwrap_or_default();
-
-        let top_n = self
-            .top_n
-            .as_ref()
-            .map(|(top_n_columns_map, top_n_size)| (top_n_columns_map, *top_n_size));
-        let mut block_stats_builder = BlockStatsBuilder::new(&self.ndv_columns_map, top_n, None)?;
-        block_stats_builder.add_block(&data_block)?;
-        let block_stats = block_stats_builder.finalize_with_top_n()?;
-        let (column_hlls, column_top_n) = if let Some(stats) = block_stats {
-            (
-                (!stats.hll.is_empty()).then_some(stats.hll),
-                (!stats.top_n.is_empty()).then_some(stats.top_n),
-            )
-        } else {
-            (None, None)
-        };
-        if let Some(hlls) = &column_hlls {
-            for (key, val) in hlls {
-                if let Entry::Vacant(entry) = column_distinct_count.entry(*key) {
-                    entry.insert(val.count());
-                }
-            }
-        }
-
-        let vector_stats = block_indexes
-            .vector
-            .as_mut()
-            .and_then(|vector| vector.statistics.take());
-        let spatial_stats = block_indexes
-            .spatial
-            .as_mut()
-            .and_then(|spatial| spatial.statistics.take());
-
-        let virtual_column_state =
-            if let Some(ref virtual_column_builder) = self.virtual_column_builder {
-                let mut virtual_column_builder = virtual_column_builder.clone();
-                virtual_column_builder.add_block(&data_block)?;
-                let virtual_column_state =
-                    virtual_column_builder.finalize(&self.write_settings, &block_location)?;
-                Some(virtual_column_state)
-            } else {
-                None
-            };
-        let path_statistics = if virtual_column_state.is_some() {
-            virtual_column_state
-                .as_ref()
-                .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
-        } else if let Some(ref statistics_builder) = self.json_path_statistics_builder {
-            let mut statistics_builder = statistics_builder.clone();
-            statistics_builder.add_block(&data_block)?;
-            Some(statistics_builder.finalize())
+        let granule_cluster_columns = if self.write_settings.index_granularity.is_some() {
+            materialize_cluster_key_columns(
+                &data_block,
+                &self.cluster_stats_gen,
+                self.cluster_stats_gen.granule_cluster_key_offsets(),
+            )?
         } else {
             None
         };
-
-        let row_count = data_block.num_rows() as u64;
-        let col_stats = gen_columns_statistics(
-            &data_block,
-            Some(column_distinct_count),
-            &self.source_schema,
-            &self.write_settings.col_stats_truncate_lens,
-            column_min_max,
-        )?;
-
-        let block_size = data_block.estimate_block_size(data_block.num_columns()) as u64;
-        let (col_metas, buffer) = serialize_block_with_column_stats(
-            &self.write_settings,
-            &self.source_schema,
-            Some(&col_stats),
-            data_block,
-        )?;
-        let file_size = buffer.len() as u64;
-        let mut inverted_index_size = None;
-        let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
-        for inverted in &block_indexes.inverted {
-            inverted_index_size = Some(inverted_index_size.unwrap_or(0) + inverted.total_size);
-            inverted_index_metas.push(inverted.to_block_index_meta());
-        }
-        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
-        let block_meta = BlockMeta {
-            row_count,
-            block_size,
-            file_size,
-            col_stats,
-            col_metas,
+        let options = FuseBlockWriteOptions::from_block_builder_parts(
+            self.ctx.clone(),
+            self.operator.clone(),
+            self.meta_locations.clone(),
+            self.source_schema.clone(),
+            self.write_settings.clone(),
+            self.cluster_stats_gen.block_thresholds(),
+            self.bloom_columns_map.clone(),
+            self.ndv_columns_map.clone(),
+            self.top_n.clone(),
+            self.block_index_specs.clone(),
+            self.virtual_column_builder.clone(),
+            self.json_path_statistics_builder.clone(),
+            self.granule_index_specs.clone(),
+            granule_cluster_columns,
+            self.table_meta_timestamps,
+            self.serialize_hll,
+            self.column_group_file,
             cluster_stats,
             partition_stats,
-            location: block_location,
-            bloom_filter_index_location: block_indexes
-                .bloom
-                .as_ref()
-                .map(|v| v.file.location.clone()),
-            bloom_filter_index_size: block_indexes
-                .bloom
-                .as_ref()
-                .map(|v| v.file.size())
-                .unwrap_or_default(),
-            ngram_filter_index_size: block_indexes.bloom.as_ref().and_then(|v| v.ngram_size),
-            vector_index_size: block_indexes
-                .vector
-                .as_ref()
-                .filter(|v| !v.files.is_empty())
-                .map(|v| v.files.iter().map(|(_, file)| file.size()).sum()),
-            vector_index_location: None,
-            vector_index_metas: Some(collect_block_index_metas(
-                block_indexes
-                    .vector
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|v| v.files.iter().map(|(meta, _)| meta.clone())),
-            )),
-            spatial_index_size: block_indexes
-                .spatial
-                .as_ref()
-                .and_then(|v| v.file.as_ref())
-                .map(|file| file.size()),
-            spatial_index_location: block_indexes
-                .spatial
-                .as_ref()
-                .and_then(|v| v.file.as_ref())
-                .map(|file| file.location.clone()),
-            spatial_stats,
-            vector_stats,
-            compression: self.write_settings.table_compression.into(),
-            inverted_index_size,
-            inverted_index_metas: Some(inverted_index_metas),
-            virtual_path_statistics: None,
-            column_groups: Vec::new(),
-            virtual_block_meta: None,
-            create_on: Some(Utc::now()),
-        };
-
-        let column_hlls = column_hlls
-            .map(|hlls| {
-                if self.serialize_hll {
-                    encode_column_hll(&hlls).map(BlockHLLState::Serialized)
-                } else {
-                    Ok(BlockHLLState::Deserialized(hlls))
-                }
-            })
-            .transpose()?;
-        let serialized = BlockSerialization {
-            block_raw_data: buffer,
-            block_meta,
-            block_indexes,
-            virtual_column_state,
-            path_statistics,
-            column_hlls,
-            column_top_n,
-        };
-        Ok(serialized)
+        )?;
+        let mut writer = FuseBlockWriter::create(options)?;
+        writer.add_timing("prepare", prepare_start.elapsed());
+        writer.write(data_block)?;
+        writer.finish()
     }
 }
 
 pub struct BlockWriter;
 
 impl BlockWriter {
-    fn build_extended_block_meta(
-        block_meta: BlockMeta,
-        column_hlls: Option<BlockHLLState>,
-        column_top_n: Option<BlockTopN>,
-        virtual_column_state: Option<&VirtualColumnState>,
-        path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
-    ) -> ExtendedBlockMeta {
-        let draft_virtual_block_meta = match (
-            virtual_column_state
-                .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
-            path_statistics,
-        ) {
-            (None, None) => None,
-            (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
-                virtual_columns,
-                path_statistics,
-            }),
-        };
-        ExtendedBlockMeta {
-            block_meta,
-            draft_virtual_block_meta,
-            column_hlls,
-            column_top_n,
-        }
-    }
-
     pub async fn write_down(
         dal: &Operator,
-        serialized: BlockSerialization,
+        pending: PendingBlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        let block_location = serialized.block_meta.location.0.clone();
-        let extended_block_meta = Self::build_extended_block_meta(
-            serialized.block_meta,
-            serialized.column_hlls,
-            serialized.column_top_n,
-            serialized.virtual_column_state.as_ref(),
-            serialized.path_statistics,
-        );
-
-        Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
-        Self::write_down_block_indexes(dal, serialized.block_indexes).await?;
-        Self::write_down_virtual_column_state(dal, serialized.virtual_column_state).await?;
-
-        Ok(extended_block_meta)
+        pending.write_down(dal, false).await
     }
 
-    /// Concurrent counterpart to [`Self::write_down`]: writes the serialized data block,
-    /// block indexes, and virtual column state in parallel.
+    /// Concurrent counterpart to [`Self::write_down`]: writes the data block, its indexes,
+    /// granule index files, and virtual columns in parallel. A block the writer already
+    /// wrote is returned as is.
     pub async fn write_down_serialized_block_concurrent(
         dal: &Operator,
         serialized: BlockSerialization,
     ) -> Result<ExtendedBlockMeta> {
-        let block_location = serialized.block_meta.location.0.clone();
-        let extended_block_meta = Self::build_extended_block_meta(
-            serialized.block_meta,
-            serialized.column_hlls,
-            serialized.column_top_n,
-            serialized.virtual_column_state.as_ref(),
-            serialized.path_statistics,
-        );
-
-        tokio::try_join!(
-            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
-            Self::write_down_block_indexes(dal, serialized.block_indexes),
-            Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
-        )?;
-
-        Ok(extended_block_meta)
-    }
-
-    pub async fn write_down_block_indexes(
-        dal: &Operator,
-        block_indexes: PendingBlockIndexOutput,
-    ) -> Result<()> {
-        if let Some(bloom) = block_indexes.bloom {
-            let start = Instant::now();
-            let size = bloom.file.write(dal).await?;
-            metrics_inc_block_index_write_nums(1);
-            metrics_inc_block_index_write_nums(size);
-            metrics_inc_block_index_write_milliseconds(start.elapsed().as_millis() as u64);
+        match serialized {
+            BlockSerialization::Pending(pending) => pending.write_down(dal, true).await,
+            BlockSerialization::Written(meta) => Ok(meta),
         }
-        if let Some(vector) = block_indexes.vector {
-            Self::write_down_vector_index_files(dal, vector.files).await?;
-        }
-        if let Some(file) = block_indexes.spatial.and_then(|spatial| spatial.file) {
-            let start = Instant::now();
-            let size = file.write(dal).await?;
-            metrics_inc_block_spatial_index_write_nums(1);
-            metrics_inc_block_spatial_index_write_bytes(size);
-            metrics_inc_block_spatial_index_write_milliseconds(start.elapsed().as_millis() as u64);
-        }
-        Ok(())
     }
 
     pub async fn write_down_data_block(
@@ -475,34 +483,58 @@ impl BlockWriter {
         write_data(raw_block_data, dal, block_location).await?;
 
         metrics_inc_block_write_nums(1);
-        metrics_inc_block_write_nums(size as u64);
+        metrics_inc_block_write_bytes(size as u64);
         metrics_inc_block_write_milliseconds(start.elapsed().as_millis() as u64);
 
+        Ok(())
+    }
+
+    pub async fn write_down_indexes(dal: &Operator, output: PendingBlockIndexOutput) -> Result<()> {
+        if let Some(index) = output.bloom {
+            let start = Instant::now();
+            let size = index.file.write(dal).await?;
+            metrics_inc_block_index_write_nums(1);
+            metrics_inc_block_index_write_bytes(size);
+            metrics_inc_block_index_write_milliseconds(start.elapsed().as_millis() as u64);
+        }
+        // Inverted indexes were written while the block was built.
+        if let Some(index) = output.vector {
+            Self::write_down_vector_index_files(dal, index.files).await?;
+        }
+        if let Some(index) = output.spatial
+            && let Some(file) = index.file
+        {
+            let start = Instant::now();
+            let size = file.write(dal).await?;
+            metrics_inc_block_spatial_index_write_nums(1);
+            metrics_inc_block_spatial_index_write_bytes(size);
+            metrics_inc_block_spatial_index_write_milliseconds(start.elapsed().as_millis() as u64);
+        }
         Ok(())
     }
 
     /// Writes a bloom index to a new path, or one no cache holds: a rebuilt missing index.
     pub async fn write_down_bloom_index_state(
         dal: &Operator,
-        bloom_index_state: Option<BloomIndexState>,
+        state: Option<BloomIndexState>,
     ) -> Result<()> {
-        if let Some(index_state) = bloom_index_state {
-            let start = Instant::now();
-
-            let location = &index_state.location.0;
-            // Owned before the write: an allocation failing after it would skip the eviction.
-            let evicted = [location.clone()];
-            write_data(index_state.data, dal, location).await?;
-            // The path may have been read before, missing: the disk cache keeps no such entry,
-            // but a unit read of it may be queued.
-            DiskCachedStorage::new(dal.clone())
-                .evict_objects(&evicted)
-                .await?;
-
-            metrics_inc_block_index_write_nums(1);
-            metrics_inc_block_index_write_nums(index_state.size);
-            metrics_inc_block_index_write_milliseconds(start.elapsed().as_millis() as u64);
-        }
+        let Some(state) = state else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let size = state.data.len() as u64;
+        let location = &state.location.0;
+        // Owned before the write: an allocation failing after it would skip the eviction.
+        let evicted = [location.clone()];
+        write_data(state.data, dal, location).await?;
+        // The path may have been read before, missing: the disk cache keeps no such entry,
+        // but a unit read of it may be queued.
+        DiskCachedStorage::new(dal.clone())
+            .evict_objects(&evicted)
+            .await?;
+        metrics_inc_block_index_write_nums(1);
+        metrics_inc_block_index_write_bytes(size);
+        metrics_inc_block_index_write_milliseconds(start.elapsed().as_millis() as u64);
         Ok(())
     }
 
@@ -550,18 +582,42 @@ impl BlockWriter {
 
     pub async fn write_down_spatial_index_state(
         dal: &Operator,
-        spatial_index_state: Option<SpatialIndexState>,
+        state: Option<SpatialIndexState>,
     ) -> Result<()> {
-        if let Some(spatial_index_state) = spatial_index_state {
-            let start = Instant::now();
+        let Some(state) = state else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let size = state.data.len() as u64;
+        write_data(state.data, dal, &state.location.0).await?;
+        metrics_inc_block_spatial_index_write_nums(1);
+        metrics_inc_block_spatial_index_write_bytes(size);
+        metrics_inc_block_spatial_index_write_milliseconds(start.elapsed().as_millis() as u64);
+        Ok(())
+    }
 
-            let location = &spatial_index_state.location.0;
-            let index_size = spatial_index_state.size;
-            write_data(spatial_index_state.data, dal, location).await?;
+    pub async fn write_down_granule_index_state(
+        dal: &Operator,
+        granule_index_state: Option<GranuleIndexState>,
+    ) -> Result<()> {
+        let Some(state) = granule_index_state else {
+            return Ok(());
+        };
+        if let Some(mins) = state.mins {
+            write_data(mins.data, dal, &mins.layout.location.0).await?;
+        }
+        write_data(state.offsets.data, dal, &state.offsets.layout.location.0).await
+    }
 
-            metrics_inc_block_spatial_index_write_nums(1);
-            metrics_inc_block_spatial_index_write_bytes(index_size);
-            metrics_inc_block_spatial_index_write_milliseconds(start.elapsed().as_millis() as u64);
+    /// Writes the granule index files of a block and the granule-level index payloads.
+    async fn write_down_granule_index_files(
+        dal: &Operator,
+        granule_index_state: Option<GranuleIndexState>,
+        payloads: Vec<crate::io::granule_index::PendingGranuleIndexPayload>,
+    ) -> Result<()> {
+        Self::write_down_granule_index_state(dal, granule_index_state).await?;
+        for payload in payloads {
+            write_data(payload.data, dal, &payload.location.0).await?;
         }
         Ok(())
     }
@@ -590,5 +646,32 @@ impl BlockWriter {
             metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Unit tests run without the tracking allocator, so the meters read 0 here; the meter
+    // itself is tested in `databend-common-base`.
+    #[test]
+    fn test_block_write_memory_report() {
+        let mut timings = BlockWriteTimings::default();
+        BlockWriteMeters::default().report_into(&mut timings, str::to_string);
+        timings.add_memory("encode", 4 << 20, 1 << 20);
+        timings.add_memory("index_write[bloom]", 8 << 20, 0);
+        timings.add_memory("index_write[bloom]", 2 << 20, 0);
+        timings.add_memory("unused", 0, 0);
+        timings.snapshot("built");
+
+        // Largest peak first, peaks of repeated stages kept at their maximum, idle stages
+        // left out.
+        assert_eq!(timings.report_memory(), "index_write[bloom]=8/0 encode=4/1");
+        assert!(
+            timings.report_snapshots().starts_with("[built: query="),
+            "{}",
+            timings.report_snapshots()
+        );
     }
 }

@@ -39,6 +39,8 @@ use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
+use crate::FuseTable;
+use crate::SegmentLocation;
 use crate::TableContext;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
@@ -54,6 +56,8 @@ use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::SegmentIndex;
+use crate::pruning::PruningContext;
+use crate::pruning::SegmentPruner;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
@@ -73,6 +77,8 @@ pub struct BlockCompactMutator {
     pub partition_key_count: usize,
     pub partition_key_id: Option<u32>,
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    /// `COMPACT WHERE`: only the segments this pruner keeps are compacted.
+    pub segment_pruner: Option<(Arc<PruningContext>, Arc<SegmentPruner>, usize)>,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
 }
@@ -95,6 +101,7 @@ impl BlockCompactMutator {
             partition_key_count: 0,
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
+            segment_pruner: None,
             file_owner,
         }
     }
@@ -140,25 +147,50 @@ impl BlockCompactMutator {
         checker.partition_key_id = self.partition_key_id;
 
         let mut segment_idx = 0;
+        // Segments that may be compacted; the segment limit counts these.
+        let mut candidate_segments = 0;
         let mut is_end = false;
         let mut stop_after_next = false;
         let mut lazy_parts = Vec::new();
         let chunk_size = max_threads * 4;
         for chunk in segment_locations.chunks(chunk_size) {
+            let chunk_start = segment_idx;
+            segment_idx += chunk.len();
             // Read the segments information in parallel.
-            let mut segment_infos = segments_io
-                .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
-                .await?
-                .into_iter()
-                .map(|sg| {
-                    sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
-                        .map(|v| {
-                            let idx = segment_idx;
-                            segment_idx += 1;
-                            (idx, v)
+            let mut segment_infos = match &self.segment_pruner {
+                None => segments_io
+                    .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
+                    .await?
+                    .into_iter()
+                    .zip(chunk_start..)
+                    .map(|(sg, idx)| {
+                        sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+                            .map(|v| (idx, v))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some((pruning_ctx, segment_pruner, max_concurrency)) => {
+                    let locations = chunk
+                        .iter()
+                        .zip(chunk_start..)
+                        .map(|(location, segment_idx)| SegmentLocation {
+                            segment_idx,
+                            location: location.clone(),
+                            snapshot_loc: None,
                         })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                        .collect();
+                    FuseTable::segment_pruning(
+                        pruning_ctx.clone(),
+                        segment_pruner.clone(),
+                        *max_concurrency,
+                        locations,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|(location, info)| (location.segment_idx, info))
+                    .collect()
+                }
+            };
+            candidate_segments += segment_infos.len();
 
             if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
                 let default_cluster_key = cluster_key_info.cluster_key_id();
@@ -212,7 +244,7 @@ impl BlockCompactMutator {
                 self.ctx.set_status_info(&status);
             }
 
-            if is_end || segment_idx >= num_segment_limit {
+            if is_end || candidate_segments >= num_segment_limit {
                 break;
             }
         }

@@ -16472,6 +16472,7 @@ OptimizeTable(
         },
         action: Compact {
             target: Segment,
+            selection: None,
         },
         limit: Some(
             10,
@@ -16499,6 +16500,69 @@ OptimizeTable(
         },
         action: Compact {
             target: Block,
+            selection: None,
+        },
+        limit: Some(
+            10,
+        ),
+    },
+)
+
+
+---------- Input ----------
+OPTIMIZE TABLE t COMPACT WHERE c1 > 0 LIMIT 10;
+---------- Output ---------
+OPTIMIZE TABLE t COMPACT WHERE c1 > 0 LIMIT 10
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                15..16,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        action: Compact {
+            target: Block,
+            selection: Some(
+                BinaryOp {
+                    span: Some(
+                        34..35,
+                    ),
+                    op: Gt,
+                    left: ColumnRef {
+                        span: Some(
+                            31..33,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        31..33,
+                                    ),
+                                    name: "c1",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                    right: Literal {
+                        span: Some(
+                            36..37,
+                        ),
+                        value: UInt64(
+                            0,
+                        ),
+                    },
+                },
+            ),
         },
         limit: Some(
             10,

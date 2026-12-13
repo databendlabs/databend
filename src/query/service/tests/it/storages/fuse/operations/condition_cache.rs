@@ -130,6 +130,7 @@ async fn parts(fixture: &TestFixture, db: &str, table: &str) -> Result<Vec<PartI
                 location.trim_matches('\'').to_string(),
                 None,
                 0,
+                None,
                 rows.parse().unwrap(),
                 HashMap::new(),
                 None,

@@ -451,6 +451,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         location: "test_block".to_string(),
         bloom_filter_index_location: None,
         bloom_filter_index_size: 0,
+        granule_index: None,
         create_on: None,
         nums_rows: num_rows,
         columns_meta: column_metas.clone(),
@@ -605,6 +606,7 @@ async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> R
         sort_min_max: None,
         block_meta_index: None,
         column_groups: vec![],
+        granule_index: None,
     };
     let cref = |n: &str| {
         Expr::ColumnRef(ColumnRef {

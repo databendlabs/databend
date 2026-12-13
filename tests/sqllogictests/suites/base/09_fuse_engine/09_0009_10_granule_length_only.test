@@ -1,0 +1,148 @@
+# Reads of an `index_granularity` table whose string columns a query reads only for their
+# lengths, and whose blocks the statistics show the filter true for every row of. Its pages are
+# read granule by granule, so its strings are decoded by the arrow reader, values and all, and
+# its blocks are not output as a whole when only a part of their granules is read. Every query
+# returns what it returns on the same rows of a table without the option.
+
+statement ok
+create or replace database granule_length_only
+
+statement ok
+use granule_length_only
+
+statement ok
+create table t_plain(id int, k int, s string, n string null) cluster by(k)
+
+statement ok
+create table t_gran(id int, k int, s string, n string null) cluster by(k) index_granularity = 100
+
+statement ok
+insert into t_plain select number, number, if(number % 7 = 0, '', concat('v', to_string(number))), if(number % 5 = 0, null, if(number % 3 = 0, '', repeat('x', number % 50))) from numbers(20000) order by number
+
+statement ok
+insert into t_gran select * from t_plain order by k
+
+query III
+select count(*), sum(octet_length(s)), sum(id) from t_plain where s = ''
+----
+2858 0 28578571
+
+query III
+select count(*), sum(octet_length(s)), sum(id) from t_gran where s = ''
+----
+2858 0 28578571
+
+query II
+select count(*), sum(octet_length(s)) from t_plain where s <> ''
+----
+17142 93331
+
+query II
+select count(*), sum(octet_length(s)) from t_gran where s <> ''
+----
+17142 93331
+
+query III
+select count(*), sum(octet_length(s)), sum(id) from t_plain where s <> '' and k between 5000 and 5210
+----
+181 905 923960
+
+query III
+select count(*), sum(octet_length(s)), sum(id) from t_gran where s <> '' and k between 5000 and 5210
+----
+181 905 923960
+
+query III
+select count(*), count(n), sum(octet_length(n)) from t_plain where k > 100
+----
+19899 15920 265350
+
+query III
+select count(*), count(n), sum(octet_length(n)) from t_gran where k > 100
+----
+19899 15920 265350
+
+query II
+select count(*), sum(id) from t_plain where n = ''
+----
+5333 53326668
+
+query II
+select count(*), sum(id) from t_gran where n = ''
+----
+5333 53326668
+
+query II
+select count(*), sum(id) from t_plain where octet_length(n) > 10 and k < 777
+----
+329 128261
+
+query II
+select count(*), sum(id) from t_gran where octet_length(n) > 10 and k < 777
+----
+329 128261
+
+query I
+select count(*) from t_plain where k >= 0
+----
+20000
+
+query I
+select count(*) from t_gran where k >= 0
+----
+20000
+
+query II
+select count(*), sum(id) from t_plain where k >= 0 and octet_length(s) >= 0
+----
+20000 199990000
+
+query II
+select count(*), sum(id) from t_gran where k >= 0 and octet_length(s) >= 0
+----
+20000 199990000
+
+query II
+select sum(id), sum(octet_length(s)) from t_plain where k >= 0
+----
+199990000 93331
+
+query II
+select sum(id), sum(octet_length(s)) from t_gran where k >= 0
+----
+199990000 93331
+
+query IT
+select id, s from t_plain where k between 300 and 316 and s = '' order by id
+----
+301 (empty)
+308 (empty)
+315 (empty)
+
+query IT
+select id, s from t_gran where k between 300 and 316 and s = '' order by id
+----
+301 (empty)
+308 (empty)
+315 (empty)
+
+query ITT
+select id, s, n from t_plain where k between 9998 and 10002 order by id
+----
+9998 v9998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+9999 v9999 (empty)
+10000 v10000 NULL
+10001 v10001 x
+10002 v10002 (empty)
+
+query ITT
+select id, s, n from t_gran where k between 9998 and 10002 order by id
+----
+9998 v9998 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+9999 v9999 (empty)
+10000 v10000 NULL
+10001 v10001 x
+10002 v10002 (empty)
+
+statement ok
+drop database granule_length_only

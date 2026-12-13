@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
@@ -150,6 +151,7 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
+        push_downs: Option<PushDownInfo>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
         let compact_options = if let Some(v) = self
             .compact_options(limits.segment_limit, limits.block_limit, ctx.cache_policy())
@@ -172,6 +174,19 @@ impl FuseTable {
         mutator.partition_key_count = self.partition_key_count();
         mutator.partition_key_id = self.partition_key_id();
         mutator.virtual_column_layout_policy = self.virtual_column_layout_policy();
+        // `COMPACT WHERE` prunes segments as `RECLUSTER WHERE` does.
+        if push_downs
+            .as_ref()
+            .is_some_and(|push_downs| push_downs.filters.is_some())
+        {
+            mutator.segment_pruner = Some(Self::create_recluster_segment_pruner(
+                &ctx,
+                self.file_owner(),
+                self.schema_with_stream(),
+                self.get_operator(),
+                &push_downs,
+            )?);
+        }
 
         let partitions = mutator.target_select().await?;
         if partitions.is_empty() {

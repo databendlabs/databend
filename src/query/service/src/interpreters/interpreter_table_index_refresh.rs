@@ -81,6 +81,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                 ast::TableIndexType::Ngram => TableIndexType::Ngram,
                 ast::TableIndexType::Vector => TableIndexType::Vector,
                 ast::TableIndexType::Spatial => TableIndexType::Spatial,
+                ast::TableIndexType::Bloom => TableIndexType::Bloom,
             };
             if index.index_type != expected_type {
                 return Err(ErrorCode::RefreshIndexError(format!(

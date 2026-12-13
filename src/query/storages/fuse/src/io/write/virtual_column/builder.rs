@@ -40,7 +40,7 @@ use databend_common_expression::infer_schema_type;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_storages_common_blocks::SerializedParquet;
-use databend_storages_common_blocks::blocks_to_parquet_with_stats;
+use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_index::VirtualColumnNameIndex;
@@ -84,7 +84,10 @@ use crate::index::encode_compact_virtual_column_shared_ids;
 use crate::index::encode_compact_virtual_column_string_table;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::io::granule_index::GranuleMark;
 use crate::io::write::WriteSettings;
+use crate::io::write::granule_index_writer::virtual_offset_marks;
+use crate::io::write::parquet_block_writer::ParquetBlockWriter;
 use crate::io::write::stream::ColumnNDVEstimatorOps;
 use crate::io::write::stream::ColumnStatsOps;
 use crate::io::write::stream::create_column_ndv_estimator;
@@ -95,6 +98,9 @@ const DEFAULT_VIRTUAL_COLUMN_NUMBER: usize = 32;
 #[derive(Debug, Clone)]
 pub struct VirtualColumnState {
     pub data: opendal::Buffer,
+    /// The data page offsets of the granules of the virtual columns, when the parent block is
+    /// written with a granule index; the parent writer merges them into its offsets file.
+    pub(crate) granule_marks: Vec<GranuleMark>,
     pub draft_virtual_block_meta: DraftVirtualBlockMeta,
 }
 
@@ -560,6 +566,18 @@ impl VirtualColumnBuilder {
         write_settings: &WriteSettings,
         location: &Location,
     ) -> Result<VirtualColumnState> {
+        // Standalone refresh cannot change the immutable parent offsets file.
+        self.finalize_with_granules(write_settings, location, None)
+    }
+
+    /// Writes the virtual columns with data pages aligned to granules of `granule_rows` rows,
+    /// and returns their offsets as granule marks; `None` writes them without granules.
+    pub(crate) fn finalize_with_granules(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        granule_rows: Option<usize>,
+    ) -> Result<VirtualColumnState> {
         let source_count = self.variant_fields.len();
         let source_tapes = std::mem::replace(
             &mut self.source_tapes,
@@ -595,6 +613,7 @@ impl VirtualColumnBuilder {
             self.source_tries.iter_mut().for_each(JsonbPathTrie::clear);
             return Ok(VirtualColumnState {
                 data: opendal::Buffer::new(),
+                granule_marks: vec![],
                 draft_virtual_block_meta: DraftVirtualBlockMeta {
                     virtual_columns: None,
                     path_statistics: (!path_statistics.is_empty()).then_some(path_statistics),
@@ -798,20 +817,45 @@ impl VirtualColumnBuilder {
             write_settings.enable_parquet_dictionary,
         );
 
-        let SerializedParquet {
-            payload,
-            metadata: file_meta,
-        } = blocks_to_parquet_with_stats(
-            virtual_block_schema.as_ref(),
-            vec![virtual_block],
+        // Capture aligned pages without serializing a separate offsets file. The
+        // parent writer merges these marks with its own before publishing the block.
+        let props = Arc::new(build_parquet_writer_properties(
             write_settings.table_compression,
-            write_settings.enable_parquet_dictionary,
-            Some(metadata),
+            write_settings.enable_parquet_dictionary && granule_rows.is_none(),
             Some(&columns_statistics),
+            Some(metadata),
+            virtual_block.num_rows(),
+            virtual_block_schema.as_ref(),
             write_settings.data_page_rows,
             write_settings.data_page_bytes,
             write_settings.string_dictionary_page_size,
-        )?;
+        ));
+        let mut writer = ParquetBlockWriter::new(props, virtual_block_schema.clone(), None)
+            .with_page_rows(granule_rows)?;
+        writer.write(virtual_block)?;
+        let SerializedParquet {
+            payload,
+            metadata: file_meta,
+            page_layout,
+        } = writer.finish_plain()?;
+        let virtual_column_location =
+            TableMetaLocationGenerator::gen_virtual_block_location(&location.0);
+        let granule_marks = match granule_rows {
+            Some(rows) => virtual_offset_marks(
+                rows,
+                total_rows,
+                &virtual_column_location,
+                page_layout
+                    .as_deref()
+                    .ok_or_else(|| ErrorCode::Internal("virtual granule page layout is missing"))?,
+                file_meta
+                    .row_group(0)
+                    .columns()
+                    .iter()
+                    .map(|meta| meta.byte_range().0),
+            )?,
+            None => vec![],
+        };
 
         let draft_virtual_column_metas = self.file_meta_to_virtual_column_metas(
             file_meta,
@@ -820,8 +864,6 @@ impl VirtualColumnBuilder {
         )?;
         let data = opendal::Buffer::from(payload);
         let data_size = data.len() as u64;
-        let virtual_column_location =
-            TableMetaLocationGenerator::gen_virtual_block_location(&location.0);
 
         info!(
             "Generated virtual column data for block {}: virtual_columns={}, extracted_paths={}, rows={}, bytes={}",
@@ -833,6 +875,7 @@ impl VirtualColumnBuilder {
         );
         Ok(VirtualColumnState {
             data,
+            granule_marks,
             draft_virtual_block_meta: DraftVirtualBlockMeta {
                 virtual_columns: Some(DraftVirtualColumnBlockMeta {
                     virtual_column_metas: draft_virtual_column_metas,
@@ -1432,5 +1475,228 @@ mod tests {
             let actual_arr = jsonb::RawJsonb::new(arr_bytes(r_idx)).to_string();
             assert_eq!(actual_arr, expected_arr);
         }
+    }
+
+    #[tokio::test]
+    async fn test_virtual_granule_offsets_roundtrip_direct_and_shared() {
+        use std::collections::HashMap;
+
+        use arrow_array::RecordBatch;
+        use databend_common_catalog::plan::VirtualColumnLayout;
+        use databend_common_catalog::plan::VirtualColumnPath;
+        use databend_common_expression::Column;
+        use databend_storages_common_cache::CachePolicy;
+        use databend_storages_common_io::BufferReader;
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::SingleColumnMeta;
+        use opendal::Operator;
+        use opendal::services::Memory;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::io::DataItem;
+        use crate::io::read::column_chunks_to_record_batch;
+        use crate::io::write::granule_index_writer::GranuleIndexFileWriter;
+        use crate::io::write::granule_index_writer::OffsetsIndex;
+        use crate::io::write::granule_index_writer::virtual_offset_mark;
+
+        let variant_column = |values: &[&str]| -> Column {
+            VariantType::from_data(
+                values
+                    .iter()
+                    .map(|value| {
+                        jsonb::parse_value(value.as_bytes())
+                            .unwrap()
+                            .to_vec()
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        crate::test_utils::init_test_globals().unwrap();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "v",
+            TableDataType::Variant,
+        )]));
+        let block = DataBlock::new_from_columns(vec![variant_column(&[
+            r#"{"a":1,"b":"one","c":null}"#,
+            r#"{"a":2,"b":"two"}"#,
+            r#"{}"#,
+            r#"{"a":4,"b":"four","c":4}"#,
+            r#"{"a":5,"b":"five"}"#,
+        ])]);
+        // One direct path and typed shared maps, including empty rows and JSON null.
+        let mut builder = VirtualColumnBuilder::try_create(schema, Default::default())
+            .unwrap()
+            .with_exact_layout(Arc::new(VirtualColumnLayout {
+                direct_paths: vec![VirtualColumnPath {
+                    source_column_id: 0,
+                    path: "a".to_string(),
+                }],
+            }));
+        builder.add_block(&block).unwrap();
+        let settings = WriteSettings {
+            enable_parquet_dictionary: true,
+            index_granularity: Some(2),
+            data_page_rows: Some(1),
+            ..Default::default()
+        };
+        let location = ("table/_b/block.parquet".to_string(), 0);
+        let state = builder
+            .finalize_with_granules(&settings, &location, Some(2))
+            .unwrap();
+        let virtual_location = &state
+            .draft_virtual_block_meta
+            .virtual_columns
+            .as_ref()
+            .unwrap()
+            .virtual_location
+            .0;
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(BufferReader(state.data.clone())).unwrap();
+        let read_schema = TableSchema::try_from(reader.schema().as_ref()).unwrap();
+        let leaf_ids = read_schema.to_leaf_column_ids();
+        let metas = leaf_ids
+            .iter()
+            .zip(reader.metadata().row_group(0).columns())
+            .map(|(id, chunk)| {
+                let (offset, len) = chunk.byte_range();
+                (
+                    *id,
+                    ColumnMeta::Parquet(SingleColumnMeta {
+                        offset,
+                        len,
+                        num_values: chunk.num_values() as u64,
+                    }),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(state.granule_marks.len(), metas.len());
+        assert!(metas.len() > 1);
+        let mut reader = reader.with_batch_size(5).build().unwrap();
+        let expected = reader.next().unwrap().unwrap();
+        assert!(reader.next().is_none());
+        let op = Operator::new(Memory::default()).unwrap().finish();
+        // Virtual marks use the existing offsets serializer, not a separate index.
+        let marks_writer = GranuleIndexFileWriter::new(2, vec![], None, ("offsets".to_string(), 0));
+        let marks = marks_writer
+            .serialize_offsets(&[], 3, state.granule_marks)
+            .unwrap();
+        op.write("offsets", marks.data).await.unwrap();
+        let offsets = OffsetsIndex::load_named(
+            &op,
+            &marks.layout,
+            2,
+            5,
+            &metas,
+            metas.iter().map(|(id, meta)| {
+                (
+                    *id,
+                    virtual_offset_mark(virtual_location, meta.offset_length().0),
+                )
+            }),
+            CachePolicy::BYPASS,
+        )
+        .unwrap();
+        // Simulate segment-local/query ids unrelated to the file's leaf ordinals.
+        let remapped = metas
+            .iter()
+            .map(|(id, meta)| (*id + 100, meta.clone()))
+            .collect::<HashMap<_, _>>();
+        let remapped_offsets = OffsetsIndex::load_named(
+            &op,
+            &marks.layout,
+            2,
+            5,
+            &remapped,
+            remapped.iter().map(|(id, meta)| {
+                (
+                    *id,
+                    virtual_offset_mark(virtual_location, meta.offset_length().0),
+                )
+            }),
+            CachePolicy::BYPASS,
+        )
+        .unwrap();
+        for (id, meta) in &metas {
+            let range = 1..3;
+            assert_eq!(
+                offsets
+                    .column_byte_ranges(*id, meta, std::slice::from_ref(&range))
+                    .unwrap(),
+                remapped_offsets
+                    .column_byte_ranges(*id + 100, meta, std::slice::from_ref(&range))
+                    .unwrap(),
+            );
+        }
+        for (range, rows) in [(1..2, 2..4), (2..3, 4..5)] {
+            let mut chunks = HashMap::new();
+            let mut selected_bytes = 0;
+            for (id, meta) in &metas {
+                let (dictionary, ranges) = offsets
+                    .column_byte_ranges(*id, meta, std::slice::from_ref(&range))
+                    .unwrap();
+                assert!(!dictionary);
+                let byte_range = ranges[0].clone();
+                let mut bytes = Vec::new();
+                for range in ranges {
+                    selected_bytes += range.end - range.start;
+                    bytes.extend_from_slice(
+                        &state
+                            .data
+                            .slice(range.start as usize..range.end as usize)
+                            .to_vec(),
+                    );
+                }
+                chunks.insert(*id, DataItem::GranuleData(bytes.into(), byte_range));
+            }
+            assert!(
+                selected_bytes
+                    < metas
+                        .values()
+                        .map(|meta| meta.offset_length().1)
+                        .sum::<u64>()
+            );
+            let actual: RecordBatch = column_chunks_to_record_batch(
+                &read_schema,
+                rows.len(),
+                &chunks,
+                &settings.table_compression.into(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual, expected.slice(rows.start, rows.len()));
+            use parquet::arrow::arrow_reader::RowSelection;
+            use parquet::arrow::arrow_reader::RowSelector;
+            let empty = column_chunks_to_record_batch(
+                &read_schema,
+                rows.len(),
+                &chunks,
+                &settings.table_compression.into(),
+                Some(RowSelection::from(vec![RowSelector::skip(rows.len())])),
+                None,
+            )
+            .unwrap();
+            assert_eq!(empty.num_rows(), 0);
+        }
+        builder.add_block(&block).unwrap();
+        let refreshed = builder.finalize(&settings, &location).unwrap();
+        assert!(refreshed.granule_marks.is_empty());
+        let refreshed_location = &refreshed
+            .draft_virtual_block_meta
+            .virtual_columns
+            .unwrap()
+            .virtual_location
+            .0;
+        assert_ne!(virtual_location, refreshed_location);
+        assert!(
+            metas.values().all(
+                |meta| !marks.layout.columns.contains_key(&virtual_offset_mark(
+                    refreshed_location,
+                    meta.offset_length().0
+                ))
+            )
+        );
     }
 }

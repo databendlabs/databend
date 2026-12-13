@@ -149,6 +149,7 @@ use crate::FUSE_OPT_KEY_ENABLE_PARQUET_DICTIONARY;
 use crate::FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE;
 use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
+use crate::FUSE_OPT_KEY_INDEX_GRANULARITY;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
 use crate::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
@@ -411,6 +412,16 @@ impl FuseTable {
             .get(FUSE_OPT_KEY_DATA_PAGE_BYTES)
             .and_then(|v| v.parse::<usize>().ok());
 
+        // `index_granularity` drives the page-boundary layout (a page starts on every granule row),
+        // which is independent of clustering: any table can have page offsets recorded. Only the
+        // per-granule min/max *statistics* (built elsewhere on the sorted write path) need a cluster
+        // key. So honor the option regardless of whether a cluster key exists.
+        let index_granularity = self
+            .table_info
+            .options()
+            .get(FUSE_OPT_KEY_INDEX_GRANULARITY)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&g| g > 0);
         let string_dictionary_page_size = self
             .table_info
             .options()
@@ -425,6 +436,7 @@ impl FuseTable {
             enable_parquet_dictionary: enable_parquet_dictionary_encoding,
             data_page_rows,
             data_page_bytes,
+            index_granularity,
             string_dictionary_page_size,
             col_stats_truncate_lens: self
                 .table_info
@@ -712,6 +724,21 @@ impl FuseTable {
 
     pub fn cluster_key_id(&self) -> Option<u32> {
         self.table_info.meta.cluster_key_id()
+    }
+
+    /// True when this table has a linear cluster key and a positive `index_granularity`, i.e. the
+    /// sparse granule index applies. Hilbert-clustered and unclustered tables are excluded — the
+    /// sparse index narrows on a monotonic cluster-key sequence, which only linear clustering
+    /// guarantees within a block.
+    pub fn sparse_granule_index_enabled(&self) -> bool {
+        self.cluster_key_meta().is_some()
+            && self
+                .table_info
+                .meta
+                .options
+                .get(FUSE_OPT_KEY_INDEX_GRANULARITY)
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some_and(|g| g > 0)
     }
 
     fn partition_key_str(&self) -> Option<&str> {
@@ -1708,9 +1735,10 @@ impl Table for FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
+        push_downs: Option<PushDownInfo>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
         self.check_format_supported()?;
-        self.do_compact_blocks(ctx, limits).await
+        self.do_compact_blocks(ctx, limits, push_downs).await
     }
 
     #[async_backtrace::framed]
