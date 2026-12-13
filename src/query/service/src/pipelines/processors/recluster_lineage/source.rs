@@ -74,6 +74,7 @@ use super::cutter::DecodeWork;
 use super::cutter::MAX_WINDOW;
 use super::cutter::StreamCut;
 use super::plan::LineagePlan;
+use super::plan::RECLUSTER_LINEAGE_FALLBACK;
 use super::plan::TaskInput;
 use super::plan::plan_lineage;
 use crate::sessions::QueryContext;
@@ -542,7 +543,7 @@ impl LineageSource {
             .map(|l| self.input.runs[run].files[l.file].as_str())
             .unwrap_or_default();
         ErrorCode::Internal(format!(
-            "recluster lineage stream cannot decode field {field} of block {file} page by page: {detail}; disable enable_range_recluster for this table"
+            "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {field} of block {file} page by page: {detail}"
         ))
     }
 
@@ -606,7 +607,7 @@ impl LineageSource {
                             .decode_field_pages(w.field, w.max_rows, &w.chunks)
                             .map_err(|e| {
                                 ErrorCode::Internal(format!(
-                                    "recluster lineage stream cannot decode field {} of block {err_file} page by page: {}; disable enable_range_recluster for this table",
+                                    "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {} of block {err_file} page by page: {}",
                                     w.field,
                                     e.message()
                                 ))

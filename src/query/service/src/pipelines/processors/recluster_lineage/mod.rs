@@ -20,5 +20,6 @@ mod cutter;
 mod plan;
 mod source;
 
+pub use plan::RECLUSTER_LINEAGE_FALLBACK;
 pub use source::build_recluster_lineage_pipeline;
 pub use source::lineage_key_fields;

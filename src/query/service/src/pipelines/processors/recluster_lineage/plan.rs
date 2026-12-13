@@ -41,6 +41,9 @@ use databend_storages_common_table_meta::meta::Compression;
 
 const LINEAGE_BATCH_ROWS: usize = 65536;
 
+/// Error marker for runtime lineage-gather assumptions that should fall back to range shuffle.
+pub const RECLUSTER_LINEAGE_FALLBACK: &str = "RECLUSTER_LINEAGE_FALLBACK";
+
 /// One Parquet leaf chunk in an input block.
 pub(super) struct LeafChunk {
     pub(super) column_id: ColumnId,
@@ -112,7 +115,7 @@ impl TaskInput {
                 }
                 if !chunks.is_empty() && chunks.len() != field_leaves.len() {
                     return Err(ErrorCode::Internal(format!(
-                        "recluster input block {} stores {} of {} leaves of a field",
+                        "{RECLUSTER_LINEAGE_FALLBACK}: recluster input block {} stores {} of {} leaves of a field",
                         part.location,
                         chunks.len(),
                         field_leaves.len()
@@ -202,7 +205,9 @@ impl RowsTypeVisitor for LineageMerge<'_> {
             }
             for r in 1..rows.len() {
                 if rows.row(r - 1) > rows.row(r) {
-                    return Err(ErrorCode::Internal("recluster input run is not ordered"));
+                    return Err(ErrorCode::Internal(format!(
+                        "{RECLUSTER_LINEAGE_FALLBACK}: recluster input run is not ordered"
+                    )));
                 }
             }
             let n = u32::try_from(block.num_rows())
@@ -374,11 +379,10 @@ mod tests {
             keys: keys(false),
             runs: &[run(&[2, 1], &["b", "a"]), run(&[3], &["c"])],
         };
+        let bad_err = select_row_type(&mut bad, false).unwrap_err();
         assert!(
-            select_row_type(&mut bad, false)
-                .unwrap_err()
-                .message()
-                .contains("not ordered")
+            bad_err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+                && bad_err.message().contains("not ordered")
         );
         Ok(())
     }

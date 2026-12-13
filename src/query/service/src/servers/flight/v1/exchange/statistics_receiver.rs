@@ -27,6 +27,7 @@ use tokio::sync::broadcast::Sender;
 use tokio::sync::broadcast::channel;
 
 use crate::physical_plans::RECLUSTER_RANGE_BUCKET_OVERFLOW;
+use crate::pipelines::processors::recluster_lineage::RECLUSTER_LINEAGE_FALLBACK;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::v1::packets::DataPacket;
 use crate::servers::flight::v1::packets::ProgressInfo;
@@ -161,7 +162,9 @@ impl StatisticsReceiver {
         round_overflowed: &AtomicBool,
         shutdown_tx: &Sender<bool>,
     ) {
-        if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
+        if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+            || cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+        {
             round_overflowed.store(true, Ordering::Release);
             let _ = shutdown_tx.send(true);
             ctx.finish_round_executor(cause.clone());

@@ -274,6 +274,10 @@ pub struct ReclusterFinalCarry {
     // range-sized wave exists; avoids rescanning the same clean/tail chunk on
     // subsequent fallback rounds until `scan_cursor` advances.
     pub(crate) range_exhausted_cursor: Option<usize>,
+    // Disabled for the remainder of this FINAL statement after a runtime
+    // lineage-gather fallback (e.g. session-dependent cluster key reordering
+    // or page-by-page decode incompatibility), so retries use range shuffle.
+    pub(crate) lineage_disabled: bool,
     // Cached candidates must match this cluster key.
     pub(crate) cluster_key_id: u32,
     // Reuse block-meta decode workers across rounds of one FINAL statement.
@@ -293,11 +297,13 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Forgets the scan state, keeping a started vector full pass.
+    /// Forgets the scan state, keeping a started vector full pass and lineage fallback state.
     pub fn reset(&mut self) {
-        let vector_full_pass = self.vector_full_pass.take();
+        let (vector_full_pass, lineage_disabled) =
+            (self.vector_full_pass.take(), self.lineage_disabled);
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
+        self.lineage_disabled = lineage_disabled;
     }
 
     /// Current segment scan cursor in the snapshot for progress reporting.
@@ -309,6 +315,17 @@ impl ReclusterFinalCarry {
     /// so the next round falls back to spill-capable linear recluster.
     pub fn mark_range_exhausted(&mut self) {
         self.range_exhausted_cursor = Some(self.scan_cursor);
+    }
+
+    /// Disable key-first lineage gather for subsequent rounds of this FINAL
+    /// statement so the planner falls back to range bucket shuffle.
+    pub fn disable_lineage_gather(&mut self) {
+        self.lineage_disabled = true;
+    }
+
+    /// Whether key-first lineage gather has been disabled for this FINAL statement.
+    pub fn is_lineage_disabled(&self) -> bool {
+        self.lineage_disabled
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.

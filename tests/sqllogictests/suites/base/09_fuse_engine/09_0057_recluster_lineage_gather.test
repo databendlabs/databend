@@ -237,6 +237,112 @@ SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_l
 ----
 1
 
+# Session-dependent cluster keys (e.g., to_date(ts) across timezones) can make blocks written
+# under one timezone appear unordered under another; lineage gather must fall back cleanly to
+# range shuffle on the next FINAL round and preserve all rows.
+# The 20-block staggered chain triggers lineage_gather=true on both single-node and 3-node
+# clusters (testing both local and remote-worker fallback + segment-claim release before retry).
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE tz_t(
+    ts timestamp not null,
+    id int not null,
+    s string not null
+) CLUSTER BY(to_date(ts), id) row_per_block=6000
+
+statement ok
+CREATE TABLE tz_src AS SELECT row_number() OVER () - 1 AS rn, s FROM w LIMIT 6000
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (0 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (1 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (2 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (3 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (4 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (5 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (6 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (7 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (8 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (9 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (10 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (11 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (12 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (13 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (14 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (15 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (16 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (17 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (18 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (19 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+SET max_threads = 4
+
+statement ok
+CREATE TABLE tz_before AS SELECT count() AS c, sum(id) AS sid, sum(crc32(concat(to_unix_timestamp(ts)::string, ':', id::string, ':', s))) AS chk FROM tz_t
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+ALTER TABLE tz_t RECLUSTER FINAL
+
+query I
+SELECT (a.c = b.c AND a.sid = b.sid AND a.chk = b.chk)::INT FROM tz_before a CROSS JOIN (SELECT count() AS c, sum(id) AS sid, sum(crc32(concat(to_unix_timestamp(ts)::string, ':', id::string, ':', s))) AS chk FROM tz_t) b
+----
+1
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_lineage','tz_t')
+----
+1
+
+statement ok
+UNSET timezone
+
 # Change tracking falls back cleanly and preserves origin identities.
 statement ok
 CREATE TABLE tracked(k int, payload string) CLUSTER BY(k) row_per_block=100 change_tracking=true

@@ -1356,14 +1356,14 @@ impl FuseTable {
         );
         let key_types: Vec<_> = prepared.iter().map(|k| k.data_type.clone()).collect();
         let allow_tight = !self.change_tracking_enabled();
-        let table_supports_lineage =
-            matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
-                && !self.change_tracking_enabled()
-                && !is_materialized_view_engine(self.engine())
-                && !self.schema().fields().iter().any(|f| {
-                    matches!(f.data_type(), TableDataType::AggregateState { .. })
-                        || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
-                });
+        let table_supports_lineage = !carry.lineage_disabled
+            && matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
+            && !self.change_tracking_enabled()
+            && !is_materialized_view_engine(self.engine())
+            && !self.schema().fields().iter().any(|f| {
+                matches!(f.data_type(), TableDataType::AggregateState { .. })
+                    || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
+            });
         let (key_leaf_ids, whole_field_leaf_ids): (HashSet<ColumnId>, HashSet<ColumnId>) =
             if table_supports_lineage {
                 let table_schema = self.schema();
@@ -2338,5 +2338,12 @@ mod tests {
         // Key-dominated tiny block rejected.
         let tiny = make_col_blk(&[(0, 12 << 10), (1, 12 << 10)], 24 << 10);
         assert!(estimate_lineage_stream_costs(&[0], &[&tiny], &keys, &no_whole).is_none());
+
+        // Lineage fallback latch persists across carry resets.
+        let mut carry = ReclusterFinalCarry::default();
+        assert!(!carry.is_lineage_disabled());
+        carry.disable_lineage_gather();
+        carry.reset();
+        assert!(carry.is_lineage_disabled());
     }
 }
