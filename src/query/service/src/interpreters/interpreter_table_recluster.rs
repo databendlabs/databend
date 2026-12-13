@@ -698,13 +698,9 @@ impl ReclusterTableInterpreter {
         } else {
             ReclusterMode::Conservative
         };
-        let use_dist_range = self.plan.is_final
-            && self.ctx.get_cluster().nodes.len() > 1
-            && self
-                .ctx
-                .get_settings()
-                .get_enable_distributed_range_recluster()?;
-        let (candidate, snapshot, removed_segment_indexes) = if use_dist_range
+        let use_range =
+            self.plan.is_final && self.ctx.get_settings().get_enable_range_recluster()?;
+        let (candidate, snapshot, removed_segment_indexes) = if use_range
             && let Some(plan) = fuse_table
                 .plan_distributed_range_recluster(
                     self.ctx.clone(),
@@ -835,24 +831,32 @@ impl ReclusterTableInterpreter {
                     num_buckets: plan.num_buckets,
                     output_schema: DataSchemaRefExt::create(stats_gen.out_fields),
                 });
-                let shuffled = PhysicalPlan::new(Exchange {
-                    input: source,
-                    kind: FragmentKind::GlobalShuffle,
-                    keys: vec![],
-                    allow_adjust_parallelism: false,
-                    ignore_exchange: false,
-                    meta: PhysicalPlanMeta::new("Exchange"),
-                });
-                let node_ids = self
-                    .ctx
-                    .get_cluster()
-                    .get_nodes()
-                    .iter()
-                    .map(|n| n.id.clone())
-                    .collect();
+                let is_dist = self.ctx.get_cluster().nodes.len() > 1;
+                let sink_input = if is_dist {
+                    PhysicalPlan::new(Exchange {
+                        input: source,
+                        kind: FragmentKind::GlobalShuffle,
+                        keys: vec![],
+                        allow_adjust_parallelism: false,
+                        ignore_exchange: false,
+                        meta: PhysicalPlanMeta::new("Exchange"),
+                    })
+                } else {
+                    source
+                };
+                let node_ids = if is_dist {
+                    self.ctx
+                        .get_cluster()
+                        .get_nodes()
+                        .iter()
+                        .map(|n| n.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let sink = PhysicalPlan::new(ReclusterRangeSink {
                     meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
-                    input: shuffled,
+                    input: sink_input,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
                     level: plan.level,
@@ -864,10 +868,11 @@ impl ReclusterTableInterpreter {
                     node_ids,
                     tight_blocks_by_node: plan.tight_blocks_by_node,
                     virtual_column_layout: plan.virtual_column_layout,
+                    is_local: !is_dist,
                 });
                 (
                     sink,
-                    true,
+                    is_dist,
                     plan.remained_blocks,
                     plan.virtual_schemas,
                     plan.removed_segment_indexes,
