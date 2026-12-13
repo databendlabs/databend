@@ -86,6 +86,7 @@ use crate::physical_plans::ReclusterRangeSource;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
+use crate::pipelines::processors::recluster_lineage::RECLUSTER_LINEAGE_FALLBACK;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
@@ -103,6 +104,17 @@ const MAX_SEGMENT_CLAIM_RETRIES: usize = 3;
 const ZONE_MAP_REFRESH_ROUNDS: usize = 10;
 /// Live status update cadence while a recluster round pipeline is executing.
 const RECLUSTER_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
+    matches!(
+        err.code(),
+        ErrorCode::LEASE_EXPIRED
+            | ErrorCode::TABLE_ALREADY_LOCKED
+            | ErrorCode::TABLE_VERSION_MISMATCHED
+            | ErrorCode::UNRESOLVABLE_CONFLICT
+    ) || err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+        || (allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReclusterRoundOutcome {
@@ -262,15 +274,16 @@ impl Interpreter for ReclusterTableInterpreter {
                         }
                     }
                     Err(e) => {
-                        if is_final
-                            && (matches!(
-                                e.code(),
-                                ErrorCode::LEASE_EXPIRED
-                                    | ErrorCode::TABLE_ALREADY_LOCKED
-                                    | ErrorCode::TABLE_VERSION_MISMATCHED
-                                    | ErrorCode::UNRESOLVABLE_CONFLICT
-                            ) || e.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW))
+                        let allow_lineage_fallback = !linear_final_carry.is_lineage_disabled();
+                        let retryable =
+                            is_final && is_retryable_recluster_error(&e, allow_lineage_fallback);
+                        if retryable
+                            && allow_lineage_fallback
+                            && e.message().contains(RECLUSTER_LINEAGE_FALLBACK)
                         {
+                            linear_final_carry.disable_lineage_gather();
+                        }
+                        if retryable {
                             // Keep FINAL carry across retryable conflicts. FINAL is
                             // a bounded fixed scan and does not restart from table
                             // head to chase concurrent snapshot drift.
@@ -585,7 +598,24 @@ impl ReclusterTableInterpreter {
             self.ctx.next_exchange_generation();
         }
         let mut build_res =
-            build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
+            match build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await {
+                Ok(res) => res,
+                Err(err) => {
+                    drop(claim_guard);
+                    if self.plan.is_final
+                        && is_retryable_recluster_error(
+                            &err,
+                            !linear_final_carry.is_lineage_disabled(),
+                        )
+                        && let Some(claim_manager) = &claim_manager
+                    {
+                        claim_manager
+                            .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
         build_res.main_pipeline.add_lock_guard(claim_guard);
         {
             let ctx = self.ctx.clone();
@@ -661,19 +691,24 @@ impl ReclusterTableInterpreter {
         };
 
         // Make sure the executor and any pipeline-held claim start releasing before an error is
-        // returned to the FINAL loop for another round. Claim release remains asynchronous, so a
-        // retry may rarely observe this round's claim and skip those segments. This best-effort
-        // window is acceptable: refresh and task planning normally outlast claim cleanup, and any
-        // skipped work remains eligible for a later recluster.
+        // returned to the FINAL loop for another round, and wait for Meta to remove this query's
+        // claim on retryable errors so the next round does not skip its own segments.
         drop(complete_executor);
         self.ctx.clear_pending_round_error();
         self.ctx.reset_remote_nodes_memory_usage();
 
-        if let Err(err) = &execution_result
-            && is_range
-            && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
-        {
-            linear_final_carry.mark_range_exhausted();
+        if let Err(err) = &execution_result {
+            if is_range && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
+                linear_final_carry.mark_range_exhausted();
+            }
+            if self.plan.is_final
+                && is_retryable_recluster_error(err, !linear_final_carry.is_lineage_disabled())
+                && let Some(claim_manager) = &claim_manager
+            {
+                claim_manager
+                    .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
+                    .await;
+            }
         }
         execution_result?;
         Ok(ReclusterRoundOutcome::Committed)
@@ -867,6 +902,7 @@ impl ReclusterTableInterpreter {
                     buckets_per_node: plan.buckets_per_node,
                     node_ids,
                     tight_blocks_by_node: plan.tight_blocks_by_node,
+                    use_lineage_gather: plan.use_lineage_gather,
                     virtual_column_layout: plan.virtual_column_layout,
                     is_local: !is_dist,
                 });
@@ -1138,5 +1174,30 @@ impl ReclusterProgress {
         ));
         parts.push(tail);
         ctx.set_status_info(&parts.join(" | "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_retryable_recluster_error_bounds_lineage_fallback() {
+        let lineage_err = ErrorCode::Internal(format!(
+            "{RECLUSTER_LINEAGE_FALLBACK}: recluster input run is not ordered"
+        ));
+        assert!(is_retryable_recluster_error(&lineage_err, true));
+        assert!(!is_retryable_recluster_error(&lineage_err, false));
+
+        let overflow_err = ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: cap"));
+        assert!(is_retryable_recluster_error(&overflow_err, false));
+        assert!(is_retryable_recluster_error(
+            &ErrorCode::TableVersionMismatched("conflict"),
+            false,
+        ));
+        assert!(!is_retryable_recluster_error(
+            &ErrorCode::Internal("other error"),
+            true,
+        ));
     }
 }
