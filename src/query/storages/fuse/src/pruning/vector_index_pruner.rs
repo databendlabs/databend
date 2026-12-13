@@ -358,9 +358,7 @@ impl VectorIndexPruner {
         let query_settings = pruning_ctx.ctx.get_settings();
         // See `CentroidSearchBudget` for why only the vector cluster key column.
         let clustered = cluster_column == Some(vector_index.column_id);
-        let centroid_budget = (clustered
-            && query_settings.get_enable_vector_search_block_budget()?)
-        .then(|| CentroidSearchBudget {
+        let centroid_budget = clustered.then(|| CentroidSearchBudget {
             base_rows: BlockThresholds::default_vector_min_rows(query_values.len()),
         });
         let refine_options = VectorIndexSearchOptions::new(

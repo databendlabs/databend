@@ -211,7 +211,7 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 fn vector_prune_settings(
     ctx: &Arc<dyn TableContext>,
     push_downs: &PushDownInfo,
-) -> Result<Option<[u64; 3]>> {
+) -> Result<Option<[u64; 2]>> {
     if push_downs.vector_index.is_none() {
         return Ok(None);
     }
@@ -219,7 +219,6 @@ fn vector_prune_settings(
     Ok(Some([
         settings.get_vector_refine_factor()?,
         settings.get_vector_search_ef()?,
-        settings.get_enable_vector_search_block_budget()? as u64,
     ]))
 }
 
@@ -242,7 +241,7 @@ fn deterministic_prune_cache_key(
     func_ctx: &FunctionContext,
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
-    vector_settings: Option<[u64; 3]>,
+    vector_settings: Option<[u64; 2]>,
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;

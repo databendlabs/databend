@@ -1108,10 +1108,6 @@ impl Settings {
         self.try_get_u64("vector_search_ef")
     }
 
-    pub fn get_enable_vector_search_block_budget(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_vector_search_block_budget")? == 1)
-    }
-
     pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
         self.try_get_u64("vector_index_build_threshold")
     }

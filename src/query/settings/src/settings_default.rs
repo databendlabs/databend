@@ -1725,13 +1725,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("enable_vector_search_block_budget", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Vector TopN on the vector cluster key searches blocks with farther centroids with fewer candidates and a smaller HNSW ef, and larger blocks with a larger ef. 0 searches every block alike.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("vector_index_build_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10000),
                     desc: "Blocks with fewer rows get no vector index file; queries score them from the vector column. Best set globally.",
