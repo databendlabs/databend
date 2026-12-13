@@ -33,8 +33,10 @@ CREATE TABLE t_mixed (
     t1 VARCHAR
 ) ROW_PER_BLOCK = 20000 BLOCK_SIZE_THRESHOLD = 134217728
 
+# Use numbers_local with max_threads = 2 (> fake_partitions = 1) so even a
+# multi-node cluster executes a single local partition and writes one block.
 statement ok
-SETTINGS (max_threads = 1, max_block_size = 20000, max_block_bytes = 134217728)
+SETTINGS (max_threads = 2, max_block_size = 20000, max_block_bytes = 134217728)
 INSERT INTO t_mixed
 SELECT
     number,
@@ -65,7 +67,7 @@ SELECT
     END,
     number * 29 + 5,
     concat('t_', to_string(number % 53))
-FROM numbers(14000)
+FROM numbers_local(14000)
 
 # Confirm single block exceeds the 12 MiB adaptive split threshold.
 query IB
