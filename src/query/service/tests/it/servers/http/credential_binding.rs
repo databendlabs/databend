@@ -36,15 +36,15 @@ use super::http_query_handlers::TestQueryResponse;
 use super::http_query_handlers::create_endpoint;
 use super::http_query_handlers::post_sql_to_endpoint_new_session;
 
-/// The test config without the watched copy of users (`user` in `cache.meta_service_caches`):
-/// these tests check a login right after `ALTER USER` or `DROP USER`, which the copy sees only
-/// after the watch delay.
+/// The test config without the watched copies of users and global settings (`user` and
+/// `setting` in `cache.meta_service_caches`): these tests check a login right after `ALTER USER`,
+/// `DROP USER` or `SET GLOBAL network_policy`, which the copies see only after the watch delay.
 fn config() -> InnerConfig {
     let mut config = ConfigBuilder::create().build();
     config
         .cache
         .meta_service_caches
-        .retain(|cache| *cache != MetaServiceCache::User);
+        .retain(|cache| !matches!(cache, MetaServiceCache::User | MetaServiceCache::Setting));
     config
 }
 
