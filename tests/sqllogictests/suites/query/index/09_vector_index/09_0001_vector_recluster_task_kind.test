@@ -109,6 +109,68 @@ select count() > 1, sum(row_count) from fuse_block('vector_recluster_task_kind',
 ----
 1 1000
 
+# A vector TopN on the cluster key searches far blocks with a quarter of the
+# candidates. 11 blocks of 1 row near the query and a far block of 100 rows: the
+# far block returns 13 candidates for LIMIT 50, 24 in all, so the blocks are
+# searched again in full and the 39 other rows of the far block get their distance,
+# not the placeholder of unscored rows.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+create table far_block(id int, embedding vector(2), vector index idx(embedding) distance='l2') cluster by(embedding)
+
+statement ok
+insert into far_block values (1, [1, 0])
+
+statement ok
+insert into far_block values (2, [2, 0])
+
+statement ok
+insert into far_block values (3, [3, 0])
+
+statement ok
+insert into far_block values (4, [4, 0])
+
+statement ok
+insert into far_block values (5, [5, 0])
+
+statement ok
+insert into far_block values (6, [6, 0])
+
+statement ok
+insert into far_block values (7, [7, 0])
+
+statement ok
+insert into far_block values (8, [8, 0])
+
+statement ok
+insert into far_block values (9, [9, 0])
+
+statement ok
+insert into far_block values (10, [10, 0])
+
+statement ok
+insert into far_block values (11, [11, 0])
+
+statement ok
+insert into far_block select number + 100, [number + 100, 0]::vector(2) from numbers(100)
+
+# More than 8 blocks, all with an index file: the budget applies. A cluster may
+# split the far rows into more blocks.
+query BB
+select count() >= 12, count_if(vector_index_size > 0) = count() from fuse_block('vector_recluster_task_kind', 'far_block')
+----
+1 1
+
+query IIB
+select count(), count_if(id <= 11), max(d) < 200 from (select id, l2_distance(embedding, [0, 0]::vector(2)) as d from far_block order by d limit 50)
+----
+50 11 1
+
+statement ok
+set enable_compact_after_write = 1
+
 statement error 1301
 alter table big_blocks set options(vector_block_size = '-1')
 
