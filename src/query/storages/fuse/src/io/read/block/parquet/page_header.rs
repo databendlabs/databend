@@ -167,6 +167,11 @@ pub struct PageHeader {
 }
 
 impl PageHeader {
+    /// Whether this data page uses dictionary encoding.
+    pub fn is_dictionary_encoded(&self) -> bool {
+        matches!(self.encoding, Some(PLAIN_DICTIONARY | RLE_DICTIONARY))
+    }
+
     fn read(input: &mut Input) -> Option<PageHeader> {
         let mut header = PageHeader {
             page_type: 0,

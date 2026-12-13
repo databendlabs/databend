@@ -29,9 +29,13 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::types::DataType;
 use databend_storages_common_blocks::trusted_utf8_schema;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
@@ -44,6 +48,7 @@ use parquet::arrow::parquet_to_arrow_field_levels;
 use parquet::basic::Compression as ParquetCompression;
 use parquet::schema::types::SchemaDescPtr;
 
+use crate::io::BlockReader;
 use crate::io::read::block::block_reader_merge_io::DataItem;
 use crate::io::read::block::parquet::adapter::RowGroupImplBuilder;
 
@@ -397,6 +402,63 @@ pub(super) fn column_chunks_record_reader<'a>(
         batch_size,
         selection,
     )?)
+}
+
+impl BlockReader {
+    /// Parquet leaves of projected field `index`, each paired with whether it is repeated.
+    pub fn field_leaves(&self, index: usize) -> Vec<(ColumnId, bool)> {
+        self.projected_schema.fields[index]
+            .leaf_column_ids()
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    self.parquet_read_schema
+                        .is_repeated_leaf(id)
+                        .unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    /// Default value of projected field `index` when absent from a block.
+    pub fn default_value(&self, index: usize) -> &Scalar {
+        &self.default_vals[index]
+    }
+
+    /// Decodes projected field `index` from leaf chunks holding whole pages (optional dictionary
+    /// page + data pages) starting on a row boundary.
+    pub fn decode_field_pages(
+        &self,
+        index: usize,
+        max_rows: usize,
+        chunks: &[(ColumnId, Buffer, Compression)],
+    ) -> databend_common_exception::Result<Column> {
+        let data_type: DataType = self.projected_schema.fields[index].data_type().into();
+        let default_codec = chunks.first().map_or(Compression::None, |c| c.2);
+        let codecs: HashMap<_, _> = chunks.iter().map(|&(id, _, c)| (id, c)).collect();
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            None,
+            max_rows,
+            chunks.iter().map(|(id, buf, _)| (id, buf)),
+            default_codec,
+            |id| codecs.get(&id).copied().unwrap_or(default_codec),
+            None,
+            max_rows.max(1),
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        for batch in reader {
+            let array = super::column_by_name(&batch?, &self.parquet_name_paths[index]);
+            columns.push(Column::from_arrow_rs(array, &data_type)?);
+        }
+        match columns.len() {
+            0 => Ok(ColumnBuilder::with_capacity(&data_type, 0).build()),
+            1 => Ok(columns.pop().unwrap()),
+            _ => Column::concat_columns(columns),
+        }
+    }
 }
 
 #[cfg(test)]

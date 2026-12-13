@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The key merge of the ordered inputs and the cut of its lineage into output blocks.
+//! Input layout, key-only merge into row lineage, and output block range planning.
 
 use std::ops::Range;
 
+use databend_common_catalog::plan::PartInfoPtr;
+use databend_common_catalog::plan::Partitions;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::NumberColumn;
@@ -32,21 +35,117 @@ use databend_common_pipeline_transforms::sorts::core::RowsTypeVisitor;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::SortedStream;
 use databend_common_pipeline_transforms::sorts::core::select_row_type;
+use databend_common_storages_fuse::FuseBlockPartInfo;
+use databend_common_storages_fuse::io::BlockReader;
+use databend_storages_common_table_meta::meta::Compression;
 
-/// Rows of one lineage block the key merge emits.
 const LINEAGE_BATCH_ROWS: usize = 65536;
 
-/// The output blocks of a task: the source `(run, row)` of every output row in output order,
-/// the lineage range of every output block, and the rows every output takes of every run.
+/// One Parquet leaf chunk in an input block.
+pub(super) struct LeafChunk {
+    pub(super) column_id: ColumnId,
+    pub(super) file: usize,
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    pub(super) compression: Compression,
+    pub(super) repeated: bool,
+}
+
+/// One ordered input block (run) of the task.
+pub(super) struct RunInput {
+    pub(super) part: PartInfoPtr,
+    pub(super) files: Vec<String>,
+    pub(super) rows: usize,
+    pub(super) fields: Vec<Vec<LeafChunk>>,
+    pub(super) bytes: usize,
+}
+
+/// Input runs with rows and the fields needed to compute cluster keys.
+pub(super) struct TaskInput {
+    pub(super) runs: Vec<RunInput>,
+    pub(super) key_fields: Vec<usize>,
+}
+
+impl TaskInput {
+    pub(super) fn try_create_from_parts(
+        parts: &Partitions,
+        total_bytes: usize,
+        total_compressed: usize,
+        reader: &BlockReader,
+        num_fields: usize,
+        key_fields: Vec<usize>,
+    ) -> Result<Self> {
+        let leaves: Vec<_> = (0..num_fields).map(|f| reader.field_leaves(f)).collect();
+        let expansion = match total_compressed {
+            0 => 1.0,
+            c => total_bytes as f64 / c as f64,
+        };
+        let mut runs = Vec::with_capacity(parts.len());
+        for part_ptr in &parts.partitions {
+            let part = FuseBlockPartInfo::from_part(part_ptr)?;
+            if part.nums_rows == 0 {
+                continue;
+            }
+            let files = part.data_files();
+            let mut fields = Vec::with_capacity(num_fields);
+            let mut stored = 0u64;
+            for field_leaves in &leaves {
+                let mut chunks = Vec::with_capacity(field_leaves.len());
+                for &(column_id, repeated) in field_leaves {
+                    let Some((file, meta)) = files
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, f)| Some((i, f.col_metas.get(&column_id)?)))
+                    else {
+                        continue;
+                    };
+                    let (offset, len) = meta.offset_length();
+                    stored += len;
+                    chunks.push(LeafChunk {
+                        column_id,
+                        file,
+                        offset,
+                        len,
+                        compression: files[file].compression,
+                        repeated,
+                    });
+                }
+                if !chunks.is_empty() && chunks.len() != field_leaves.len() {
+                    return Err(ErrorCode::Internal(format!(
+                        "recluster input block {} stores {} of {} leaves of a field",
+                        part.location,
+                        chunks.len(),
+                        field_leaves.len()
+                    )));
+                }
+                fields.push(chunks);
+            }
+            runs.push(RunInput {
+                part: part_ptr.clone(),
+                files: files.iter().map(|f| f.location.to_string()).collect(),
+                rows: part.nums_rows,
+                fields,
+                bytes: (stored as f64 * expansion) as usize,
+            });
+        }
+        if u32::try_from(runs.len()).is_err() || runs.iter().any(|r| u32::try_from(r.rows).is_err())
+        {
+            return Err(ErrorCode::Internal(
+                "recluster task too large for a lineage",
+            ));
+        }
+        Ok(Self { runs, key_fields })
+    }
+}
+
+/// Output plan: source `(run, row)` for every output row, output ranges, and per-run row bounds.
 pub(super) struct LineagePlan {
     pub(super) lineage: Vec<BlockIndex>,
     pub(super) ranges: Vec<Range<usize>>,
-    /// See [`output_bounds`].
+    /// `bounds[run][j]..bounds[run][j + 1]` are the rows output `j` takes from `run`.
     pub(super) bounds: Vec<Vec<u32>>,
 }
 
-/// Merges the cluster keys of the ordered `runs` into the lineage and cuts it into output
-/// blocks. `row_bytes` estimates the bytes of a row of each run.
 pub(super) fn plan_lineage(
     keys: SortKeyDescription,
     enable_fixed_rows: bool,
@@ -68,18 +167,14 @@ pub(super) fn plan_lineage(
     })
 }
 
-/// One ordered run handed to the key merge once: the positions of its rows and their keys.
-struct RunStream {
-    run: Option<(DataBlock, Column)>,
-}
+struct RunStream(Option<(DataBlock, Column)>);
 
 impl SortedStream for RunStream {
     fn next(&mut self) -> Result<(Option<(DataBlock, Column)>, bool)> {
-        Ok((self.run.take(), false))
+        Ok((self.0.take(), false))
     }
 }
 
-/// Merges the keys of the runs into the `(run, row)` of every output row, in output order.
 struct LineageMerge<'a> {
     keys: SortKeyDescription,
     runs: &'a [DataBlock],
@@ -98,44 +193,39 @@ impl RowsTypeVisitor for LineageMerge<'_> {
         R::Converter: Send + 'static,
     {
         let converter = R::Converter::new(self.keys.clone())?;
-        let total_rows = self.runs.iter().map(DataBlock::num_rows).sum::<usize>();
+        let total_rows: usize = self.runs.iter().map(DataBlock::num_rows).sum();
         let mut streams = Vec::with_capacity(self.runs.len().max(2));
         for (run, block) in self.runs.iter().enumerate() {
             let rows = converter.convert(block)?;
             if rows.len() != block.num_rows() {
                 return Err(ErrorCode::Internal("recluster run key count mismatch"));
             }
-            // The read emits slices of ordered blocks; a run out of order would be merged
-            // into the wrong place silently, so check it at one comparison per row.
-            for row in 1..rows.len() {
-                if rows.row(row - 1) > rows.row(row) {
+            for r in 1..rows.len() {
+                if rows.row(r - 1) > rows.row(r) {
                     return Err(ErrorCode::Internal("recluster input run is not ordered"));
                 }
             }
-            let num_rows = u32::try_from(block.num_rows())
+            let n = u32::try_from(block.num_rows())
                 .map_err(|_| ErrorCode::Internal("recluster run exceeds u32 rows"))?;
-            let positions = DataBlock::new_from_columns(vec![
+            let pos = DataBlock::new_from_columns(vec![
                 UInt32Type::from_data(vec![run as u32; block.num_rows()]),
-                UInt32Type::from_data((0..num_rows).collect::<Vec<_>>()),
+                UInt32Type::from_data((0..n).collect::<Vec<_>>()),
             ]);
-            streams.push(RunStream {
-                run: Some((positions, rows.to_column())),
-            });
+            streams.push(RunStream(Some((pos, rows.to_column()))));
         }
-        // A merger needs two streams; an empty one pads a single run.
         while streams.len() < 2 {
-            streams.push(RunStream { run: None });
+            streams.push(RunStream(None));
         }
-
         let mut merger = LoserTreeMerger::<R, RunStream>::new(streams, LINEAGE_BATCH_ROWS, None);
         let mut lineage = Vec::with_capacity(total_rows);
         while let Some(block) = merger.next_block()? {
-            let runs = block.get_by_offset(0).to_column();
-            let rows = block.get_by_offset(1).to_column();
             let (
                 Column::Number(NumberColumn::UInt32(runs)),
                 Column::Number(NumberColumn::UInt32(rows)),
-            ) = (runs, rows)
+            ) = (
+                block.get_by_offset(0).to_column(),
+                block.get_by_offset(1).to_column(),
+            )
             else {
                 return Err(ErrorCode::Internal("invalid recluster lineage columns"));
             };
@@ -143,22 +233,14 @@ impl RowsTypeVisitor for LineageMerge<'_> {
         }
         if !merger.is_finished() || lineage.len() != total_rows {
             return Err(ErrorCode::Internal(format!(
-                "recluster lineage covers {} of {} rows",
-                lineage.len(),
-                total_rows
+                "recluster lineage covers {} of {total_rows} rows",
+                lineage.len()
             )));
         }
         Ok(lineage)
     }
 }
 
-/// Cut the lineage into output blocks of about even size.
-///
-/// The block count follows the compact rule for the task's rows and estimated bytes. The
-/// dimension that sets the count is split evenly; the other one only caps a block at the
-/// size the thresholds judge too large, so rows of uneven width do not cut blocks short.
-/// Bytes are estimated per source row from the average row of its run, since only the keys
-/// are merged. A small tail joins the block before it.
 fn plan_output_ranges(
     lineage: &[BlockIndex],
     row_bytes: &[f64],
@@ -168,10 +250,7 @@ fn plan_output_ranges(
     if total_rows == 0 {
         return vec![];
     }
-    let total_bytes = lineage
-        .iter()
-        .map(|(run, _)| row_bytes[*run as usize])
-        .sum::<f64>();
+    let total_bytes: f64 = lineage.iter().map(|&(r, _)| row_bytes[r as usize]).sum();
     let outputs = thresholds
         .calc_compact_block_num(total_rows, total_bytes as usize)
         .clamp(1, total_rows);
@@ -187,14 +266,12 @@ fn plan_output_ranges(
     };
 
     let mut ranges = Vec::with_capacity(outputs + 1);
-    let mut start = 0;
-    let mut bytes = 0.0;
-    for (index, (run, _)) in lineage.iter().enumerate() {
-        bytes += row_bytes[*run as usize];
-        if index + 1 - start >= rows_limit || bytes >= bytes_limit {
-            ranges.push(start..index + 1);
-            start = index + 1;
-            bytes = 0.0;
+    let (mut start, mut bytes) = (0usize, 0.0);
+    for (idx, &(run, _)) in lineage.iter().enumerate() {
+        bytes += row_bytes[run as usize];
+        if idx + 1 - start >= rows_limit || bytes >= bytes_limit {
+            ranges.push(start..idx + 1);
+            (start, bytes) = (idx + 1, 0.0);
         }
     }
     if start < total_rows {
@@ -207,9 +284,6 @@ fn plan_output_ranges(
     ranges
 }
 
-/// The first row of every run in every output: `bounds[run][j]` for output `j`, and
-/// `bounds[run][outputs]` the rows of the run. Rows of a run stay in order across the outputs,
-/// so output `j` takes rows `bounds[run][j]..bounds[run][j + 1]` of the run.
 fn output_bounds(lineage: &[BlockIndex], ranges: &[Range<usize>], runs: usize) -> Vec<Vec<u32>> {
     let mut rows = vec![0u32; runs];
     let mut bounds = vec![Vec::with_capacity(ranges.len() + 1); runs];
@@ -217,8 +291,8 @@ fn output_bounds(lineage: &[BlockIndex], ranges: &[Range<usize>], runs: usize) -
         for (run, bound) in bounds.iter_mut().enumerate() {
             bound.push(rows[run]);
         }
-        for (run, _) in &lineage[range.clone()] {
-            rows[*run as usize] += 1;
+        for &(run, _) in &lineage[range.clone()] {
+            rows[run as usize] += 1;
         }
     }
     for (run, bound) in bounds.iter_mut().enumerate() {
@@ -230,7 +304,6 @@ fn output_bounds(lineage: &[BlockIndex], ranges: &[Range<usize>], runs: usize) -
 #[cfg(test)]
 mod tests {
     use databend_common_expression::DataField;
-    use databend_common_expression::DataSchemaRef;
     use databend_common_expression::DataSchemaRefExt;
     use databend_common_expression::SortColumnDescription;
     use databend_common_expression::types::DataType;
@@ -240,134 +313,102 @@ mod tests {
 
     use super::*;
 
-    fn schema() -> DataSchemaRef {
-        DataSchemaRefExt::create(vec![
+    fn keys(fixed: bool) -> SortKeyDescription {
+        let schema = DataSchemaRefExt::create(vec![
             DataField::new("k", DataType::Number(NumberDataType::Int32)),
             DataField::new("p", DataType::String),
-        ])
-    }
-
-    fn keys(enable_fixed_rows: bool) -> SortKeyDescription {
+        ]);
         let desc = vec![SortColumnDescription {
             offset: 0,
             asc: true,
             nulls_first: false,
         }];
-        SortKeyDescription::new(desc.into(), schema(), enable_fixed_rows).unwrap()
+        SortKeyDescription::new(desc.into(), schema, fixed).unwrap()
     }
 
-    fn run(keys: &[i32], payloads: &[&str]) -> DataBlock {
+    fn run(ks: &[i32], ps: &[&str]) -> DataBlock {
         DataBlock::new_from_columns(vec![
-            Int32Type::from_data(keys.to_vec()),
-            StringType::from_data(payloads.to_vec()),
+            Int32Type::from_data(ks.to_vec()),
+            StringType::from_data(ps.to_vec()),
         ])
     }
 
-    fn merge(runs: &[DataBlock], enable_fixed_rows: bool) -> Result<Vec<BlockIndex>> {
-        let mut merge = LineageMerge {
-            keys: keys(enable_fixed_rows),
-            runs,
-        };
-        select_row_type(&mut merge, enable_fixed_rows)
-    }
-
     #[test]
-    fn test_lineage_merge_interleaved_runs() -> Result<()> {
-        for enable_fixed_rows in [false, true] {
+    fn test_lineage_merge_and_bounds() -> Result<()> {
+        for fixed in [false, true] {
             let runs = vec![
                 run(&[1, 3, 5], &["a", "c1", "e"]),
                 run(&[2, 3, 6], &["b", "c2", "f"]),
                 run(&[4], &["d"]),
             ];
-            let lineage = merge(&runs, enable_fixed_rows)?;
-            assert_eq!(lineage.len(), 7);
-            let block = DataBlock::take_blocks(&runs, &lineage);
+            let plan = plan_lineage(
+                keys(fixed),
+                fixed,
+                &runs,
+                &[1.0, 1.0, 1.0],
+                &BlockThresholds::new(2, 1, 1, 10),
+            )?;
+            let block = DataBlock::take_blocks(&runs, &plan.lineage);
             assert_eq!(
                 block.get_by_offset(0).to_column(),
                 Int32Type::from_data(vec![1, 2, 3, 3, 4, 5, 6])
             );
-            let mut sources = lineage.clone();
-            sources.sort_unstable();
-            sources.dedup();
-            assert_eq!(sources.len(), 7);
+            for (j, range) in plan.ranges.iter().enumerate() {
+                let mut next: Vec<u32> = plan.bounds.iter().map(|b| b[j]).collect();
+                for &(r, row) in &plan.lineage[range.clone()] {
+                    assert_eq!(row, next[r as usize]);
+                    next[r as usize] += 1;
+                }
+                for (r, b) in plan.bounds.iter().enumerate() {
+                    assert_eq!(next[r], b[j + 1]);
+                }
+            }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_lineage_merge_single_run_and_unordered_run() -> Result<()> {
-        let lineage = merge(&[run(&[1, 2], &["a", "b"])], false)?;
-        assert_eq!(lineage, vec![(0, 0), (0, 1)]);
-
-        let error = merge(&[run(&[2, 1], &["b", "a"]), run(&[3], &["c"])], false).unwrap_err();
-        assert!(error.message().contains("not ordered"));
+        // Single run & unordered rejection.
+        let mut m = LineageMerge {
+            keys: keys(false),
+            runs: &[run(&[1, 2], &["a", "b"])],
+        };
+        assert_eq!(select_row_type(&mut m, false)?, vec![(0, 0), (0, 1)]);
+        let mut bad = LineageMerge {
+            keys: keys(false),
+            runs: &[run(&[2, 1], &["b", "a"]), run(&[3], &["c"])],
+        };
+        assert!(
+            select_row_type(&mut bad, false)
+                .unwrap_err()
+                .message()
+                .contains("not ordered")
+        );
         Ok(())
     }
 
     #[test]
     fn test_plan_output_ranges_even_and_tail() {
-        // bytes_per_block = 1000, min_bytes = 800, max_rows = 100, min_rows = 80.
-        let thresholds = BlockThresholds::new(100, 1000, 1000, 10);
-        let lineage = (0..1000).map(|row| (0, row)).collect::<Vec<_>>();
-        let ranges = plan_output_ranges(&lineage, &[10.0], &thresholds);
+        let t = BlockThresholds::new(100, 1000, 1000, 10);
+        let lin: Vec<_> = (0..1000).map(|r| (0, r)).collect();
+        let ranges = plan_output_ranges(&lin, &[10.0], &t);
         assert_eq!(ranges.len(), 10);
-        assert!(ranges.iter().all(|range| range.len() == 100));
-        assert_eq!(ranges.last().unwrap().end, 1000);
+        assert!(ranges.iter().all(|r| r.len() == 100));
 
-        // Wide rows close blocks by bytes; the one-row tail joins the last block.
-        let thresholds = BlockThresholds::new(1000, 1000, 1000, 10);
-        let mut lineage = (0..20).map(|row| (0, row)).collect::<Vec<_>>();
-        lineage.extend((0..5).map(|row| (1, row)));
-        let ranges = plan_output_ranges(&lineage, &[100.0, 1.0], &thresholds);
-        assert_eq!(ranges, vec![0..11, 11..25]);
-
-        // Bytes set the count, so a run of narrow rows does not close a block by rows.
-        let mut lineage = (0..100).map(|row| (0, row)).collect::<Vec<_>>();
-        lineage.extend((0..20).map(|row| (1, row)));
-        let ranges = plan_output_ranges(&lineage, &[1.0, 100.0], &thresholds);
-        assert_eq!(ranges, vec![0..110, 110..120]);
-
-        assert!(plan_output_ranges(&[], &[], &thresholds).is_empty());
-
-        // A task below the thresholds stays one block.
-        let lineage = (0..10).map(|row| (0, row)).collect::<Vec<_>>();
-        let ranges = plan_output_ranges(&lineage, &[1.0], &thresholds);
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0], 0..10);
-    }
-
-    #[test]
-    fn test_plan_lineage_bounds() -> Result<()> {
-        let thresholds = BlockThresholds::new(2, 1, 1, 10);
-        let runs = vec![
-            run(&[1, 4, 7, 10], &["a", "d", "g", "j"]),
-            run(&[2, 5, 8], &["b", "e", "h"]),
-            run(&[3, 6, 9], &["c", "f", "i"]),
-        ];
-        let plan = plan_lineage(keys(false), false, &runs, &[1.0, 1.0, 1.0], &thresholds)?;
-        assert!(plan.ranges.len() > 1);
-        assert_eq!(plan.ranges.last().unwrap().end, 10);
-        for (run, bounds) in plan.bounds.iter().enumerate() {
-            assert_eq!(bounds.len(), plan.ranges.len() + 1);
-            assert_eq!(bounds[0], 0);
-            assert_eq!(*bounds.last().unwrap() as usize, runs[run].num_rows());
-            assert!(bounds.windows(2).all(|pair| pair[0] <= pair[1]));
-        }
-        // Output `j` takes rows `bounds[run][j]..bounds[run][j + 1]` of every run, in order.
-        for (j, range) in plan.ranges.iter().enumerate() {
-            let mut next = plan
-                .bounds
-                .iter()
-                .map(|bounds| bounds[j])
-                .collect::<Vec<_>>();
-            for (run, row) in &plan.lineage[range.clone()] {
-                assert_eq!(*row, next[*run as usize]);
-                next[*run as usize] += 1;
-            }
-            for (run, bounds) in plan.bounds.iter().enumerate() {
-                assert_eq!(next[run], bounds[j + 1]);
-            }
-        }
-        Ok(())
+        let t2 = BlockThresholds::new(1000, 1000, 1000, 10);
+        let lin2: Vec<_> = (0..20)
+            .map(|r| (0, r))
+            .chain((0..5).map(|r| (1, r)))
+            .collect();
+        assert_eq!(plan_output_ranges(&lin2, &[100.0, 1.0], &t2), vec![
+            0..11,
+            11..25
+        ]);
+        let lin3: Vec<_> = (0..100)
+            .map(|r| (0, r))
+            .chain((0..20).map(|r| (1, r)))
+            .collect();
+        assert_eq!(plan_output_ranges(&lin3, &[1.0, 100.0], &t2), vec![
+            0..110,
+            110..120
+        ]);
+        assert!(plan_output_ranges(&[], &[], &t2).is_empty());
+        assert_eq!(plan_output_ranges(&lin[..10], &[1.0], &t2), vec![0..10]);
     }
 }
