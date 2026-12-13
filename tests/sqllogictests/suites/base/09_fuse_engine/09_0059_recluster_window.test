@@ -71,6 +71,19 @@ SELECT count() FROM fuse_snapshot('db_recluster_window', 'edge')
 ----
 3
 
+# Now the spanning block fits with one neighbour, but not both.
+# Merging a genuinely overlapping pair can remove the depth-3 peak at 49.
+statement ok
+SET recluster_block_size = 25000
+
+statement ok
+ALTER TABLE edge RECLUSTER FINAL
+
+query I
+SELECT info:max_depth::INT FROM clustering_information('db_recluster_window', 'edge')
+----
+2
+
 statement ok
 UNSET recluster_block_size
 

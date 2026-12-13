@@ -54,6 +54,7 @@ use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
+use super::linear_recluster::ReclusterDepthStats;
 use crate::DEFAULT_RECLUSTER_DEPTH;
 use crate::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use crate::FuseTable;
@@ -66,6 +67,7 @@ use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::common::BlockMetaIndex as BlockIndex;
 use crate::operations::recluster::CandidateScore;
+use crate::operations::recluster::LinearReclusterStrategy;
 use crate::operations::recluster::ReclusterBlock;
 use crate::operations::recluster::ReclusterBlockStats;
 use crate::operations::recluster::ReclusterGroup;
@@ -347,7 +349,7 @@ impl ReclusterFinalCarry {
 
 /// Compare composite bounds in merge-row order. Scalar comparison collapses
 /// signed zeros, which can let a later column reverse the endpoint order.
-fn cmp_merge_endpoints(left: &[Scalar], right: &[Scalar]) -> cmp::Ordering {
+pub(super) fn cmp_merge_endpoints(left: &[Scalar], right: &[Scalar]) -> cmp::Ordering {
     use NumberScalar::Float32;
     use NumberScalar::Float64;
 
@@ -365,6 +367,20 @@ fn cmp_merge_endpoints(left: &[Scalar], right: &[Scalar]) -> cmp::Ordering {
         }
     }
     cmp::Ordering::Equal
+}
+
+/// A scalar-sorted run may have the opposite orientation from a row merge.
+pub(super) fn merge_bounds<'a>(
+    min: &'a [Scalar],
+    max: &'a [Scalar],
+) -> Result<(&'a [Scalar], &'a [Scalar])> {
+    if !cmp_merge_endpoints(min, max).is_gt() {
+        Ok((min, max))
+    } else if ScalarSlice(min) <= ScalarSlice(max) {
+        Ok((max, min))
+    } else {
+        Err(ErrorCode::Internal("Invalid recluster block range"))
+    }
 }
 
 /// Builds recluster candidate windows and materializes selected tasks.
@@ -774,8 +790,7 @@ impl ReclusterMutator {
         .map(Some)
     }
 
-    /// The sole scalar overlap selector, shared by whole windows and prepared groups.
-    /// Preparation may split unordered inputs or compact small blocks before reaching here.
+    /// Joint-gain selection for whole Linear windows and prepared groups.
     pub(super) fn plan_linear_tasks(
         properties: &ReclusterProperties,
         blocks: &[&ReclusterBlock],
@@ -783,6 +798,9 @@ impl ReclusterMutator {
         task_budget: Option<ReclusterTaskBudget>,
         task_limit: usize,
     ) -> Result<Vec<ReclusterTaskCandidate>> {
+        // Scan closed intervals in the same order used for joint gain.
+        let (ranges, points) =
+            ReclusterDepthStats::index_blocks(blocks, &properties.scalar_cluster_key_types)?;
         let mut groups = Vec::new();
         let mut peaks = Vec::new();
         for (group, indices) in block_groups {
@@ -794,9 +812,8 @@ impl ReclusterMutator {
             {
                 continue;
             }
-            let Some(scan) = super::linear_recluster::LinearReclusterStrategy::scan_hotspots(
-                properties, group, &indices, blocks,
-            ) else {
+            let bounds = indices.iter().map(|&idx| Some(ranges[idx]));
+            let Some(scan) = LinearReclusterStrategy::scan_ranges(properties, group, bounds) else {
                 continue;
             };
             let group_idx = groups.len();
@@ -817,6 +834,7 @@ impl ReclusterMutator {
                 })
         });
         let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
+        let stats = ReclusterDepthStats::create(blocks, ranges, points);
         let make_tasks = |group_idx: usize,
                           peak: usize,
                           height: usize,
@@ -834,6 +852,9 @@ impl ReclusterMutator {
                 properties.memory_threshold,
             )
             .into_iter()
+            .filter(|(selected, bytes)| {
+                !stats.only_moves_boundaries(selected, *bytes, &properties.block_thresholds)
+            })
             .map(|(selected, bytes)| PlannedLinearTask {
                 group: *group,
                 blocks: selected,
@@ -996,10 +1017,6 @@ impl ReclusterMutator {
         }
         batches.truncate(MAX_BATCH_GAIN_CALLS);
 
-        let stats = super::linear_recluster::ReclusterDepthStats::create(
-            blocks,
-            &properties.scalar_cluster_key_types,
-        )?;
         let mut best_gain = 0i64;
         let mut best_bytes = usize::MAX;
         let mut best = Vec::new();
@@ -1165,8 +1182,7 @@ impl ReclusterMutator {
         Ok(tasks)
     }
 
-    /// The score ranks a hotspot, but parallel outputs depend only on the selected
-    /// inputs. Count closed intervals (starts before ends) for winning merges only.
+    /// Size parallel outputs from the winning inputs' closed intervals (starts before ends).
     fn merge_overlap_depth<'a>(
         inputs: impl ExactSizeIterator<Item = Option<&'a ClusterStatistics>>,
     ) -> Result<usize> {
@@ -1177,14 +1193,7 @@ impl ReclusterMutator {
                     "MergeBlocks requires sources ordered by the current cluster key",
                 ));
             };
-            let (mut min, mut max) = (stats.min().as_slice(), stats.max().as_slice());
-            if cmp_merge_endpoints(min, max).is_gt() {
-                // A single sorted run can instead have valid scalar-ordered bounds.
-                if ScalarSlice(min) > ScalarSlice(max) {
-                    return Err(ErrorCode::Internal("Invalid recluster block range"));
-                }
-                std::mem::swap(&mut min, &mut max);
-            }
+            let (min, max) = merge_bounds(stats.min(), stats.max())?;
             events.push((min, false));
             events.push((max, true));
         }
