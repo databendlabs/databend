@@ -763,3 +763,82 @@ DROP TABLE t_serial_probe_l
 
 statement ok
 DROP TABLE t_serial_probe_r
+
+# Broadcast byte budget prunes unreferenced build columns while still rejecting projected VARIANT builds
+statement ok
+CREATE TABLE t_budget_probe (k BIGINT NOT NULL, v VARCHAR NOT NULL)
+
+statement ok
+INSERT INTO t_budget_probe SELECT number, concat('p_', number::VARCHAR) FROM numbers(5000)
+
+statement ok
+CREATE TABLE t_budget_wide (k BIGINT NOT NULL, nm VARCHAR NOT NULL, payload VARIANT NOT NULL)
+
+statement ok
+INSERT INTO t_budget_wide SELECT number, concat('n_', number::VARCHAR), parse_json(concat('{"k":', number::VARCHAR, '}')) FROM numbers(200)
+
+statement ok
+CREATE TABLE t_budget_mid (ok BIGINT NOT NULL, ck BIGINT NOT NULL, payload VARIANT NOT NULL)
+
+statement ok
+INSERT INTO t_budget_mid SELECT number, number, parse_json(concat('{"m":', number::VARCHAR, '}')) FROM numbers(600)
+
+statement ok
+SET disable_join_reorder = 1
+
+statement ok
+SET enable_cbo = 1
+
+statement ok
+SET max_memory_usage = 1048576
+
+# Projected VARIANT column (~800 KiB) exceeds the 256 KiB wide broadcast cap -> Hash Shuffle
+query T
+EXPLAIN SELECT p.k, b.payload FROM t_budget_probe p INNER JOIN t_budget_wide b ON p.k = b.k
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Hash(b.k (#2))
+<slt:ignore>t_budget_wide
+<slt:ignore>── exchange type: Hash(p.k (#0))
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+# Unreferenced VARIANT column is pruned from the broadcast budget -> Broadcast
+query T
+EXPLAIN SELECT count(*) FROM t_budget_probe p INNER JOIN t_budget_wide b ON p.k = b.k
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>t_budget_wide
+<slt:ignore>── TableScan(Probe)
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+# Multi-table build subtree with unreferenced VARIANT columns stays Broadcast through nested Joins
+query T
+EXPLAIN SELECT d.nm, p.v FROM t_budget_probe p INNER JOIN (SELECT m.ok, w.nm FROM t_budget_mid m INNER JOIN t_budget_wide w ON m.ck = w.k) d ON p.k = d.ok
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>── HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>t_budget_wide
+<slt:ignore>t_budget_mid
+<slt:ignore>── TableScan(Probe)
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+statement ok
+UNSET max_memory_usage
+
+statement ok
+SET disable_join_reorder = 0
+
+statement ok
+DROP TABLE t_budget_probe
+
+statement ok
+DROP TABLE t_budget_wide
+
+statement ok
+DROP TABLE t_budget_mid

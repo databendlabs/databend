@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
 
-use super::column_stat;
 use super::table_statistics;
 use crate::framework::LiteTableContext;
 use crate::framework::golden::SqlTestCase;
@@ -203,100 +202,5 @@ async fn test_non_equi_serial_subquery_and_right_outer_byte_budget() -> Result<(
     let lim_anti = plan("SELECT b.k FROM pb p RIGHT ANTI JOIN bm b ON p.k = b.k LIMIT 2").await?;
     assert!(lim_anti.contains("Exchange(Broadcast)"));
     assert_eq!(lim_anti.matches("Limit").count(), 1);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_broadcast_budget_prunes_unused_build_columns() -> Result<()> {
-    let ctx = LiteTableContext::create().await?;
-    ctx.set_cluster_node_num(2);
-    ctx.set_table_warehouse_distribution(true);
-    let s = ctx.get_settings();
-    s.set_setting("disable_join_reorder".into(), "1".into())?;
-    s.set_setting("enable_cbo".into(), "1".into())?;
-    s.set_setting("enable_experimental_new_join".into(), "1".into())?;
-    // 25 GiB node memory limit (comparable to a 32 GiB warehouse node).
-    s.set_setting("max_memory_usage".into(), (25_u64 << 30).to_string())?;
-
-    for (ddl, r, w, col_stats) in [
-        (
-            "CREATE TABLE probe_big (k BIGINT, v VARCHAR)",
-            6_000_000_000_u64,
-            200_u64,
-            vec![],
-        ),
-        (
-            "CREATE TABLE build_wide (k BIGINT, tag VARCHAR, pad1 VARCHAR, pad2 VARCHAR, pad3 VARCHAR, payload VARIANT)",
-            45_000_000_u64,
-            16_384_u64,
-            vec![],
-        ),
-        (
-            "CREATE TABLE dim_wide (k BIGINT, nm VARCHAR, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR, c4 VARCHAR, c5 VARCHAR, c6 VARCHAR)",
-            150_000_000_u64,
-            240_u64,
-            vec![(
-                "k",
-                r#"{"min": 1, "max": 150000000, "ndv": 150000000, "null_count": 0}"#,
-            )],
-        ),
-        (
-            "CREATE TABLE fact_mid (ok BIGINT, ck BIGINT, s1 VARCHAR, s2 VARCHAR, s3 VARCHAR, s4 VARCHAR, s5 VARCHAR, s6 VARCHAR)",
-            45_000_000_u64,
-            170_u64,
-            vec![(
-                "ck",
-                r#"{"min": 1, "max": 150000000, "ndv": 45000000, "null_count": 0}"#,
-            )],
-        ),
-    ] {
-        let mut ts = table_statistics(r);
-        ts.data_size = Some(r.saturating_mul(w));
-        let stats: HashMap<String, _> = col_stats
-            .into_iter()
-            .map(|(col, json)| Ok((col.to_string(), column_stat(json, r)?)))
-            .collect::<Result<_>>()?;
-        ctx.register_table_sql_with_stats(ddl, Some(ts), stats, HashMap::new())
-            .await?;
-    }
-
-    let c = &ctx;
-    let plan = |sql| async move {
-        let p = c.optimize_plan(c.bind_sql(sql).await?).await?;
-        p.format_indent(Default::default(), &c.stat_context()?)
-    };
-
-    // 1) Projected VARIANT column on 45M-row build (45M * 16 KiB ≈ 686 GiB) must still be rejected.
-    let with_variant =
-        plan("SELECT p.k, b.payload FROM probe_big p INNER JOIN build_wide b ON p.k = b.k").await?;
-    assert!(
-        !with_variant.contains("Exchange(Broadcast)") && with_variant.contains("Exchange(Hash)"),
-        "expected Hash shuffle when VARIANT column is projected:\n{with_variant}"
-    );
-
-    // 2) Unused VARIANT column must NOT block broadcasting the narrow join key (45M * 24 B ≈ 1 GiB).
-    let without_variant =
-        plan("SELECT count(*) FROM probe_big p INNER JOIN build_wide b ON p.k = b.k").await?;
-    assert!(
-        without_variant.contains("Exchange(Broadcast)"),
-        "expected Broadcast when wide VARIANT column is unreferenced:\n{without_variant}"
-    );
-
-    // 3) Multi-table join subtree with many unreferenced columns (TPC-H Q5 SF1000 shape):
-    //    only 2-3 scalar columns survive into the broadcast builds, so both joins stay Broadcast.
-    let multi_narrow = plan(
-        "SELECT d.nm, p.v \
-         FROM probe_big p \
-         INNER JOIN ( \
-             SELECT f.ok, d.nm \
-             FROM fact_mid f \
-             INNER JOIN dim_wide d ON f.ck = d.k \
-         ) d ON p.k = d.ok",
-    )
-    .await?;
-    assert!(
-        multi_narrow.matches("Exchange(Broadcast)").count() >= 2,
-        "expected Broadcast for narrow projected multi-table builds:\n{multi_narrow}"
-    );
     Ok(())
 }
