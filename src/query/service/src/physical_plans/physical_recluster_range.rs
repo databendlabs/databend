@@ -591,7 +591,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .unwrap_or(0)
         };
 
-        if self.use_lineage_gather
+        let deleted_rows = if self.use_lineage_gather
             && stats_gen.vector_operator().is_none()
             && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
             && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
@@ -628,6 +628,8 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 max_threads,
                 max_io,
             )?;
+            // The lineage gather does not apply the TTL yet: it rewrites every row.
+            None
         } else {
             self.input.build_pipeline(builder)?;
             if self.is_local && builder.main_pipeline.output_len() != max_threads {
@@ -667,17 +669,17 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .add_pipe(Pipe::create(num_workers, num_ser, vec![
                     create_resize_item(num_workers, num_ser),
                 ]));
-        }
+            shared
+                .ttl_filter
+                .as_ref()
+                .map(TransformTtlFilter::deleted_rows)
+        };
 
         let (vc_layout, qctx, ts) = (
             self.virtual_column_layout.clone(),
             builder.ctx.clone(),
             self.table_meta_timestamps,
         );
-        let deleted_rows = shared
-            .ttl_filter
-            .as_ref()
-            .map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_transform(move |inp, out| {
             match &vc_layout {
                 Some(l) => TransformSerializeBlock::try_create_with_virtual_layout(
