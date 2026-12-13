@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -60,7 +61,11 @@ use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
+use databend_common_storages_fuse::operations::ReclusterIndexInput;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
+use databend_storages_common_index::RowMapping;
 use databend_storages_common_io::ReadSettings;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
@@ -106,7 +111,7 @@ pub fn lineage_key_fields(stats: &ClusterStatsGenerator, num_fields: usize) -> O
     Some(fields.into_iter().collect())
 }
 
-/// Builds a key-first streaming lineage-gather source fanned out to `max_threads` serializers.
+/// Builds a key-first streaming lineage-gather source fanned out to `num_serializers` serializers.
 #[allow(clippy::too_many_arguments)]
 pub fn build_recluster_lineage_pipeline(
     ctx: Arc<QueryContext>,
@@ -121,6 +126,8 @@ pub fn build_recluster_lineage_pipeline(
     enable_fixed_rows: bool,
     max_threads: usize,
     max_io_requests: usize,
+    num_serializers: usize,
+    index_merge: Option<Arc<ReclusterIndexMergeState>>,
 ) -> Result<()> {
     let schema = table.schema();
     let num_fields = schema.fields().len();
@@ -147,6 +154,7 @@ pub fn build_recluster_lineage_pipeline(
         key_fields,
     )?);
     let workers = max_threads.max(1);
+    let serializers = num_serializers.clamp(1, workers);
     let io_limit = max_io_requests.max(1);
     let spec = Arc::new(OutputSpec {
         keys: SortKeyDescription::new(
@@ -163,7 +171,7 @@ pub fn build_recluster_lineage_pipeline(
             .iter()
             .map(|f| DataType::from(f.data_type()))
             .collect(),
-        window: workers + 1,
+        window: (serializers + 2).min(workers + 1),
     });
     let out = OutputPort::create();
     let source = LineageSource {
@@ -174,6 +182,7 @@ pub fn build_recluster_lineage_pipeline(
         key_reader: Some(key_reader),
         read_settings,
         spec,
+        index_merge: index_merge.map(IndexMerge::new),
         operator: table.get_operator(),
         abort: ctx.clone().get_abort_checker(),
         scan_progress: ctx.get_scan_progress(),
@@ -189,7 +198,7 @@ pub fn build_recluster_lineage_pipeline(
         vec![],
         vec![out],
     )]));
-    pipeline.try_resize(workers)
+    pipeline.try_resize(serializers)
 }
 
 struct AbortSet<T>(FuturesUnordered<JoinHandle<T>>);
@@ -325,6 +334,35 @@ impl StreamState {
     }
 }
 
+/// Bridge from the lineage stream to the parallel index merge branch.
+struct IndexMerge {
+    state: Arc<ReclusterIndexMergeState>,
+    merged_names: Vec<String>,
+    mapping: OnceLock<Arc<RowMapping>>,
+}
+
+impl IndexMerge {
+    fn new(state: Arc<ReclusterIndexMergeState>) -> Self {
+        Self {
+            merged_names: state.inputs.merged_names(),
+            state,
+            mapping: OnceLock::new(),
+        }
+    }
+
+    fn output_input(&self, output: usize, output_row: u64) -> Result<ReclusterIndexInput> {
+        let mapping = self
+            .mapping
+            .get()
+            .ok_or_else(|| ErrorCode::Internal("recluster index lineage is not published"))?;
+        Ok(ReclusterIndexInput {
+            rows: mapping.output_lineage(output).to_vec(),
+            output_row,
+            merged_names: self.merged_names.clone(),
+        })
+    }
+}
+
 struct LineageSource {
     output: Arc<OutputPort>,
     input: Arc<TaskInput>,
@@ -332,6 +370,7 @@ struct LineageSource {
     key_reader: Option<Arc<BlockReader>>,
     read_settings: ReadSettings,
     spec: Arc<OutputSpec>,
+    index_merge: Option<IndexMerge>,
     operator: Operator,
     abort: AbortChecker,
     scan_progress: Arc<Progress>,
@@ -464,8 +503,20 @@ impl LineageSource {
         )?);
         let outputs = plan.ranges.len();
         if outputs == 0 {
+            if self.index_merge.is_some() {
+                return Err(ErrorCode::Internal(
+                    "recluster lineage produced no outputs for index merge",
+                ));
+            }
             self.finished = true;
             return Ok(());
+        }
+        // Publish lineage as soon as keys merge so the index branch runs while data columns stream.
+        if let Some(merge) = &self.index_merge {
+            let mapping = merge
+                .state
+                .set_lineage(source_rows_from_plan(&self.input, &plan))?;
+            let _ = merge.mapping.set(mapping);
         }
 
         let mut fields = Vec::with_capacity(num_runs);
@@ -677,7 +728,7 @@ impl LineageSource {
                 self.on_decode_done(joined(r)?)?;
             }
             if let Some(r) = first_gather {
-                self.on_gather_done(joined(r)?);
+                self.on_gather_done(joined(r)?)?;
             }
             while let Some(r) = self
                 .state
@@ -713,7 +764,7 @@ impl LineageSource {
                 .now_or_never()
                 .flatten()
             {
-                self.on_gather_done(joined(r)?);
+                self.on_gather_done(joined(r)?)?;
             }
             self.abort.try_check_aborting()?;
         }
@@ -790,12 +841,13 @@ impl LineageSource {
         Ok(())
     }
 
-    fn on_gather_done(&mut self, (output, block): (usize, DataBlock)) {
+    fn on_gather_done(&mut self, (output, mut block): (usize, DataBlock)) -> Result<()> {
         self.scan_progress.incr(&ProgressValues {
             rows: block.num_rows(),
             bytes: block.memory_size(),
         });
         let st = self.state.as_mut().unwrap();
+        let output_row = st.plan.ranges[output].start as u64;
         st.outputs[output] = OutputState::Done;
         st.gathered_rows += st.plan.ranges[output].len();
         let outputs = st.outputs.len();
@@ -820,8 +872,38 @@ impl LineageSource {
         for o in old_hi..st.hi {
             st.queue_if_ready(o);
         }
+        if let Some(merge) = &self.index_merge {
+            let input = merge.output_input(output, output_row)?;
+            block = block.add_meta(Some(Box::new(input)))?;
+        }
         self.ready_blocks.push_back(block);
+        Ok(())
     }
+}
+
+/// Coalesces per-output `(run, row)` lineage into consecutive ranges per original part index.
+fn source_rows_from_plan(
+    input: &TaskInput,
+    plan: &LineagePlan,
+) -> Vec<Vec<ReclusterIndexRowRange>> {
+    let mut outputs = Vec::with_capacity(plan.ranges.len());
+    for range in &plan.ranges {
+        let mut rows: Vec<ReclusterIndexRowRange> = Vec::new();
+        for &(run, row) in &plan.lineage[range.clone()] {
+            let source = input.runs[run as usize].part_idx;
+            match rows.last_mut() {
+                Some(last) if last.source == source && last.rows.end == row => {
+                    last.rows.end = row + 1;
+                }
+                _ => rows.push(ReclusterIndexRowRange {
+                    source,
+                    rows: row..row + 1,
+                }),
+            }
+        }
+        outputs.push(rows);
+    }
+    outputs
 }
 
 #[async_trait::async_trait]

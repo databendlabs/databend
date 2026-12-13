@@ -1075,7 +1075,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during horizontal multiway recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

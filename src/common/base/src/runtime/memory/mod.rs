@@ -30,5 +30,6 @@ pub use mem_stat::OutOfLimit;
 pub use mem_stat::ParentMemStat;
 pub use memory_manager::GLOBAL_QUERIES_MANAGER;
 pub use memory_meter::MemoryMeter;
+pub use memory_meter::MemorySnapshot;
 pub use stat_buffer_global::GlobalStatBuffer;
 pub use stat_buffer_mem_stat::MemStatBuffer;

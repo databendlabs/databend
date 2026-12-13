@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,6 +36,7 @@ use databend_storages_common_index::BundleSizes;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::InvertedIndexBundleBuilder;
 use databend_storages_common_index::InvertedIndexOutputDirectory;
+use databend_storages_common_index::merge_source_tail_range;
 use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
@@ -55,6 +57,7 @@ use lindera_analysis::token_filter::japanese_base_form::JapaneseBaseFormTokenFil
 use lindera_analysis::token_filter::japanese_stop_tags::JapaneseStopTagsTokenFilter;
 use lindera_tantivy::tokenizer::LinderaTokenizer;
 use log::debug;
+use opendal::Buffer;
 use opendal::Operator;
 use tantivy::IndexBuilder;
 use tantivy::IndexSettings;
@@ -81,14 +84,18 @@ use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::inverted_index_user_dictionary::JAPANESE_DICTIONARY;
 use crate::io::resolve_inverted_index_user_dictionary_blocking;
-use crate::io::write::block_index::BlockIndexMerge;
+use crate::io::write::block_index::BlockIndexMergeContext;
 use crate::io::write::block_index::BlockIndexMergeSource;
+use crate::io::write::block_index::BlockIndexMerger;
+use crate::io::write::block_index::BlockIndexOpenedSource;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::BlockIndexWriter;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::WrittenInvertedIndex;
-use crate::io::write::inverted_index_merge::InvertedIndexMerge;
+use crate::io::write::inverted_index_merge::InvertedIndexMerger;
+use crate::io::write::inverted_index_merge::merge_source;
+use crate::io::write::inverted_index_merge::merge_sources;
 
 #[derive(Clone)]
 pub struct InvertedIndexBuilder {
@@ -122,11 +129,49 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
         Some(&self.builder.name)
     }
 
-    fn prepare_merge(
+    fn can_merge(&self, sources: &[BlockIndexMergeSource<'_>]) -> Result<bool> {
+        Ok(merge_sources(&self.builder, sources).is_some())
+    }
+
+    fn merge_source_prefetch(
         &self,
-        sources: &[BlockIndexMergeSource<'_>],
-    ) -> Result<Option<Arc<dyn BlockIndexMerge>>> {
-        InvertedIndexMerge::try_create(&self.builder, sources)
+        source: &BlockIndexMergeSource<'_>,
+    ) -> Option<(String, Range<u64>)> {
+        let source = merge_source(&self.builder, source)?;
+        Some((source.location, merge_source_tail_range(source.bundle_size)))
+    }
+
+    fn open_merge_source(
+        &self,
+        source: &BlockIndexMergeSource<'_>,
+        prefetched: Option<Buffer>,
+        context: &BlockIndexMergeContext,
+    ) -> Result<BlockIndexOpenedSource> {
+        InvertedIndexMerger::open_source(&self.builder, source, prefetched, context)
+    }
+
+    fn merge_source_warmup(
+        &self,
+        opening: &BlockIndexOpenedSource,
+    ) -> Result<Vec<(String, Range<u64>)>> {
+        InvertedIndexMerger::source_warmup(opening)
+    }
+
+    fn finish_merge_source(
+        &self,
+        opening: BlockIndexOpenedSource,
+        warmup: Vec<Buffer>,
+        context: &BlockIndexMergeContext,
+    ) -> Result<BlockIndexOpenedSource> {
+        InvertedIndexMerger::finish_source(&self.builder, opening, warmup, context)
+    }
+
+    fn new_merger(
+        &self,
+        sources: Vec<BlockIndexOpenedSource>,
+        context: &BlockIndexMergeContext,
+    ) -> Result<Arc<dyn BlockIndexMerger>> {
+        InvertedIndexMerger::try_create(&self.builder, sources, context)
     }
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
@@ -860,10 +905,11 @@ mod merge_tests {
     use databend_common_expression::types::VariantType;
     use databend_storages_common_cache::CachePolicy;
     use databend_storages_common_index::BundleSizes;
-    use databend_storages_common_index::InvertedIndexMerger;
+    use databend_storages_common_index::MergeOptions;
     use databend_storages_common_index::MergeOutput;
     use databend_storages_common_index::MergeSource;
     use databend_storages_common_index::SourceRows;
+    use databend_storages_common_index::merge_in_process;
     use opendal::services::Memory;
     use tantivy::query::QueryParser;
     use tantivy::query_grammar::parse_query;
@@ -1019,14 +1065,23 @@ mod merge_tests {
                 ],
             },
         ];
-        let sizes: Vec<BundleSizes> = InvertedIndexMerger::try_create_with_stream_threshold(
+        let (schema, _) = schemas();
+        let (index_schema, _) = create_index_schema(schema, &index_options()).unwrap();
+        let sizes: Vec<BundleSizes> = merge_in_process(
             operator.clone(),
-            sources,
+            &sources,
             outputs,
-            4096,
+            &index_schema,
+            IndexSettings {
+                docstore_compress_dedicated_thread: false,
+                ..Default::default()
+            },
+            MergeOptions {
+                window_bytes: 4096,
+                stream_threshold: 4096,
+            },
+            Arc::new(|| Ok(())),
         )
-        .unwrap()
-        .finish()
         .unwrap();
 
         // Output rows in order, as data set ids.

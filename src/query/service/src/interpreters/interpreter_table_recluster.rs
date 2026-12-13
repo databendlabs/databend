@@ -733,8 +733,12 @@ impl ReclusterTableInterpreter {
         } else {
             ReclusterMode::Conservative
         };
-        let use_range =
-            self.plan.is_final && self.ctx.get_settings().get_enable_range_recluster()?;
+        let use_range = self.plan.is_final
+            && self.ctx.get_settings().get_enable_range_recluster()?
+            && !self
+                .ctx
+                .get_settings()
+                .get_enable_recluster_multiway_merge()?;
         let (candidate, snapshot, removed_segment_indexes) = if use_range
             && let Some(plan) = fuse_table
                 .plan_distributed_range_recluster(
@@ -989,6 +993,7 @@ impl ReclusterTableInterpreter {
 
 struct RoundProgressInfo {
     is_range: bool,
+    is_lineage: bool,
     blocks: usize,
     rows: usize,
     bytes: u64,
@@ -999,9 +1004,10 @@ struct RoundProgressInfo {
 
 impl RoundProgressInfo {
     fn from_candidate(candidate: &ReclusterCandidate, scan_base: u64, write_base: u64) -> Self {
-        let (is_range, blocks, rows, bytes) = match candidate {
+        let (is_range, is_lineage, blocks, rows, bytes) = match candidate {
             ReclusterCandidate::DistributedRange(p) => (
                 true,
+                p.use_lineage_gather,
                 p.parts.len()
                     + p.tight_blocks_by_node
                         .iter()
@@ -1012,6 +1018,7 @@ impl RoundProgressInfo {
             ),
             ReclusterCandidate::Linear(p) => (
                 false,
+                false,
                 p.tasks.iter().map(|t| t.parts.len()).sum(),
                 p.tasks.iter().map(|t| t.total_rows).sum(),
                 p.tasks.iter().map(|t| t.total_bytes as u64).sum(),
@@ -1019,6 +1026,7 @@ impl RoundProgressInfo {
         };
         Self {
             is_range,
+            is_lineage,
             blocks,
             rows,
             bytes,
@@ -1034,11 +1042,17 @@ impl RoundProgressInfo {
         } else if self.blocks == 0 {
             "run(linear/repack)"
         } else {
-            match (self.is_range, write_bytes > self.write_base) {
-                (true, false) => "run(range/shuffle)",
-                (true, true) => "run(range/sort_write)",
-                (false, false) => "run(linear/scan_sort)",
-                (false, true) => "run(linear/write)",
+            match (
+                self.is_range,
+                self.is_lineage,
+                write_bytes > self.write_base,
+            ) {
+                (true, true, false) => "run(range/lineage)",
+                (true, true, true) => "run(range/lineage_write)",
+                (true, false, false) => "run(range/shuffle)",
+                (true, false, true) => "run(range/sort_write)",
+                (false, _, false) => "run(linear/scan_sort)",
+                (false, _, true) => "run(linear/write)",
             }
         }
     }
