@@ -1,0 +1,175 @@
+# Verify config-free adaptive MergeIO defaults, small-column coalescing,
+# oversized-column isolation/splitting, and Fuse read correctness across settings.
+
+statement ok
+CREATE OR REPLACE DATABASE test_merge_io_adaptive
+
+statement ok
+USE test_merge_io_adaptive
+
+# 1. Verify updated default MergeIO thresholds.
+query TTT
+SELECT name, value, default FROM system.settings
+WHERE name IN (
+    'storage_io_min_bytes_for_seek',
+    'storage_io_max_page_bytes_for_read'
+)
+ORDER BY name
+----
+storage_io_max_page_bytes_for_read 8388608 8388608
+storage_io_min_bytes_for_seek 262144 262144
+
+# 2. Build a single-block Fuse table with leading small columns, one oversized
+# high-entropy nullable VARCHAR column (~14 MiB compressed, >= 12 MiB remote split threshold),
+# and trailing small columns.
+statement ok
+CREATE TABLE t_mixed (
+    id INT,
+    k0 BIGINT,
+    k1 BIGINT,
+    k2 VARCHAR,
+    payload VARCHAR NULL,
+    t0 BIGINT,
+    t1 VARCHAR
+) ROW_PER_BLOCK = 20000 BLOCK_SIZE_THRESHOLD = 134217728
+
+statement ok
+SETTINGS (max_threads = 1, max_block_size = 20000, max_block_bytes = 134217728)
+INSERT INTO t_mixed
+SELECT
+    number,
+    number * 7,
+    number * 13 + 3,
+    concat('k_', to_string(number % 97)),
+    CASE
+        WHEN number % 97 = 0 THEN NULL
+        WHEN number % 101 = 0 THEN ''
+        ELSE concat(
+            sha2(to_string(number), 512),
+            sha2(to_string(number + 100000), 512),
+            sha2(to_string(number + 200000), 512),
+            sha2(to_string(number + 300000), 512),
+            sha2(to_string(number + 400000), 512),
+            sha2(to_string(number + 500000), 512),
+            sha2(to_string(number + 600000), 512),
+            sha2(to_string(number + 700000), 512),
+            sha2(to_string(number + 800000), 512),
+            sha2(to_string(number + 900000), 512),
+            sha2(to_string(number + 1000000), 512),
+            sha2(to_string(number + 1100000), 512),
+            sha2(to_string(number + 1200000), 512),
+            sha2(to_string(number + 1300000), 512),
+            sha2(to_string(number + 1400000), 512),
+            sha2(to_string(number + 1500000), 512)
+        )
+    END,
+    number * 29 + 5,
+    concat('t_', to_string(number % 53))
+FROM numbers(14000)
+
+# Confirm single block exceeds the 12 MiB adaptive split threshold.
+query IB
+SELECT count(*), min(file_size) > 12582912 FROM fuse_block('test_merge_io_adaptive', 't_mixed')
+----
+1 1
+
+# Default adaptive MergeIO (small columns coalesced; oversized payload isolated and split on remote storage).
+query IIIIIIII
+SELECT
+    count(*),
+    count(payload),
+    sum(id),
+    sum(k0 + k1 + t0),
+    sum(octet_length(k2) + octet_length(t1)),
+    sum(octet_length(payload)),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id) % 1000000007),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id + 7) % 1000000009)
+FROM t_mixed
+----
+14000 13855 97993000 4801769000 107902 28094464 6974697921563 6995592865210
+
+# Merging disabled (each column read independently; oversized payload still decodes identically).
+query IIIIIIII
+SETTINGS (
+    storage_io_min_bytes_for_seek = 0,
+    storage_io_max_page_bytes_for_read = 0
+)
+SELECT
+    count(*),
+    count(payload),
+    sum(id),
+    sum(k0 + k1 + t0),
+    sum(octet_length(k2) + octet_length(t1)),
+    sum(octet_length(payload)),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id) % 1000000007),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id + 7) % 1000000009)
+FROM t_mixed
+----
+14000 13855 97993000 4801769000 107902 28094464 6974697921563 6995592865210
+
+# Tight small-column coalesce cap (leading & trailing small columns merge cleanly without gluing payload).
+query IIIIIIII
+SETTINGS (
+    storage_io_min_bytes_for_seek = 65536,
+    storage_io_max_page_bytes_for_read = 65536
+)
+SELECT
+    count(*),
+    count(payload),
+    sum(id),
+    sum(k0 + k1 + t0),
+    sum(octet_length(k2) + octet_length(t1)),
+    sum(octet_length(payload)),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id) % 1000000007),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id + 7) % 1000000009)
+FROM t_mixed
+----
+14000 13855 97993000 4801769000 107902 28094464 6974697921563 6995592865210
+
+# Filtered PREWHERE read over the oversized column under default settings.
+query IIII
+SELECT
+    count(*),
+    sum(octet_length(payload)),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id) % 1000000007),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id + 7) % 1000000009)
+FROM t_mixed
+WHERE id % 5 = 2
+----
+2800 5619712 1389780854620 1405421716101
+
+# Same filtered query with merging disabled.
+query IIII
+SETTINGS (
+    storage_io_min_bytes_for_seek = 0,
+    storage_io_max_page_bytes_for_read = 0
+)
+SELECT
+    count(*),
+    sum(octet_length(payload)),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id) % 1000000007),
+    sum(city64withseed(coalesce(payload, '<NULL>'), id + 7) % 1000000009)
+FROM t_mixed
+WHERE id % 5 = 2
+----
+2800 5619712 1389780854620 1405421716101
+
+# Sparse projection skipping the oversized payload column.
+query III
+SELECT count(*), sum(k0 + t0), sum(octet_length(k2) + octet_length(t1))
+FROM t_mixed
+----
+14000 3527818000 107902
+
+query III
+SETTINGS (
+    storage_io_min_bytes_for_seek = 0,
+    storage_io_max_page_bytes_for_read = 0
+)
+SELECT count(*), sum(k0 + t0), sum(octet_length(k2) + octet_length(t1))
+FROM t_mixed
+----
+14000 3527818000 107902
+
+statement ok
+DROP DATABASE test_merge_io_adaptive

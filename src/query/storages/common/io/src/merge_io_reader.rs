@@ -14,12 +14,15 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use bytes::Bytes;
 use bytes::BytesMut;
-use databend_common_base::rangemap::RangeMerger;
 use databend_common_base::runtime::UnlimitedFuture;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_metrics::storage::*;
@@ -27,19 +30,109 @@ use futures::future::try_join_all;
 use opendal::Buffer;
 use opendal::Operator;
 use opendal::Scheme;
+use tokio::sync::Semaphore;
 
 use crate::MergeIOReadResult;
 use crate::ReadSettings;
+use crate::io_plan::CoalescedRanges;
+use crate::io_plan::coalesce_ranges;
+use crate::io_plan::desired_split_parts;
+use crate::io_plan::split_range_balanced;
 use crate::merge_io_result::OwnerMemory;
+
+/// Node-wide concurrent remote GET bounds across `MergeIOReader`.
+///
+/// Bounding total concurrent remote GETs (for both coalesced small-column reads and
+/// split large-column sub-reads) prevents connection/FD exhaustion and keeps in-flight
+/// HTTP buffer memory bounded because `BytesMut` is allocated only after acquiring a permit.
+const MIN_REMOTE_IO_CONCURRENCY: usize = 64;
+const MAX_REMOTE_IO_CONCURRENCY: usize = 256;
+
+/// Target total concurrent streams when splitting oversized single-column reads.
+///
+/// Low-block-count queries split up to this concurrency to saturate object-store bandwidth,
+/// while high-block-count or multi-query workloads already saturating the NIC automatically
+/// back off splitting to avoid redundant remote GETs and semaphore queueing.
+const MIN_SPLIT_CONCURRENCY_TARGET: usize = 16;
+const MAX_SPLIT_CONCURRENCY_TARGET: usize = 64;
+
+/// Target byte size per sub-request when splitting a single oversized column read on
+/// remote object storage. Ranges smaller than 1.5x this size (12 MiB) stay a single GET.
+const REMOTE_SPLIT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Upper bound on how many balanced sub-requests a single oversized column range can split into.
+const MAX_SPLITS_PER_RANGE: usize = 16;
+
+struct RemoteIoLimiter {
+    semaphore: Arc<Semaphore>,
+    split_target: usize,
+    active_splittable: AtomicUsize,
+}
+
+impl RemoteIoLimiter {
+    fn new(permits: usize, split_target: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(permits.max(1))),
+            split_target: split_target.max(1),
+            active_splittable: AtomicUsize::new(0),
+        }
+    }
+
+    fn global() -> &'static Arc<Self> {
+        static INSTANCE: LazyLock<Arc<RemoteIoLimiter>> = LazyLock::new(|| {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(16);
+            let permits = cpus
+                .saturating_mul(4)
+                .clamp(MIN_REMOTE_IO_CONCURRENCY, MAX_REMOTE_IO_CONCURRENCY);
+            let split_target = cpus
+                .saturating_mul(2)
+                .clamp(MIN_SPLIT_CONCURRENCY_TARGET, MAX_SPLIT_CONCURRENCY_TARGET);
+            Arc::new(RemoteIoLimiter::new(permits, split_target))
+        });
+        &INSTANCE
+    }
+}
+
+struct ActiveSplittableGuard {
+    limiter: Arc<RemoteIoLimiter>,
+}
+
+impl ActiveSplittableGuard {
+    fn enter(limiter: Arc<RemoteIoLimiter>) -> Self {
+        limiter.active_splittable.fetch_add(1, Ordering::AcqRel);
+        Self { limiter }
+    }
+}
+
+impl Drop for ActiveSplittableGuard {
+    fn drop(&mut self) {
+        self.limiter
+            .active_splittable
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[inline]
+fn is_remote_object_store(scheme: &str) -> bool {
+    scheme != Scheme::Fs.into_static() && scheme != Scheme::Memory.into_static()
+}
 
 pub struct MergeIOReader {}
 
 impl MergeIOReader {
-    /// If the distance between two IO request ranges to be read is less than storage_io_min_bytes_for_seek(Default is 48Bytes),
-    /// will read the range that contains both ranges, thus avoiding extra seek.
+    /// Reads logical column ranges from `location` using config-free adaptive merge/split I/O:
     ///
-    /// It will *NOT* merge two requests:
-    /// if the last io request size is larger than storage_io_page_bytes_for_read(Default is 512KB).
+    /// - Small adjacent/nearby ranges (within `max_gap_size` and post-merge span `<= max_range_size`)
+    ///   are coalesced into one request to reduce GET count and tail latency.
+    /// - Single oversized ranges on remote object storage (`>= 12 MiB`) are split into balanced
+    ///   `~8 MiB` concurrent sub-requests (up to `MAX_SPLITS_PER_RANGE`), adaptively scaled down
+    ///   when concurrent oversized reads already saturate the node's I/O concurrency budget, and
+    ///   reassembled zero-copy into a multi-chunk [`Buffer`].
+    /// - All remote requests share a bounded concurrency semaphore and allocate exact-sized
+    ///   `BytesMut` buffers only after acquiring a permit, preventing HTTP read buffer pinning
+    ///   and connection storms under high block or multi-query parallelism.
     #[async_backtrace::framed]
     pub async fn merge_io_read(
         read_settings: &ReadSettings,
@@ -47,87 +140,173 @@ impl MergeIOReader {
         location: &str,
         raw_ranges: &[(ColumnId, Range<u64>)],
     ) -> Result<MergeIOReadResult> {
+        Self::merge_io_read_with_policy(
+            read_settings,
+            op,
+            location,
+            raw_ranges,
+            REMOTE_SPLIT_CHUNK_BYTES,
+            RemoteIoLimiter::global(),
+        )
+        .await
+    }
+
+    #[async_backtrace::framed]
+    async fn merge_io_read_with_policy(
+        read_settings: &ReadSettings,
+        op: Operator,
+        location: &str,
+        raw_ranges: &[(ColumnId, Range<u64>)],
+        split_chunk_bytes: u64,
+        limiter: &Arc<RemoteIoLimiter>,
+    ) -> Result<MergeIOReadResult> {
         if raw_ranges.is_empty() {
-            // shortcut
-            let read_res = MergeIOReadResult::create(
+            return Ok(MergeIOReadResult::create(
                 OwnerMemory::create(vec![]),
                 HashMap::new(),
                 location.to_string(),
-            );
-            return Ok(read_res);
+            ));
         }
 
-        // Build merged read ranges.
-        let range_merger = Self::merge_ranges(read_settings, raw_ranges);
-        let merged_ranges = range_merger.ranges();
+        let plan = Self::plan_ranges(read_settings, raw_ranges);
+        if plan.segments.is_empty() {
+            let mut columns_chunk_offsets = HashMap::with_capacity(plan.column_offsets.len());
+            for (col_id, idx, range) in plan.column_offsets {
+                columns_chunk_offsets.insert(col_id, (idx, range));
+            }
+            return Ok(MergeIOReadResult::create(
+                OwnerMemory::create(vec![(0, Buffer::new())]),
+                columns_chunk_offsets,
+                location.to_string(),
+            ));
+        }
 
-        // Read merged range data.
         let start = Instant::now();
-        let is_local_fs = op.info().scheme() == Scheme::Fs.into_static();
-        let read_handlers = merged_ranges
-            .iter()
-            .cloned()
+        let scheme = op.info().scheme();
+        let is_local_fs = scheme == Scheme::Fs.into_static();
+        let is_remote = is_remote_object_store(scheme);
+        let reader = op.reader(location).await?;
+
+        // Pre-register all splittable segments before launching I/O futures so concurrent
+        // oversized reads in the same block or across parallel block readers observe each other.
+        let segment_plans: Vec<_> = plan
+            .segments
+            .into_iter()
             .enumerate()
-            .map(|(idx, range)| {
-                // Perf.
-                {
-                    metrics_inc_remote_io_seeks_after_merged(1);
-                    metrics_inc_remote_io_read_bytes_after_merged(range.end - range.start);
-                }
+            .map(|(idx, seg)| {
+                let desired_parts = if is_remote && !seg.coalesced {
+                    desired_split_parts(seg.len(), split_chunk_bytes, MAX_SPLITS_PER_RANGE)
+                } else {
+                    1
+                };
+                let splittable_guard = if desired_parts > 1 {
+                    Some(ActiveSplittableGuard::enter(limiter.clone()))
+                } else {
+                    None
+                };
+                (idx, seg, desired_parts, splittable_guard)
+            })
+            .collect();
 
-                let op = op.clone();
-                UnlimitedFuture::create(async move {
-                    let reader = op.reader(location).await?;
-                    if is_local_fs {
-                        // Keep the file read chunks without copying the whole range again.
-                        return Ok((idx, reader.read(range).await?));
-                    }
+        let read_handlers =
+            segment_plans
+                .into_iter()
+                .map(|(idx, seg, desired_parts, splittable_guard)| {
+                    let reader = reader.clone();
+                    let limiter = limiter.clone();
+                    let len = seg.len();
 
-                    // Copy the response into one exact-sized buffer instead of keeping its
-                    // chunks until the block is decoded. Each chunk pins an HTTP read buffer that
-                    // can be several times its size, and the connection task allocates those
-                    // buffers charged to no query. This buffer is charged to the reading query.
-                    let mut buf = BytesMut::with_capacity((range.end - range.start) as usize);
-                    reader.read_into(&mut buf, range).await?;
-                    Ok::<_, opendal::Error>((idx, Buffer::from(buf.freeze())))
-                })
-            });
+                    UnlimitedFuture::create(async move {
+                        let _splittable_guard = splittable_guard;
+
+                        if is_local_fs {
+                            metrics_inc_remote_io_seeks_after_merged(1);
+                            metrics_inc_remote_io_read_bytes_after_merged(len);
+                            // Keep the file read chunks without copying the whole range again.
+                            return Ok::<_, opendal::Error>((idx, reader.read(seg.range).await?));
+                        }
+
+                        if !is_remote {
+                            metrics_inc_remote_io_seeks_after_merged(1);
+                            metrics_inc_remote_io_read_bytes_after_merged(len);
+                            let mut buf = BytesMut::with_capacity(len as usize);
+                            reader.read_into(&mut buf, seg.range).await?;
+                            return Ok((idx, Buffer::from(buf.freeze())));
+                        }
+
+                        let parts = if desired_parts > 1 {
+                            let active = limiter.active_splittable.load(Ordering::Acquire).max(1);
+                            let fair_share = (limiter.split_target / active).max(1);
+                            desired_parts.min(fair_share)
+                        } else {
+                            1
+                        };
+
+                        if parts <= 1 {
+                            let _permit = limiter
+                                .semaphore
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .expect("merge io semaphore closed");
+                            metrics_inc_remote_io_seeks_after_merged(1);
+                            metrics_inc_remote_io_read_bytes_after_merged(len);
+                            // Copy the response into one exact-sized buffer instead of keeping its
+                            // chunks until the block is decoded. Each chunk pins an HTTP read
+                            // buffer that can be several times its size, and the connection task
+                            // allocates those buffers charged to no query. This buffer is charged
+                            // to the reading query.
+                            let mut buf = BytesMut::with_capacity(len as usize);
+                            reader.read_into(&mut buf, seg.range).await?;
+                            return Ok((idx, Buffer::from(buf.freeze())));
+                        }
+
+                        let sub_ranges = split_range_balanced(seg.range, parts);
+                        let sub_futs = sub_ranges.into_iter().map(|sub| {
+                            let reader = reader.clone();
+                            let sem = limiter.semaphore.clone();
+                            async move {
+                                let _permit = sem
+                                    .acquire_owned()
+                                    .await
+                                    .expect("merge io semaphore closed");
+                                let sub_len = sub.end - sub.start;
+                                metrics_inc_remote_io_seeks_after_merged(1);
+                                metrics_inc_remote_io_read_bytes_after_merged(sub_len);
+                                let mut buf = BytesMut::with_capacity(sub_len as usize);
+                                reader.read_into(&mut buf, sub).await?;
+                                Ok::<Bytes, opendal::Error>(buf.freeze())
+                            }
+                        });
+                        let chunks = try_join_all(sub_futs).await?;
+                        Ok((idx, Buffer::from(chunks)))
+                    })
+                });
+
         let owner_memory = OwnerMemory::create(try_join_all(read_handlers).await?);
 
-        // Perf.
         {
             metrics_inc_remote_io_read_milliseconds(start.elapsed().as_millis() as u64);
         }
 
-        let mut columns_chunk_offsets = HashMap::with_capacity(raw_ranges.len());
-        for (raw_idx, raw_range) in raw_ranges {
-            let column_range = raw_range.start..raw_range.end;
-
-            // Find the range index and Range from merged ranges.
-            let (merged_range_idx, merged_range) = range_merger.get(column_range.clone()).ok_or_else(|| ErrorCode::Internal(format!(
-                "It's a terrible bug, not found raw range:[{:?}], path:{} from merged ranges\n: {:?}",
-                column_range, location, merged_ranges
-            )))?;
-
-            // Fetch the raw data for the raw range.
-            let start = (column_range.start - merged_range.start) as usize;
-            let end = (column_range.end - merged_range.start) as usize;
-            columns_chunk_offsets.insert(*raw_idx, (merged_range_idx, start..end));
+        let mut columns_chunk_offsets = HashMap::with_capacity(plan.column_offsets.len());
+        for (col_id, merged_range_idx, rel_range) in plan.column_offsets {
+            columns_chunk_offsets.insert(col_id, (merged_range_idx, rel_range));
         }
 
-        let read_res =
-            MergeIOReadResult::create(owner_memory, columns_chunk_offsets, location.to_string());
-
-        Ok(read_res)
+        Ok(MergeIOReadResult::create(
+            owner_memory,
+            columns_chunk_offsets,
+            location.to_string(),
+        ))
     }
 
-    fn merge_ranges(
+    fn plan_ranges(
         read_settings: &ReadSettings,
         raw_ranges: &[(ColumnId, Range<u64>)],
-    ) -> RangeMerger {
-        let ranges = raw_ranges.iter().map(|(_, range)| range.clone());
-        RangeMerger::from_iter(
-            ranges,
+    ) -> CoalescedRanges {
+        coalesce_ranges(
+            raw_ranges,
             read_settings.max_gap_size,
             read_settings.max_range_size,
         )
@@ -137,6 +316,9 @@ impl MergeIOReader {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
     use opendal::Capability;
@@ -159,12 +341,10 @@ mod tests {
         };
         let raw_ranges = [(0, 0..64), (1, 16 * 1024 * 1024..16 * 1024 * 1024 + 64)];
 
-        let range_merger = MergeIOReader::merge_ranges(&read_settings, &raw_ranges);
+        let plan = MergeIOReader::plan_ranges(&read_settings, &raw_ranges);
 
-        assert_eq!(range_merger.ranges(), vec![
-            0..64,
-            16 * 1024 * 1024..16 * 1024 * 1024 + 64
-        ]);
+        let ranges: Vec<_> = plan.segments.into_iter().map(|s| s.range).collect();
+        assert_eq!(ranges, vec![0..64, 16 * 1024 * 1024..16 * 1024 * 1024 + 64]);
     }
 
     #[derive(Debug)]
@@ -194,6 +374,86 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct RecordingHttp {
+        data: Bytes,
+        ranges: Mutex<Vec<Range<u64>>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        fail_offset: Option<u64>,
+        delay_ms: u64,
+    }
+
+    impl RecordingHttp {
+        fn new(data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                data: Bytes::from(data),
+                ranges: Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                fail_offset: None,
+                delay_ms: 0,
+            })
+        }
+
+        fn recorded_ranges(&self) -> Vec<Range<u64>> {
+            let mut r = self.ranges.lock().unwrap().clone();
+            r.sort_by_key(|x| x.start);
+            r
+        }
+    }
+
+    impl Access for RecordingHttp {
+        type Reader = Buffer;
+        type Writer = ();
+        type Lister = ();
+        type Deleter = ();
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_scheme(Scheme::Http.into_static())
+                .set_native_capability(Capability {
+                    read: true,
+                    ..Default::default()
+                });
+            info.into()
+        }
+
+        async fn read(&self, _: &str, args: OpRead) -> opendal::Result<(RpRead, Buffer)> {
+            let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
+            struct Dec<'a>(&'a AtomicUsize);
+            impl Drop for Dec<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _dec = Dec(&self.in_flight);
+
+            let start = args.range().offset();
+            let size = args
+                .range()
+                .size()
+                .unwrap_or(self.data.len() as u64 - start);
+            let end = start + size;
+            self.ranges.lock().unwrap().push(start..end);
+
+            if self.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            }
+            if self.fail_offset == Some(start) {
+                return Err(opendal::Error::new(
+                    opendal::ErrorKind::Unexpected,
+                    "injected read error",
+                ));
+            }
+            Ok((
+                RpRead::new(),
+                Buffer::from(self.data.slice(start as usize..end as usize)),
+            ))
+        }
+    }
+
     #[tokio::test]
     async fn test_merge_io_read_copies_http_chunks_into_one_buffer() {
         let op = OperatorBuilder::new(ChunkedHttp).finish();
@@ -211,6 +471,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_merge_io_merges_small_and_splits_large_remote_columns() {
+        // Layout:
+        // col 0: 0..1000 (small)
+        // col 1: 1100..2100 (small, gap 100 <= 256 -> merges with col 0)
+        // col 2: 2100..12100 (large 10000 B >= 1.5 * 3000 -> isolated & split into 3 balanced parts)
+        // col 3: 12100..12600 (small trailing)
+        let data: Vec<u8> = (0..13000).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let http = RecordingHttp::new(data.clone());
+        let op = OperatorBuilder::new(http.clone()).finish();
+        let limiter = Arc::new(RemoteIoLimiter::new(16, 16));
+        let settings = ReadSettings {
+            max_gap_size: 256,
+            max_range_size: 4000,
+            parquet_fast_read_bytes: u64::MAX,
+        };
+        let raw_ranges = [
+            (0, 0..1000),
+            (1, 1100..2100),
+            (2, 2100..12100),
+            (3, 12100..12600),
+        ];
+
+        let result = MergeIOReader::merge_io_read_with_policy(
+            &settings,
+            op,
+            "block",
+            &raw_ranges,
+            3000,
+            &limiter,
+        )
+        .await
+        .unwrap();
+
+        // Expected HTTP requests:
+        // 1 merged request for col 0 + col 1: 0..2100
+        // 3 balanced split requests for col 2 (10000 B / 3 = 3334, 3333, 3333):
+        //   2100..5434, 5434..8767, 8767..12100
+        // 1 request for col 3: 12100..12600
+        assert_eq!(http.recorded_ranges(), vec![
+            0..2100,
+            2100..5434,
+            5434..8767,
+            8767..12100,
+            12100..12600,
+        ]);
+
+        for (col_id, range) in raw_ranges {
+            let (chunk_idx, offsets) = result.columns_chunk_offsets[&col_id].clone();
+            let chunk = result.owner_memory.get_chunk(chunk_idx, "block").unwrap();
+            if col_id == 2 {
+                // Multi-chunk zero-copy reassembled buffer.
+                assert_eq!(chunk.clone().count(), 3);
+            }
+            assert_eq!(
+                chunk.slice(offsets).to_bytes().as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(limiter.active_splittable.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.semaphore.available_permits(), 16);
+    }
+
+    #[tokio::test]
+    async fn test_merge_io_does_not_resplit_coalesced_small_columns() {
+        // 4 small 1000-byte columns coalesced into one 4000-byte segment when max_range_size = 4000.
+        // Even with split_chunk_bytes = 2000 (1.5x = 3000 < 4000), the coalesced segment stays 1 GET.
+        let data: Vec<u8> = (0..4000).map(|i| (i % 251) as u8).collect();
+        let http = RecordingHttp::new(data.clone());
+        let op = OperatorBuilder::new(http.clone()).finish();
+        let limiter = Arc::new(RemoteIoLimiter::new(16, 16));
+        let settings = ReadSettings {
+            max_gap_size: 256,
+            max_range_size: 4000,
+            parquet_fast_read_bytes: u64::MAX,
+        };
+        let raw_ranges = [
+            (0, 0..1000),
+            (1, 1000..2000),
+            (2, 2000..3000),
+            (3, 3000..4000),
+        ];
+
+        let result = MergeIOReader::merge_io_read_with_policy(
+            &settings,
+            op,
+            "block",
+            &raw_ranges,
+            2000,
+            &limiter,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(http.recorded_ranges(), vec![0..4000]);
+        for (col_id, range) in raw_ranges {
+            let (chunk_idx, offsets) = result.columns_chunk_offsets[&col_id].clone();
+            let chunk = result.owner_memory.get_chunk(chunk_idx, "block").unwrap();
+            assert_eq!(
+                chunk.slice(offsets).to_bytes().as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_io_adaptive_split_backs_off_under_high_concurrency() {
+        // 4 oversized columns in flight concurrently against split_target = 4 -> fair_share = 4 / 4 = 1,
+        // so none of them splits unnecessarily even though each splits into 4 parts when alone.
+        let data: Vec<u8> = (0..16000).map(|i| (i % 251) as u8).collect();
+        let http = Arc::new(RecordingHttp {
+            data: Bytes::from(data.clone()),
+            ranges: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            fail_offset: None,
+            delay_ms: 20,
+        });
+        let op = OperatorBuilder::new(http.clone()).finish();
+        let limiter = Arc::new(RemoteIoLimiter::new(16, 4));
+        let settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: 2000,
+            parquet_fast_read_bytes: u64::MAX,
+        };
+        let raw_ranges = [
+            (0, 0..4000),
+            (1, 4000..8000),
+            (2, 8000..12000),
+            (3, 12000..16000),
+        ];
+
+        let result = MergeIOReader::merge_io_read_with_policy(
+            &settings,
+            op.clone(),
+            "block",
+            &raw_ranges,
+            1000,
+            &limiter,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(http.recorded_ranges(), vec![
+            0..4000,
+            4000..8000,
+            8000..12000,
+            12000..16000,
+        ]);
+        for (col_id, range) in raw_ranges {
+            let (chunk_idx, offsets) = result.columns_chunk_offsets[&col_id].clone();
+            let chunk = result.owner_memory.get_chunk(chunk_idx, "block").unwrap();
+            assert_eq!(
+                chunk.slice(offsets).to_bytes().as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(limiter.active_splittable.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.semaphore.available_permits(), 16);
+
+        // A single oversized column against the same limiter gets full split_target = 4 parts.
+        http.ranges.lock().unwrap().clear();
+        let single = MergeIOReader::merge_io_read_with_policy(
+            &settings,
+            op,
+            "block",
+            &[(0, 0..4000)],
+            1000,
+            &limiter,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.recorded_ranges(), vec![
+            0..1000,
+            1000..2000,
+            2000..3000,
+            3000..4000,
+        ]);
+        let (chunk_idx, offsets) = single.columns_chunk_offsets[&0].clone();
+        assert_eq!(
+            single
+                .owner_memory
+                .get_chunk(chunk_idx, "block")
+                .unwrap()
+                .slice(offsets)
+                .to_bytes()
+                .as_ref(),
+            &data[0..4000]
+        );
+        assert_eq!(limiter.active_splittable.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn test_merge_io_semaphore_bounds_concurrency_and_releases_on_error() {
+        let data: Vec<u8> = (0..8000).map(|i| (i % 251) as u8).collect();
+        let http = Arc::new(RecordingHttp {
+            data: Bytes::from(data),
+            ranges: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            fail_offset: Some(4000),
+            delay_ms: 15,
+        });
+        let op = OperatorBuilder::new(http.clone()).finish();
+        let limiter = Arc::new(RemoteIoLimiter::new(2, 16));
+        let settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: 1000,
+            parquet_fast_read_bytes: u64::MAX,
+        };
+
+        let err = MergeIOReader::merge_io_read_with_policy(
+            &settings,
+            op,
+            "block",
+            &[(0, 0..8000)],
+            1000,
+            &limiter,
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(http.max_in_flight.load(Ordering::Acquire) <= 2);
+        assert_eq!(limiter.semaphore.available_permits(), 2);
+        assert_eq!(limiter.active_splittable.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
     async fn test_merge_io_read_keeps_local_fs_chunks() {
         const SIZE: usize = 5 * 1024 * 1024;
         let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
@@ -225,12 +711,19 @@ mod tests {
             max_range_size: 512 * 1024,
             parquet_fast_read_bytes: u64::MAX,
         };
-        // Columns 0 and 1 merge into one read, column 2 is a read of its own.
+        // Columns 0 and 1 merge into one read, column 2 is a read of its own (never split on local FS).
         let raw_ranges = [(0, 0..64), (1, 64..128), (2, 1024 * 1024..SIZE as u64)];
 
-        let result = MergeIOReader::merge_io_read(&read_settings, op, "block", &raw_ranges)
-            .await
-            .unwrap();
+        let result = MergeIOReader::merge_io_read_with_policy(
+            &read_settings,
+            op,
+            "block",
+            &raw_ranges,
+            1024 * 1024,
+            &Arc::new(RemoteIoLimiter::new(16, 16)),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result.owner_memory.chunks.len(), 2);
         for (column_id, range) in raw_ranges {
