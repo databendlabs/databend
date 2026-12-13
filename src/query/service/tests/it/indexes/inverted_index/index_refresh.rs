@@ -602,6 +602,8 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
     let fixture = TestFixture::setup().await?;
     let settings = fixture.default_session().get_settings();
     settings.set_max_threads(2)?;
+    // The blocks of the test have 2 rows.
+    settings.set_vector_index_build_threshold(0)?;
     settings.set_enable_experimental_virtual_column(1)?;
     settings.set_setting("enable_compact_after_write".into(), "0".into())?;
     fixture.create_default_database().await?;
