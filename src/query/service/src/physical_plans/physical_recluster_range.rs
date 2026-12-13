@@ -59,6 +59,7 @@ use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::sinks::EmptySink;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
@@ -94,6 +95,8 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
+use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeSorting;
@@ -201,13 +204,21 @@ impl FlightScatter for ReclusterRangeScatter {
         "ReclusterRangeScatter"
     }
     fn execute(&self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        let idx: Vec<u32> = self
+        let idx: Vec<usize> = self
             .scatter_indices(&block)?
             .unwrap_or_default()
             .into_iter()
-            .map(|i| i as u32)
+            .map(|i| i as usize)
             .collect();
-        block.scatter(&idx, self.num_partitions)
+        if let Some(runs) = contiguous_bucket_runs(&idx, 0, self.num_partitions.saturating_sub(1)) {
+            let mut out = vec![block.slice(0..0); self.num_partitions];
+            for (p, s, e) in runs {
+                out[p] = block.slice(s..e);
+            }
+            return Ok(out);
+        }
+        let u32_idx: Vec<u32> = idx.into_iter().map(|i| i as u32).collect();
+        block.scatter(&u32_idx, self.num_partitions)
     }
     fn scatter_indices(&self, block: &DataBlock) -> Result<Option<Vec<u64>>> {
         let n = block.num_rows();
@@ -446,6 +457,8 @@ pub struct ReclusterRangeSink {
     pub node_ids: Vec<String>,
     #[serde(default)]
     pub tight_blocks_by_node: Vec<NodeTightBlocks>,
+    #[serde(default)]
+    pub use_lineage_gather: bool,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     #[serde(default)]
     pub is_local: bool,
@@ -480,7 +493,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
-        self.input.build_pipeline(builder)?;
         let (table_arc, stats_gen, sort_schema, key_desc) =
             prepare_recluster_context(&builder.ctx, &self.table_info, self.level, None)?;
         let table = FuseTable::try_from_table(table_arc.as_ref())?;
@@ -492,6 +504,9 @@ impl IPhysicalPlan for ReclusterRangeSink {
         );
         let out_t = thresholds.recluster_output_thresholds(rpb, bpb);
         let bytes_per_block = bpb.max(thresholds.min_bytes_per_block);
+        let settings = builder.ctx.get_settings();
+        let max_threads = (settings.get_max_threads()? as usize).max(1);
+
         let node_idx = if self.is_local {
             0
         } else if !self.node_ids.is_empty() {
@@ -510,44 +525,84 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .position(|n| n.id == local_id)
                 .unwrap_or(0)
         };
-        let max_threads = (builder.ctx.get_settings().get_max_threads()? as usize).max(1);
-        if self.is_local && builder.main_pipeline.output_len() != max_threads {
-            let src_len = builder.main_pipeline.output_len();
+
+        if self.use_lineage_gather
+            && stats_gen.vector_operator().is_none()
+            && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
+            && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
+        {
+            if !self.is_local {
+                self.input.build_pipeline(builder)?;
+                builder
+                    .main_pipeline
+                    .add_sink(|inp| Ok(ProcessorPtr::create(EmptySink::create(inp))))?;
+            }
+            let local_bytes: u64 = local_tight.spans.iter().map(|(_, _, sz)| *sz).sum();
+            let local_rows: u64 = local_tight
+                .parts
+                .partitions
+                .iter()
+                .filter_map(|p| FuseBlockPartInfo::from_part(p).ok())
+                .map(|b| b.nums_rows as u64)
+                .sum();
+            metrics_inc_recluster_block_nums_to_read(local_tight.parts.len() as u64);
+            metrics_inc_recluster_block_bytes_to_read(local_bytes);
+            metrics_inc_recluster_row_nums_to_read(local_rows);
+            let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
+            build_recluster_lineage_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                &local_tight.parts,
+                self.total_bytes,
+                self.total_compressed,
+                &stats_gen,
+                key_fields,
+                out_t,
+                settings.get_enable_fixed_rows_sort()?,
+                max_threads,
+                max_io,
+            )?;
+        } else {
+            self.input.build_pipeline(builder)?;
+            if self.is_local && builder.main_pipeline.output_len() != max_threads {
+                let src_len = builder.main_pipeline.output_len();
+                builder
+                    .main_pipeline
+                    .add_pipe(Pipe::create(src_len, max_threads, vec![
+                        create_resize_item(src_len, max_threads),
+                    ]));
+            }
+            let num_workers = builder.main_pipeline.output_len().max(1);
+            let shared = NodeReclusterState::try_new(
+                builder.ctx.clone(),
+                table,
+                stats_gen.clone(),
+                sort_schema,
+                key_desc,
+                self,
+                node_idx,
+                self.buckets_per_node.max(1),
+                out_t.max_rows_per_block,
+                out_t.min_rows_per_block,
+                bytes_per_block,
+                num_workers,
+            )?;
+            let items: Vec<_> = (0..num_workers)
+                .map(|w| ReclusterStreamingBucketProcessor::create_item(w, shared.clone()))
+                .collect::<Result<_>>()?;
             builder
                 .main_pipeline
-                .add_pipe(Pipe::create(src_len, max_threads, vec![
-                    create_resize_item(src_len, max_threads),
+                .add_pipe(Pipe::create(num_workers, num_workers, items));
+
+            let num_ser =
+                recommended_serializers(shared.spill_limit, shared.bytes_per_block, num_workers);
+            builder
+                .main_pipeline
+                .add_pipe(Pipe::create(num_workers, num_ser, vec![
+                    create_resize_item(num_workers, num_ser),
                 ]));
         }
-        let num_workers = builder.main_pipeline.output_len().max(1);
-        let shared = NodeReclusterState::try_new(
-            builder.ctx.clone(),
-            table,
-            stats_gen.clone(),
-            sort_schema,
-            key_desc,
-            self,
-            node_idx,
-            self.buckets_per_node.max(1),
-            out_t.max_rows_per_block,
-            out_t.min_rows_per_block,
-            bytes_per_block,
-            num_workers,
-        )?;
-        let items: Vec<_> = (0..num_workers)
-            .map(|w| ReclusterStreamingBucketProcessor::create_item(w, shared.clone()))
-            .collect::<Result<_>>()?;
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(num_workers, num_workers, items));
-
-        let num_ser =
-            recommended_serializers(shared.spill_limit, shared.bytes_per_block, num_workers);
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(num_workers, num_ser, vec![
-                create_resize_item(num_workers, num_ser),
-            ]));
 
         let (vc_layout, qctx, ts) = (
             self.virtual_column_layout.clone(),
@@ -1256,14 +1311,59 @@ fn compress_blocks_to_flight(
     )?))
 }
 
+/// Returns `(bucket, start, end)` slices when `ids` groups every bucket into a single
+/// contiguous run (always true for already-sorted blocks), enabling zero-copy slicing.
+fn contiguous_bucket_runs(
+    ids: &[usize],
+    lo: usize,
+    hi: usize,
+) -> Option<Vec<(usize, usize, usize)>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let span = hi.checked_sub(lo)?.saturating_add(1);
+    let mut seen = vec![false; span];
+    let mut runs = Vec::new();
+    let mut cur = ids[0];
+    let mut start = 0usize;
+    let cur_off = cur.checked_sub(lo)?;
+    if cur_off >= span {
+        return None;
+    }
+    seen[cur_off] = true;
+    for (i, &b) in ids.iter().enumerate().skip(1) {
+        if b != cur {
+            let off = b.checked_sub(lo)?;
+            if off >= span || seen[off] {
+                return None;
+            }
+            runs.push((cur, start, i));
+            seen[off] = true;
+            cur = b;
+            start = i;
+        }
+    }
+    runs.push((cur, start, ids.len()));
+    Some(runs)
+}
+
 fn scatter_by_ids(
     block: DataBlock,
     ids: &[usize],
     lo: usize,
     hi: usize,
 ) -> Result<Vec<(usize, DataBlock)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     if ids.iter().all(|&b| b == ids[0]) {
         return Ok(vec![(ids[0], block)]);
+    }
+    if let Some(runs) = contiguous_bucket_runs(ids, lo, hi) {
+        return Ok(runs
+            .into_iter()
+            .map(|(b, s, e)| (b, block.slice(s..e)))
+            .collect());
     }
     let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());
     let indices: Vec<u32> = ids
@@ -1876,5 +1976,19 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), fut)
             .await
             .expect("enabled notification must observe drop before await");
+    }
+
+    #[test]
+    fn test_contiguous_bucket_runs_zero_copy_slice() {
+        assert_eq!(
+            contiguous_bucket_runs(&[0, 0, 2, 2, 2, 3], 0, 3),
+            Some(vec![(0, 0, 2), (2, 2, 5), (3, 5, 6)])
+        );
+        assert_eq!(contiguous_bucket_runs(&[0, 1, 0], 0, 3), None);
+        assert_eq!(
+            contiguous_bucket_runs(&[1, 1, 1], 1, 3),
+            Some(vec![(1, 0, 3)])
+        );
+        assert_eq!(contiguous_bucket_runs(&[], 0, 3), Some(vec![]));
     }
 }
