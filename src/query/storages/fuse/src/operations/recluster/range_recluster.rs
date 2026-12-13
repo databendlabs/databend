@@ -67,6 +67,7 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnLayoutPlanner;
+use crate::operations::TtlDrop;
 use crate::operations::recluster::LinearReclusterStrategy;
 use crate::operations::recluster::ReclusterBlock;
 use crate::operations::recluster::ReclusterBlockStats;
@@ -685,6 +686,9 @@ pub struct DistributedRangeReclusterPlan {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_segment_summary: Statistics,
+    /// Rows dropped by metadata, apart from the rows filtered while reading the wave.
+    pub deleted_rows: u64,
+    pub ttl_filter: bool,
     pub snapshot: Arc<TableSnapshot>,
 }
 
@@ -1206,6 +1210,7 @@ impl FuseTable {
         mode: ReclusterMode,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<DistributedRangeReclusterPlan>> {
         let start = Instant::now();
         let nodes = ctx.get_cluster().nodes.len().max(1);
@@ -1222,12 +1227,8 @@ impl FuseTable {
         else {
             return Ok(None);
         };
-        let mutator = Arc::new(ReclusterMutator::try_create(
-            self,
-            ctx.clone(),
-            snapshot.as_ref(),
-            mode,
-        )?);
+        let mutator =
+            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?.with_ttl(ttl);
         let schema_fields = self.schema();
         let prepared = &mutator.properties.prepared_cluster_key_exprs;
         let bad_key = !prepared.iter().any(|k| !k.column_refs.is_empty())
@@ -1282,8 +1283,8 @@ impl FuseTable {
                 snapshot_loc: None,
             })
             .collect();
-        let windows = if scan_locs.is_empty() {
-            Vec::new()
+        let (windows, expired_segments) = if scan_locs.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let (pctx, pruner, conc) = Self::create_recluster_segment_pruner(
                 &ctx,
@@ -1293,7 +1294,8 @@ impl FuseTable {
                 &push_downs,
             )?;
             let probe = Self::segment_pruning(pctx, pruner, conc, scan_locs).await?;
-            if probe.is_empty() {
+            let (probe, expired) = mutator.split_expired_segments(probe)?;
+            let windows = if probe.is_empty() {
                 Vec::new()
             } else {
                 split_windows_by_block_limit(
@@ -1301,8 +1303,10 @@ impl FuseTable {
                         .select_segments(&probe, seg_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM))?,
                     RANGE_WINDOW_MAX_BLOCKS,
                 )
-            }
+            };
+            (windows, expired)
         };
+        // Without a range wave, linear planning also handles metadata-only deletions.
         if windows.is_empty() {
             if claimed_segments.is_empty() {
                 carry.range_exhausted_cursor = Some(scan_start);
@@ -1382,8 +1386,7 @@ impl FuseTable {
             let mut blocks_by_seg = mutator
                 .gather_blocks(&win_segs, decode_rt.clone(), decode_sem.clone())
                 .await?;
-            let blocks: Vec<&ReclusterBlock> =
-                blocks_by_seg.iter().flat_map(|s| s.iter()).collect();
+            let blocks = mutator.candidate_blocks(&blocks_by_seg);
             let Some((group_opt, _unord, group_idxs, peak_set)) = pick_best_wave_group(
                 &mutator.properties,
                 mutator.bin_blocks_into_groups(&blocks),
@@ -1623,6 +1626,7 @@ impl FuseTable {
                 Vec::new(),
                 Vec::new(),
             );
+            let mut deleted_rows = 0;
             for (wpos, bidxs) in by_win {
                 let info = &win_segs[wpos].info;
                 let seg_info = Arc::new(SegmentInfo {
@@ -1643,9 +1647,11 @@ impl FuseTable {
                 );
                 removed_idxs.push(win_segs[wpos].loc.segment_idx);
                 let sel_set: HashSet<usize> = bidxs.into_iter().collect();
-                let unsel: Vec<_> = (0..seg_info.blocks.len())
-                    .filter(|b| !sel_set.contains(b))
-                    .collect();
+                let unsel = mutator.retained_block_indices(
+                    &seg_info,
+                    |idx| sel_set.contains(&idx),
+                    &mut deleted_rows,
+                );
                 if !unsel.is_empty() {
                     vc_schemas.push(
                         seg_info
@@ -1658,6 +1664,11 @@ impl FuseTable {
                 }
             }
             removed_idxs.sort_unstable_by(|a, b| b.cmp(a));
+            deleted_rows += mutator.drop_expired_segments(
+                expired_segments,
+                &mut removed_idxs,
+                &mut removed_summary,
+            )?;
             let remained_blocks = mutator.gather_retained_blocks(retained).await?;
             carry.pending.clear();
             (carry.scan_cursor, carry.range_exhausted_cursor) = (scan_start, None);
@@ -1684,6 +1695,8 @@ impl FuseTable {
                 virtual_schemas: vc_schemas,
                 removed_segment_indexes: removed_idxs,
                 removed_segment_summary: removed_summary,
+                deleted_rows,
+                ttl_filter: mutator.needs_ttl_filter(metas.iter()),
                 snapshot,
             }));
         }

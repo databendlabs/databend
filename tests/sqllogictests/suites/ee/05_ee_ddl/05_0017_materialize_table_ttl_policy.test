@@ -86,6 +86,10 @@ SELECT count(*) FROM ttl_mask_cleanup WHERE expires < to_timestamp('2020-01-01 0
 ----
 1
 
+# COMPACT applies the TTL to the stored value too: the row is kept.
+statement ok
+OPTIMIZE TABLE ttl_mask_cleanup COMPACT
+
 statement ok
 ALTER TABLE ttl_mask_cleanup MATERIALIZE TTL
 

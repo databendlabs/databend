@@ -35,6 +35,7 @@ use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
 use crate::operations::SerializeBlock;
 use crate::operations::SerializeDataMeta;
+use crate::operations::TransformTtlFilter;
 
 pub struct CompactSource {
     ctx: Arc<dyn TableContext>,
@@ -115,6 +116,12 @@ impl PrefetchAsyncSource for CompactSource {
             CompactBlockPartInfo::CompactExtraInfo(extra) => {
                 Box::new(CompactSourceMeta::Extras(extra.clone()))
             }
+            // Passed through `CompactTransform` to the serializer, as DELETE does.
+            CompactBlockPartInfo::DeletedSegment(segment) => {
+                return Ok(Some(DataBlock::empty_with_meta(Box::new(
+                    SerializeDataMeta::DeletedSegment(segment.clone()),
+                ))));
+            }
         };
         Ok(Some(DataBlock::empty_with_meta(meta)))
     }
@@ -125,6 +132,7 @@ pub struct CompactTransform {
     block_reader: Arc<BlockReader>,
     storage_format: FuseStorageFormat,
     stream_ctx: Option<StreamContext>,
+    ttl: Option<TransformTtlFilter>,
 }
 
 impl CompactTransform {
@@ -133,12 +141,14 @@ impl CompactTransform {
         block_reader: Arc<BlockReader>,
         storage_format: FuseStorageFormat,
         stream_ctx: Option<StreamContext>,
+        ttl: Option<TransformTtlFilter>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
             block_reader,
             storage_format,
             stream_ctx,
+            ttl,
         }
     }
 }
@@ -180,17 +190,25 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                     .collect::<Result<Vec<_>>>()?;
 
                 // concat blocks.
-                let block = DataBlock::concat(&blocks)?;
+                let mut block = DataBlock::concat(&blocks)?;
+                let mut ttl_filtered = false;
+                if let Some(ttl) = &self.ttl {
+                    let rows = block.num_rows();
+                    // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
+                    // default), so every row may go: the task then writes nothing.
+                    block = ttl.filter(block)?;
+                    ttl_filtered = block.num_rows() < rows;
+                }
 
-                let meta = Box::new(SerializeDataMeta::SerializeBlock(
-                    SerializeBlock::create_with_virtual_layout(
-                        index,
-                        ClusterStatsGenType::Generally,
-                        0,
-                        0,
-                        virtual_column_layout,
-                    ),
-                ));
+                let mut serialize_block = SerializeBlock::create_with_virtual_layout(
+                    index,
+                    ClusterStatsGenType::Generally,
+                    0,
+                    0,
+                    virtual_column_layout,
+                );
+                serialize_block.ttl_filtered = ttl_filtered;
+                let meta = Box::new(SerializeDataMeta::SerializeBlock(serialize_block));
                 let new_block = block.add_meta(Some(meta))?;
                 Ok(vec![new_block])
             }

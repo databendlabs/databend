@@ -1,0 +1,44 @@
+# The old summary proves the segment expired, its first block does not: COMPACT and
+# RECLUSTER must keep that block's row.
+
+statement ok
+SET enable_compact_after_write = 0;
+
+# Pruning on the old summary misses the row of the first block (#21305).
+query I
+SELECT count(*) FROM compat_ttl_compact WHERE expires IS NULL;
+----
+0
+
+statement ok
+ALTER TABLE compat_ttl_compact SET TTL expires;
+
+# The expired block is dropped and the other kept.
+statement ok
+OPTIMIZE TABLE compat_ttl_compact COMPACT;
+
+query IT
+SELECT id, expires FROM compat_ttl_compact ORDER BY id;
+----
+1 NULL
+
+query I
+SELECT count(*) FROM compat_ttl_compact WHERE expires IS NULL;
+----
+1
+
+query I
+SELECT count(*) FROM compat_ttl_recluster WHERE expires IS NULL;
+----
+0
+
+statement ok
+ALTER TABLE compat_ttl_recluster SET TTL expires;
+
+statement ok
+ALTER TABLE compat_ttl_recluster RECLUSTER FINAL;
+
+query I
+SELECT id FROM compat_ttl_recluster WHERE id < 2;
+----
+1

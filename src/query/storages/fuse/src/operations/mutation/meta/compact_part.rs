@@ -32,6 +32,7 @@ use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
+use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
 
 /// Compact segment part information.
@@ -39,6 +40,9 @@ use crate::operations::mutation::SegmentIndex;
 pub struct CompactLazyPartInfo {
     pub segment_indices: Vec<SegmentIndex>,
     pub compact_segments: Vec<Arc<CompactSegmentInfo>>,
+    /// A segment the TTL drops as a whole: `compact_segments` is empty, no task is built.
+    #[serde(default)]
+    pub deleted_segment: Option<DeletedSegmentInfo>,
 }
 
 #[typetag::serde(name = "compact_lazy")]
@@ -64,23 +68,12 @@ impl PartInfo for CompactLazyPartInfo {
     }
 }
 
-impl CompactLazyPartInfo {
-    pub fn create(
-        segment_indices: Vec<SegmentIndex>,
-        compact_segments: Vec<Arc<CompactSegmentInfo>>,
-    ) -> PartInfoPtr {
-        Arc::new(Box::new(CompactLazyPartInfo {
-            segment_indices,
-            compact_segments,
-        }))
-    }
-}
-
 /// Compact block part information.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum CompactBlockPartInfo {
     CompactExtraInfo(CompactExtraInfo),
     CompactTaskInfo(CompactTaskInfo),
+    DeletedSegment(DeletedSegmentInfo),
 }
 
 #[typetag::serde(name = "compact_part_info")]
@@ -99,6 +92,7 @@ impl PartInfo for CompactBlockPartInfo {
         match self {
             Self::CompactExtraInfo(extra) => extra.hash(),
             Self::CompactTaskInfo(task) => task.hash(),
+            Self::DeletedSegment(segment) => segment.hash(),
         }
     }
 }
@@ -121,6 +115,9 @@ pub struct CompactExtraInfo {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<SegmentIndex>,
     pub removed_segment_summary: Statistics,
+    /// Rows of the expired blocks the removed segments drop without a task reading them.
+    #[serde(default)]
+    pub deleted_rows: u64,
 }
 
 impl CompactExtraInfo {
@@ -130,6 +127,7 @@ impl CompactExtraInfo {
         virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
         removed_segment_indexes: Vec<SegmentIndex>,
         removed_segment_summary: Statistics,
+        deleted_rows: u64,
     ) -> Self {
         CompactExtraInfo {
             segment_index,
@@ -137,6 +135,7 @@ impl CompactExtraInfo {
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
+            deleted_rows,
         }
     }
 

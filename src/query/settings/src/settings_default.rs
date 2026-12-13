@@ -1017,6 +1017,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_maintenance_ttl", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Apply the table TTL during manual and automatic COMPACT and RECLUSTER. Does not affect MATERIALIZE TTL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",

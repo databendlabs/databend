@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
@@ -29,6 +30,7 @@ use databend_common_expression::types::DataType;
 use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::supported_stat_type;
 use log::warn;
@@ -219,6 +221,15 @@ impl ColumnDefaults {
             }
         }
         completed
+    }
+
+    /// The summary of `segment`, completed as [`Self::segment_summary`] completes it. The
+    /// blocks are decoded only when the summary lacks a column.
+    pub fn summary_of<'a>(&self, segment: &'a CompactSegmentInfo) -> Result<Cow<'a, Statistics>> {
+        if self.is_complete(&segment.summary) {
+            return Ok(Cow::Borrowed(&segment.summary));
+        }
+        Ok(self.segment_summary(&segment.summary, &segment.block_metas()?))
     }
 
     /// Gives every row of `summary` the default of each column held. Only true when ADD

@@ -245,13 +245,7 @@ impl SegmentAnalyzer {
         // A summary that lacks a column is completed from the blocks for the snapshot
         // summary only. The segment keeps its summary: a clone shares the segment, and can
         // give the column another default.
-        let blocks = match self.column_defaults.is_complete(&segment.summary) {
-            true => Vec::new(),
-            false => segment.block_metas()?,
-        };
-        let summary = self
-            .column_defaults
-            .segment_summary(&segment.summary, &blocks);
+        let summary = self.column_defaults.summary_of(&segment)?;
         acc.segment_stats
             .fold(&summary, self.cluster_key_info.as_ref());
         if location.1 < 2 {
