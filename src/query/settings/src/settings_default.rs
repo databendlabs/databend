@@ -1087,9 +1087,9 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_distributed_range_recluster", DefaultSettingValue {
+                ("enable_range_recluster", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Enable distributed range-partitioned shuffle for linear RECLUSTER FINAL.",
+                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

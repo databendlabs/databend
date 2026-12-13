@@ -194,8 +194,9 @@ fn estimate_candidates_phase_a_comp(
         .iter()
         .map(|&i| estimate_block_comp(blocks[i]))
         .collect();
-    let slots = nodes.saturating_mul(4);
-    if nodes < 2 || candidates.len() < slots * 2 {
+    let slots_per_node = if nodes == 1 { 16 } else { 4 };
+    let slots = nodes.saturating_mul(slots_per_node);
+    if candidates.len() < slots * 2 {
         return est;
     }
     let is_valid = |b: &ReclusterBlock| {
@@ -219,7 +220,7 @@ fn estimate_candidates_phase_a_comp(
             let s = blocks[i].stats();
             let lo = splits.partition_point(|b| cmp_scalars(b, s.min()).is_lt());
             let hi = splits.partition_point(|b| cmp_scalars(b, s.max()).is_le());
-            if lo / 4 == hi / 4 && hi.saturating_sub(lo) <= 1 {
+            if lo / slots_per_node == hi / slots_per_node && hi.saturating_sub(lo) <= 1 {
                 est[pos] = (est[pos] / 8).max(1);
             }
         }
@@ -373,7 +374,7 @@ fn classify_wave_blocks(
 ) -> Result<ClassifiedWave> {
     let total_buckets = nodes.saturating_mul(bpn).max(1);
     let mut bounds = vec![None; selected.len()];
-    if allow_tight && !split_keys.is_empty() && !key_types.is_empty() && nodes >= 2 {
+    if allow_tight && !split_keys.is_empty() && !key_types.is_empty() {
         let mut enc_pos = Vec::with_capacity(selected.len());
         let mut builders: Vec<_> = key_types
             .iter()
@@ -658,7 +659,7 @@ fn pick_byte_stratified_blocks(metas: &[Arc<BlockMeta>], max_blocks: usize) -> V
 }
 
 impl FuseTable {
-    /// Plan one distributed range-partitioned wave for linear `RECLUSTER FINAL`.
+    /// Plan one range-partitioned wave for linear `RECLUSTER FINAL` (single-node or multi-node).
     #[async_backtrace::framed]
     pub async fn plan_distributed_range_recluster(
         &self,
@@ -670,9 +671,8 @@ impl FuseTable {
         claimed_segments: &HashSet<String>,
     ) -> Result<Option<DistributedRangeReclusterPlan>> {
         let start = Instant::now();
-        let nodes = ctx.get_cluster().nodes.len();
-        if nodes < 2
-            || self.cluster_key_id().is_none()
+        let nodes = ctx.get_cluster().nodes.len().max(1);
+        if self.cluster_key_id().is_none()
             || limit == Some(0)
             || carry.vector_full_pass.is_some()
             || is_materialized_view_engine(self.engine())
@@ -786,7 +786,7 @@ impl FuseTable {
             settings.get_sort_spilling_memory_ratio()?,
             settings.get_max_query_memory_usage()? as usize,
             ctx.get_enable_sort_spill(),
-            settings.get_query_flight_compression()?.is_some(),
+            nodes == 1 || settings.get_query_flight_compression()?.is_some(),
         );
         let coord_sample_budget =
             (budgets.in_mem_wave / nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
@@ -846,7 +846,8 @@ impl FuseTable {
                         c + m.file_size as usize,
                     )
                 });
-            if total_rows == 0 {
+            if total_rows == 0 || (nodes == 1 && total_bytes <= mutator.properties.memory_threshold)
+            {
                 continue;
             }
             let (rpb, _) = mutator.properties.block_thresholds.calc_rows_for_recluster(
@@ -1218,6 +1219,9 @@ mod tests {
         let (phase_a, tight) =
             classify_wave_blocks(&[0, 1, 2, 3], &refs, &key_types, &splits, 2, 4, true).unwrap();
         assert_eq!((tight[0].len(), tight[1].len(), phase_a.len()), (1, 1, 2));
+        let (phase_a1, tight1) =
+            classify_wave_blocks(&[0, 1, 2, 3], &refs, &key_types, &splits, 1, 8, true).unwrap();
+        assert_eq!((tight1.len(), tight1[0].len(), phase_a1.len()), (1, 2, 2));
         assert_eq!(cross_level_base_level(&[0, 1, 2], &refs), 1);
 
         let big: Vec<_> = (0..20_000)

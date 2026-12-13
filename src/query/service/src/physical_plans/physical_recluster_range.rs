@@ -112,6 +112,7 @@ use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
 
 const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 << 20;
+const LOCAL_WORKER_MAX_BUF_BYTES: usize = 32 << 20;
 const SORT_AUX_BYTES_PER_ROW: usize = 32;
 pub const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
 
@@ -446,6 +447,8 @@ pub struct ReclusterRangeSink {
     #[serde(default)]
     pub tight_blocks_by_node: Vec<NodeTightBlocks>,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    #[serde(default)]
+    pub is_local: bool,
 }
 
 #[typetag::serde]
@@ -489,13 +492,16 @@ impl IPhysicalPlan for ReclusterRangeSink {
         );
         let out_t = thresholds.recluster_output_thresholds(rpb, bpb);
         let bytes_per_block = bpb.max(thresholds.min_bytes_per_block);
-        let local_id = builder.ctx.get_cluster().local_id();
-        let node_idx = if !self.node_ids.is_empty() {
+        let node_idx = if self.is_local {
+            0
+        } else if !self.node_ids.is_empty() {
+            let local_id = builder.ctx.get_cluster().local_id();
             self.node_ids
                 .iter()
                 .position(|id| id == &local_id)
                 .ok_or_else(|| ErrorCode::Internal(format!("node {local_id} missing")))?
         } else {
+            let local_id = builder.ctx.get_cluster().local_id();
             builder
                 .ctx
                 .get_cluster()
@@ -504,6 +510,15 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .position(|n| n.id == local_id)
                 .unwrap_or(0)
         };
+        let max_threads = (builder.ctx.get_settings().get_max_threads()? as usize).max(1);
+        if self.is_local && builder.main_pipeline.output_len() != max_threads {
+            let src_len = builder.main_pipeline.output_len();
+            builder
+                .main_pipeline
+                .add_pipe(Pipe::create(src_len, max_threads, vec![
+                    create_resize_item(src_len, max_threads),
+                ]));
+        }
         let num_workers = builder.main_pipeline.output_len().max(1);
         let shared = NodeReclusterState::try_new(
             builder.ctx.clone(),
@@ -678,6 +693,7 @@ struct NodeReclusterState {
     max_live_bytes: usize,
     unpack_trigger: usize,
     num_workers: usize,
+    is_local: bool,
     live_workers: AtomicUsize,
     phase_a_done: AtomicUsize,
     channel_ranges: Vec<(usize, usize)>,
@@ -796,6 +812,7 @@ impl NodeReclusterState {
             max_live_bytes: (spill_limit * 80 / 100).min(spill_limit),
             unpack_trigger: (spill_limit * 20 / 100).min(8 << 30),
             num_workers,
+            is_local: sink.is_local,
             live_workers: AtomicUsize::new(num_workers),
             phase_a_done: AtomicUsize::new(0),
             channel_ranges,
@@ -1239,6 +1256,36 @@ fn compress_blocks_to_flight(
     )?))
 }
 
+fn scatter_by_ids(
+    block: DataBlock,
+    ids: &[usize],
+    lo: usize,
+    hi: usize,
+) -> Result<Vec<(usize, DataBlock)>> {
+    if ids.iter().all(|&b| b == ids[0]) {
+        return Ok(vec![(ids[0], block)]);
+    }
+    let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());
+    let indices: Vec<u32> = ids
+        .iter()
+        .map(|&b| match slot_of[b - lo] {
+            u32::MAX => {
+                let s = present.len() as u32;
+                slot_of[b - lo] = s;
+                present.push(b);
+                s
+            }
+            s => s,
+        })
+        .collect();
+    let scattered = block.scatter(&indices, present.len())?;
+    Ok(present
+        .into_iter()
+        .zip(scattered)
+        .filter(|(_, s)| !s.is_empty())
+        .collect())
+}
+
 fn route_and_scatter_rows(
     block: DataBlock,
     lo: usize,
@@ -1258,28 +1305,7 @@ fn route_and_scatter_rows(
         .into_iter()
         .map(|g| g.saturating_sub(node_bucket_start).clamp(lo, hi))
         .collect();
-    if raw.iter().all(|&b| b == raw[0]) {
-        return Ok(vec![(raw[0], block)]);
-    }
-    let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());
-    let indices: Vec<u32> = raw
-        .into_iter()
-        .map(|b| match slot_of[b - lo] {
-            u32::MAX => {
-                let s = present.len() as u32;
-                slot_of[b - lo] = s;
-                present.push(b);
-                s
-            }
-            s => s,
-        })
-        .collect();
-    let scattered = block.scatter(&indices, present.len())?;
-    Ok(present
-        .into_iter()
-        .zip(scattered)
-        .filter(|(_, s)| !s.is_empty())
-        .collect())
+    scatter_by_ids(block, &raw, lo, hi)
 }
 
 #[inline]
@@ -1374,7 +1400,9 @@ struct ActiveSortedBucket {
 
 enum WorkerState {
     PhaseA,
-    PhaseAFlush(Vec<DataBlock>, bool),
+    PhaseALocalRoute(DataBlock),
+    PhaseAFlush(Vec<DataBlock>),
+    PhaseAFlushAll,
     PhaseBWait,
     PhaseBUnpack(usize, FlightData, OwnedSemaphorePermit),
     PhaseBSort(BucketInputs, OwnedSemaphorePermit),
@@ -1388,8 +1416,8 @@ struct ReclusterStreamingBucketProcessor {
     output: Arc<OutputPort>,
     shared: Arc<NodeReclusterState>,
     converter: VariableRowConverter,
-    local_buf: Vec<DataBlock>,
-    local_buf_bytes: usize,
+    local_bufs: Vec<(Vec<DataBlock>, usize)>,
+    local_buf_total: usize,
     pending_out: Option<DataBlock>,
     state: WorkerState,
 }
@@ -1405,18 +1433,40 @@ impl Drop for ReclusterStreamingBucketProcessor {
 impl ReclusterStreamingBucketProcessor {
     fn create_item(worker_id: usize, shared: Arc<NodeReclusterState>) -> Result<PipeItem> {
         let (input, output) = (InputPort::create(), OutputPort::create());
+        let num_bufs = if shared.is_local {
+            shared.num_workers
+        } else {
+            1
+        };
         let proc = ProcessorPtr::create(Box::new(Self {
             worker_id,
             input: input.clone(),
             output: output.clone(),
             converter: VariableRowConverter::new(shared.key_desc.clone())?,
             shared,
-            local_buf: Vec::new(),
-            local_buf_bytes: 0,
+            local_bufs: vec![(Vec::new(), 0); num_bufs],
+            local_buf_total: 0,
             pending_out: None,
             state: WorkerState::PhaseA,
         }));
         Ok(PipeItem::create(proc, vec![input], vec![output]))
+    }
+
+    fn flush_local_buf(&mut self, slot: usize) -> Result<()> {
+        let (buf, bytes) = &mut self.local_bufs[slot];
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let flushed = std::mem::take(buf);
+        self.local_buf_total = self.local_buf_total.saturating_sub(*bytes);
+        *bytes = 0;
+        let fd = compress_blocks_to_flight(flushed, &self.shared.arrow_schema)?;
+        let target = if self.shared.is_local {
+            slot
+        } else {
+            self.worker_id
+        };
+        self.shared.push_phase_a_frame(target, fd)
     }
 
     fn release_active(&self, active: ActiveSortedBucket) {
@@ -1440,7 +1490,11 @@ impl Processor for ReclusterStreamingBucketProcessor {
         if self.output.is_finished() {
             self.input.finish();
             self.pending_out = None;
-            self.local_buf.clear();
+            for (buf, bytes) in &mut self.local_bufs {
+                buf.clear();
+                *bytes = 0;
+            }
+            self.local_buf_total = 0;
             match std::mem::replace(&mut self.state, WorkerState::Finished) {
                 WorkerState::PhaseBSort(inp, permit) => {
                     drop(permit);
@@ -1463,10 +1517,8 @@ impl Processor for ReclusterStreamingBucketProcessor {
         match &mut self.state {
             WorkerState::PhaseA => {
                 if self.input.is_finished() {
-                    if !self.local_buf.is_empty() {
-                        self.local_buf_bytes = 0;
-                        self.state =
-                            WorkerState::PhaseAFlush(std::mem::take(&mut self.local_buf), true);
+                    if self.local_bufs.iter().any(|(b, _)| !b.is_empty()) {
+                        self.state = WorkerState::PhaseAFlushAll;
                         return Ok(Event::Sync);
                     }
                     self.shared.on_phase_a_worker_done();
@@ -1487,19 +1539,29 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     return Ok(Event::NeedData);
                 }
                 if !block.is_empty() {
-                    self.local_buf_bytes = self.local_buf_bytes.saturating_add(block.memory_size());
-                    self.local_buf.push(block);
-                    if self.local_buf_bytes >= LOCAL_COMPRESS_CHUNK_BYTES {
-                        self.local_buf_bytes = 0;
-                        self.state =
-                            WorkerState::PhaseAFlush(std::mem::take(&mut self.local_buf), false);
+                    if self.shared.is_local {
+                        self.state = WorkerState::PhaseALocalRoute(block);
+                        return Ok(Event::Sync);
+                    }
+                    let sz = block.memory_size();
+                    self.local_bufs[0].1 = self.local_bufs[0].1.saturating_add(sz);
+                    self.local_buf_total = self.local_buf_total.saturating_add(sz);
+                    self.local_bufs[0].0.push(block);
+                    if self.local_bufs[0].1 >= LOCAL_COMPRESS_CHUNK_BYTES {
+                        let flushed = std::mem::take(&mut self.local_bufs[0].0);
+                        self.local_buf_total =
+                            self.local_buf_total.saturating_sub(self.local_bufs[0].1);
+                        self.local_bufs[0].1 = 0;
+                        self.state = WorkerState::PhaseAFlush(flushed);
                         return Ok(Event::Sync);
                     }
                 }
                 self.input.set_need_data();
                 Ok(Event::NeedData)
             }
-            WorkerState::PhaseAFlush(..)
+            WorkerState::PhaseALocalRoute(..)
+            | WorkerState::PhaseAFlush(..)
+            | WorkerState::PhaseAFlushAll
             | WorkerState::PhaseBUnpack(..)
             | WorkerState::PhaseBSort(..) => Ok(Event::Sync),
             WorkerState::PhaseBWait => Ok(Event::Async),
@@ -1518,14 +1580,63 @@ impl Processor for ReclusterStreamingBucketProcessor {
     fn process(&mut self) -> Result<()> {
         let res = (|| -> Result<()> {
             match std::mem::replace(&mut self.state, WorkerState::PhaseBWait) {
-                WorkerState::PhaseAFlush(blocks, is_eof) => {
+                WorkerState::PhaseALocalRoute(block) => {
+                    let n = block.num_rows();
+                    let ch_ids: Vec<usize> =
+                        if self.shared.num_workers <= 1 || self.shared.split_keys.is_empty() {
+                            vec![0; n]
+                        } else {
+                            let max_b = self.shared.buckets_per_node - 1;
+                            encode_bucket_ids(
+                                &block,
+                                &self.shared.split_keys,
+                                &self.converter,
+                                &self.shared.salt,
+                            )?
+                            .into_iter()
+                            .map(|b| {
+                                bucket_to_local_channel(
+                                    b.min(max_b),
+                                    self.shared.buckets_per_node,
+                                    self.shared.num_workers,
+                                )
+                            })
+                            .collect()
+                        };
+                    for (ch, sub) in scatter_by_ids(block, &ch_ids, 0, self.shared.num_workers - 1)?
+                    {
+                        let sz = sub.memory_size();
+                        self.local_bufs[ch].1 = self.local_bufs[ch].1.saturating_add(sz);
+                        self.local_buf_total = self.local_buf_total.saturating_add(sz);
+                        self.local_bufs[ch].0.push(sub);
+                        if self.local_bufs[ch].1 >= LOCAL_COMPRESS_CHUNK_BYTES {
+                            self.flush_local_buf(ch)?;
+                        }
+                    }
+                    while self.local_buf_total >= LOCAL_WORKER_MAX_BUF_BYTES {
+                        let Some((ch, _)) = self
+                            .local_bufs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (b, _))| !b.is_empty())
+                            .max_by_key(|(_, (_, bytes))| *bytes)
+                        else {
+                            break;
+                        };
+                        self.flush_local_buf(ch)?;
+                    }
+                    self.state = WorkerState::PhaseA;
+                }
+                WorkerState::PhaseAFlush(blocks) => {
                     let fd = compress_blocks_to_flight(blocks, &self.shared.arrow_schema)?;
                     self.shared.push_phase_a_frame(self.worker_id, fd)?;
-                    if is_eof {
-                        self.shared.on_phase_a_worker_done();
-                    } else {
-                        self.state = WorkerState::PhaseA;
+                    self.state = WorkerState::PhaseA;
+                }
+                WorkerState::PhaseAFlushAll => {
+                    for slot in 0..self.local_bufs.len() {
+                        self.flush_local_buf(slot)?;
                     }
+                    self.shared.on_phase_a_worker_done();
                 }
                 WorkerState::PhaseBUnpack(ch, fd, permit) => {
                     let r = self.shared.process_unpack_work(ch, fd, &self.converter);

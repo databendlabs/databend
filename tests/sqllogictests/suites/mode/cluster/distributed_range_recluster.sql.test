@@ -11,7 +11,7 @@ statement ok
 USE db_dist_range_recluster
 
 statement ok
-SET enable_distributed_range_recluster = 1
+SET enable_range_recluster = 1
 
 statement ok
 SET max_threads = 4
@@ -115,9 +115,9 @@ SELECT pt, count(), sum(k), sum(v) FROM t_part GROUP BY pt ORDER BY pt
 0 2000 999000 999000
 1 2000 999000 2999000
 
-# 6. Fallback when enable_distributed_range_recluster = 0.
+# 6. Fallback when enable_range_recluster = 0.
 statement ok
-SET enable_distributed_range_recluster = 0
+SET enable_range_recluster = 0
 
 statement ok
 INSERT INTO t_expr SELECT add_days(to_date('2026-01-01'), number % 120), concat('S', to_string(number % 4)), (number * 97 + 3) % 5000, concat('v', to_string(number)) FROM numbers(1000)
@@ -131,7 +131,7 @@ SELECT count() FROM t_expr
 3000
 
 statement ok
-UNSET enable_distributed_range_recluster
+UNSET enable_range_recluster
 
 statement ok
 UNSET max_threads
