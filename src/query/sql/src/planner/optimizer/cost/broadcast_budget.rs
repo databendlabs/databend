@@ -326,9 +326,10 @@ fn eval_budget(
         Some(b) if wide && sum.has_filter => est.max(b * 0.01),
         _ => est,
     };
-    let (div, lo, hi, default_cap) = match is_right {
-        true => (16, 64 << 20, 2 * GIB, GIB),
-        false => (4, 8 * GIB, 16 * GIB, 8 * GIB),
+    let (div, lo, hi, default_cap) = match (is_right, wide) {
+        (true, _) => (16, 64 << 20, 2 * GIB, GIB),
+        (false, true) => (4, 8 * GIB, 16 * GIB, 8 * GIB),
+        (false, false) => (2, 8 * GIB, 16 * GIB, 8 * GIB),
     };
     let cap = if mem > 0 {
         (mem / div).min(hi)
@@ -338,11 +339,23 @@ fn eval_budget(
     (eff * row_bytes <= cap as f64, eff)
 }
 
-pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Result<(bool, f64)> {
+pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, join: &Join) -> Result<(bool, f64)> {
     let s = c.get_settings();
     let sc = StatContext::new(c.get_function_context()?, &s);
     let bstat = r.derive_cardinality_child(1, &sc)?;
     let bprop = r.derive_relational_prop_child(1)?;
+    let required_build_cols = match r {
+        RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => memo
+            .group(expr.group_index)
+            .ok()
+            .and_then(|g| g.required_columns.as_subset())
+            .map(|parent_req| {
+                let mut required = join.build_required_columns(parent_req);
+                required.retain(|col| bprop.output_columns.contains(col));
+                required
+            }),
+        RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
+    };
     let mut sum = SubtreeSummary::default();
     sum.base_rows = match r {
         RelExpr::PExpr { expr } => expr.child(1).ok().and_then(|x| walk_p(x, &mut sum)),
@@ -352,8 +365,11 @@ pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, j: JoinType) -> Resu
             .get(1)
             .and_then(|&g| walk_m(memo, g, &mut HashSet::new(), &mut sum)),
     };
-    let (cs, mem) = (&bprop.output_columns, s.get_max_memory_usage()?);
-    Ok(eval_budget(j, cs, &bstat, &sum, mem))
+    let cs = required_build_cols
+        .as_ref()
+        .unwrap_or(&bprop.output_columns);
+    let mem = s.get_max_memory_usage()?;
+    Ok(eval_budget(join.join_type, cs, &bstat, &sum, mem))
 }
 
 #[cfg(test)]
@@ -444,5 +460,24 @@ mod tests {
         }
         let (deep_w, deep_kind) = ty_width(&deep);
         assert!(deep_w > 0.0 && deep_kind == 2);
+
+        // Spillable narrow builds use the `mem / 2` cap (up to 16 GiB), while wide spillable
+        // builds keep the stricter `mem / 4` cap.
+        let mut s_narrow = SubtreeSummary {
+            has_filter: true,
+            base_rows: Some(6e9),
+            ..Default::default()
+        };
+        s_narrow
+            .column_types
+            .extend([(s1, Number(NumberDataType::Int64)), (s2, String)]);
+        s_narrow.column_widths.insert(s2, (200.0, 12.5));
+        let st_227m = StatInfo {
+            cardinality: 227e6,
+            statistics: crate::optimizer::ir::Statistics::default(),
+        };
+        // 227M * (16 + 8 + 12.5) B ≈ 7.73 GiB: fits in 25 GiB / 2 (12.5 GiB), rejected at 10 GiB / 2 (5 GiB).
+        assert!(eval_budget(Inner, &c12, &st_227m, &s_narrow, 25 * GIB).0);
+        assert!(!eval_budget(Inner, &c12, &st_227m, &s_narrow, 10 * GIB).0);
     }
 }

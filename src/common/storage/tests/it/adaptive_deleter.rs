@@ -1067,3 +1067,173 @@ impl<D: opendal::raw::oio::Delete> opendal::raw::oio::Delete for GateDeleter<D> 
         self.inner.flush().await
     }
 }
+
+#[derive(Debug)]
+struct DuplicateListingBatchAccess {
+    entries: Vec<(String, opendal::EntryMode)>,
+    submitted: Arc<Mutex<Vec<String>>>,
+    deleted: Arc<Mutex<Vec<String>>>,
+}
+
+struct VecEntryLister(std::collections::VecDeque<opendal::raw::oio::Entry>);
+
+impl opendal::raw::oio::List for VecEntryLister {
+    async fn next(&mut self) -> opendal::Result<Option<opendal::raw::oio::Entry>> {
+        Ok(self.0.pop_front())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordingBatchDelete {
+    deleted: Arc<Mutex<Vec<String>>>,
+}
+
+impl opendal::raw::oio::BatchDelete for RecordingBatchDelete {
+    async fn delete_once(
+        &self,
+        path: String,
+        _args: opendal::raw::OpDelete,
+    ) -> opendal::Result<()> {
+        self.deleted.lock().push(path);
+        Ok(())
+    }
+
+    async fn delete_batch(
+        &self,
+        batch: Vec<(String, opendal::raw::OpDelete)>,
+    ) -> opendal::Result<opendal::raw::oio::BatchDeleteResult> {
+        self.deleted
+            .lock()
+            .extend(batch.iter().map(|(path, _)| path.clone()));
+        Ok(opendal::raw::oio::BatchDeleteResult {
+            succeeded: batch,
+            failed: Vec::new(),
+        })
+    }
+}
+
+struct BoundedFlushDeleter<D> {
+    inner: D,
+    submitted: Arc<Mutex<Vec<String>>>,
+    flushes: usize,
+    max_flushes: usize,
+}
+
+impl<D: opendal::raw::oio::Delete> opendal::raw::oio::Delete for BoundedFlushDeleter<D> {
+    fn delete(&mut self, path: &str, args: opendal::raw::OpDelete) -> opendal::Result<()> {
+        self.submitted.lock().push(path.to_owned());
+        self.inner.delete(path, args)
+    }
+
+    async fn flush(&mut self) -> opendal::Result<usize> {
+        self.flushes += 1;
+        if self.flushes > self.max_flushes {
+            return Err(opendal::Error::new(
+                ErrorKind::Unexpected,
+                "deleter flush exceeded budget (possible infinite loop)",
+            ));
+        }
+        self.inner.flush().await
+    }
+}
+
+impl opendal::raw::Access for DuplicateListingBatchAccess {
+    type Reader = ();
+    type Writer = ();
+    type Lister = VecEntryLister;
+    type Deleter = BoundedFlushDeleter<opendal::raw::oio::BatchDeleter<RecordingBatchDelete>>;
+
+    fn info(&self) -> Arc<opendal::raw::AccessorInfo> {
+        let info = opendal::raw::AccessorInfo::default();
+        info.set_native_capability(opendal::Capability {
+            stat: true,
+            list: true,
+            list_with_recursive: true,
+            delete: true,
+            delete_max_size: Some(100),
+            ..Default::default()
+        });
+        Arc::new(info)
+    }
+
+    async fn stat(
+        &self,
+        path: &str,
+        _args: opendal::raw::OpStat,
+    ) -> opendal::Result<opendal::raw::RpStat> {
+        let mode = if path.ends_with('/') {
+            opendal::EntryMode::DIR
+        } else {
+            opendal::EntryMode::FILE
+        };
+        Ok(opendal::raw::RpStat::new(opendal::Metadata::new(mode)))
+    }
+
+    async fn list(
+        &self,
+        _path: &str,
+        _args: opendal::raw::OpList,
+    ) -> opendal::Result<(opendal::raw::RpList, Self::Lister)> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(path, mode)| opendal::raw::oio::Entry::new(path, opendal::Metadata::new(*mode)))
+            .collect();
+        Ok((opendal::raw::RpList::default(), VecEntryLister(entries)))
+    }
+
+    async fn delete(&self) -> opendal::Result<(opendal::raw::RpDelete, Self::Deleter)> {
+        Ok((opendal::raw::RpDelete::default(), BoundedFlushDeleter {
+            inner: opendal::raw::oio::BatchDeleter::new(RecordingBatchDelete {
+                deleted: self.deleted.clone(),
+            }),
+            submitted: self.submitted.clone(),
+            flushes: 0,
+            max_flushes: 8,
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dedup_duplicate_paths_in_batch_deleter() {
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let op = opendal::OperatorBuilder::new(DuplicateListingBatchAccess {
+        entries: vec![
+            ("t/b".to_string(), opendal::EntryMode::FILE),
+            ("t/a".to_string(), opendal::EntryMode::FILE),
+            ("t/b".to_string(), opendal::EntryMode::FILE),
+            ("t/sub/".to_string(), opendal::EntryMode::DIR),
+            ("t/sub/".to_string(), opendal::EntryMode::DIR),
+        ],
+        submitted: submitted.clone(),
+        deleted: deleted.clone(),
+    })
+    .finish();
+    let deleter = AdaptiveDeleter::new(op, Arc::new(RetryStats::default()), config()).unwrap();
+
+    // Without batch deduplication, OpenDAL 0.55's Deleter::close() would loop until
+    // BoundedFlushDeleter exhausts its flush budget and fails.
+    let report = deleter.remove_all("t/").await.unwrap();
+    assert_eq!(report.removed, 2);
+    assert_eq!(std::mem::take(&mut *submitted.lock()), vec![
+        "t/b", "t/a", "t/sub/", "t/"
+    ]);
+    let mut removed = std::mem::take(&mut *deleted.lock());
+    removed.sort();
+    assert_eq!(removed, vec!["t/", "t/a", "t/b", "t/sub/"]);
+
+    // remove_files also deduplicates for OpenDAL while preserving exact input order
+    // (directories/manifests must follow their contents) and input-prefix accounting.
+    let report = deleter
+        .remove_files(["f/2", "f/1", "f/2", "f/"].map(String::from))
+        .await;
+    assert!(report.error.is_none());
+    assert_eq!((report.removed, report.attempted), (4, 4));
+    assert_eq!(std::mem::take(&mut *submitted.lock()), vec![
+        "f/2", "f/1", "f/"
+    ]);
+    let mut removed = std::mem::take(&mut *deleted.lock());
+    removed.sort();
+    assert_eq!(removed, vec!["f/", "f/1", "f/2"]);
+}

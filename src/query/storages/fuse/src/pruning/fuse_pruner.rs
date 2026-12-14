@@ -29,6 +29,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnId;
 use databend_common_expression::SEGMENT_NAME_COL_NAME;
 use databend_common_expression::TableSchemaRef;
@@ -271,6 +272,7 @@ impl PruningContext {
         let lightweight_pruning = push_down.as_ref().is_some_and(|push_down| {
             push_down.read_partitions_pruning_mode == ReadPartitionsPruningMode::Lightweight
         });
+        let read_settings = ReadSettings::from_ctx(ctx)?;
         let bloom_pruner = if lightweight_pruning {
             None
         } else {
@@ -278,7 +280,7 @@ impl PruningContext {
                 func_ctx.clone(),
                 &table_schema,
                 dal.clone(),
-                ReadSettings::from_ctx(ctx)?,
+                read_settings,
                 ctx.cache_policy(),
                 filter_expr.as_ref(),
                 bloom_index_cols,
@@ -292,7 +294,12 @@ impl PruningContext {
         let inverted_index_pruner = if lightweight_pruning {
             None
         } else {
-            InvertedIndexPruner::try_create(dal.clone(), ctx.cache_policy(), push_down)?
+            InvertedIndexPruner::try_create(
+                dal.clone(),
+                read_settings,
+                ctx.cache_policy(),
+                push_down,
+            )?
         };
 
         // virtual column pruner, used to read virtual column metas and ignore source columns.
@@ -444,6 +451,10 @@ pub struct FusePruner {
     pub push_down: Option<PushDownInfo>,
     pub inverse_range_index: Option<RangeIndex>,
     pub deleted_segments: Vec<DeletedSegmentInfo>,
+    /// The vector cluster key column and the cluster key id: its vector TopN may use
+    /// a centroid budget.
+    pub vector_cluster_column: Option<(ColumnId, u32)>,
+    pub(crate) block_thresholds: BlockThresholds,
 }
 
 impl FusePruner {
@@ -527,6 +538,8 @@ impl FusePruner {
             pruning_ctx,
             inverse_range_index: None,
             deleted_segments: vec![],
+            vector_cluster_column: None,
+            block_thresholds: BlockThresholds::default(),
         })
     }
 
@@ -852,18 +865,15 @@ impl FusePruner {
         {
             let schema = self.table_schema.clone();
             let push_down = push_down.as_ref().unwrap();
-            let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
-            let sort = push_down.order_by.clone();
-            let limit = push_down.limit;
             let vector_index = push_down.vector_index.clone().unwrap();
 
             let vector_pruner = VectorIndexPruner::create(
                 self.pruning_ctx.clone(),
                 schema,
                 vector_index,
-                filters,
-                sort,
-                limit,
+                push_down,
+                self.vector_cluster_column,
+                self.block_thresholds,
             )?;
 
             let pruned_metas = vector_pruner.prune(metas.clone()).await?;

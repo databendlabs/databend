@@ -97,6 +97,8 @@ impl CascadesOptimizer {
 
     fn init(&mut self, expression: SExpr) -> Result<()> {
         self.memo.init(expression)?;
+        self.memo
+            .seed_root_required_columns(self.opt_ctx.get_output_columns());
 
         Ok(())
     }

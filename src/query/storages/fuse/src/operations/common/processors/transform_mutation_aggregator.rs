@@ -75,6 +75,7 @@ use crate::operations::common::CommitMeta;
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
+use crate::operations::common::RefreshSegmentChange;
 use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
@@ -639,7 +640,9 @@ impl TableMutationAggregator {
         let appended_segments = std::mem::take(&mut self.appended_segments);
         let appended_statistics = std::mem::take(&mut self.appended_statistics);
 
+        let is_refresh = matches!(self.write_segment_ctx.kind, MutationKind::Refresh);
         let mut replaced_segments = HashMap::new();
+        let mut refresh_replaced_segments = HashMap::new();
         let mut merged_statistics = Statistics::default();
         let chunk_size = self.ctx.get_settings().get_max_threads()? as usize;
         let segment_indices = self.mutations.keys().cloned().collect::<Vec<_>>();
@@ -650,6 +653,16 @@ impl TableMutationAggregator {
                     // replace the old segment location with the new one.
                     let new_segment_loc = location;
                     new_segment_locs.push(new_segment_loc.clone());
+                    if is_refresh && let Some(origin_summary) = &result.origin_summary {
+                        refresh_replaced_segments.insert(
+                            result.index,
+                            RefreshSegmentChange::new(
+                                new_segment_loc.clone(),
+                                origin_summary,
+                                &summary,
+                            ),
+                        );
+                    }
                     merge_statistics_mut(
                         &mut merged_statistics,
                         &summary,
@@ -688,6 +701,16 @@ impl TableMutationAggregator {
             removed_segment_indexes :? = self.removed_segment_indexes;
             "Mutation segment removals collected"
         );
+
+        if is_refresh
+            && appended_segments.is_empty()
+            && self.removed_segment_indexes.is_empty()
+            && refresh_replaced_segments.len() == replaced_segments.len()
+        {
+            return Ok(ConflictResolveContext::RefreshSegments(
+                refresh_replaced_segments,
+            ));
+        }
 
         merge_statistics_mut(
             &mut merged_statistics,

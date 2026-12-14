@@ -211,15 +211,15 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 fn vector_prune_settings(
     ctx: &Arc<dyn TableContext>,
     push_downs: &PushDownInfo,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<[u64; 2]>> {
     if push_downs.vector_index.is_none() {
         return Ok(None);
     }
     let settings = ctx.get_settings();
-    Ok(Some((
+    Ok(Some([
         settings.get_vector_refine_factor()?,
         settings.get_vector_search_ef()?,
-    )))
+    ]))
 }
 
 /// Builds the key of the global prune cache for a deterministic push-down.
@@ -241,7 +241,7 @@ fn deterministic_prune_cache_key(
     func_ctx: &FunctionContext,
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
-    vector_settings: Option<(u64, u64)>,
+    vector_settings: Option<[u64; 2]>,
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;
@@ -883,13 +883,16 @@ impl FuseTable {
             let pruning_ctx = pruner.pruning_ctx.clone();
             let schema = pruner.table_schema.clone();
             let push_down = push_down.as_ref().unwrap();
-            let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
-            let sort = push_down.order_by.clone();
-            let limit = push_down.limit;
             let vector_index = push_down.vector_index.clone().unwrap();
 
-            let vector_index_pruner =
-                VectorIndexPruner::create(pruning_ctx, schema, vector_index, filters, sort, limit)?;
+            let vector_index_pruner = VectorIndexPruner::create(
+                pruning_ctx,
+                schema,
+                vector_index,
+                push_down,
+                pruner.vector_cluster_column,
+                pruner.block_thresholds,
+            )?;
             prune_pipeline.resize(1, false)?;
             prune_pipeline.add_transform(move |input, output| {
                 VectorIndexPruneTransform::create(input, output, vector_index_pruner.clone())
@@ -1175,7 +1178,7 @@ impl FuseTable {
         let spatial_index_columns =
             Self::create_spatial_index_columns(&self.table_info.meta.indexes);
 
-        let pruner = FusePruner::create(
+        let mut pruner = FusePruner::create(
             &ctx,
             file_owner,
             dal,
@@ -1187,6 +1190,13 @@ impl FuseTable {
             spatial_index_columns,
             bloom_index_builder,
         )?;
+        if push_downs
+            .as_ref()
+            .is_some_and(|push_downs| push_downs.vector_index.is_some())
+        {
+            pruner.vector_cluster_column = self.vector_cluster_column_id(ctx.clone());
+            pruner.block_thresholds = self.get_block_thresholds();
+        }
         Ok(pruner)
     }
 

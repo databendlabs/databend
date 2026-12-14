@@ -1,0 +1,173 @@
+# NULL and 0 are distinct partitions even when their cluster-key ranges coincide.
+statement ok
+CREATE OR REPLACE DATABASE db_recluster_window
+
+statement ok
+USE db_recluster_window
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET max_threads = 1
+
+statement ok
+SET enable_range_recluster = 0
+
+statement ok
+CREATE TABLE t(p INT NULL, k INT NOT NULL) PARTITION BY (p) CLUSTER BY (k) row_per_block=1000
+
+statement ok
+INSERT INTO t VALUES (NULL, 1), (NULL, 3), (0, 1), (0, 3)
+
+statement ok
+INSERT INTO t VALUES (NULL, 2), (NULL, 4), (0, 2), (0, 4)
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query II
+SELECT segment_count, block_count FROM fuse_snapshot('db_recluster_window', 't') LIMIT 1
+----
+2 2
+
+query II
+SELECT count(), sum(k) FROM t WHERE p IS NULL
+----
+4 10
+
+query II
+SELECT count(), sum(k) FROM t WHERE p = 0
+----
+4 10
+
+# The only two blocks that fit touch at 49. Rewriting them cannot reduce
+# overlap with the third, oversized block. No new snapshot should be committed.
+statement ok
+SET recluster_block_size = 8192
+
+statement ok
+CREATE TABLE edge(k INT NOT NULL, v STRING NOT NULL) CLUSTER BY (k) row_per_block=100 block_per_segment=1 recluster_depth=1
+
+statement ok
+INSERT INTO edge SELECT number, repeat('x', 200) FROM numbers_local(100)
+
+statement ok
+INSERT INTO edge SELECT number DIV 2, 'a' FROM numbers_local(100)
+
+statement ok
+INSERT INTO edge SELECT 49 + (number DIV 2), 'b' FROM numbers_local(100)
+
+query II
+SELECT count(), count_if(block_size < 8192) FROM fuse_block('db_recluster_window', 'edge')
+----
+3 2
+
+statement ok
+ALTER TABLE edge RECLUSTER FINAL
+
+query I
+SELECT count() FROM fuse_snapshot('db_recluster_window', 'edge')
+----
+3
+
+# Now the spanning block fits with one neighbour, but not both.
+# Merging a genuinely overlapping pair can remove the depth-3 peak at 49.
+statement ok
+SET recluster_block_size = 25000
+
+statement ok
+ALTER TABLE edge RECLUSTER FINAL
+
+query I
+SELECT info:max_depth::INT FROM clustering_information('db_recluster_window', 'edge')
+----
+2
+
+statement ok
+UNSET recluster_block_size
+
+# Generate each 20-row input in one batch, even on a cluster. The first block
+# has a single key; the second belongs to one of four interleaved hotspots.
+# A fixed window of 32 sees only 8 blocks per hotspot, below the gate.
+statement ok
+CREATE TABLE hot(k INT NOT NULL) CLUSTER BY (k) row_per_block=10 block_per_segment=2 recluster_depth=10
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    FOR i IN 0 TO 63 DO
+        INSERT INTO hot SELECT if(n < 10, :i, 1000000 * (1 + (:i % 4)) + n) FROM generate_series(0, 19) AS s(n);
+    END FOR;
+    RETURN 64;
+END;
+$$
+----
+64
+
+query II
+SELECT segment_count, block_count FROM fuse_snapshot('db_recluster_window', 'hot') LIMIT 1
+----
+64 128
+
+query I
+SELECT info:max_depth::INT FROM clustering_information('db_recluster_window', 'hot')
+----
+16
+
+statement ok
+ALTER TABLE hot RECLUSTER FINAL
+
+query III
+SELECT count(), sum(k), count(DISTINCT k) FROM hot
+----
+1280 1600029440 104
+
+query I
+SELECT (info:max_depth::INT <= 10)::INT FROM clustering_information('db_recluster_window', 'hot')
+----
+1
+
+# Exercise the same NULL/0 boundary in Range, with enough overlapping blocks
+# per partition to plan a wave on both single-node and distributed clusters.
+statement ok
+SET enable_range_recluster = 1
+
+statement ok
+SET recluster_block_size = 8192
+
+statement ok
+CREATE TABLE part(p INT NULL, k INT NOT NULL, v BIGINT NOT NULL) PARTITION BY (p) CLUSTER BY (k) row_per_block=50 recluster_depth=1
+
+statement ok
+INSERT INTO part SELECT if(number < 1000, NULL, 0), number % 1000, number FROM numbers_local(2000)
+
+statement ok
+INSERT INTO part SELECT if(number < 1000, NULL, 0), number % 1000, number + 2000 FROM numbers_local(2000)
+
+statement ok
+SET max_threads = 4
+
+statement ok
+ALTER TABLE part RECLUSTER FINAL
+
+query IIII
+SELECT coalesce(p, -1), count(), sum(k), sum(v) FROM part GROUP BY p ORDER BY 1
+----
+-1 2000 999000 2999000
+0 2000 999000 4999000
+
+statement ok
+UNSET recluster_block_size
+
+statement ok
+UNSET enable_range_recluster
+
+statement ok
+UNSET max_threads
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_recluster_window

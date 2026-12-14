@@ -23,6 +23,7 @@ use databend_common_expression::DataBlock;
 use databend_common_settings::FlightCompression;
 use futures::future::BoxFuture;
 
+use super::super::wire_format::BodyCompression;
 use super::super::wire_format::encode_block_for_thread;
 use super::super::wire_format::make_ipc_options;
 use super::block_sender::BlockSender;
@@ -42,7 +43,7 @@ pub enum HashShuffleDispatcher {
         /// Release this writer's buffer reference when it stops sending to the node.
         buffer: Option<Arc<ExchangeSendBuffer>>,
         ipc_options: IpcWriteOptions,
-        compression: Option<FlightCompression>,
+        compression: Option<BodyCompression>,
         arrow_schema: Arc<ArrowSchema>,
     },
 }
@@ -58,6 +59,20 @@ impl HashShuffleDispatcher {
         dest_idx: usize,
         buffer: Arc<ExchangeSendBuffer>,
         compression: Option<FlightCompression>,
+        arrow_schema: Arc<ArrowSchema>,
+    ) -> Result<Self> {
+        Self::remote_with_body_compression(
+            dest_idx,
+            buffer,
+            compression.map(BodyCompression::from),
+            arrow_schema,
+        )
+    }
+
+    pub(crate) fn remote_with_body_compression(
+        dest_idx: usize,
+        buffer: Arc<ExchangeSendBuffer>,
+        compression: Option<BodyCompression>,
         arrow_schema: Arc<ArrowSchema>,
     ) -> Result<Self> {
         Ok(Self::Remote {

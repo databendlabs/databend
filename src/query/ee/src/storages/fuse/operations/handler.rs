@@ -44,11 +44,12 @@ impl VacuumHandler for RealVacuumHandler {
 
     async fn do_vacuum_drop_tables(
         &self,
+        ctx: Arc<dyn TableContext>,
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
     ) -> VacuumDropTablesResult {
-        vacuum_drop_tables(threads_nums, tables, safe_clone_table_ids).await
+        vacuum_drop_tables(ctx, threads_nums, tables, safe_clone_table_ids).await
     }
 
     async fn do_vacuum_temporary_files(

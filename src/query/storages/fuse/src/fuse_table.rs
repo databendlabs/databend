@@ -51,6 +51,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ColumnRef;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
@@ -84,6 +85,7 @@ use databend_common_meta_app::storage::set_s3_storage_class;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
+use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::bind_partition_keys_for_pruning;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
@@ -832,6 +834,22 @@ impl FuseTable {
         table_meta_options
             .get(OPT_KEY_TABLE_ATTACHED_DATA_URI)
             .is_some()
+    }
+
+    /// The vector column of `CLUSTER BY (v)`, if any, with the cluster key id: blocks
+    /// written under it hold one region of the vector layout each.
+    pub fn vector_cluster_column_id(&self, ctx: Arc<dyn TableContext>) -> Option<(ColumnId, u32)> {
+        let cluster_key_id = self.cluster_key_id()?;
+        let key_exprs = self.resolve_cluster_keys()?;
+        let ClusterKeys::Vector { keys, vector_index } =
+            parse_cluster_keys(ctx, Arc::new(self.clone()), key_exprs).ok()?
+        else {
+            return None;
+        };
+        let Expr::ColumnRef(ColumnRef { id, .. }) = keys.get(vector_index)? else {
+            return None;
+        };
+        Some((self.schema().field(*id).column_id(), cluster_key_id))
     }
 
     pub fn cluster_key_types(&self, ctx: Arc<dyn TableContext>) -> Vec<DataType> {
