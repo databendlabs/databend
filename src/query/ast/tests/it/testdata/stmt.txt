@@ -24607,7 +24607,7 @@ ShowIndexes {
 ---------- Input ----------
 PRESIGN @my_stage
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24615,7 +24615,7 @@ Presign(
         location: StageLocation(
             "my_stage",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24624,7 +24624,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/dir/
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/dir/ EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/dir/
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24632,7 +24632,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/dir/",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24641,7 +24641,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24649,7 +24649,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24658,7 +24658,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/my\ file.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/my\ file.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/my\ file.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24666,7 +24666,7 @@ Presign(
         location: StageLocation(
             "my_stage/my file.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24675,7 +24675,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\"file\".csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\"file\".csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\"file\".csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24683,7 +24683,7 @@ Presign(
         location: StageLocation(
             "my_stage/\"file\".csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24692,7 +24692,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\'file\'.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\'file\'.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\'file\'.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24700,7 +24700,7 @@ Presign(
         location: StageLocation(
             "my_stage/'file'.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24709,7 +24709,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\\file\\.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\\file\\.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\\file\\.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24717,7 +24717,7 @@ Presign(
         location: StageLocation(
             "my_stage/\\file\\.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24726,7 +24726,7 @@ Presign(
 ---------- Input ----------
 PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24734,7 +24734,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24751,7 +24751,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: None,
     },
 )
@@ -24768,7 +24770,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),
@@ -24787,7 +24791,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),

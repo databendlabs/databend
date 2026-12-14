@@ -540,7 +540,7 @@ error:
 1 | PRESIGN INVALID @my_stage/path/to/file
   | ------- ^^^^^^^ unexpected `INVALID`, expecting `DOWNLOAD`, <LiteralString>, `UPLOAD`, or `LiteralAtString`
   | |        
-  | while parsing `PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = 3600]`
+  | while parsing `PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = <seconds>]`
 
 
 ---------- Input ----------

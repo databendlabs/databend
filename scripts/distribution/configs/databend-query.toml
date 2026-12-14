@@ -51,6 +51,18 @@ cluster_id = "default"
 # auth_string = "6db1a2f5da402b43c066fcadcbf78f04260b3236d9035e44dd463f21e29e6f3b"
 
 
+# These policies apply to new SQL PRESIGN URLs on all stages, not existing URLs
+# or internal UDF imports. A positive max_expire_secs is both the default and
+# the upper bound for EXPIRE. Zero keeps the 3600s default with no server cap.
+[query.presign_upload]
+enabled = true
+max_expire_secs = 0
+
+# PRESIGN without an action is a download.
+[query.presign_download]
+enabled = true
+max_expire_secs = 0
+
 [log]
 
 [log.file]
