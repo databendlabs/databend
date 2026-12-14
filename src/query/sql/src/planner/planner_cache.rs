@@ -21,6 +21,8 @@ use std::sync::LazyLock;
 
 use databend_common_ast::ast::CTE;
 use databend_common_ast::ast::FunctionCall;
+use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::parser::Dialect;
@@ -582,6 +584,10 @@ fn mv_fingerprint(source_table_id: u64, materialized_views: &[MVInfo]) -> String
 
 #[derive(Clone)]
 struct TableSnapshot {
+    // The name it was resolved by: a table renamed or swapped keeps its id and its metadata.
+    catalog: String,
+    database: String,
+    name: String,
     table_id: u64,
     schema: TableSchemaRef,
     table_seq: u64,
@@ -591,7 +597,7 @@ struct TableSnapshot {
 }
 
 impl TableSnapshot {
-    fn from_resolved_table(table: &dyn Table) -> Option<Self> {
+    fn from_resolved_table(catalog: String, database: String, table: &dyn Table) -> Option<Self> {
         if !table.plan_can_be_cached()
             || table.is_temp()
             || table.is_stage_table()
@@ -606,6 +612,9 @@ impl TableSnapshot {
             Some(table.options().get(OPT_KEY_SNAPSHOT_LOCATION)?.clone())
         };
         Some(Self {
+            catalog,
+            database,
+            name: table.name().to_string(),
             table_id: table.get_id(),
             schema: table.schema(),
             table_seq: table.get_table_info().ident.seq,
@@ -619,8 +628,10 @@ impl TableSnapshot {
     }
 
     fn matches_table_entry(&self, table_entry: &TableEntry) -> bool {
-        let table = table_entry.table();
-        self.matches_table(table.as_ref())
+        table_entry.catalog() == self.catalog
+            && table_entry.database() == self.database
+            && table_entry.name() == self.name
+            && self.matches_table(table_entry.table().as_ref())
     }
 
     fn matches_table(&self, table: &dyn Table) -> bool {
@@ -772,7 +783,9 @@ impl TableRefVisitor {
             }
             let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
             // Binding reads a CTE of the name before a table. A table it reads instead is
-            // checked on a cache hit, see `matches_metadata_tables`.
+            // checked on a cache hit, see `matches_metadata_tables`. The names are those of the
+            // whole statement, not of the enclosing scope: a table named like a CTE of another
+            // scope is skipped too, and the plan is then never reused.
             if self
                 .scope
                 .cte_resolution()
@@ -790,14 +803,31 @@ impl TableRefVisitor {
                     self.ctx.get_current_database(),
                 ),
             };
-            let catalog_name = match &table.catalog {
-                Some(catalog) => normalize_identifier(catalog, &self.name_resolution_ctx).name,
-                None => default_catalog,
+            // As binding names it, see `TableIdentifier::new`: an empty qualifier is omitted, a
+            // lone catalog qualifier names the database, and each name is normalized again as
+            // a quoted identifier.
+            let normalize = |ident: &Option<Identifier>| {
+                ident
+                    .as_ref()
+                    .map(|ident| normalize_identifier(ident, &self.name_resolution_ctx).name)
+                    .filter(|name| !name.is_empty())
             };
-            let database_name = match &table.database {
-                Some(database) => normalize_identifier(database, &self.name_resolution_ctx).name,
-                None => default_database,
+            let mut catalog_name = normalize(&table.catalog);
+            let mut database_name = normalize(&table.database);
+            if database_name.is_none() {
+                database_name = catalog_name.take();
+            }
+            let quoted = |name: String| {
+                let ident = Identifier {
+                    span: None,
+                    name,
+                    quote: Some(self.dialect.default_ident_quote()),
+                    ident_type: IdentifierType::None,
+                };
+                normalize_identifier(&ident, &self.name_resolution_ctx).name
             };
+            let catalog_name = quoted(catalog_name.unwrap_or(default_catalog));
+            let database_name = quoted(database_name.unwrap_or(default_database));
 
             let Ok(table) = databend_common_base::runtime::block_on(self.ctx.resolve_data_source(
                 &catalog_name,
@@ -819,9 +849,11 @@ impl TableRefVisitor {
             // none to read; one created later rewrites its metadata, which changes the
             // table snapshot of the cached plan.
             if table.get_table_info().meta.may_have_materialized_views() {
-                self.mv_sources.push((catalog_name, table.get_id()));
+                self.mv_sources.push((catalog_name.clone(), table.get_id()));
             }
-            let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) else {
+            let Some(snapshot) =
+                TableSnapshot::from_resolved_table(catalog_name, database_name, table.as_ref())
+            else {
                 self.cache_miss = true;
                 return;
             };

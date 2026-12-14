@@ -1399,6 +1399,121 @@ WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
 ----
 2
 
+# Swapped tables keep their ids and metadata: a plan reads the tables by the names it
+# resolved them by.
+statement ok
+CREATE TABLE db20_20.pc_sa(n INT);
+
+statement ok
+CREATE TABLE db20_20.pc_sb(n INT);
+
+statement ok
+INSERT INTO db20_20.pc_sa VALUES (1);
+
+statement ok
+INSERT INTO db20_20.pc_sb VALUES (2);
+
+statement ok
+CREATE VIEW db20_20.pc_sv AS SELECT pc_sa.n AS x, pc_sb.n AS y FROM db20_20.pc_sa CROSS JOIN db20_20.pc_sb;
+
+query II
+SELECT x, y FROM db20_20.pc_sv
+----
+1 2
+
+query II
+SELECT x, y FROM db20_20.pc_sv
+----
+1 2
+
+statement ok
+ALTER TABLE db20_20.pc_sa SWAP WITH pc_sb;
+
+query II
+SELECT x, y FROM db20_20.pc_sv
+----
+2 1
+
+query II
+SELECT x, y FROM db20_20.pc_sv
+----
+2 1
+
+# The current database is named as binding names it, here as a quoted identifier.
+statement ok
+DROP DATABASE IF EXISTS "PC_D";
+
+statement ok
+DROP DATABASE IF EXISTS pc_d;
+
+statement ok
+DROP DATABASE IF EXISTS pc_d_saved;
+
+statement ok
+CREATE DATABASE "PC_D";
+
+statement ok
+CREATE DATABASE pc_d;
+
+statement ok
+CREATE TABLE "PC_D".t(n INT);
+
+statement ok
+CREATE TABLE pc_d.t(n INT);
+
+statement ok
+INSERT INTO "PC_D".t VALUES (2);
+
+statement ok
+INSERT INTO pc_d.t VALUES (1);
+
+statement ok
+USE "PC_D";
+
+query I
+SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+----
+1
+
+query I
+SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+----
+1
+
+statement ok
+USE db20_20;
+
+statement ok
+ALTER DATABASE "PC_D" RENAME TO pc_d_saved;
+
+statement ok
+ALTER DATABASE pc_d RENAME TO "PC_D";
+
+statement ok
+ALTER DATABASE pc_d_saved RENAME TO pc_d;
+
+statement ok
+USE "PC_D";
+
+query I
+SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+----
+2
+
+query I
+SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+----
+2
+
+statement ok
+USE db20_20;
+
+statement ok
+DROP DATABASE "PC_D";
+
+statement ok
+DROP DATABASE pc_d;
+
 statement ok
 SET enable_planner_cache = 0;
 
