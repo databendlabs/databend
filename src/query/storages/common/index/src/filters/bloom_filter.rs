@@ -172,10 +172,6 @@ impl Filter for BloomFilter {
                 msg: format!("bloom filter size {size} is not in [1, {max_size}]"),
             });
         }
-        // Bound the hash count by the bitmap bits rather than by what the current writer produces:
-        // filters written before the false-positive-rate builder used `ceil(size * ln2 / items)`
-        // hashes, which can exceed a thousand but stays below `8 * size`. This keeps the `find`
-        // loop linear in the bytes already read.
         let max_hashes = 8 * size;
         if !(1..=max_hashes).contains(&hashes) {
             return Err(BloomCodecError {
@@ -415,8 +411,6 @@ mod tests {
 
     #[test]
     fn test_decode_legacy_filter_with_many_hashes() {
-        // Filters written before the false-positive-rate builder used
-        // `ceil(size / items * ln2)` hashes: a 1 MiB filter with a single item has 726818.
         let mut legacy_filter = BloomFilter::with_params(1 << 20, 726818, 7);
         legacy_filter.add(11);
 
