@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -175,20 +174,18 @@ pub struct BlockIndexMergeSource<'a> {
     pub indexes: &'a [BlockIndexMeta],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockIndexSourceRows {
-    pub source: u32,
-    pub rows: Range<u32>,
-}
+pub use databend_storages_common_index::SourceRows as BlockIndexSourceRows;
 
-pub type BlockIndexMergeCheck = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 /// The caller verifies complete lineage; each output batch preserves source row order.
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
     pub table_meta_timestamps: TableMetaTimestamps,
-    pub outputs: Vec<Vec<BlockIndexSourceRows>>,
+    pub outputs: Arc<Vec<Arc<Vec<BlockIndexSourceRows>>>>,
+    pub threads: usize,
+    pub max_live_writer_bytes: usize,
     pub check_interrupt: BlockIndexMergeCheck,
 }
 
@@ -200,6 +197,16 @@ pub struct WrittenBlockIndexOutput {
 /// Prepared merge capability of a block-index spec.
 pub trait BlockIndexMerge: Send + Sync {
     fn index_name(&self) -> &str;
+
+    /// Optional upfront source open / prefetch step overlapped with the data branch.
+    fn prepare(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>>;
 

@@ -152,13 +152,15 @@ impl Transform for TransformPrepareReclusterIndex {
         }
         block.pop_columns(1);
         let (block, origins) = extract_recluster_lineage(block)?;
-        let rows = origins
-            .into_iter()
-            .map(|origin| ReclusterIndexRowRange {
-                source: origin.source_ordinal,
-                rows: origin.rows,
-            })
-            .collect();
+        let rows = Arc::new(
+            origins
+                .into_iter()
+                .map(|origin| ReclusterIndexRowRange {
+                    source: origin.source_ordinal,
+                    rows: origin.rows,
+                })
+                .collect(),
+        );
         block.add_meta(Some(Box::new(ReclusterIndexInput {
             rows,
             output_row,
@@ -1515,47 +1517,107 @@ mod tests {
         };
         use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
         assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_some());
-        // Interleaved source rows, with output serialization completing in reverse order.
+        // Interleaved source rows, with output serialization completing in reverse order; test
+        // both early lineage publication (range lineage) and on_finish publication (multiway).
+        use databend_common_pipeline::sources::BlocksSource;
+        use databend_common_pipeline_transforms::TransformPipelineHelper;
         use databend_common_storages_fuse::operations::MutationLogs;
+        use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
         use databend_common_storages_fuse::operations::ReclusterIndexOutput;
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
         use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
+
+        use crate::pipelines::PipelineBuildResult;
+        use crate::pipelines::executor::ExecutorSettings;
+        use crate::pipelines::executor::PipelinePullingExecutor;
+
         let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.unwrap();
-        let mut collector = TransformReclusterIndexMerge::new(
-            admission_ctx.clone(),
-            fuse.clone(),
-            inputs,
-            TestFixture::default_table_meta_timestamps(),
-        );
-        for source_row in (0..2).rev() {
-            let mut meta = blocks[0].1.as_ref().clone();
-            meta.row_count = 2;
-            meta.inverted_index_metas = Some(vec![]);
-            meta.inverted_index_size = None;
-            let output = ExtendedBlockMeta {
-                block_meta: meta,
-                draft_virtual_block_meta: None,
-                column_hlls: None,
-                column_top_n: None,
-            };
-            let rows = (0..2)
-                .map(|source| ReclusterIndexRowRange {
-                    source,
-                    rows: source_row..source_row + 1,
-                })
-                .collect();
-            assert!(
-                collector
-                    .transform(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
-                        meta: output,
-                        rows,
-                        output_row: u64::from(source_row) * 2,
-                    })))?
-                    .is_empty()
+        let written = || {
+            let mut written = VecDeque::new();
+            for source_row in (0..2).rev() {
+                let mut meta = blocks[0].1.as_ref().clone();
+                meta.row_count = 2;
+                meta.inverted_index_metas = Some(vec![]);
+                meta.inverted_index_size = None;
+                let output = ExtendedBlockMeta {
+                    block_meta: meta,
+                    draft_virtual_block_meta: None,
+                    column_hlls: None,
+                    column_top_n: None,
+                };
+                let rows = Arc::new(
+                    (0..2)
+                        .map(|source| ReclusterIndexRowRange {
+                            source,
+                            rows: source_row..source_row + 1,
+                        })
+                        .collect(),
+                );
+                written.push_back(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
+                    meta: output,
+                    rows,
+                    output_row: u64::from(source_row) * 2,
+                })));
+            }
+            written
+        };
+        let run_merge = async |ctx: Arc<QueryContext>,
+                               written: VecDeque<DataBlock>,
+                               early: bool|
+               -> Result<Vec<DataBlock>> {
+            let mut pipeline = Pipeline::create();
+            let written = Arc::new(Mutex::new(written));
+            pipeline.add_source(
+                |output| BlocksSource::create(ctx.get_scan_progress(), output, written.clone()),
+                1,
+            )?;
+            let state = ReclusterIndexMergeState::create(
+                ctx.clone(),
+                fuse,
+                inputs.clone(),
+                2,
+                usize::MAX,
+                TestFixture::default_table_meta_timestamps(),
             );
+            if early {
+                let lineage = Arc::new(
+                    (0..2)
+                        .map(|source_row| {
+                            Arc::new(
+                                (0..2)
+                                    .map(|source| ReclusterIndexRowRange {
+                                        source,
+                                        rows: source_row..source_row + 1,
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                );
+                state.set_lineage(lineage);
+            }
+            pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(state.clone())
+            });
+            pipeline.set_max_threads(2);
+            let mut result = PipelineBuildResult::create();
+            result.main_pipeline = pipeline;
+            let mut executor_settings = ExecutorSettings::try_create(ctx.clone())?;
+            executor_settings.max_threads = 2;
+            let mut executor = PipelinePullingExecutor::from_pipelines(result, executor_settings)?;
+            executor.start();
+            let mut outputs = Vec::new();
+            while let Some(block) = executor.pull_data().await? {
+                outputs.push(block);
+            }
+            Ok(outputs)
+        };
+        let mut outputs = Vec::new();
+        for early in [false, true] {
+            let merged = run_merge(admission_ctx.clone(), written(), early).await?;
+            assert_eq!(merged.len(), 2);
+            outputs.extend(merged);
         }
-        let outputs = collector.on_finish(true)?;
-        assert_eq!(outputs.len(), 2);
         for mut output in outputs {
             let logs = MutationLogs::downcast_from(output.take_meta().unwrap()).unwrap();
             let MutationLogEntry::AppendBlock { block_meta, .. } = &logs.entries[0] else {
@@ -1575,23 +1637,19 @@ mod tests {
             assert_eq!(searcher.num_docs(), 2);
             assert!(block_meta.block_meta.inverted_index_size.unwrap() >= meta.size);
         }
-        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.unwrap();
-        let mut cancelled = TransformReclusterIndexMerge::new(
+        let empty_state = ReclusterIndexMergeState::create(
             admission_ctx.clone(),
-            fuse.clone(),
+            fuse,
             inputs.clone(),
+            2,
+            usize::MAX,
             TestFixture::default_table_meta_timestamps(),
         );
+        let mut cancelled = TransformReclusterIndexMerge::new(empty_state);
         assert!(cancelled.on_finish(false)?.is_empty());
         let cancelled_ctx = fixture.new_query_ctx().await?;
-        let mut cancelled = TransformReclusterIndexMerge::new(
-            cancelled_ctx.clone(),
-            fuse.clone(),
-            inputs,
-            TestFixture::default_table_meta_timestamps(),
-        );
         cancelled_ctx.kill(ErrorCode::aborting());
-        assert!(cancelled.on_finish(true).is_err());
+        assert!(run_merge(cancelled_ctx, written(), false).await.is_err());
         let source_metas = task.inverted_index_sources.clone();
         task.inverted_index_sources[0].clear();
         assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_none());

@@ -864,10 +864,11 @@ mod merge_tests {
     use databend_common_expression::types::VariantType;
     use databend_storages_common_cache::CachePolicy;
     use databend_storages_common_index::BundleSizes;
-    use databend_storages_common_index::InvertedIndexMerger;
+    use databend_storages_common_index::MergeOptions;
     use databend_storages_common_index::MergeOutput;
     use databend_storages_common_index::MergeSource;
     use databend_storages_common_index::SourceRows;
+    use databend_storages_common_index::merge_in_process;
     use opendal::services::Memory;
     use tantivy::query::QueryParser;
     use tantivy::query_grammar::parse_query;
@@ -990,7 +991,7 @@ mod merge_tests {
         let outputs = vec![
             MergeOutput {
                 location: "o/0.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 0..700,
@@ -1003,11 +1004,11 @@ mod merge_tests {
                         source: 2,
                         rows: 0..100,
                     },
-                ],
+                ]),
             },
             MergeOutput {
                 location: "o/1.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 700..1500,
@@ -1020,17 +1021,27 @@ mod merge_tests {
                         source: 2,
                         rows: 100..400,
                     },
-                ],
+                ]),
             },
         ];
-        let sizes: Vec<BundleSizes> = InvertedIndexMerger::try_create_with_stream_threshold(
+        let (schema, _) = schemas();
+        let (index_schema, _) = create_index_schema(schema, &index_options()).unwrap();
+        let sizes: Vec<BundleSizes> = merge_in_process(
             operator.clone(),
-            sources,
+            &sources,
             outputs,
-            4096,
+            &index_schema,
+            IndexSettings {
+                docstore_compress_dedicated_thread: false,
+                ..Default::default()
+            },
+            MergeOptions {
+                window_bytes: 4096,
+                stream_threshold: 4096,
+                ..Default::default()
+            },
+            Arc::new(|| Ok(())),
         )
-        .unwrap()
-        .finish()
         .unwrap();
 
         // Output rows in order, as data set ids.

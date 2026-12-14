@@ -47,6 +47,7 @@ use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::TableDataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
@@ -77,6 +78,9 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -526,6 +530,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .unwrap_or(0)
         };
 
+        let mut index_merge: Option<Arc<ReclusterIndexMergeState>> = None;
         if self.use_lineage_gather
             && stats_gen.vector_operator().is_none()
             && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
@@ -549,6 +554,48 @@ impl IPhysicalPlan for ReclusterRangeSink {
             metrics_inc_recluster_block_bytes_to_read(local_bytes);
             metrics_inc_recluster_row_nums_to_read(local_rows);
             let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
+            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+            let query_mem = settings.get_max_memory_usage()? as usize;
+            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
+            if settings.get_enable_recluster_inverted_index_merge()?
+                && !table
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f.data_type(), TableDataType::AggregateState { .. }))
+                && let Some(inputs) = ReclusterIndexMergeInputs::try_create_from_parts(
+                    table,
+                    &local_tight.parts,
+                    &local_tight.inverted_index_sources,
+                    None,
+                    settings.get_vector_index_build_threshold()? as usize,
+                )?
+            {
+                let max_live_writer_bytes = (lineage_budget / 2).max(256 << 20);
+                index_merge = Some(ReclusterIndexMergeState::create(
+                    builder.ctx.clone(),
+                    table,
+                    inputs,
+                    max_threads,
+                    max_live_writer_bytes,
+                    self.table_meta_timestamps,
+                ));
+            }
+            let rebuilds_inverted = index_merge.is_none()
+                && table.get_table_info().meta.indexes.values().any(|idx| {
+                    matches!(
+                        idx.index_type,
+                        databend_common_meta_app::schema::TableIndexType::Inverted
+                    ) && idx.sync_creation
+                });
+            let num_serializers = recommended_lineage_serializers(
+                lineage_budget,
+                bytes_per_block,
+                max_threads,
+                self.virtual_column_layout.is_some(),
+                rebuilds_inverted,
+            );
             build_recluster_lineage_pipeline(
                 builder.ctx.clone(),
                 &mut builder.main_pipeline,
@@ -562,6 +609,8 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 settings.get_enable_fixed_rows_sort()?,
                 max_threads,
                 max_io,
+                num_serializers,
+                index_merge.clone(),
             )?;
         } else {
             self.input.build_pipeline(builder)?;
@@ -632,7 +681,14 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 )?,
             }
             .into_processor()
-        })
+        })?;
+        if let Some(index_merge) = index_merge {
+            builder.main_pipeline.try_resize(1)?;
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(index_merge.clone())
+            });
+        }
+        Ok(())
     }
 }
 
@@ -658,6 +714,30 @@ fn recommended_serializers(
     (ser_mem / bytes_per_block.max(32 << 20))
         .max(4)
         .min(num_workers.saturating_sub(1).max(1))
+        .max(1)
+}
+
+/// Bounds concurrent `TransformSerializeBlock` instances on the lineage gather path so wide
+/// blocks with hundreds of extracted virtual columns (each peaking ~2x block size during
+/// `virtual_columns_finish` + Parquet encode) do not OOM shared background nodes.
+fn recommended_lineage_serializers(
+    budget: usize,
+    bytes_per_block: usize,
+    max_threads: usize,
+    has_virtual_columns: bool,
+    rebuilds_inverted_index: bool,
+) -> usize {
+    let blk = bytes_per_block.max(32 << 20);
+    let mut per_ser = blk.saturating_add(blk / 4);
+    if has_virtual_columns {
+        per_ser = per_ser.saturating_add(blk);
+    }
+    if rebuilds_inverted_index {
+        per_ser = per_ser.saturating_add(blk / 2);
+    }
+    (budget / per_ser.max(64 << 20))
+        .max(4)
+        .min(max_threads.max(1))
         .max(1)
 }
 

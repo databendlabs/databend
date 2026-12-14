@@ -59,6 +59,7 @@ use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
 use databend_enterprise_vacuum_handler::get_vacuum_handler;
+use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::error;
 use log::info;
@@ -104,6 +105,10 @@ const MAX_SEGMENT_CLAIM_RETRIES: usize = 3;
 const ZONE_MAP_REFRESH_ROUNDS: usize = 10;
 /// Live status update cadence while a recluster round pipeline is executing.
 const RECLUSTER_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+fn is_index_merge_schema_mismatch_retry(err: &ErrorCode, allow_index_merge_fallback: bool) -> bool {
+    allow_index_merge_fallback && err.message().contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
+}
 
 fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
     matches!(
@@ -272,11 +277,22 @@ impl Interpreter for ReclusterTableInterpreter {
                             self.refresh_segment_zone_map().await;
                             zone_map_rounds = committed_rounds;
                         }
+                        if !is_final {
+                            break (Ok(()), "single_round_completed");
+                        }
                     }
                     Err(e) => {
                         let allow_lineage_fallback = !linear_final_carry.is_lineage_disabled();
-                        let retryable =
-                            is_final && is_retryable_recluster_error(&e, allow_lineage_fallback);
+                        let schema_mismatch_fallback = is_index_merge_schema_mismatch_retry(
+                            &e,
+                            !linear_final_carry.is_index_merge_disabled(),
+                        );
+                        let retryable = schema_mismatch_fallback
+                            || (is_final
+                                && is_retryable_recluster_error(&e, allow_lineage_fallback));
+                        if schema_mismatch_fallback {
+                            linear_final_carry.disable_index_merge();
+                        }
                         if retryable
                             && allow_lineage_fallback
                             && e.message().contains(RECLUSTER_LINEAGE_FALLBACK)
@@ -309,10 +325,6 @@ impl Interpreter for ReclusterTableInterpreter {
                 }
 
                 let elapsed_time = SystemTime::now().duration_since(start).unwrap_or_default();
-
-                if !is_final {
-                    break (Ok(()), "single_round_completed");
-                }
 
                 if elapsed_time >= timeout {
                     warn!(
@@ -591,8 +603,13 @@ impl ReclusterTableInterpreter {
             });
         }
         let is_range = round_info.is_range;
-        let mut physical_plan =
-            self.build_linear_plan(tbl.as_ref(), parts, snapshot, claim_manager.is_some())?;
+        let mut physical_plan = self.build_linear_plan(
+            tbl.as_ref(),
+            parts,
+            snapshot,
+            claim_manager.is_some(),
+            linear_final_carry.is_index_merge_disabled(),
+        )?;
         physical_plan.adjust_plan_id(&mut 0);
         if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
             self.ctx.next_exchange_generation();
@@ -602,13 +619,15 @@ impl ReclusterTableInterpreter {
                 Ok(res) => res,
                 Err(err) => {
                     drop(claim_guard);
-                    if self.plan.is_final
+                    let will_retry = is_index_merge_schema_mismatch_retry(
+                        &err,
+                        !linear_final_carry.is_index_merge_disabled(),
+                    ) || (self.plan.is_final
                         && is_retryable_recluster_error(
                             &err,
                             !linear_final_carry.is_lineage_disabled(),
-                        )
-                        && let Some(claim_manager) = &claim_manager
-                    {
+                        ));
+                    if will_retry && let Some(claim_manager) = &claim_manager {
                         claim_manager
                             .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
                             .await;
@@ -701,10 +720,12 @@ impl ReclusterTableInterpreter {
             if is_range && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
                 linear_final_carry.mark_range_exhausted();
             }
-            if self.plan.is_final
-                && is_retryable_recluster_error(err, !linear_final_carry.is_lineage_disabled())
-                && let Some(claim_manager) = &claim_manager
-            {
+            let will_retry = is_index_merge_schema_mismatch_retry(
+                err,
+                !linear_final_carry.is_index_merge_disabled(),
+            ) || (self.plan.is_final
+                && is_retryable_recluster_error(err, !linear_final_carry.is_lineage_disabled()));
+            if will_retry && let Some(claim_manager) = &claim_manager {
                 claim_manager
                     .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
                     .await;
@@ -733,8 +754,12 @@ impl ReclusterTableInterpreter {
         } else {
             ReclusterMode::Conservative
         };
-        let use_range =
-            self.plan.is_final && self.ctx.get_settings().get_enable_range_recluster()?;
+        let use_range = self.plan.is_final
+            && self.ctx.get_settings().get_enable_range_recluster()?
+            && !self
+                .ctx
+                .get_settings()
+                .get_enable_recluster_multiway_merge()?;
         let (candidate, snapshot, removed_segment_indexes) = if use_range
             && let Some(plan) = fuse_table
                 .plan_distributed_range_recluster(
@@ -798,6 +823,7 @@ impl ReclusterTableInterpreter {
         candidate: ReclusterCandidate,
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
+        disable_index_merge: bool,
     ) -> Result<PhysicalPlan> {
         let table_meta_timestamps = self
             .ctx
@@ -811,7 +837,12 @@ impl ReclusterTableInterpreter {
             removed_segment_indexes,
             removed_segment_summary,
         ) = match candidate {
-            ReclusterCandidate::Linear(parts) => {
+            ReclusterCandidate::Linear(mut parts) => {
+                if disable_index_merge {
+                    for task in &mut parts.tasks {
+                        task.inverted_index_sources.clear();
+                    }
+                }
                 let placements = parts
                     .task_batches
                     .as_ref()
@@ -833,7 +864,12 @@ impl ReclusterTableInterpreter {
                     parts.removed_segment_summary,
                 )
             }
-            ReclusterCandidate::DistributedRange(plan) => {
+            ReclusterCandidate::DistributedRange(mut plan) => {
+                if disable_index_merge {
+                    for tight in &mut plan.tight_blocks_by_node {
+                        tight.inverted_index_sources.clear();
+                    }
+                }
                 let fuse = FuseTable::try_from_table(tbl)?;
                 let schema = fuse.schema_with_stream();
                 let stats_gen = fuse.get_cluster_stats_gen(
@@ -989,6 +1025,7 @@ impl ReclusterTableInterpreter {
 
 struct RoundProgressInfo {
     is_range: bool,
+    is_lineage: bool,
     blocks: usize,
     rows: usize,
     bytes: u64,
@@ -999,9 +1036,10 @@ struct RoundProgressInfo {
 
 impl RoundProgressInfo {
     fn from_candidate(candidate: &ReclusterCandidate, scan_base: u64, write_base: u64) -> Self {
-        let (is_range, blocks, rows, bytes) = match candidate {
+        let (is_range, is_lineage, blocks, rows, bytes) = match candidate {
             ReclusterCandidate::DistributedRange(p) => (
                 true,
+                p.use_lineage_gather,
                 p.parts.len()
                     + p.tight_blocks_by_node
                         .iter()
@@ -1012,6 +1050,7 @@ impl RoundProgressInfo {
             ),
             ReclusterCandidate::Linear(p) => (
                 false,
+                false,
                 p.tasks.iter().map(|t| t.parts.len()).sum(),
                 p.tasks.iter().map(|t| t.total_rows).sum(),
                 p.tasks.iter().map(|t| t.total_bytes as u64).sum(),
@@ -1019,6 +1058,7 @@ impl RoundProgressInfo {
         };
         Self {
             is_range,
+            is_lineage,
             blocks,
             rows,
             bytes,
@@ -1034,11 +1074,17 @@ impl RoundProgressInfo {
         } else if self.blocks == 0 {
             "run(linear/repack)"
         } else {
-            match (self.is_range, write_bytes > self.write_base) {
-                (true, false) => "run(range/shuffle)",
-                (true, true) => "run(range/sort_write)",
-                (false, false) => "run(linear/scan_sort)",
-                (false, true) => "run(linear/write)",
+            match (
+                self.is_range,
+                self.is_lineage,
+                write_bytes > self.write_base,
+            ) {
+                (true, true, false) => "run(range/lineage)",
+                (true, true, true) => "run(range/lineage_write)",
+                (true, false, false) => "run(range/shuffle)",
+                (true, false, true) => "run(range/sort_write)",
+                (false, _, false) => "run(linear/scan_sort)",
+                (false, _, true) => "run(linear/write)",
             }
         }
     }
@@ -1197,6 +1243,15 @@ mod tests {
         ));
         assert!(!is_retryable_recluster_error(
             &ErrorCode::Internal("other error"),
+            true,
+        ));
+        let mismatch_err = ErrorCode::StorageOther(format!(
+            "{INVERTED_INDEX_MERGE_SCHEMA_MISMATCH}: old.index has a schema that differs"
+        ));
+        assert!(is_index_merge_schema_mismatch_retry(&mismatch_err, true));
+        assert!(!is_index_merge_schema_mismatch_retry(&mismatch_err, false));
+        assert!(!is_index_merge_schema_mismatch_retry(
+            &ErrorCode::StorageOther("transient io error"),
             true,
         ));
     }

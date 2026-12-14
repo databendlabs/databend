@@ -57,6 +57,8 @@ pub(super) struct LeafChunk {
 /// One ordered input block (run) of the task.
 pub(super) struct RunInput {
     pub(super) part: PartInfoPtr,
+    /// Original index in the task's `Partitions` (including any zero-row parts).
+    pub(super) part_idx: u32,
     pub(super) files: Vec<String>,
     pub(super) rows: usize,
     pub(super) fields: Vec<Vec<LeafChunk>>,
@@ -83,8 +85,13 @@ impl TaskInput {
             0 => 1.0,
             c => total_bytes as f64 / c as f64,
         };
+        if u32::try_from(parts.len()).is_err() {
+            return Err(ErrorCode::Internal(
+                "recluster task too large for a lineage",
+            ));
+        }
         let mut runs = Vec::with_capacity(parts.len());
-        for part_ptr in &parts.partitions {
+        for (part_idx, part_ptr) in parts.partitions.iter().enumerate() {
             let part = FuseBlockPartInfo::from_part(part_ptr)?;
             if part.nums_rows == 0 {
                 continue;
@@ -125,6 +132,7 @@ impl TaskInput {
             }
             runs.push(RunInput {
                 part: part_ptr.clone(),
+                part_idx: part_idx as u32,
                 files: files.iter().map(|f| f.location.to_string()).collect(),
                 rows: part.nums_rows,
                 fields,

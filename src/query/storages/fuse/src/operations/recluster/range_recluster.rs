@@ -52,7 +52,9 @@ use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_index::estimate_index_merge_writer_bytes;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::SegmentInfo;
@@ -67,6 +69,9 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::BlockReader;
 use crate::io::VirtualColumnLayoutPlanner;
+use crate::io::block_index::BlockIndexMergeSource;
+use crate::io::block_index::BlockIndexSpec;
+use crate::io::block_index::create_block_index_specs;
 use crate::operations::recluster::LinearReclusterStrategy;
 use crate::operations::recluster::ReclusterBlock;
 use crate::operations::recluster::ReclusterBlockStats;
@@ -89,12 +94,23 @@ const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 << 30;
 const MAX_BUCKETS_PER_NODE: usize = 256;
 const MAX_TIGHT_BUCKET_SPAN: usize = 4;
 const LINEAGE_COL_OVERSHOOT_CAP: usize = 8 << 20;
+/// Per-row memory of shared index-merge lineage (`SourceRows`, 12 B) plus `RowMapping`
+/// destination arrays (`dest_ord` + `dest_row`, 8 B).
+const INDEX_MERGE_LINEAGE_BYTES_PER_ROW: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LineageStreamCosts {
     avg_blk: usize,
     avg_over: usize,
     avg_key: usize,
+    /// Per-source-block amortized memory of simultaneously live inverted-index `OutputWriter`s
+    /// (`0` when this wave does not merge inverted indexes).
+    avg_idx_writer: usize,
+    /// Per-source-block amortized resident source index bytes (`.term`/`.fast`/`.fieldnorm`/inline)
+    /// for the largest mergeable inverted index opened at once (`0` when not merging indexes).
+    avg_idx_resident: usize,
+    /// Extra per-row memory for shared index-merge lineage + `RowMapping` (`0` when not merging).
+    index_lineage_per_row: usize,
 }
 
 /// Maximum point overlap across sorted blocks using their cluster-key `[min, max]` intervals.
@@ -125,15 +141,50 @@ fn max_overlap_depth(idxs: &[usize], blocks: &[&ReclusterBlock]) -> usize {
     unbounded.saturating_add(peak)
 }
 
+/// Whether any inverted-index spec in `specs` can merge all blocks in `idxs` instead of rebuilding.
+fn group_has_mergeable_inverted_index(
+    specs: &[Arc<dyn BlockIndexSpec>],
+    idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+) -> Result<bool> {
+    if specs.is_empty() || idxs.is_empty() {
+        return Ok(false);
+    }
+    let mut sources = Vec::with_capacity(idxs.len());
+    let mut total_rows = 0u64;
+    for &i in idxs {
+        let meta = &blocks[i].meta;
+        let Ok(num_rows) = u32::try_from(meta.row_count) else {
+            return Ok(false);
+        };
+        total_rows += u64::from(num_rows);
+        sources.push(BlockIndexMergeSource {
+            num_rows,
+            indexes: meta.inverted_index_metas.as_deref().unwrap_or(&[]),
+        });
+    }
+    if total_rows == 0 {
+        return Ok(false);
+    }
+    for spec in specs {
+        if spec.prepare_merge(&sources)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Estimates per-block page overshoot and key bytes for key-first lineage gather on sorted blocks.
 /// Multi-leaf fields (`whole_field_leaf_ids`) are decoded whole and charged full uncompressed size;
 /// single-leaf columns are capped by `max(8 MiB, ceil(block_size / file_size) * 1 MiB)` so high
-/// dictionary/RLE expansion ratios are budgeted accurately. Requires >= 2x working-set reduction.
+/// dictionary/RLE expansion ratios are budgeted accurately. Requires >= 2x working-set reduction
+/// unless `relax_ratio` is set (e.g. when the wave merges inverted indexes instead of rebuilding).
 fn estimate_lineage_stream_costs(
     group_idxs: &[usize],
     blocks: &[&ReclusterBlock],
     key_leaf_ids: &HashSet<ColumnId>,
     whole_field_leaf_ids: &HashSet<ColumnId>,
+    relax_ratio: bool,
 ) -> Option<LineageStreamCosts> {
     if group_idxs.is_empty()
         || !group_idxs
@@ -190,11 +241,89 @@ fn estimate_lineage_stream_costs(
         (sum_over / samples) as usize,
         (sum_key / samples) as usize,
     );
-    (avg_over.saturating_add(avg_key).saturating_mul(2) <= avg_blk).then_some(LineageStreamCosts {
-        avg_blk,
-        avg_over: avg_over.max(1 << 20),
-        avg_key,
-    })
+    (relax_ratio || avg_over.saturating_add(avg_key).saturating_mul(2) <= avg_blk).then_some(
+        LineageStreamCosts {
+            avg_blk,
+            avg_over: avg_over.max(avg_blk.min(1 << 20)).max(1),
+            avg_key,
+            avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
+        },
+    )
+}
+
+/// Populates inverted-index merge memory costs on `costs` for a mergeable wave:
+/// - amortized live `OutputWriter` buffers for the largest mergeable index,
+/// - amortized resident source index bytes (`.term`/`.fast`/`.fieldnorm`/inline) for the largest
+///   single mergeable index (opened one index at a time), and
+/// - per-row shared index-lineage + `RowMapping` allocations (`20 B/row`).
+fn apply_lineage_index_merge_costs(
+    costs: &mut LineageStreamCosts,
+    specs: &[Arc<dyn BlockIndexSpec>],
+    group_idxs: &[usize],
+    blocks: &[&ReclusterBlock],
+    thresholds: &databend_common_expression::BlockThresholds,
+) {
+    if group_idxs.is_empty() {
+        return;
+    }
+    let (mut total_rows, mut total_bytes, mut total_compressed, mut total_inv_bytes) =
+        (0usize, 0usize, 0usize, 0u64);
+    let mut per_index_bytes: HashMap<&str, u64> = HashMap::new();
+    for spec in specs {
+        if let Some(name) = spec.index_name() {
+            per_index_bytes.entry(name).or_insert(0);
+        }
+    }
+    for &i in group_idxs {
+        let m = &blocks[i].meta;
+        total_rows = total_rows.saturating_add(m.row_count as usize);
+        total_bytes = total_bytes.saturating_add(m.block_size as usize);
+        total_compressed = total_compressed.saturating_add(m.file_size as usize);
+        total_inv_bytes = total_inv_bytes.saturating_add(m.inverted_index_size.unwrap_or(0));
+        if let Some(metas) = m.inverted_index_metas.as_deref() {
+            for meta in metas {
+                if let Some(sum) = per_index_bytes.get_mut(meta.index_name.as_str()) {
+                    *sum = sum.saturating_add(meta.size);
+                }
+            }
+        }
+    }
+    costs.index_lineage_per_row = INDEX_MERGE_LINEAGE_BYTES_PER_ROW;
+    let max_single_index_bytes = per_index_bytes
+        .into_values()
+        .max()
+        .filter(|&sz| sz > 0)
+        .unwrap_or(total_inv_bytes);
+    costs.avg_idx_resident = (max_single_index_bytes as usize).div_ceil(group_idxs.len());
+    if total_rows == 0 || total_bytes == 0 || total_compressed == 0 {
+        return;
+    }
+    let (rpb, bpb) = thresholds.calc_rows_for_recluster(total_rows, total_bytes, total_compressed);
+    let est_outputs = total_rows
+        .div_ceil(rpb.max(1))
+        .max(total_bytes.div_ceil(bpb.max(1)))
+        .max(1);
+    let total_writer_bytes = estimate_index_merge_writer_bytes(est_outputs, max_single_index_bytes);
+    costs.avg_idx_writer = total_writer_bytes.div_ceil(group_idxs.len());
+}
+
+/// Computes `(window_outputs, window_bytes)` for lineage gather planning, matching the executor's
+/// bounded serializer concurrency (`recommended_lineage_serializers`): large-block tables cap
+/// concurrent serializers below `max_threads` so the planner does not charge `max_threads + 2`
+/// simultaneous large output blocks and falsely reject lineage gather + inverted-index merge.
+fn lineage_window_budget(
+    max_threads: usize,
+    max_bytes_per_block: usize,
+    lineage_mem_budget: usize,
+) -> (usize, usize) {
+    let lineage_out_blk = (max_bytes_per_block / 5).max(100 << 20);
+    let max_window_by_budget =
+        ((lineage_mem_budget * 35 / 100) / lineage_out_blk).saturating_sub(1);
+    let window_outputs = max_window_by_budget.clamp(2, max_threads.max(1) + 1);
+    let window_bytes = (window_outputs + 1).saturating_mul(lineage_out_blk);
+    (window_outputs, window_bytes)
 }
 
 fn lineage_peak_mem(
@@ -211,15 +340,19 @@ fn lineage_peak_mem(
         .iter()
         .map(|&i| blocks[i].meta.row_count as usize)
         .fold(0usize, usize::saturating_add)
-        .saturating_mul(8);
+        .saturating_mul(8usize.saturating_add(costs.index_lineage_per_row));
     let key_bytes = idxs.len().saturating_mul(costs.avg_key);
     let active_runs = max_overlap_depth(idxs, blocks)
         .saturating_add(window_outputs.saturating_mul(2))
         .min(idxs.len());
+    let idx_mem_bytes = idxs
+        .len()
+        .saturating_mul(costs.avg_idx_writer.saturating_add(costs.avg_idx_resident));
     window_bytes
         .saturating_add(active_runs.saturating_mul(costs.avg_over))
         .saturating_add(key_bytes)
         .saturating_add(lineage_bytes)
+        .saturating_add(idx_mem_bytes)
 }
 
 fn cap_indices_by_segments(
@@ -518,6 +651,7 @@ fn plan_multi_node_lineage_wave(
     mem_budget: usize,
     min_blocks: usize,
     max_segs: usize,
+    prefer_index_merge: bool,
 ) -> Result<Option<LineageWavePlan>> {
     let finalize = |buckets: Vec<Vec<usize>>| -> Option<LineageWavePlan> {
         let per_node = buckets
@@ -642,7 +776,7 @@ fn plan_multi_node_lineage_wave(
         }
     }
 
-    if costs.avg_over.saturating_mul(6) <= costs.avg_blk
+    if (costs.avg_over.saturating_mul(6) <= costs.avg_blk || prefer_index_merge)
         && max_overlap_depth(group_idxs, blocks) >= nodes.saturating_mul(4)
     {
         let cands = cap_indices_by_segments(group_idxs, blocks, max_segs);
@@ -665,6 +799,9 @@ pub struct NodeTightBlocks {
     pub parts: Partitions,
     /// Per-part `(lo_bucket, hi_bucket, block_size)` in node-local coordinates, sorted by `(lo, hi)`.
     pub spans: Vec<(u16, u16, u64)>,
+    /// Per-part inverted index metadata for lineage-gather index merging (empty when not merging).
+    #[serde(default)]
+    pub inverted_index_sources: Vec<Vec<BlockIndexMeta>>,
 }
 
 /// Physical plan payload for one distributed range-partitioned recluster wave.
@@ -1092,13 +1229,14 @@ fn scan_hotspot_candidates(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_best_wave_group(
     props: &ReclusterProperties,
     groups: BTreeMap<(ReclusterGroup, ScalarSlice<'_>), Vec<usize>>,
     blocks: &[&ReclusterBlock],
     nodes: usize,
     budgets: RangeWaveBudgets,
-    min_blocks: usize,
+    min_blocks_for: impl Fn(&[usize]) -> usize,
     cross_level_fits: impl Fn(&[usize]) -> bool,
 ) -> Option<WaveGroupChoice> {
     let mut best: Option<((bool, bool, usize), WaveGroupChoice)> = None;
@@ -1114,6 +1252,7 @@ fn pick_best_wave_group(
             e.1.extend_from_slice(idxs);
         }
         for (_, (cnt, idxs)) in by_part {
+            let min_blocks = min_blocks_for(&idxs);
             if cnt < 2 || idxs.len() < min_blocks || is_unord(&idxs) {
                 continue;
             }
@@ -1148,6 +1287,7 @@ fn pick_best_wave_group(
         }
     }
     for ((group, _), idxs) in groups {
+        let min_blocks = min_blocks_for(&idxs);
         if idxs.len() < min_blocks {
             continue;
         }
@@ -1333,14 +1473,15 @@ impl FuseTable {
             (false, true) => max_query_mem,
             (false, false) => per_node_in_mem,
         };
-        let lineage_window_outputs = max_threads.max(1) + 1;
-        let lineage_out_blk =
-            (mutator.properties.block_thresholds.max_bytes_per_block / 5).max(100 << 20);
-        let lineage_win_mem = (lineage_window_outputs + 1).saturating_mul(lineage_out_blk);
         let lineage_mem_budget = (avail_node_mem * 40 / 100).max(per_node_in_mem);
+        let (lineage_window_outputs, lineage_win_mem) = lineage_window_budget(
+            max_threads,
+            mutator.properties.block_thresholds.max_bytes_per_block,
+            lineage_mem_budget,
+        );
         let coord_sample_budget =
             (budgets.in_mem_wave / nodes.max(1) / 4).clamp(64 << 20, 512 << 20);
-        let min_blocks = (nodes * 4).max(8);
+        let base_min_blocks = (nodes * 4).max(8);
         let (decode_rt, decode_sem) = (
             carry.decode_runtime(max_threads)?,
             Arc::new(Semaphore::new(max_threads * 2)),
@@ -1355,6 +1496,19 @@ impl FuseTable {
                 matches!(f.data_type(), TableDataType::AggregateState { .. })
                     || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
             });
+        let merge_specs: Vec<Arc<dyn BlockIndexSpec>> = if table_supports_lineage
+            && !carry.index_merge_disabled
+            && settings.get_enable_recluster_inverted_index_merge()?
+            && !self.table_info.meta.indexes.is_empty()
+        {
+            let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
+            create_block_index_specs(self, self.schema_with_stream(), vector_build_threshold)?
+                .into_iter()
+                .filter(|spec| spec.index_name().is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (key_leaf_ids, whole_field_leaf_ids): (HashSet<ColumnId>, HashSet<ColumnId>) =
             if table_supports_lineage {
                 let table_schema = self.schema();
@@ -1390,16 +1544,37 @@ impl FuseTable {
                 &blocks,
                 nodes,
                 budgets,
-                min_blocks,
+                |idxs| {
+                    if nodes == 1
+                        && group_has_mergeable_inverted_index(&merge_specs, idxs, &blocks)
+                            .unwrap_or(false)
+                    {
+                        2
+                    } else {
+                        base_min_blocks
+                    }
+                },
                 |cands| {
+                    let merge_ok = group_has_mergeable_inverted_index(&merge_specs, cands, &blocks)
+                        .unwrap_or(false);
                     table_supports_lineage
                         && estimate_lineage_stream_costs(
                             cands,
                             &blocks,
                             &key_leaf_ids,
                             &whole_field_leaf_ids,
+                            merge_ok,
                         )
-                        .is_some_and(|costs| {
+                        .is_some_and(|mut costs| {
+                            if merge_ok {
+                                apply_lineage_index_merge_costs(
+                                    &mut costs,
+                                    &merge_specs,
+                                    cands,
+                                    &blocks,
+                                    &mutator.properties.block_thresholds,
+                                );
+                            }
                             lineage_peak_mem(
                                 cands,
                                 &blocks,
@@ -1413,6 +1588,13 @@ impl FuseTable {
                 continue;
             };
 
+            let has_mergeable_index = table_supports_lineage
+                && group_has_mergeable_inverted_index(&merge_specs, &group_idxs, &blocks)?;
+            let lineage_min_blocks = if nodes == 1 && has_mergeable_index {
+                2
+            } else {
+                base_min_blocks
+            };
             let lineage_costs = table_supports_lineage
                 .then(|| {
                     estimate_lineage_stream_costs(
@@ -1420,7 +1602,20 @@ impl FuseTable {
                         &blocks,
                         &key_leaf_ids,
                         &whole_field_leaf_ids,
+                        has_mergeable_index,
                     )
+                    .map(|mut costs| {
+                        if has_mergeable_index {
+                            apply_lineage_index_merge_costs(
+                                &mut costs,
+                                &merge_specs,
+                                &group_idxs,
+                                &blocks,
+                                &mutator.properties.block_thresholds,
+                            );
+                        }
+                        costs
+                    })
                 })
                 .flatten();
             let lineage_plan: Option<LineageWavePlan> = match lineage_costs {
@@ -1440,7 +1635,7 @@ impl FuseTable {
                         lineage_mem_budget,
                         MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                     );
-                    (l_sel.len() >= min_blocks
+                    (l_sel.len() >= lineage_min_blocks
                         && peak_set
                             .as_ref()
                             .is_none_or(|pc| l_sel.iter().filter(|i| pc.contains(i)).count() >= 2))
@@ -1457,8 +1652,9 @@ impl FuseTable {
                     lineage_window_outputs,
                     lineage_win_mem,
                     lineage_mem_budget,
-                    min_blocks,
+                    base_min_blocks,
                     MAX_SEGMENT_LOCATIONS_PER_CLAIM,
+                    has_mergeable_index,
                 )?,
                 None => None,
             };
@@ -1484,7 +1680,13 @@ impl FuseTable {
                     )
                 }
             };
-            if sel.len() < min_blocks
+            let merge_lineage_wave = lineage_by_node.is_some() && has_mergeable_index;
+            let min_sel = if nodes == 1 && merge_lineage_wave {
+                2
+            } else {
+                base_min_blocks
+            };
+            if sel.len() < min_sel
                 || peak_set
                     .as_ref()
                     .is_some_and(|pc| sel.iter().filter(|i| pc.contains(i)).count() < 2)
@@ -1500,7 +1702,10 @@ impl FuseTable {
                         c + m.file_size as usize,
                     )
                 });
-            if total_rows == 0 || (nodes == 1 && total_bytes <= mutator.properties.memory_threshold)
+            if total_rows == 0
+                || (nodes == 1
+                    && total_bytes <= mutator.properties.memory_threshold
+                    && !merge_lineage_wave)
             {
                 continue;
             }
@@ -1598,6 +1803,7 @@ impl FuseTable {
             let pa_metas: Vec<_> = phase_a.into_iter().map(|m| (None, m)).collect();
             let (stats, parts) =
                 FuseTable::to_partitions(Some(&schema), &pa_metas, &col_nodes, None, None);
+            let carry_index_sources = use_lineage_gather && !merge_specs.is_empty();
             let tight_blocks_by_node: Vec<_> = tight_by_node
                 .into_iter()
                 .map(|nt| {
@@ -1605,12 +1811,20 @@ impl FuseTable {
                         .iter()
                         .map(|(m, lo, hi)| (*lo, *hi, m.block_size))
                         .collect();
+                    let inverted_index_sources = if carry_index_sources {
+                        nt.iter()
+                            .map(|(m, _, _)| m.inverted_index_metas.clone().unwrap_or_default())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let t_metas: Vec<_> = nt.into_iter().map(|(m, _, _)| (None, m)).collect();
                     let (_, t_parts) =
                         FuseTable::to_partitions(Some(&schema), &t_metas, &col_nodes, None, None);
                     NodeTightBlocks {
                         parts: t_parts,
                         spans,
+                        inverted_index_sources,
                     }
                 })
                 .collect();
@@ -1664,7 +1878,8 @@ impl FuseTable {
             info!(
                 event = "recluster.range_planned", table_id = self.get_id(), nodes, buckets = num_buckets,
                 phase_a = parts.len(), tight = tight_blocks_by_node.iter().map(|t| t.parts.len()).sum::<usize>(),
-                lineage_gather = use_lineage_gather, bytes = total_bytes, plan_ms = start.elapsed().as_millis() as u64;
+                lineage_gather = use_lineage_gather, index_merge = merge_lineage_wave,
+                bytes = total_bytes, plan_ms = start.elapsed().as_millis() as u64;
                 "Distributed range recluster wave planned"
             );
             return Ok(Some(DistributedRangeReclusterPlan {
@@ -1942,11 +2157,17 @@ mod tests {
             avg_blk: 200 << 20,
             avg_over: 55 << 20,
             avg_key: 1 << 20,
+            avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
         };
         let giant = LineageStreamCosts {
             avg_blk: 180 << 20,
             avg_over: 10 << 20,
             avg_key: 1 << 20,
+            avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
         };
 
         // Low-overlap vs high-overlap single-node sizing.
@@ -2014,6 +2235,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2043,6 +2265,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2074,6 +2297,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2092,11 +2316,32 @@ mod tests {
                 900 << 20,
                 4800 << 20,
                 16,
-                1024
+                1024,
+                false,
             )
             .unwrap()
             .is_none()
         );
+        // With mergeable inverted indexes, all-overlapping Level 0 waves shard across nodes.
+        let (sel_2_idx, per_node_2_idx) = plan_multi_node_lineage_wave(
+            Some(ReclusterGroup::Level(0)),
+            &all300[..168],
+            None,
+            &high_r,
+            &key_types,
+            wide,
+            4,
+            8,
+            900 << 20,
+            4800 << 20,
+            16,
+            1024,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel_2_idx.len(), 168);
+        assert!(per_node_2_idx.iter().all(|n| n.len() == 42));
 
         // Skewed multi-component (88% dominant + 12% secondary on 4 nodes): proportional
         // allocation splits the dominant component across all 4 nodes instead of stranding 3 idle.
@@ -2139,6 +2384,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2184,6 +2430,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2218,6 +2465,7 @@ mod tests {
                 4800 << 20,
                 16,
                 1024,
+                false,
             )
             .unwrap()
             .is_none()
@@ -2235,6 +2483,7 @@ mod tests {
             4800 << 20,
             16,
             1024,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -2294,21 +2543,23 @@ mod tests {
         // Single-leaf giant payload capped at 8 MiB; multi-leaf MAP charged full size and rejected.
         let giant_str = make_col_blk(&[(0, 1 << 20), (1, 180 << 20)], 181 << 20);
         assert_eq!(
-            estimate_lineage_stream_costs(&[0], &[&giant_str], &keys, &no_whole)
+            estimate_lineage_stream_costs(&[0], &[&giant_str], &keys, &no_whole, false)
                 .unwrap()
                 .avg_over,
             LINEAGE_COL_OVERSHOOT_CAP
         );
 
         let giant_map = make_col_blk(&[(0, 1 << 20), (1, 90 << 20), (2, 90 << 20)], 181 << 20);
-        assert!(estimate_lineage_stream_costs(&[0], &[&giant_map], &keys, &map_whole).is_none());
+        assert!(
+            estimate_lineage_stream_costs(&[0], &[&giant_map], &keys, &map_whole, false).is_none()
+        );
 
         let hybrid = make_col_blk(
             &[(0, 1 << 20), (1, 10 << 20), (2, 10 << 20), (3, 180 << 20)],
             201 << 20,
         );
         assert_eq!(
-            estimate_lineage_stream_costs(&[0], &[&hybrid], &keys, &map_whole)
+            estimate_lineage_stream_costs(&[0], &[&hybrid], &keys, &map_whole, false)
                 .unwrap()
                 .avg_over,
             (20 << 20) + LINEAGE_COL_OVERSHOOT_CAP
@@ -2317,11 +2568,17 @@ mod tests {
         // High dictionary/RLE expansion (2 MiB stored -> 200 MiB uncompressed): col_cap scales to
         // 100 MiB so lineage gather is rejected rather than under-budgeted at 8 MiB.
         let dict_heavy = make_col_blk(&[(0, 64 << 10), (1, 2 << 20)], 200 << 20);
-        assert!(estimate_lineage_stream_costs(&[0], &[&dict_heavy], &keys, &no_whole).is_none());
+        assert!(
+            estimate_lineage_stream_costs(&[0], &[&dict_heavy], &keys, &no_whole, false).is_none()
+        );
 
-        // Key-dominated tiny block rejected.
+        // Key-dominated tiny block rejected normally, allowed when merging inverted indexes without
+        // inflating overshoot above block size.
         let tiny = make_col_blk(&[(0, 12 << 10), (1, 12 << 10)], 24 << 10);
-        assert!(estimate_lineage_stream_costs(&[0], &[&tiny], &keys, &no_whole).is_none());
+        assert!(estimate_lineage_stream_costs(&[0], &[&tiny], &keys, &no_whole, false).is_none());
+        let tiny_idx = estimate_lineage_stream_costs(&[0], &[&tiny], &keys, &no_whole, true)
+            .expect("index merge wave allows small blocks");
+        assert_eq!(tiny_idx.avg_over, 24 << 10);
 
         // Lineage fallback latch persists across carry resets.
         let mut carry = ReclusterFinalCarry::default();
@@ -2329,5 +2586,112 @@ mod tests {
         carry.disable_lineage_gather();
         carry.reset();
         assert!(carry.is_lineage_disabled());
+
+        // Large-block tables cap planned window outputs to stay within budget instead of charging
+        // `(max_threads + 2)` simultaneous large blocks and disabling lineage gather.
+        let (norm_win, norm_mem) = lineage_window_budget(16, 200 << 20, 7 << 30);
+        assert_eq!(norm_win, 17);
+        assert_eq!(norm_mem, 18 * (100 << 20));
+
+        let (large_win, large_mem) = lineage_window_budget(16, 2 << 30, 7 << 30);
+        assert!((2..17).contains(&large_win));
+        assert!(large_mem < (7 << 30) / 2);
+
+        let (prod_win, prod_mem) = lineage_window_budget(32, 2 << 30, 13 << 30);
+        assert!((2..33).contains(&prod_win));
+        assert!(prod_mem < (13 << 30) / 2);
+
+        // Live inverted-index OutputWriter memory bounds wave size so 512 large streamed outputs
+        // (16 MiB/output = 8 GiB) cannot exceed a 7 GiB lineage budget.
+        let streamed_idx_costs = LineageStreamCosts {
+            avg_blk: 200 << 20,
+            avg_over: 1 << 20,
+            avg_key: 1 << 20,
+            avg_idx_writer: 16 << 20,
+            avg_idx_resident: 0,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
+        };
+        let blk_512: Vec<ReclusterBlock> = (0..512)
+            .map(|i| {
+                let mut b = make_col_blk(&[(0, 1 << 20), (1, 10 << 20)], 200 << 20);
+                b.index.segment_idx = i;
+                b
+            })
+            .collect();
+        let refs_512: Vec<&ReclusterBlock> = blk_512.iter().collect();
+        let all_512: Vec<usize> = (0..512).collect();
+        let capped = select_lineage_wave_indices(
+            &all_512,
+            &refs_512,
+            streamed_idx_costs,
+            8,
+            1800 << 20,
+            7 << 30,
+            1024,
+        );
+        assert!((2..512).contains(&capped.len()));
+        assert!(
+            lineage_peak_mem(&capped, &refs_512, streamed_idx_costs, 8, 1800 << 20) <= (7 << 30)
+        );
+
+        // Resident source dictionaries (128 sources × 64 MiB = 8 GiB) bound wave admission
+        // below a 7 GiB budget even when data & writer estimates are small.
+        let resident_dict_costs = LineageStreamCosts {
+            avg_blk: 64 << 20,
+            avg_over: 1 << 20,
+            avg_key: 1 << 20,
+            avg_idx_writer: 1 << 20,
+            avg_idx_resident: 64 << 20,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
+        };
+        let all_128: Vec<usize> = (0..128).collect();
+        let capped_dicts = select_lineage_wave_indices(
+            &all_128,
+            &refs_512,
+            resident_dict_costs,
+            4,
+            512 << 20,
+            7 << 30,
+            1024,
+        );
+        assert!((2..128).contains(&capped_dicts.len()));
+        assert!(
+            lineage_peak_mem(&capped_dicts, &refs_512, resident_dict_costs, 4, 512 << 20)
+                <= (7 << 30)
+        );
+
+        // High-row-count waves charge `8 + 20 = 28 B/row` for shared index lineage + RowMapping,
+        // bounding a 500M-row wave (14 GiB lineage) below a 7 GiB budget.
+        let dense_blocks: Vec<ReclusterBlock> = (0..100)
+            .map(|i| {
+                let mut b = make_col_blk(&[(0, 1 << 20), (1, 1 << 20)], 20 << 20);
+                Arc::make_mut(&mut b.meta).row_count = 5_000_000;
+                b.index.segment_idx = i;
+                b
+            })
+            .collect();
+        let dense_refs: Vec<&ReclusterBlock> = dense_blocks.iter().collect();
+        let all_100: Vec<usize> = (0..100).collect();
+        let dense_costs = LineageStreamCosts {
+            avg_blk: 20 << 20,
+            avg_over: 1 << 20,
+            avg_key: 1 << 20,
+            avg_idx_writer: 64 << 10,
+            avg_idx_resident: 64 << 10,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
+        };
+        let capped_rows = select_lineage_wave_indices(
+            &all_100,
+            &dense_refs,
+            dense_costs,
+            4,
+            512 << 20,
+            7 << 30,
+            1024,
+        );
+        assert!((2..100).contains(&capped_rows.len()));
+        assert!(
+            lineage_peak_mem(&capped_rows, &dense_refs, dense_costs, 4, 512 << 20) <= (7 << 30)
+        );
     }
 }
