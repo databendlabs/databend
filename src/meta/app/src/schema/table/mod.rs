@@ -192,10 +192,8 @@ pub struct TableMeta {
     /// Identity of the current PARTITION BY definition. Legacy definitions have no ID.
     #[serde(default)]
     pub partition_key_id: Option<u32>,
-    /// Row-level TTL expression, e.g. `event_time + INTERVAL 30 DAY`.
-    ///
-    /// Only the definition text is stored. Referenced columns and result type
-    /// are derived on demand, mirroring how `cluster_key` is handled.
+    /// Normalized row-level TTL definition, e.g. `expires_at` or
+    /// `event_time + INTERVAL 30 DAY`.
     pub ttl: Option<String>,
     pub created_on: DateTime<Utc>,
     pub updated_on: DateTime<Utc>,

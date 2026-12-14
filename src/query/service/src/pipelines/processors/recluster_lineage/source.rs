@@ -52,6 +52,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::OutputPort;
@@ -72,6 +73,7 @@ use databend_common_storages_fuse::operations::ReclusterIndexInput;
 use databend_common_storages_fuse::operations::ReclusterIndexLineage;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
 use futures_util::StreamExt;
@@ -119,6 +121,8 @@ pub fn lineage_key_fields(stats: &ClusterStatsGenerator, num_fields: usize) -> O
 }
 
 /// Builds a key-first streaming lineage-gather pipeline fanned out to `num_serializers` serializers.
+/// With `ttl`, the key phase also reads the TTL columns, and the output and the index merge
+/// leave out the expired rows.
 #[allow(clippy::too_many_arguments)]
 pub fn build_recluster_lineage_pipeline(
     ctx: Arc<QueryContext>,
@@ -128,14 +132,20 @@ pub fn build_recluster_lineage_pipeline(
     total_bytes: usize,
     total_compressed: usize,
     stats: &ClusterStatsGenerator,
-    key_fields: Vec<usize>,
+    mut key_fields: Vec<usize>,
     thresholds: BlockThresholds,
     enable_fixed_rows: bool,
     max_threads: usize,
     max_io_requests: usize,
     num_serializers: usize,
     index_merge: Option<Arc<ReclusterIndexMergeState>>,
+    ttl: Option<TransformTtlFilter>,
 ) -> Result<()> {
+    if let Some(ttl) = &ttl {
+        key_fields.extend(ttl.fields());
+        key_fields.sort_unstable();
+        key_fields.dedup();
+    }
     let schema = table.schema();
     let num_fields = schema.fields().len();
     let mk_reader = |proj: Projection| {
@@ -187,6 +197,7 @@ pub fn build_recluster_lineage_pipeline(
         read_settings,
         spec,
         index_merge.map(IndexMerge::new),
+        ttl,
         table.get_operator(),
         ctx.clone().get_abort_checker(),
         ctx.get_scan_progress(),
@@ -252,9 +263,56 @@ impl OutputSpec {
 
 #[derive(Clone)]
 struct Slot {
+    /// Physical span, excluding expired trailing rows that no output will request.
     start: usize,
+    end: usize,
+    /// First row in the filtered run.
+    offset: usize,
     column: Column,
     default: bool,
+}
+
+impl Slot {
+    fn new(start: usize, column: Column, default: bool) -> Self {
+        Self {
+            start,
+            end: start + column.len(),
+            offset: start,
+            column,
+            default,
+        }
+    }
+}
+
+/// The slot of `column`, the rows of a run from `start`, keeping only the rows `alive`
+/// marks; `None` if all of them expired. The caller checks that the rows are in the run.
+fn alive_slot(start: usize, column: Column, alive: Option<&Bitmap>) -> Option<Slot> {
+    let Some(alive) = alive else {
+        return Some(Slot::new(start, column, false));
+    };
+    let len = column.len();
+    let alive = alive.clone().sliced(start, len);
+    match alive.true_count() {
+        0 => None,
+        rows if rows == len => Some(Slot::new(start, column, false)),
+        _ => Some(Slot {
+            start,
+            end: start + len - alive.iter().rev().position(|bit| bit)?,
+            offset: 0,
+            column: column.filter(&alive),
+            default: false,
+        }),
+    }
+}
+
+/// The decoded rows of one decode work.
+enum Decoded {
+    Rows(Column),
+    /// Already kept to the unexpired rows from `start`; `None` if all of them expired.
+    Alive {
+        start: usize,
+        slot: Option<Slot>,
+    },
 }
 
 enum GatherField {
@@ -264,16 +322,67 @@ enum GatherField {
 
 struct FieldState {
     rows: usize,
+    kept: usize,
     slots: VecDeque<Slot>,
-    pending: BTreeMap<u32, Column>,
+    pending: BTreeMap<u32, (usize, Decoded)>,
     next_seq: u32,
     last_seq: Option<u32>,
 }
 
 impl FieldState {
+    // Called in sequence order, even when decode jobs finish out of order.
+    fn append(&mut self, mut slot: Slot) {
+        slot.offset = self.kept;
+        self.kept += slot.column.len();
+        self.slots.push_back(slot);
+    }
+
+    /// Publish consecutive batches. While a batch is filtered outside the lock,
+    /// leave next_seq at its empty entry so later batches cannot pass it.
+    fn drain_ready(
+        &mut self,
+        run_rows: usize,
+        filter: bool,
+    ) -> std::result::Result<Option<Column>, String> {
+        while let Some((rows, decoded)) = self.pending.remove(&self.next_seq) {
+            let start = self.rows;
+            if rows > run_rows - start {
+                return Err(format!("decoded {} of {run_rows} rows", start + rows));
+            }
+            let slot = match decoded {
+                Decoded::Alive { start: at, slot } if at == start => slot,
+                Decoded::Alive { start: at, .. } => {
+                    return Err(format!("pages decoded from row {at} follow row {start}"));
+                }
+                Decoded::Rows(col) if filter => return Ok(Some(col)),
+                Decoded::Rows(col) => Some(Slot::new(start, col, false)),
+            };
+            if let Some(slot) = slot.filter(|s| s.end > s.start) {
+                self.append(slot);
+            }
+            self.rows += rows;
+            self.next_seq += 1;
+        }
+        if self.last_seq.is_some_and(|last| self.next_seq > last) && self.rows != run_rows {
+            return Err(format!("decoded {} of {run_rows} rows", self.rows));
+        }
+        Ok(None)
+    }
+
+    fn release(&mut self, free: usize) {
+        while self
+            .slots
+            .front()
+            .is_some_and(|s| !s.default && s.end <= free)
+        {
+            self.slots.pop_front();
+        }
+    }
+
     fn empty() -> Self {
         Self {
             rows: 0,
+            kept: 0,
             slots: VecDeque::new(),
             pending: BTreeMap::new(),
             next_seq: 0,
@@ -281,14 +390,11 @@ impl FieldState {
         }
     }
 
-    fn loaded(rows: usize, column: Column, default: bool) -> Self {
+    fn loaded(rows: usize, slot: Option<Slot>) -> Self {
         Self {
             rows,
-            slots: VecDeque::from([Slot {
-                start: 0,
-                column,
-                default,
-            }]),
+            kept: slot.as_ref().map_or(0, |s| s.column.len()),
+            slots: slot.into_iter().collect(),
             pending: BTreeMap::new(),
             next_seq: 1,
             last_seq: Some(0),
@@ -309,6 +415,8 @@ struct KeyPhaseState {
     key_reads: VecDeque<(usize, PartInfoPtr, BlockReadResult)>,
     key_blocks: Vec<Option<DataBlock>>,
     key_cols: Vec<Vec<(usize, Column)>>,
+    /// Survival masks for decoded runs. `None` means all rows survive.
+    alive: Vec<Option<Bitmap>>,
     decoded_runs: usize,
 }
 
@@ -415,7 +523,11 @@ enum CpuTask {
         part: PartInfoPtr,
         raw: BlockReadResult,
     },
-    PageDecode(DecodeWork),
+    PageDecode {
+        work: DecodeWork,
+        /// The unexpired rows of the work's run, read when the work was taken.
+        alive: Option<Bitmap>,
+    },
     GatherOutput {
         output: usize,
         plan: Arc<LineagePlan>,
@@ -438,6 +550,7 @@ struct LineageHub {
     read_settings: ReadSettings,
     spec: Arc<OutputSpec>,
     index_merge: Option<IndexMerge>,
+    ttl: Option<TransformTtlFilter>,
     operator: Operator,
     abort: AbortChecker,
     scan_progress: Arc<Progress>,
@@ -458,6 +571,7 @@ impl LineageHub {
         read_settings: ReadSettings,
         spec: Arc<OutputSpec>,
         index_merge: Option<IndexMerge>,
+        ttl: Option<TransformTtlFilter>,
         operator: Operator,
         abort: AbortChecker,
         scan_progress: Arc<Progress>,
@@ -471,6 +585,7 @@ impl LineageHub {
                 key_reads: VecDeque::new(),
                 key_blocks: (0..num_runs).map(|_| None).collect(),
                 key_cols: (0..num_runs).map(|_| Vec::new()).collect(),
+                alive: (0..num_runs).map(|_| None).collect(),
                 decoded_runs: 0,
             })
         };
@@ -481,6 +596,7 @@ impl LineageHub {
             read_settings,
             spec,
             index_merge,
+            ttl,
             operator,
             abort,
             scan_progress,
@@ -793,7 +909,8 @@ impl LineageHub {
                 }
                 if let Some((_, w)) = st.decode_queue.pop_first() {
                     st.decodes_in_flight += 1;
-                    return Ok(PopResult::Work(CpuTask::PageDecode(w)));
+                    let alive = st.plan.alive[w.run].clone();
+                    return Ok(PopResult::Work(CpuTask::PageDecode { work: w, alive }));
                 }
                 Ok(PopResult::Wait)
             }
@@ -803,7 +920,7 @@ impl LineageHub {
     fn execute_cpu_task(&self, task: CpuTask) -> Result<Option<(usize, DataBlock)>> {
         let res = match task {
             CpuTask::KeyDecode { run_idx, part, raw } => self.exec_key_decode(run_idx, part, raw),
-            CpuTask::PageDecode(work) => self.exec_page_decode(work),
+            CpuTask::PageDecode { work, alive } => self.exec_page_decode(work, alive),
             CpuTask::GatherOutput {
                 output,
                 plan,
@@ -861,6 +978,12 @@ impl LineageHub {
         let block = self
             .spec
             .complete_block(DataBlock::new(entries, run.rows))?;
+        // Keep the expired rows: the merge checks whole runs, and the fields are gathered
+        // by row number in the run.
+        let alive = match &self.ttl {
+            Some(ttl) => ttl.alive_rows(&block)?,
+            None => None,
+        };
 
         let plan_inputs = {
             let mut g = self.inner.lock();
@@ -870,6 +993,7 @@ impl LineageHub {
             if let HubPhase::KeyPhase(kp) = &mut g.phase {
                 kp.key_blocks[run_idx] = Some(block);
                 kp.key_cols[run_idx] = cols;
+                kp.alive[run_idx] = alive;
                 kp.decoded_runs += 1;
                 if kp.decoded_runs == self.input.runs.len() {
                     let blocks = kp
@@ -880,7 +1004,11 @@ impl LineageHub {
                                 .ok_or_else(|| ErrorCode::Internal("recluster key block missing"))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Some((blocks, std::mem::take(&mut kp.key_cols)))
+                    Some((
+                        blocks,
+                        std::mem::take(&mut kp.key_cols),
+                        std::mem::take(&mut kp.alive),
+                    ))
                 } else {
                     None
                 }
@@ -889,8 +1017,8 @@ impl LineageHub {
             }
         };
 
-        if let Some((key_blocks, key_cols)) = plan_inputs {
-            return self.exec_plan_lineage(key_blocks, key_cols);
+        if let Some((key_blocks, key_cols, alive)) = plan_inputs {
+            return self.exec_plan_lineage(key_blocks, key_cols, alive);
         }
         self.io_wake.notify_waiters();
         Ok(None)
@@ -900,6 +1028,7 @@ impl LineageHub {
         &self,
         key_blocks: Vec<DataBlock>,
         mut key_cols: Vec<Vec<(usize, Column)>>,
+        alive: Vec<Option<Bitmap>>,
     ) -> Result<Option<(usize, DataBlock)>> {
         let row_bytes: Vec<f64> = self
             .input
@@ -907,19 +1036,25 @@ impl LineageHub {
             .iter()
             .map(|r| r.bytes as f64 / r.rows as f64)
             .collect();
-        let plan = Arc::new(plan_lineage(
+        let mut plan = plan_lineage(
             self.spec.keys.clone(),
             self.spec.enable_fixed_rows,
             &key_blocks,
+            alive,
             &row_bytes,
             &self.spec.thresholds,
-        )?);
+        )?;
         let outputs = plan.ranges.len();
+        let plan_rows = plan.lineage.len();
         if outputs == 0 {
-            if self.index_merge.is_some() {
-                return Err(ErrorCode::Internal(
-                    "recluster lineage produced no outputs for index merge",
-                ));
+            if let Some(merge) = &self.index_merge {
+                // Only a TTL leaves no output: every row expired.
+                if plan.expired_rows() == 0 {
+                    return Err(ErrorCode::Internal(
+                        "recluster lineage produced no outputs for index merge",
+                    ));
+                }
+                merge.state.abort();
             }
             self.inner.lock().phase = HubPhase::Finished;
             self.wake(true, true);
@@ -927,10 +1062,13 @@ impl LineageHub {
         }
 
         if let Some(merge) = &self.index_merge {
+            // Publish physical row numbers before renumbering the surviving rows.
             let rows = source_rows_from_plan(&self.input, &plan);
-            merge.state.set_lineage(rows.clone());
+            merge.state.set_lineage(rows.clone(), plan.expired_rows());
             let _ = merge.outputs.set(rows);
         }
+        plan.number_alive_rows();
+        let plan = Arc::new(plan);
 
         let num_runs = self.input.runs.len();
         let mut fields = Vec::with_capacity(num_runs);
@@ -947,14 +1085,15 @@ impl LineageHub {
                             &self.spec.data_types[f],
                         )
                         .build();
-                        FieldState::loaded(run.rows, col, true)
+                        FieldState::loaded(run.rows, Some(Slot::new(0, col, true)))
                     } else {
                         FieldState::empty()
                     }
                 })
                 .collect();
             for (f, col) in std::mem::take(&mut key_cols[run_idx]) {
-                rf[f] = FieldState::loaded(col.len(), col, false);
+                let rows = col.len();
+                rf[f] = FieldState::loaded(rows, alive_slot(0, col, plan.alive[run_idx].as_ref()));
             }
             fields.push(rf);
         }
@@ -988,7 +1127,7 @@ impl LineageHub {
             retained_outputs: 0,
             fetched: 0,
             gathered_rows: 0,
-            total_rows: self.input.runs.iter().map(|r| r.rows).sum(),
+            total_rows: plan_rows,
             decode_queue: BTreeMap::new(),
             decodes_in_flight: 0,
             gather_queue: VecDeque::new(),
@@ -1008,55 +1147,60 @@ impl LineageHub {
         Ok(None)
     }
 
-    fn exec_page_decode(&self, w: DecodeWork) -> Result<Option<(usize, DataBlock)>> {
+    fn exec_page_decode(
+        &self,
+        w: DecodeWork,
+        alive: Option<Bitmap>,
+    ) -> Result<Option<(usize, DataBlock)>> {
         let column = self
             .reader
             .decode_field_pages(w.field, w.max_rows, &w.chunks)
             .map_err(|e| self.misaligned(w.run, w.field, e.message()))?;
         let run_rows = self.input.runs[w.run].rows;
-        if let Some(expected) = w.rows.filter(|&r| r != column.len()) {
+        let decoded_rows = column.len();
+        if let Some(expected) = w.rows.filter(|&r| r != decoded_rows) {
             return Err(self.misaligned(
                 w.run,
                 w.field,
-                format!(
-                    "decoded {} rows from pages of {expected} rows",
-                    column.len()
-                ),
+                format!("decoded {decoded_rows} rows from pages of {expected} rows"),
             ));
         }
+        // Drop the expired rows here, outside the lock, when the first row is known.
+        let decoded = match (w.start, &alive) {
+            (Some(start), Some(alive)) if start + decoded_rows <= alive.len() => Decoded::Alive {
+                start,
+                slot: alive_slot(start, column, Some(alive)),
+            },
+            _ => Decoded::Rows(column),
+        };
 
-        let (wake_io, wake_cpu) = {
-            let mut g = self.inner.lock();
-            if g.cancelled || g.error.is_some() {
-                return Ok(None);
-            }
-            if let HubPhase::Streaming(st) = &mut g.phase {
-                st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
-                st.fetched = st.fetched.saturating_sub(w.bytes);
+        let mut batch = (w.seq, decoded_rows, decoded);
+        let mut first = true;
+        loop {
+            let (filter, wake_io, wake_cpu) = {
+                let mut g = self.inner.lock();
+                if g.cancelled || g.error.is_some() {
+                    return Ok(None);
+                }
+                let HubPhase::Streaming(st) = &mut g.phase else {
+                    return Ok(None);
+                };
                 let fs = &mut st.fields[w.run][w.field];
-                fs.pending.insert(w.seq, column);
-                if w.last {
-                    fs.last_seq = Some(w.seq);
-                }
-                while let Some(col) = fs.pending.remove(&fs.next_seq) {
-                    let start = fs.rows;
-                    fs.rows += col.len();
-                    if col.len() > 0 {
-                        fs.slots.push_back(Slot {
-                            start,
-                            column: col,
-                            default: false,
-                        });
+                if first {
+                    st.fetched = st.fetched.saturating_sub(w.bytes);
+                    if w.last {
+                        fs.last_seq = Some(w.seq);
                     }
-                    fs.next_seq += 1;
+                    first = false;
                 }
-                let (decoded, complete) = (fs.rows, fs.last_seq.is_some_and(|l| fs.next_seq > l));
-                if decoded > run_rows || (complete && decoded != run_rows) {
-                    return Err(self.misaligned(
-                        w.run,
-                        w.field,
-                        format!("decoded {decoded} of {run_rows} rows"),
-                    ));
+                let (seq, rows, decoded) = batch;
+                fs.pending.insert(seq, (rows, decoded));
+                let filter = fs
+                    .drain_ready(run_rows, alive.is_some())
+                    .map_err(|detail| self.misaligned(w.run, w.field, detail))?
+                    .map(|col| (fs.next_seq, fs.rows, col));
+                if filter.is_none() {
+                    st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
                 }
                 let ready = st.fields[w.run]
                     .iter()
@@ -1076,15 +1220,19 @@ impl LineageHub {
                     }
                 }
                 (
+                    filter,
                     st.fetched <= self.budget || st.workers_idle(self.spec.window),
                     st.can_gather(self.spec.window),
                 )
-            } else {
-                (false, false)
-            }
-        };
-        self.wake(wake_io, wake_cpu);
-        Ok(None)
+            };
+            self.wake(wake_io, wake_cpu);
+            let Some((seq, start, column)) = filter else {
+                return Ok(None);
+            };
+            let rows = column.len();
+            let slot = alive_slot(start, column, alive.as_ref());
+            batch = (seq, rows, Decoded::Alive { start, slot });
+        }
     }
 
     fn exec_gather_output(
@@ -1122,13 +1270,7 @@ impl LineageHub {
                 for (run, run_fields) in st.fields.iter_mut().enumerate() {
                     let free = st.plan.bounds[run][free_upto] as usize;
                     for f in run_fields {
-                        while f
-                            .slots
-                            .front()
-                            .is_some_and(|sl| !sl.default && sl.start + sl.column.len() <= free)
-                        {
-                            f.slots.pop_front();
-                        }
+                        f.release(free);
                     }
                 }
                 (
@@ -1384,6 +1526,7 @@ impl Processor for LineageWorker {
 }
 
 /// Coalesces per-output `(run, row)` lineage into consecutive ranges per original part index.
+/// The rows must still be numbered as stored, so expired rows split the ranges.
 fn source_rows_from_plan(input: &TaskInput, plan: &LineagePlan) -> ReclusterIndexLineage {
     let mut outputs = Vec::with_capacity(plan.ranges.len());
     for range in &plan.ranges {
@@ -1433,7 +1576,7 @@ fn build_gather_fields(
                     if slot.start >= end {
                         break;
                     }
-                    if slot.start + slot.column.len() > start {
+                    if slot.end > start {
                         all_default = false;
                         slots.push(slot.clone());
                     }
@@ -1475,6 +1618,9 @@ fn gather_output(
 }
 
 fn gather_column(lineage: &[BlockIndex], slots: &[Slot], ranges: &[(u32, u32)]) -> Result<Column> {
+    let missing = |row: usize, run: usize| {
+        ErrorCode::Internal(format!("recluster gather misses row {row} of run {run}"))
+    };
     let mut cursor: Vec<u32> = ranges.iter().map(|r| r.0).collect();
     let mut indices = Vec::with_capacity(lineage.len());
     for &(run, row) in lineage {
@@ -1482,21 +1628,17 @@ fn gather_column(lineage: &[BlockIndex], slots: &[Slot], ranges: &[(u32, u32)]) 
         let mut idx = cursor[run] as usize;
         loop {
             let Some(slot) = slots.get(idx).filter(|_| idx < ranges[run].1 as usize) else {
-                return Err(ErrorCode::Internal(format!(
-                    "recluster gather misses row {row} of run {run}"
-                )));
+                return Err(missing(row, run));
             };
             if slot.default {
                 indices.push((idx as u32, 0));
                 break;
             }
-            if row < slot.start {
-                return Err(ErrorCode::Internal(format!(
-                    "recluster gather misses row {row} of run {run}"
-                )));
-            }
-            if row < slot.start + slot.column.len() {
-                indices.push((idx as u32, (row - slot.start) as u32));
+            let Some(pos) = row.checked_sub(slot.offset) else {
+                return Err(missing(row, run));
+            };
+            if pos < slot.column.len() {
+                indices.push((idx as u32, pos as u32));
                 break;
             }
             idx += 1;
@@ -1547,21 +1689,9 @@ mod tests {
     #[test]
     fn test_gather_column_across_slots() -> Result<()> {
         let slots = vec![
-            Slot {
-                start: 2,
-                column: Int32Type::from_data(vec![20, 30]),
-                default: false,
-            },
-            Slot {
-                start: 4,
-                column: Int32Type::from_data(vec![40]),
-                default: false,
-            },
-            Slot {
-                start: 0,
-                column: Int32Type::from_data(vec![-1]),
-                default: true,
-            },
+            Slot::new(2, Int32Type::from_data(vec![20, 30]), false),
+            Slot::new(4, Int32Type::from_data(vec![40]), false),
+            Slot::new(0, Int32Type::from_data(vec![-1]), true),
         ];
         let ranges = [(0, 2), (2, 3)];
         let col = gather_column(&[(0, 2), (1, 7), (0, 3), (0, 4), (1, 8)], &slots, &ranges)?;
@@ -1574,6 +1704,82 @@ mod tests {
                     .contains(msg)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_pending_batch_blocks_later_rows() {
+        let mut field = FieldState::empty();
+        let page = || (1, Decoded::Rows(Int32Type::from_data(vec![42])));
+        field.pending.insert(0, page());
+        assert!(field.drain_ready(2, true).unwrap().is_some());
+        // Another worker finishes while batch 0 is being filtered.
+        field.pending.insert(1, page());
+        assert!(field.drain_ready(2, true).unwrap().is_none());
+        assert_eq!((field.next_seq, field.rows), (0, 0));
+
+        let expired = Decoded::Alive {
+            start: 0,
+            slot: None,
+        };
+        field.pending.insert(0, (1, expired));
+        let col = field.drain_ready(2, true).unwrap().unwrap();
+        let slot = Some(Slot::new(1, col, false));
+        field
+            .pending
+            .insert(1, (1, Decoded::Alive { start: 1, slot }));
+        assert!(field.drain_ready(2, true).unwrap().is_none());
+        assert_eq!((field.next_seq, field.rows, field.kept), (2, 2, 1));
+        field.pending.insert(2, page());
+        assert!(field.drain_ready(2, true).is_err());
+    }
+
+    #[test]
+    fn test_gather_column_skips_expired_rows() -> Result<()> {
+        // Run 0 decodes rows 0..6 and 6..8; only rows 0, 3 and 5 are alive.
+        let alive = Bitmap::from_iter([true, false, false, true, false, true, false, false]);
+        let first = alive_slot(
+            0,
+            Int32Type::from_data(vec![0, 10, 20, 30, 40, 50]),
+            Some(&alive),
+        )
+        .unwrap();
+        assert_eq!(first.end, 6);
+        assert_eq!(first.column, Int32Type::from_data(vec![0, 30, 50]));
+        assert!(alive_slot(6, Int32Type::from_data(vec![60, 70]), Some(&alive)).is_none());
+        // A single slot including the expired tail must also release at row 6.
+        let whole = alive_slot(
+            0,
+            Int32Type::from_data((0..8).collect::<Vec<_>>()),
+            Some(&alive),
+        );
+        let mut field = FieldState::loaded(8, whole);
+        field.release(5);
+        assert_eq!(field.slots.len(), 1);
+        field.release(6);
+        assert!(field.slots.is_empty());
+
+        // Offsets survive eviction, skipped pages and a following unfiltered page.
+        field.append(Slot::new(8, Int32Type::from_data(vec![80, 90]), false));
+        assert_eq!(field.slots[0].offset, 3);
+        field.release(9);
+        assert_eq!(field.slots.len(), 1);
+        field.release(10);
+        assert!(field.slots.is_empty());
+
+        // Run 1 has no expired rows.
+        let slots = vec![
+            first,
+            Slot::new(0, Int32Type::from_data(vec![100, 101]), false),
+        ];
+        let ranges = [(0, 1), (1, 2)];
+        let lineage = [(0, 0), (1, 0), (0, 1), (0, 2), (1, 1)];
+        // Later outputs may gather first from the same slot.
+        let tail = gather_column(&lineage[3..], &slots, &ranges)?;
+        let head = gather_column(&lineage[..3], &slots, &ranges)?;
+        assert_eq!(tail, Int32Type::from_data(vec![50, 101]));
+        assert_eq!(head, Int32Type::from_data(vec![0, 100, 30]));
+        assert!(gather_column(&[(0, 3)], &slots, &ranges).is_err());
         Ok(())
     }
 
@@ -1658,6 +1864,7 @@ mod tests {
                 mk()?,
                 ReadSettings::default(),
                 spec,
+                None,
                 None,
                 operator,
                 Arc::new(NeverAbort),
@@ -1826,6 +2033,7 @@ mod tests {
             mk()?,
             ReadSettings::default(),
             spec,
+            None,
             None,
             operator,
             Arc::new(NeverAbort),
@@ -2005,6 +2213,7 @@ mod tests {
             key_reader,
             ReadSettings::default(),
             spec,
+            None,
             None,
             operator,
             Arc::new(NeverAbort),

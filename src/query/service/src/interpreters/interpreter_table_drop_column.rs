@@ -23,6 +23,7 @@ use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::binder::validate_constraints_by_schema;
 use databend_common_sql::plans::DropTableColumnPlan;
+use databend_common_sql::ttl_column_name;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
@@ -35,7 +36,6 @@ use crate::interpreters::Interpreter;
 use crate::interpreters::common::MVSourceChange;
 use crate::interpreters::common::check_referenced_computed_columns;
 use crate::interpreters::common::cluster_key_referenced_columns;
-use crate::interpreters::common::ttl_referenced_columns;
 use crate::interpreters::common::update_materialized_view_validity;
 use crate::interpreters::interpreter_table_add_column::commit_table_meta;
 use crate::pipelines::PipelineBuildResult;
@@ -118,14 +118,13 @@ impl Interpreter for DropTableColumnInterpreter {
                 }
             }
 
-            if let Some(ttl) = &table_info.meta.ttl {
-                let referenced = ttl_referenced_columns(ttl)?;
-                if referenced.contains(self.plan.column.as_str()) {
-                    return Err(ErrorCode::AlterTableError(format!(
-                        "Cannot drop column '{}' because it is referenced by TTL {}",
-                        self.plan.column, ttl
-                    )));
-                }
+            if let Some(ttl) = &table_info.meta.ttl
+                && ttl_column_name(ttl)? == self.plan.column
+            {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot drop column '{}' because it is referenced by TTL {}",
+                    self.plan.column, ttl
+                )));
             }
 
             if table_info.meta.is_column_reference_policy(&field.column_id) {

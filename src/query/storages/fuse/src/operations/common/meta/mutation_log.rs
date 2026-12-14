@@ -65,6 +65,9 @@ pub enum MutationLogEntry {
     ReplacedBlock {
         index: BlockMetaIndex,
         block_meta: Arc<ExtendedBlockMeta>,
+        /// Small blocks left by TTL filtering must remain eligible for compaction.
+        #[serde(default)]
+        ttl_filtered: bool,
     },
     /// New values of some columns of the block at `index`, in a new column group file.
     AppendColumnGroup {

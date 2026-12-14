@@ -240,6 +240,7 @@ async fn prepare_vacuum_virtual_column_mutations(
                     .cloned();
 
                 mutation_entries.push(MutationLogEntry::ReplacedBlock {
+                    ttl_filtered: false,
                     index: BlockMetaIndex {
                         segment_idx,
                         block_idx,

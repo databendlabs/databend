@@ -674,6 +674,8 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    #[serde(default)]
+    pub ttl_filter: bool,
     /// Index metadata in original input-block order; absent when reuse is disabled.
     #[serde(default)]
     pub inverted_index_sources: Vec<Vec<BlockIndexMeta>>,
@@ -700,11 +702,16 @@ pub struct ReclusterParts {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_segment_summary: Statistics,
+    /// Rows dropped by metadata, excluding rows filtered by workers.
+    pub deleted_rows: u64,
 }
 
 impl ReclusterParts {
     pub fn is_empty(&self) -> bool {
-        self.tasks.is_empty() && self.remained_blocks.is_empty()
+        // A round may only drop segments that expired as a whole.
+        self.tasks.is_empty()
+            && self.remained_blocks.is_empty()
+            && self.removed_segment_indexes.is_empty()
     }
 }
 
@@ -714,6 +721,9 @@ pub struct ReclusterInfoSideCar {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_statistics: Statistics,
+    /// Initial count from planning, before workers report their deletions.
+    #[serde(default)]
+    pub deleted_rows: u64,
     /// Acquire the table lock only around refresh, sequence validation, and CAS publish.
     #[serde(default)]
     pub acquire_commit_lock: bool,

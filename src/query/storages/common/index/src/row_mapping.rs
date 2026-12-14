@@ -27,7 +27,8 @@ pub struct SourceRows {
 
 const UNASSIGNED: u32 = u32::MAX;
 
-/// Where every row of one source goes: output ordinal and row within that output.
+/// Where every row of one source goes: output ordinal and row within that output, or
+/// `UNASSIGNED` for both if no output keeps the row.
 struct SourceMap {
     dest_ord: Vec<u32>,
     dest_row: Vec<u32>,
@@ -35,6 +36,8 @@ struct SourceMap {
     single_output: Option<u32>,
     /// Sparse `(dest_ord, row_count)` sorted by `dest_ord` (only outputs with `row_count > 0`).
     rows_per_output: Vec<(u32, u32)>,
+    /// Rows that some output keeps.
+    kept_rows: u32,
 }
 
 /// Task-level source row to output row mapping of a recluster task, shared by every stage of
@@ -53,10 +56,21 @@ pub struct RowMapping {
 impl RowMapping {
     /// `source_rows[s]` is the row count of source `s`; `outputs[k]` lists where the rows of
     /// output `k` come from, in output row order. Every source row must be assigned exactly
-    /// once: reclustering keeps all rows.
+    /// once.
     pub fn build(
         source_rows: &[u32],
         outputs: impl IntoIterator<Item = impl Into<Arc<Vec<SourceRows>>>>,
+    ) -> io::Result<Self> {
+        Self::build_with_removed(source_rows, outputs, 0)
+    }
+
+    /// Like [`Self::build`], but permits exactly `removed_rows` unmapped source rows.
+    /// Only the count is checked. Renumbering after filtering can silently map index
+    /// entries to the wrong rows, so callers must use original source row numbers.
+    pub fn build_with_removed(
+        source_rows: &[u32],
+        outputs: impl IntoIterator<Item = impl Into<Arc<Vec<SourceRows>>>>,
+        removed_rows: u64,
     ) -> io::Result<Self> {
         let outputs: Vec<Arc<Vec<SourceRows>>> = outputs.into_iter().map(Into::into).collect();
         if outputs.len() > u32::MAX as usize {
@@ -69,10 +83,11 @@ impl RowMapping {
         let mut sources = source_rows
             .iter()
             .map(|&rows| SourceMap {
-                dest_ord: vec![0; rows as usize],
+                dest_ord: vec![UNASSIGNED; rows as usize],
                 dest_row: vec![UNASSIGNED; rows as usize],
                 single_output: None,
                 rows_per_output: Vec::new(),
+                kept_rows: 0,
             })
             .collect::<Vec<_>>();
         let mut output_rows = Vec::with_capacity(outputs.len());
@@ -109,6 +124,7 @@ impl RowMapping {
                         .ok_or_else(|| invalid("output doc count exceeds UInt32"))?;
                 }
                 let count = origin.rows.end - origin.rows.start;
+                map.kept_rows += count;
                 if let Some((last_ord, last_count)) = map.rows_per_output.last_mut()
                     && *last_ord == dest_ord_u32
                 {
@@ -119,12 +135,16 @@ impl RowMapping {
             }
             output_rows.push(dest_row);
         }
-        for (source, map) in sources.iter_mut().enumerate() {
-            if let Some(row) = map.dest_row.iter().position(|slot| *slot == UNASSIGNED) {
-                return Err(invalid(format!(
-                    "source {source} row {row} is assigned to no output"
-                )));
-            }
+        let unassigned: u64 = sources
+            .iter()
+            .map(|map| u64::from(map.dest_row.len() as u32 - map.kept_rows))
+            .sum();
+        if unassigned != removed_rows {
+            return Err(invalid(format!(
+                "{unassigned} source rows are assigned to no output, but {removed_rows} were removed"
+            )));
+        }
+        for map in sources.iter_mut() {
             if map.rows_per_output.len() == 1
                 && map.rows_per_output[0].1 as usize == map.dest_row.len()
             {
@@ -154,13 +174,22 @@ impl RowMapping {
         self.output_rows[output]
     }
 
+    /// Output ordinal and row within it of a source row, or `(u32::MAX, u32::MAX)` if no output
+    /// keeps the row. No output has ordinal `u32::MAX`, so a removed row matches no output.
     #[inline]
     pub fn destination(&self, source: usize, row: u32) -> (u32, u32) {
         let map = &self.sources[source];
         (map.dest_ord[row as usize], map.dest_row[row as usize])
     }
 
-    /// The sole output receiving every row of `source`, if `source` is not split across outputs.
+    /// Rows of `source` that some output keeps.
+    #[inline]
+    pub fn kept_rows(&self, source: usize) -> u32 {
+        self.sources[source].kept_rows
+    }
+
+    /// The output receiving all original rows of `source`, or `None` if any were
+    /// removed, the rows were split across outputs, or the source was empty.
     #[inline]
     pub fn single_output(&self, source: usize) -> Option<usize> {
         self.sources[source].single_output.map(|o| o as usize)
@@ -232,6 +261,26 @@ mod tests {
         let fully = RowMapping::build(&[2], vec![vec![rows(0, 0..2)]]).unwrap();
         assert!(fully.fully_in(0, 0));
         assert_eq!(fully.single_output(0), Some(0));
+    }
+
+    #[test]
+    fn test_mapping_leaves_out_removed_rows() {
+        // Source 0 loses rows 1 and 4; source 1 loses every row.
+        let lineage = || vec![vec![rows(0, 0..1), rows(0, 2..4)]];
+        let mapping = RowMapping::build_with_removed(&[5, 2], lineage(), 4).unwrap();
+        assert_eq!(mapping.output_rows(0), 3);
+        assert_eq!(mapping.destination(0, 0), (0, 0));
+        assert_eq!(mapping.destination(0, 3), (0, 2));
+        assert_eq!(mapping.destination(0, 1), (u32::MAX, u32::MAX));
+        assert_eq!(mapping.destination(1, 0), (u32::MAX, u32::MAX));
+        assert_eq!((mapping.kept_rows(0), mapping.kept_rows(1)), (3, 0));
+        assert_eq!((mapping.rows_in(0, 0), mapping.rows_in(1, 0)), (3, 0));
+        // Neither source lands whole in the output.
+        assert_eq!(mapping.single_output(0), None);
+        assert!(!mapping.fully_in(0, 0) && !mapping.fully_in(1, 0));
+        for removed in [0, 3, 5] {
+            assert!(RowMapping::build_with_removed(&[5, 2], lineage(), removed).is_err());
+        }
     }
 
     #[test]

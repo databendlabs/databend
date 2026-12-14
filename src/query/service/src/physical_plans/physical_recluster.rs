@@ -36,6 +36,7 @@ use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
@@ -70,6 +71,7 @@ use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -99,6 +101,9 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The TTL predicate of the tasks marked `ttl_filter`.
+    #[serde(default)]
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -122,6 +127,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            ttl: self.ttl.clone(),
         })
     }
 
@@ -314,6 +320,21 @@ impl Recluster {
                 .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
+        // Expired rows are removed before any layout, which sizes its output by the rows
+        // it receives.
+        let ttl_filter = self
+            .ttl
+            .as_ref()
+            .filter(|_| task.ttl_filter)
+            .map(|ttl| {
+                TransformTtlFilter::try_create(builder.ctx.get_function_context()?, ttl, &schema)
+            })
+            .transpose()?;
+        let add_ttl_filter = |pipeline: &mut Pipeline| {
+            if let Some(filter) = &ttl_filter {
+                pipeline.add_transformer(|| filter.clone());
+            }
+        };
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
             builder.ctx.clone(),
             task.level + 1,
@@ -452,6 +473,7 @@ impl Recluster {
                     "MergeBlocks requires linear cluster keys",
                 ));
             }
+            // The merge removes the expired rows as it reads its inputs.
             HorizontalReclusterSource::build_pipeline(
                 builder.ctx.clone(),
                 &mut builder.main_pipeline,
@@ -460,6 +482,7 @@ impl Recluster {
                 &cluster_stats_gen,
                 index_merge.is_some(),
                 max_threads,
+                ttl_filter.clone(),
             )?;
         } else {
             builder.ctx.set_partitions(plan.parts.clone())?;
@@ -487,6 +510,7 @@ impl Recluster {
                     .main_pipeline
                     .add_transformer(|| TransformAddStreamColumns::new(stream_ctx.clone()));
             }
+            add_ttl_filter(&mut builder.main_pipeline);
 
             if blockwise_sort {
                 // Compact across read streams before sorting each output block.
@@ -609,6 +633,7 @@ impl Recluster {
         }
         let virtual_column_layout = task.virtual_column_layout.clone();
         let query_ctx = builder.ctx.clone();
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         // All layouts share the ordinary block statistics and serialization path after
         // they have formed output blocks and removed layout-only temporary columns.
         builder.main_pipeline.add_transform(
@@ -634,7 +659,8 @@ impl Recluster {
                         self.table_meta_timestamps,
                     )?,
                 };
-                proc.into_processor()
+                proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                    .into_processor()
             },
         )?;
         if let Some(index_merge) = index_merge {
@@ -664,6 +690,7 @@ impl Recluster {
         let exchange = HilbertRangeExchange::create(
             dimension_offsets,
             task.total_rows,
+            rows_per_block,
             worker_count,
             num_collectors,
         );
@@ -869,6 +896,7 @@ fn recluster_sorted_outputs(
 #[cfg(test)]
 mod tests {
     use databend_common_catalog::plan::ReclusterInfoSideCar;
+    use databend_common_expression::Scalar;
     use databend_common_expression::ScalarRef;
     use databend_common_sql::executor::physical_plans::FragmentKind;
     use databend_common_storage::ColumnNodes;
@@ -992,7 +1020,8 @@ mod tests {
             let column_nodes = ColumnNodes::new_from_schema(&schema.as_ref().into(), Some(&schema));
             let tasks = blocks
                 .chunks(blocks_per_task)
-                .map(|blocks| {
+                .enumerate()
+                .map(|(idx, blocks)| {
                     let metas = blocks
                         .iter()
                         .map(|block| (None, block.clone()))
@@ -1010,18 +1039,25 @@ mod tests {
                         kind: ReclusterTaskKind::MergeBlocks,
                         overlap_depth: blocks.len(),
                         virtual_column_layout: None,
+                        ttl_filter: idx % 2 == 0,
                         inverted_index_sources: vec![],
                     }
                 })
                 .collect::<Vec<_>>();
             let task_count = tasks.len();
             let table_meta_timestamps = TestFixture::default_table_meta_timestamps();
+            let ttl = RemoteExpr::Constant {
+                span: None,
+                scalar: Scalar::Boolean(false),
+                data_type: DataType::Boolean,
+            };
             let source = Recluster {
                 meta: PhysicalPlanMeta::new("Recluster"),
                 tasks,
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                ttl: Some(ttl),
             };
 
             // Placement already checked the coordinator's input bound. A smaller
@@ -1110,7 +1146,9 @@ mod tests {
             assert_eq!(executor, local_id);
             assert_eq!(worker.tasks.len(), task_count);
             assert_eq!(worker.task_batches, Some(vec![(0..task_count).collect()]));
+            assert_eq!(worker.ttl, source.ttl);
             for (task, original) in worker.tasks.iter().zip(source.tasks.iter().rev()) {
+                assert_eq!(task.ttl_filter, original.ttl_filter);
                 assert_eq!(
                     FuseBlockPartInfo::from_part(&task.parts.partitions[0])?.location,
                     FuseBlockPartInfo::from_part(&original.parts.partitions[0])?.location,

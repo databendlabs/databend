@@ -44,6 +44,7 @@ use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_sql::TtlBinding;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::TruncateMode;
 use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
@@ -80,7 +81,9 @@ use crate::statistics::stamp_table_statistics_with_snapshot_predecessor;
 enum State {
     None,
     FillDefault,
-    RefreshTable,
+    RefreshTable {
+        deleted_rows: u64,
+    },
     GenerateSnapshot {
         previous: Option<Arc<TableSnapshot>>,
         table_stats_gen: TableStatsGenerator,
@@ -136,7 +139,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     // Recluster may rewrite disjoint segment sets concurrently. Serialize only the final
     // refresh, sequence validation, and metadata CAS.
     acquire_commit_lock: bool,
-    expected_ttl: Option<String>,
+    expected_ttl: Option<TtlBinding>,
 }
 
 #[derive(Debug)]
@@ -200,7 +203,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             vacuum_handler,
             pending_noop_commit: false,
             acquire_commit_lock,
-            expected_ttl,
+            expected_ttl: expected_ttl.map(|ttl| TtlBinding::new(table.get_table_info(), ttl)),
         })))
     }
 
@@ -239,6 +242,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
             return false;
         }
 
+        // Only writes that can change or remove existing rows trigger auto analyze. COMPACT and
+        // RECLUSTER do not, even when they delete TTL-expired rows: their commits keep the old
+        // statistics, so those rows count toward the drift the next such write checks.
         snapshot_gen
             .as_any()
             .downcast_ref::<MutationGenerator>()
@@ -488,7 +494,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
         if matches!(
             &self.state,
-            State::FillDefault | State::TryCommit { .. } | State::RefreshTable
+            State::FillDefault | State::TryCommit { .. } | State::RefreshTable { .. }
         ) {
             return Ok(Event::Async);
         }
@@ -783,8 +789,34 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // Do not hold the commit gate during vacuum, retry backoff, or snapshot rebase.
                 drop(commit_guard);
 
+                let (_, deleted_rows) = logical_delta;
                 match commit_result {
                     Ok(_) => {
+                        // The deletion is committed even if post-commit cleanup fails.
+                        if let Some(ttl) = &self.expected_ttl
+                            && deleted_rows > 0
+                        {
+                            let kind = self
+                                .snapshot_gen
+                                .as_any()
+                                .downcast_ref::<MutationGenerator>()
+                                .map(|generator| generator.mutation_kind);
+                            let operation = match kind {
+                                Some(MutationKind::Compact) => "compact",
+                                Some(MutationKind::Recluster) => "recluster",
+                                // MATERIALIZE TTL runs as a DELETE.
+                                _ => "materialize_ttl",
+                            };
+                            metrics_inc_ttl_deleted_rows(operation, deleted_rows);
+                            info!(
+                                event = "mutation.ttl_deleted",
+                                operation,
+                                table_id = table_info.ident.table_id,
+                                deleted_rows,
+                                ttl = ttl.definition.as_str();
+                                "Mutation deleted rows expired by TTL"
+                            );
+                        }
                         self.ctx.txn_mgr().lock().add_table_delta(
                             table_info.ident.table_id,
                             logical_delta,
@@ -882,7 +914,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                                 );
                                 tokio::time::sleep(d).await;
                                 self.retries += 1;
-                                self.state = State::RefreshTable;
+                                self.state = State::RefreshTable { deleted_rows };
                             }
                             None => {
                                 // Commit not fulfilled. try to abort the operations.
@@ -919,14 +951,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     }
                 };
             }
-            State::RefreshTable => {
+            State::RefreshTable { deleted_rows } => {
                 self.table = self.table.refresh(self.ctx.as_ref()).await?;
-                if let Some(expected) = &self.expected_ttl {
-                    if self.table.get_table_info().meta.ttl.as_deref() != Some(expected.as_str()) {
-                        return Err(ErrorCode::SemanticError(
-                            "TTL definition changed; retry MATERIALIZE TTL",
-                        ));
-                    }
+                if let Some(expected) = &self.expected_ttl
+                    && deleted_rows > 0
+                {
+                    expected.validate(self.table.get_table_info())?;
                 }
                 self.snapshot_gen
                     .validate_commit(self.table.get_table_info())?;

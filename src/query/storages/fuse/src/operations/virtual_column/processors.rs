@@ -330,6 +330,7 @@ impl AsyncTransform for WriteVirtualColumnTransform {
 
         let entry = MutationLogEntry::ReplacedBlock {
             index: built.index,
+            ttl_filtered: false,
             block_meta: Arc::new(ExtendedBlockMeta {
                 block_meta: Arc::unwrap_or_clone(built.block_meta),
                 draft_virtual_block_meta: Some(draft_virtual_block_meta),

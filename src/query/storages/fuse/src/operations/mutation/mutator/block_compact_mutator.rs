@@ -48,6 +48,7 @@ use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::read::read_segment_stats;
 use crate::operations::CompactOptions;
+use crate::operations::TtlDrop;
 use crate::operations::acquire_task_permit;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
@@ -55,6 +56,7 @@ use crate::operations::mutation::CompactBlockPartInfo;
 use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
+use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::partition_values;
@@ -77,6 +79,7 @@ pub struct BlockCompactMutator {
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
+    pub ttl: Option<Arc<TtlDrop>>,
 }
 
 impl BlockCompactMutator {
@@ -98,6 +101,7 @@ impl BlockCompactMutator {
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
             file_owner,
+            ttl: None,
         }
     }
 
@@ -133,6 +137,7 @@ impl BlockCompactMutator {
         let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
         let segments_io =
             SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
+        let column_defaults = Arc::new(ColumnDefaults::new(self.ctx.clone(), schema));
         let mut checker = SegmentCompactChecker::new(self.thresholds);
         checker.cluster_key_id = self
             .cluster_key_info
@@ -177,9 +182,25 @@ impl BlockCompactMutator {
             // Check the segment to be compacted.
             // Size of compacted segment should be in range R == [threshold, 2 * threshold]
             for (segment_idx, compact_segment) in segment_infos.into_iter() {
-                let segments_vec = checker.add(segment_idx, compact_segment);
-                for segments in segments_vec {
-                    checker.generate_part(segments, &mut lazy_parts);
+                if let Some(ttl) = &self.ttl
+                    && ttl.segment_expiry_candidate(&compact_segment.summary)
+                    && let Some(summary) =
+                        ttl.verify_expired_segment(&compact_segment, &column_defaults)?
+                {
+                    checker.add_dropped(&summary);
+                    lazy_parts.push(CompactLazyPartInfo {
+                        segment_indices: vec![segment_idx],
+                        compact_segments: vec![],
+                        deleted_segment: Some(DeletedSegmentInfo {
+                            index: segment_idx,
+                            summary,
+                        }),
+                    });
+                } else {
+                    let segments_vec = checker.add(segment_idx, compact_segment);
+                    for segments in segments_vec {
+                        checker.generate_part(segments, &mut lazy_parts);
+                    }
                 }
 
                 if stop_after_next {
@@ -191,7 +212,7 @@ impl BlockCompactMutator {
                     CompactLimitState::Continue => {}
                     CompactLimitState::ReachedBlockLimit => {
                         // When the block limit is reached, we allow one more iteration
-                        // to include the next segment in compaction.
+                        // to include the next segment, compacted or dropped.
                         // This "+1" behavior ensures that previously un-compacted segments
                         // near the boundary are not skipped due to strict block counting.
                         stop_after_next = true;
@@ -225,7 +246,7 @@ impl BlockCompactMutator {
         // Status.
         let elapsed_time = start.elapsed();
         self.ctx.set_status_info(&format!(
-            "[BLOCK-COMPACT] Built lazy compact parts: {}, segments to compact: {}, elapsed: {:?}",
+            "[BLOCK-COMPACT] Built lazy compact parts: {}, segments to compact or drop: {}, elapsed: {:?}",
             lazy_parts.len(),
             checker.compacted_segment_cnt,
             elapsed_time
@@ -246,7 +267,8 @@ impl BlockCompactMutator {
                         self.thresholds,
                         self.virtual_column_layout_policy,
                         lazy_parts,
-                        Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
+                        column_defaults,
+                        self.ttl.clone(),
                     )
                     .await?,
                 )
@@ -255,9 +277,7 @@ impl BlockCompactMutator {
                     PartitionsShuffleKind::Mod,
                     lazy_parts
                         .into_iter()
-                        .map(|part| {
-                            CompactLazyPartInfo::create(part.segment_indices, part.compact_segments)
-                        })
+                        .map(|part| -> PartInfoPtr { Arc::new(Box::new(part)) })
                         .collect(),
                 )
             };
@@ -276,14 +296,26 @@ impl BlockCompactMutator {
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         lazy_parts: Vec<CompactLazyPartInfo>,
         column_defaults: Arc<ColumnDefaults>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Vec<PartInfoPtr>> {
         let start = Instant::now();
+
+        let mut deleted_segments: Vec<PartInfoPtr> = Vec::new();
+        let mut groups = Vec::with_capacity(lazy_parts.len());
+        for part in lazy_parts {
+            match part.deleted_segment {
+                Some(segment) => deleted_segments.push(Arc::new(Box::new(
+                    CompactBlockPartInfo::DeletedSegment(segment),
+                ))),
+                None => groups.push((part.segment_indices, part.compact_segments)),
+            }
+        }
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_concurrency = std::cmp::max(max_threads * 2, 10);
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
         let cache_policy = ctx.cache_policy();
-        let total_segments: usize = lazy_parts.iter().map(|p| p.compact_segments.len()).sum();
+        let total_segments: usize = groups.iter().map(|(_, segments)| segments.len()).sum();
         let decode_runtime = (total_segments > 1)
             .then(|| {
                 Runtime::with_worker_threads(
@@ -294,11 +326,11 @@ impl BlockCompactMutator {
             })
             .transpose()?;
 
-        let total_parts = lazy_parts.len();
+        let total_parts = groups.len();
         let mut remain = total_parts % max_threads;
         let batch_size = total_parts / max_threads;
         let mut works = Vec::with_capacity(max_threads);
-        let mut lazy_parts = lazy_parts.into_iter();
+        let mut lazy_parts = groups.into_iter();
         let mut remaining_parts = total_parts;
         while remaining_parts > 0 {
             let gap_size = std::cmp::min(1, remain);
@@ -312,13 +344,14 @@ impl BlockCompactMutator {
 
             let cluster_key_info = cluster_key_info.clone();
             let column_defaults = column_defaults.clone();
+            let ttl = ttl.clone();
             let batch = lazy_parts
                 .by_ref()
                 .take(current_batch_size)
                 .collect::<Vec<_>>();
             works.push(async move {
                 let mut res = vec![];
-                for lazy_part in batch {
+                for (segment_indices, compact_segments) in batch {
                     let mut builder = CompactTaskBuilder::new(
                         dal.clone(),
                         cache_policy,
@@ -328,11 +361,12 @@ impl BlockCompactMutator {
                         thresholds,
                         virtual_column_layout_policy,
                         column_defaults.clone(),
+                        ttl.clone(),
                     );
                     let parts = builder
                         .build_tasks(
-                            lazy_part.segment_indices,
-                            lazy_part.compact_segments,
+                            segment_indices,
+                            compact_segments,
                             semaphore.clone(),
                             decode_runtime.clone(),
                         )
@@ -349,7 +383,8 @@ impl BlockCompactMutator {
                 e
             ))),
             Ok(res) => {
-                let parts = res.into_iter().flatten().collect::<Vec<_>>();
+                let mut parts = res.into_iter().flatten().collect::<Vec<_>>();
+                parts.extend(deleted_segments);
                 // Status.
                 {
                     let elapsed_time = start.elapsed();
@@ -387,7 +422,7 @@ pub struct SegmentCompactChecker {
     total_block_count: u64,
 
     compacted_segment_cnt: usize,
-    compacted_imperfect_block_cnt: u64,
+    selected_block_cost: u64,
 }
 
 impl SegmentCompactChecker {
@@ -400,7 +435,7 @@ impl SegmentCompactChecker {
             partition_key_count: 0,
             partition_key_id: None,
             compacted_segment_cnt: 0,
-            compacted_imperfect_block_cnt: 0,
+            selected_block_cost: 0,
         }
     }
 
@@ -419,21 +454,11 @@ impl SegmentCompactChecker {
                 .check_perfect_block(avg_rows, avg_uncompressed, avg_compressed)
     }
 
-    fn check_for_compact(&mut self, segments: &[(SegmentIndex, Arc<CompactSegmentInfo>)]) -> bool {
-        if segments.is_empty() {
-            return false;
-        }
-
-        if segments.len() == 1 && self.check_not_need_compact(&segments[0].1.summary) {
-            return false;
-        }
-
-        self.compacted_segment_cnt += segments.len();
-        self.compacted_imperfect_block_cnt += segments
+    fn imperfect_blocks(segments: &[(SegmentIndex, Arc<CompactSegmentInfo>)]) -> u64 {
+        segments
             .iter()
             .map(|(_, info)| info.summary.block_count - info.summary.perfect_block_count)
-            .sum::<u64>();
-        true
+            .sum()
     }
 
     pub fn add(
@@ -484,13 +509,25 @@ impl SegmentCompactChecker {
         segments: Vec<(SegmentIndex, Arc<CompactSegmentInfo>)>,
         parts: &mut Vec<CompactLazyPartInfo>,
     ) {
-        if !segments.is_empty() && self.check_for_compact(&segments) {
-            let (segment_indices, compact_segments) = segments.into_iter().unzip();
-            parts.push(CompactLazyPartInfo {
-                segment_indices,
-                compact_segments,
-            });
+        if segments.is_empty()
+            || (segments.len() == 1 && self.check_not_need_compact(&segments[0].1.summary))
+        {
+            return;
         }
+        self.compacted_segment_cnt += segments.len();
+        self.selected_block_cost += Self::imperfect_blocks(&segments);
+        let (segment_indices, compact_segments) = segments.into_iter().unzip();
+        parts.push(CompactLazyPartInfo {
+            segment_indices,
+            compact_segments,
+            deleted_segment: None,
+        });
+    }
+
+    fn add_dropped(&mut self, summary: &Statistics) {
+        self.compacted_segment_cnt += 1;
+        // A run of expired perfect segments must not bypass the block limit.
+        self.selected_block_cost += (summary.block_count - summary.perfect_block_count).max(1);
     }
 
     pub fn finalize(&mut self, parts: &mut Vec<CompactLazyPartInfo>) {
@@ -509,16 +546,8 @@ impl SegmentCompactChecker {
             return CompactLimitState::ReachedSegmentLimit;
         }
 
-        // Count the total number of imperfect blocks (those that still need compaction).
-        let compacted_imperfect_block_cnt =
-            self.segments
-                .iter()
-                .fold(self.compacted_imperfect_block_cnt, |mut acc, (_, info)| {
-                    acc += info.summary.block_count - info.summary.perfect_block_count;
-                    acc
-                });
-        // If the imperfect block count exceeds the limit, signal "take one more".
-        if compacted_imperfect_block_cnt >= num_block_limit as u64 {
+        let cost = self.selected_block_cost + Self::imperfect_blocks(&self.segments);
+        if cost >= num_block_limit as u64 {
             CompactLimitState::ReachedBlockLimit
         } else {
             CompactLimitState::Continue
@@ -542,6 +571,7 @@ struct CompactTaskBuilder {
     total_compressed: usize,
     virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     column_defaults: Arc<ColumnDefaults>,
+    ttl: Option<Arc<TtlDrop>>,
 }
 
 enum TailMergeSource {
@@ -561,6 +591,7 @@ impl CompactTaskBuilder {
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         column_defaults: Arc<ColumnDefaults>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Self {
         Self {
             dal,
@@ -576,6 +607,7 @@ impl CompactTaskBuilder {
             total_compressed: 0,
             virtual_schemas: Vec::new(),
             column_defaults,
+            ttl,
         }
     }
 
@@ -786,6 +818,16 @@ impl CompactTaskBuilder {
                 }
             }));
         }
+        let mut deleted_rows = 0;
+        if let Some(ttl) = &self.ttl {
+            blocks.retain(|block| {
+                let expired = ttl.block_expired(&block.block_meta);
+                if expired {
+                    deleted_rows += block.block_meta.row_count;
+                }
+                !expired
+            });
+        }
 
         if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
             let default_cluster_key = cluster_key_info.cluster_key_id();
@@ -879,7 +921,7 @@ impl CompactTaskBuilder {
             }
         }
 
-        if tasks.is_empty() {
+        if tasks.is_empty() && deleted_rows == 0 {
             let target_segments =
                 (unchanged_blocks.len() / self.thresholds.block_per_segment).max(1);
             if segment_indices.len() <= target_segments {
@@ -915,6 +957,7 @@ impl CompactTaskBuilder {
                 std::mem::take(&mut self.virtual_schemas),
                 removed_segment_indexes,
                 removed_segment_summary,
+                deleted_rows,
             ),
         ))));
         Ok(partitions)
