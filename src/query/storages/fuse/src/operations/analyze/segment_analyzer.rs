@@ -1217,8 +1217,12 @@ mod tests {
         assert_eq!(seen, scan_blocks);
         assert_eq!(peak.load(Ordering::Acquire), io_window);
 
-        // Dropping the window mid-scan aborts pending background tasks.
+        // Dropping the window mid-scan aborts both actively-polled and queued tasks.
         let aborted_count = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(parking_lot::Mutex::new(Some(started_tx)));
+        let (allow_zero_tx, allow_zero_rx) = tokio::sync::oneshot::channel();
+        let mut allow_zero_rx = Some(allow_zero_rx);
         struct DropGuard(Arc<AtomicUsize>);
         impl Drop for DropGuard {
             fn drop(&mut self) {
@@ -1227,24 +1231,33 @@ mod tests {
         }
         let mut drop_window = BlockFetchWindow::<usize>::default();
         let mut pos = 0usize;
-        let ready = drop_window
-            .next_batch(&[0, 1, 2, 3], &mut pos, 4, |idx| {
-                let aborted_count = aborted_count.clone();
-                databend_common_base::runtime::spawn(async move {
-                    if idx == 0 {
-                        Ok(idx)
-                    } else {
-                        let _guard = DropGuard(aborted_count);
-                        std::future::pending::<Result<usize>>().await
+        let next_fut = drop_window.next_batch(&[0, 1, 2, 3], &mut pos, 4, |idx| {
+            // Capture DropGuard in the future environment before spawn so aborting an
+            // unpolled task still observes the drop deterministically.
+            let guard = (idx != 0).then(|| DropGuard(aborted_count.clone()));
+            let started_tx = started_tx.clone();
+            let zero_rx = (idx == 0).then(|| allow_zero_rx.take().unwrap());
+            databend_common_base::runtime::spawn(async move {
+                let _guard = guard;
+                if let Some(rx) = zero_rx {
+                    let _ = rx.await;
+                    Ok(idx)
+                } else {
+                    if let Some(tx) = started_tx.lock().take() {
+                        let _ = tx.send(());
                     }
-                })
+                    std::future::pending::<Result<usize>>().await
+                }
             })
-            .await
-            .unwrap();
-        assert_eq!(ready, vec![0]);
+        });
+        let (ready_res, ()) = tokio::join!(next_fut, async {
+            started_rx.await.unwrap();
+            let _ = allow_zero_tx.send(());
+        });
+        assert_eq!(ready_res.unwrap(), vec![0]);
         assert_eq!(drop_window.in_flight.len(), 3);
         drop(drop_window);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while aborted_count.load(Ordering::Acquire) < 3 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

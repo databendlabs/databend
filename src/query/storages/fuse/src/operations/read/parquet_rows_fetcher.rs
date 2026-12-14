@@ -55,6 +55,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use super::fuse_rows_fetcher::RowFetchSemaphores;
 use super::fuse_rows_fetcher::RowsFetchMetadata;
 use super::fuse_rows_fetcher::RowsFetcher;
 use crate::BlockReadResult;
@@ -130,10 +131,8 @@ pub(super) struct ParquetRowsFetcher {
     settings: ReadSettings,
     reader: Arc<BlockReader>,
     max_io_requests: usize,
-    // Query-wide cap on total in-flight raw + decoding blocks across all lanes.
-    in_flight_semaphore: Arc<Semaphore>,
-    // Query-wide cap on concurrent S3 reads; permits are dropped before CPU decode.
-    io_semaphore: Arc<Semaphore>,
+    // Query-wide IO/in-flight semaphores and lazy synchronous decode pool.
+    semaphores: RowFetchSemaphores,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
     // Operator-shared, byte-bounded cache of projected per-segment block metadata.
@@ -191,7 +190,7 @@ impl RowsFetcher for ParquetRowsFetcher {
             &self.fetched_segments,
             &self.segment_cache,
             &self.segment_reader,
-            &self.io_semaphore,
+            &self.semaphores.io,
             |seg| self.resolve_segment_location(seg),
             |err| owner.missing_file_error("Segment file", err),
         )
@@ -253,13 +252,14 @@ impl RowsFetcher for ParquetRowsFetcher {
         // hold permits while blocking for additional permits (deadlock-free across lanes).
         while state.in_flight.0.len() < self.max_io_requests && !state.pending.is_empty() {
             let in_flight_permit = if state.in_flight.0.is_empty() && state.ready.is_empty() {
-                self.in_flight_semaphore
+                self.semaphores
+                    .in_flight
                     .clone()
                     .acquire_owned()
                     .await
                     .expect("row-fetch in-flight semaphore never closed")
             } else {
-                match self.in_flight_semaphore.clone().try_acquire_owned() {
+                match self.semaphores.in_flight.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => break,
                 }
@@ -267,7 +267,7 @@ impl RowsFetcher for ParquetRowsFetcher {
             let (final_index, metadata, take_indices) = state.pending.pop_front().unwrap();
             let settings = self.settings;
             let reader = self.reader.clone();
-            let io_semaphore = self.io_semaphore.clone();
+            let io_semaphore = self.semaphores.io.clone();
             state.in_flight.0.push(spawn(async move {
                 let io_permit = io_semaphore
                     .acquire_owned()
@@ -287,10 +287,14 @@ impl RowsFetcher for ParquetRowsFetcher {
             }));
         }
 
-        // Wait for the first completed S3 read, then opportunistically drain any
-        // already-completed reads so `Event::Sync` decodes them while remaining S3 reads fly.
+        // Wait for the first completed S3 read, yield once so already-ready cached reads
+        // coalesce into the same batch without waiting on slow network sockets, then drain
+        // all completed reads so `Event::Sync` decodes them concurrently.
         if let Some(result) = state.in_flight.0.next().await {
             state.ready.push(result.expect("row-fetch task panicked")?);
+            if !state.in_flight.0.is_empty() {
+                tokio::task::yield_now().await;
+            }
             while let Some(Some(more)) = state.in_flight.0.next().now_or_never() {
                 state.ready.push(more.expect("row-fetch task panicked")?);
             }
@@ -299,11 +303,27 @@ impl RowsFetcher for ParquetRowsFetcher {
     }
 
     fn decode_ready_or_finish(&self, state: &mut Self::FetchState) -> Result<Option<DataBlock>> {
-        for raw in state.ready.drain(..) {
-            let block = Self::build_block(&self.reader, &raw.metadata, raw.chunk)?;
-            check_take_indices(&block, &raw.take_indices, &raw.metadata.location)?;
-            let taken = block.take(raw.take_indices.as_slice())?;
-            state.final_blocks[raw.final_index as usize] = Some(taken);
+        let ready = std::mem::take(&mut state.ready);
+        if !ready.is_empty() {
+            let reader = &self.reader;
+            let decoded = self.semaphores.decode_parallel(ready, |raw| {
+                let RawBlockTaskResult {
+                    final_index,
+                    metadata,
+                    take_indices,
+                    chunk,
+                    _in_flight_permit,
+                } = raw;
+                let block = Self::build_block(reader, &metadata, chunk)?;
+                check_take_indices(&block, &take_indices, &metadata.location)?;
+                let taken = block.take(take_indices.as_slice())?;
+                drop(block);
+                drop(_in_flight_permit);
+                Ok((final_index, taken))
+            })?;
+            for (final_index, taken) in decoded {
+                state.final_blocks[final_index as usize] = Some(taken);
+            }
         }
 
         if !state.pending.is_empty() || !state.in_flight.0.is_empty() {
@@ -343,8 +363,7 @@ impl ParquetRowsFetcher {
         reader: Arc<BlockReader>,
         settings: ReadSettings,
         max_io_requests: usize,
-        in_flight_semaphore: Arc<Semaphore>,
-        io_semaphore: Arc<Semaphore>,
+        semaphores: RowFetchSemaphores,
         fetched_segments: Arc<RowFetchSegmentCache>,
     ) -> Self {
         let schema = table.schema();
@@ -361,8 +380,7 @@ impl ParquetRowsFetcher {
             reader,
             settings,
             max_io_requests: max_io_requests.max(1),
-            in_flight_semaphore,
-            io_semaphore,
+            semaphores,
             segment_cache,
             fetched_segments,
         }

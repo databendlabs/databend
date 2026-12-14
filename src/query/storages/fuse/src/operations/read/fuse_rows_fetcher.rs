@@ -18,7 +18,11 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
+use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::catch_unwind;
+use databend_common_base::runtime::take_alloc_error_panic;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::split_prefix;
@@ -44,6 +48,7 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
+use rayon::prelude::*;
 use tokio::sync::Semaphore;
 
 use super::parquet_rows_fetcher::ParquetRowsFetcher;
@@ -60,6 +65,8 @@ type RowFetcher = Box<dyn Fn(Arc<InputPort>, Arc<OutputPort>) -> Result<Processo
 pub struct RowFetchSemaphores {
     pub in_flight: Arc<Semaphore>,
     pub io: Arc<Semaphore>,
+    decode_threads: usize,
+    decode_pool: Arc<OnceLock<rayon::ThreadPool>>,
 }
 
 impl RowFetchSemaphores {
@@ -69,7 +76,82 @@ impl RowFetchSemaphores {
         Self {
             in_flight: Arc::new(Semaphore::new(io + decode)),
             io: Arc::new(Semaphore::new(io)),
+            decode_threads: decode,
+            decode_pool: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn get_or_init_decode_pool(&self) -> Result<&rayon::ThreadPool> {
+        if let Some(pool) = self.decode_pool.get() {
+            return Ok(pool);
+        }
+        let threads = self.decode_threads;
+        #[cfg(debug_assertions)]
+        let unit_test_thread_name = matches!(std::env::var("UNIT_TEST").as_deref(), Ok("TRUE"))
+            .then(|| std::thread::current().name().map(str::to_owned))
+            .flatten();
+        let mut builder = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .start_handler(|_| ThreadTracker::init())
+            .thread_name(move |idx| {
+                #[cfg(debug_assertions)]
+                if let Some(ref name) = unit_test_thread_name {
+                    return name.clone();
+                }
+                format!("row-fetch-decode-{idx}")
+            });
+        if cfg!(debug_assertions) {
+            builder = builder.stack_size(5 * 1024 * 1024);
+        }
+        let pool = builder.build().map_err(|err| {
+            ErrorCode::Internal(format!("failed to build row-fetch decode pool: {err}"))
+        })?;
+        Ok(self.decode_pool.get_or_init(|| pool))
+    }
+
+    /// Fans out synchronous block decodes across up to `max_threads` query-scoped workers
+    /// when multiple blocks are ready, preserving the caller's `ThreadTracker` context.
+    pub(super) fn decode_parallel<T, R, F>(&self, items: Vec<T>, op: F) -> Result<Vec<R>>
+    where
+        T: Send,
+        R: Send,
+        F: Fn(T) -> Result<R> + Sync + Send,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 || self.decode_threads <= 1 {
+            return items.into_iter().map(op).collect();
+        }
+        let pool = self.get_or_init_decode_pool()?;
+        let payload = Arc::new(ThreadTracker::new_tracking_payload());
+        pool.install(|| {
+            items
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|item| {
+                    let guard = ThreadTracker::tracking_inner(payload.clone());
+                    if ThreadTracker::is_interrupted() {
+                        drop(guard);
+                        ThreadTracker::flush_worker_memory();
+                        return Err(ErrorCode::AbortedQuery(
+                            "Aborted query, because the processor is interrupted",
+                        ));
+                    }
+                    let res = catch_unwind(|| op(item)).flatten();
+                    let flush_res = guard.flush();
+                    ThreadTracker::replace_error_message(None);
+                    take_alloc_error_panic();
+                    drop(guard);
+                    ThreadTracker::flush_worker_memory();
+                    let out = res?;
+                    if let Err(out_of_limit) = flush_res {
+                        return Err(ErrorCode::MemoryExceedsLimit(format!("{out_of_limit:?}")));
+                    }
+                    Ok(out)
+                })
+                .collect()
+        })
     }
 }
 
@@ -126,8 +208,7 @@ pub fn row_fetch_processor(
                         block_reader.clone(),
                         read_settings,
                         max_io_requests,
-                        semaphores.in_flight.clone(),
-                        semaphores.io.clone(),
+                        semaphores.clone(),
                         fetched_segments.clone(),
                     ),
                     need_wrap_nullable,
@@ -1161,6 +1242,96 @@ mod tests {
         assert_eq!(h.counters.meta_fetches.load(Ordering::SeqCst), 5);
         assert_eq!(h.counters.meta_decodes.load(Ordering::SeqCst), 5);
         assert_eq!(h.proc().discovery_rows_examined, 40);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_parallel_fans_out_within_thread_bound_and_preserves_order() -> Result<()> {
+        let sem = RowFetchSemaphores::new(16, 4);
+
+        // Single-item batches run inline without initializing the query decode pool.
+        let single = sem.decode_parallel(vec![42_u64], |v| Ok(v * 2))?;
+        assert_eq!(single, vec![84]);
+        assert!(sem.decode_pool.get().is_none());
+
+        // Shuffled multi-block batch fans out across 4 workers concurrently and reassembles
+        // by final_index in exact output row order.
+        let rendezvous = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let shuffled: Vec<(u32, u64)> = vec![
+            (7, 700),
+            (0, 0),
+            (11, 1100),
+            (3, 300),
+            (9, 900),
+            (1, 100),
+            (5, 500),
+            (10, 1000),
+            (2, 200),
+            (8, 800),
+            (4, 400),
+            (6, 600),
+        ];
+
+        let decoded = sem.decode_parallel(shuffled, |(final_index, val)| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            if entered.fetch_add(1, Ordering::SeqCst) < 4 {
+                let (lock, cv) = &*rendezvous;
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                if *arrived >= 4 {
+                    cv.notify_all();
+                } else {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while *arrived < 4 {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            return Err(ErrorCode::Internal(
+                                "row-fetch decode_parallel did not reach 4 concurrent workers",
+                            ));
+                        }
+                        let (g, _) = cv.wait_timeout(arrived, rem).unwrap();
+                        arrived = g;
+                    }
+                }
+            }
+            let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![val])]);
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok((final_index, block))
+        })?;
+        assert!(sem.decode_pool.get().is_some());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+
+        let mut final_blocks: Vec<Option<DataBlock>> = vec![None; 12];
+        for (final_index, block) in decoded {
+            final_blocks[final_index as usize] = Some(block);
+        }
+        let final_blocks: Vec<DataBlock> = final_blocks.into_iter().map(Option::unwrap).collect();
+        let final_indices: Vec<(u32, u32)> = (0..12_u32).map(|i| (i, 0)).collect();
+        let assembled = DataBlock::take_blocks(&final_blocks, &final_indices);
+        let Column::Number(NumberColumn::UInt64(vals)) = assembled.get_by_offset(0).to_column()
+        else {
+            panic!("expected UInt64 column");
+        };
+        let expected: Vec<u64> = (0..12_u64).map(|i| i * 100).collect();
+        assert_eq!(vals.as_slice(), expected.as_slice());
+
+        // Worker errors propagate cleanly.
+        let err = sem
+            .decode_parallel(vec![0_u32, 1, 2, 3], |idx| {
+                if idx == 2 {
+                    Err(ErrorCode::Internal("decode boom"))
+                } else {
+                    Ok(idx)
+                }
+            })
+            .unwrap_err();
+        assert!(err.message().contains("decode boom"));
         Ok(())
     }
 }
