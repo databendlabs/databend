@@ -166,7 +166,11 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
         self.writer.add_block(&self.source_schema, block)
     }
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let start = Instant::now();
         let sizes = self.writer.finalize()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;

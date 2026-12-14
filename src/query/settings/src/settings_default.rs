@@ -1732,6 +1732,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("copy_dedup_full_path_by_default", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "The default value if table option `copy_dedup_full_path` is not set when creating table.",

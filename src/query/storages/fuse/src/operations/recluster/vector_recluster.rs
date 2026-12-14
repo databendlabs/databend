@@ -338,7 +338,7 @@ impl ReclusterStrategy for VectorReclusterStrategy {
                 {
                     continue;
                 }
-                let vector_overlap = match (vector_stats[left], vector_stats[right]) {
+                let vector_overlap = match (&vector_stats[left], &vector_stats[right]) {
                     (Some(left_stat), Some(right_stat)) => {
                         left_stat.spheres_overlap(right_stat, self.info.distance_type)?
                     }
@@ -640,12 +640,9 @@ fn scalar_le(
     )
 }
 
-fn block_meta_vector_stats<'a>(
-    block_meta: &'a BlockMeta,
+fn block_meta_vector_stats(
+    block_meta: &BlockMeta,
     info: &VectorClusterInfo,
-) -> Option<&'a VectorColumnStatistics> {
-    block_meta
-        .vector_stats
-        .as_ref()?
-        .get(&(info.column_id, info.distance_type))
+) -> Option<VectorColumnStatistics> {
+    block_meta.vector_column_statistics(info.column_id, info.distance_type)
 }

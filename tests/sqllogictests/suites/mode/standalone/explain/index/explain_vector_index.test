@@ -1,3 +1,7 @@
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 drop database if exists test_vector_index_db
 
