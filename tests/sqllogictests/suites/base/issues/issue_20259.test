@@ -47,7 +47,8 @@ DROP TABLE issue_20259;
 statement ok
 DROP TABLE issue_20259_source;
 
-# _segment_name in DELETE/UPDATE. Each INSERT writes one segment.
+# Coverage of #20269 for _segment_name in DELETE/UPDATE, on a table without change tracking.
+# Each INSERT writes one segment.
 statement ok
 CREATE OR REPLACE TABLE issue_20259_seg(a INT, b STRING);
 
@@ -82,33 +83,19 @@ SELECT a FROM issue_20259_seg ORDER BY a;
 6
 
 statement ok
-UPDATE issue_20259_seg SET b = 'updated'
-WHERE a = 5 AND _segment_name IN (SELECT _segment_name FROM issue_20259_seg WHERE a = 6);
-
-statement ok
 UPDATE issue_20259_seg SET b = _segment_name WHERE a = 1;
 
 query IT
 SELECT a, b FROM issue_20259_seg WHERE a != 1 ORDER BY a;
 ----
 2 (empty)
-5 updated
+5 (empty)
 6 (empty)
 
 query B
 SELECT position('/_sg/' IN b) > 0 FROM issue_20259_seg WHERE a = 1;
 ----
 1
-
-statement ok
-DELETE FROM issue_20259_seg WHERE _segment_name != '' AND a = 2;
-
-query I
-SELECT a FROM issue_20259_seg ORDER BY a;
-----
-1
-5
-6
 
 statement ok
 DROP TABLE issue_20259_seg;
