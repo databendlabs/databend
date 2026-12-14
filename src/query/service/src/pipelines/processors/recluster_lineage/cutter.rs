@@ -48,6 +48,8 @@ pub(super) struct DecodeWork {
     pub(super) field: usize,
     pub(super) seq: u32,
     pub(super) chunks: Vec<LeafBytes>,
+    /// The first row, when the rows of every earlier page are known.
+    pub(super) start: Option<usize>,
     pub(super) rows: Option<usize>,
     pub(super) max_rows: usize,
     pub(super) bytes: usize,
@@ -291,6 +293,7 @@ impl FieldCut {
             field: self.field,
             seq: self.next_seq,
             chunks,
+            start: self.rows,
             rows,
             max_rows: rows.unwrap_or(values.max(1)),
             bytes,

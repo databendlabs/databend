@@ -1075,6 +1075,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_maintenance_ttl", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Apply the table TTL during manual and automatic COMPACT and RECLUSTER. Does not affect MATERIALIZE TTL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1192,7 +1199,7 @@ impl DefaultSettings {
                 }),
                 ("compact_max_block_selection", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Limits the maximum number of imperfect blocks that can be selected during a compact operation.",
+                    desc: "Sets the imperfect block budget for compaction. Each segment dropped by TTL costs at least one block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),

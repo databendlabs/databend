@@ -153,7 +153,7 @@ impl CompactIndexMerger {
         // Only map rows once we know the serializer will skip these indexes.
         let lineage: ReclusterIndexLineage = Arc::new(lineage());
         debug_assert!(!lineage.is_empty());
-        state.set_lineage(lineage.clone());
+        state.set_lineage(lineage.clone(), 0);
         Ok(Some(Arc::new(CompactIndexMerge {
             state,
             lineage,
@@ -203,7 +203,7 @@ impl CompactIndexMerge {
     }
 
     fn finish(&self, outputs: &mut [ReclusterIndexOutput]) -> Result<()> {
-        let res = self.state.finish_outputs(outputs);
+        let res = self.state.finish_outputs(outputs, 0);
         self.finished.store(true, Ordering::Release);
         res
     }

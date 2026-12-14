@@ -20,6 +20,7 @@ use databend_common_ast::ast::TableReference;
 use databend_common_exception::Result;
 
 use crate::BindContext;
+use crate::TtlBinding;
 use crate::binder::Binder;
 use crate::binder::MutationStrategy;
 use crate::binder::bind_mutation::bind::Mutation;
@@ -33,7 +34,7 @@ impl Binder {
         &mut self,
         bind_context: &mut BindContext,
         stmt: &DeleteStmt,
-        expected_ttl: Option<String>,
+        expected_ttl: Option<TtlBinding>,
     ) -> Result<Plan> {
         let DeleteStmt {
             catalog,

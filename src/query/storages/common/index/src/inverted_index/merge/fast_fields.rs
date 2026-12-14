@@ -732,10 +732,15 @@ fn merge_primitive_column_all_outputs(
     Ok(results)
 }
 
-fn group_columns(columnars: &[ColumnarReader]) -> io::Result<Vec<ColumnGroup>> {
+/// Groups the columns of the sources by name and type category, keeping source ordinals;
+/// a `None` source has no column.
+fn group_columns(columnars: &[Option<ColumnarReader>]) -> io::Result<Vec<ColumnGroup>> {
     let mut map: BTreeMap<(String, ColumnTypeCategory), Vec<Option<DynamicColumnHandle>>> =
         BTreeMap::new();
     for (s, reader) in columnars.iter().enumerate() {
+        let Some(reader) = reader else {
+            continue;
+        };
         for (name, handle) in reader.iter_columns()? {
             let cat = ColumnTypeCategory::from(handle.column_type());
             map.entry((name, cat))
@@ -820,13 +825,18 @@ pub(super) fn merge_all_fast_fields(
     let batch_start = output_range.start;
     let batch_len = output_range.len();
     let mut columnars = Vec::with_capacity(sources.len());
-    for reader in sources {
+    for (s, reader) in sources.iter().enumerate() {
+        // A source whose rows were all removed, as by a TTL, has no value to merge.
+        if mapping.kept_rows(s) == 0 {
+            columnars.push(None);
+            continue;
+        }
         let meta = reader.index.searchable_segment_metas()?.remove(0);
         let file = reader
             .index
             .directory()
             .open_read(&meta.relative_path(SegmentComponent::FastFields))?;
-        columnars.push(ColumnarReader::open(file)?);
+        columnars.push(Some(ColumnarReader::open(file)?));
     }
     let groups = group_columns(&columnars)?;
     let num_cols = groups.len();
@@ -997,7 +1007,13 @@ mod tests {
         mapping: &RowMapping,
         output_range: Range<usize>,
     ) -> Vec<OwnedBytes> {
-        let groups = group_columns(columnars).unwrap();
+        // As `merge_all_fast_fields` does, leave out the sources without kept rows.
+        let readers: Vec<Option<ColumnarReader>> = columnars
+            .iter()
+            .enumerate()
+            .map(|(s, c)| (mapping.kept_rows(s) > 0).then(|| c.clone()))
+            .collect();
+        let groups = group_columns(&readers).unwrap();
         let origins = build_origins_for_range(mapping, output_range.clone());
         let batch_len = output_range.len();
         let per_out: Vec<Vec<ColumnCell>> = (0..batch_len)
@@ -1160,6 +1176,58 @@ mod tests {
                 reference_merge(&cols, &mapping, o).as_slice()
             );
         }
+
+        // Rows that no output keeps leave the outputs, and so do the dictionary terms only they
+        // use: source 0 loses every `early_only` row and a middle range, source 1 its tail.
+        let removed = RowMapping::build_with_removed(
+            &[400, 300],
+            vec![
+                vec![
+                    SourceRows {
+                        source: 0,
+                        rows: 100..250,
+                    },
+                    SourceRows {
+                        source: 1,
+                        rows: 0..50,
+                    },
+                ],
+                vec![
+                    SourceRows {
+                        source: 1,
+                        rows: 50..250,
+                    },
+                    SourceRows {
+                        source: 0,
+                        rows: 300..400,
+                    },
+                ],
+            ],
+            200,
+        )
+        .unwrap();
+        for (o, actual) in run_merge(&cols, &removed).iter().enumerate() {
+            assert_eq!(
+                actual.as_slice(),
+                reference_merge(&cols, &removed, o).as_slice()
+            );
+            let single = run_merge_range(&cols, &removed, o..o + 1);
+            assert_eq!(single[0].as_slice(), actual.as_slice());
+        }
+        // A source that loses every row is left out, columns included.
+        let gone = RowMapping::build_with_removed(
+            &[400, 300],
+            vec![vec![SourceRows {
+                source: 0,
+                rows: 0..400,
+            }]],
+            300,
+        )
+        .unwrap();
+        assert_eq!(
+            run_merge(&cols, &gone)[0].as_slice(),
+            reference_merge(&cols, &gone, 0).as_slice()
+        );
 
         // >64 outputs (131 outputs) exercises Sparse CSR routing + full-output shortcut.
         let s0 = build_columnar(

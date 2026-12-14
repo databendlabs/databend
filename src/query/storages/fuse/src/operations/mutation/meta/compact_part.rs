@@ -32,6 +32,7 @@ use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
+use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
 
 /// Segments planned together in scan order. A segment with unknown partition
@@ -43,6 +44,8 @@ pub struct CompactLazyPartInfo {
     /// Whether this unit started at the first segment scanned for its partition.
     /// The planner checks the age of the trailing run separately.
     pub newest: bool,
+    /// Mutually exclusive with non-empty `compact_segments`.
+    pub deleted_segment: Option<DeletedSegmentInfo>,
 }
 
 #[typetag::serde(name = "compact_unit")]
@@ -116,6 +119,8 @@ pub struct CompactExtraInfo {
     pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<SegmentIndex>,
     pub removed_segment_summary: Statistics,
+    /// Rows of the expired blocks the unit drops without reading them.
+    pub deleted_rows: u64,
 }
 
 impl CompactExtraInfo {
