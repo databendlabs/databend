@@ -137,6 +137,8 @@ pub(super) struct ItemMemo {
     parts: HashMap<usize, PartId>,
     /// See `item_subqueries_out_of_domain`.
     subqueries: HashMap<usize, Option<bool>>,
+    /// See `select_item_key`.
+    keys: HashMap<usize, Option<usize>>,
 }
 
 /// Several parts may be one key, e.g. `1 + 1` and `2`.
@@ -834,19 +836,63 @@ where A: TypeCheckAdapter
                 }
             };
             if !positions.is_empty() {
-                let mut keys = positions.iter().map(|position| {
-                    identities.item_key(*position).or_else(|| {
-                        self.select_item_part(*position, identities)
-                            .and_then(|part| identities.key(part))
-                    })
-                });
-                let first = keys.next().flatten();
-                return Ok(first.filter(|first| keys.all(|key| key == Some(*first))));
+                return Ok(self.select_items_key(&positions, identities));
             }
         }
         Ok(self
             .grouping_key_part(arena, id, identities, 0, true)
             .and_then(|part| identities.key(part)))
+    }
+
+    /// The key of the items an alias names, if they are one.
+    fn select_items_key(
+        &mut self,
+        positions: &[usize],
+        identities: &GroupingKeyIdentities,
+    ) -> Option<usize> {
+        let mut result = None;
+        for &position in positions {
+            let key = self.select_item_key(position, identities)?;
+            if result.is_some_and(|first| first != key) {
+                return None;
+            }
+            result = Some(key);
+        }
+        result
+    }
+
+    /// The key an item reads: an item key, the key of the items its bare
+    /// alias names, whose value it has, or the key it is written as. An item
+    /// key with subqueries has no parts, so `m` with `SELECT (SELECT 1) AS k,
+    /// k AS m` is that key only through `k`. Memoized, as
+    /// `insert_item_parts`.
+    #[recursive::recursive]
+    fn select_item_key(
+        &mut self,
+        position: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Option<usize> {
+        if let Some(key) = identities.item_key(position) {
+            return Some(key);
+        }
+        if let Some(key) = self.grouping_key_memo.items.keys.get(&position) {
+            return *key;
+        }
+        let items = self.select_items.as_ref()?.exprs();
+        let alias = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                this.alias_reference(items.arena(), *root)
+            }),
+            SelectItemSource::Star { .. } => None,
+        };
+        let key = match alias {
+            Some(alias) => self.select_items_key(&alias.positions, identities),
+            None => self
+                .select_item_part(position, identities)
+                .and_then(|part| identities.key(part)),
+        };
+        self.grouping_key_memo.items.keys.insert(position, key);
+        key
     }
 
     /// A node without columns refers to no enclosing SELECT, so it is no key

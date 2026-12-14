@@ -579,6 +579,13 @@ SELECT (SELECT max(n) FROM u) AS m, a, grouping(m), m IS NULL, count(*) FROM t G
 3 NULL 0 0 2
 NULL NULL 1 1 2
 
+# An alias of the item has its value, so it is the key too.
+query IIIII rowsort
+SELECT (SELECT max(n) FROM u) AS m, m AS k, grouping(m), grouping(k), count(*) FROM t GROUP BY ROLLUP(m)
+----
+3 3 0 0 2
+NULL NULL 1 1 2
+
 # The subquery written again is no key and is evaluated again.
 query II rowsort
 SELECT (SELECT max(n) FROM u) AS m, (SELECT max(n) FROM u) + 0 FROM t GROUP BY ROLLUP(1)
