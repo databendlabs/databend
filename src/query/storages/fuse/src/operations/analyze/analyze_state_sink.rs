@@ -471,6 +471,7 @@ impl SinkAnalyzeState {
     }
 
     async fn try_commit_or_start_rebase(&mut self) -> Result<()> {
+        let mut just_backed_off = false;
         loop {
             let table = self.table.refresh(self.ctx.as_ref()).await?;
             let table = FuseTable::try_from_table(table.as_ref())?;
@@ -482,6 +483,19 @@ impl SinkAnalyzeState {
                 return Ok(());
             };
             if let Some(rebase) = self.prepare_rebase(table, snapshot.clone())? {
+                if !just_backed_off
+                    && let Some(delay) =
+                        advance_rebase_backoff(&mut self.commit_backoff, &mut self.commit_retries)?
+                {
+                    log::warn!(
+                        "Retry analyze statistics rebase after concurrent append, sleep {} ms, retrying {} times",
+                        delay.as_millis(),
+                        self.commit_retries
+                    );
+                    tokio::time::sleep(delay).await;
+                    just_backed_off = true;
+                    continue;
+                }
                 self.rebase = Some(rebase);
                 self.step = AnalyzeStep::Rebase;
                 return Ok(());
@@ -533,6 +547,7 @@ impl SinkAnalyzeState {
                         self.commit_retries
                     );
                     tokio::time::sleep(delay).await;
+                    just_backed_off = true;
                 }
                 Err(e) => return Err(e),
             }
@@ -1145,6 +1160,27 @@ fn update_kll_histogram_collectors(
     Ok(())
 }
 
+/// Bounds repeated rebase-only retries under sustained concurrent appends with the same
+/// OCC deadline used for `TABLE_VERSION_MISMATCHED` commit retries. The first rebase arms
+/// the clock immediately (`Ok(None)`); subsequent rebases consume backoff until exhausted.
+fn advance_rebase_backoff(
+    backoff: &mut Option<ExponentialBackoff>,
+    retries: &mut usize,
+) -> Result<Option<std::time::Duration>> {
+    let Some(backoff) = backoff.as_mut() else {
+        *backoff = Some(set_backoff(None, None, None));
+        return Ok(None);
+    };
+    let Some(delay) = backoff.next_backoff() else {
+        return Err(ErrorCode::TableVersionMismatched(format!(
+            "ANALYZE statistics rebase retries exhausted after {} retries",
+            *retries
+        )));
+    };
+    *retries += 1;
+    Ok(Some(delay))
+}
+
 #[cfg(test)]
 mod tests {
     use databend_common_expression::FromData;
@@ -1356,5 +1392,37 @@ mod tests {
 
         assert_eq!(histogram_bucket.num_values(), 2.0);
         assert_eq!(histogram_bucket.num_distinct(), 2.0);
+    }
+
+    #[test]
+    fn rebase_occ_backoff_bounds_repeated_rebases_by_deadline() {
+        let mut backoff = None;
+        let mut retries = 0usize;
+
+        // First rebase arms the OCC backoff without sleeping.
+        assert_eq!(
+            advance_rebase_backoff(&mut backoff, &mut retries).unwrap(),
+            None
+        );
+        assert!(backoff.is_some());
+        assert_eq!(retries, 0);
+
+        // Subsequent rebase within budget returns a delay and counts a retry.
+        assert!(
+            advance_rebase_backoff(&mut backoff, &mut retries)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(retries, 1);
+
+        // Once the OCC deadline elapses, repeated rebases fail with TABLE_VERSION_MISMATCHED.
+        let mut expired = Some(set_backoff(
+            Some(std::time::Duration::from_millis(1)),
+            Some(std::time::Duration::from_millis(1)),
+            Some(std::time::Duration::from_millis(1)),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let err = advance_rebase_backoff(&mut expired, &mut retries).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::TABLE_VERSION_MISMATCHED);
     }
 }

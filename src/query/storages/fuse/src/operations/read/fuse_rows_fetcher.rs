@@ -67,6 +67,7 @@ pub struct RowFetchSemaphores {
     pub io: Arc<Semaphore>,
     decode_threads: usize,
     decode_pool: Arc<OnceLock<rayon::ThreadPool>>,
+    decode_pool_init: Arc<parking_lot::Mutex<()>>,
 }
 
 impl RowFetchSemaphores {
@@ -78,10 +79,17 @@ impl RowFetchSemaphores {
             io: Arc::new(Semaphore::new(io)),
             decode_threads: decode,
             decode_pool: Arc::new(OnceLock::new()),
+            decode_pool_init: Arc::new(parking_lot::Mutex::new(())),
         }
     }
 
     fn get_or_init_decode_pool(&self) -> Result<&rayon::ThreadPool> {
+        if let Some(pool) = self.decode_pool.get() {
+            return Ok(pool);
+        }
+        // Serialize fallible pool creation so racing RowFetch lanes do not each spawn a
+        // full `max_threads` thread pool before installing into `OnceLock`.
+        let _init_guard = self.decode_pool_init.lock();
         if let Some(pool) = self.decode_pool.get() {
             return Ok(pool);
         }
@@ -1332,6 +1340,31 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.message().contains("decode boom"));
+        Ok(())
+    }
+
+    #[test]
+    fn get_or_init_decode_pool_serializes_concurrent_init() -> Result<()> {
+        let sem = RowFetchSemaphores::new(16, 2);
+        let barrier = std::sync::Barrier::new(8);
+        let ptrs: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let sem = sem.clone();
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        let pool = sem.get_or_init_decode_pool()?;
+                        Ok::<usize, ErrorCode>(pool as *const rayon::ThreadPool as usize)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Result<Vec<_>>>()
+        })?;
+        assert!(ptrs.iter().all(|&p| p == ptrs[0] && p != 0));
         Ok(())
     }
 }
