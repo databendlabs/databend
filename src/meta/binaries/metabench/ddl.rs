@@ -22,6 +22,7 @@ use anyhow::Context;
 use anyhow::ensure;
 use base2histogram::Histogram;
 use chrono::Utc;
+use databend_common_base::runtime::spawn;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
@@ -399,7 +400,7 @@ pub(super) async fn run(
         }
         let mut ids = dbs
             .iter()
-            .map(|db| (db.name_ident.database_name(), db.database_id.clone()))
+            .map(|db| (db.name_ident.database_name(), db.database_id))
             .collect::<BTreeMap<_, _>>();
         let seed = params.seed_namespace.as_deref().unwrap();
         for index in 0..params.databases {
@@ -425,7 +426,7 @@ pub(super) async fn run(
         .map(|worker| {
             let run = run.clone();
             let client = clients[worker as usize % clients.len()].clone();
-            tokio::spawn(async move { run.worker(&client, worker).await })
+            spawn(async move { run.worker(&client, worker).await })
         })
         .collect::<Vec<_>>();
     for worker in workers {
@@ -462,7 +463,7 @@ async fn count(
             let in_seed = db.name_ident.database_name().starts_with(&prefix);
             async move {
                 let tables = client
-                    .list_tables(ListTableReq::new(tenant, db.database_id.clone()))
+                    .list_tables(ListTableReq::new(tenant, db.database_id))
                     .await?;
                 let mut active = tables
                     .iter()
