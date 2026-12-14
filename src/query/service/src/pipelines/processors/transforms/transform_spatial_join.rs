@@ -872,4 +872,98 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_spatial_join_build_sink_runs_purely_sync_and_wakes_probe() -> Result<()> {
+        use std::time::Duration;
+
+        use databend_common_pipeline::core::port::connect;
+        use databend_common_pipeline::sinks::Sinker;
+
+        let drive_sync_sink =
+            |state: Arc<SpatialJoinState>, blocks: Vec<DataBlock>| -> Result<usize> {
+                let input = InputPort::create();
+                let up = OutputPort::create();
+                unsafe {
+                    connect(&input, &up);
+                }
+                let mut sink = Sinker::create(input, TransformSpatialJoinBuild::create(state));
+                let mut sync_calls = 0usize;
+                let mut iter = blocks.into_iter();
+                loop {
+                    match sink.event()? {
+                        Event::NeedData => {
+                            if let Some(block) = iter.next() {
+                                up.push_data(Ok(block));
+                            } else {
+                                up.finish();
+                            }
+                        }
+                        Event::Sync => {
+                            sync_calls += 1;
+                            sink.process()?;
+                        }
+                        Event::Finished => break,
+                        Event::Async => {
+                            panic!("TransformSpatialJoinBuild must never return Event::Async");
+                        }
+                        other => panic!("unexpected sink event: {other:?}"),
+                    }
+                }
+                Ok(sync_calls)
+            };
+
+        // 1. Empty build side finishes purely in Sync and wakes probe waiters immediately.
+        let empty_state = SpatialJoinState::create(
+            FunctionContext::default(),
+            geom_column_ref("build_geom").as_remote_expr(),
+            geom_column_ref("probe_geom").as_remote_expr(),
+            vec![],
+            vec![0, 1],
+            SpatialBuildSide::Right,
+            None,
+            8192,
+        );
+        let syncs = drive_sync_sink(empty_state.clone(), vec![])?;
+        assert!(syncs >= 1);
+        tokio::time::timeout(Duration::from_secs(1), empty_state.wait_build_finish())
+            .await
+            .expect("empty sync build must wake probe waiters");
+
+        // 2. Multi-block build side builds R-tree purely in Event::Sync and serves probe.
+        let state = SpatialJoinState::create(
+            FunctionContext::default(),
+            geom_column_ref("build_geom").as_remote_expr(),
+            geom_column_ref("probe_geom").as_remote_expr(),
+            vec![],
+            vec![0, 1],
+            SpatialBuildSide::Right,
+            None,
+            8192,
+        );
+        let b1 =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POLYGON((0 0, 5 0, 5 5, 0 5, 0 0))",
+                None,
+            )?])]);
+        let b2 =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POLYGON((20 20, 25 20, 25 25, 20 25, 20 20))",
+                None,
+            )?])]);
+        let syncs = drive_sync_sink(state.clone(), vec![b1, b2])?;
+        assert!(syncs >= 3);
+        tokio::time::timeout(Duration::from_secs(1), state.wait_build_finish())
+            .await
+            .expect("sync build must wake probe waiters");
+
+        let probe =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POINT(22 22)",
+                None,
+            )?])]);
+        let out = state.probe_block(probe)?;
+        assert_eq!(out.iter().map(DataBlock::num_rows).sum::<usize>(), 1);
+        Ok(())
+    }
 }

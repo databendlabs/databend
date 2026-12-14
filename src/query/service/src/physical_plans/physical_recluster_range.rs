@@ -2145,4 +2145,36 @@ mod tests {
         );
         assert_eq!(contiguous_bucket_runs(&[], 0, 3), Some(vec![]));
     }
+
+    #[tokio::test]
+    async fn test_tight_guard_commit_and_shutdown_release_wakeups() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let tight_notify = Arc::new(Notify::new());
+        let mut queue = VecDeque::from([
+            TightGuard::new(live.clone(), tight_notify.clone(), 128),
+            TightGuard::new(live.clone(), tight_notify.clone(), 256),
+            TightGuard::new(live.clone(), tight_notify.clone(), 512),
+        ]);
+        assert_eq!(live.load(Ordering::Relaxed), 128 + 256 + 512);
+
+        // Committing fewer bytes than reserved wakes backpressured prefetcher immediately.
+        let commit_fut = tight_notify.notified();
+        tokio::pin!(commit_fut);
+        commit_fut.as_mut().enable();
+        queue.pop_front().unwrap().commit(64);
+        assert_eq!(live.load(Ordering::Relaxed), 64 + 256 + 512);
+        tokio::time::timeout(std::time::Duration::from_millis(200), commit_fut)
+            .await
+            .expect("commit reducing reservation must wake tight_notify");
+
+        // Clearing remaining queued guards on shutdown drops reservations and wakes prefetcher.
+        let shutdown_fut = tight_notify.notified();
+        tokio::pin!(shutdown_fut);
+        shutdown_fut.as_mut().enable();
+        queue.clear();
+        assert_eq!(live.load(Ordering::Relaxed), 64);
+        tokio::time::timeout(std::time::Duration::from_millis(200), shutdown_fut)
+            .await
+            .expect("dropping queued TightGuards must wake tight_notify");
+    }
 }

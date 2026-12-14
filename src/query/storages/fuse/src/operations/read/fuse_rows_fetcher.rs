@@ -156,33 +156,28 @@ const MAX_DISCOVERY_WINDOW: usize = 1024;
 #[async_trait::async_trait]
 pub trait RowsFetcher: Send + Sync {
     type Metadata: RowsFetchMetadata;
-    /// Raw metadata fetched asynchronously (pure IO), awaiting CPU decode in `Event::Sync`.
     type RawMetaBatch: Send + 'static;
-    /// Per-batch fetch state alternating `poll_fetch_io` (`Event::Async`) and
-    /// `decode_ready_or_finish` (`Event::Sync`).
     type FetchState: Send + 'static;
 
     async fn initialize(&mut self) -> Result<()>;
 
-    /// Async IO step (runs on `GlobalIORuntime`): fetch raw metadata without CPU decoding.
+    /// Async IO (`GlobalIORuntime`): fetch raw metadata without CPU decoding.
     async fn fetch_raw_metadata_batch(&self, block_ids: &[u64]) -> Result<Self::RawMetaBatch>;
 
-    /// Sync CPU step (runs on `QueryWorkerPool`): decode raw metadata into `Self::Metadata`.
+    /// Sync CPU (`QueryWorkerPool`): decode raw metadata into `Self::Metadata`.
     fn decode_metadata_batch(&self, raw: Self::RawMetaBatch) -> Result<Vec<(u64, Self::Metadata)>>;
 
-    /// Sync CPU step (runs on `QueryWorkerPool`): plan block-fetch tasks for `row_ids`.
+    /// Sync CPU (`QueryWorkerPool`): plan block-fetch tasks for `row_ids`.
     fn prepare_fetch(
         &self,
         row_ids: &[u64],
         metadata: &HashMap<u64, Self::Metadata>,
     ) -> Self::FetchState;
 
-    /// Async IO step (runs on `GlobalIORuntime`): advance concurrent storage reads until at
-    /// least one raw block is ready to decode (or all blocks are fetched).
+    /// Async IO (`GlobalIORuntime`): advance concurrent storage reads until raw blocks are ready.
     async fn poll_fetch_io(&self, state: &mut Self::FetchState) -> Result<()>;
 
-    /// Sync CPU step (runs on `QueryWorkerPool`): decode ready raw blocks and, once all
-    /// blocks are decoded, assemble the final `DataBlock`.
+    /// Sync CPU (`QueryWorkerPool`): decode ready raw blocks and assemble the output `DataBlock`.
     fn decode_ready_or_finish(&self, state: &mut Self::FetchState) -> Result<Option<DataBlock>>;
 }
 
@@ -190,7 +185,6 @@ pub trait RowsFetcher: Send + Sync {
 pub struct BlockThreshold {
     max_rows: usize,
     max_bytes: usize,
-
     cur_rows: usize,
     cur_bytes: usize,
 }
@@ -227,7 +221,6 @@ enum FetchStage<F: RowsFetcher> {
     ScanInput,
     FetchMetaIo(Vec<u64>),
     DecodeMeta(F::RawMetaBatch),
-    PrepareBatch,
     FetchBlocksIo(ActiveBatch<F::FetchState>),
     DecodeBlocks(ActiveBatch<F::FetchState>),
     Finished,
@@ -235,7 +228,6 @@ enum FetchStage<F: RowsFetcher> {
 
 pub struct TransformRowsFetcher<F: RowsFetcher> {
     fetcher: F,
-
     initialize: bool,
     finished: bool,
     stage: FetchStage<F>,
@@ -244,10 +236,8 @@ pub struct TransformRowsFetcher<F: RowsFetcher> {
     fetched_data_types: Vec<DataType>,
     fetch_row_ids: Vec<u64>,
     blocks: Vec<DataBlock>,
-
     input_port: Arc<InputPort>,
     output_port: Arc<OutputPort>,
-
     input_data: Option<DataBlock>,
     input_cursor: usize,
     scan_start_cursor: usize,
@@ -255,7 +245,6 @@ pub struct TransformRowsFetcher<F: RowsFetcher> {
     pending_window_end: usize,
     discovery_window: usize,
     output_data: Option<DataBlock>,
-
     block_threshold: BlockThreshold,
     metadata: HashMap<u64, F::Metadata>,
     metadata_order: VecDeque<u64>,
@@ -284,12 +273,10 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
             self.fetch_row_ids.clear();
             return Ok(Event::Finished);
         }
-
         if !self.output_port.can_push() {
             self.input_port.set_not_need_data();
             return Ok(Event::NeedConsume);
         }
-
         if let Some(output_data) = self.output_data.take() {
             self.output_port.push_data(Ok(output_data));
             return Ok(Event::NeedConsume);
@@ -299,10 +286,7 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
             FetchStage::Init | FetchStage::FetchMetaIo(_) | FetchStage::FetchBlocksIo(_) => {
                 return Ok(Event::Async);
             }
-            FetchStage::ScanInput
-            | FetchStage::DecodeMeta(_)
-            | FetchStage::PrepareBatch
-            | FetchStage::DecodeBlocks(_) => {
+            FetchStage::ScanInput | FetchStage::DecodeMeta(_) | FetchStage::DecodeBlocks(_) => {
                 return Ok(Event::Sync);
             }
             FetchStage::Finished => {
@@ -313,52 +297,22 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
         }
 
         if self.input_data.is_some() {
-            self.stage = if !self.initialize {
-                FetchStage::Init
-            } else {
-                FetchStage::ScanInput
-            };
-            return Ok(if matches!(self.stage, FetchStage::Init) {
-                Event::Async
-            } else {
-                Event::Sync
-            });
+            return self.start_scan_or_init();
         }
-
         if self.input_port.has_data() {
             self.input_data = Some(self.input_port.pull_data().unwrap()?);
             self.input_cursor = 0;
             self.scan_start_cursor = 0;
             self.discovered_cursor = 0;
-            self.stage = if !self.initialize {
-                FetchStage::Init
-            } else {
-                FetchStage::ScanInput
-            };
-            return Ok(if matches!(self.stage, FetchStage::Init) {
-                Event::Async
-            } else {
-                Event::Sync
-            });
+            return self.start_scan_or_init();
         }
-
         if self.input_port.is_finished() {
             if !self.finished {
                 self.finished = true;
                 if !self.blocks.is_empty() {
-                    self.stage = if !self.initialize {
-                        FetchStage::Init
-                    } else {
-                        FetchStage::PrepareBatch
-                    };
-                    return Ok(if matches!(self.stage, FetchStage::Init) {
-                        Event::Async
-                    } else {
-                        Event::Sync
-                    });
+                    return self.start_scan_or_init();
                 }
             }
-
             self.stage = FetchStage::Finished;
             self.output_port.finish();
             return Ok(Event::Finished);
@@ -381,16 +335,12 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
                 self.process_scan_input()
             }
             FetchStage::ScanInput => self.process_scan_input(),
-            FetchStage::PrepareBatch => self.prepare_batch(),
             FetchStage::DecodeBlocks(mut active) => {
                 match self
                     .fetcher
                     .decode_ready_or_finish(&mut active.fetch_state)?
                 {
-                    Some(fetched_block) => {
-                        self.finish_batch(active, fetched_block)?;
-                        Ok(())
-                    }
+                    Some(fetched_block) => self.finish_batch(active, fetched_block),
                     None => {
                         self.stage = FetchStage::FetchBlocksIo(active);
                         Ok(())
@@ -412,13 +362,12 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
             FetchStage::Init => {
                 self.initialize = true;
                 self.fetcher.initialize().await?;
-                self.stage = if self.input_data.is_some() {
-                    FetchStage::ScanInput
-                } else if self.finished && !self.blocks.is_empty() {
-                    FetchStage::PrepareBatch
-                } else {
-                    FetchStage::Idle
-                };
+                self.stage =
+                    if self.input_data.is_some() || (self.finished && !self.blocks.is_empty()) {
+                        FetchStage::ScanInput
+                    } else {
+                        FetchStage::Idle
+                    };
                 Ok(())
             }
             FetchStage::FetchMetaIo(missing_block_ids) => {
@@ -445,6 +394,16 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
 }
 
 impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
+    fn start_scan_or_init(&mut self) -> Result<Event> {
+        if !self.initialize {
+            self.stage = FetchStage::Init;
+            Ok(Event::Async)
+        } else {
+            self.stage = FetchStage::ScanInput;
+            Ok(Event::Sync)
+        }
+    }
+
     fn collect_missing_block_ids_range(
         &mut self,
         data: &DataBlock,
@@ -483,7 +442,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
             row_id_col_offset,
             need_wrap_nullable,
             fetched_data_types,
-
             input_port: input,
             output_port: output,
             blocks: vec![],
@@ -669,7 +627,6 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
         let num_blocks = blocks.len();
         let mut data = DataBlock::concat(&blocks)?;
         let num_rows = data.num_rows();
-
         if num_rows == 0 {
             self.evict_metadata_cache();
             self.stage = FetchStage::Idle;
@@ -681,9 +638,7 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
             DataType::Nullable(inner)
                 if matches!(inner.as_ref(), DataType::Number(NumberDataType::UInt64)) =>
             {
-                let column = entry.to_column();
-                let value = column.into_nullable().unwrap();
-                Some(value.destructure().1)
+                Some(entry.to_column().into_nullable().unwrap().destructure().1)
             }
             _ => None,
         };
@@ -736,7 +691,6 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
                 if self.need_wrap_nullable {
                     entry = wrap_true_validity(&entry, num_rows);
                 }
-
                 data.add_entry(entry);
             }
         } else {
@@ -750,8 +704,7 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
                 let mut builder = ColumnBuilder::with_capacity(&nullable_type, num_rows);
                 for is_valid in validity.iter() {
                     if is_valid {
-                        let scalar = fetched_iter.next().unwrap();
-                        builder.push(scalar);
+                        builder.push(fetched_iter.next().unwrap());
                     } else {
                         builder.push_default();
                     }
@@ -767,7 +720,6 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
             active.num_blocks,
             active.start_time.elapsed().as_millis()
         );
-
         self.output_data = Some(data);
         self.evict_metadata_cache();
         assert!(self.blocks.is_empty());
@@ -802,6 +754,7 @@ fn wrap_true_validity(column: &BlockEntry, num_rows: usize) -> BlockEntry {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -810,34 +763,68 @@ mod tests {
     use databend_common_expression::FromData;
     use databend_common_expression::types::UInt64Type;
     use databend_common_pipeline::core::port::connect;
+    use futures::StreamExt;
+    use futures::TryStreamExt;
     use tokio::sync::Barrier;
 
     use super::*;
 
-    struct MockMeta;
-    impl RowsFetchMetadata for MockMeta {
+    struct TestMeta {
+        bytes: usize,
+        counters: Arc<TestCounters>,
+    }
+
+    impl RowsFetchMetadata for TestMeta {
         fn row_bytes(&self) -> usize {
-            8
+            self.counters
+                .row_bytes_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.bytes
         }
     }
 
-    struct MockFetcher(Arc<AtomicUsize>, Option<Arc<Barrier>>, Arc<AtomicUsize>);
+    #[derive(Default)]
+    struct TestCounters {
+        in_async: AtomicBool,
+        meta_ids: AtomicUsize,
+        meta_fetches: AtomicUsize,
+        meta_decodes: AtomicUsize,
+        row_bytes_calls: AtomicUsize,
+        fetched_rows: AtomicUsize,
+        poll_io_calls: AtomicUsize,
+        block_decodes: AtomicUsize,
+    }
+
+    struct TestFetcher {
+        row_bytes: usize,
+        io_rounds: usize,
+        barrier: Option<Arc<Barrier>>,
+        counters: Arc<TestCounters>,
+    }
+
+    struct TestState {
+        prefixes: Vec<u64>,
+        remaining_rounds: usize,
+    }
+
     #[async_trait::async_trait]
-    impl RowsFetcher for MockFetcher {
-        type Metadata = MockMeta;
+    impl RowsFetcher for TestFetcher {
+        type Metadata = TestMeta;
         type RawMetaBatch = Vec<u64>;
-        type FetchState = Vec<u64>;
+        type FetchState = TestState;
 
         async fn initialize(&mut self) -> Result<()> {
+            assert!(self.counters.in_async.load(Ordering::SeqCst));
             Ok(())
         }
+
         async fn fetch_raw_metadata_batch(&self, block_ids: &[u64]) -> Result<Self::RawMetaBatch> {
-            use futures::StreamExt;
-            use futures::TryStreamExt;
+            assert!(self.counters.in_async.load(Ordering::SeqCst));
+            self.counters.meta_fetches.fetch_add(1, Ordering::SeqCst);
             futures::stream::iter(block_ids.iter().copied())
                 .map(|id| async move {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                    if let Some(b) = &self.1 {
+                    self.counters.meta_ids.fetch_add(1, Ordering::SeqCst);
+                    if let Some(b) = &self.barrier {
                         tokio::time::timeout(Duration::from_secs(2), b.wait())
                             .await
                             .unwrap();
@@ -848,386 +835,255 @@ mod tests {
                 .try_collect()
                 .await
         }
+
         fn decode_metadata_batch(
             &self,
             raw: Self::RawMetaBatch,
         ) -> Result<Vec<(u64, Self::Metadata)>> {
-            self.2.fetch_add(1, Ordering::SeqCst);
-            Ok(raw.into_iter().map(|id| (id, MockMeta)).collect())
+            assert!(!self.counters.in_async.load(Ordering::SeqCst));
+            self.counters.meta_decodes.fetch_add(1, Ordering::SeqCst);
+            Ok(raw
+                .into_iter()
+                .map(|id| {
+                    (id, TestMeta {
+                        bytes: self.row_bytes,
+                        counters: self.counters.clone(),
+                    })
+                })
+                .collect())
         }
-        fn prepare_fetch(&self, ids: &[u64], meta: &HashMap<u64, MockMeta>) -> Self::FetchState {
-            let p: Vec<u64> = ids.iter().map(|id| split_row_id(*id).0).collect();
-            assert!(p.iter().all(|k| meta.contains_key(k)));
-            p
+
+        fn prepare_fetch(
+            &self,
+            ids: &[u64],
+            meta: &HashMap<u64, Self::Metadata>,
+        ) -> Self::FetchState {
+            assert!(!self.counters.in_async.load(Ordering::SeqCst));
+            self.counters
+                .fetched_rows
+                .fetch_add(ids.len(), Ordering::SeqCst);
+            let prefixes: Vec<u64> = ids.iter().map(|id| split_row_id(*id).0).collect();
+            assert!(prefixes.iter().all(|k| meta.contains_key(k)));
+            TestState {
+                prefixes,
+                remaining_rounds: self.io_rounds,
+            }
         }
-        async fn poll_fetch_io(&self, _state: &mut Self::FetchState) -> Result<()> {
+
+        async fn poll_fetch_io(&self, state: &mut Self::FetchState) -> Result<()> {
+            assert!(self.counters.in_async.load(Ordering::SeqCst));
+            self.counters.poll_io_calls.fetch_add(1, Ordering::SeqCst);
+            state.remaining_rounds = state.remaining_rounds.saturating_sub(1);
             Ok(())
         }
+
         fn decode_ready_or_finish(
             &self,
             state: &mut Self::FetchState,
         ) -> Result<Option<DataBlock>> {
-            self.2.fetch_add(1, Ordering::SeqCst);
-            let p = std::mem::take(state);
+            assert!(!self.counters.in_async.load(Ordering::SeqCst));
+            self.counters.block_decodes.fetch_add(1, Ordering::SeqCst);
+            if state.remaining_rounds > 0 {
+                return Ok(None);
+            }
             Ok(Some(DataBlock::new_from_columns(vec![
-                UInt64Type::from_data(p),
+                UInt64Type::from_data(std::mem::take(&mut state.prefixes)),
             ])))
         }
     }
 
-    async fn run_case(
-        max_rows: usize,
-        cap: usize,
-        bar: Option<Arc<Barrier>>,
-        bs: &[&[u64]],
-    ) -> Result<(usize, Vec<u64>)> {
-        let (i, o) = (InputPort::create(), OutputPort::create());
-        let (up, down) = (OutputPort::create(), InputPort::create());
-        unsafe {
-            connect(&i, &up);
-            connect(&down, &o);
+    struct Harness {
+        ptr: ProcessorPtr,
+        up: Arc<OutputPort>,
+        down: Arc<InputPort>,
+        counters: Arc<TestCounters>,
+    }
+
+    impl Harness {
+        fn new(
+            max_rows: usize,
+            max_bytes: usize,
+            cap: usize,
+            row_bytes: usize,
+            io_rounds: usize,
+            barrier: Option<Arc<Barrier>>,
+        ) -> Self {
+            let (i, o) = (InputPort::create(), OutputPort::create());
+            let (up, down) = (OutputPort::create(), InputPort::create());
+            unsafe {
+                connect(&i, &up);
+                connect(&down, &o);
+            }
+            let counters = Arc::new(TestCounters::default());
+            let mut ptr = TransformRowsFetcher::create(
+                i,
+                o,
+                0,
+                TestFetcher {
+                    row_bytes,
+                    io_rounds,
+                    barrier,
+                    counters: counters.clone(),
+                },
+                false,
+                vec![DataType::Number(NumberDataType::UInt64)],
+                BlockThreshold {
+                    max_rows,
+                    max_bytes,
+                    cur_rows: 0,
+                    cur_bytes: 0,
+                },
+            );
+            unsafe { ptr.as_any() }
+                .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
+                .unwrap()
+                .max_metadata_cache_entries = cap;
+            Self {
+                ptr,
+                up,
+                down,
+                counters,
+            }
         }
-        let calls = Arc::new(AtomicUsize::new(0));
-        let sync_decodes = Arc::new(AtomicUsize::new(0));
-        let lim = BlockThreshold {
-            max_rows,
-            max_bytes: usize::MAX,
-            cur_rows: 0,
-            cur_bytes: 0,
-        };
-        let dt = vec![DataType::Number(NumberDataType::UInt64)];
-        let mut ptr = TransformRowsFetcher::create(
-            i,
-            o,
-            0,
-            MockFetcher(calls.clone(), bar, sync_decodes.clone()),
-            false,
-            dt,
-            lim,
-        );
-        let p = unsafe { ptr.as_any() }
-            .downcast_mut::<TransformRowsFetcher<MockFetcher>>()
-            .unwrap();
-        p.max_metadata_cache_entries = cap;
-        for ps in bs {
+
+        fn proc(&mut self) -> &mut TransformRowsFetcher<TestFetcher> {
+            unsafe { self.ptr.as_any() }
+                .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
+                .unwrap()
+        }
+
+        async fn drive(&mut self, stop_on_output: bool) -> Result<Vec<DataBlock>> {
+            let mut out = Vec::new();
+            let counters = self.counters.clone();
+            let down = self.down.clone();
+            let p = self.proc();
+            loop {
+                match p.event()? {
+                    Event::Async => {
+                        counters.in_async.store(true, Ordering::SeqCst);
+                        p.async_process().await?;
+                        counters.in_async.store(false, Ordering::SeqCst);
+                    }
+                    Event::Sync => p.process()?,
+                    Event::NeedConsume => {
+                        out.push(down.pull_data().unwrap()?);
+                        if stop_on_output {
+                            return Ok(out);
+                        }
+                        down.set_need_data();
+                    }
+                    Event::Finished => return Ok(out),
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_metadata_cache_bounded_batched_and_strict_phases() -> Result<()> {
+        let mut h = Harness::new(2, usize::MAX, 2, 8, 1, None);
+        for ps in [&[1u64, 2][..], &[1, 2], &[3, 4], &[3, 4]] {
             let ids: Vec<u64> = ps
                 .iter()
                 .enumerate()
                 .map(|(k, pr)| compute_row_id(*pr, k as u64))
                 .collect();
-            down.set_need_data();
-            up.push_data(Ok(DataBlock::new_from_columns(vec![
+            h.down.set_need_data();
+            h.up.push_data(Ok(DataBlock::new_from_columns(vec![
                 UInt64Type::from_data(ids),
             ])));
-            loop {
-                match p.event()? {
-                    Event::Async => p.async_process().await?,
-                    Event::Sync => p.process()?,
-                    Event::NeedConsume => {
-                        assert_eq!(down.pull_data().unwrap()?.num_rows(), ps.len());
-                        break;
-                    }
-                    other => panic!("unexpected event: {other:?}"),
-                }
-            }
+            assert_eq!(h.drive(true).await?[0].num_rows(), ps.len());
         }
-        assert!(sync_decodes.load(Ordering::SeqCst) > 0);
-        let mut keys: Vec<u64> = p.metadata.keys().copied().collect();
+        let mut keys: Vec<u64> = h.proc().metadata.keys().copied().collect();
         keys.sort_unstable();
-        Ok((calls.load(Ordering::SeqCst), keys))
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_metadata_cache_bounded_and_batched_concurrent() -> Result<()> {
         assert_eq!(
-            run_case(2, 2, None, &[&[1, 2], &[1, 2], &[3, 4], &[3, 4]]).await?,
+            (h.counters.meta_ids.load(Ordering::SeqCst), keys),
             (4, vec![3, 4])
         );
-        assert_eq!(
-            run_case(4, 16, Some(Arc::new(Barrier::new(4))), &[&[10, 20, 30, 40]])
-                .await?
-                .0,
-            4
-        );
+        assert!(h.counters.meta_decodes.load(Ordering::SeqCst) > 0);
+        assert!(h.counters.block_decodes.load(Ordering::SeqCst) > 0);
+
+        // Downstream early finish cleanly cancels processor and closes upstream port.
+        h.down.finish();
+        assert!(matches!(h.proc().event()?, Event::Finished));
+        assert!(h.up.is_finished());
+
+        // Concurrent metadata batch fetch runs all 4 missing block IDs concurrently.
+        let mut h2 = Harness::new(4, usize::MAX, 16, 8, 1, Some(Arc::new(Barrier::new(4))));
+        let ids: Vec<u64> = [10u64, 20, 30, 40]
+            .iter()
+            .enumerate()
+            .map(|(k, pr)| compute_row_id(*pr, k as u64))
+            .collect();
+        h2.down.set_need_data();
+        h2.up.push_data(Ok(DataBlock::new_from_columns(vec![
+            UInt64Type::from_data(ids),
+        ])));
+        assert_eq!(h2.drive(true).await?[0].num_rows(), 4);
+        assert_eq!(h2.counters.meta_ids.load(Ordering::SeqCst), 4);
         Ok(())
     }
 
     #[tokio::test]
     async fn wide_row_small_batches_examine_row_ids_linearly() -> Result<()> {
-        struct CountingMeta {
-            bytes: usize,
-            row_bytes_calls: Arc<AtomicUsize>,
-        }
-        impl RowsFetchMetadata for CountingMeta {
-            fn row_bytes(&self) -> usize {
-                self.row_bytes_calls.fetch_add(1, Ordering::Relaxed);
-                self.bytes
-            }
-        }
-        struct CountingWideFetcher {
-            meta_calls: Arc<AtomicUsize>,
-            row_bytes_calls: Arc<AtomicUsize>,
-            fetched_rows: Arc<AtomicUsize>,
-        }
-        #[async_trait::async_trait]
-        impl RowsFetcher for CountingWideFetcher {
-            type Metadata = CountingMeta;
-            type RawMetaBatch = Vec<u64>;
-            type FetchState = Vec<u64>;
-
-            async fn initialize(&mut self) -> Result<()> {
-                Ok(())
-            }
-            async fn fetch_raw_metadata_batch(
-                &self,
-                block_ids: &[u64],
-            ) -> Result<Self::RawMetaBatch> {
-                self.meta_calls
-                    .fetch_add(block_ids.len(), Ordering::Relaxed);
-                Ok(block_ids.to_vec())
-            }
-            fn decode_metadata_batch(
-                &self,
-                raw: Self::RawMetaBatch,
-            ) -> Result<Vec<(u64, Self::Metadata)>> {
-                Ok(raw
-                    .into_iter()
-                    .map(|id| {
-                        (id, CountingMeta {
-                            bytes: 1024,
-                            row_bytes_calls: self.row_bytes_calls.clone(),
-                        })
-                    })
-                    .collect())
-            }
-            fn prepare_fetch(
-                &self,
-                ids: &[u64],
-                meta: &HashMap<u64, CountingMeta>,
-            ) -> Self::FetchState {
-                self.fetched_rows.fetch_add(ids.len(), Ordering::Relaxed);
-                let p: Vec<u64> = ids.iter().map(|id| split_row_id(*id).0).collect();
-                assert!(p.iter().all(|k| meta.contains_key(k)));
-                p
-            }
-            async fn poll_fetch_io(&self, _state: &mut Self::FetchState) -> Result<()> {
-                Ok(())
-            }
-            fn decode_ready_or_finish(
-                &self,
-                state: &mut Self::FetchState,
-            ) -> Result<Option<DataBlock>> {
-                let p = std::mem::take(state);
-                Ok(Some(DataBlock::new_from_columns(vec![
-                    UInt64Type::from_data(p),
-                ])))
-            }
-        }
-
-        // One 600-row input block (> INITIAL_DISCOVERY_WINDOW) where every single row exceeds
-        // `max_bytes` (1024 B > 512 B) and all rows point to block 7 (100% cache hit after row 0).
-        // Quadratic rescanning would examine `600 * 601 / 2 = 180,300` row IDs; linear cursor
-        // preservation must examine every row ID once (`600`).
         let n = 600usize;
-        let (i, o) = (InputPort::create(), OutputPort::create());
-        let (up, down) = (OutputPort::create(), InputPort::create());
-        unsafe {
-            connect(&i, &up);
-            connect(&down, &o);
-        }
-        let meta_calls = Arc::new(AtomicUsize::new(0));
-        let row_bytes_calls = Arc::new(AtomicUsize::new(0));
-        let fetched_rows = Arc::new(AtomicUsize::new(0));
-        let lim = BlockThreshold {
-            max_rows: 65_536,
-            max_bytes: 512,
-            cur_rows: 0,
-            cur_bytes: 0,
-        };
-        let dt = vec![DataType::Number(NumberDataType::UInt64)];
-        let mut ptr = TransformRowsFetcher::create(
-            i,
-            o,
-            0,
-            CountingWideFetcher {
-                meta_calls: meta_calls.clone(),
-                row_bytes_calls: row_bytes_calls.clone(),
-                fetched_rows: fetched_rows.clone(),
-            },
-            false,
-            dt,
-            lim,
-        );
-        let p = unsafe { ptr.as_any() }
-            .downcast_mut::<TransformRowsFetcher<CountingWideFetcher>>()
-            .unwrap();
-
+        let mut h = Harness::new(65_536, 512, DEFAULT_METADATA_CACHE_CAPACITY, 1024, 1, None);
         let ids: Vec<u64> = (0..n as u64).map(|k| compute_row_id(7, k)).collect();
-        down.set_need_data();
-        up.push_data(Ok(DataBlock::new_from_columns(vec![
+        h.down.set_need_data();
+        h.up.push_data(Ok(DataBlock::new_from_columns(vec![
             UInt64Type::from_data(ids),
         ])));
-        up.finish();
-
-        let mut output_batches = 0usize;
-        let mut output_rows = 0usize;
-        loop {
-            match p.event()? {
-                Event::Async => p.async_process().await?,
-                Event::Sync => p.process()?,
-                Event::NeedConsume => {
-                    let blk = down.pull_data().unwrap()?;
-                    assert_eq!(blk.num_rows(), 1);
-                    output_batches += 1;
-                    output_rows += blk.num_rows();
-                    down.set_need_data();
-                }
-                Event::Finished => break,
-                other => panic!("unexpected event: {other:?}"),
-            }
-        }
-
-        assert_eq!(output_batches, n);
-        assert_eq!(output_rows, n);
-        assert_eq!(meta_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(p.discovery_rows_examined, n);
-        assert_eq!(row_bytes_calls.load(Ordering::Relaxed), n);
-        assert_eq!(fetched_rows.load(Ordering::Relaxed), n);
+        h.up.finish();
+        let outs = h.drive(false).await?;
+        assert_eq!(outs.len(), n);
+        assert!(outs.iter().all(|b| b.num_rows() == 1));
+        assert_eq!(h.counters.meta_ids.load(Ordering::SeqCst), 1);
+        assert_eq!(h.proc().discovery_rows_examined, n);
+        assert_eq!(h.counters.row_bytes_calls.load(Ordering::Relaxed), n);
+        assert_eq!(h.counters.fetched_rows.load(Ordering::SeqCst), n);
         Ok(())
     }
 
     #[tokio::test]
-    async fn decode_runs_strictly_in_sync_event_and_early_finish_cleans_up() -> Result<()> {
-        use std::sync::atomic::AtomicBool;
+    async fn multistep_streaming_nullable_midblock_meta_miss_and_eof_boundaries() -> Result<()> {
+        // Case 1: Empty input finishes immediately with zero IO.
+        let mut empty = Harness::new(10, usize::MAX, 16, 8, 3, None);
+        empty.down.set_need_data();
+        empty.up.finish();
+        assert!(matches!(empty.proc().event()?, Event::Finished));
+        assert!(empty.down.is_finished());
+        assert_eq!(empty.counters.poll_io_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(empty.counters.meta_fetches.load(Ordering::SeqCst), 0);
 
-        struct PhaseCheckedFetcher {
-            in_async: Arc<AtomicBool>,
-            sync_meta_decodes: Arc<AtomicUsize>,
-            sync_block_decodes: Arc<AtomicUsize>,
-        }
+        // Case 2: All-NULL block bypasses FetchBlocksIo; mixed NULL + non-NULL block across
+        // capped 2-row discovery window runs 3 IO<->decode rounds per batch and flushes on EOF.
+        let mut h = Harness::new(3, usize::MAX, 2, 8, 3, None);
+        let null_col = UInt64Type::from_data(vec![0u64, 0, 0])
+            .wrap_nullable(Some(Bitmap::from([false, false, false])));
+        h.down.set_need_data();
+        h.up.push_data(Ok(DataBlock::new_from_columns(vec![null_col])));
+        let out1 = h.drive(true).await?;
+        assert_eq!((out1[0].num_rows(), out1[0].num_columns()), (3, 2));
+        assert_eq!(h.counters.poll_io_calls.load(Ordering::SeqCst), 0);
 
-        #[async_trait::async_trait]
-        impl RowsFetcher for PhaseCheckedFetcher {
-            type Metadata = MockMeta;
-            type RawMetaBatch = Vec<u64>;
-            type FetchState = Vec<u64>;
-
-            async fn initialize(&mut self) -> Result<()> {
-                assert!(self.in_async.load(Ordering::SeqCst));
-                Ok(())
-            }
-
-            async fn fetch_raw_metadata_batch(
-                &self,
-                block_ids: &[u64],
-            ) -> Result<Self::RawMetaBatch> {
-                assert!(self.in_async.load(Ordering::SeqCst));
-                Ok(block_ids.to_vec())
-            }
-
-            fn decode_metadata_batch(
-                &self,
-                raw: Self::RawMetaBatch,
-            ) -> Result<Vec<(u64, Self::Metadata)>> {
-                assert!(
-                    !self.in_async.load(Ordering::SeqCst),
-                    "decode_metadata_batch must run in Event::Sync, not Event::Async"
-                );
-                self.sync_meta_decodes.fetch_add(1, Ordering::SeqCst);
-                Ok(raw.into_iter().map(|id| (id, MockMeta)).collect())
-            }
-
-            fn prepare_fetch(
-                &self,
-                ids: &[u64],
-                _meta: &HashMap<u64, MockMeta>,
-            ) -> Self::FetchState {
-                assert!(!self.in_async.load(Ordering::SeqCst));
-                ids.iter().map(|id| split_row_id(*id).0).collect()
-            }
-
-            async fn poll_fetch_io(&self, _state: &mut Self::FetchState) -> Result<()> {
-                assert!(self.in_async.load(Ordering::SeqCst));
-                Ok(())
-            }
-
-            fn decode_ready_or_finish(
-                &self,
-                state: &mut Self::FetchState,
-            ) -> Result<Option<DataBlock>> {
-                assert!(
-                    !self.in_async.load(Ordering::SeqCst),
-                    "decode_ready_or_finish must run in Event::Sync, not Event::Async"
-                );
-                self.sync_block_decodes.fetch_add(1, Ordering::SeqCst);
-                let p = std::mem::take(state);
-                Ok(Some(DataBlock::new_from_columns(vec![
-                    UInt64Type::from_data(p),
-                ])))
-            }
-        }
-
-        let (i, o) = (InputPort::create(), OutputPort::create());
-        let (up, down) = (OutputPort::create(), InputPort::create());
-        unsafe {
-            connect(&i, &up);
-            connect(&down, &o);
-        }
-        let in_async = Arc::new(AtomicBool::new(false));
-        let sync_meta_decodes = Arc::new(AtomicUsize::new(0));
-        let sync_block_decodes = Arc::new(AtomicUsize::new(0));
-        let lim = BlockThreshold {
-            max_rows: 2,
-            max_bytes: usize::MAX,
-            cur_rows: 0,
-            cur_bytes: 0,
-        };
-        let dt = vec![DataType::Number(NumberDataType::UInt64)];
-        let mut ptr = TransformRowsFetcher::create(
-            i,
-            o,
+        let mixed_col = UInt64Type::from_data(vec![
+            compute_row_id(10, 0),
             0,
-            PhaseCheckedFetcher {
-                in_async: in_async.clone(),
-                sync_meta_decodes: sync_meta_decodes.clone(),
-                sync_block_decodes: sync_block_decodes.clone(),
-            },
-            false,
-            dt,
-            lim,
+            compute_row_id(20, 1),
+            compute_row_id(30, 2),
+            0,
+        ])
+        .wrap_nullable(Some(Bitmap::from([true, false, true, true, false])));
+        h.down.set_need_data();
+        h.up.push_data(Ok(DataBlock::new_from_columns(vec![mixed_col])));
+        h.up.finish();
+        let outs = h.drive(false).await?;
+        assert_eq!(
+            outs.iter().map(DataBlock::num_rows).collect::<Vec<_>>(),
+            vec![3, 2]
         );
-        let p = unsafe { ptr.as_any() }
-            .downcast_mut::<TransformRowsFetcher<PhaseCheckedFetcher>>()
-            .unwrap();
-
-        let ids = vec![compute_row_id(1, 0), compute_row_id(2, 1)];
-        down.set_need_data();
-        up.push_data(Ok(DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(ids),
-        ])));
-
-        loop {
-            match p.event()? {
-                Event::Async => {
-                    in_async.store(true, Ordering::SeqCst);
-                    p.async_process().await?;
-                    in_async.store(false, Ordering::SeqCst);
-                }
-                Event::Sync => p.process()?,
-                Event::NeedConsume => {
-                    assert_eq!(down.pull_data().unwrap()?.num_rows(), 2);
-                    break;
-                }
-                other => panic!("unexpected event: {other:?}"),
-            }
-        }
-        assert_eq!(sync_meta_decodes.load(Ordering::SeqCst), 1);
-        assert_eq!(sync_block_decodes.load(Ordering::SeqCst), 1);
-
-        // Downstream early finish cleanly cancels processor and closes upstream port.
-        down.finish();
-        assert!(matches!(p.event()?, Event::Finished));
-        assert!(up.is_finished());
+        assert_eq!(h.counters.poll_io_calls.load(Ordering::SeqCst), 6);
+        assert!(h.counters.meta_fetches.load(Ordering::SeqCst) >= 2);
         Ok(())
     }
 }

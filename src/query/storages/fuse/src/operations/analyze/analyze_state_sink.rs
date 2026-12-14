@@ -75,12 +75,9 @@ use crate::io::SegmentsIO;
 use crate::operations::analyze::AnalyzeAccumulator;
 use crate::operations::analyze::AnalyzeCollectSource;
 use crate::operations::analyze::AnalyzeSegmentProgress;
-use crate::operations::analyze::AnalyzeWorkHub;
-use crate::operations::analyze::FetchedSegment;
-use crate::operations::analyze::PreparedStatsWrite;
-use crate::operations::analyze::RawScannedBlock;
+use crate::operations::analyze::SegmentAnalyzeStepper;
 use crate::operations::analyze::SegmentAnalyzer;
-use crate::operations::analyze::SegmentScanPlan;
+use crate::operations::analyze::TransformAnalyzeBlock;
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::util::set_backoff;
 
@@ -187,7 +184,6 @@ impl FuseTable {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let analyzer = SegmentAnalyzer::try_create(self, &ctx, &options)?;
         let progress = AnalyzeSegmentProgress::new(snapshot.segments.len(), max_threads);
-        let hub = AnalyzeWorkHub::new();
         pipeline.add_source(
             |output| {
                 AnalyzeCollectSource::try_create(
@@ -195,11 +191,20 @@ impl FuseTable {
                     ctx.clone(),
                     analyzer.clone(),
                     progress.clone(),
-                    hub.clone(),
                 )
             },
             max_threads,
         )?;
+        pipeline.resize(std::cmp::max(max_threads * 2, 10), true)?;
+        pipeline.add_transform(|input, output| {
+            TransformAnalyzeBlock::try_create(
+                input,
+                output,
+                ctx.clone(),
+                analyzer.clone(),
+                progress.clone(),
+            )
+        })?;
         pipeline.try_resize(1)?;
         pipeline.add_sink(|input| {
             SinkAnalyzeState::create(
@@ -217,27 +222,18 @@ impl FuseTable {
 struct RebaseContext {
     appended: Vec<Location>,
     next_segment: usize,
+    stepper: SegmentAnalyzeStepper,
     target_snapshot: Arc<TableSnapshot>,
 }
 
-struct RebaseSegmentScan {
-    plan: SegmentScanPlan,
-    next_pos: usize,
-    changed: bool,
-}
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalyzeStep {
     /// Merge the accumulators shipped by the collect sources.
     MergeSources,
     /// Finish the histogram inputs that need the merged accumulator or a second scan.
     CollectHistogram,
     CommitStatistics,
-    RebaseFetchSegment,
-    RebasePlanSegment(FetchedSegment),
-    RebaseFetchBlock(RebaseSegmentScan),
-    RebaseSketchBlock(RebaseSegmentScan, RawScannedBlock),
-    RebaseWriteStats(PreparedStatsWrite),
-    RebaseFinishKll,
+    Rebase,
     Finished,
 }
 
@@ -469,6 +465,7 @@ impl SinkAnalyzeState {
         Ok(Some(RebaseContext {
             appended,
             next_segment: 0,
+            stepper: SegmentAnalyzeStepper::Done,
             target_snapshot: latest,
         }))
     }
@@ -486,7 +483,7 @@ impl SinkAnalyzeState {
             };
             if let Some(rebase) = self.prepare_rebase(table, snapshot.clone())? {
                 self.rebase = Some(rebase);
-                self.step = AnalyzeStep::RebaseFetchSegment;
+                self.step = AnalyzeStep::Rebase;
                 return Ok(());
             }
 
@@ -648,19 +645,18 @@ impl Processor for SinkAnalyzeState {
         }
 
         if self.input_port.is_finished() {
-            return Ok(match &self.step {
+            return Ok(match self.step {
                 AnalyzeStep::MergeSources => {
                     self.step = AnalyzeStep::CollectHistogram;
                     Event::Async
                 }
-                AnalyzeStep::CollectHistogram
-                | AnalyzeStep::CommitStatistics
-                | AnalyzeStep::RebaseFetchSegment
-                | AnalyzeStep::RebaseFetchBlock(_)
-                | AnalyzeStep::RebaseWriteStats(_)
-                | AnalyzeStep::RebaseFinishKll => Event::Async,
-                AnalyzeStep::RebasePlanSegment(_) | AnalyzeStep::RebaseSketchBlock(..) => {
-                    Event::Sync
+                AnalyzeStep::CollectHistogram | AnalyzeStep::CommitStatistics => Event::Async,
+                AnalyzeStep::Rebase => {
+                    if self.rebase.as_ref().is_some_and(|r| r.stepper.is_sync()) {
+                        Event::Sync
+                    } else {
+                        Event::Async
+                    }
                 }
                 AnalyzeStep::Finished => Event::Finished,
             });
@@ -677,7 +673,7 @@ impl Processor for SinkAnalyzeState {
 
     fn process(&mut self) -> Result<()> {
         if let Some(mut data_block) = self.input_data.take() {
-            debug_assert!(matches!(self.step, AnalyzeStep::MergeSources));
+            debug_assert_eq!(self.step, AnalyzeStep::MergeSources);
             assert!(data_block.is_empty());
             if let Some(acc) = data_block
                 .take_meta()
@@ -687,60 +683,17 @@ impl Processor for SinkAnalyzeState {
             }
             return Ok(());
         }
-
-        match std::mem::replace(&mut self.step, AnalyzeStep::Finished) {
-            AnalyzeStep::RebasePlanSegment(fetched) => {
-                match self.analyzer.plan_segment(fetched, &mut self.acc)? {
-                    Some(plan) => {
-                        self.step = AnalyzeStep::RebaseFetchBlock(RebaseSegmentScan {
-                            plan,
-                            next_pos: 0,
-                            changed: false,
-                        });
-                    }
-                    None => {
-                        self.step = AnalyzeStep::RebaseFetchSegment;
-                    }
-                }
-            }
-            AnalyzeStep::RebaseSketchBlock(mut scan, raw_block) => {
-                let (block_idx, persisted_hll, persisted_top_n) = self
-                    .analyzer
-                    .sketch_and_fold_block(raw_block, scan.plan.rescan_top_n, &mut self.acc)?;
-                if let Some(hll) = persisted_hll {
-                    scan.plan.persisted.block_hlls[block_idx] = hll;
-                    scan.changed = true;
-                }
-                if let Some(top_n) = persisted_top_n {
-                    scan.plan.persisted.block_top_ns[block_idx] = top_n;
-                    scan.changed = true;
-                }
-                scan.next_pos += 1;
-                if scan.next_pos < scan.plan.scan_blocks.len() {
-                    self.step = AnalyzeStep::RebaseFetchBlock(scan);
-                } else if scan.changed {
-                    let prepared = self.analyzer.prepare_persisted_block_stats_write(
-                        &scan.plan.location,
-                        scan.plan.summary,
-                        scan.plan.block_metas,
-                        scan.plan.persisted,
-                    )?;
-                    self.step = AnalyzeStep::RebaseWriteStats(prepared);
-                } else {
-                    self.step = AnalyzeStep::RebaseFetchSegment;
-                }
-            }
-            other => {
-                self.step = other;
-                return Err(ErrorCode::Internal("SinkAnalyzeState invalid sync state"));
-            }
-        }
-        Ok(())
+        debug_assert_eq!(self.step, AnalyzeStep::Rebase);
+        self.rebase
+            .as_mut()
+            .expect("rebase context must exist during sync rebase")
+            .stepper
+            .step_sync(&self.analyzer, &mut self.acc)
     }
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
-        match std::mem::replace(&mut self.step, AnalyzeStep::Finished) {
+        match self.step {
             AnalyzeStep::CollectHistogram => {
                 let ready = match &self.histogram {
                     HistogramState::Window { .. } => self.receive_window_histograms().await?,
@@ -751,73 +704,33 @@ impl Processor for SinkAnalyzeState {
                     }
                     HistogramState::None | HistogramState::KllFast => true,
                 };
-                self.step = if ready {
-                    AnalyzeStep::CommitStatistics
-                } else {
-                    AnalyzeStep::CollectHistogram
-                };
+                if ready {
+                    self.step = AnalyzeStep::CommitStatistics;
+                }
             }
-            AnalyzeStep::CommitStatistics => {
-                self.try_commit_or_start_rebase().await?;
-            }
-            AnalyzeStep::RebaseFetchSegment => {
-                let next_loc = {
-                    let rebase = self
-                        .rebase
-                        .as_mut()
-                        .expect("rebase context must exist during RebaseFetchSegment");
+            AnalyzeStep::CommitStatistics => self.try_commit_or_start_rebase().await?,
+            AnalyzeStep::Rebase => {
+                let rebase = self.rebase.as_mut().expect("rebase context must exist");
+                if rebase.stepper.is_done() {
                     if rebase.next_segment < rebase.appended.len() {
                         let loc = rebase.appended[rebase.next_segment].clone();
                         rebase.next_segment += 1;
-                        Some(loc)
+                        rebase.stepper = SegmentAnalyzeStepper::FetchSeg(loc);
                     } else {
-                        None
-                    }
-                };
-                match next_loc {
-                    Some(location) => {
-                        let fetched = self.analyzer.fetch_segment(location).await?;
-                        self.step = AnalyzeStep::RebasePlanSegment(fetched);
-                    }
-                    None => {
-                        self.step = AnalyzeStep::RebaseFinishKll;
+                        let rebase = self.rebase.take().unwrap();
+                        self.extend_kll_full_histograms(&rebase.appended).await?;
+                        log::info!(
+                            "ANALYZE rebased statistics over {} appended segments",
+                            rebase.appended.len()
+                        );
+                        self.snapshot = rebase.target_snapshot;
+                        self.step = AnalyzeStep::CommitStatistics;
+                        return Ok(());
                     }
                 }
+                rebase.stepper.step_async(&self.analyzer).await?;
             }
-            AnalyzeStep::RebaseFetchBlock(scan) => {
-                let block_idx = scan.plan.scan_blocks[scan.next_pos];
-                let block_meta = scan.plan.block_metas[block_idx].clone();
-                let raw_block = self.analyzer.fetch_block(block_idx, block_meta).await?;
-                self.step = AnalyzeStep::RebaseSketchBlock(scan, raw_block);
-            }
-            AnalyzeStep::RebaseWriteStats(prepared) => {
-                self.analyzer.write_persisted_block_stats(prepared).await?;
-                self.step = AnalyzeStep::RebaseFetchSegment;
-            }
-            AnalyzeStep::RebaseFinishKll => {
-                let rebase = self
-                    .rebase
-                    .take()
-                    .expect("rebase context must exist during RebaseFinishKll");
-                // Columns without a collector were all NULL so far; their bounds come from the
-                // appended rows.
-                //
-                // Legacy segments (version < 2) are intentionally not handled here: they never reach
-                // the KLL sketches, so a column whose non-NULL values all live in them has no
-                // collector until this rebase, and the new collector does not count those legacy
-                // rows. This is an accepted limitation for these pre-current-format segments.
-                self.extend_kll_full_histograms(&rebase.appended).await?;
-                log::info!(
-                    "ANALYZE rebased statistics over {} appended segments",
-                    rebase.appended.len()
-                );
-                self.snapshot = rebase.target_snapshot;
-                self.step = AnalyzeStep::CommitStatistics;
-            }
-            other => {
-                self.step = other;
-                return Err(ErrorCode::Internal("SinkAnalyzeState invalid async state"));
-            }
+            AnalyzeStep::MergeSources | AnalyzeStep::Finished => unreachable!(),
         }
         Ok(())
     }

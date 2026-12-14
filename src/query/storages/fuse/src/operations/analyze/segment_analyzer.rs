@@ -525,6 +525,112 @@ impl SegmentAnalyzer {
     }
 }
 
+/// Reusable single-segment Async(IO) <-> Sync(CPU) stepper shared by rebase commits.
+pub enum SegmentAnalyzeStepper {
+    FetchSeg(Location),
+    Plan(FetchedSegment),
+    FetchBlk {
+        plan: SegmentScanPlan,
+        pos: usize,
+        changed: bool,
+    },
+    Sketch {
+        plan: SegmentScanPlan,
+        pos: usize,
+        changed: bool,
+        raw: RawScannedBlock,
+    },
+    Write(PreparedStatsWrite),
+    Done,
+}
+
+impl SegmentAnalyzeStepper {
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    pub fn is_sync(&self) -> bool {
+        matches!(self, Self::Plan(_) | Self::Sketch { .. })
+    }
+
+    pub fn step_sync(
+        &mut self,
+        analyzer: &SegmentAnalyzer,
+        acc: &mut AnalyzeAccumulator,
+    ) -> Result<()> {
+        match std::mem::replace(self, Self::Done) {
+            Self::Plan(fetched) => {
+                if let Some(plan) = analyzer.plan_segment(fetched, acc)? {
+                    *self = Self::FetchBlk {
+                        plan,
+                        pos: 0,
+                        changed: false,
+                    };
+                }
+            }
+            Self::Sketch {
+                mut plan,
+                pos,
+                mut changed,
+                raw,
+            } => {
+                let (idx, hll, top_n) =
+                    analyzer.sketch_and_fold_block(raw, plan.rescan_top_n, acc)?;
+                if let Some(hll) = hll {
+                    plan.persisted.block_hlls[idx] = hll;
+                    changed = true;
+                }
+                if let Some(top_n) = top_n {
+                    plan.persisted.block_top_ns[idx] = top_n;
+                    changed = true;
+                }
+                let next = pos + 1;
+                if next < plan.scan_blocks.len() {
+                    *self = Self::FetchBlk {
+                        plan,
+                        pos: next,
+                        changed,
+                    };
+                } else if changed {
+                    *self = Self::Write(analyzer.prepare_persisted_block_stats_write(
+                        &plan.location,
+                        plan.summary,
+                        plan.block_metas,
+                        plan.persisted,
+                    )?);
+                }
+            }
+            _ => unreachable!("SegmentAnalyzeStepper::step_sync called in async/done state"),
+        }
+        Ok(())
+    }
+
+    #[async_backtrace::framed]
+    pub async fn step_async(&mut self, analyzer: &SegmentAnalyzer) -> Result<()> {
+        match std::mem::replace(self, Self::Done) {
+            Self::FetchSeg(loc) => {
+                *self = Self::Plan(analyzer.fetch_segment(loc).await?);
+            }
+            Self::FetchBlk { plan, pos, changed } => {
+                let idx = plan.scan_blocks[pos];
+                let meta = plan.block_metas[idx].clone();
+                let raw = analyzer.fetch_block(idx, meta).await?;
+                *self = Self::Sketch {
+                    plan,
+                    pos,
+                    changed,
+                    raw,
+                };
+            }
+            Self::Write(prepared) => {
+                analyzer.write_persisted_block_stats(prepared).await?;
+            }
+            _ => unreachable!("SegmentAnalyzeStepper::step_async called in sync/done state"),
+        }
+        Ok(())
+    }
+}
+
 /// The statistics one table column takes part in.
 #[derive(Default)]
 struct ColumnRoles {

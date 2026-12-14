@@ -19,23 +19,28 @@ import sys
 from pathlib import Path
 
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+MOD_OPEN_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+\w+\s*\{")
 SPAWN_BLOCKING_RE = re.compile(r"\b(?:try_)?spawn_blocking\s*\(")
 FN_DEF_RE = re.compile(r"\bfn\s+(?:try_)?spawn_blocking\b")
-
-# `GlobalIORuntime::instance().spawn(...)` or `let rt = GlobalIORuntime::instance(); ... rt.spawn(...)`
 DIRECT_IO_SPAWN_RE = re.compile(
     r"GlobalIORuntime\s*::\s*instance\s*\(\s*\)\s*\.\s*spawn(?:_named)?\s*\("
 )
 IO_RT_BIND_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*GlobalIORuntime\s*::\s*instance\s*\(\s*\)\s*;"
 )
-
-# Synchronous CPU-heavy calls that must never run directly inside a `GlobalIORuntime` task.
 FORBIDDEN_IO_CPU_CALL_RE = re.compile(
     r"\.\s*(?:deserialize_files|deserialize_chunks|deserialize_chunks_with_meta|"
     r"deserialize_chunks_with_part_info|deserialize_parquet_files|read_by_meta|"
     r"block_metas)\s*\(|\bserialize_block\s*\("
 )
+COMMENT_OR_STR_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r"|r(#*)\"[\s\S]*?\"\1"
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"
+    r"|\"(?:\\[\s\S]|[^\"\\])*\""
+)
+NON_NEWLINE_RE = re.compile(r"[^\n]")
 
 # Strict allowlist for blocking OS syscalls, FFI/IPC, meta runtime bridges,
 # and permit-bounded non-pipeline metadata compaction.
@@ -52,105 +57,29 @@ ALLOWED_SPAWN_BLOCKING: dict[str, int] = {
     # Metadata-only `OPTIMIZE TABLE COMPACT SEGMENT`, bounded by `decode_permits` (max_threads).
     "src/query/storages/fuse/src/operations/mutation/mutator/segment_compact_mutator.rs": 2,
 }
-
-# Implementation file defining `spawn_blocking` itself.
-SKIP_FILES: set[str] = {
-    "src/common/base/src/runtime/runtime.rs",
-}
+SKIP_FILES: set[str] = {"src/common/base/src/runtime/runtime.rs"}
 
 
 def strip_test_module(source: str) -> str:
-    """Truncate a Rust file at its trailing `#[cfg(test)]` module, if any."""
     lines = source.splitlines(keepends=True)
     for idx, line in enumerate(lines):
-        if CFG_TEST_RE.match(line):
-            # Look ahead past attributes/comments for `mod tests`.
-            for look in lines[idx + 1 : idx + 6]:
-                if re.match(r"^\s*(?:pub\s+)?mod\s+\w+\s*\{", look):
-                    return "".join(lines[:idx])
+        if CFG_TEST_RE.match(line) and any(
+            MOD_OPEN_RE.match(look) for look in lines[idx + 1 : idx + 6]
+        ):
+            return "".join(lines[:idx])
     return source
 
 
 def strip_comments_and_strings(source: str) -> str:
-    """Replace comments and string literals with spaces while preserving line numbers."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-        # Line comment
-        if ch == "/" and nxt == "/":
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        # Block comment (supports nesting in Rust)
-        if ch == "/" and nxt == "*":
-            depth = 1
-            out.append("  ")
-            i += 2
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    out.append("  ")
-                    i += 2
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    out.append("  ")
-                    i += 2
-                else:
-                    out.append("\n" if source[i] == "\n" else " ")
-                    i += 1
-            continue
-        # Raw string literal r"...", r#"..."#
-        if ch == "r" and (nxt == '"' or nxt == "#"):
-            j = i + 1
-            hashes = 0
-            while j < n and source[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and source[j] == '"':
-                out.append(" " * (j - i + 1))
-                i = j + 1
-                end_seq = '"' + "#" * hashes
-                while i < n:
-                    if source.startswith(end_seq, i):
-                        out.append(" " * len(end_seq))
-                        i += len(end_seq)
-                        break
-                    out.append("\n" if source[i] == "\n" else " ")
-                    i += 1
-                continue
-        # Regular string literal "..."
-        if ch == '"':
-            out.append(" ")
-            i += 1
-            while i < n:
-                if source[i] == "\\" and i + 1 < n:
-                    out.append(" " if source[i + 1] != "\n" else " \n")
-                    i += 2
-                elif source[i] == '"':
-                    out.append(" ")
-                    i += 1
-                    break
-                else:
-                    out.append("\n" if source[i] == "\n" else " ")
-                    i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    return COMMENT_OR_STR_RE.sub(lambda m: NON_NEWLINE_RE.sub(" ", m.group(0)), source)
 
 
 def find_balanced_paren_end(text: str, open_idx: int) -> int:
-    """Given index of `(`, return index just past matching `)` or len(text)."""
     depth = 0
     for idx in range(open_idx, len(text)):
-        c = text[idx]
-        if c == "(":
+        if text[idx] == "(":
             depth += 1
-        elif c == ")":
+        elif text[idx] == ")":
             depth -= 1
             if depth == 0:
                 return idx + 1
@@ -158,49 +87,33 @@ def find_balanced_paren_end(text: str, open_idx: int) -> int:
 
 
 def find_spawn_blocking_calls(source: str) -> list[int]:
-    """Return 1-based line numbers of `spawn_blocking` / `try_spawn_blocking` calls."""
     cleaned = strip_comments_and_strings(strip_test_module(source))
-    hits: list[int] = []
-    for lineno, line in enumerate(cleaned.splitlines(), 1):
-        if FN_DEF_RE.search(line):
-            continue
-        for _ in SPAWN_BLOCKING_RE.finditer(line):
-            hits.append(lineno)
-    return hits
+    return [
+        lineno
+        for lineno, line in enumerate(cleaned.splitlines(), 1)
+        if not FN_DEF_RE.search(line)
+        for _ in SPAWN_BLOCKING_RE.finditer(line)
+    ]
 
 
 def find_cpu_work_in_io_spawns(source: str) -> list[tuple[int, str]]:
-    """Return `(lineno, matched_call)` for CPU-heavy calls directly inside GlobalIORuntime spawns."""
     cleaned = strip_comments_and_strings(strip_test_module(source))
-    spawn_matches: list[int] = []
-    for m in DIRECT_IO_SPAWN_RE.finditer(cleaned):
-        spawn_matches.append(m.end() - 1)
-
+    spawns = [m.end() - 1 for m in DIRECT_IO_SPAWN_RE.finditer(cleaned)]
     for bind in IO_RT_BIND_RE.finditer(cleaned):
-        var = re.escape(bind.group(1))
-        var_spawn_re = re.compile(rf"\b{var}\s*\.\s*spawn(?:_named)?\s*\(")
-        for m in var_spawn_re.finditer(cleaned, bind.end()):
-            spawn_matches.append(m.end() - 1)
+        var_re = re.compile(rf"\b{re.escape(bind.group(1))}\s*\.\s*spawn(?:_named)?\s*\(")
+        spawns.extend(m.end() - 1 for m in var_re.finditer(cleaned, bind.end()))
 
     findings: list[tuple[int, str]] = []
     seen: set[tuple[int, str]] = set()
-    for open_idx in sorted(set(spawn_matches)):
-        end_idx = find_balanced_paren_end(cleaned, open_idx)
-        body = cleaned[open_idx:end_idx]
+    for open_idx in sorted(set(spawns)):
+        body = cleaned[open_idx : find_balanced_paren_end(cleaned, open_idx)]
         base_line = cleaned.count("\n", 0, open_idx) + 1
         for hit in FORBIDDEN_IO_CPU_CALL_RE.finditer(body):
-            lineno = base_line + body.count("\n", 0, hit.start())
-            call = hit.group(0).strip()
-            key = (lineno, call)
+            key = (base_line + body.count("\n", 0, hit.start()), hit.group(0).strip())
             if key not in seen:
                 seen.add(key)
                 findings.append(key)
     return findings
-
-
-def is_test_path(rel: str) -> bool:
-    parts = Path(rel).parts
-    return "tests" in parts or "benches" in parts or "examples" in parts
 
 
 def main(repo_root: Path | None = None) -> int:
@@ -213,19 +126,15 @@ def main(repo_root: Path | None = None) -> int:
         check=True,
     )
     files = sorted(set(proc.stdout.splitlines()))
-
-    violations: list[str] = []
-    stale: list[str] = []
-    seen_allowlist: set[str] = set()
+    violations, stale, seen_allowlist = [], [], set()
 
     for rel in files:
-        if rel in SKIP_FILES or is_test_path(rel):
+        if rel in SKIP_FILES or any(p in ("tests", "benches", "examples") for p in Path(rel).parts):
             continue
         path = root / rel
         if not path.is_file():
             continue
         source = path.read_text(encoding="utf-8", errors="ignore")
-
         sb_hits = find_spawn_blocking_calls(source)
         allowed = ALLOWED_SPAWN_BLOCKING.get(rel, 0)
         if sb_hits:
@@ -234,41 +143,23 @@ def main(repo_root: Path | None = None) -> int:
             lines_str = ", ".join(f"L{ln}" for ln in sb_hits)
             violations.append(
                 f"  {rel}: found {len(sb_hits)} `spawn_blocking` call(s) ({lines_str}), "
-                f"allowed={allowed}. Do not dispatch CPU work via `spawn_blocking` "
-                "(it uses GlobalIORuntime's blocking pool); separate IO (`Event::Async`) "
-                "and CPU (`Event::Sync` on `QueryWorkerPool`) in pipeline processors."
+                f"allowed={allowed}. Separate IO (`Event::Async`) and CPU (`Event::Sync`)."
             )
         elif len(sb_hits) < allowed:
-            stale.append(
-                f"  {rel}: `spawn_blocking` count decreased from {allowed} to {len(sb_hits)}; "
-                "update ALLOWED_SPAWN_BLOCKING"
-            )
-
+            stale.append(f"  {rel}: `spawn_blocking` count decreased {allowed} -> {len(sb_hits)}")
         for lineno, call in find_cpu_work_in_io_spawns(source):
             violations.append(
-                f"  {rel}:L{lineno}: synchronous CPU call `{call}` directly inside "
-                "`GlobalIORuntime` spawn. Keep `GlobalIORuntime` tasks pure IO and run "
-                "CPU decode/sketching/serialization in `Processor::process` (`Event::Sync`)."
+                f"  {rel}:L{lineno}: synchronous CPU call `{call}` inside `GlobalIORuntime` spawn."
             )
 
     for rel in sorted(set(ALLOWED_SPAWN_BLOCKING) - seen_allowlist):
         if rel not in files:
-            stale.append(f"  {rel}: file removed; remove from ALLOWED_SPAWN_BLOCKING")
+            stale.append(f"  {rel}: file removed; update ALLOWED_SPAWN_BLOCKING")
 
     if violations or stale:
-        if violations:
-            print("FAILED: IO/CPU runtime boundary violations detected:", file=sys.stderr)
-            for v in violations:
-                print(v, file=sys.stderr)
-        if stale:
-            print(
-                "FAILED: Update ALLOWED_SPAWN_BLOCKING in scripts/ci/ci-check-runtime-usage.py:",
-                file=sys.stderr,
-            )
-            for s in stale:
-                print(s, file=sys.stderr)
+        for msg in violations + stale:
+            print(msg, file=sys.stderr)
         return 1
-
     print(
         f"OK: {len(files)} Rust files checked "
         f"({sum(ALLOWED_SPAWN_BLOCKING.values())} allowlisted OS/IPC spawn_blocking calls, "

@@ -14,20 +14,17 @@
 
 //! Streaming lineage-gather pipeline source with strict IO/CPU runtime separation.
 //!
-//! Following the `LineagePartitioner + LineageWorker` pipeline pattern:
-//! - `LineageIoProcessor` (an `Event::Async`-only source processor in the pipe) owns all
-//!   async S3 reads on `GlobalIORuntime`, never pushes data blocks, and automatically
-//!   aborts in-flight reads when dropped by the pipeline executor.
-//! - `N` `LineageWorker` processors run all CPU work (cluster-key decoding, lineage
-//!   planning, Parquet page cutting, page decoding, and output block gathering) on
-//!   `QueryWorkerPool` (`PipeWkr-*`) via `Event::Sync`.
+//! - `LineageIoProcessor` (`Event::Async`-only source) owns S3 reads and lightweight Parquet
+//!   page-header cutting (`StreamCut`) on `GlobalIORuntime`, automatically aborting in-flight
+//!   reads when dropped by the pipeline executor.
+//! - `N` `LineageWorker` processors run all CPU work (key decoding, lineage planning, page
+//!   decoding, and output block gathering) on `QueryWorkerPool` (`PipeWkr-*`) via `Event::Sync`.
 
 use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -207,9 +204,8 @@ pub fn build_recluster_lineage_pipeline(
     ));
     for _ in 0..workers {
         let out = OutputPort::create();
-        let worker = LineageWorker::new(hub.clone(), out.clone());
         items.push(PipeItem::create(
-            ProcessorPtr::create(Box::new(worker)),
+            ProcessorPtr::create(Box::new(LineageWorker::new(hub.clone(), out.clone()))),
             vec![],
             vec![out],
         ));
@@ -307,13 +303,6 @@ enum OutputState {
     Done,
 }
 
-struct ReadRequest {
-    unit: usize,
-    start: usize,
-    loc: String,
-    range: Range<u64>,
-}
-
 struct KeyPhaseState {
     key_reads: VecDeque<(usize, PartInfoPtr, BlockReadResult)>,
     key_blocks: Vec<Option<DataBlock>>,
@@ -323,8 +312,6 @@ struct KeyPhaseState {
 
 struct StreamState {
     plan: Arc<LineagePlan>,
-    /// `None` only while one pipeline CPU worker is running `StreamCut::add_bytes`.
-    cut: Option<StreamCut>,
     fields: Vec<Vec<FieldState>>,
     ready_rows: Vec<usize>,
     pending: Vec<usize>,
@@ -334,26 +321,13 @@ struct StreamState {
     fetched: usize,
     gathered_rows: usize,
     total_rows: usize,
-    read_requests: VecDeque<ReadRequest>,
-    reads_in_flight: usize,
-    completed_reads: VecDeque<(usize, usize, Buffer)>,
     decode_queue: BTreeMap<(usize, usize, usize, u32), DecodeWork>,
     decodes_in_flight: usize,
     gather_queue: VecDeque<usize>,
     gathers_in_flight: usize,
-    read_count: u64,
-    read_bytes: u64,
 }
 
 impl StreamState {
-    fn enqueue_cut_works(&mut self, works: &mut Vec<DecodeWork>) {
-        for w in works.drain(..) {
-            self.fetched += w.bytes;
-            self.decode_queue
-                .insert((w.priority, w.run, w.field, w.seq), w);
-        }
-    }
-
     fn queue_if_ready(&mut self, output: usize) {
         if output < self.hi
             && self.pending[output] == 0
@@ -364,66 +338,30 @@ impl StreamState {
         }
     }
 
-    fn refill_read_requests(&mut self, input: &TaskInput, io_limit: usize, budget: usize) -> bool {
-        let Some(cut) = self.cut.as_mut() else {
-            return false;
-        };
-        if self.hi > cut.hi {
-            cut.hi = self.hi;
-            for u in std::mem::take(&mut cut.parked) {
-                cut.push_candidate(u, input, &self.plan.bounds);
-            }
-        }
-        let mut added = false;
-        while self.reads_in_flight + self.read_requests.len() < io_limit {
-            let Some(Reverse((_, _, unit))) = cut.candidates.pop() else {
-                break;
-            };
-            let Some(w) = cut.window(unit, input, &self.plan.bounds) else {
-                continue;
-            };
-            if !w.eligible {
-                cut.parked.push(unit);
-                continue;
-            }
-            let ru = &mut cut.units[unit];
-            if !ru.once && self.fetched > budget {
-                cut.candidates.push(Reverse((w.priority, ru.run, unit)));
-                break;
-            }
-            ru.fetched = w.range.end;
-            ru.once = false;
-            let range = ru.offset + w.range.start as u64..ru.offset + w.range.end as u64;
-            let loc = input.runs[ru.run].files[ru.file].clone();
-            self.read_count += 1;
-            self.read_bytes += range.end - range.start;
-            self.read_requests.push_back(ReadRequest {
-                unit,
-                start: w.range.start,
-                loc,
-                range,
-            });
-            cut.push_candidate(unit, input, &self.plan.bounds);
-            added = true;
-        }
-        added
-    }
-
-    fn is_quiescent(&self) -> bool {
-        self.cut.is_some()
-            && self.reads_in_flight == 0
-            && self.read_requests.is_empty()
-            && self.completed_reads.is_empty()
-            && self.decodes_in_flight == 0
+    fn workers_idle(&self) -> bool {
+        self.decodes_in_flight == 0
             && self.decode_queue.is_empty()
             && self.gathers_in_flight == 0
             && self.gather_queue.is_empty()
+    }
+
+    fn lagging_fields(&self) -> Vec<(usize, usize)> {
+        self.fields
+            .iter()
+            .enumerate()
+            .flat_map(|(r, fs)| {
+                let needed = self.plan.bounds[r][self.hi] as usize;
+                fs.iter()
+                    .enumerate()
+                    .filter(move |(_, f)| f.rows < needed)
+                    .map(move |(f, _)| (r, f))
+            })
+            .collect()
     }
 }
 
 enum HubPhase {
     KeyPhase(KeyPhaseState),
-    Planning,
     Streaming(StreamState),
     Finished,
 }
@@ -469,11 +407,6 @@ enum CpuTask {
         part: PartInfoPtr,
         raw: BlockReadResult,
     },
-    CutBytes {
-        cut: StreamCut,
-        batch: Vec<(usize, usize, Buffer)>,
-        plan: Arc<LineagePlan>,
-    },
     PageDecode(DecodeWork),
     GatherOutput {
         output: usize,
@@ -488,8 +421,8 @@ enum PopResult {
     Finished,
 }
 
-/// Shared coordinator between the pure-IO `LineageIoProcessor` (`GlobalIORuntime`) and
-/// the parallel `LineageWorker` CPU processors (`QueryWorkerPool` `PipeWkr-*`).
+/// Shared coordinator between `LineageIoProcessor` (`GlobalIORuntime`) and
+/// `LineageWorker` CPU processors (`QueryWorkerPool` `PipeWkr-*`).
 struct LineageHub {
     input: Arc<TaskInput>,
     reader: Arc<BlockReader>,
@@ -556,6 +489,15 @@ impl LineageHub {
         })
     }
 
+    fn wake(&self, io: bool, cpu: bool) {
+        if io {
+            self.io_wake.notify_waiters();
+        }
+        if cpu {
+            self.cpu_wake.notify_waiters();
+        }
+    }
+
     fn fail(&self, err: ErrorCode) {
         {
             let mut g = self.inner.lock();
@@ -563,17 +505,12 @@ impl LineageHub {
                 g.error = Some(err);
             }
         }
-        self.io_wake.notify_waiters();
-        self.cpu_wake.notify_waiters();
+        self.wake(true, true);
     }
 
     fn cancel(&self) {
-        {
-            let mut g = self.inner.lock();
-            g.cancelled = true;
-        }
-        self.io_wake.notify_waiters();
-        self.cpu_wake.notify_waiters();
+        self.inner.lock().cancelled = true;
+        self.wake(true, true);
     }
 
     fn is_stopped(&self) -> bool {
@@ -591,7 +528,15 @@ impl LineageHub {
         ))
     }
 
-    async fn run_phase1_key_reads(&self) -> Result<()> {
+    async fn run_io(&self) -> Result<()> {
+        self.run_key_reads().await?;
+        let Some(plan) = self.wait_for_plan().await? else {
+            return Ok(());
+        };
+        self.run_data_reads(plan).await
+    }
+
+    async fn run_key_reads(&self) -> Result<()> {
         let num_runs = self.input.runs.len();
         let mut in_flight: AbortSet<Result<(usize, PartInfoPtr, BlockReadResult)>> =
             AbortSet::default();
@@ -621,7 +566,6 @@ impl LineageHub {
                     Ok((run_idx, part, data))
                 }));
             }
-
             if in_flight.0.is_empty() {
                 return Ok(());
             }
@@ -633,223 +577,208 @@ impl LineageHub {
             };
             if let Some(res) = item {
                 let (run_idx, part, raw) = joined(res)?;
-                let wake = {
-                    let mut g = self.inner.lock();
-                    if g.cancelled || g.error.is_some() {
-                        return Ok(());
-                    }
-                    if let HubPhase::KeyPhase(kp) = &mut g.phase {
-                        kp.key_reads.push_back((run_idx, part, raw));
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if wake {
+                let mut g = self.inner.lock();
+                if g.cancelled || g.error.is_some() {
+                    return Ok(());
+                }
+                if let HubPhase::KeyPhase(kp) = &mut g.phase {
+                    kp.key_reads.push_back((run_idx, part, raw));
+                    drop(g);
                     self.cpu_wake.notify_waiters();
                 }
             }
         }
     }
 
-    async fn run_phase2_data_reads(&self) -> Result<()> {
+    async fn wait_for_plan(&self) -> Result<Option<Arc<LineagePlan>>> {
+        loop {
+            let notified = self.io_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let g = self.inner.lock();
+                if g.cancelled || g.error.is_some() || matches!(g.phase, HubPhase::Finished) {
+                    return Ok(None);
+                }
+                if let HubPhase::Streaming(st) = &g.phase {
+                    return Ok(Some(st.plan.clone()));
+                }
+            }
+            self.abort.try_check_aborting()?;
+            let _ = tokio::time::timeout(WAIT_SLICE, notified).await;
+        }
+    }
+
+    fn publish_decode_works(&self, works: &mut Vec<DecodeWork>) {
+        let mut g = self.inner.lock();
+        if g.cancelled || g.error.is_some() {
+            works.clear();
+            return;
+        }
+        if let HubPhase::Streaming(st) = &mut g.phase {
+            for w in works.drain(..) {
+                st.fetched += w.bytes;
+                st.decode_queue
+                    .insert((w.priority, w.run, w.field, w.seq), w);
+            }
+            drop(g);
+            self.cpu_wake.notify_waiters();
+        }
+    }
+
+    async fn run_data_reads(&self, plan: Arc<LineagePlan>) -> Result<()> {
+        let mut cut = StreamCut::new(&self.input, &plan.bounds);
         let mut in_flight: AbortSet<Result<(usize, usize, Buffer)>> = AbortSet::default();
+        let (mut read_count, mut read_bytes) = (0u64, 0u64);
 
         loop {
             let notified = self.io_wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let mut to_spawn = Vec::new();
-            let done = {
+            let (hi, fetched, lagging_if_quiescent) = {
                 let mut g = self.inner.lock();
                 if g.cancelled || g.error.is_some() || matches!(g.phase, HubPhase::Finished) {
-                    true
-                } else {
-                    if let HubPhase::Streaming(st) = &mut g.phase {
-                        let avail = self.io_limit.saturating_sub(in_flight.0.len());
-                        for _ in 0..avail {
-                            let Some(req) = st.read_requests.pop_front() else {
-                                break;
-                            };
-                            st.reads_in_flight += 1;
-                            to_spawn.push(req);
-                        }
-                    }
-                    false
+                    return Ok(());
                 }
+                let HubPhase::Streaming(st) = &mut g.phase else {
+                    return Ok(());
+                };
+                let workers_idle = st.workers_idle();
+                if in_flight.0.is_empty() && workers_idle && st.lo == st.outputs.len() {
+                    if st.gathered_rows != st.total_rows {
+                        return Err(ErrorCode::Internal(format!(
+                            "recluster lineage stream gathered {} of {} rows",
+                            st.gathered_rows, st.total_rows
+                        )));
+                    }
+                    log::info!(
+                        event = "recluster.lineage_stream_finished",
+                        runs = self.input.runs.len(),
+                        reads = read_count,
+                        read_bytes = read_bytes,
+                        elapsed :? = self.started_at.elapsed();
+                        "Recluster lineage stream finished"
+                    );
+                    g.phase = HubPhase::Finished;
+                    drop(g);
+                    self.cpu_wake.notify_waiters();
+                    return Ok(());
+                }
+                let lagging = (in_flight.0.is_empty() && workers_idle).then(|| st.lagging_fields());
+                (st.hi, st.fetched, lagging)
             };
-            if done {
-                return Ok(());
-            }
             self.abort.try_check_aborting()?;
 
-            for req in to_spawn {
-                let op = self.operator.clone();
-                in_flight.0.push(spawn(async move {
-                    Ok((
-                        req.unit,
-                        req.start,
-                        op.read_with(&req.loc).range(req.range).await?,
-                    ))
-                }));
+            if hi > cut.hi {
+                cut.hi = hi;
+                for u in std::mem::take(&mut cut.parked) {
+                    cut.push_candidate(u, &self.input, &plan.bounds);
+                }
             }
 
-            let mut first_done = None;
-            tokio::select! {
-                Some(res) = in_flight.0.next(), if !in_flight.0.is_empty() => {
-                    first_done = Some(res);
+            let mut spawned = false;
+            while in_flight.0.len() < self.io_limit {
+                let Some(Reverse((_, _, unit))) = cut.candidates.pop() else {
+                    break;
+                };
+                let Some(w) = cut.window(unit, &self.input, &plan.bounds) else {
+                    continue;
+                };
+                if !w.eligible {
+                    cut.parked.push(unit);
+                    continue;
                 }
+                let ru = &mut cut.units[unit];
+                if !ru.once && fetched > self.budget {
+                    cut.candidates.push(Reverse((w.priority, ru.run, unit)));
+                    break;
+                }
+                ru.fetched = w.range.end;
+                ru.once = false;
+                let range = ru.offset + w.range.start as u64..ru.offset + w.range.end as u64;
+                let loc = self.input.runs[ru.run].files[ru.file].clone();
+                read_count += 1;
+                read_bytes += range.end - range.start;
+                let op = self.operator.clone();
+                in_flight.0.push(spawn(async move {
+                    Ok((unit, w.range.start, op.read_with(&loc).range(range).await?))
+                }));
+                cut.push_candidate(unit, &self.input, &plan.bounds);
+                spawned = true;
+            }
+
+            if !spawned && let Some(lagging) = lagging_if_quiescent {
+                cut.flush_or_unblock(&lagging, &self.input, &plan.bounds)?;
+                if !cut.works.is_empty() {
+                    self.publish_decode_works(&mut cut.works);
+                }
+                continue;
+            }
+
+            let mut first = None;
+            tokio::select! {
+                Some(res) = in_flight.0.next(), if !in_flight.0.is_empty() => first = Some(res),
                 _ = &mut notified, if in_flight.0.len() < self.io_limit => {}
                 _ = tokio::time::sleep(WAIT_SLICE) => {}
             }
 
-            if let Some(res) = first_done {
-                let mut completed = vec![joined(res)?];
+            if let Some(res) = first {
+                let (unit, start, buf) = joined(res)?;
+                cut.add_bytes(unit, start, buf, &self.input, &plan.bounds)?;
                 while let Some(res) =
                     futures_util::FutureExt::now_or_never(in_flight.0.next()).flatten()
                 {
-                    completed.push(joined(res)?);
+                    let (unit, start, buf) = joined(res)?;
+                    cut.add_bytes(unit, start, buf, &self.input, &plan.bounds)?;
                 }
-                let wake = {
-                    let mut g = self.inner.lock();
-                    if g.cancelled || g.error.is_some() {
-                        return Ok(());
-                    }
-                    if let HubPhase::Streaming(st) = &mut g.phase {
-                        st.reads_in_flight = st.reads_in_flight.saturating_sub(completed.len());
-                        st.completed_reads.extend(completed);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if wake {
-                    self.cpu_wake.notify_waiters();
+                if !cut.works.is_empty() {
+                    self.publish_decode_works(&mut cut.works);
                 }
             }
         }
     }
 
-    /// Pop the next ready synchronous CPU task for a `LineageWorker`, or signal wait/finish.
-    fn try_pop_work(self: &Arc<Self>) -> Result<PopResult> {
+    fn try_pop_work(&self) -> Result<PopResult> {
         self.abort.try_check_aborting()?;
-
-        let mut wake_io = false;
-        let mut wake_cpu = false;
-        let result = {
-            let mut g = self.inner.lock();
-            loop {
-                if let Some(err) = &g.error {
-                    return Err(err.clone());
+        let mut g = self.inner.lock();
+        if let Some(err) = &g.error {
+            return Err(err.clone());
+        }
+        if g.cancelled {
+            return Ok(PopResult::Finished);
+        }
+        match &mut g.phase {
+            HubPhase::Finished => Ok(PopResult::Finished),
+            HubPhase::KeyPhase(kp) => Ok(match kp.key_reads.pop_front() {
+                Some((run_idx, part, raw)) => {
+                    PopResult::Work(CpuTask::KeyDecode { run_idx, part, raw })
                 }
-                if g.cancelled {
-                    break Ok(PopResult::Finished);
+                None => PopResult::Wait,
+            }),
+            HubPhase::Streaming(st) => {
+                if let Some(output) = st.gather_queue.pop_front() {
+                    let fields = build_gather_fields(st, &self.reader, &self.spec, output);
+                    let plan = st.plan.clone();
+                    st.gathers_in_flight += 1;
+                    return Ok(PopResult::Work(CpuTask::GatherOutput {
+                        output,
+                        plan,
+                        fields,
+                    }));
                 }
-                match &mut g.phase {
-                    HubPhase::Finished => break Ok(PopResult::Finished),
-                    HubPhase::Planning => break Ok(PopResult::Wait),
-                    HubPhase::KeyPhase(kp) => {
-                        if let Some((run_idx, part, raw)) = kp.key_reads.pop_front() {
-                            break Ok(PopResult::Work(CpuTask::KeyDecode { run_idx, part, raw }));
-                        }
-                        break Ok(PopResult::Wait);
-                    }
-                    HubPhase::Streaming(st) => {
-                        if st.refill_read_requests(&self.input, self.io_limit, self.budget) {
-                            wake_io = true;
-                        }
-                        if let Some(output) = st.gather_queue.pop_front() {
-                            let fields = build_gather_fields(st, &self.reader, &self.spec, output);
-                            let plan = st.plan.clone();
-                            st.gathers_in_flight += 1;
-                            break Ok(PopResult::Work(CpuTask::GatherOutput {
-                                output,
-                                plan,
-                                fields,
-                            }));
-                        }
-                        if !st.completed_reads.is_empty() && st.cut.is_some() {
-                            let cut = st.cut.take().unwrap();
-                            let batch: Vec<_> = st.completed_reads.drain(..).collect();
-                            let plan = st.plan.clone();
-                            break Ok(PopResult::Work(CpuTask::CutBytes { cut, batch, plan }));
-                        }
-                        if let Some((_, w)) = st.decode_queue.pop_first() {
-                            st.decodes_in_flight += 1;
-                            break Ok(PopResult::Work(CpuTask::PageDecode(w)));
-                        }
-                        if st.is_quiescent() {
-                            if st.lo == st.outputs.len() {
-                                if st.gathered_rows != st.total_rows {
-                                    let err = ErrorCode::Internal(format!(
-                                        "recluster lineage stream gathered {} of {} rows",
-                                        st.gathered_rows, st.total_rows
-                                    ));
-                                    g.error = Some(err.clone());
-                                    break Err(err);
-                                }
-                                log::info!(
-                                    event = "recluster.lineage_stream_finished",
-                                    runs = self.input.runs.len(),
-                                    reads = st.read_count,
-                                    read_bytes = st.read_bytes,
-                                    elapsed :? = self.started_at.elapsed();
-                                    "Recluster lineage stream finished"
-                                );
-                                g.phase = HubPhase::Finished;
-                                wake_io = true;
-                                wake_cpu = true;
-                                break Ok(PopResult::Finished);
-                            }
-                            let lagging: Vec<_> = st
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(r, fs)| {
-                                    let needed = st.plan.bounds[r][st.hi] as usize;
-                                    fs.iter()
-                                        .enumerate()
-                                        .filter(move |(_, f)| f.rows < needed)
-                                        .map(move |(f, _)| (r, f))
-                                })
-                                .collect();
-                            let mut works = Vec::new();
-                            {
-                                let cut = st.cut.as_mut().unwrap();
-                                cut.flush_or_unblock(&lagging, &self.input, &st.plan.bounds)?;
-                                std::mem::swap(&mut works, &mut cut.works);
-                            }
-                            st.enqueue_cut_works(&mut works);
-                            if st.refill_read_requests(&self.input, self.io_limit, self.budget) {
-                                wake_io = true;
-                            }
-                            wake_cpu = true;
-                            continue;
-                        }
-                        break Ok(PopResult::Wait);
-                    }
+                if let Some((_, w)) = st.decode_queue.pop_first() {
+                    st.decodes_in_flight += 1;
+                    return Ok(PopResult::Work(CpuTask::PageDecode(w)));
                 }
+                Ok(PopResult::Wait)
             }
-        };
-
-        if wake_io {
-            self.io_wake.notify_waiters();
         }
-        if wake_cpu {
-            self.cpu_wake.notify_waiters();
-        }
-        if let Err(err) = &result {
-            self.fail(err.clone());
-        }
-        result
     }
 
-    /// Execute one CPU task synchronously on the calling `QueryWorkerPool` (`PipeWkr-*`) thread.
     fn execute_cpu_task(&self, task: CpuTask) -> Result<Option<DataBlock>> {
         let res = match task {
             CpuTask::KeyDecode { run_idx, part, raw } => self.exec_key_decode(run_idx, part, raw),
-            CpuTask::CutBytes { cut, batch, plan } => self.exec_cut_bytes(cut, batch, plan),
             CpuTask::PageDecode(work) => self.exec_page_decode(work),
             CpuTask::GatherOutput {
                 output,
@@ -926,9 +855,7 @@ impl LineageHub {
                                 .ok_or_else(|| ErrorCode::Internal("recluster key block missing"))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let cols = std::mem::take(&mut kp.key_cols);
-                    g.phase = HubPhase::Planning;
-                    Some((blocks, cols))
+                    Some((blocks, std::mem::take(&mut kp.key_cols)))
                 } else {
                     None
                 }
@@ -937,7 +864,6 @@ impl LineageHub {
             }
         };
 
-        // Immediately run `PlanLineage` on this same `PipeWkr-*` thread to avoid a handoff hop.
         if let Some((key_blocks, key_cols)) = plan_inputs {
             return self.exec_plan_lineage(key_blocks, key_cols);
         }
@@ -969,16 +895,11 @@ impl LineageHub {
                     "recluster lineage produced no outputs for index merge",
                 ));
             }
-            {
-                let mut g = self.inner.lock();
-                g.phase = HubPhase::Finished;
-            }
-            self.io_wake.notify_waiters();
-            self.cpu_wake.notify_waiters();
+            self.inner.lock().phase = HubPhase::Finished;
+            self.wake(true, true);
             return Ok(None);
         }
 
-        // Coalesce lineage on this CPU worker before publishing to the index merge worker.
         if let Some(merge) = &self.index_merge {
             let rows = source_rows_from_plan(&self.input, &plan);
             merge.state.set_lineage(rows.clone());
@@ -1030,7 +951,6 @@ impl LineageHub {
 
         let hi = self.spec.window.clamp(1, outputs);
         let mut st = StreamState {
-            cut: Some(StreamCut::new(&self.input, &plan.bounds)),
             plan,
             fields,
             ready_rows,
@@ -1041,21 +961,14 @@ impl LineageHub {
             fetched: 0,
             gathered_rows: 0,
             total_rows: self.input.runs.iter().map(|r| r.rows).sum(),
-            read_requests: VecDeque::new(),
-            reads_in_flight: 0,
-            completed_reads: VecDeque::new(),
             decode_queue: BTreeMap::new(),
             decodes_in_flight: 0,
             gather_queue: VecDeque::new(),
             gathers_in_flight: 0,
-            read_count: 0,
-            read_bytes: 0,
         };
         for o in 0..hi {
             st.queue_if_ready(o);
         }
-        st.refill_read_requests(&self.input, self.io_limit, self.budget);
-
         {
             let mut g = self.inner.lock();
             if g.cancelled || g.error.is_some() {
@@ -1063,87 +976,17 @@ impl LineageHub {
             }
             g.phase = HubPhase::Streaming(st);
         }
-        self.io_wake.notify_waiters();
-        self.cpu_wake.notify_waiters();
-        Ok(None)
-    }
-
-    fn exec_cut_bytes(
-        &self,
-        mut cut: StreamCut,
-        batch: Vec<(usize, usize, Buffer)>,
-        plan: Arc<LineagePlan>,
-    ) -> Result<Option<DataBlock>> {
-        let mut cut_res = Ok(());
-        for (unit, start, buf) in batch {
-            if let Err(err) = cut.add_bytes(unit, start, buf, &self.input, &plan.bounds) {
-                cut_res = Err(err);
-                break;
-            }
-        }
-        let mut works = std::mem::take(&mut cut.works);
-        let (wake_io, wake_cpu) = {
-            let mut g = self.inner.lock();
-            if let HubPhase::Streaming(st) = &mut g.phase {
-                st.cut = Some(cut);
-                if cut_res.is_ok() {
-                    st.enqueue_cut_works(&mut works);
-                    let added_io = st.refill_read_requests(&self.input, self.io_limit, self.budget);
-                    let has_cpu = !st.decode_queue.is_empty()
-                        || !st.completed_reads.is_empty()
-                        || !st.gather_queue.is_empty()
-                        || st.is_quiescent();
-                    (added_io, has_cpu)
-                } else {
-                    (false, false)
-                }
-            } else {
-                (false, false)
-            }
-        };
-        cut_res?;
-        if wake_io {
-            self.io_wake.notify_waiters();
-        }
-        if wake_cpu {
-            self.cpu_wake.notify_waiters();
-        }
+        self.wake(true, true);
         Ok(None)
     }
 
     fn exec_page_decode(&self, w: DecodeWork) -> Result<Option<DataBlock>> {
-        let err_file = self.input.runs[w.run].fields[w.field]
-            .first()
-            .map(|l| self.input.runs[w.run].files[l.file].as_str())
-            .unwrap_or_default();
-        let decode_res = self
+        let column = self
             .reader
             .decode_field_pages(w.field, w.max_rows, &w.chunks)
-            .map_err(|e| {
-                ErrorCode::Internal(format!(
-                    "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {} of block {err_file} page by page: {}",
-                    w.field,
-                    e.message()
-                ))
-            });
-
-        let column = match decode_res {
-            Ok(col) => col,
-            Err(err) => {
-                let mut g = self.inner.lock();
-                if let HubPhase::Streaming(st) = &mut g.phase {
-                    st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
-                }
-                return Err(err);
-            }
-        };
-
+            .map_err(|e| self.misaligned(w.run, w.field, e.message()))?;
         let run_rows = self.input.runs[w.run].rows;
         if let Some(expected) = w.rows.filter(|&r| r != column.len()) {
-            let mut g = self.inner.lock();
-            if let HubPhase::Streaming(st) = &mut g.phase {
-                st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
-            }
             return Err(self.misaligned(
                 w.run,
                 w.field,
@@ -1154,12 +997,9 @@ impl LineageHub {
             ));
         }
 
-        let (wake_io, wake_cpu, align_err) = {
+        let (wake_io, wake_cpu) = {
             let mut g = self.inner.lock();
             if g.cancelled || g.error.is_some() {
-                if let HubPhase::Streaming(st) = &mut g.phase {
-                    st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
-                }
                 return Ok(None);
             }
             if let HubPhase::Streaming(st) = &mut g.phase {
@@ -1184,51 +1024,38 @@ impl LineageHub {
                 }
                 let (decoded, complete) = (fs.rows, fs.last_seq.is_some_and(|l| fs.next_seq > l));
                 if decoded > run_rows || (complete && decoded != run_rows) {
-                    (
-                        false,
-                        false,
-                        Some(self.misaligned(
-                            w.run,
-                            w.field,
-                            format!("decoded {decoded} of {run_rows} rows"),
-                        )),
-                    )
-                } else {
-                    let ready = st.fields[w.run]
-                        .iter()
-                        .map(|f| f.rows)
-                        .min()
-                        .unwrap_or(run_rows);
-                    let old = st.ready_rows[w.run];
-                    if ready > old {
-                        st.ready_rows[w.run] = ready;
-                        let first = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= old);
-                        let end = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= ready);
-                        for o in first.saturating_sub(1)..end.saturating_sub(1) {
-                            if st.plan.bounds[w.run][o] < st.plan.bounds[w.run][o + 1] {
-                                st.pending[o] -= 1;
-                                st.queue_if_ready(o);
-                            }
+                    return Err(self.misaligned(
+                        w.run,
+                        w.field,
+                        format!("decoded {decoded} of {run_rows} rows"),
+                    ));
+                }
+                let ready = st.fields[w.run]
+                    .iter()
+                    .map(|f| f.rows)
+                    .min()
+                    .unwrap_or(run_rows);
+                let old = st.ready_rows[w.run];
+                if ready > old {
+                    st.ready_rows[w.run] = ready;
+                    let first = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= old);
+                    let end = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= ready);
+                    for o in first.saturating_sub(1)..end.saturating_sub(1) {
+                        if st.plan.bounds[w.run][o] < st.plan.bounds[w.run][o + 1] {
+                            st.pending[o] -= 1;
+                            st.queue_if_ready(o);
                         }
                     }
-                    let added_io = st.refill_read_requests(&self.input, self.io_limit, self.budget);
-                    let has_cpu = !st.gather_queue.is_empty() || st.is_quiescent();
-                    (added_io, has_cpu, None)
                 }
+                (
+                    st.fetched <= self.budget || st.workers_idle(),
+                    !st.gather_queue.is_empty(),
+                )
             } else {
-                (false, false, None)
+                (false, false)
             }
         };
-
-        if let Some(err) = align_err {
-            return Err(err);
-        }
-        if wake_io {
-            self.io_wake.notify_waiters();
-        }
-        if wake_cpu {
-            self.cpu_wake.notify_waiters();
-        }
+        self.wake(wake_io, wake_cpu);
         Ok(None)
     }
 
@@ -1238,26 +1065,13 @@ impl LineageHub {
         plan: Arc<LineagePlan>,
         fields: Vec<GatherField>,
     ) -> Result<Option<DataBlock>> {
-        let block_res = gather_output(&plan, &self.spec, output, fields);
-        let mut block = match block_res {
-            Ok(b) => b,
-            Err(err) => {
-                let mut g = self.inner.lock();
-                if let HubPhase::Streaming(st) = &mut g.phase {
-                    st.gathers_in_flight = st.gathers_in_flight.saturating_sub(1);
-                }
-                return Err(err);
-            }
-        };
-
+        let mut block = gather_output(&plan, &self.spec, output, fields)?;
         self.scan_progress.incr(&ProgressValues {
             rows: block.num_rows(),
             bytes: block.memory_size(),
         });
-
-        let output_row = plan.ranges[output].start as u64;
         if let Some(merge) = &self.index_merge {
-            let input = merge.output_input(output, output_row)?;
+            let input = merge.output_input(output, plan.ranges[output].start as u64)?;
             block = block.add_meta(Some(Box::new(input)))?;
         }
 
@@ -1289,38 +1103,26 @@ impl LineageHub {
                 for o in old_hi..st.hi {
                     st.queue_if_ready(o);
                 }
-                let added_io = st.refill_read_requests(&self.input, self.io_limit, self.budget);
-                let has_cpu = !st.gather_queue.is_empty() || st.is_quiescent();
-                (added_io, has_cpu)
+                (
+                    st.hi > old_hi || st.workers_idle(),
+                    !st.gather_queue.is_empty(),
+                )
             } else {
                 (false, false)
             }
         };
-
-        if wake_io {
-            self.io_wake.notify_waiters();
-        }
-        if wake_cpu {
-            self.cpu_wake.notify_waiters();
-        }
+        self.wake(wake_io, wake_cpu);
         Ok(Some(block))
     }
 }
 
-enum IoPhase {
-    Keys,
-    Data,
-    Done,
-}
-
-/// Pure async S3 I/O source processor in the lineage pipe: owns all in-flight object-storage
-/// reads, never pushes data blocks, and aborts all reads automatically when dropped by the
-/// pipeline executor.
+/// Pure async S3 I/O source processor in the lineage pipe: owns all in-flight reads and
+/// aborts them automatically when dropped by the pipeline executor.
 struct LineageIoProcessor {
     hub: Arc<LineageHub>,
     output: Arc<OutputPort>,
     started: bool,
-    phase: IoPhase,
+    done: bool,
 }
 
 impl LineageIoProcessor {
@@ -1329,14 +1131,14 @@ impl LineageIoProcessor {
             hub,
             output,
             started: false,
-            phase: IoPhase::Keys,
+            done: false,
         }
     }
 }
 
 impl Drop for LineageIoProcessor {
     fn drop(&mut self) {
-        if !matches!(self.phase, IoPhase::Done) {
+        if !self.done {
             self.hub.cancel();
         }
     }
@@ -1355,11 +1157,11 @@ impl Processor for LineageIoProcessor {
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() {
             self.hub.cancel();
-            self.phase = IoPhase::Done;
+            self.done = true;
             return Ok(Event::Finished);
         }
-        if matches!(self.phase, IoPhase::Done) || self.hub.is_stopped() {
-            self.phase = IoPhase::Done;
+        if self.done || self.hub.is_stopped() {
+            self.done = true;
             self.output.finish();
             return Ok(Event::Finished);
         }
@@ -1378,30 +1180,10 @@ impl Processor for LineageIoProcessor {
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
-        let res = match self.phase {
-            IoPhase::Keys => {
-                let r = self.hub.run_phase1_key_reads().await;
-                if r.is_ok() {
-                    self.phase = if self.hub.is_stopped() {
-                        IoPhase::Done
-                    } else {
-                        IoPhase::Data
-                    };
-                }
-                r
-            }
-            IoPhase::Data => {
-                let r = self.hub.run_phase2_data_reads().await;
-                if r.is_ok() {
-                    self.phase = IoPhase::Done;
-                }
-                r
-            }
-            IoPhase::Done => Ok(()),
-        };
+        let res = self.hub.run_io().await;
+        self.done = true;
         if let Err(err) = &res {
             self.hub.fail(err.clone());
-            self.phase = IoPhase::Done;
         }
         res
     }
@@ -1446,7 +1228,6 @@ impl Processor for LineageWorker {
             self.hub.cancel();
             return Ok(Event::Finished);
         }
-
         match &self.state {
             WorkerState::Work(_) => return Ok(Event::Sync),
             WorkerState::Wait => return Ok(Event::Async),
@@ -1468,11 +1249,9 @@ impl Processor for LineageWorker {
             }
             WorkerState::Idle => {}
         }
-
         if !self.output.can_push() {
             return Ok(Event::NeedConsume);
         }
-
         match self.hub.try_pop_work()? {
             PopResult::Work(task) => {
                 self.state = WorkerState::Work(task);
@@ -1513,7 +1292,6 @@ impl Processor for LineageWorker {
             let notified = self.hub.cpu_wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-
             match self.hub.try_pop_work()? {
                 PopResult::Work(task) => {
                     self.state = WorkerState::Work(task);
@@ -1657,10 +1435,39 @@ fn gather_column(lineage: &[BlockIndex], slots: &[Slot], ranges: &[(u32, u32)]) 
 
 #[cfg(test)]
 mod tests {
+    use databend_common_catalog::table_context::CheckAbort;
+    use databend_common_expression::DataField;
     use databend_common_expression::FromData;
+    use databend_common_expression::SortColumnDescription;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_pipeline::core::InputPort;
+    use databend_common_pipeline::core::port::connect;
+    use databend_common_storages_fuse::io::TableFileOwner;
+    use databend_storages_common_table_meta::meta::Compression;
+    use opendal::services::Memory;
 
+    use super::super::plan::RunInput;
     use super::*;
+    use crate::test_kits::TestFixture;
+
+    fn connected_ports() -> (
+        Arc<OutputPort>,
+        Arc<InputPort>,
+        Arc<OutputPort>,
+        Arc<InputPort>,
+    ) {
+        let (io_out, io_down) = (OutputPort::create(), InputPort::create());
+        let (w_out, w_down) = (OutputPort::create(), InputPort::create());
+        unsafe {
+            connect(&io_down, &io_out);
+            connect(&w_down, &w_out);
+        }
+        (io_out, io_down, w_out, w_down)
+    }
 
     #[test]
     fn test_gather_column_across_slots() -> Result<()> {
@@ -1692,6 +1499,157 @@ mod tests {
                     .contains(msg)
             );
         }
+        Ok(())
+    }
+
+    async fn create_test_hub(num_runs: usize) -> Result<(TestFixture, Arc<LineageHub>)> {
+        struct NeverAbort;
+        impl CheckAbort for NeverAbort {
+            fn try_check_aborting(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let fixture = TestFixture::setup().await?;
+        let ctx = fixture.new_query_ctx().await?;
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let operator = Operator::new(Memory::default())?.finish();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int32),
+        )]));
+        let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
+        let mk = || {
+            BlockReader::create(
+                tctx.clone(),
+                owner.clone(),
+                operator.clone(),
+                schema.clone(),
+                Projection::Columns(vec![0]),
+                CachePolicy::READ_ONLY,
+            )
+        };
+        let data_schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int32),
+        )]);
+        let spec = Arc::new(OutputSpec {
+            keys: SortKeyDescription::new(
+                Arc::from(vec![SortColumnDescription {
+                    offset: 0,
+                    asc: true,
+                    nulls_first: false,
+                }]),
+                data_schema,
+                false,
+            )?,
+            enable_fixed_rows: false,
+            thresholds: BlockThresholds::default(),
+            operators: vec![],
+            func_ctx: FunctionContext::default(),
+            data_types: vec![DataType::Number(NumberDataType::Int32)],
+            window: 2,
+        });
+        let dummy_part: PartInfoPtr = FuseBlockPartInfo::create(
+            "1/2/_b/0.parquet".to_string(),
+            None,
+            0,
+            10,
+            std::collections::HashMap::new(),
+            None,
+            Compression::None,
+            None,
+            None,
+            None,
+            vec![],
+        );
+        let runs = (0..num_runs)
+            .map(|idx| RunInput {
+                part: dummy_part.clone(),
+                part_idx: idx as u32,
+                files: vec!["1/2/_b/0.parquet".to_string()],
+                rows: 10,
+                fields: vec![vec![]],
+                bytes: 40,
+            })
+            .collect();
+        Ok((
+            fixture,
+            LineageHub::create(
+                Arc::new(TaskInput {
+                    runs,
+                    key_fields: vec![0],
+                }),
+                mk()?,
+                mk()?,
+                ReadSettings::default(),
+                spec,
+                None,
+                operator,
+                Arc::new(NeverAbort),
+                ctx.get_scan_progress(),
+                4,
+            ),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_empty_runs_finish_immediately() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(0).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        io_down.set_need_data();
+        w_down.set_need_data();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        let mut worker = LineageWorker::new(hub, w_out);
+        assert!(matches!(io_proc.event()?, Event::Finished));
+        assert!(io_down.is_finished());
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(w_down.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_io_processor_drop_cancels_hub_and_wakes_workers() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(1).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        assert!(matches!(io_proc.event()?, Event::NeedConsume));
+        io_down.set_need_data();
+        assert!(matches!(io_proc.event()?, Event::Async));
+
+        w_down.set_need_data();
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+        assert!(matches!(worker.event()?, Event::Async));
+        let worker_task = spawn(async move {
+            worker.async_process().await?;
+            worker.event()
+        });
+        tokio::task::yield_now().await;
+
+        drop(io_proc);
+        assert!(hub.is_stopped());
+        let ev = tokio::time::timeout(Duration::from_secs(1), worker_task)
+            .await
+            .expect("waiting LineageWorker must wake immediately when LineageIoProcessor drops")
+            .unwrap()?;
+        assert!(matches!(ev, Event::Finished));
+        assert!(w_down.is_finished());
+        assert_eq!(Arc::strong_count(&hub), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_worker_early_output_finish_cancels_io_processor() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(1).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        io_down.set_need_data();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+
+        w_down.finish();
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(hub.is_stopped());
+        assert!(matches!(io_proc.event()?, Event::Finished));
+        assert!(io_down.is_finished());
         Ok(())
     }
 }
