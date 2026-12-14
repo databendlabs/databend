@@ -27,7 +27,6 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::*;
-use databend_common_sql::StreamContext;
 use databend_common_storage::ConcurrentLimitLayer;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use opendal::Operator;
@@ -187,13 +186,11 @@ pub(crate) enum MatchedBlockUploadTask {
 }
 impl_stage_meta!(MatchedBlockUploadTask, "matched_block_upload_task");
 
-fn is_full_block_deleted(
-    stream_ctx: &Option<StreamContext>,
-    meta: &BlockMeta,
-    modified: &HashSet<usize>,
-) -> bool {
-    stream_ctx.is_none()
-        && meta.row_count > 0
+/// Whether every row of the block is modified, so that the block is removed without reading
+/// it. Reading it would give the same result, a block without rows, with or without stream
+/// columns.
+fn is_full_block_deleted(meta: &BlockMeta, modified: &HashSet<usize>) -> bool {
+    meta.row_count > 0
         && modified.len() as u64 == meta.row_count
         && modified.iter().all(|&r| (r as u64) < meta.row_count)
 }
@@ -223,12 +220,7 @@ impl MatchedBlockMutationTask {
                 modified_offsets,
                 logical_updated_rows: u,
                 logical_deleted_rows: d,
-            } if is_full_block_deleted(
-                &self.context.stream_ctx,
-                &block_meta,
-                &modified_offsets,
-            ) =>
-            {
+            } if is_full_block_deleted(&block_meta, &modified_offsets) => {
                 metrics_inc_merge_into_deleted_blocks_counter(1);
                 metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
                 (MutationLogEntry::DeletedBlock { index }, u, d)
@@ -431,8 +423,8 @@ mod tests {
         assert_eq!(compute_matched_upload_width(16, 4), 4);
 
         let meta = make_test_serialized("b.pq", b"x", "b.bf", b"y").block_meta;
-        assert!(is_full_block_deleted(&None, &meta, &(0..8).collect()));
-        assert!(!is_full_block_deleted(&None, &meta, &(0..7).collect()));
+        assert!(is_full_block_deleted(&meta, &(0..8).collect()));
+        assert!(!is_full_block_deleted(&meta, &(0..7).collect()));
 
         let b = ByteBudget::new(4 * 1024);
         let p1 = b.try_acquire(3 * 1024).unwrap();
