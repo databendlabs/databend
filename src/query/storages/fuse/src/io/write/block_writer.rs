@@ -203,10 +203,16 @@ impl BlockBuilder {
             .map(|spec| spec.new_writer(index_context.clone()))
             .collect::<Result<Vec<_>>>()?;
 
+        let block_size = data_block.estimate_block_size(data_block.num_columns());
         let mut block_indexes = PendingBlockIndexOutput::default();
+        let mut deferred = Vec::new();
         for mut index_writer in index_writers {
             index_writer.write(&data_block)?;
-            block_indexes.merge(index_writer.finish()?)?;
+            if index_writer.needs_file_size(data_block.num_rows(), block_size) {
+                deferred.push(index_writer);
+            } else {
+                block_indexes.merge(index_writer.finish(block_size, 0)?)?;
+            }
         }
 
         let mut column_distinct_count = block_indexes
@@ -238,12 +244,6 @@ impl BlockBuilder {
             }
         }
 
-        let (packed_vector_stats, vector_stats) = pack_vector_statistics(
-            block_indexes
-                .vector
-                .as_mut()
-                .and_then(|vector| vector.statistics.take()),
-        );
         let spatial_stats = block_indexes
             .spatial
             .as_mut()
@@ -280,14 +280,21 @@ impl BlockBuilder {
             column_min_max,
         )?;
 
-        let block_size = data_block.estimate_block_size(data_block.num_columns()) as u64;
         let (col_metas, buffer) = serialize_block_with_column_stats(
             &self.write_settings,
             &self.source_schema,
             Some(&col_stats),
             data_block,
         )?;
-        let file_size = buffer.len() as u64;
+        for writer in deferred {
+            block_indexes.merge(writer.finish(block_size, buffer.len())?)?;
+        }
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(
+            block_indexes
+                .vector
+                .as_mut()
+                .and_then(|vector| vector.statistics.take()),
+        );
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
         for inverted in &block_indexes.inverted {
@@ -297,8 +304,8 @@ impl BlockBuilder {
         let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
         let block_meta = BlockMeta {
             row_count,
-            block_size,
-            file_size,
+            block_size: block_size as u64,
+            file_size: buffer.len() as u64,
             col_stats,
             col_metas,
             cluster_stats,

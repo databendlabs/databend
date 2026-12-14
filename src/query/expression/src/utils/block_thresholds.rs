@@ -105,6 +105,18 @@ impl BlockThresholds {
             || file_size >= self.min_compressed_per_block
     }
 
+    /// Compaction may leave a full block untouched, even below the vector row threshold.
+    #[inline]
+    pub fn should_build_vector_index(
+        &self,
+        build_threshold: usize,
+        row_count: usize,
+        block_size: usize,
+        file_size: usize,
+    ) -> bool {
+        row_count >= build_threshold || self.check_perfect_block(row_count, block_size, file_size)
+    }
+
     #[inline]
     pub fn check_perfect_segment(
         &self,

@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
@@ -155,18 +156,20 @@ pub struct VectorIndexBuilder {
 
     // Collected vector columns
     columns: BTreeMap<usize, Vec<Column>>,
-    /// `vector_index_build_threshold`: smaller blocks get no index file.
-    build_threshold: usize,
 }
 
 pub(crate) struct VectorIndexWriteSpec {
     builder: VectorIndexBuilder,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
 }
 
 impl BlockIndexSpec for VectorIndexWriteSpec {
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         Ok(Box::new(VectorIndexBlockWriter {
             builder: self.builder.clone(),
+            thresholds: self.thresholds,
+            build_threshold: self.build_threshold,
             locations: context.meta_locations,
             table_meta_timestamps: context.table_meta_timestamps,
         }))
@@ -175,6 +178,8 @@ impl BlockIndexSpec for VectorIndexWriteSpec {
 
 struct VectorIndexBlockWriter {
     builder: VectorIndexBuilder,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
     locations: TableMetaLocationGenerator,
     table_meta_timestamps: TableMetaTimestamps,
 }
@@ -184,28 +189,51 @@ impl BlockIndexWriter for VectorIndexBlockWriter {
         self.builder.add_block(block)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn needs_file_size(&self, rows: usize, block_size: usize) -> bool {
+        !self
+            .thresholds
+            .should_build_vector_index(self.build_threshold, rows, block_size, 0)
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
+        let pending =
+            self.builder
+                .finalize_block(&self.locations, self.table_meta_timestamps, |rows| {
+                    self.thresholds.should_build_vector_index(
+                        self.build_threshold,
+                        rows,
+                        block_size,
+                        file_size,
+                    )
+                })?;
         Ok(PendingBlockIndexOutput {
-            vector: Some(
-                self.builder
-                    .finalize_block(&self.locations, self.table_meta_timestamps)?,
-            ),
+            vector: Some(pending),
             ..Default::default()
         })
     }
 }
 
 impl VectorIndexBuilder {
-    pub(crate) fn into_write_spec(self) -> VectorIndexWriteSpec {
-        VectorIndexWriteSpec { builder: self }
+    pub(crate) fn into_write_spec(
+        self,
+        thresholds: BlockThresholds,
+        build_threshold: usize,
+    ) -> VectorIndexWriteSpec {
+        VectorIndexWriteSpec {
+            builder: self,
+            thresholds,
+            build_threshold,
+        }
     }
 
-    /// `build_threshold` is the `vector_index_build_threshold` setting.
     pub fn try_create(
         table_indexes: &BTreeMap<String, TableIndex>,
         schema: TableSchemaRef,
         is_sync: bool,
-        build_threshold: usize,
     ) -> Result<Option<VectorIndexBuilder>> {
         let mut index_params = Vec::with_capacity(table_indexes.len());
         let mut field_offsets_set = HashSet::new();
@@ -288,7 +316,6 @@ impl VectorIndexBuilder {
                 field_offsets_set,
                 statistics_params,
                 columns,
-                build_threshold,
             }))
         } else {
             Ok(None)
@@ -309,12 +336,12 @@ impl VectorIndexBuilder {
         Ok(())
     }
 
-    /// One bundle file per index, none below the build threshold. The vector
-    /// statistics are always built.
+    /// Always build statistics, even when the block needs no index files.
     pub(crate) fn finalize_block(
         &mut self,
         locations: &TableMetaLocationGenerator,
         table_meta_timestamps: TableMetaTimestamps,
+        should_build: impl FnOnce(usize) -> bool,
     ) -> Result<PendingVectorIndex> {
         let start = Instant::now();
         let columns = self.take_concated_columns()?;
@@ -322,10 +349,10 @@ impl VectorIndexBuilder {
         // All columns are concatenated from the same blocks.
         let row_count = columns.values().next().map(Column::len).unwrap_or(0);
         let mut files = Vec::with_capacity(self.index_params.len());
-        let params: &[VectorIndexParam] = if row_count < self.build_threshold {
-            &[]
-        } else {
+        let params: &[VectorIndexParam] = if should_build(row_count) {
             &self.index_params
+        } else {
+            &[]
         };
         for param in params {
             let (m, ef_construct) = hnsw_build_params(param.m, param.ef_construct, row_count);
@@ -610,19 +637,26 @@ mod tests {
             .iter()
             .map(|index| (index.name.clone(), index.clone()))
             .collect();
-        let mut builder = VectorIndexBuilder::try_create(&indexes, schema, true, build_threshold)?
+        let builder = VectorIndexBuilder::try_create(&indexes, schema, true)?
             .ok_or_else(|| ErrorCode::Internal("No vector index"))?;
+        let mut writer = Box::new(VectorIndexBlockWriter {
+            builder,
+            thresholds: BlockThresholds::default(),
+            build_threshold,
+            locations: TableMetaLocationGenerator::new("test".into()),
+            table_meta_timestamps: TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
+        });
         let values = (0..rows * 4)
             .map(|value| F32::from(value as f32))
             .collect::<Vec<_>>();
-        builder.add_block(&DataBlock::new_from_columns(vec![
+        let block = DataBlock::new_from_columns(vec![
             UInt64Type::from_data(0..rows as u64),
             Column::Vector(VectorColumn::Float32((values.into(), 4))),
-        ]))?;
-        let pending = builder.finalize_block(
-            &TableMetaLocationGenerator::new("test".into()),
-            TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
-        )?;
+        ]);
+        let size = block.estimate_block_size(block.num_columns());
+        writer.write(&block)?;
+        assert_eq!(writer.needs_file_size(rows, size), rows < build_threshold);
+        let pending = writer.finish(size, 0)?.vector.unwrap();
         let names = pending
             .files
             .iter()
@@ -656,8 +690,7 @@ mod tests {
         assert_eq!((parsed.m, parsed.ef_construct), (None, Some(64)));
     }
 
-    /// Blocks get every index file from the build threshold on, none below it; a
-    /// `build_threshold` option is ignored. Statistics are always built.
+    /// Small blocks respect the session threshold, not a per-index option.
     #[test]
     fn test_finalize_block_build_threshold() -> Result<()> {
         crate::test_utils::init_test_globals()?;

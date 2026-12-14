@@ -1734,7 +1734,7 @@ impl DefaultSettings {
                 }),
                 ("vector_index_build_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10000),
-                    desc: "Blocks with fewer rows get no vector index file; queries score them from the vector column. Best set globally.",
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

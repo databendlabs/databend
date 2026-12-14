@@ -222,10 +222,11 @@ pub fn create_block_index_specs(
     for builder in create_inverted_index_builders(table)? {
         specs.push(Arc::new(builder.into_write_spec()));
     }
-    if let Some(builder) =
-        VectorIndexBuilder::try_create(indexes, schema.clone(), true, vector_build_threshold)?
-    {
-        specs.push(Arc::new(builder.into_write_spec()));
+    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
+        specs.push(Arc::new(builder.into_write_spec(
+            table.get_block_thresholds(),
+            vector_build_threshold,
+        )));
     }
     if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {
         specs.push(Arc::new(builder.into_write_spec()));
@@ -264,7 +265,16 @@ pub trait BlockIndexSpec: Send + Sync {
 pub trait BlockIndexWriter: Send {
     fn write(&mut self, block: &DataBlock) -> Result<()>;
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput>;
+    /// Only defer writers that need the serialized block size.
+    fn needs_file_size(&self, _rows: usize, _block_size: usize) -> bool {
+        false
+    }
+
+    fn finish(
+        self: Box<Self>,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<PendingBlockIndexOutput>;
 }
 
 #[cfg(test)]

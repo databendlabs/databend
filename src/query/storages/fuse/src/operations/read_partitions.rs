@@ -883,19 +883,15 @@ impl FuseTable {
             let pruning_ctx = pruner.pruning_ctx.clone();
             let schema = pruner.table_schema.clone();
             let push_down = push_down.as_ref().unwrap();
-            let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
-            let sort = push_down.order_by.clone();
-            let limit = push_down.limit;
             let vector_index = push_down.vector_index.clone().unwrap();
 
             let vector_index_pruner = VectorIndexPruner::create(
                 pruning_ctx,
                 schema,
                 vector_index,
-                filters,
-                sort,
-                limit,
+                push_down,
                 pruner.vector_cluster_column,
+                pruner.block_thresholds,
             )?;
             prune_pipeline.resize(1, false)?;
             prune_pipeline.add_transform(move |input, output| {
@@ -1199,6 +1195,7 @@ impl FuseTable {
             .is_some_and(|push_downs| push_downs.vector_index.is_some())
         {
             pruner.vector_cluster_column = self.vector_cluster_column_id(ctx.clone());
+            pruner.block_thresholds = self.get_block_thresholds();
         }
         Ok(pruner)
     }

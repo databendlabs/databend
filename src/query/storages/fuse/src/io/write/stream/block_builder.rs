@@ -236,10 +236,6 @@ impl StreamBlockBuilder {
             &properties.table_indexes,
             properties.source_schema.clone(),
             true,
-            properties
-                .ctx
-                .get_settings()
-                .get_vector_index_build_threshold()? as usize,
         )?;
         let spatial_index_builder = SpatialIndexBuilder::try_create(
             &properties.table_indexes,
@@ -397,11 +393,27 @@ impl StreamBlockBuilder {
                     .as_ref()
                     .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
             });
+        let (col_metas, block_raw_data) =
+            self.block_writer.finish(&self.properties.source_schema)?;
+        let file_size = block_raw_data.len();
         let (vector_index_state, vector_stats) =
             if let Some(ref mut vector_index_builder) = self.vector_index_builder {
+                let threshold = self
+                    .properties
+                    .ctx
+                    .get_settings()
+                    .get_vector_index_build_threshold()? as usize;
                 let result = vector_index_builder.finalize_block(
                     &self.properties.meta_locations,
                     self.properties.table_meta_timestamps,
+                    |rows| {
+                        self.properties.block_thresholds.should_build_vector_index(
+                            threshold,
+                            rows,
+                            self.block_size,
+                            file_size,
+                        )
+                    },
                 )?;
                 (result.files, result.statistics)
             } else {
@@ -428,10 +440,6 @@ impl StreamBlockBuilder {
         let spatial_index_size = spatial_index_state.as_ref().map(|v| v.size);
         let spatial_index_location = spatial_index_state.as_ref().map(|v| v.location.clone());
 
-        let (col_metas, block_raw_data) =
-            self.block_writer.finish(&self.properties.source_schema)?;
-
-        let file_size = block_raw_data.len();
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(written_inverted.len());
         for inverted in &written_inverted {

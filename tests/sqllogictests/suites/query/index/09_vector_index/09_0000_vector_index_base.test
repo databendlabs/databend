@@ -862,10 +862,19 @@ SELECT id FROM (SELECT id, l2_distance(embedding,[2.4,0,0,0]::Vector(4)) AS d FR
 3
 1
 
-# A block below the build threshold gets no index file: vector queries score its
-# rows from the vector column, exactly or, with refinement, as FP16. Rows 0-3
-# are in such a block; the other blocks have an index file unless a cluster
-# node writes fewer than 10 of the 16 rows.
+# The reader's threshold is lower than the writer's. The block still has no file.
+statement ok
+SET vector_index_build_threshold = 1
+
+query I
+SELECT id FROM t_threshold_default ORDER BY l2_distance(embedding,[12.4,0,0,0]::Vector(4)) LIMIT 3
+----
+12
+13
+11
+
+# Rows 0-3 are scored from the vector column. Other blocks have an index
+# unless a cluster node writes fewer than 10 of the 16 rows.
 statement ok
 SET vector_index_build_threshold = 10
 

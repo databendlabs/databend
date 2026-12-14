@@ -136,19 +136,18 @@ impl BlockMetaTransform<TableIndexRefreshInput> for BuildTableIndexTransform {
                         )?,
                 ),
                 TableIndexType::Vector => {
-                    let build_threshold =
-                        self.ctx.get_settings().get_vector_index_build_threshold()? as usize;
-                    let mut builder = VectorIndexBuilder::try_create(
-                        &indexes,
-                        spec.schema.clone(),
-                        false,
-                        build_threshold,
-                    )?
-                    .ok_or_else(|| ErrorCode::RefreshIndexError("No vector index to refresh"))?;
+                    // The planner already checked the original block, not this projection.
+                    let mut builder =
+                        VectorIndexBuilder::try_create(&indexes, spec.schema.clone(), false)?
+                            .ok_or_else(|| {
+                                ErrorCode::RefreshIndexError("No vector index to refresh")
+                            })?;
                     builder.add_block(&index_block)?;
-                    IndexArtifact::PendingVector(
-                        builder.finalize_block(&self.locations, self.table_meta_timestamps)?,
-                    )
+                    IndexArtifact::PendingVector(builder.finalize_block(
+                        &self.locations,
+                        self.table_meta_timestamps,
+                        |_| true,
+                    )?)
                 }
                 TableIndexType::Ngram => {
                     let args = FuseTable::create_ngram_index_args(&indexes, &spec.schema, false)?;

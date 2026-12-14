@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::Projection;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::VectorIndexInfo;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -241,9 +242,9 @@ pub struct VectorIndexPruner {
     schema: TableSchemaRef,
     read_settings: ReadSettings,
     distance_type: DistanceType,
-    /// `vector_index_build_threshold` of this session: larger blocks without an index
-    /// file are reported, as REFRESH would build one.
+    /// Only used to report blocks that REFRESH would index in this session.
     build_threshold: usize,
+    block_thresholds: BlockThresholds,
     query_values: Vec<f32>,
     vector_distance_type: VectorDistanceType,
     vector_topn_param: Option<VectorTopNParam>,
@@ -348,11 +349,13 @@ impl VectorIndexPruner {
         pruning_ctx: Arc<PruningContext>,
         schema: TableSchemaRef,
         vector_index: VectorIndexInfo,
-        filters: Option<Filters>,
-        sort: Vec<(RemoteExpr<String>, bool, bool)>,
-        limit: Option<usize>,
+        push_down: &PushDownInfo,
         cluster_column: Option<(ColumnId, u32)>,
+        block_thresholds: BlockThresholds,
     ) -> Result<Self> {
+        let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
+        let sort = &push_down.order_by;
+        let limit = push_down.limit;
         let func_ctx = pruning_ctx.ctx.get_function_context()?;
 
         let settings = ReadSettings::from_ctx(&pruning_ctx.ctx)?;
@@ -418,7 +421,7 @@ impl VectorIndexPruner {
                     strategy,
                     limit,
                     candidate_limit,
-                    keep_ties: has_tie_breaker(&sort),
+                    keep_ties: has_tie_breaker(sort),
                 })
             }
             _ => None,
@@ -433,6 +436,7 @@ impl VectorIndexPruner {
             read_settings: settings,
             distance_type,
             build_threshold,
+            block_thresholds,
             query_values,
             vector_distance_type,
             vector_topn_param,
@@ -1008,9 +1012,13 @@ impl VectorIndexPruner {
             {
                 Some(location) => BlockVectors::Index(location),
                 None => {
-                    // The writer skipped the file with its own build threshold, which the
-                    // block does not record: any block without one is scored from the column.
-                    if block_meta.row_count as usize >= self.build_threshold {
+                    // The writer may have used different thresholds, or the index is ASYNC.
+                    if self.block_thresholds.should_build_vector_index(
+                        self.build_threshold,
+                        block_meta.row_count as usize,
+                        block_meta.block_size as usize,
+                        block_meta.file_size as usize,
+                    ) {
                         unbuilt_blocks += 1;
                     }
                     column_blocks += 1;
@@ -1028,10 +1036,9 @@ impl VectorIndexPruner {
         }
         if unbuilt_blocks > 0 {
             warn!(
-                "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column; {unbuilt_blocks} blocks have {} rows or more, REFRESH VECTOR INDEX builds their index",
+                "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column; REFRESH VECTOR INDEX would index {unbuilt_blocks} of them",
                 index.index_name,
-                metas.len(),
-                self.build_threshold
+                metas.len()
             );
         } else if column_blocks > 0 {
             info!(
