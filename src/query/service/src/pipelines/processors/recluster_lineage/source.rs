@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-owner lock-free streaming lineage-gather source processor.
+//! Streaming lineage-gather pipeline source with strict IO/CPU runtime separation.
+//!
+//! - `LineageIoProcessor` (`Event::Async`-only source) owns S3 reads and lightweight Parquet
+//!   page-header cutting (`StreamCut`) on `GlobalIORuntime`, automatically aborting in-flight
+//!   reads when dropped by the pipeline executor.
+//! - `N` `LineageWorker` processors run all CPU work (key decoding, lineage planning, page
+//!   decoding, and output block gathering) on `QueryWorkerPool` (`PipeWkr-*`) via `Event::Sync`.
 
 use std::any::Any;
 use std::cmp::Reverse;
@@ -27,8 +33,8 @@ use std::time::Instant;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::spawn;
-use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::cache_policy::CachePolicy;
+use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
@@ -60,6 +66,7 @@ use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::io::BlockReadResult;
 use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::ReclusterIndexInput;
 use databend_common_storages_fuse::operations::ReclusterIndexLineage;
@@ -67,12 +74,12 @@ use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
-use futures_util::FutureExt;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use opendal::Buffer;
 use opendal::Operator;
-use tokio::sync::Semaphore;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::cutter::DecodeWork;
@@ -111,7 +118,7 @@ pub fn lineage_key_fields(stats: &ClusterStatsGenerator, num_fields: usize) -> O
     Some(fields.into_iter().collect())
 }
 
-/// Builds a key-first streaming lineage-gather source fanned out to `num_serializers` serializers.
+/// Builds a key-first streaming lineage-gather pipeline fanned out to `num_serializers` serializers.
 #[allow(clippy::too_many_arguments)]
 pub fn build_recluster_lineage_pipeline(
     ctx: Arc<QueryContext>,
@@ -173,31 +180,37 @@ pub fn build_recluster_lineage_pipeline(
             .collect(),
         window: (serializers + 2).min(workers + 1),
     });
-    let out = OutputPort::create();
-    let source = LineageSource {
-        output: out.clone(),
-        finished: input.runs.is_empty(),
+    let hub = LineageHub::create(
         input,
         reader,
-        key_reader: Some(key_reader),
+        key_reader,
         read_settings,
         spec,
-        index_merge: index_merge.map(IndexMerge::new),
-        operator: table.get_operator(),
-        abort: ctx.clone().get_abort_checker(),
-        scan_progress: ctx.get_scan_progress(),
-        workers,
+        index_merge.map(IndexMerge::new),
+        table.get_operator(),
+        ctx.clone().get_abort_checker(),
+        ctx.get_scan_progress(),
         io_limit,
-        budget: (io_limit * MAX_WINDOW).max(256 << 20),
-        started: Instant::now(),
-        state: None,
-        ready_blocks: VecDeque::new(),
-    };
-    pipeline.add_pipe(Pipe::create(0, 1, vec![PipeItem::create(
-        ProcessorPtr::create(Box::new(source)),
+    );
+    let mut items = Vec::with_capacity(workers + 1);
+    let io_out = OutputPort::create();
+    items.push(PipeItem::create(
+        ProcessorPtr::create(Box::new(LineageIoProcessor::new(
+            hub.clone(),
+            io_out.clone(),
+        ))),
         vec![],
-        vec![out],
-    )]));
+        vec![io_out],
+    ));
+    for _ in 0..workers {
+        let out = OutputPort::create();
+        items.push(PipeItem::create(
+            ProcessorPtr::create(Box::new(LineageWorker::new(hub.clone(), out.clone()))),
+            vec![],
+            vec![out],
+        ));
+    }
+    pipeline.add_pipe(Pipe::create(0, workers + 1, items));
     pipeline.try_resize(serializers)
 }
 
@@ -287,42 +300,38 @@ impl FieldState {
 enum OutputState {
     Waiting,
     Queued,
-    Done,
+    Gathering,
+    Ready,
+    Consumed,
 }
 
-type DecodedItem = (usize, usize, u32, bool, Option<usize>, usize, Column);
-type KeyRunResult = (usize, DataBlock, Vec<(usize, Column)>);
+struct KeyPhaseState {
+    key_reads: VecDeque<(usize, PartInfoPtr, BlockReadResult)>,
+    key_blocks: Vec<Option<DataBlock>>,
+    key_cols: Vec<Vec<(usize, Column)>>,
+    decoded_runs: usize,
+}
 
 struct StreamState {
     plan: Arc<LineagePlan>,
-    cut: StreamCut,
     fields: Vec<Vec<FieldState>>,
     ready_rows: Vec<usize>,
     pending: Vec<usize>,
     outputs: Vec<OutputState>,
     lo: usize,
+    gathered_lo: usize,
     hi: usize,
+    retained_outputs: usize,
     fetched: usize,
     gathered_rows: usize,
     total_rows: usize,
     decode_queue: BTreeMap<(usize, usize, usize, u32), DecodeWork>,
+    decodes_in_flight: usize,
     gather_queue: VecDeque<usize>,
-    reads: AbortSet<Result<(usize, usize, Buffer)>>,
-    decodes: AbortSet<Result<DecodedItem>>,
-    gathers: AbortSet<Result<(usize, DataBlock)>>,
-    read_count: u64,
-    read_bytes: u64,
+    gathers_in_flight: usize,
 }
 
 impl StreamState {
-    fn enqueue_cut_works(&mut self) {
-        for w in self.cut.works.drain(..) {
-            self.fetched += w.bytes;
-            self.decode_queue
-                .insert((w.priority, w.run, w.field, w.seq), w);
-        }
-    }
-
     fn queue_if_ready(&mut self, output: usize) {
         if output < self.hi
             && self.pending[output] == 0
@@ -332,6 +341,43 @@ impl StreamState {
             self.gather_queue.push_back(output);
         }
     }
+
+    fn can_gather(&self, window: usize) -> bool {
+        !self.gather_queue.is_empty() && self.retained_outputs < window
+    }
+
+    fn workers_idle(&self, window: usize) -> bool {
+        self.decodes_in_flight == 0
+            && self.decode_queue.is_empty()
+            && self.gathers_in_flight == 0
+            && !self.can_gather(window)
+    }
+
+    fn lagging_fields(&self) -> Vec<(usize, usize)> {
+        self.fields
+            .iter()
+            .enumerate()
+            .flat_map(|(r, fs)| {
+                let needed = self.plan.bounds[r][self.hi] as usize;
+                fs.iter()
+                    .enumerate()
+                    .filter(move |(_, f)| f.rows < needed)
+                    .map(move |(f, _)| (r, f))
+            })
+            .collect()
+    }
+}
+
+enum HubPhase {
+    KeyPhase(KeyPhaseState),
+    Streaming(StreamState),
+    Finished,
+}
+
+struct HubInner {
+    cancelled: bool,
+    error: Option<ErrorCode>,
+    phase: HubPhase,
 }
 
 /// Bridge from the lineage stream to the parallel index merge worker.
@@ -363,146 +409,510 @@ impl IndexMerge {
     }
 }
 
-struct LineageSource {
-    output: Arc<OutputPort>,
+enum CpuTask {
+    KeyDecode {
+        run_idx: usize,
+        part: PartInfoPtr,
+        raw: BlockReadResult,
+    },
+    PageDecode(DecodeWork),
+    GatherOutput {
+        output: usize,
+        plan: Arc<LineagePlan>,
+        fields: Vec<GatherField>,
+    },
+}
+
+enum PopResult {
+    Work(CpuTask),
+    Wait,
+    Finished,
+}
+
+/// Shared coordinator between `LineageIoProcessor` (`GlobalIORuntime`) and
+/// `LineageWorker` CPU processors (`QueryWorkerPool` `PipeWkr-*`).
+struct LineageHub {
     input: Arc<TaskInput>,
     reader: Arc<BlockReader>,
-    key_reader: Option<Arc<BlockReader>>,
+    key_reader: Arc<BlockReader>,
     read_settings: ReadSettings,
     spec: Arc<OutputSpec>,
     index_merge: Option<IndexMerge>,
     operator: Operator,
     abort: AbortChecker,
     scan_progress: Arc<Progress>,
-    workers: usize,
     io_limit: usize,
     budget: usize,
-    started: Instant,
-    state: Option<StreamState>,
-    ready_blocks: VecDeque<DataBlock>,
-    finished: bool,
+    started_at: Instant,
+    inner: Mutex<HubInner>,
+    io_wake: Notify,
+    cpu_wake: Notify,
 }
 
-impl LineageSource {
-    /// Phase 1: reads and decodes cluster keys via `BlockReader`, merges them into the output
-    /// lineage, and installs decoded key columns so Phase 2 never re-reads them.
-    async fn init_state(&mut self) -> Result<()> {
-        if let Some(merge) = &self.index_merge {
-            merge.state.start();
+impl LineageHub {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        input: Arc<TaskInput>,
+        reader: Arc<BlockReader>,
+        key_reader: Arc<BlockReader>,
+        read_settings: ReadSettings,
+        spec: Arc<OutputSpec>,
+        index_merge: Option<IndexMerge>,
+        operator: Operator,
+        abort: AbortChecker,
+        scan_progress: Arc<Progress>,
+        io_limit: usize,
+    ) -> Arc<Self> {
+        let num_runs = input.runs.len();
+        let phase = if num_runs == 0 {
+            HubPhase::Finished
+        } else {
+            HubPhase::KeyPhase(KeyPhaseState {
+                key_reads: VecDeque::new(),
+                key_blocks: (0..num_runs).map(|_| None).collect(),
+                key_cols: (0..num_runs).map(|_| Vec::new()).collect(),
+                decoded_runs: 0,
+            })
+        };
+        Arc::new(Self {
+            input,
+            reader,
+            key_reader,
+            read_settings,
+            spec,
+            index_merge,
+            operator,
+            abort,
+            scan_progress,
+            io_limit,
+            budget: (io_limit * MAX_WINDOW).max(256 << 20),
+            started_at: Instant::now(),
+            inner: Mutex::new(HubInner {
+                cancelled: false,
+                error: None,
+                phase,
+            }),
+            io_wake: Notify::new(),
+            cpu_wake: Notify::new(),
+        })
+    }
+
+    fn wake(&self, io: bool, cpu: bool) {
+        if io {
+            self.io_wake.notify_waiters();
         }
-        let key_reader = self
-            .key_reader
-            .take()
-            .ok_or_else(|| ErrorCode::Internal("recluster key reader already consumed"))?;
+        if cpu {
+            self.cpu_wake.notify_waiters();
+        }
+    }
+
+    fn fail(&self, err: ErrorCode) {
+        {
+            let mut g = self.inner.lock();
+            if g.error.is_none() {
+                g.error = Some(err);
+            }
+        }
+        self.wake(true, true);
+    }
+
+    fn cancel(&self) {
+        self.inner.lock().cancelled = true;
+        self.wake(true, true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        let g = self.inner.lock();
+        g.cancelled || g.error.is_some() || matches!(g.phase, HubPhase::Finished)
+    }
+
+    fn misaligned(&self, run: usize, field: usize, detail: String) -> ErrorCode {
+        let file = self.input.runs[run].fields[field]
+            .first()
+            .map(|l| self.input.runs[run].files[l.file].as_str())
+            .unwrap_or_default();
+        ErrorCode::Internal(format!(
+            "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {field} of block {file} page by page: {detail}"
+        ))
+    }
+
+    async fn run_io(&self) -> Result<()> {
+        self.run_key_reads().await?;
+        let Some(plan) = self.wait_for_plan().await? else {
+            return Ok(());
+        };
+        self.run_data_reads(plan).await
+    }
+
+    async fn run_key_reads(&self) -> Result<()> {
         let num_runs = self.input.runs.len();
-        let cpu_sem = Arc::new(Semaphore::new(self.workers));
-        let mut in_flight: AbortSet<Result<KeyRunResult>> = AbortSet::default();
-        let (mut next_run, mut key_blocks, mut key_cols) = (
-            0usize,
-            (0..num_runs).map(|_| None).collect::<Vec<_>>(),
-            (0..num_runs).map(|_| Vec::new()).collect::<Vec<_>>(),
-        );
+        let mut in_flight: AbortSet<Result<(usize, PartInfoPtr, BlockReadResult)>> =
+            AbortSet::default();
+        let mut next_run = 0usize;
+
         loop {
-            while in_flight.0.len() < self.io_limit && next_run < num_runs {
+            let notified = self.io_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let decoded_runs = {
+                let g = self.inner.lock();
+                if g.cancelled || g.error.is_some() {
+                    return Ok(());
+                }
+                match &g.phase {
+                    HubPhase::KeyPhase(kp) => kp.decoded_runs,
+                    HubPhase::Streaming(_) | HubPhase::Finished => return Ok(()),
+                }
+            };
+            self.abort.try_check_aborting()?;
+
+            // Bound total un-decoded key reads (in-flight S3 reads + queued raw key_reads
+            // + active KeyDecodes) by `io_limit` so slow CPU decoding cannot retain unbounded
+            // raw MergeIO buffers.
+            while next_run.saturating_sub(decoded_runs) < self.io_limit && next_run < num_runs {
                 let run_idx = next_run;
                 next_run += 1;
-                let (input, kr, reader, rs, spec, sem) = (
-                    self.input.clone(),
-                    key_reader.clone(),
-                    self.reader.clone(),
-                    self.read_settings,
-                    self.spec.clone(),
-                    cpu_sem.clone(),
-                );
+                let part = self.input.runs[run_idx].part.clone();
+                let kr = self.key_reader.clone();
+                let rs = self.read_settings;
                 in_flight.0.push(spawn(async move {
-                    let part = input.runs[run_idx].part.clone();
-                    let data = {
-                        let info = FuseBlockPartInfo::from_part(&part)?;
-                        kr.read_files_by_merge_io(&rs, &info.data_files(), &None)
-                            .await?
-                    };
-                    let _permit = sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| ErrorCode::Internal("recluster key semaphore closed"))?;
-                    joined(
-                        spawn_blocking(move || {
-                            let run = &input.runs[run_idx];
-                            let kblk = kr.deserialize_chunks_with_part_info(
-                                part,
-                                data.columns_chunks()?,
-                                &FuseStorageFormat::Parquet,
-                            )?;
-                            if kblk.num_rows() != run.rows {
-                                return Err(ErrorCode::Internal(format!(
-                                    "recluster key block of run {run_idx} has {} of {} rows",
-                                    kblk.num_rows(),
-                                    run.rows
-                                )));
-                            }
-                            let cols: Vec<_> = input
-                                .key_fields
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, f)| !run.fields[**f].is_empty())
-                                .map(|(i, &f)| (f, kblk.get_by_offset(i).to_column()))
-                                .collect();
-                            let entries = spec
-                                .data_types
-                                .iter()
-                                .enumerate()
-                                .map(|(f, dt)| match cols.iter().find(|(kf, _)| *kf == f) {
-                                    Some((_, c)) => c.clone().into(),
-                                    None => BlockEntry::new_const_column(
-                                        dt.clone(),
-                                        reader.default_value(f).clone(),
-                                        run.rows,
-                                    ),
-                                })
-                                .collect();
-                            Ok((
-                                run_idx,
-                                spec.complete_block(DataBlock::new(entries, run.rows))?,
-                                cols,
-                            ))
-                        })
-                        .await,
-                    )
+                    let info = FuseBlockPartInfo::from_part(&part)?;
+                    let data = kr
+                        .read_files_by_merge_io(&rs, &info.data_files(), &None)
+                        .await?;
+                    Ok((run_idx, part, data))
                 }));
             }
-            if in_flight.0.is_empty() {
-                break;
+            if next_run == num_runs && in_flight.0.is_empty() {
+                return Ok(());
             }
+
             let item = tokio::select! {
-                res = in_flight.0.next() => res,
+                Some(res) = in_flight.0.next(), if !in_flight.0.is_empty() => Some(res),
+                _ = &mut notified => None,
                 _ = tokio::time::sleep(WAIT_SLICE) => None,
             };
             if let Some(res) = item {
-                let (run_idx, block, cols) = joined(res)?;
-                key_blocks[run_idx] = Some(block);
-                key_cols[run_idx] = cols;
+                let (run_idx, part, raw) = joined(res)?;
+                let mut g = self.inner.lock();
+                if g.cancelled || g.error.is_some() {
+                    return Ok(());
+                }
+                if let HubPhase::KeyPhase(kp) = &mut g.phase {
+                    kp.key_reads.push_back((run_idx, part, raw));
+                    drop(g);
+                    self.cpu_wake.notify_waiters();
+                }
+            }
+        }
+    }
+
+    async fn wait_for_plan(&self) -> Result<Option<Arc<LineagePlan>>> {
+        loop {
+            let notified = self.io_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let g = self.inner.lock();
+                if g.cancelled || g.error.is_some() || matches!(g.phase, HubPhase::Finished) {
+                    return Ok(None);
+                }
+                if let HubPhase::Streaming(st) = &g.phase {
+                    return Ok(Some(st.plan.clone()));
+                }
             }
             self.abort.try_check_aborting()?;
+            let _ = tokio::time::timeout(WAIT_SLICE, notified).await;
         }
+    }
 
-        let blocks: Vec<_> = key_blocks
-            .into_iter()
-            .map(|b| b.ok_or_else(|| ErrorCode::Internal("recluster key block missing")))
-            .collect::<Result<_>>()?;
+    fn publish_decode_works(&self, works: &mut Vec<DecodeWork>) {
+        let mut g = self.inner.lock();
+        if g.cancelled || g.error.is_some() {
+            works.clear();
+            return;
+        }
+        if let HubPhase::Streaming(st) = &mut g.phase {
+            for w in works.drain(..) {
+                st.fetched += w.bytes;
+                st.decode_queue
+                    .insert((w.priority, w.run, w.field, w.seq), w);
+            }
+            drop(g);
+            self.cpu_wake.notify_waiters();
+        }
+    }
+
+    async fn run_data_reads(&self, plan: Arc<LineagePlan>) -> Result<()> {
+        let mut cut = StreamCut::new(&self.input, &plan.bounds);
+        let mut in_flight: AbortSet<Result<(usize, usize, Buffer)>> = AbortSet::default();
+        let (mut read_count, mut read_bytes) = (0u64, 0u64);
+
+        loop {
+            let notified = self.io_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (hi, fetched, lagging_if_quiescent) = {
+                let mut g = self.inner.lock();
+                if g.cancelled || g.error.is_some() || matches!(g.phase, HubPhase::Finished) {
+                    return Ok(());
+                }
+                let HubPhase::Streaming(st) = &mut g.phase else {
+                    return Ok(());
+                };
+                let workers_idle = st.workers_idle(self.spec.window);
+                if in_flight.0.is_empty() && workers_idle && st.lo == st.outputs.len() {
+                    if st.gathered_rows != st.total_rows {
+                        return Err(ErrorCode::Internal(format!(
+                            "recluster lineage stream gathered {} of {} rows",
+                            st.gathered_rows, st.total_rows
+                        )));
+                    }
+                    log::info!(
+                        event = "recluster.lineage_stream_finished",
+                        runs = self.input.runs.len(),
+                        reads = read_count,
+                        read_bytes = read_bytes,
+                        elapsed :? = self.started_at.elapsed();
+                        "Recluster lineage stream finished"
+                    );
+                    g.phase = HubPhase::Finished;
+                    drop(g);
+                    self.cpu_wake.notify_waiters();
+                    return Ok(());
+                }
+                let has_waiting_output = st.outputs[st.lo..st.hi].contains(&OutputState::Waiting);
+                let lagging = (in_flight.0.is_empty() && workers_idle && has_waiting_output)
+                    .then(|| st.lagging_fields());
+                (st.hi, st.fetched, lagging)
+            };
+            self.abort.try_check_aborting()?;
+
+            if hi > cut.hi {
+                cut.hi = hi;
+                for u in std::mem::take(&mut cut.parked) {
+                    cut.push_candidate(u, &self.input, &plan.bounds);
+                }
+            }
+
+            let mut spawned = false;
+            while in_flight.0.len() < self.io_limit {
+                let Some(Reverse((_, _, unit))) = cut.candidates.pop() else {
+                    break;
+                };
+                let Some(w) = cut.window(unit, &self.input, &plan.bounds) else {
+                    continue;
+                };
+                if !w.eligible {
+                    cut.parked.push(unit);
+                    continue;
+                }
+                let ru = &mut cut.units[unit];
+                if !ru.once && fetched > self.budget {
+                    cut.candidates.push(Reverse((w.priority, ru.run, unit)));
+                    break;
+                }
+                ru.fetched = w.range.end;
+                ru.once = false;
+                let range = ru.offset + w.range.start as u64..ru.offset + w.range.end as u64;
+                let loc = self.input.runs[ru.run].files[ru.file].clone();
+                read_count += 1;
+                read_bytes += range.end - range.start;
+                let op = self.operator.clone();
+                in_flight.0.push(spawn(async move {
+                    Ok((unit, w.range.start, op.read_with(&loc).range(range).await?))
+                }));
+                cut.push_candidate(unit, &self.input, &plan.bounds);
+                spawned = true;
+            }
+
+            if !spawned && let Some(lagging) = lagging_if_quiescent {
+                cut.flush_or_unblock(&lagging, &self.input, &plan.bounds)?;
+                if !cut.works.is_empty() {
+                    self.publish_decode_works(&mut cut.works);
+                }
+                continue;
+            }
+
+            let mut first = None;
+            tokio::select! {
+                Some(res) = in_flight.0.next(), if !in_flight.0.is_empty() => first = Some(res),
+                _ = &mut notified, if in_flight.0.len() < self.io_limit => {}
+                _ = tokio::time::sleep(WAIT_SLICE) => {}
+            }
+
+            if let Some(res) = first {
+                let (unit, start, buf) = joined(res)?;
+                cut.add_bytes(unit, start, buf, &self.input, &plan.bounds)?;
+                while let Some(res) =
+                    futures_util::FutureExt::now_or_never(in_flight.0.next()).flatten()
+                {
+                    let (unit, start, buf) = joined(res)?;
+                    cut.add_bytes(unit, start, buf, &self.input, &plan.bounds)?;
+                }
+                if !cut.works.is_empty() {
+                    self.publish_decode_works(&mut cut.works);
+                }
+            }
+        }
+    }
+
+    fn try_pop_work(&self) -> Result<PopResult> {
+        self.abort.try_check_aborting()?;
+        let mut g = self.inner.lock();
+        if let Some(err) = &g.error {
+            return Err(err.clone());
+        }
+        if g.cancelled {
+            return Ok(PopResult::Finished);
+        }
+        match &mut g.phase {
+            HubPhase::Finished => Ok(PopResult::Finished),
+            HubPhase::KeyPhase(kp) => Ok(match kp.key_reads.pop_front() {
+                Some((run_idx, part, raw)) => {
+                    PopResult::Work(CpuTask::KeyDecode { run_idx, part, raw })
+                }
+                None => PopResult::Wait,
+            }),
+            HubPhase::Streaming(st) => {
+                if st.retained_outputs < self.spec.window
+                    && let Some(output) = st.gather_queue.pop_front()
+                {
+                    let fields = build_gather_fields(st, &self.reader, &self.spec, output);
+                    let plan = st.plan.clone();
+                    st.outputs[output] = OutputState::Gathering;
+                    st.gathers_in_flight += 1;
+                    st.retained_outputs += 1;
+                    return Ok(PopResult::Work(CpuTask::GatherOutput {
+                        output,
+                        plan,
+                        fields,
+                    }));
+                }
+                if let Some((_, w)) = st.decode_queue.pop_first() {
+                    st.decodes_in_flight += 1;
+                    return Ok(PopResult::Work(CpuTask::PageDecode(w)));
+                }
+                Ok(PopResult::Wait)
+            }
+        }
+    }
+
+    fn execute_cpu_task(&self, task: CpuTask) -> Result<Option<(usize, DataBlock)>> {
+        let res = match task {
+            CpuTask::KeyDecode { run_idx, part, raw } => self.exec_key_decode(run_idx, part, raw),
+            CpuTask::PageDecode(work) => self.exec_page_decode(work),
+            CpuTask::GatherOutput {
+                output,
+                plan,
+                fields,
+            } => self.exec_gather_output(output, plan, fields),
+        };
+        if let Err(err) = &res {
+            self.fail(err.clone());
+        }
+        res
+    }
+
+    fn exec_key_decode(
+        &self,
+        run_idx: usize,
+        part: PartInfoPtr,
+        raw: BlockReadResult,
+    ) -> Result<Option<(usize, DataBlock)>> {
+        let run = &self.input.runs[run_idx];
+        let kblk = self.key_reader.deserialize_chunks_with_part_info(
+            part,
+            raw.columns_chunks()?,
+            &FuseStorageFormat::Parquet,
+        )?;
+        drop(raw);
+        if kblk.num_rows() != run.rows {
+            return Err(ErrorCode::Internal(format!(
+                "recluster key block of run {run_idx} has {} of {} rows",
+                kblk.num_rows(),
+                run.rows
+            )));
+        }
+        let cols: Vec<_> = self
+            .input
+            .key_fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !run.fields[**f].is_empty())
+            .map(|(i, &f)| (f, kblk.get_by_offset(i).to_column()))
+            .collect();
+        let entries = self
+            .spec
+            .data_types
+            .iter()
+            .enumerate()
+            .map(|(f, dt)| match cols.iter().find(|(kf, _)| *kf == f) {
+                Some((_, c)) => c.clone().into(),
+                None => BlockEntry::new_const_column(
+                    dt.clone(),
+                    self.reader.default_value(f).clone(),
+                    run.rows,
+                ),
+            })
+            .collect();
+        let block = self
+            .spec
+            .complete_block(DataBlock::new(entries, run.rows))?;
+
+        let plan_inputs = {
+            let mut g = self.inner.lock();
+            if g.cancelled || g.error.is_some() {
+                return Ok(None);
+            }
+            if let HubPhase::KeyPhase(kp) = &mut g.phase {
+                kp.key_blocks[run_idx] = Some(block);
+                kp.key_cols[run_idx] = cols;
+                kp.decoded_runs += 1;
+                if kp.decoded_runs == self.input.runs.len() {
+                    let blocks = kp
+                        .key_blocks
+                        .iter_mut()
+                        .map(|b| {
+                            b.take()
+                                .ok_or_else(|| ErrorCode::Internal("recluster key block missing"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Some((blocks, std::mem::take(&mut kp.key_cols)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((key_blocks, key_cols)) = plan_inputs {
+            return self.exec_plan_lineage(key_blocks, key_cols);
+        }
+        self.io_wake.notify_waiters();
+        Ok(None)
+    }
+
+    fn exec_plan_lineage(
+        &self,
+        key_blocks: Vec<DataBlock>,
+        mut key_cols: Vec<Vec<(usize, Column)>>,
+    ) -> Result<Option<(usize, DataBlock)>> {
         let row_bytes: Vec<f64> = self
             .input
             .runs
             .iter()
             .map(|r| r.bytes as f64 / r.rows as f64)
             .collect();
-        let (keys, fixed, thresholds) = (
+        let plan = Arc::new(plan_lineage(
             self.spec.keys.clone(),
             self.spec.enable_fixed_rows,
-            self.spec.thresholds,
-        );
-        let plan = Arc::new(joined(
-            spawn_blocking(move || plan_lineage(keys, fixed, &blocks, &row_bytes, &thresholds))
-                .await,
+            &key_blocks,
+            &row_bytes,
+            &self.spec.thresholds,
         )?);
         let outputs = plan.ranges.len();
         if outputs == 0 {
@@ -511,16 +921,18 @@ impl LineageSource {
                     "recluster lineage produced no outputs for index merge",
                 ));
             }
-            self.finished = true;
-            return Ok(());
+            self.inner.lock().phase = HubPhase::Finished;
+            self.wake(true, true);
+            return Ok(None);
         }
-        // Publish lineage as soon as keys merge so the index worker runs while data columns stream.
+
         if let Some(merge) = &self.index_merge {
             let rows = source_rows_from_plan(&self.input, &plan);
             merge.state.set_lineage(rows.clone());
             let _ = merge.outputs.set(rows);
         }
 
+        let num_runs = self.input.runs.len();
         let mut fields = Vec::with_capacity(num_runs);
         for (run_idx, run) in self.input.runs.iter().enumerate() {
             let mut rf: Vec<_> = run
@@ -562,324 +974,412 @@ impl LineageSource {
                 }
             }
         }
+
         let hi = self.spec.window.clamp(1, outputs);
         let mut st = StreamState {
-            cut: StreamCut::new(&self.input, &plan.bounds),
             plan,
             fields,
             ready_rows,
             pending,
             outputs: vec![OutputState::Waiting; outputs],
             lo: 0,
+            gathered_lo: 0,
             hi,
+            retained_outputs: 0,
             fetched: 0,
             gathered_rows: 0,
             total_rows: self.input.runs.iter().map(|r| r.rows).sum(),
             decode_queue: BTreeMap::new(),
+            decodes_in_flight: 0,
             gather_queue: VecDeque::new(),
-            reads: AbortSet::default(),
-            decodes: AbortSet::default(),
-            gathers: AbortSet::default(),
-            read_count: 0,
-            read_bytes: 0,
+            gathers_in_flight: 0,
         };
         for o in 0..hi {
             st.queue_if_ready(o);
         }
-        self.state = Some(st);
-        Ok(())
-    }
-
-    fn misaligned(&self, run: usize, field: usize, detail: String) -> ErrorCode {
-        let file = self.input.runs[run].fields[field]
-            .first()
-            .map(|l| self.input.runs[run].files[l.file].as_str())
-            .unwrap_or_default();
-        ErrorCode::Internal(format!(
-            "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {field} of block {file} page by page: {detail}"
-        ))
-    }
-
-    async fn pump(&mut self) -> Result<()> {
-        if self.state.is_none() {
-            self.init_state().await?;
+        {
+            let mut g = self.inner.lock();
+            if g.cancelled || g.error.is_some() {
+                return Ok(None);
+            }
+            g.phase = HubPhase::Streaming(st);
         }
-        while self.ready_blocks.is_empty() && !self.finished {
-            let st = self.state.as_mut().unwrap();
-            if st.hi > st.cut.hi {
-                st.cut.hi = st.hi;
-                for u in std::mem::take(&mut st.cut.parked) {
-                    st.cut.push_candidate(u, &self.input, &st.plan.bounds);
-                }
-            }
-            while st.reads.0.len() < self.io_limit {
-                let Some(Reverse((_, _, unit))) = st.cut.candidates.pop() else {
-                    break;
-                };
-                let Some(w) = st.cut.window(unit, &self.input, &st.plan.bounds) else {
-                    continue;
-                };
-                if !w.eligible {
-                    st.cut.parked.push(unit);
-                    continue;
-                }
-                let ru = &mut st.cut.units[unit];
-                if !ru.once && st.fetched > self.budget {
-                    st.cut.candidates.push(Reverse((w.priority, ru.run, unit)));
-                    break;
-                }
-                ru.fetched = w.range.end;
-                ru.once = false;
-                let range = ru.offset + w.range.start as u64..ru.offset + w.range.end as u64;
-                let loc = self.input.runs[ru.run].files[ru.file].clone();
-                let op = self.operator.clone();
-                st.read_count += 1;
-                st.read_bytes += range.end - range.start;
-                let start = w.range.start;
-                st.reads.0.push(spawn(async move {
-                    Ok((unit, start, op.read_with(&loc).range(range).await?))
-                }));
-                st.cut.push_candidate(unit, &self.input, &st.plan.bounds);
-            }
-
-            while st.gathers.0.len() + st.decodes.0.len() < self.workers {
-                if let Some(output) = st.gather_queue.pop_front() {
-                    let fields = build_gather_fields(st, &self.reader, &self.spec, output);
-                    let (plan, spec) = (st.plan.clone(), self.spec.clone());
-                    st.gathers.0.push(spawn_blocking(move || {
-                        Ok((output, gather_output(&plan, &spec, output, fields)?))
-                    }));
-                } else if let Some((_, w)) = st.decode_queue.pop_first() {
-                    let reader = self.reader.clone();
-                    let err_file = self.input.runs[w.run].fields[w.field]
-                        .first()
-                        .map(|l| self.input.runs[w.run].files[l.file].clone())
-                        .unwrap_or_default();
-                    st.decodes.0.push(spawn_blocking(move || {
-                        let col = reader
-                            .decode_field_pages(w.field, w.max_rows, &w.chunks)
-                            .map_err(|e| {
-                                ErrorCode::Internal(format!(
-                                    "{RECLUSTER_LINEAGE_FALLBACK}: recluster lineage stream cannot decode field {} of block {err_file} page by page: {}",
-                                    w.field,
-                                    e.message()
-                                ))
-                            })?;
-                        Ok((w.run, w.field, w.seq, w.last, w.rows, w.bytes, col))
-                    }));
-                } else {
-                    break;
-                }
-            }
-
-            if st.reads.0.is_empty()
-                && st.decodes.0.is_empty()
-                && st.gathers.0.is_empty()
-                && st.gather_queue.is_empty()
-                && st.decode_queue.is_empty()
-            {
-                if st.lo == st.outputs.len() {
-                    if st.gathered_rows != st.total_rows {
-                        return Err(ErrorCode::Internal(format!(
-                            "recluster lineage stream gathered {} of {} rows",
-                            st.gathered_rows, st.total_rows
-                        )));
-                    }
-                    log::info!(
-                        event = "recluster.lineage_stream_finished",
-                        runs = self.input.runs.len(),
-                        reads = st.read_count,
-                        read_bytes = st.read_bytes,
-                        elapsed :? = self.started.elapsed();
-                        "Recluster lineage stream finished"
-                    );
-                    self.finished = true;
-                    break;
-                }
-                let lagging: Vec<_> = st
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(r, fs)| {
-                        let needed = st.plan.bounds[r][st.hi] as usize;
-                        fs.iter()
-                            .enumerate()
-                            .filter(move |(_, f)| f.rows < needed)
-                            .map(move |(f, _)| (r, f))
-                    })
-                    .collect();
-                st.cut
-                    .flush_or_unblock(&lagging, &self.input, &st.plan.bounds)?;
-                st.enqueue_cut_works();
-                continue;
-            }
-
-            let mut first_read = None;
-            let mut first_decode = None;
-            let mut first_gather = None;
-            tokio::select! {
-                Some(r) = st.gathers.0.next(), if !st.gathers.0.is_empty() => first_gather = Some(r),
-                Some(r) = st.decodes.0.next(), if !st.decodes.0.is_empty() => first_decode = Some(r),
-                Some(r) = st.reads.0.next(), if !st.reads.0.is_empty() => first_read = Some(r),
-                _ = tokio::time::sleep(WAIT_SLICE) => {}
-            }
-            if let Some(r) = first_read {
-                self.on_read_done(joined(r)?)?;
-            }
-            if let Some(r) = first_decode {
-                self.on_decode_done(joined(r)?)?;
-            }
-            if let Some(r) = first_gather {
-                self.on_gather_done(joined(r)?)?;
-            }
-            while let Some(r) = self
-                .state
-                .as_mut()
-                .unwrap()
-                .reads
-                .0
-                .next()
-                .now_or_never()
-                .flatten()
-            {
-                self.on_read_done(joined(r)?)?;
-            }
-            while let Some(r) = self
-                .state
-                .as_mut()
-                .unwrap()
-                .decodes
-                .0
-                .next()
-                .now_or_never()
-                .flatten()
-            {
-                self.on_decode_done(joined(r)?)?;
-            }
-            while let Some(r) = self
-                .state
-                .as_mut()
-                .unwrap()
-                .gathers
-                .0
-                .next()
-                .now_or_never()
-                .flatten()
-            {
-                self.on_gather_done(joined(r)?)?;
-            }
-            self.abort.try_check_aborting()?;
-        }
-        Ok(())
+        self.wake(true, true);
+        Ok(None)
     }
 
-    fn on_read_done(&mut self, (unit, start, buf): (usize, usize, Buffer)) -> Result<()> {
-        let st = self.state.as_mut().unwrap();
-        st.cut
-            .add_bytes(unit, start, buf, &self.input, &st.plan.bounds)?;
-        st.enqueue_cut_works();
-        Ok(())
-    }
-
-    fn on_decode_done(
-        &mut self,
-        (run, field, seq, last, rows, bytes, column): DecodedItem,
-    ) -> Result<()> {
-        let run_rows = self.input.runs[run].rows;
-        if let Some(expected) = rows.filter(|&r| r != column.len()) {
+    fn exec_page_decode(&self, w: DecodeWork) -> Result<Option<(usize, DataBlock)>> {
+        let column = self
+            .reader
+            .decode_field_pages(w.field, w.max_rows, &w.chunks)
+            .map_err(|e| self.misaligned(w.run, w.field, e.message()))?;
+        let run_rows = self.input.runs[w.run].rows;
+        if let Some(expected) = w.rows.filter(|&r| r != column.len()) {
             return Err(self.misaligned(
-                run,
-                field,
+                w.run,
+                w.field,
                 format!(
                     "decoded {} rows from pages of {expected} rows",
                     column.len()
                 ),
             ));
         }
-        let st = self.state.as_mut().unwrap();
-        st.fetched = st.fetched.saturating_sub(bytes);
-        let fs = &mut st.fields[run][field];
-        fs.pending.insert(seq, column);
-        if last {
-            fs.last_seq = Some(seq);
-        }
-        while let Some(col) = fs.pending.remove(&fs.next_seq) {
-            let start = fs.rows;
-            fs.rows += col.len();
-            if col.len() > 0 {
-                fs.slots.push_back(Slot {
-                    start,
-                    column: col,
-                    default: false,
-                });
+
+        let (wake_io, wake_cpu) = {
+            let mut g = self.inner.lock();
+            if g.cancelled || g.error.is_some() {
+                return Ok(None);
             }
-            fs.next_seq += 1;
-        }
-        let (decoded, complete) = (fs.rows, fs.last_seq.is_some_and(|l| fs.next_seq > l));
-        if decoded > run_rows || (complete && decoded != run_rows) {
-            return Err(self.misaligned(
-                run,
-                field,
-                format!("decoded {decoded} of {run_rows} rows"),
-            ));
-        }
-        let ready = st.fields[run]
-            .iter()
-            .map(|f| f.rows)
-            .min()
-            .unwrap_or(run_rows);
-        let old = st.ready_rows[run];
-        if ready > old {
-            st.ready_rows[run] = ready;
-            let first = st.plan.bounds[run].partition_point(|&b| (b as usize) <= old);
-            let end = st.plan.bounds[run].partition_point(|&b| (b as usize) <= ready);
-            for o in first.saturating_sub(1)..end.saturating_sub(1) {
-                if st.plan.bounds[run][o] < st.plan.bounds[run][o + 1] {
-                    st.pending[o] -= 1;
-                    st.queue_if_ready(o);
+            if let HubPhase::Streaming(st) = &mut g.phase {
+                st.decodes_in_flight = st.decodes_in_flight.saturating_sub(1);
+                st.fetched = st.fetched.saturating_sub(w.bytes);
+                let fs = &mut st.fields[w.run][w.field];
+                fs.pending.insert(w.seq, column);
+                if w.last {
+                    fs.last_seq = Some(w.seq);
                 }
+                while let Some(col) = fs.pending.remove(&fs.next_seq) {
+                    let start = fs.rows;
+                    fs.rows += col.len();
+                    if col.len() > 0 {
+                        fs.slots.push_back(Slot {
+                            start,
+                            column: col,
+                            default: false,
+                        });
+                    }
+                    fs.next_seq += 1;
+                }
+                let (decoded, complete) = (fs.rows, fs.last_seq.is_some_and(|l| fs.next_seq > l));
+                if decoded > run_rows || (complete && decoded != run_rows) {
+                    return Err(self.misaligned(
+                        w.run,
+                        w.field,
+                        format!("decoded {decoded} of {run_rows} rows"),
+                    ));
+                }
+                let ready = st.fields[w.run]
+                    .iter()
+                    .map(|f| f.rows)
+                    .min()
+                    .unwrap_or(run_rows);
+                let old = st.ready_rows[w.run];
+                if ready > old {
+                    st.ready_rows[w.run] = ready;
+                    let first = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= old);
+                    let end = st.plan.bounds[w.run].partition_point(|&b| (b as usize) <= ready);
+                    for o in first.saturating_sub(1)..end.saturating_sub(1) {
+                        if st.plan.bounds[w.run][o] < st.plan.bounds[w.run][o + 1] {
+                            st.pending[o] -= 1;
+                            st.queue_if_ready(o);
+                        }
+                    }
+                }
+                (
+                    st.fetched <= self.budget || st.workers_idle(self.spec.window),
+                    st.can_gather(self.spec.window),
+                )
+            } else {
+                (false, false)
             }
-        }
-        Ok(())
+        };
+        self.wake(wake_io, wake_cpu);
+        Ok(None)
     }
 
-    fn on_gather_done(&mut self, (output, mut block): (usize, DataBlock)) -> Result<()> {
+    fn exec_gather_output(
+        &self,
+        output: usize,
+        plan: Arc<LineagePlan>,
+        fields: Vec<GatherField>,
+    ) -> Result<Option<(usize, DataBlock)>> {
+        let mut block = gather_output(&plan, &self.spec, output, fields)?;
         self.scan_progress.incr(&ProgressValues {
             rows: block.num_rows(),
             bytes: block.memory_size(),
         });
-        let st = self.state.as_mut().unwrap();
-        let output_row = st.plan.ranges[output].start as u64;
-        st.outputs[output] = OutputState::Done;
-        st.gathered_rows += st.plan.ranges[output].len();
-        let outputs = st.outputs.len();
-        while st.lo < outputs && st.outputs[st.lo] == OutputState::Done {
-            st.lo += 1;
-        }
-        let lo = st.lo;
-        for (run, fields) in st.fields.iter_mut().enumerate() {
-            let free = st.plan.bounds[run][lo] as usize;
-            for f in fields {
-                while f
-                    .slots
-                    .front()
-                    .is_some_and(|sl| !sl.default && sl.start + sl.column.len() <= free)
-                {
-                    f.slots.pop_front();
-                }
-            }
-        }
-        let old_hi = st.hi;
-        st.hi = (lo + self.spec.window).min(outputs).max(old_hi);
-        for o in old_hi..st.hi {
-            st.queue_if_ready(o);
-        }
         if let Some(merge) = &self.index_merge {
-            let input = merge.output_input(output, output_row)?;
+            let input = merge.output_input(output, plan.ranges[output].start as u64)?;
             block = block.add_meta(Some(Box::new(input)))?;
         }
-        self.ready_blocks.push_back(block);
+
+        let (wake_io, wake_cpu) = {
+            let mut g = self.inner.lock();
+            if let HubPhase::Streaming(st) = &mut g.phase {
+                st.gathers_in_flight = st.gathers_in_flight.saturating_sub(1);
+                st.outputs[output] = OutputState::Ready;
+                st.gathered_rows += st.plan.ranges[output].len();
+                let outputs = st.outputs.len();
+                while st.gathered_lo < outputs
+                    && matches!(
+                        st.outputs[st.gathered_lo],
+                        OutputState::Ready | OutputState::Consumed
+                    )
+                {
+                    st.gathered_lo += 1;
+                }
+                let free_upto = st.gathered_lo;
+                for (run, run_fields) in st.fields.iter_mut().enumerate() {
+                    let free = st.plan.bounds[run][free_upto] as usize;
+                    for f in run_fields {
+                        while f
+                            .slots
+                            .front()
+                            .is_some_and(|sl| !sl.default && sl.start + sl.column.len() <= free)
+                        {
+                            f.slots.pop_front();
+                        }
+                    }
+                }
+                (
+                    st.workers_idle(self.spec.window),
+                    st.can_gather(self.spec.window) || !st.decode_queue.is_empty(),
+                )
+            } else {
+                (false, false)
+            }
+        };
+        self.wake(wake_io, wake_cpu);
+        Ok(Some((output, block)))
+    }
+
+    fn on_output_consumed(&self, output: usize) {
+        let (wake_io, wake_cpu) = {
+            let mut g = self.inner.lock();
+            if let HubPhase::Streaming(st) = &mut g.phase {
+                if st.outputs[output] == OutputState::Consumed {
+                    return;
+                }
+                st.outputs[output] = OutputState::Consumed;
+                st.retained_outputs = st.retained_outputs.saturating_sub(1);
+                let outputs = st.outputs.len();
+                while st.lo < outputs && st.outputs[st.lo] == OutputState::Consumed {
+                    st.lo += 1;
+                }
+                st.gathered_lo = st.gathered_lo.max(st.lo);
+                let old_hi = st.hi;
+                st.hi = (st.lo + self.spec.window).min(outputs).max(old_hi);
+                for o in old_hi..st.hi {
+                    st.queue_if_ready(o);
+                }
+                (
+                    st.hi > old_hi || st.lo == outputs || st.workers_idle(self.spec.window),
+                    st.can_gather(self.spec.window),
+                )
+            } else {
+                (false, false)
+            }
+        };
+        self.wake(wake_io, wake_cpu);
+    }
+}
+
+/// Pure async S3 I/O source processor in the lineage pipe: owns all in-flight reads and
+/// aborts them automatically when dropped by the pipeline executor.
+struct LineageIoProcessor {
+    hub: Arc<LineageHub>,
+    output: Arc<OutputPort>,
+    started: bool,
+    done: bool,
+}
+
+impl LineageIoProcessor {
+    fn new(hub: Arc<LineageHub>, output: Arc<OutputPort>) -> Self {
+        Self {
+            hub,
+            output,
+            started: false,
+            done: false,
+        }
+    }
+}
+
+impl Drop for LineageIoProcessor {
+    fn drop(&mut self) {
+        if !self.done {
+            self.hub.cancel();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Processor for LineageIoProcessor {
+    fn name(&self) -> String {
+        "ReclusterLineageIo".to_string()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        if self.output.is_finished() {
+            self.hub.cancel();
+            self.done = true;
+            return Ok(Event::Finished);
+        }
+        if self.done || self.hub.is_stopped() {
+            self.done = true;
+            self.output.finish();
+            return Ok(Event::Finished);
+        }
+        // Start once the pipeline pulls this task so queued node tasks do not prefetch early.
+        if !self.started {
+            if !self.output.can_push() {
+                return Ok(Event::NeedConsume);
+            }
+            self.started = true;
+            if let Some(merge) = &self.hub.index_merge {
+                merge.state.start();
+            }
+        }
+        Ok(Event::Async)
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        let res = self.hub.run_io().await;
+        self.done = true;
+        if let Err(err) = &res {
+            self.hub.fail(err.clone());
+        }
+        res
+    }
+}
+
+enum WorkerState {
+    Idle,
+    Work(CpuTask),
+    Output { output: usize, block: DataBlock },
+    Wait,
+    Finished,
+}
+
+struct LineageWorker {
+    hub: Arc<LineageHub>,
+    output: Arc<OutputPort>,
+    state: WorkerState,
+    unconsumed_output: Option<usize>,
+}
+
+impl LineageWorker {
+    fn new(hub: Arc<LineageHub>, output: Arc<OutputPort>) -> Self {
+        Self {
+            hub,
+            output,
+            state: WorkerState::Idle,
+            unconsumed_output: None,
+        }
+    }
+}
+
+impl Drop for LineageWorker {
+    fn drop(&mut self) {
+        if let Some(output) = self.unconsumed_output.take() {
+            self.hub.on_output_consumed(output);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Processor for LineageWorker {
+    fn name(&self) -> String {
+        "ReclusterLineageWorker".to_string()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        if (self.output.can_push() || self.output.is_finished())
+            && let Some(prev) = self.unconsumed_output.take()
+        {
+            self.hub.on_output_consumed(prev);
+        }
+        if self.output.is_finished() {
+            self.hub.cancel();
+            return Ok(Event::Finished);
+        }
+        match &self.state {
+            WorkerState::Work(_) => return Ok(Event::Sync),
+            WorkerState::Wait => return Ok(Event::Async),
+            WorkerState::Finished => {
+                self.output.finish();
+                return Ok(Event::Finished);
+            }
+            WorkerState::Output { .. } => {
+                if !self.output.can_push() {
+                    return Ok(Event::NeedConsume);
+                }
+                let WorkerState::Output { output, block } =
+                    std::mem::replace(&mut self.state, WorkerState::Idle)
+                else {
+                    unreachable!()
+                };
+                self.output.push_data(Ok(block));
+                self.unconsumed_output = Some(output);
+                return Ok(Event::NeedConsume);
+            }
+            WorkerState::Idle => {}
+        }
+        if !self.output.can_push() {
+            return Ok(Event::NeedConsume);
+        }
+        match self.hub.try_pop_work()? {
+            PopResult::Work(task) => {
+                self.state = WorkerState::Work(task);
+                Ok(Event::Sync)
+            }
+            PopResult::Wait => {
+                self.state = WorkerState::Wait;
+                Ok(Event::Async)
+            }
+            PopResult::Finished => {
+                self.state = WorkerState::Finished;
+                self.output.finish();
+                Ok(Event::Finished)
+            }
+        }
+    }
+
+    fn process(&mut self) -> Result<()> {
+        let WorkerState::Work(task) = std::mem::replace(&mut self.state, WorkerState::Idle) else {
+            return Err(ErrorCode::Internal(
+                "recluster lineage worker has no synchronous work",
+            ));
+        };
+        if let Some((output, block)) = self.hub.execute_cpu_task(task)? {
+            self.state = WorkerState::Output { output, block };
+        }
         Ok(())
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        if !matches!(self.state, WorkerState::Wait) {
+            return Err(ErrorCode::Internal(
+                "recluster lineage worker has no async wait",
+            ));
+        }
+        loop {
+            let notified = self.hub.cpu_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.hub.try_pop_work()? {
+                PopResult::Work(task) => {
+                    self.state = WorkerState::Work(task);
+                    return Ok(());
+                }
+                PopResult::Finished => {
+                    self.state = WorkerState::Finished;
+                    return Ok(());
+                }
+                PopResult::Wait => {}
+            }
+            let _ = tokio::time::timeout(WAIT_SLICE, notified).await;
+            self.hub.abort.try_check_aborting()?;
+        }
     }
 }
 
@@ -903,46 +1403,6 @@ fn source_rows_from_plan(input: &TaskInput, plan: &LineagePlan) -> ReclusterInde
         outputs.push(Arc::new(rows));
     }
     Arc::new(outputs)
-}
-
-#[async_trait::async_trait]
-impl Processor for LineageSource {
-    fn name(&self) -> String {
-        "ReclusterLineageSource".to_string()
-    }
-    fn as_any(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn event(&mut self) -> Result<Event> {
-        if self.output.is_finished() {
-            return Ok(Event::Finished);
-        }
-        if !self.ready_blocks.is_empty() {
-            if !self.output.can_push() {
-                return Ok(Event::NeedConsume);
-            }
-            self.output
-                .push_data(Ok(self.ready_blocks.pop_front().unwrap()));
-            if !self.ready_blocks.is_empty() {
-                return Ok(Event::NeedConsume);
-            }
-        }
-        if self.finished {
-            self.output.finish();
-            return Ok(Event::Finished);
-        }
-        Ok(if self.output.can_push() {
-            Event::Async
-        } else {
-            Event::NeedConsume
-        })
-    }
-
-    #[async_backtrace::framed]
-    async fn async_process(&mut self) -> Result<()> {
-        self.pump().await
-    }
 }
 
 fn build_gather_fields(
@@ -1049,10 +1509,40 @@ fn gather_column(lineage: &[BlockIndex], slots: &[Slot], ranges: &[(u32, u32)]) 
 
 #[cfg(test)]
 mod tests {
+    use databend_common_catalog::table_context::CheckAbort;
+    use databend_common_expression::DataField;
     use databend_common_expression::FromData;
+    use databend_common_expression::SortColumnDescription;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberColumn;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_pipeline::core::InputPort;
+    use databend_common_pipeline::core::port::connect;
+    use databend_common_storages_fuse::io::TableFileOwner;
+    use databend_storages_common_table_meta::meta::Compression;
+    use opendal::services::Memory;
 
+    use super::super::plan::RunInput;
     use super::*;
+    use crate::test_kits::TestFixture;
+
+    fn connected_ports() -> (
+        Arc<OutputPort>,
+        Arc<InputPort>,
+        Arc<OutputPort>,
+        Arc<InputPort>,
+    ) {
+        let (io_out, io_down) = (OutputPort::create(), InputPort::create());
+        let (w_out, w_down) = (OutputPort::create(), InputPort::create());
+        unsafe {
+            connect(&io_down, &io_out);
+            connect(&w_down, &w_out);
+        }
+        (io_out, io_down, w_out, w_down)
+    }
 
     #[test]
     fn test_gather_column_across_slots() -> Result<()> {
@@ -1084,6 +1574,578 @@ mod tests {
                     .contains(msg)
             );
         }
+        Ok(())
+    }
+
+    async fn create_test_hub(num_runs: usize) -> Result<(TestFixture, Arc<LineageHub>)> {
+        struct NeverAbort;
+        impl CheckAbort for NeverAbort {
+            fn try_check_aborting(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let fixture = TestFixture::setup().await?;
+        let ctx = fixture.new_query_ctx().await?;
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let operator = Operator::new(Memory::default())?.finish();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int32),
+        )]));
+        let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
+        let mk = || {
+            BlockReader::create(
+                tctx.clone(),
+                owner.clone(),
+                operator.clone(),
+                schema.clone(),
+                Projection::Columns(vec![0]),
+                CachePolicy::READ_ONLY,
+            )
+        };
+        let data_schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int32),
+        )]);
+        let spec = Arc::new(OutputSpec {
+            keys: SortKeyDescription::new(
+                Arc::from(vec![SortColumnDescription {
+                    offset: 0,
+                    asc: true,
+                    nulls_first: false,
+                }]),
+                data_schema,
+                false,
+            )?,
+            enable_fixed_rows: false,
+            thresholds: BlockThresholds::default(),
+            operators: vec![],
+            func_ctx: FunctionContext::default(),
+            data_types: vec![DataType::Number(NumberDataType::Int32)],
+            window: 2,
+        });
+        let dummy_part: PartInfoPtr = FuseBlockPartInfo::create(
+            "1/2/_b/0.parquet".to_string(),
+            None,
+            0,
+            10,
+            std::collections::HashMap::new(),
+            None,
+            Compression::None,
+            None,
+            None,
+            None,
+            vec![],
+        );
+        let runs = (0..num_runs)
+            .map(|idx| RunInput {
+                part: dummy_part.clone(),
+                part_idx: idx as u32,
+                files: vec!["1/2/_b/0.parquet".to_string()],
+                rows: 10,
+                fields: vec![vec![]],
+                bytes: 40,
+            })
+            .collect();
+        Ok((
+            fixture,
+            LineageHub::create(
+                Arc::new(TaskInput {
+                    runs,
+                    key_fields: vec![0],
+                }),
+                mk()?,
+                mk()?,
+                ReadSettings::default(),
+                spec,
+                None,
+                operator,
+                Arc::new(NeverAbort),
+                ctx.get_scan_progress(),
+                4,
+            ),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_empty_runs_finish_immediately() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(0).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        io_down.set_need_data();
+        w_down.set_need_data();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        let mut worker = LineageWorker::new(hub, w_out);
+        assert!(matches!(io_proc.event()?, Event::Finished));
+        assert!(io_down.is_finished());
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(w_down.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_io_processor_drop_cancels_hub_and_wakes_workers() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(1).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        assert!(matches!(io_proc.event()?, Event::NeedConsume));
+        io_down.set_need_data();
+        assert!(matches!(io_proc.event()?, Event::Async));
+
+        w_down.set_need_data();
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+        assert!(matches!(worker.event()?, Event::Async));
+        let worker_task = spawn(async move {
+            worker.async_process().await?;
+            worker.event()
+        });
+        tokio::task::yield_now().await;
+
+        drop(io_proc);
+        assert!(hub.is_stopped());
+        let ev = tokio::time::timeout(Duration::from_secs(1), worker_task)
+            .await
+            .expect("waiting LineageWorker must wake immediately when LineageIoProcessor drops")
+            .unwrap()?;
+        assert!(matches!(ev, Event::Finished));
+        assert!(w_down.is_finished());
+        assert_eq!(Arc::strong_count(&hub), 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lineage_worker_early_output_finish_cancels_io_processor() -> Result<()> {
+        let (_fixture, hub) = create_test_hub(1).await?;
+        let (io_out, io_down, w_out, w_down) = connected_ports();
+        io_down.set_need_data();
+        let mut io_proc = LineageIoProcessor::new(hub.clone(), io_out);
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+
+        w_down.finish();
+        assert!(matches!(worker.event()?, Event::Finished));
+        assert!(hub.is_stopped());
+        assert!(matches!(io_proc.event()?, Event::Finished));
+        assert!(io_down.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_key_reads_stay_bounded_by_io_limit_until_key_decode_completes() -> Result<()> {
+        use databend_common_storages_fuse::io::WriteSettings;
+        use databend_common_storages_fuse::io::serialize_block;
+
+        struct NeverAbort;
+        impl CheckAbort for NeverAbort {
+            fn try_check_aborting(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let ctx = _fixture.new_query_ctx().await?;
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let operator = Operator::new(Memory::default())?.finish();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int32),
+        )]));
+        let num_runs = 5usize;
+        let io_limit = 2usize;
+        let mut runs = Vec::with_capacity(num_runs);
+        for idx in 0..num_runs {
+            let path = format!("1/2/_b/{idx}.parquet");
+            let base = (idx as i32) * 10;
+            let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![
+                base,
+                base + 1,
+                base + 2,
+                base + 3,
+            ])]);
+            let (col_metas, bytes) = serialize_block(&WriteSettings::default(), &schema, block)?;
+            operator.write(&path, bytes).await?;
+            let part = FuseBlockPartInfo::create(
+                path.clone(),
+                None,
+                0,
+                4,
+                col_metas,
+                None,
+                Compression::Zstd,
+                None,
+                None,
+                None,
+                vec![],
+            );
+            runs.push(RunInput {
+                part,
+                part_idx: idx as u32,
+                files: vec![path],
+                rows: 4,
+                fields: vec![vec![]],
+                bytes: 16,
+            });
+        }
+
+        let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
+        let mk = || {
+            BlockReader::create(
+                tctx.clone(),
+                owner.clone(),
+                operator.clone(),
+                schema.clone(),
+                Projection::Columns(vec![0]),
+                CachePolicy::READ_ONLY,
+            )
+        };
+        let data_schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int32),
+        )]);
+        let spec = Arc::new(OutputSpec {
+            keys: SortKeyDescription::new(
+                Arc::from(vec![SortColumnDescription {
+                    offset: 0,
+                    asc: true,
+                    nulls_first: false,
+                }]),
+                data_schema,
+                false,
+            )?,
+            enable_fixed_rows: false,
+            thresholds: BlockThresholds::default(),
+            operators: vec![],
+            func_ctx: FunctionContext::default(),
+            data_types: vec![DataType::Number(NumberDataType::Int32)],
+            window: 2,
+        });
+        let hub = LineageHub::create(
+            Arc::new(TaskInput {
+                runs,
+                key_fields: vec![0],
+            }),
+            mk()?,
+            mk()?,
+            ReadSettings::default(),
+            spec,
+            None,
+            operator,
+            Arc::new(NeverAbort),
+            ctx.get_scan_progress(),
+            io_limit,
+        );
+
+        let hub_io = hub.clone();
+        let io_task = databend_common_base::runtime::GlobalIORuntime::instance()
+            .spawn(async move { hub_io.run_key_reads().await });
+
+        // Wait until the first `io_limit` reads complete and queue up without any worker decoding.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let queued = {
+                    let g = hub.inner.lock();
+                    match &g.phase {
+                        HubPhase::KeyPhase(kp) => kp.key_reads.len(),
+                        _ => 0,
+                    }
+                };
+                if queued == io_limit {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial key reads did not reach io_limit");
+
+        // Give run_key_reads extra time to verify it does NOT read beyond io_limit while
+        // KeyDecode has not completed.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !io_task.is_finished(),
+            "run_key_reads must wait for KeyDecode completion instead of finishing early"
+        );
+        {
+            let g = hub.inner.lock();
+            let HubPhase::KeyPhase(kp) = &g.phase else {
+                panic!("expected KeyPhase");
+            };
+            assert_eq!(kp.key_reads.len(), io_limit);
+            assert_eq!(kp.decoded_runs, 0);
+        }
+
+        // Decode all 5 runs via LineageWorker; run_key_reads must refill and finish cleanly.
+        let (_, _, w_out, w_down) = connected_ports();
+        w_down.set_need_data();
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+        for _ in 0..num_runs {
+            loop {
+                match worker.event()? {
+                    Event::Sync => {
+                        worker.process()?;
+                        break;
+                    }
+                    Event::Async => worker.async_process().await?,
+                    other => panic!("unexpected worker event during key phase: {other:?}"),
+                }
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), io_task)
+            .await
+            .expect("run_key_reads did not complete after all key decodes finished")
+            .unwrap()?;
+        assert!(matches!(hub.inner.lock().phase, HubPhase::Streaming(_)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_gathered_outputs_stay_bounded_by_window_independent_of_worker_count() -> Result<()>
+    {
+        use databend_common_storages_fuse::io::WriteSettings;
+        use databend_common_storages_fuse::io::serialize_block;
+
+        struct NeverAbort;
+        impl CheckAbort for NeverAbort {
+            fn try_check_aborting(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let ctx = _fixture.new_query_ctx().await?;
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let operator = Operator::new(Memory::default())?.finish();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int32),
+        )]));
+
+        let num_runs = 8usize;
+        let window = 3usize;
+        let num_workers = 16usize;
+        let mut parts = Vec::with_capacity(num_runs);
+        let mut total_compressed = 0usize;
+        let mut expected_keys = Vec::with_capacity(num_runs * 4);
+        for idx in 0..num_runs {
+            let path = format!("1/2/_b/w{idx}.parquet");
+            let base = (idx as i32) * 10;
+            let vals = vec![base, base + 1, base + 2, base + 3];
+            expected_keys.extend_from_slice(&vals);
+            let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vals)]);
+            let (col_metas, bytes) = serialize_block(&WriteSettings::default(), &schema, block)?;
+            let file_len = bytes.len();
+            total_compressed += file_len;
+            operator.write(&path, bytes).await?;
+            let part = FuseBlockPartInfo::create(
+                path,
+                None,
+                file_len as u64,
+                4,
+                col_metas,
+                None,
+                Compression::Zstd,
+                None,
+                None,
+                None,
+                vec![],
+            );
+            parts.push(part);
+        }
+
+        let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
+        let mk = || {
+            BlockReader::create(
+                tctx.clone(),
+                owner.clone(),
+                operator.clone(),
+                schema.clone(),
+                Projection::Columns(vec![0]),
+                CachePolicy::READ_ONLY,
+            )
+        };
+        let reader = mk()?;
+        let key_reader = mk()?;
+        let input = Arc::new(TaskInput::try_create_from_parts(
+            &Partitions::create(
+                databend_common_catalog::plan::PartitionsShuffleKind::Seq,
+                parts,
+            ),
+            num_runs * 16,
+            total_compressed,
+            &reader,
+            1,
+            vec![0],
+        )?);
+        let data_schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int32),
+        )]);
+        let spec = Arc::new(OutputSpec {
+            keys: SortKeyDescription::new(
+                Arc::from(vec![SortColumnDescription {
+                    offset: 0,
+                    asc: true,
+                    nulls_first: false,
+                }]),
+                data_schema,
+                false,
+            )?,
+            enable_fixed_rows: false,
+            thresholds: BlockThresholds {
+                max_rows_per_block: 4,
+                min_rows_per_block: 4,
+                ..BlockThresholds::default()
+            },
+            operators: vec![],
+            func_ctx: FunctionContext::default(),
+            data_types: vec![DataType::Number(NumberDataType::Int32)],
+            window,
+        });
+        let hub = LineageHub::create(
+            input,
+            reader,
+            key_reader,
+            ReadSettings::default(),
+            spec,
+            None,
+            operator,
+            Arc::new(NeverAbort),
+            ctx.get_scan_progress(),
+            4,
+        );
+
+        let hub_io = hub.clone();
+        let io_task = databend_common_base::runtime::GlobalIORuntime::instance()
+            .spawn(async move { hub_io.run_io().await });
+
+        // Simulate ResizeProcessor initially requesting data on all 16 worker ports while
+        // downstream serializers are backpressured and have not pulled any blocks yet.
+        let mut workers = Vec::with_capacity(num_workers);
+        let mut downs = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let (out, down) = (OutputPort::create(), InputPort::create());
+            unsafe {
+                connect(&down, &out);
+            }
+            down.set_need_data();
+            workers.push(LineageWorker::new(hub.clone(), out));
+            downs.push(down);
+        }
+
+        // Complete key phase across workers until hub enters Streaming with 8 outputs.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if matches!(hub.inner.lock().phase, HubPhase::Streaming(_)) {
+                    break;
+                }
+                let mut progressed = false;
+                for w in &mut workers {
+                    if let Event::Sync = w.event()? {
+                        w.process()?;
+                        progressed = true;
+                        break;
+                    }
+                    if matches!(w.state, WorkerState::Wait) {
+                        w.state = WorkerState::Idle;
+                    }
+                }
+                if !progressed {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            Ok::<_, ErrorCode>(())
+        })
+        .await
+        .expect("key phase timed out")?;
+
+        let drive_workers = |workers: &mut [LineageWorker]| -> Result<()> {
+            loop {
+                let mut progressed = false;
+                for w in workers.iter_mut() {
+                    if matches!(w.state, WorkerState::Wait) {
+                        w.state = WorkerState::Idle;
+                    }
+                    match w.event()? {
+                        Event::Sync => {
+                            w.process()?;
+                            let _ = w.event()?;
+                            progressed = true;
+                        }
+                        Event::Async => {
+                            w.state = WorkerState::Idle;
+                        }
+                        Event::NeedConsume | Event::Finished | Event::NeedData => {}
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        // Without pulling from downstream ports, all 16 workers must retain at most `window`
+        // gathered output blocks (3, not 16).
+        drive_workers(&mut workers)?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        drive_workers(&mut workers)?;
+        assert!(
+            !io_task.is_finished(),
+            "run_io must wait for downstream consumption without false stall error"
+        );
+        let ready_ports = downs.iter().filter(|d| d.has_data()).count();
+        assert_eq!(ready_ports, window);
+        {
+            let g = hub.inner.lock();
+            let HubPhase::Streaming(st) = &g.phase else {
+                panic!("expected Streaming phase");
+            };
+            assert_eq!(st.outputs.len(), num_runs);
+            assert_eq!(st.retained_outputs, window);
+            assert_eq!(st.lo, 0);
+            assert_eq!(st.hi, window);
+            assert_eq!(st.gathered_lo, window);
+        }
+
+        // Pull gathered blocks one by one; retained outputs must stay <= window at every step.
+        let mut received_keys = Vec::with_capacity(expected_keys.len());
+        while received_keys.len() < expected_keys.len() {
+            let idx = downs
+                .iter()
+                .position(|d| d.has_data())
+                .expect("expected a ready output block");
+            let block = downs[idx].pull_data().unwrap()?;
+            let col = block.get_by_offset(0).to_column();
+            let Column::Number(NumberColumn::Int32(buf)) = col else {
+                panic!("expected Int32 column");
+            };
+            received_keys.extend(buf.iter().copied());
+            downs[idx].set_need_data();
+            let _ = workers[idx].event()?;
+            drive_workers(&mut workers)?;
+            let g = hub.inner.lock();
+            if let HubPhase::Streaming(st) = &g.phase {
+                assert!(
+                    st.retained_outputs <= window,
+                    "retained_outputs {} exceeded window {window}",
+                    st.retained_outputs
+                );
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), io_task)
+            .await
+            .expect("run_io did not finish after all outputs were consumed")
+            .unwrap()?;
+        assert!(matches!(hub.inner.lock().phase, HubPhase::Finished));
+
+        for (w, d) in workers.iter_mut().zip(downs.iter()) {
+            if matches!(w.state, WorkerState::Wait) {
+                w.state = WorkerState::Idle;
+            }
+            assert!(matches!(w.event()?, Event::Finished));
+            assert!(d.is_finished());
+        }
+        received_keys.sort_unstable();
+        assert_eq!(received_keys, expected_keys);
         Ok(())
     }
 }

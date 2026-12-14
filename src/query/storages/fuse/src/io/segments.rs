@@ -116,21 +116,21 @@ impl SegmentsIO {
         .await
     }
 
-    /// Read a batch on the global IO runtime using a caller's shared IO budget.
+    /// Read a batch of compact segments on the global IO runtime using a caller's shared IO budget.
     /// Results follow input order. Submitted reads may finish after cancellation;
     /// acquiring before spawn bounds tasks waiting for IO permits.
+    ///
+    /// Returns [`CompactSegmentInfo`] without decompressing `block_metas` so CPU-bound
+    /// metadata decoding never runs on [`GlobalIORuntime`].
     #[async_backtrace::framed]
     #[fastrace::trace]
-    pub async fn read_segments_with_semaphore<T>(
+    pub async fn read_segments_with_semaphore(
         dal: Operator,
         table_schema: TableSchemaRef,
         segment_locations: &[Location],
         policy: CachePolicy,
         semaphore: Arc<Semaphore>,
-    ) -> Result<Vec<Result<T>>>
-    where
-        T: TryFrom<Arc<CompactSegmentInfo>> + Send + 'static,
-    {
+    ) -> Result<Vec<Result<Arc<CompactSegmentInfo>>>> {
         let runtime = GlobalIORuntime::instance();
         let mut tasks = Vec::with_capacity(segment_locations.len());
         for location in segment_locations {
@@ -143,10 +143,7 @@ impl SegmentsIO {
             let location = location.clone();
             tasks.push(runtime.spawn(async move {
                 let _permit = permit;
-                let segment = Self::read_compact_segment(dal, location, schema, policy).await?;
-                segment
-                    .try_into()
-                    .map_err(|_| ErrorCode::Internal("Failed to convert compact segment info"))
+                Self::read_compact_segment(dal, location, schema, policy).await
             }));
         }
         futures::future::try_join_all(tasks)
