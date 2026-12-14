@@ -36,7 +36,7 @@ use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
-use databend_common_pipeline::sinks::AsyncSink;
+use databend_common_pipeline::sinks::Sink;
 use geo_index::rtree::RTreeBuilder;
 use geo_index::rtree::RTreeIndex;
 use geo_index::rtree::RTreeRef;
@@ -539,16 +539,15 @@ impl TransformSpatialJoinBuild {
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncSink for TransformSpatialJoinBuild {
+impl Sink for TransformSpatialJoinBuild {
     const NAME: &'static str = "TransformSpatialJoinBuild";
 
-    async fn consume(&mut self, data_block: DataBlock) -> Result<bool> {
+    fn consume(&mut self, data_block: DataBlock) -> Result<()> {
         self.state()?.sink_local_build(data_block);
-        Ok(false)
+        Ok(())
     }
 
-    async fn on_finish(&mut self) -> Result<()> {
+    fn on_finish(&mut self) -> Result<()> {
         let Some(state) = self.state.take() else {
             return Ok(());
         };

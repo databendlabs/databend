@@ -25,15 +25,27 @@ use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 
-use crate::operations::common::MutationLogs;
-use crate::operations::replace_into::mutator::PreparedReplaceMutation;
+use crate::operations::replace_into::mutator::KeyColumnsFetched;
+use crate::operations::replace_into::mutator::KeyFetchOutcome;
+use crate::operations::replace_into::mutator::KeyFilterOutcome;
+use crate::operations::replace_into::mutator::PreparedReplaceUpload;
+use crate::operations::replace_into::mutator::RemainColumnsFetched;
+use crate::operations::replace_into::mutator::RemainFetchTask;
 use crate::operations::replace_into::mutator::ReplaceBatchCompletion;
 use crate::operations::replace_into::mutator::ReplaceBlockMutationTask;
 
 enum State {
     Consume,
-    Prepare(ReplaceBlockMutationTask),
-    Build(PreparedReplaceMutation, ReplaceBatchCompletion),
+    /// Pure async I/O: bloom pruning + reading key column chunks.
+    FetchKeys(ReplaceBlockMutationTask),
+    /// Synchronous CPU on pipeline worker: decode key columns, hash & filter.
+    FilterKeys(KeyColumnsFetched),
+    /// Pure async I/O: reading remaining non-key column chunks.
+    FetchRemain(RemainFetchTask),
+    /// Synchronous CPU on pipeline worker: decode remain columns, merge, serialize block & indexes.
+    BuildBlock(RemainColumnsFetched),
+    /// Pure async I/O: upload serialized block & indexes.
+    Upload(PreparedReplaceUpload),
     Output(DataBlock, ReplaceBatchCompletion),
 }
 
@@ -72,8 +84,10 @@ impl Processor for TransformReplaceBlockMutation {
             return Ok(Event::Finished);
         }
         match &self.state {
-            State::Prepare(_) => return Ok(Event::Async),
-            State::Build(_, _) => return Ok(Event::Async),
+            State::FetchKeys(_) | State::FetchRemain(_) | State::Upload(_) => {
+                return Ok(Event::Async);
+            }
+            State::FilterKeys(_) | State::BuildBlock(_) => return Ok(Event::Sync),
             State::Output(_, _) => {
                 if !self.output.can_push() {
                     return Ok(Event::NeedConsume);
@@ -94,7 +108,7 @@ impl Processor for TransformReplaceBlockMutation {
             let data = self.input.pull_data().ok_or_else(|| {
                 ErrorCode::Internal("replace block worker input reported data but returned none")
             })??;
-            self.state = State::Prepare(ReplaceBlockMutationTask::try_from(data)?);
+            self.state = State::FetchKeys(ReplaceBlockMutationTask::try_from(data)?);
             return Ok(Event::Async);
         }
         if self.input.is_finished() {
@@ -106,43 +120,48 @@ impl Processor for TransformReplaceBlockMutation {
     }
 
     fn process(&mut self) -> Result<()> {
-        Err(ErrorCode::Internal(
-            "replace block worker has no synchronous work",
-        ))
+        match std::mem::replace(&mut self.state, State::Consume) {
+            State::FilterKeys(fetched) => match fetched.filter_key_columns()? {
+                KeyFilterOutcome::Skip(completion) => completion.complete(),
+                KeyFilterOutcome::Log(logs, completion) => {
+                    self.state =
+                        State::Output(DataBlock::empty_with_meta(Box::new(logs)), completion);
+                }
+                KeyFilterOutcome::NeedRemain(task) => {
+                    self.state = State::FetchRemain(task);
+                }
+                KeyFilterOutcome::Upload(upload) => {
+                    self.state = State::Upload(upload);
+                }
+            },
+            State::BuildBlock(fetched) => {
+                let upload = fetched.merge_and_build()?;
+                self.state = State::Upload(upload);
+            }
+            _ => {
+                return Err(ErrorCode::Internal(
+                    "replace block worker has no synchronous work",
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn async_process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Consume) {
-            State::Prepare(task) => {
-                let (mutation, completion) = task.prepare().await?;
-                match mutation {
-                    Some(mutation) if mutation.needs_build() => {
-                        self.state = State::Build(mutation, completion);
-                    }
-                    Some(mutation) => {
-                        let (entry, logical_deleted_rows) = mutation.finish().await?;
-                        self.state = State::Output(
-                            DataBlock::empty_with_meta(Box::new(MutationLogs {
-                                entries: vec![entry],
-                                logical_updated_rows: 0,
-                                logical_deleted_rows,
-                            })),
-                            completion,
-                        );
-                    }
-                    None => completion.complete(),
+            State::FetchKeys(task) => match task.fetch_key_columns().await? {
+                KeyFetchOutcome::Skip(completion) => completion.complete(),
+                KeyFetchOutcome::DecodeKeys(fetched) => {
+                    self.state = State::FilterKeys(fetched);
                 }
+            },
+            State::FetchRemain(task) => {
+                let fetched = task.fetch_remain_columns().await?;
+                self.state = State::BuildBlock(fetched);
             }
-            State::Build(mutation, completion) => {
-                let (entry, logical_deleted_rows) = mutation.finish().await?;
-                self.state = State::Output(
-                    DataBlock::empty_with_meta(Box::new(MutationLogs {
-                        entries: vec![entry],
-                        logical_updated_rows: 0,
-                        logical_deleted_rows,
-                    })),
-                    completion,
-                );
+            State::Upload(upload) => {
+                let (logs, completion) = upload.write_down().await?;
+                self.state = State::Output(DataBlock::empty_with_meta(Box::new(logs)), completion);
             }
             _ => {
                 return Err(ErrorCode::Internal(

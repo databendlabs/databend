@@ -14,6 +14,7 @@
 
 mod backtrace;
 mod catch_unwind;
+mod cpu_runtime;
 mod defer;
 pub mod error_info;
 mod executor_stats;
@@ -36,6 +37,11 @@ pub use backtrace::get_all_tasks;
 pub use catch_unwind::CatchUnwindFuture;
 pub use catch_unwind::catch_unwind;
 pub use catch_unwind::drop_guard;
+pub use cpu_runtime::CpuJoinHandle;
+pub use cpu_runtime::CpuPool;
+pub use cpu_runtime::GlobalCpuRuntime;
+pub use cpu_runtime::run_cpu;
+pub use cpu_runtime::spawn_cpu;
 pub use defer::defer;
 pub use executor_stats::ExecutorStats;
 pub use executor_stats::ExecutorStatsSlot;

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -247,7 +248,10 @@ impl SegmentAnalyzer {
         // give the column another default.
         let blocks = match self.column_defaults.is_complete(&segment.summary) {
             true => Vec::new(),
-            false => segment.block_metas()?,
+            false => {
+                let seg = segment.clone();
+                run_cpu(move || seg.block_metas()).await?
+            }
         };
         let summary = self
             .column_defaults
@@ -286,7 +290,10 @@ impl SegmentAnalyzer {
         if scan_blocks.is_empty() {
             return Ok(());
         }
-        let block_metas = segment.block_metas()?;
+        let block_metas = {
+            let seg = segment.clone();
+            run_cpu(move || seg.block_metas()).await?
+        };
         let rescan_top_n = match top_n {
             TopNSource::Rescan { capacity } => Some(capacity),
             TopNSource::Skip | TopNSource::Persisted => None,
@@ -351,24 +358,34 @@ impl SegmentAnalyzer {
             let block_meta = block_metas[idx].clone();
             let policy = self.policy.clone();
             handlers.push(runtime.spawn(async move {
-                let block = block_reader
-                    .read_by_meta(&settings, &block_meta, &storage_format)
+                let raw = block_reader
+                    .read_files_by_merge_io(&settings, &block_meta.data_files(), &None)
                     .await?;
-                let top_n = rescan_top_n.map(|capacity| (&policy.frequency_columns_map, capacity));
-                let count_min_sketch = policy
-                    .count_min_sketch_error_rate
-                    .map(|rate| (&policy.frequency_columns_map, rate));
-                let mut builder =
-                    BlockStatsBuilder::new(&policy.ndv_columns_map, top_n, count_min_sketch)?;
-                builder.add_block(&block)?;
-                let stats = builder.finalize_with_top_n()?;
-                let kll_histograms = build_kll_histograms(
-                    &block,
-                    &policy.kll_columns_map,
-                    policy.kll_relative_error,
-                )?;
                 drop(permit);
-                Ok::<_, ErrorCode>((stats, kll_histograms))
+                run_cpu(move || {
+                    let block = block_reader.deserialize_files(
+                        block_meta.row_count as usize,
+                        &block_meta.data_files(),
+                        raw.columns_chunks()?,
+                        &storage_format,
+                    )?;
+                    let top_n =
+                        rescan_top_n.map(|capacity| (&policy.frequency_columns_map, capacity));
+                    let count_min_sketch = policy
+                        .count_min_sketch_error_rate
+                        .map(|rate| (&policy.frequency_columns_map, rate));
+                    let mut builder =
+                        BlockStatsBuilder::new(&policy.ndv_columns_map, top_n, count_min_sketch)?;
+                    builder.add_block(&block)?;
+                    let stats = builder.finalize_with_top_n()?;
+                    let kll_histograms = build_kll_histograms(
+                        &block,
+                        &policy.kll_columns_map,
+                        policy.kll_relative_error,
+                    )?;
+                    Ok((stats, kll_histograms))
+                })
+                .await
             }));
         }
 

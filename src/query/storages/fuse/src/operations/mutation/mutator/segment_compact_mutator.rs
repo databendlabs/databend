@@ -529,7 +529,7 @@ impl MergeTasks {
             let permit = decode_permits.clone().acquire_owned().await.map_err(|e| {
                 ErrorCode::Internal(format!("compact segment decode permits closed: {e}"))
             })?;
-            tasks.push(databend_common_base::runtime::spawn_blocking(move || {
+            tasks.push(databend_common_base::runtime::spawn_cpu(move || {
                 // Keep the permit until decoding finishes, even if the caller
                 // stops waiting for this task.
                 let _permit = permit;
@@ -832,9 +832,9 @@ where
         .acquire_owned()
         .await
         .map_err(|e| ErrorCode::Internal(format!("compact segment CPU permits closed: {e}")))?;
-    databend_common_base::runtime::spawn_blocking(move || {
+    databend_common_base::runtime::run_cpu(move || {
         let _permit = permit;
         work()
     })
-    .await?
+    .await
 }

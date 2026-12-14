@@ -27,7 +27,7 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::spawn_blocking;
+use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
@@ -1283,7 +1283,7 @@ impl NodeReclusterState {
             .await
             .map_err(|e| ErrorCode::Internal(format!("decode semaphore closed: {e}")))?;
         let shared = self.clone();
-        spawn_blocking(move || -> Result<()> {
+        run_cpu(move || -> Result<()> {
             let part = FuseBlockPartInfo::from_part(&part_ptr)?;
             let mut block = pctx.block_reader.deserialize_files(
                 part.nums_rows,
@@ -1337,8 +1337,7 @@ impl NodeReclusterState {
             shared.check_node_headroom(0)?;
             check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)
         })
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("tight decode cancelled: {e}")))??;
+        .await?;
         for b in lo..=hi {
             self.tight_blockers[b].fetch_sub(1, Ordering::AcqRel);
             self.release_bucket_blocker(b);

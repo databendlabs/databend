@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::TypeId;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::execute_futures_in_parallel;
+use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -142,11 +144,20 @@ impl SegmentsIO {
             let schema = table_schema.clone();
             let location = location.clone();
             tasks.push(runtime.spawn(async move {
-                let _permit = permit;
                 let segment = Self::read_compact_segment(dal, location, schema, policy).await?;
-                segment
-                    .try_into()
-                    .map_err(|_| ErrorCode::Internal("Failed to convert compact segment info"))
+                drop(permit);
+                if TypeId::of::<T>() == TypeId::of::<Arc<CompactSegmentInfo>>() {
+                    segment
+                        .try_into()
+                        .map_err(|_| ErrorCode::Internal("Failed to convert compact segment info"))
+                } else {
+                    run_cpu(move || {
+                        segment.try_into().map_err(|_| {
+                            ErrorCode::Internal("Failed to convert compact segment info")
+                        })
+                    })
+                    .await
+                }
             }));
         }
         futures::future::try_join_all(tasks)

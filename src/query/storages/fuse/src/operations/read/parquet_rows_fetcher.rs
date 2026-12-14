@@ -18,6 +18,7 @@ use std::future::Future;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use databend_common_base::runtime::run_cpu;
 use databend_common_base::runtime::spawn;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::block_idx_in_segment;
@@ -375,16 +376,18 @@ impl ParquetRowsFetcher {
             let io_semaphore = self.io_semaphore.clone();
             let decode_semaphore = self.decode_semaphore.clone();
             async move {
+                let read_reader = reader.clone();
+                let read_metadata = metadata.clone();
                 run_staged_fetch_step(
                     in_flight_semaphore,
                     io_semaphore,
                     decode_semaphore,
-                    async {
-                        reader
-                            .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
+                    async move {
+                        read_reader
+                            .read_files_by_merge_io(&settings, &read_metadata.data_files(), &None)
                             .await
                     },
-                    |chunk| {
+                    move |chunk| {
                         let block = Self::build_block(&reader, &metadata, chunk)?;
                         check_take_indices(&block, &take_indices, &metadata.location)?;
                         Ok((final_index, block.take(take_indices.as_slice())?))
@@ -507,8 +510,11 @@ where
                 .acquire()
                 .await
                 .expect("row-fetch decode semaphore never closed");
+            let cache = segment_cache.clone();
+            let loc_key = location.0.clone();
             let blocks =
-                segment_cache.block_metas(&location.0, || compact_segment_info.block_metas())?;
+                run_cpu(move || cache.block_metas(&loc_key, || compact_segment_info.block_metas()))
+                    .await?;
             project(&blocks)
         })
         .await
@@ -596,8 +602,10 @@ async fn run_staged_fetch_step<Chunk, Out, ReadFut, DecodeFn>(
     decode_fn: DecodeFn,
 ) -> Result<Out>
 where
+    Chunk: Send + 'static,
+    Out: Send + 'static,
     ReadFut: Future<Output = Result<Chunk>>,
-    DecodeFn: FnOnce(Chunk) -> Result<Out>,
+    DecodeFn: FnOnce(Chunk) -> Result<Out> + Send + 'static,
 {
     let _in_flight_permit = in_flight_semaphore
         .acquire_owned()
@@ -614,7 +622,7 @@ where
         .acquire_owned()
         .await
         .expect("row-fetch decode semaphore never closed");
-    decode_fn(chunk)
+    run_cpu(move || decode_fn(chunk)).await
 }
 
 /// Validates the row offsets against the block before taking rows.
@@ -947,7 +955,7 @@ mod tests {
                         max_resident.fetch_max(cur, Ordering::SeqCst);
                         Ok((i, TrackedChunk(resident_chunks)))
                     },
-                    |(idx, chunk)| {
+                    move |(idx, chunk)| {
                         let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
                         max_decodes.fetch_max(cur, Ordering::SeqCst);
                         std::thread::yield_now();

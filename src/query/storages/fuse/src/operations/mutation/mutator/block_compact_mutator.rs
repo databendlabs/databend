@@ -19,6 +19,7 @@ use std::time::Instant;
 use std::vec;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -698,18 +699,26 @@ impl CompactTaskBuilder {
             let op = self.dal.clone();
             let cache_policy = self.cache_policy;
             let handler = runtime.spawn(async move {
-                let blocks = segment.block_metas()?;
+                let seg_for_decode = segment.clone();
+                let blocks = run_cpu(move || seg_for_decode.block_metas()).await?;
                 let stats = match segment.summary.additional_stats_loc() {
                     Some(loc) => {
-                        let mut stats = Arc::unwrap_or_clone(
-                            read_segment_stats(op.clone(), loc, cache_policy).await?,
-                        );
-                        stats.align_to_blocks(blocks.len())?;
+                        let stats = read_segment_stats(op.clone(), loc, cache_policy).await?;
+                        drop(permit);
+                        let num_blocks = blocks.len();
+                        let stats = run_cpu(move || {
+                            let mut stats = Arc::unwrap_or_clone(stats);
+                            stats.align_to_blocks(num_blocks)?;
+                            Ok(stats)
+                        })
+                        .await?;
                         Some(stats)
                     }
-                    _ => None,
+                    _ => {
+                        drop(permit);
+                        None
+                    }
                 };
-                drop(permit);
                 Ok::<_, ErrorCode>((
                     blocks,
                     segment.summary.clone(),
