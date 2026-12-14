@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_generate_milliseconds;
@@ -156,42 +157,46 @@ fn open_sources_concurrent(
             if let Some(ref name) = parent_name {
                 builder = builder.name(name.clone());
             }
-            builder
-                .spawn_scoped(scope, || {
-                    loop {
-                        if failed.load(Ordering::Acquire) {
-                            break;
+            let f = ThreadTracker::tracking_function(|| {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) = check_interrupt() {
+                        failed.store(true, Ordering::Release);
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(ErrorCode::AbortedQuery(err.to_string()));
                         }
-                        if let Err(err) = check_interrupt() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let tail = tail_slots[i].lock().unwrap().take();
+                    match open_merge_source_with_tail(
+                        operator.clone(),
+                        &sources[i],
+                        Some(schema),
+                        tail,
+                    ) {
+                        Ok(r) => *readers[i].lock().unwrap() = Some(r),
+                        Err(err) => {
                             failed.store(true, Ordering::Release);
                             let mut g = first_err.lock().unwrap();
                             if g.is_none() {
-                                *g = Some(ErrorCode::AbortedQuery(err.to_string()));
+                                *g = Some(ErrorCode::StorageOther(err.to_string()));
                             }
                             break;
-                        }
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let tail = tail_slots[i].lock().unwrap().take();
-                        match open_merge_source_with_tail(
-                            operator.clone(),
-                            &sources[i],
-                            Some(schema),
-                            tail,
-                        ) {
-                            Ok(r) => *readers[i].lock().unwrap() = Some(r),
-                            Err(err) => {
-                                failed.store(true, Ordering::Release);
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(ErrorCode::StorageOther(err.to_string()));
-                                }
-                                break;
-                            }
                         }
                     }
+                }
+            });
+            builder
+                .spawn_scoped(scope, move || {
+                    ThreadTracker::init();
+                    f();
                 })
                 .expect("spawn source opener thread");
         }

@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use databend_common_base::runtime::ThreadTracker;
 use opendal::Operator;
 use tantivy::IndexSettings;
 use tantivy::postings::TermInfo;
@@ -308,7 +309,19 @@ pub fn merge_sources_parallel(
 
         // 4b. Finalize and upload output bundles in parallel.
         let batch_sizes = parallel_map(batch_len, threads, &check_interrupt, |local| {
-            debug_assert!(slots[local].inbox.lock().unwrap().pending.is_empty());
+            {
+                let inbox = slots[local].inbox.lock().unwrap();
+                if !inbox.pending.is_empty() || inbox.next_window != windows.len() {
+                    return Err(io::Error::other(format!(
+                        "output {} finalized with {} undelivered window slices ({}/{})",
+                        batch_start + local,
+                        inbox.pending.len(),
+                        inbox.next_window,
+                        windows.len(),
+                    ))
+                    .into());
+                }
+            }
             slots[local]
                 .writer
                 .lock()
@@ -333,7 +346,12 @@ fn spawn_scoped<'scope, 'env, F>(
     if let Some(name) = parent_name {
         b = b.name(name.to_owned());
     }
-    b.spawn_scoped(scope, f).expect("spawn scoped merge worker");
+    let f = ThreadTracker::tracking_function(f);
+    b.spawn_scoped(scope, move || {
+        ThreadTracker::init();
+        f();
+    })
+    .expect("spawn scoped merge worker");
 }
 
 fn record_err(slot: &Mutex<Option<tantivy::TantivyError>>, err: tantivy::TantivyError) {
@@ -474,10 +492,16 @@ struct OutputSlot {
     writer: Mutex<Option<OutputWriter>>,
 }
 
-struct DrainGuard<'a>(&'a Mutex<OutputInbox>);
+struct DrainGuard<'a> {
+    inbox: &'a Mutex<OutputInbox>,
+    armed: bool,
+}
+
 impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().draining = false;
+        if self.armed {
+            self.inbox.lock().unwrap().draining = false;
+        }
     }
 }
 
@@ -494,6 +518,7 @@ impl OutputSlot {
     }
 
     /// Lock hierarchy: `writer` -> `inbox` only (never inverted).
+    /// Releases `draining` atomically under the same `inbox` lock that observes the empty inbox.
     fn deliver(&self, window: usize, slice: OutputSlice) -> tantivy::Result<()> {
         let should_drain = {
             let mut inbox = self.inbox.lock().unwrap();
@@ -508,7 +533,10 @@ impl OutputSlot {
         if !should_drain {
             return Ok(());
         }
-        let _guard = DrainGuard(&self.inbox);
+        let mut guard = DrainGuard {
+            inbox: &self.inbox,
+            armed: true,
+        };
         let mut wg = self.writer.lock().unwrap();
         let writer = wg
             .as_mut()
@@ -517,11 +545,14 @@ impl OutputSlot {
             let next = {
                 let mut inbox = self.inbox.lock().unwrap();
                 let next_w = inbox.next_window;
-                let s = inbox.pending.remove(&next_w);
-                if s.is_some() {
+                if let Some(s) = inbox.pending.remove(&next_w) {
                     inbox.next_window += 1;
+                    Some(s)
+                } else {
+                    inbox.draining = false;
+                    guard.armed = false;
+                    None
                 }
-                s
             };
             let Some(s) = next else { break };
             writer.push(s)?;
