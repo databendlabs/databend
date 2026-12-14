@@ -255,6 +255,7 @@ impl<'a> VariableNormalizer<'a> {
     /// name. It is quoted here if it is not one identifier token, so that every later
     /// `Display` of the statement (a stored definition, a rewritten query, a cache
     /// key) reads back as the name that is bound.
+    /// A quoted value then binds like any quoted name of this session.
     fn resolve_variable(&mut self, ident: &mut Identifier, map_key: bool) {
         let variable = self.ctx.normalize_identifier(ident);
         let Some(Scalar::String(name)) = self.table_ctx.get_variable(&variable.name) else {
@@ -275,22 +276,6 @@ impl<'a> VariableNormalizer<'a> {
             );
             return;
         };
-        // Quoted names are folded by this session, but the unquoted value is not.
-        if resolved.is_quoted()
-            && !map_key
-            && !folds
-            && !self.ctx.quoted_ident_case_sensitive
-            && name != name.to_lowercase()
-        {
-            self.error = Some(
-                ErrorCode::SemanticError(format!(
-                    "no identifier names {} with the identifier case settings of this session",
-                    QuotedString(&name, '\'')
-                ))
-                .set_span(ident.span),
-            );
-            return;
-        }
         *ident = resolved;
     }
 }
