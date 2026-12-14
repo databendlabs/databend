@@ -1073,6 +1073,55 @@ SELECT l.a, r.x FROM infer_filter_cross_l l LEFT JOIN infer_filter_cross_r r ON 
 10 1
 10 NULL
 
+# `l.a + l.b > 5` must not derive `r.a + l.c > 5`: that is neither one-sided nor a comparison of
+# the two sides, so it became a Filter above the LEFT join and dropped the unmatched row `20 NULL`.
+statement ok
+INSERT INTO infer_filter_cross_l VALUES (20, 0, 0);
+
+query II rowsort
+SELECT l.a, r.x FROM infer_filter_cross_l l LEFT JOIN infer_filter_cross_r r ON l.a = r.a WHERE l.a + l.b > 5 AND l.c = l.b;
+----
+10 1
+10 NULL
+20 NULL
+
+query T
+EXPLAIN SELECT l.a, r.x FROM infer_filter_cross_l l LEFT JOIN infer_filter_cross_r r ON l.a = r.a WHERE l.a + l.b > 5 AND l.c = l.b;
+----
+HashJoin
+├── output columns: [r.x (#4), l.a (#0)]
+├── join type: RIGHT OUTER
+├── build keys: [l.a (#0)]
+├── probe keys: [r.a (#3)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:l.a (#0), probe targets:[r.a (#3)@scan1], filter type:bloom,inlist,min_max
+├── estimated rows: 2.45
+├── TableScan(Build)
+│   ├── table: default.default.infer_filter_cross_l
+│   ├── scan id: 0
+│   ├── output columns: [a (#0)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 2
+│   ├── partitions scanned: 2
+│   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+│   ├── push downs: [filters: [infer_filter_cross_l.c (#2) = CAST(infer_filter_cross_l.b (#1) AS Int64 NULL) and infer_filter_cross_l.a (#0) + infer_filter_cross_l.b (#1) > 5], limit: NONE]
+│   └── estimated rows: 2.00
+└── TableScan(Probe)
+    ├── table: default.default.infer_filter_cross_r
+    ├── scan id: 1
+    ├── output columns: [a (#3), x (#4)]
+    ├── read rows: 3
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 3.00
+
 statement ok
 DROP TABLE infer_filter_cross_l;
 
