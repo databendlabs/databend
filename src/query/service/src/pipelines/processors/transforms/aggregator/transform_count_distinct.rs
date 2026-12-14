@@ -107,6 +107,10 @@ fn read_bits(column: &Column, bits: &mut Vec<u64>) -> Result<()> {
         Column::Number(NumberColumn::NUM(v)) => {
             // Discard sign extension before packing adjacent group keys.
             let mask = u64::MAX >> (u64::BITS - NUM::BITS);
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "only redundant for the UInt64 template arm"
+            )]
             bits.extend(v.iter().map(|v| *v as u64 & mask));
         }
         Column::Date(v) => bits.extend(v.iter().map(|v| *v as u32 as u64)),
