@@ -1565,6 +1565,9 @@ pub enum AsyncFunctionArgument {
     AutoIncrement {
         key: AutoIncrementKey,
         expr: AutoIncrementExpr,
+        // The temporary table prefix of the owning session if the table is a temporary table.
+        #[serde(default)]
+        temp_prefix: Option<String>,
     },
     // The dictionary argument is connection URL of remote source, like Redis, MySQL ...
     // Used by `dict_get` function to connect source and read data.
@@ -1689,11 +1692,16 @@ impl AsyncFunctionCall {
                     .await?;
                 Ok(Scalar::Number(NumberScalar::UInt64(reply.start)))
             }
-            AsyncFunctionArgument::AutoIncrement { key, expr } => {
+            AsyncFunctionArgument::AutoIncrement {
+                key,
+                expr,
+                temp_prefix,
+            } => {
                 let req = GetAutoIncrementNextValueReq {
                     tenant,
                     expr: expr.clone(),
                     key: key.clone(),
+                    temp_prefix: temp_prefix.clone(),
                     count: 1,
                 };
                 // Call meta's api to generate an incremental value.

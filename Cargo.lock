@@ -4153,6 +4153,7 @@ dependencies = [
  "databend-common-hashtable",
  "databend-common-io",
  "databend-common-license",
+ "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-metrics",
  "databend-common-pipeline",
@@ -6052,8 +6053,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "databend-common-exception",
+ "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-storage",
+ "databend-common-users",
  "databend-meta-client 260205.13.7",
  "databend-storages-common-blocks",
  "databend-storages-common-table-meta",

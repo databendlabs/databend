@@ -14,7 +14,9 @@
 
 use databend_common_expression::AutoIncrementExpr;
 use databend_common_meta_app::principal::AutoIncrementKey;
+use databend_common_meta_app::principal::TempAutoIncrementKey;
 use databend_common_meta_app::schema::AutoIncrementStorageIdent;
+use databend_common_meta_app::schema::TempAutoIncrementStorageIdent;
 use databend_common_meta_app::tenant::ToTenant;
 use databend_meta_client::kvapi;
 use databend_meta_client::kvapi::StructKey;
@@ -22,7 +24,6 @@ use databend_meta_client::types::MetaError;
 use databend_meta_client::types::TxnOp;
 use databend_meta_client::types::TxnRequest;
 use databend_meta_client::types::anyerror::func_name;
-use databend_meta_client::types::protobuf::FetchIncreaseU64Response;
 use log::debug;
 
 use super::errors::AutoIncrementError;
@@ -36,22 +37,46 @@ where KV: kvapi::KVApi<Error = MetaError> + ?Sized
     pub(crate) kv_api: &'a KV,
     pub(crate) key: AutoIncrementKey,
     pub(crate) expr: AutoIncrementExpr,
+    /// The temporary table prefix of the owning session, if the table is a temporary table.
+    pub(crate) temp_prefix: Option<String>,
 }
 
 impl<'a, KV> NextVal<'a, KV>
 where KV: kvapi::KVApi<Error = MetaError> + ?Sized
 {
     /// AutoIncrement number stores the value in standalone key that support `FetchAddU64`.
+    ///
+    /// Returns the allocated range `[start, end)`.
     pub(crate) async fn next_val(
         self,
         tenant: impl ToTenant,
         count: u64,
-    ) -> Result<Result<FetchIncreaseU64Response, AutoIncrementError>, MetaTxnError> {
+    ) -> Result<Result<(u64, u64), AutoIncrementError>, MetaTxnError> {
         debug!("{}", func_name!());
 
         // Key for the sequence number value.
-        let storage_ident = AutoIncrementStorageIdent::new_generic(tenant, self.key.clone());
-        let storage_key = storage_ident.to_string_key();
+        //
+        // A normal table writes its start value into the counter when the table is created.
+        // Creating a temporary table does not touch the meta-service, so its counter starts
+        // from 0 and holds the distance from the start value.
+        let (storage_key, offset) = match &self.temp_prefix {
+            None => (
+                AutoIncrementStorageIdent::new_generic(tenant, self.key.clone()).to_string_key(),
+                0,
+            ),
+            Some(temp_prefix) => (
+                TempAutoIncrementStorageIdent::new_generic(
+                    tenant,
+                    TempAutoIncrementKey::new(
+                        temp_prefix.clone(),
+                        self.key.table_id,
+                        self.key.column_id,
+                    ),
+                )
+                .to_string_key(),
+                self.expr.start,
+            ),
+        };
 
         // Check `count * step` before the write: it must be non-negative and fit the `i64` that
         // `fetch_add_u64` takes. Unchecked, `step as u64` turns a negative step into a huge one,
@@ -83,9 +108,8 @@ where KV: kvapi::KVApi<Error = MetaError> + ?Sized
         let (succ, responses) = send_txn(self.kv_api, txn).await?;
 
         debug!(
-            "{} txn result: succ: {succ}, ident: {}, update seq by {delta}",
+            "{} txn result: succ: {succ}, key: {storage_key}, update seq by {delta}",
             func_name!(),
-            self.key,
         );
         debug_assert!(succ);
 
@@ -102,7 +126,17 @@ where KV: kvapi::KVApi<Error = MetaError> + ?Sized
             }));
         }
 
-        Ok(Ok(resp.clone()))
+        let (Some(start), Some(end)) = (
+            resp.before.checked_add(offset),
+            resp.after.checked_add(offset),
+        ) else {
+            return Ok(Err(AutoIncrementError::OutOfAutoIncrementRange {
+                key: self.key,
+                context: format!("start: {offset}, got: {resp}; the value overflows"),
+            }));
+        };
+
+        Ok(Ok((start, end)))
     }
 }
 
@@ -135,12 +169,13 @@ mod tests {
                 kv_api: &store,
                 key: key.clone(),
                 expr: make_expr(step),
+                temp_prefix: None,
             }
             .next_val(t.clone(), count)
         };
 
         let resp = next_val(1, 100).await?.unwrap();
-        assert_eq!((resp.before, resp.after), (0, 100));
+        assert_eq!(resp, (0, 100));
 
         // delta = 2^63 is above i64::MAX.
         let err = next_val(1, (i64::MAX as u64) + 1).await?.unwrap_err();
@@ -163,7 +198,7 @@ mod tests {
         ));
 
         let resp = next_val(1, 1).await?.unwrap();
-        assert_eq!((resp.before, resp.after), (100, 101));
+        assert_eq!(resp, (100, 101));
 
         Ok(())
     }

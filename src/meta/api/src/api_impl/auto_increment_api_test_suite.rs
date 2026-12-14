@@ -71,6 +71,83 @@ impl AutoIncrementApiTestSuite {
     {
         let suite = AutoIncrementApiTestSuite {};
         suite.table_commit_table_meta(&b.build().await).await?;
+        suite.temp_table_auto_increment(&b.build().await).await?;
+        Ok(())
+    }
+
+    #[fastrace::trace]
+    async fn temp_table_auto_increment<MT: AutoIncrementApi + kvapi::KVApi<Error = MetaError>>(
+        &self,
+        mt: &MT,
+    ) -> anyhow::Result<()> {
+        let tenant = Tenant::new_or_err("temp_auto_increment_tenant", func_name!())?;
+        let session_a = "temp_auto_increment_tenant/u1/session-a";
+        let session_b = "temp_auto_increment_tenant/u2/session-b";
+        // Temporary table ids are allocated per session, so two sessions use the same id.
+        let table_id = 1_000;
+
+        let next_val = |temp_prefix: &str, step: i64, count: u64| {
+            let req = GetAutoIncrementNextValueReq {
+                tenant: tenant.clone(),
+                expr: AutoIncrementExpr {
+                    column_id: 0,
+                    start: 5,
+                    step,
+                    is_ordered: true,
+                },
+                key: AutoIncrementKey::new(table_id, 0),
+                temp_prefix: Some(temp_prefix.to_string()),
+                count,
+            };
+            mt.get_auto_increment_next_value(req)
+        };
+
+        info!("--- the counter starts from the start value and is scoped by session");
+        {
+            let reply = next_val(session_a, 2, 3).await?.unwrap();
+            assert_eq!((reply.start, reply.end), (5, 11));
+
+            let reply = next_val(session_b, 2, 1).await?.unwrap();
+            assert_eq!((reply.start, reply.end), (5, 7));
+
+            let reply = next_val(session_a, 2, 1).await?.unwrap();
+            assert_eq!((reply.start, reply.end), (11, 13));
+
+            // The counter of a normal table with the same id is not touched.
+            let normal =
+                AutoIncrementStorageIdent::new_generic(&tenant, AutoIncrementKey::new(table_id, 0));
+            assert!(mt.get_kv(&normal.to_string_key()).await?.is_none());
+        }
+
+        info!("--- a delta that overflows i64 is rejected without moving the counter");
+        {
+            assert!(next_val(session_a, i64::MAX, 2).await?.is_err());
+
+            let reply = next_val(session_a, 2, 1).await?.unwrap();
+            assert_eq!((reply.start, reply.end), (13, 15));
+        }
+
+        info!("--- remove the counters of one table, then of one session");
+        {
+            let prefixes = mt.list_temp_auto_increment_prefixes(&tenant).await?;
+            assert_eq!(prefixes.into_iter().collect::<Vec<_>>(), vec![
+                session_a.to_string(),
+                session_b.to_string()
+            ]);
+
+            mt.remove_temp_auto_increments(&tenant, session_a, Some(table_id))
+                .await?;
+            let reply = next_val(session_a, 2, 1).await?.unwrap();
+            assert_eq!((reply.start, reply.end), (5, 7));
+
+            mt.remove_temp_auto_increments(&tenant, session_b, None)
+                .await?;
+            let prefixes = mt.list_temp_auto_increment_prefixes(&tenant).await?;
+            assert_eq!(prefixes.into_iter().collect::<Vec<_>>(), vec![
+                session_a.to_string()
+            ]);
+        }
+
         Ok(())
     }
 
@@ -162,6 +239,7 @@ impl AutoIncrementApiTestSuite {
                 tenant: tenant.clone(),
                 expr,
                 key: auto_increment_key,
+                temp_prefix: None,
                 count: 1,
             };
             mt.get_auto_increment_next_value(next_val_req)

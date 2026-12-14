@@ -41,7 +41,9 @@ use databend_common_expression::types::timestamp_tz::string_to_timestamp_tz;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_io::datetime::parse_standard_timestamp;
 use databend_common_meta_app::principal::AutoIncrementKey;
+use databend_common_meta_app::schema::TableInfo;
 use databend_meta_client::types::MetaId;
+use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
 use parking_lot::RwLock;
 
 use crate::Metadata;
@@ -63,6 +65,8 @@ use crate::plans::walk_expr_mut;
 pub struct DefaultExprBinder {
     // the table id of the auto increment column processed by the binder
     auto_increment_table_id: Option<MetaId>,
+    // the temporary table prefix of the table, if it is a temporary table
+    auto_increment_temp_prefix: Option<String>,
     bind_context: BindContext,
     ctx: Arc<dyn TableContext>,
     dialect: Dialect,
@@ -100,6 +104,7 @@ impl DefaultExprBinder {
 
         Ok(DefaultExprBinder {
             auto_increment_table_id: None,
+            auto_increment_temp_prefix: None,
             bind_context,
             ctx,
             dialect,
@@ -110,8 +115,11 @@ impl DefaultExprBinder {
         })
     }
 
-    pub fn auto_increment_table_id(mut self, table_id: u64) -> Self {
-        self.auto_increment_table_id = Some(table_id);
+    pub fn auto_increment_table(mut self, table_info: &TableInfo) -> Self {
+        self.auto_increment_table_id = Some(table_info.ident.table_id);
+        // A temporary table id is only unique within its session, so its counter is scoped
+        // by the temporary table prefix of the session.
+        self.auto_increment_temp_prefix = table_info.meta.options.get(OPT_KEY_TEMP_PREFIX).cloned();
         self
     }
 
@@ -229,6 +237,7 @@ impl DefaultExprBinder {
                 func_arg: AsyncFunctionArgument::AutoIncrement {
                     key: auto_increment_key,
                     expr: auto_increment_expr.clone(),
+                    temp_prefix: self.auto_increment_temp_prefix.clone(),
                 },
             }))
         } else {

@@ -28,8 +28,10 @@ use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::StringType;
+use databend_common_meta_api::AutoIncrementApi;
 use databend_common_storage::DataOperator;
 use databend_common_users::UserApiProvider;
+use databend_meta_client::types::MetaError;
 use databend_storages_common_table_meta::meta::TEMP_TABLE_STORAGE_PREFIX;
 use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 use futures_util::TryStreamExt;
@@ -77,6 +79,64 @@ fn parse_temp_table_session<'a>(
         parts[session_index],
         session_path,
     )))
+}
+
+/// Parses the user name and session id from the temporary table prefix of a session.
+///
+/// HTTP sessions use `<tenant>/<user>/<session>`, MySQL sessions use `<user>/<session>`.
+fn parse_temp_prefix_session<'a>(
+    temp_prefix: &'a str,
+    tenant_name: &str,
+) -> Option<(&'a str, &'a str)> {
+    let parts: Vec<_> = temp_prefix.split('/').collect();
+    match parts.as_slice() {
+        [tenant, user_name, session_id] if *tenant == tenant_name => Some((user_name, session_id)),
+        [user_name, session_id] => Some((user_name, session_id)),
+        _ => None,
+    }
+}
+
+/// Removes the temporary table AUTOINCREMENT counters of sessions that no longer exist.
+///
+/// A session removes its counters when it drops its temporary tables, so this only finds the
+/// counters of sessions that were not closed normally, e.g., the query node exited.
+async fn vacuum_inactive_temp_auto_increments(
+    ctx: &Arc<dyn TableContext>,
+    session_limit: usize,
+) -> Result<()> {
+    let tenant = ctx.get_tenant();
+    let client_session_mgr = UserApiProvider::instance().client_session_api(&tenant);
+    let meta = UserApiProvider::instance().get_meta_store_client();
+
+    let mut removed = 0;
+    let meta_error = |e: MetaError| ErrorCode::MetaServiceError(e.to_string());
+
+    let temp_prefixes = meta
+        .list_temp_auto_increment_prefixes(&tenant)
+        .await
+        .map_err(meta_error)?;
+    for temp_prefix in temp_prefixes {
+        if removed >= session_limit {
+            break;
+        }
+        let Some((user_name, session_id)) =
+            parse_temp_prefix_session(&temp_prefix, tenant.tenant_name())
+        else {
+            continue;
+        };
+        if client_session_mgr
+            .get_client_session(user_name, session_id)
+            .await?
+            .is_none()
+        {
+            info!("[TEMP TABLE] session={temp_prefix} vacuum AUTOINCREMENT counters");
+            meta.remove_temp_auto_increments(&tenant, &temp_prefix, None)
+                .await
+                .map_err(meta_error)?;
+            removed += 1;
+        }
+    }
+    Ok(())
 }
 
 #[async_backtrace::framed]
@@ -143,6 +203,8 @@ pub async fn vacuum_inactive_temp_tables(
             session_num += 1;
         }
     }
+
+    vacuum_inactive_temp_auto_increments(ctx, session_limit).await?;
 
     Ok(session_num)
 }
@@ -220,7 +282,25 @@ impl SimpleTableFunc for FuseVacuumTemporaryTable {
 mod tests {
     use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
+    use super::parse_temp_prefix_session;
     use super::parse_temp_table_session;
+
+    #[test]
+    fn test_parse_temp_prefix_session() {
+        assert_eq!(
+            Some(("root", "http-session")),
+            parse_temp_prefix_session("tenant_a/root/http-session", "tenant_a")
+        );
+        assert_eq!(
+            Some(("root", "mysql-session")),
+            parse_temp_prefix_session("root/mysql-session", "tenant_a")
+        );
+        assert_eq!(
+            None,
+            parse_temp_prefix_session("tenant_b/root/http-session", "tenant_a")
+        );
+        assert_eq!(None, parse_temp_prefix_session("root", "tenant_a"));
+    }
 
     #[test]
     fn test_parse_temp_table_session() {

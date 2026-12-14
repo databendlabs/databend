@@ -14,12 +14,17 @@
 
 pub use kvapi_impl::AutoIncrementStorageRsc;
 pub use kvapi_impl::AutoIncrementStorageValue;
+pub use kvapi_impl::TempAutoIncrementStorageRsc;
 
 use crate::principal::AutoIncrementKey;
+use crate::principal::TempAutoIncrementKey;
 use crate::tenant_key::ident::TIdent;
 
 /// Defines the meta-service key for sequence.
 pub type AutoIncrementStorageIdent = TIdent<AutoIncrementStorageRsc, AutoIncrementKey>;
+
+/// Defines the meta-service key for the counter of a temporary table AUTOINCREMENT column.
+pub type TempAutoIncrementStorageIdent = TIdent<TempAutoIncrementStorageRsc, TempAutoIncrementKey>;
 
 mod kvapi_impl {
 
@@ -38,6 +43,17 @@ mod kvapi_impl {
     }
 
     pub struct AutoIncrementStorageValue;
+
+    /// Stores the counter of an AUTOINCREMENT column of a temporary table.
+    ///
+    /// Unlike [`AutoIncrementStorageRsc`], creating the table does not write the start value.
+    /// The counter holds the distance already handed out from the start.
+    pub struct TempAutoIncrementStorageRsc;
+    impl TenantResource for TempAutoIncrementStorageRsc {
+        const PREFIX: &'static str = "__fd_temp_autoincrement_storage";
+        const HAS_TENANT: bool = true;
+        type ValueType = ValueId<AutoIncrementStorageValue>;
+    }
 }
 
 #[cfg(test)]
@@ -46,7 +62,9 @@ mod tests {
     use databend_meta_client::kvapi::testing::assert_round_trip;
 
     use crate::principal::AutoIncrementKey;
+    use crate::principal::TempAutoIncrementKey;
     use crate::schema::auto_increment_storage::AutoIncrementStorageIdent;
+    use crate::schema::auto_increment_storage::TempAutoIncrementStorageIdent;
     use crate::tenant::Tenant;
 
     #[test]
@@ -55,5 +73,16 @@ mod tests {
         let key = AutoIncrementKey::new(0, 3);
         let ident = AutoIncrementStorageIdent::new_generic(tenant, key);
         assert_round_trip(ident, "__fd_autoincrement_storage/dummy/0/3");
+    }
+
+    #[test]
+    fn test_temp_auto_increment_storage_ident() {
+        let tenant = Tenant::new_literal("dummy");
+        let key = TempAutoIncrementKey::new("dummy/root/session-1", 7, 3);
+        let ident = TempAutoIncrementStorageIdent::new_generic(tenant, key);
+        assert_round_trip(
+            ident,
+            "__fd_temp_autoincrement_storage/dummy/dummy%2froot%2fsession%2d1/7/3",
+        );
     }
 }

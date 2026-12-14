@@ -633,7 +633,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
 
                 if fill_and_reorder.source_schema != default_schema {
                     let mut binder = DefaultExprBinder::try_new(builder.ctx.clone())?
-                        .auto_increment_table_id(table.get_id());
+                        .auto_increment_table(table.get_table_info());
 
                     if let Some((async_funcs, new_default_schema, new_default_schema_no_cast)) =
                         binder.split_async_default_exprs(

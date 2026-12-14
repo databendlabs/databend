@@ -62,6 +62,8 @@ pub use auto_increment::GetAutoIncrementNextValueReq;
 pub use auto_increment_storage::AutoIncrementStorageIdent;
 pub use auto_increment_storage::AutoIncrementStorageRsc;
 pub use auto_increment_storage::AutoIncrementStorageValue;
+pub use auto_increment_storage::TempAutoIncrementStorageIdent;
+pub use auto_increment_storage::TempAutoIncrementStorageRsc;
 pub use catalog::*;
 pub use catalog_id_ident::CatalogIdIdent;
 pub use catalog_id_to_name_ident::CatalogIdToNameIdent;

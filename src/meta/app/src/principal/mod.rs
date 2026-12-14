@@ -69,6 +69,7 @@ pub mod user_stage_ident;
 pub mod user_token;
 
 pub use auto_increment::AutoIncrementKey;
+pub use auto_increment::TempAutoIncrementKey;
 pub use connection::*;
 pub use file_format::*;
 pub use network_policy::NetworkPolicy;

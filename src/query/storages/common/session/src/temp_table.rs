@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_api::AutoIncrementApi;
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::TableEngineMismatch;
 use databend_common_meta_app::schema::CommitTableMetaReply;
@@ -43,9 +44,11 @@ use databend_common_meta_app::schema::TruncateTableReply;
 use databend_common_meta_app::schema::UpdateTempTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
+use databend_common_meta_app::tenant::Tenant;
 use databend_common_storage::DataOperator;
 use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_users::UserApiProvider;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_blocks::memory::IN_MEMORY_DATA;
 use databend_storages_common_blocks::memory::InMemoryDataKey;
@@ -67,6 +70,11 @@ pub struct TempTblMgr {
 
     // Atomic CTAS tables that have not been published yet.
     staged_tables: HashMap<u64, TempTable>,
+
+    // Set once the session creates a table with an AUTOINCREMENT column. The counters live in
+    // the meta-service under the tenant and temporary table prefix, and must be removed when
+    // the session ends.
+    auto_increment_scope: Option<(Tenant, String)>,
 }
 
 impl Default for TempTblMgr {
@@ -76,6 +84,7 @@ impl Default for TempTblMgr {
             id_to_table: HashMap::new(),
             staged_tables: HashMap::new(),
             next_id: TEMP_TBL_ID_BEGIN,
+            auto_increment_scope: None,
         }
     }
 }
@@ -196,6 +205,9 @@ impl TempTblMgr {
                     .map_err(|e| ErrorCode::from(AppError::from(e)))?;
                 }
 
+                if has_auto_increment(&table_meta) && self.auto_increment_scope.is_none() {
+                    self.auto_increment_scope = Some((name_ident.tenant.clone(), prefix.clone()));
+                }
                 let table = TempTable {
                     db_name: name_ident.db_name,
                     table_name: name_ident.table_name,
@@ -511,7 +523,7 @@ pub async fn drop_table_by_id(
         req.temp_prefix,
         engine.as_str()
     );
-    match engine.as_str() {
+    let has_auto_increment = match engine.as_str() {
         "FUSE" => {
             let (dir, table_meta) = {
                 let mut guard = mgr.lock();
@@ -537,11 +549,12 @@ pub async fn drop_table_by_id(
             };
             let op = get_table_operator_for_drop_operation(&table_meta)?;
             op.remove_all(&dir).await?;
+            has_auto_increment(&table_meta)
         }
         "MEMORY" => {
             let mut guard = mgr.lock();
             let entry = guard.id_to_table.entry(*tb_id);
-            match entry {
+            let has_auto_increment = match entry {
                 Entry::Occupied(e) => {
                     let table = e.remove();
                     let desc = TempTblMgr::temp_table_desc(&table.db_name, &table.table_name);
@@ -551,11 +564,12 @@ pub async fn drop_table_by_id(
                             guard, req
                         ))
                     })?;
+                    has_auto_increment(&table.meta)
                 }
                 Entry::Vacant(_) => {
                     return Ok(None);
                 }
-            }
+            };
             let key = InMemoryDataKey {
                 temp_prefix: Some(req.temp_prefix.clone()),
                 table_id: *tb_id,
@@ -567,9 +581,14 @@ pub async fn drop_table_by_id(
                     in_mem_data, req
                 ))
             })?;
+            has_auto_increment
         }
         _ => return Ok(None),
     };
+
+    if has_auto_increment {
+        remove_auto_increment_counters(&req.tenant, &req.temp_prefix, Some(*tb_id)).await;
+    }
 
     Ok(Some(DropTableReply {}))
 }
@@ -579,7 +598,7 @@ pub async fn drop_all_temp_tables(
     mgr: TempTblMgrRef,
     reason: &str,
 ) -> Result<()> {
-    let (fuse_table_data, mem_tbl_ids) = {
+    let (fuse_table_data, mem_tbl_ids, auto_increment_scope) = {
         let mut guard = mgr.lock();
         let mut fuse_table_data = Vec::new(); // (dir, table_meta)
         let mut mem_tbl_ids = Vec::new();
@@ -605,7 +624,11 @@ pub async fn drop_all_temp_tables(
         guard.id_to_table.clear();
         guard.staged_tables.clear();
         guard.name_to_id.clear();
-        (fuse_table_data, mem_tbl_ids)
+        (
+            fuse_table_data,
+            mem_tbl_ids,
+            guard.auto_increment_scope.take(),
+        )
     };
 
     let num_fuse_table = fuse_table_data.len();
@@ -651,7 +674,38 @@ pub async fn drop_all_temp_tables(
         }
     }
 
+    // This also removes the counters of tables that were replaced or not dropped one by one.
+    if let Some((tenant, temp_prefix)) = auto_increment_scope {
+        remove_auto_increment_counters(&tenant, &temp_prefix, None).await;
+    }
+
     Ok(())
+}
+
+fn has_auto_increment(table_meta: &TableMeta) -> bool {
+    table_meta
+        .schema
+        .fields()
+        .iter()
+        .any(|field| field.auto_increment_expr().is_some())
+}
+
+/// Removes the AUTOINCREMENT counters of the temporary tables of a session, or only those of
+/// `table_id` if it is given.
+///
+/// The counters are scoped by the temporary table prefix, so a counter that fails to be
+/// removed is not reused by another session. Log the failure instead of failing the drop;
+/// `fuse_vacuum_temporary_table` removes the counters of inactive sessions later.
+async fn remove_auto_increment_counters(tenant: &Tenant, temp_prefix: &str, table_id: Option<u64>) {
+    let meta = UserApiProvider::instance().get_meta_store_client();
+    if let Err(e) = meta
+        .remove_temp_auto_increments(tenant, temp_prefix, table_id)
+        .await
+    {
+        log::warn!(
+            "[TEMP TABLE] session={temp_prefix} failed to remove AUTOINCREMENT counters of table {table_id:?}: {e}"
+        );
+    }
 }
 
 pub type TempTblMgrRef = Arc<Mutex<TempTblMgr>>;

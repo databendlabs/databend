@@ -24,6 +24,11 @@ pub struct GetAutoIncrementNextValueReq {
     pub expr: AutoIncrementExpr,
     // AutoIncrement unique key information, including table id and column id
     pub key: AutoIncrementKey,
+    // The temporary table prefix of the owning session if the table is a temporary table.
+    //
+    // Temporary table ids are only unique within a session, so the counter of a temporary
+    // table is scoped by this prefix instead of being stored under `key` alone.
+    pub temp_prefix: Option<String>,
     // get the number of steps at one time
     pub count: u64,
 }

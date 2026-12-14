@@ -89,7 +89,11 @@ impl AsyncTransform for TransformBranchedAsyncFunction {
                     )
                     .await?;
                 }
-                AsyncFunctionArgument::AutoIncrement { key, expr } => {
+                AsyncFunctionArgument::AutoIncrement {
+                    key,
+                    expr,
+                    temp_prefix,
+                } => {
                     let AsyncFunctionState::Sequence(counter) = &async_func_states[i] else {
                         return Err(ErrorCode::Internal(
                             "auto increment function state is not initialized",
@@ -102,6 +106,7 @@ impl AsyncTransform for TransformBranchedAsyncFunction {
                         AutoIncrementNextValFetcher {
                             key: key.clone(),
                             expr: expr.clone(),
+                            temp_prefix: temp_prefix.clone(),
                         },
                     )
                     .await?;

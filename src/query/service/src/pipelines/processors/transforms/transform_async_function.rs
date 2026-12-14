@@ -924,6 +924,7 @@ impl SequenceNextValFetcher {
 pub struct AutoIncrementNextValFetcher {
     pub(crate) key: AutoIncrementKey,
     pub(crate) expr: AutoIncrementExpr,
+    pub(crate) temp_prefix: Option<String>,
 }
 
 impl NextValFetcher for AutoIncrementNextValFetcher {
@@ -944,6 +945,7 @@ impl NextValFetcher for AutoIncrementNextValFetcher {
             tenant: ctx.get_tenant(),
             key: self.key,
             expr: self.expr,
+            temp_prefix: self.temp_prefix,
             count: batch_size,
         };
 
@@ -987,7 +989,11 @@ impl AsyncTransform for TransformAsyncFunction {
                     )
                     .await?;
                 }
-                AsyncFunctionArgument::AutoIncrement { key, expr } => {
+                AsyncFunctionArgument::AutoIncrement {
+                    key,
+                    expr,
+                    temp_prefix,
+                } => {
                     let AsyncFunctionState::Sequence(counter) = &self.async_func_states[i] else {
                         return Err(ErrorCode::Internal(
                             "auto increment function state is not initialized",
@@ -1000,6 +1006,7 @@ impl AsyncTransform for TransformAsyncFunction {
                         AutoIncrementNextValFetcher {
                             key: key.clone(),
                             expr: expr.clone(),
+                            temp_prefix: temp_prefix.clone(),
                         },
                     )
                     .await?;

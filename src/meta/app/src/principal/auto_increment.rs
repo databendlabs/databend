@@ -40,3 +40,35 @@ impl Display for AutoIncrementKey {
         write!(f, "AutoIncrement({}/{})", self.table_id, self.column_id)
     }
 }
+
+/// Key of the counter of an AUTOINCREMENT column of a temporary table.
+///
+/// Every session allocates temporary table ids from the same range, so the table id alone
+/// would share one counter between sessions. The temporary table prefix of the session
+/// scopes the counter to the session that owns the table.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, kvapi::KeyCodec)]
+pub struct TempAutoIncrementKey {
+    pub temp_prefix: String,
+    pub table_id: MetaId,
+    pub column_id: ColumnId,
+}
+
+impl TempAutoIncrementKey {
+    pub fn new(temp_prefix: impl Into<String>, table_id: MetaId, column_id: ColumnId) -> Self {
+        Self {
+            temp_prefix: temp_prefix.into(),
+            table_id,
+            column_id,
+        }
+    }
+}
+
+impl Display for TempAutoIncrementKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "TempAutoIncrement({}/{}/{})",
+            self.temp_prefix, self.table_id, self.column_id
+        )
+    }
+}

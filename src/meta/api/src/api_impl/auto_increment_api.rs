@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
+use databend_common_meta_app::tenant::Tenant;
+use databend_meta_client::types::MetaError;
+use databend_meta_client::types::MetaId;
 
 use super::errors::AutoIncrementError;
 use crate::meta_txn_error::MetaTxnError;
@@ -24,4 +29,19 @@ pub trait AutoIncrementApi: Send + Sync {
         &self,
         req: GetAutoIncrementNextValueReq,
     ) -> Result<Result<GetAutoIncrementNextValueReply, AutoIncrementError>, MetaTxnError>;
+
+    /// Removes the AUTOINCREMENT counters of the temporary tables of the session with
+    /// `temp_prefix`, or only those of `table_id` if it is given.
+    async fn remove_temp_auto_increments(
+        &self,
+        tenant: &Tenant,
+        temp_prefix: &str,
+        table_id: Option<MetaId>,
+    ) -> Result<(), MetaError>;
+
+    /// Lists the temporary table prefixes of the sessions that have AUTOINCREMENT counters.
+    async fn list_temp_auto_increment_prefixes(
+        &self,
+        tenant: &Tenant,
+    ) -> Result<BTreeSet<String>, MetaError>;
 }

@@ -914,6 +914,14 @@ impl Catalog for SessionCatalog {
         &self,
         req: GetAutoIncrementNextValueReq,
     ) -> Result<GetAutoIncrementNextValueReply> {
+        // The prefix selects a session-scoped counter. A temporary table without it would
+        // share one counter with every session in the tenant.
+        if is_temp_table_id(req.key.table_id) != req.temp_prefix.is_some() {
+            return Err(ErrorCode::Internal(format!(
+                "AUTOINCREMENT of table {} got temporary table prefix {:?}",
+                req.key.table_id, req.temp_prefix
+            )));
+        }
         self.inner.get_autoincrement_next_value(req).await
     }
 

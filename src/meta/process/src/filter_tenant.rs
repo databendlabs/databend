@@ -1228,6 +1228,7 @@ const TENANT_SCOPED_PREFIXES: &[&str] = &[
     "__fd_tag_object_ref",
     "__fd_tasks",
     "__fd_task_messages",
+    "__fd_temp_autoincrement_storage",
     "__fd_tenant",
     "__fd_token",
     "__fd_udfs",
