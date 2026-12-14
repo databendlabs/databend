@@ -321,7 +321,7 @@ DROP TABLE ct_row_id
 # The DELETE above under the other ways of assigning scan partitions to nodes. Above, each node
 # prunes some segments and the pruned blocks are sent to nodes by block hash.
 
-# The coordinator prunes and assigns the blocks.
+# The coordinator prunes and gives each node an even slice of the blocks.
 statement ok
 SET enable_distributed_pruning = 0
 
@@ -392,6 +392,56 @@ SELECT count(*), sum(v) FROM t_dist
 
 statement ok
 UNSET enable_prune_pipeline
+
+# Coordinator pruning with cache affinity: `affinity_positions` assigns the blocks.
+statement ok
+SET enable_distributed_pruning = 0
+
+statement ok
+SET enable_partition_cache_affinity = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
+
+statement ok
+DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+266 53067
+
+statement ok
+DELETE FROM t_dist WHERE _segment_name != '' AND a >= 100 AND a < 200
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+199 43067
+
+statement ok
+UNSET enable_partition_cache_affinity
+
+statement ok
+UNSET enable_distributed_pruning
 
 statement ok
 DROP TABLE t_dist
