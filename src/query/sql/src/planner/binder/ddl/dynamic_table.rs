@@ -18,7 +18,6 @@ use databend_common_ast::ast::CreateDynamicTableStmt;
 use databend_common_ast::ast::CreateTableSource;
 use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Query;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::WalkMut;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
@@ -256,8 +255,7 @@ impl Binder {
             ));
         }
 
-        let as_query = to_sql(&canonical_query)?;
-        options.insert(OPT_KEY_AS_QUERY.to_owned(), as_query.clone());
+        options.insert(OPT_KEY_AS_QUERY.to_owned(), canonical_query.to_string());
         options.insert(
             OPT_KEY_QUERY_CATALOG.to_owned(),
             self.ctx.get_current_catalog(),
@@ -307,7 +305,7 @@ impl Binder {
         };
         let plan = CreateDynamicTablePlan {
             table_plan,
-            as_query,
+            as_query: canonical_query.to_string(),
             target_lag: target_lag.clone(),
             warehouse_opts: warehouse_opts.clone(),
         };

@@ -42,11 +42,6 @@ pub enum IdentifierType {
     None,
     Hole,
     Variable,
-    /// Bound as an unquoted name, but not necessarily a single SQL token.
-    /// Map keys never fold, even when unquoted names are case insensitive.
-    VariableValue {
-        folds: bool,
-    },
 }
 
 impl Identifier {
@@ -62,9 +57,13 @@ impl Identifier {
         self.ident_type == IdentifierType::Variable
     }
 
-    /// SQL spelling of a variable value, shared by scripts and the planner.
-    /// Fold before quoting, since adding quotes can change case resolution.
-    pub fn variable_value_as_written(span: Span, name: &str, folds: bool) -> Option<Self> {
+    /// The identifier that `IDENTIFIER(..)` stands for once its variable holds `name`,
+    /// shared by scripts and the planner. The value is one unquoted name, so it is
+    /// quoted unless it is lexed as one identifier token: otherwise `Display` would
+    /// write it as several tokens. `folds` says whether unquoted names are case
+    /// insensitive: fold before quoting, since a quoted name is no longer folded.
+    /// `None` for an empty name, which no identifier can spell.
+    pub fn from_variable_value(span: Span, name: &str, folds: bool) -> Option<Self> {
         if name.is_empty() {
             return None;
         }
@@ -105,6 +104,13 @@ impl Display for Identifier {
         } else if self.is_variable() {
             write!(f, "IDENTIFIER(${})", self.name)
         } else if let Some(quote) = self.quote {
+            // The lexer reads a backslash in double quotes as an escape, so `"a\"`
+            // does not end where the name does. Backticks have no escapes.
+            let quote = if quote == '"' && self.name.contains('\\') {
+                '`'
+            } else {
+                quote
+            };
             write!(f, "{}", QuotedIdent(&self.name, quote))
         } else {
             write!(f, "{}", self.name)

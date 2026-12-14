@@ -32,7 +32,6 @@ use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::TableType;
 use databend_common_ast::ast::With;
 use databend_common_ast::ast::quote::NamePosition;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::VisitorMut;
@@ -370,7 +369,7 @@ impl Binder {
             table_type: TableType::Temporary,
         };
 
-        let create_table_sql = to_sql(&create_table_stmt)?;
+        let create_table_sql = create_table_stmt.to_string();
         log::info!("[CTE]create_table_sql: {create_table_sql}");
         if let Some(subquery_executor) = &self.subquery_executor {
             let scope = self.definition_scope.clone();

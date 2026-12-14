@@ -16,7 +16,6 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::ExplainKind;
 use databend_common_ast::ast::ExplainOption;
 use databend_common_ast::ast::Statement;
-use databend_common_ast::ast::to_sql;
 use databend_common_base::runtime::PerfEvent;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -176,7 +175,7 @@ impl Binder {
                     }
                 }
                 Ok(Plan::ExplainPerf {
-                    sql: to_sql(inner)?,
+                    sql: inner.to_string(),
                     event_groups: event_groups.clone(),
                 })
             }

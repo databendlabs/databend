@@ -24,7 +24,6 @@ use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Settings;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::quote::QuotedString;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
@@ -259,13 +258,11 @@ impl Binder {
                 // Remove unused cache columns and join conditions and construct ExpressionScan's child.
                 (s_expr, _) = self.construct_expression_scan(&s_expr, self.metadata.clone())?;
                 // A stored definition scope can change the meaning of identical SQL
-                // text, so do not share ordinary result-cache keys. The key must tell
-                // different statements apart, which `Display` does not guarantee: a
-                // statement that cannot be written as SQL is not cached.
+                // text, so do not share ordinary result-cache keys.
                 let formatted_ast = if self.definition_scope.is_session()
                     && self.ctx.get_settings().get_enable_query_result_cache()?
                 {
-                    to_sql(stmt).ok()
+                    Some(stmt.to_string())
                 } else {
                     None
                 };
@@ -481,7 +478,7 @@ impl Binder {
                 user: user.clone().into(),
             })),
             Statement::ShowUsers { show_options } => {
-                let (show_limit, limit_str) = get_show_options(show_options, None)?;
+                let (show_limit, limit_str) = get_show_options(show_options, None);
                 let query = format!(
                     "SELECT name, hostname, auth_type, is_configured, default_role, default_warehouse, roles, disabled, network_policy, password_policy, must_change_password FROM default.system.users {} ORDER BY name {}",
                     show_limit, limit_str
@@ -547,7 +544,7 @@ impl Binder {
 
             // Stages
             Statement::ShowStages { show_options } => {
-                let (show_limit, limit_str) = get_show_options(show_options, None)?;
+                let (show_limit, limit_str) = get_show_options(show_options, None);
                 let query = format!(
                     "SELECT * FROM default.system.stages {} ORDER BY name {}",
                     show_limit, limit_str,

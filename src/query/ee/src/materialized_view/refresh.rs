@@ -36,7 +36,6 @@ use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableRef;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::UnmatchedClause;
-use databend_common_ast::ast::to_sql;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContextSession;
 use databend_common_exception::ErrorCode;
@@ -509,11 +508,7 @@ impl<'a> MaterializedViewRefresh<'a> {
         )?;
         Self::apply_changes_query(&mut deletes, changes_query.clone(), "DELETE")?;
 
-        let upserts = to_sql(&upserts)?;
-        let deletes = to_sql(&deletes)?;
-        let row_id = to_sql(&materialized_view_ident(
-            MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN,
-        ))?;
+        let row_id = materialized_view_ident(MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN);
         parse_materialized_view_query(
             &format!(
                 "WITH upserts AS ({upserts}), deletes AS ({deletes}) \
@@ -688,8 +683,8 @@ impl<'a> MaterializedViewRefresh<'a> {
                 &start_snapshot,
                 format!(
                     "{}.{}",
-                    to_sql(&materialized_view_ident(source_database))?,
-                    to_sql(&materialized_view_ident(&changes_source_name))?
+                    materialized_view_ident(source_database),
+                    materialized_view_ident(&changes_source_name)
                 ),
                 checkpoint_seq,
             )
@@ -785,22 +780,21 @@ impl<'a> MaterializedViewRefresh<'a> {
             .schema()
             .fields()
             .iter()
-            .map(|field| to_sql(&materialized_view_ident(field.name())))
-            .collect::<std::result::Result<Vec<_>, _>>()?
+            .map(|field| materialized_view_ident(field.name()).to_string())
+            .collect::<Vec<_>>()
             .join(", ");
         let order_by = physical
             .order_by
             .iter()
-            .map(to_sql)
-            .collect::<std::result::Result<Vec<_>, _>>()?
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
             .join(", ");
         let limit = physical
             .limit
             .iter()
-            .map(to_sql)
-            .collect::<std::result::Result<Vec<_>, _>>()?
+            .map(|limit| limit.to_string())
+            .collect::<Vec<_>>()
             .join(", ");
-        let delta = to_sql(&delta)?;
         parse_materialized_view_query(
             &format!(
                 "SELECT {columns} FROM (\
@@ -808,8 +802,8 @@ impl<'a> MaterializedViewRefresh<'a> {
                  UNION ALL \
                  SELECT {columns} FROM ({delta}) AS _mv_delta\
                  ) AS _mv_top_n ORDER BY {order_by} LIMIT {limit}",
-                to_sql(&materialized_view_ident(&self.database))?,
-                to_sql(&materialized_view_ident(&storage_name))?,
+                materialized_view_ident(&self.database),
+                materialized_view_ident(&storage_name),
             ),
             "invalid materialized view top-N refresh query",
         )

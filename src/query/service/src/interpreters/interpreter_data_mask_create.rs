@@ -63,7 +63,7 @@ impl Interpreter for CreateDataMaskInterpreter {
             let tenant = self.plan.tenant.clone();
 
             match handler
-                .create_data_mask(meta_api, self.plan.clone().try_into()?)
+                .create_data_mask(meta_api, self.plan.clone().into())
                 .await
                 .map_err(meta_service_error)?
             {

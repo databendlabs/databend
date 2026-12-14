@@ -22,7 +22,6 @@ use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UDAFStateField;
 use databend_common_ast::ast::UDFArgs;
 use databend_common_ast::ast::UDFDefinition;
-use databend_common_ast::ast::to_sql;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -166,7 +165,7 @@ impl Binder {
                     description,
                     definition: PlanUDFDefinition::LambdaUDF(LambdaUDF {
                         parameters: validator.parameters,
-                        definition: to_sql(definition)?,
+                        definition: definition.to_string(),
                     }),
                     created_on: Utc::now(),
                     update_on: Utc::now(),

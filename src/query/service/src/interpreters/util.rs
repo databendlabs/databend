@@ -17,7 +17,6 @@ use std::sync::Arc;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::quote::NamePosition;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
@@ -319,7 +318,7 @@ pub(super) fn view_definition(
             .collect::<databend_common_exception::Result<_>>()?,
         keep_database_name: false,
     };
-    Ok(format!("SELECT * FROM ({subquery}) AS {}", to_sql(&alias)?))
+    Ok(format!("SELECT * FROM ({subquery}) AS {alias}"))
 }
 
 /// Check if a view's subquery references itself (directly or indirectly),

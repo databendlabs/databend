@@ -13,14 +13,10 @@
 // limitations under the License.
 
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableAlias;
-use databend_common_ast::ast::UnsetWorkloadGroupQuotasStmt;
 use databend_common_ast::ast::quote::stored_ident_list_quote;
 use databend_common_ast::ast::quote::stored_key_column_quote;
-use databend_common_ast::ast::to_sql;
-use databend_common_ast::ast::to_sql_alternate;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::parse_sql;
@@ -31,14 +27,11 @@ use derive_visitor::VisitorMut;
 use strum::IntoEnumIterator;
 
 fn variable(name: &str, folds: bool) -> Identifier {
-    Identifier {
-        ident_type: IdentifierType::VariableValue { folds },
-        ..Identifier::from_name(None, name)
-    }
+    Identifier::from_variable_value(None, name, folds).unwrap()
 }
 
 #[test]
-fn test_sql_identifier_spelling() {
+fn test_variable_value_spelling() {
     for (name, folded, preserved) in [
         ("Pan", "Pan", "Pan"),
         ("Type", "`type`", "`Type`"),
@@ -46,33 +39,29 @@ fn test_sql_identifier_spelling() {
         ("a`B", "`a``b`", "`a``B`"),
         ("From列", "`from列`", "`From列`"),
         ("x, Pan", "`x, pan`", "`x, Pan`"),
+        ("~", "`~`", "`~`"),
+        ("$1", "`$1`", "`$1`"),
     ] {
-        let ident = variable(name, true);
-        assert_eq!(to_sql(&ident).unwrap(), folded);
-        assert_eq!(to_sql(&variable(name, false)).unwrap(), preserved);
-        assert_eq!(ident.to_string(), name);
+        assert_eq!(variable(name, true).to_string(), folded);
+        assert_eq!(variable(name, false).to_string(), preserved);
     }
+    assert!(Identifier::from_variable_value(None, "", false).is_none());
+}
+
+#[test]
+fn test_double_quoted_backslash() {
     for (name, expected) in [
         (r"a\", r"`a\`"),
-        (r"a\\b", r#""a\\b""#),
+        (r"a\\b", r"`a\\b`"),
         (r#"x"y"#, r#""x""y""#),
     ] {
         let ident = Identifier::from_name_with_quoted(None, name, Some('"'));
-        assert_eq!(to_sql(&ident).unwrap(), expected);
-    }
-    assert!(to_sql(&variable("", false)).is_err());
-    for name in ["", "not列", "~", "@s", "$1", "a, b"] {
-        assert!(to_sql(&Identifier::from_name(None, name)).is_err());
-    }
-    for ident_type in [IdentifierType::Hole, IdentifierType::Variable] {
-        let stmt = UnsetWorkloadGroupQuotasStmt {
-            name: Identifier::from_name(None, "wg"),
-            quotas: vec![Identifier {
-                ident_type,
-                ..Identifier::from_name(None, "q")
-            }],
-        };
-        assert!(to_sql(&stmt).is_err());
+        let written = ident.to_string();
+        assert_eq!(written, expected);
+        let sql = format!("SELECT {written}");
+        let tokens = tokenize_sql(&sql).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        assert_eq!(stmt.to_string(), format!("SELECT {expected}"));
     }
 }
 
@@ -100,9 +89,8 @@ fn test_distinct_sql_for_different_alias_lists() {
     };
     let one = alias(vec![variable("x, y", true)]);
     let two = alias(vec![variable("x", true), variable("y", true)]);
-    assert_eq!(one.to_string(), two.to_string());
-    assert_eq!(to_sql(&one).unwrap(), "v(`x, y`)");
-    assert_eq!(to_sql(&two).unwrap(), "v(x, y)");
+    assert_eq!(one.to_string(), "v(`x, y`)");
+    assert_eq!(two.to_string(), "v(x, y)");
 }
 
 #[derive(VisitorMut)]
@@ -122,9 +110,8 @@ fn test_nested_identifiers() {
     let tokens = tokenize_sql("t.zzph + db.t.c").unwrap();
     let mut expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
     expr.drive_mut(&mut Substitute("My Col"));
-    assert_eq!(to_sql_alternate(&expr).unwrap(), "`My Col` + c");
-    assert_eq!(to_sql(&expr).unwrap(), "t.`My Col` + db.t.c");
-    assert_eq!(expr.to_string(), "t.My Col + db.t.c");
+    assert_eq!(format!("{expr:#}"), "`My Col` + c");
+    assert_eq!(expr.to_string(), "t.`My Col` + db.t.c");
 
     // A keyword can be interpreted differently depending on its neighbours.
     let sql = "SELECT zzph + 1 AS zzph, v:zzph, count(*) OVER (ORDER BY zzph) FROM (SELECT * FROM zzph) AS zzph(zzph)";
@@ -136,7 +123,7 @@ fn test_nested_identifiers() {
         let name = format!("{kind:?}");
         let mut stmt = template.clone();
         stmt.drive_mut(&mut Substitute(&name));
-        let written = to_sql(&stmt).unwrap();
+        let written = stmt.to_string();
         // Some non-keyword kinds also pass is_keyword(); only compare keyword spellings.
         if tokenize_sql(&name).is_ok_and(|tokens| tokens[0].kind == kind) {
             let expected = template.to_string().replace("zzph", &format!("`{name}`"));

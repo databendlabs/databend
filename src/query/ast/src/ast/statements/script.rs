@@ -15,9 +15,6 @@
 use std::fmt::Display;
 use std::fmt::Formatter;
 
-use derive_visitor::Drive;
-use derive_visitor::DriveMut;
-
 use crate::Span;
 use crate::ast::Expr;
 use crate::ast::Identifier;
@@ -26,7 +23,7 @@ use crate::ast::TypeName;
 
 const INDENT_DEPTH: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScriptBlock {
     pub span: Span,
     pub declares: Vec<DeclareItem>,
@@ -56,7 +53,7 @@ impl Display for ScriptBlock {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum DeclareItem {
     Var(DeclareVar),
@@ -72,7 +69,7 @@ impl Display for DeclareItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeclareVar {
     pub span: Span,
     pub name: Identifier,
@@ -100,7 +97,7 @@ impl Display for DeclareVar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeclareSet {
     pub span: Span,
     pub name: Identifier,
@@ -114,7 +111,7 @@ impl Display for DeclareSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum ReturnItem {
     Var(Expr),
@@ -132,7 +129,7 @@ impl Display for ReturnItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeclareCursor {
     pub span: Span,
     pub name: Identifier,
@@ -158,7 +155,7 @@ impl Display for DeclareCursor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum IterableItem {
     Resultset(Identifier),
     Cursor(Identifier),
@@ -173,7 +170,7 @@ impl Display for IterableItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStatement {
     LetVar {
         declare: DeclareVar,

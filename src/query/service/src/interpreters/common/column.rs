@@ -18,8 +18,6 @@ use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::quote::stored_ident_list_quote;
 use databend_common_ast::ast::quote::stored_key_column_quote;
-use databend_common_ast::ast::to_sql;
-use databend_common_ast::ast::to_sql_alternate;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_ast::parser::parse_comma_separated_idents;
@@ -123,10 +121,7 @@ pub fn rename_column_in_cluster_key(
 
     // Only the renamed column needs rewriting. Re-normalizing the entire stored
     // expression using this session's settings can alter unrelated column names.
-    let cluster_keys = exprs
-        .iter()
-        .map(to_sql_alternate)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let cluster_keys = exprs.iter().map(|e| format!("{:#}", e)).collect::<Vec<_>>();
     Ok(Some(format!("({})", cluster_keys.join(", "))))
 }
 
@@ -156,7 +151,7 @@ pub fn rename_column_in_ttl(
 
     // Only the renamed column needs rewriting. Re-normalizing the entire stored
     // expression using this session's settings can alter unrelated column names.
-    Ok(Some(to_sql_alternate(&expr)?))
+    Ok(Some(format!("{expr:#}")))
 }
 
 pub fn rename_column_in_comma_separated_ident(
@@ -191,9 +186,9 @@ pub fn rename_column_in_comma_separated_ident(
 
     if changed {
         *definition = idents
-            .iter()
-            .map(to_sql)
-            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|ident| ident.to_string())
+            .collect::<Vec<_>>()
             .join(",");
     }
     Ok(())

@@ -18,7 +18,6 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::MapAccessor;
 use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::ast::quote::QuotedString;
@@ -231,19 +230,19 @@ impl<'a> VariableNormalizer<'a> {
         }
     }
 
-    // A map key is not folded, so its value is resolved here, before its identifier is
-    // entered.
+    // A map key is never folded, so its value is resolved here, before its identifier
+    // is entered.
     fn enter_map_accessor(&mut self, accessor: &mut MapAccessor) {
         if let MapAccessor::Colon { key } = accessor
             && key.is_variable()
         {
-            self.resolve_variable(key, false);
+            self.resolve_variable(key, true);
         }
     }
 
     fn enter_identifier(&mut self, ident: &mut Identifier) {
         if ident.is_variable() {
-            self.resolve_variable(ident, !self.ctx.unquoted_ident_case_sensitive);
+            self.resolve_variable(ident, false);
         } else if ident.is_hole() {
             self.error = Some(ErrorCode::SemanticError(format!(
                 "invalid hole identifier {}, maybe you want to use ${}",
@@ -252,21 +251,47 @@ impl<'a> VariableNormalizer<'a> {
         }
     }
 
-    fn resolve_variable(&mut self, ident: &mut Identifier, folds: bool) {
-        let mut normalized_ident = self.ctx.normalize_identifier(ident);
-
-        let scalar = self.table_ctx.get_variable(&normalized_ident.name);
-        if let Some(Scalar::String(s)) = scalar {
-            // Preserve the raw name for binding and Display; only to_sql quotes it.
-            normalized_ident.name = s;
-            normalized_ident.ident_type = IdentifierType::VariableValue { folds };
-        } else {
+    /// Replace `IDENTIFIER($v)` with the name `v` holds. The value is one unquoted
+    /// name. It is quoted here if it is not one identifier token, so that every later
+    /// `Display` of the statement (a stored definition, a rewritten query, a cache
+    /// key) reads back as the name that is bound.
+    fn resolve_variable(&mut self, ident: &mut Identifier, map_key: bool) {
+        let variable = self.ctx.normalize_identifier(ident);
+        let Some(Scalar::String(name)) = self.table_ctx.get_variable(&variable.name) else {
             self.error = Some(ErrorCode::SemanticError(format!(
                 "invalid variable identifier {} in session",
-                normalized_ident.name
+                variable.name
             )));
+            return;
+        };
+        let folds = !map_key && !self.ctx.unquoted_ident_case_sensitive;
+        let Some(resolved) = Identifier::from_variable_value(ident.span, &name, folds) else {
+            self.error = Some(
+                ErrorCode::SemanticError(format!(
+                    "variable {} holds an empty identifier",
+                    variable.name
+                ))
+                .set_span(ident.span),
+            );
+            return;
+        };
+        // Quoted names are folded by this session, but the unquoted value is not.
+        if resolved.is_quoted()
+            && !map_key
+            && !folds
+            && !self.ctx.quoted_ident_case_sensitive
+            && name != name.to_lowercase()
+        {
+            self.error = Some(
+                ErrorCode::SemanticError(format!(
+                    "no identifier names {} with the identifier case settings of this session",
+                    QuotedString(&name, '\'')
+                ))
+                .set_span(ident.span),
+            );
+            return;
         }
-        *ident = normalized_ident;
+        *ident = resolved;
     }
 }
 

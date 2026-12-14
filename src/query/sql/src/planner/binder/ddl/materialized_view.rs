@@ -37,7 +37,6 @@ use databend_common_ast::ast::ShowMaterializedViewsStmt;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::visit::WalkMut;
 use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::table::Table;
@@ -1003,8 +1002,8 @@ impl Binder {
         let storage_params = None;
 
         let mv_definition = MVDefinition {
-            original_query: to_sql(&original_query)?,
-            query: to_sql(&physical_query)?,
+            original_query: original_query.to_string(),
+            query: physical_query.to_string(),
             logical_schema: logical_schema.as_ref().clone(),
             sync_creation: false,
         };
@@ -1278,7 +1277,7 @@ impl Binder {
                 select_builder.build()
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter_expr(selection)?;
+                select_builder.with_filter(format!("({selection})"));
                 select_builder.build()
             }
         };

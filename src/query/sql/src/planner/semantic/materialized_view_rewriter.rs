@@ -34,7 +34,6 @@ use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::quote::ident_opt_quote;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
@@ -394,13 +393,14 @@ impl MaterializedViewRewriter {
                 ));
             };
             let physical_field_count = AggregateFieldCounter::count(expr);
-            let default_expr = self.rewrite_aggregate_expr(
-                expr,
-                output_name,
-                physical_field_count,
-                &mut aggregate_targets,
-            )?;
-            let default_expr = to_sql(&default_expr)?;
+            let default_expr = self
+                .rewrite_aggregate_expr(
+                    expr,
+                    output_name,
+                    physical_field_count,
+                    &mut aggregate_targets,
+                )?
+                .to_string();
             self.logical_define_exprs.push(default_expr);
         }
 
@@ -448,13 +448,12 @@ impl MaterializedViewRewriter {
                     {
                         // The first output is an identity projection of its physical column;
                         // later outputs persist an expression referencing that column.
-                        let define_expr = if output_index == first_output_index {
-                            name.clone()
-                        } else {
-                            let ident = materialized_view_ident(&name);
-                            to_sql(&ident)?
-                        };
-                        self.logical_define_exprs[output_index] = define_expr;
+                        self.logical_define_exprs[output_index] =
+                            if output_index == first_output_index {
+                                name.clone()
+                            } else {
+                                materialized_view_ident(&name).to_string()
+                            };
                     }
                 }
                 aggregate_targets.push(AggregateExprRewriter::target(

@@ -174,7 +174,7 @@ impl StatementTemplate {
 
     /// The statement with the values of its variables in place. `unquoted_ident_case_sensitive`
     /// is the setting the statement is bound with, which decides how the value of an
-    /// `IDENTIFIER(:var)` is written (see `Identifier::variable_value_as_written`).
+    /// `IDENTIFIER(:var)` is written (see `Identifier::from_variable_value`).
     pub fn subst(
         &self,
         unquoted_ident_case_sensitive: bool,
@@ -200,8 +200,8 @@ impl StatementTemplate {
                     ))
                     .set_span(ident.span));
                 };
-                *ident = Identifier::variable_value_as_written(ident.span, &name, folds)
-                    .ok_or_else(|| {
+                *ident =
+                    Identifier::from_variable_value(ident.span, &name, folds).ok_or_else(|| {
                         ErrorCode::ScriptSemanticError(format!(
                             "identifier {} from a variable is not a valid identifier",
                             QuotedString(&name, '\'')

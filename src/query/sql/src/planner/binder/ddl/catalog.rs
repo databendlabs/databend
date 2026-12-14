@@ -24,7 +24,6 @@ use databend_common_ast::ast::ShowCreateCatalogStmt;
 use databend_common_ast::ast::ShowLimit;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
-use databend_common_ast::ast::to_sql;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
@@ -70,7 +69,7 @@ impl Binder {
                 write!(query, " WHERE name LIKE {}", QuotedString(pattern, '\'')).unwrap();
             }
             Some(ShowLimit::Where { selection }) => {
-                write!(query, " WHERE {}", to_sql(selection)?).unwrap();
+                write!(query, " WHERE {selection}").unwrap();
             }
             None => (),
         }

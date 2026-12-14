@@ -16,9 +16,6 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use databend_common_ast::ast::RowAccessPolicyDefinition;
-use databend_common_ast::ast::to_sql;
-use databend_common_exception::ErrorCode;
-use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -44,11 +41,9 @@ impl CreateRowAccessPolicyPlan {
     }
 }
 
-impl TryFrom<CreateRowAccessPolicyPlan> for CreateRowAccessPolicyReq {
-    type Error = ErrorCode;
-
-    fn try_from(p: CreateRowAccessPolicyPlan) -> Result<Self> {
-        Ok(CreateRowAccessPolicyReq {
+impl From<CreateRowAccessPolicyPlan> for CreateRowAccessPolicyReq {
+    fn from(p: CreateRowAccessPolicyPlan) -> Self {
+        CreateRowAccessPolicyReq {
             name: RowAccessPolicyNameIdent::new(p.tenant.clone(), &p.name),
             row_access_policy_meta: RowAccessPolicyMeta {
                 // CRITICAL: Normalize parameter names to lowercase at creation time
@@ -66,12 +61,12 @@ impl TryFrom<CreateRowAccessPolicyPlan> for CreateRowAccessPolicyReq {
                         )
                     })
                     .collect(),
-                body: to_sql(&p.row_access.definition)?,
+                body: p.row_access.definition.to_string(),
                 comment: p.description,
                 create_on: Utc::now(),
                 update_on: None,
             },
-        })
+        }
     }
 }
 

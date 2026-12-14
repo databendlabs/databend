@@ -17,7 +17,6 @@ use std::io::Write;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::ast::quote::display_ident;
-use databend_common_ast::ast::to_sql;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
@@ -292,7 +291,7 @@ fn test_resolved_identifier_resolves_back_with_the_same_settings() -> Result<()>
                 let case = format!("{name:?} {position:?} {context:?}");
                 match context.resolved_identifier(None, *name, position) {
                     Ok(ident) => {
-                        let written = to_sql(&ident)?;
+                        let written = ident.to_string();
                         assert!(resolves(&written), "{case}: {written}");
                     }
                     Err(error) => assert!(!some_resolves, "{case}: {error}"),
