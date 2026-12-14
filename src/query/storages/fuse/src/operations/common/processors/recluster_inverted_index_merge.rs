@@ -204,7 +204,12 @@ impl ReclusterIndexMergeState {
     pub fn start(self: &Arc<Self>) {
         if !self.started.swap(true, Ordering::AcqRel) {
             let state = self.clone();
-            *self.worker.lock().unwrap() = Some(Thread::spawn(move || state.run_worker()));
+            let name = std::thread::current()
+                .name()
+                .map(str::to_owned)
+                .or_else(|| Some("recluster-idx-merge".to_owned()));
+            *self.worker.lock().unwrap() =
+                Some(Thread::named_spawn(name, move || state.run_worker()));
         }
     }
 
@@ -321,11 +326,11 @@ impl Drop for TransformReclusterIndexMerge {
 impl AccumulatingTransform for TransformReclusterIndexMerge {
     const NAME: &'static str = "TransformReclusterIndexMerge";
 
-    fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
+    fn transform(&mut self, mut block: DataBlock) -> Result<Vec<DataBlock>> {
         self.state.start();
         let output = block
-            .get_meta()
-            .and_then(|m| ReclusterIndexOutput::downcast_from(m.clone()))
+            .take_meta()
+            .and_then(ReclusterIndexOutput::downcast_from)
             .ok_or_else(|| {
                 ErrorCode::Internal("recluster index merge requires ReclusterIndexOutput")
             })?;

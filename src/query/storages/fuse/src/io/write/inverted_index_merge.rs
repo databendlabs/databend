@@ -149,44 +149,51 @@ fn open_sources_concurrent(
     let tail_slots: Vec<Mutex<Option<Vec<u8>>>> =
         tails.into_iter().map(|t| Mutex::new(Some(t))).collect();
     let workers = threads.max(1).min(n);
+    let parent_name = std::thread::current().name().map(str::to_owned);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    if failed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Err(err) = check_interrupt() {
-                        failed.store(true, Ordering::Release);
-                        let mut g = first_err.lock().unwrap();
-                        if g.is_none() {
-                            *g = Some(ErrorCode::AbortedQuery(err.to_string()));
+            let mut builder = std::thread::Builder::new();
+            if let Some(ref name) = parent_name {
+                builder = builder.name(name.clone());
+            }
+            builder
+                .spawn_scoped(scope, || {
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
                         }
-                        break;
-                    }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let tail = tail_slots[i].lock().unwrap().take();
-                    match open_merge_source_with_tail(
-                        operator.clone(),
-                        &sources[i],
-                        Some(schema),
-                        tail,
-                    ) {
-                        Ok(r) => *readers[i].lock().unwrap() = Some(r),
-                        Err(err) => {
+                        if let Err(err) = check_interrupt() {
                             failed.store(true, Ordering::Release);
                             let mut g = first_err.lock().unwrap();
                             if g.is_none() {
-                                *g = Some(ErrorCode::StorageOther(err.to_string()));
+                                *g = Some(ErrorCode::AbortedQuery(err.to_string()));
                             }
                             break;
                         }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let tail = tail_slots[i].lock().unwrap().take();
+                        match open_merge_source_with_tail(
+                            operator.clone(),
+                            &sources[i],
+                            Some(schema),
+                            tail,
+                        ) {
+                            Ok(r) => *readers[i].lock().unwrap() = Some(r),
+                            Err(err) => {
+                                failed.store(true, Ordering::Release);
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(ErrorCode::StorageOther(err.to_string()));
+                                }
+                                break;
+                            }
+                        }
                     }
-                }
-            });
+                })
+                .expect("spawn source opener thread");
         }
     });
     if let Some(err) = first_err.into_inner().unwrap() {

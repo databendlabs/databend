@@ -257,6 +257,7 @@ pub fn merge_sources_parallel(
         // 4a. Parallel window merge with bounded lead and non-blocking ordered delivery.
         let scheduler = WindowScheduler::new(windows.len(), (threads + threads / 2).max(2));
         let first_err: Mutex<Option<tantivy::TantivyError>> = Mutex::new(None);
+        let parent_name = std::thread::current().name().map(str::to_owned);
         std::thread::scope(|scope| {
             for _ in 0..threads.min(windows.len().max(1)) {
                 let (sources, mapping, windows, window_spans, slots, scheduler, check, first_err) = (
@@ -269,7 +270,7 @@ pub fn merge_sources_parallel(
                     &check_interrupt,
                     &first_err,
                 );
-                scope.spawn(move || {
+                spawn_scoped(scope, parent_name.as_deref(), move || {
                     while let Some(w) = scheduler.claim() {
                         let step = (|| -> tantivy::Result<()> {
                             check()?;
@@ -321,6 +322,20 @@ pub fn merge_sources_parallel(
     Ok(all_sizes)
 }
 
+fn spawn_scoped<'scope, 'env, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    parent_name: Option<&str>,
+    f: F,
+) where
+    F: FnOnce() + Send + 'scope,
+{
+    let mut b = std::thread::Builder::new();
+    if let Some(name) = parent_name {
+        b = b.name(name.to_owned());
+    }
+    b.spawn_scoped(scope, f).expect("spawn scoped merge worker");
+}
+
 fn record_err(slot: &Mutex<Option<tantivy::TantivyError>>, err: tantivy::TantivyError) {
     let mut g = slot.lock().unwrap();
     if g.is_none() {
@@ -354,11 +369,12 @@ where
     let aborted = AtomicBool::new(false);
     let first_err: Mutex<Option<tantivy::TantivyError>> = Mutex::new(None);
     let results: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let parent_name = std::thread::current().name().map(str::to_owned);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let (next, aborted, first_err, results, f) =
                 (&next, &aborted, &first_err, &results, &f);
-            scope.spawn(move || {
+            spawn_scoped(scope, parent_name.as_deref(), move || {
                 while !aborted.load(Ordering::Acquire) {
                     if let Err(err) = check_interrupt() {
                         aborted.store(true, Ordering::Release);
