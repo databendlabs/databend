@@ -30,10 +30,6 @@ type UnderType = u64;
 // allowing the default 1 MiB bitmap to shrink by up to 32x.
 const MIN_FOLDED_BLOOM_SIZE: u64 = 32 * 1024;
 
-// The number of hashes for the smallest positive `false_positive_rate`, which is the largest number
-// a filter built by `BloomBuilder` can have.
-const MAX_HASHES: u64 = 1074;
-
 pub struct BloomBuilder {
     false_positive_rate: f64,
     filter: BloomFilter,
@@ -170,15 +166,20 @@ impl Filter for BloomFilter {
                 ),
             });
         }
-        if !(1..=MAX_HASHES).contains(&hashes) {
-            return Err(BloomCodecError {
-                msg: format!("bloom filter hash count {hashes} is not in [1, {MAX_HASHES}]"),
-            });
-        }
         let max_size = filter_len * std::mem::size_of::<UnderType>() as u64;
         if size == 0 || size > max_size {
             return Err(BloomCodecError {
                 msg: format!("bloom filter size {size} is not in [1, {max_size}]"),
+            });
+        }
+        // Bound the hash count by the bitmap bits rather than by what the current writer produces:
+        // filters written before the false-positive-rate builder used `ceil(size * ln2 / items)`
+        // hashes, which can exceed a thousand but stays below `8 * size`. This keeps the `find`
+        // loop linear in the bytes already read.
+        let max_hashes = 8 * size;
+        if !(1..=max_hashes).contains(&hashes) {
+            return Err(BloomCodecError {
+                msg: format!("bloom filter hash count {hashes} is not in [1, {max_hashes}]"),
             });
         }
 
@@ -413,11 +414,18 @@ mod tests {
     }
 
     #[test]
-    fn test_max_hashes() {
-        assert_eq!(
-            BloomFilter::hashes_for_false_positive_rate(f64::from_bits(1)),
-            MAX_HASHES
-        );
+    fn test_decode_legacy_filter_with_many_hashes() {
+        // Filters written before the false-positive-rate builder used
+        // `ceil(size / items * ln2)` hashes: a 1 MiB filter with a single item has 726818.
+        let mut legacy_filter = BloomFilter::with_params(1 << 20, 726818, 7);
+        legacy_filter.add(11);
+
+        let bytes = legacy_filter.to_bytes().unwrap();
+        let (decoded, consumed) = BloomFilter::from_bytes(&bytes).unwrap();
+
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, legacy_filter);
+        assert!(decoded.find(11));
     }
 
     fn encode(size: u64, hashes: u64, filter_len: u64, words: &[u64]) -> Vec<u8> {
@@ -434,10 +442,10 @@ mod tests {
     #[test]
     fn test_decode_rejects_corrupted_header() {
         let words = [u64::MAX; 2];
-        assert!(BloomFilter::from_bytes(&encode(16, MAX_HASHES, 2, &words)).is_ok());
+        assert!(BloomFilter::from_bytes(&encode(16, 8 * 16, 2, &words)).is_ok());
 
         // An unbounded hash count makes `find` loop over an all-ones bitmap without end.
-        for hashes in [0, MAX_HASHES + 1, u64::MAX] {
+        for hashes in [0, 8 * 16 + 1, u64::MAX] {
             assert!(BloomFilter::from_bytes(&encode(16, hashes, 2, &words)).is_err());
         }
         // A size beyond the bitmap makes `find` index past it.
