@@ -480,6 +480,22 @@ pub trait Table: Sync + Send {
         Ok(0)
     }
 
+    async fn remove_vector_index_files(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _index_version: String,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    async fn remove_spatial_index_files(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _before_timestamp: DateTime<Utc>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
     fn is_column_oriented(&self) -> bool {
         false
     }

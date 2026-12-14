@@ -431,7 +431,7 @@ impl StreamBlockBuilder {
                 let spatial_index_location = self
                     .properties
                     .meta_locations
-                    .block_spatial_index_location();
+                    .block_spatial_index_location(self.properties.table_meta_timestamps);
                 let spatial_result = spatial_index_builder.finalize(&spatial_index_location)?;
                 (spatial_result.index_state, spatial_result.spatial_stats)
             } else {

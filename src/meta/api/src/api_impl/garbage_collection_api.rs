@@ -58,6 +58,10 @@ use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedIndexId;
+use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
+use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
+use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
 use databend_common_meta_app::schema::parse_clone_group_id;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
@@ -626,6 +630,7 @@ async fn gc_dropped_db_by_id(
                 &mut txn,
             )
             .await?;
+            remove_index_for_dropped_table(kv_api, tenant, &table_id_ident, &mut txn).await?;
             num_meta_keys_removed += num_removed_copied_files;
         }
 
@@ -1028,7 +1033,7 @@ async fn remove_data_for_dropped_table(
 }
 
 async fn remove_index_for_dropped_table(
-    kv_api: &(impl IndexApi + ?Sized),
+    kv_api: &(impl kvapi::KVApi<Error = MetaError> + IndexApi + ?Sized),
     tenant: &Tenant,
     table_id: &TableId,
     txn: &mut TxnRequest,
@@ -1048,6 +1053,35 @@ async fn remove_index_for_dropped_table(
         txn.if_then.push(txn_del(&name_ident)); // (tenant, index_name) -> index_id
         txn.if_then.push(txn_del(&id_ident)); // (index_id) -> index_meta
         txn.if_then.push(txn_del(&id_to_name_ident)); // __fd_index_id_to_name/<index_id> -> (tenant,index_name)
+    }
+
+    let marked_table_index_dir = DirName::new_with_level(
+        MarkedDeletedTableIndexIdIdent::new_generic(
+            tenant,
+            MarkedDeletedTableIndexId::new(
+                table_id.table_id,
+                "dummy".to_string(),
+                "dummy".to_string(),
+            ),
+        ),
+        2,
+    );
+    let mut marked_table_index_keys = kv_api
+        .list_pb_keys(ListOptions::unlimited(&marked_table_index_dir))
+        .await?;
+    while let Some(key) = marked_table_index_keys.try_next().await? {
+        txn.if_then.push(txn_del(&key));
+    }
+
+    let marked_index_dir = DirName::new(MarkedDeletedIndexIdIdent::new_generic(
+        tenant,
+        MarkedDeletedIndexId::new(table_id.table_id, 0),
+    ));
+    let mut marked_index_keys = kv_api
+        .list_pb_keys(ListOptions::unlimited(&marked_index_dir))
+        .await?;
+    while let Some(key) = marked_index_keys.try_next().await? {
+        txn.if_then.push(txn_del(&key));
     }
 
     Ok(())

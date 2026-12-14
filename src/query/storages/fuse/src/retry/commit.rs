@@ -355,6 +355,8 @@ async fn try_rebuild_req(
             .map_or((&empty_column_hlls, 0), |delta| {
                 (&delta.column_hlls, delta.statistics_row_count)
             });
+        let table_meta_timestamps =
+            ctx.get_table_meta_timestamps(latest_table.as_ref(), latest_snapshot.clone())?;
         let stats_gen = latest_table
             .generate_table_stats(
                 &latest_snapshot,
@@ -362,14 +364,13 @@ async fn try_rebuild_req(
                 statistics_row_count,
                 &BlockTopN::new(),
                 false,
+                table_meta_timestamps.segment_block_timestamp,
                 CachePolicy::DEFAULT,
             )
             .await?;
         let stats_location = stats_gen.table_statistics_location();
         merged_summary.additional_stats_meta = stats_gen.additional_stats_meta();
 
-        let table_meta_timestamps =
-            ctx.get_table_meta_timestamps(latest_table.as_ref(), latest_snapshot.clone())?;
         let mut merged_snapshot = TableSnapshot::try_new(
             Some(seq),
             latest_snapshot.clone(),

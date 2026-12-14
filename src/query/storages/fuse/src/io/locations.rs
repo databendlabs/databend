@@ -76,6 +76,7 @@ pub struct TableMetaLocationGenerator {
     segment_info_location_prefix: String,
     bloom_index_location_prefix: String,
     snapshot_location_prefix: String,
+    snapshot_statistics_location_prefix: String,
     agg_index_location_prefix: String,
     inverted_index_location_prefix: String,
     inverted_index_v2_location_prefix: String,
@@ -95,6 +96,8 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_XOR_BLOOM_INDEX_PREFIX);
         let segment_info_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_PREFIX);
         let snapshot_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SNAPSHOT_PREFIX);
+        let snapshot_statistics_location_prefix =
+            format!("{}/{}/", prefix, FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX);
         let agg_index_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_AGG_INDEX_PREFIX);
         let inverted_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_INVERTED_INDEX_PREFIX);
@@ -118,6 +121,7 @@ impl TableMetaLocationGenerator {
             segment_info_location_prefix,
             bloom_index_location_prefix,
             snapshot_location_prefix,
+            snapshot_statistics_location_prefix,
             agg_index_location_prefix,
             inverted_index_location_prefix,
             inverted_index_v2_location_prefix,
@@ -165,6 +169,10 @@ impl TableMetaLocationGenerator {
 
     pub fn snapshot_location_prefix(&self) -> &str {
         &self.snapshot_location_prefix
+    }
+
+    pub fn snapshot_statistics_location_prefix(&self) -> &str {
+        &self.snapshot_statistics_location_prefix
     }
 
     pub fn segment_statistics_location_prefix(&self) -> &str {
@@ -258,12 +266,16 @@ impl TableMetaLocationGenerator {
         )
     }
 
-    pub fn block_spatial_index_location(&self) -> Location {
-        let uuid = Uuid::now_v7();
+    pub fn block_spatial_index_location(
+        &self,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Location {
+        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         (
             format!(
-                "{}{}_v{}.parquet",
+                "{}{}{}_v{}.parquet",
                 self.block_spatial_index_prefix(),
+                VACUUM2_OBJECT_KEY_PREFIX,
                 uuid.as_simple(),
                 BlockFilter::VERSION,
             ),
@@ -445,6 +457,14 @@ impl TableMetaLocationGenerator {
         )
     }
 
+    pub fn gen_specific_vector_index_v2_prefix(&self, index_version: &str) -> String {
+        format!(
+            "{}{}/",
+            self.vector_index_v2_location_prefix(),
+            index_version,
+        )
+    }
+
     /// Generates a new immutable inverted-index object location for one index build.
     ///
     /// The `h`-prefixed object UUID is independent from the data block UUID, so rebuilding the
@@ -536,8 +556,16 @@ impl SnapshotLocationCreator for SnapshotVersion {
 
 impl SnapshotLocationCreator for TableSnapshotStatisticsVersion {
     fn create(&self, id: &Uuid, prefix: impl AsRef<str>) -> String {
+        let vacuum_prefix = if id
+            .get_version()
+            .is_some_and(|v| matches!(v, Version::SortRand))
+        {
+            VACUUM2_OBJECT_KEY_PREFIX
+        } else {
+            ""
+        };
         format!(
-            "{}/{}/{}{}",
+            "{}/{}/{vacuum_prefix}{}{}",
             prefix.as_ref(),
             FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX,
             id.simple(),
@@ -588,7 +616,20 @@ mod tests {
 
         let inverted = generator.gen_inverted_index_v2_location("version", timestamps);
         let (vector, _) = generator.gen_vector_index_v2_location("version", timestamps);
-        for location in [&block, &inverted, &vector] {
+        let (spatial, _) = generator.block_spatial_index_location(timestamps);
+        let stats_uuid = uuid_from_date_time(timestamps.segment_block_timestamp);
+        let stats = generator
+            .snapshot_statistics_location_from_uuid(&stats_uuid, SNAPSHOT_STATISTICS_V4.version())
+            .unwrap();
+        for location in [&block, &inverted, &vector, &spatial, &stats] {
+            assert!(
+                location
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .starts_with(VACUUM2_OBJECT_KEY_PREFIX),
+                "{location}"
+            );
             let timestamp = try_extract_uuid_v7_timestamp_from_path(location)
                 .unwrap()
                 .unwrap();

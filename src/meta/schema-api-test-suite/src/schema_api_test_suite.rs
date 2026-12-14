@@ -453,6 +453,8 @@ impl SchemaApiTestSuite {
         self.index_create_list_drop(&b.build().await).await?;
         self.marked_deleted_indexes_scoped_by_tenant(&b.build().await)
             .await?;
+        self.gc_dropped_table_and_db_cleans_marked_deleted_indexes(&b.build().await)
+            .await?;
         self.table_lock_revision(&b.build().await).await?;
         self.gc_dropped_db_after_undrop(&b.build().await).await?;
         self.catalog_create_get_list_drop(&b.build().await).await?;
@@ -9907,6 +9909,214 @@ impl SchemaApiTestSuite {
         assert!(
             db_info.meta.drop_on.is_none(),
             "Database should not be marked as dropped"
+        );
+
+        Ok(())
+    }
+
+    async fn gc_dropped_table_and_db_cleans_marked_deleted_indexes<
+        MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi + IndexApi + GarbageCollectionApi,
+    >(
+        self,
+        mt: &MT,
+    ) -> anyhow::Result<()> {
+        // Case 1: dropping and GCing a single table removes both its
+        // `__fd_marked_deleted_table_index` and `__fd_marked_deleted_index` tombstones.
+        let mut util_tbl = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_tbl",
+            "db_gc_idx_tbl",
+            "tb_gc_idx_tbl",
+            "eng",
+        );
+        let tenant_tbl = util_tbl.tenant();
+        util_tbl.create_db().await?;
+        let (table_id_1, _) = util_tbl.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Inverted,
+            tenant: tenant_tbl.clone(),
+            table_id: table_id_1,
+            name: "idx_inv_1".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Inverted,
+            tenant: tenant_tbl.clone(),
+            if_exists: false,
+            table_id: table_id_1,
+            name: "idx_inv_1".to_string(),
+        })
+        .await?;
+        let agg_ident_1 = IndexNameIdent::new(&tenant_tbl, "idx_agg_1");
+        mt.create_index(CreateIndexReq {
+            override_existing: false,
+            name_ident: agg_ident_1.clone(),
+            meta: IndexMeta {
+                table_id: table_id_1,
+                index_type: IndexType::AGGREGATING,
+                created_on: Utc::now(),
+                dropped_on: None,
+                updated_on: None,
+                original_query: "SELECT a".to_string(),
+                query: "SELECT a".to_string(),
+                sync_creation: false,
+            },
+        })
+        .await?;
+        mt.drop_index(&agg_ident_1).await?;
+
+        assert_eq!(
+            mt.list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
+                .await?
+                .table_indexes
+                .len(),
+            1
+        );
+        assert_eq!(
+            mt.list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
+                .await?
+                .table_indexes
+                .len(),
+            1
+        );
+
+        util_tbl.drop_table_by_id().await?;
+        let dropped = mt
+            .get_drop_table_infos(ListDroppedTableReq::new(&tenant_tbl))
+            .await?;
+        mt.gc_drop_tables(GcDroppedTableReq {
+            tenant: tenant_tbl.clone(),
+            catalog: "default".to_string(),
+            drop_ids: dropped.drop_ids,
+        })
+        .await?;
+
+        assert!(
+            mt.list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
+                .await?
+                .table_indexes
+                .is_empty()
+        );
+        assert!(
+            mt.list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
+                .await?
+                .table_indexes
+                .is_empty()
+        );
+
+        // Case 2: dropping and GCing an entire database also cleans its tables'
+        // active indexes and marked-deleted index tombstones.
+        let mut util_db = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_db",
+            "db_gc_idx_db",
+            "tb_gc_idx_db",
+            "eng",
+        );
+        let tenant_db = util_db.tenant();
+        util_db.create_db().await?;
+        let (table_id_2, _) = util_db.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Vector,
+            tenant: tenant_db.clone(),
+            table_id: table_id_2,
+            name: "idx_vec_2".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Vector,
+            tenant: tenant_db.clone(),
+            if_exists: false,
+            table_id: table_id_2,
+            name: "idx_vec_2".to_string(),
+        })
+        .await?;
+        let agg_ident_2 = IndexNameIdent::new(&tenant_db, "idx_agg_2");
+        mt.create_index(CreateIndexReq {
+            override_existing: false,
+            name_ident: agg_ident_2.clone(),
+            meta: IndexMeta {
+                table_id: table_id_2,
+                index_type: IndexType::AGGREGATING,
+                created_on: Utc::now(),
+                dropped_on: None,
+                updated_on: None,
+                original_query: "SELECT a".to_string(),
+                query: "SELECT a".to_string(),
+                sync_creation: false,
+            },
+        })
+        .await?;
+        mt.drop_index(&agg_ident_2).await?;
+
+        // Sibling tenant with its own dropped indexes must remain untouched by GC in other tenants.
+        let mut util_sibling = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_sibling",
+            "db_gc_idx_sibling",
+            "tb_gc_idx_sibling",
+            "eng",
+        );
+        let tenant_sibling = util_sibling.tenant();
+        util_sibling.create_db().await?;
+        let (sibling_table_id, _) = util_sibling.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Spatial,
+            tenant: tenant_sibling.clone(),
+            table_id: sibling_table_id,
+            name: "idx_sib_spa".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Spatial,
+            tenant: tenant_sibling.clone(),
+            if_exists: false,
+            table_id: sibling_table_id,
+            name: "idx_sib_spa".to_string(),
+        })
+        .await?;
+
+        util_db.drop_db().await?;
+        let dropped = mt
+            .get_drop_table_infos(ListDroppedTableReq::new(&tenant_db))
+            .await?;
+        mt.gc_drop_tables(GcDroppedTableReq {
+            tenant: tenant_db.clone(),
+            catalog: "default".to_string(),
+            drop_ids: dropped.drop_ids,
+        })
+        .await?;
+
+        assert!(
+            mt.list_marked_deleted_table_indexes(&tenant_db, None)
+                .await?
+                .table_indexes
+                .is_empty()
+        );
+        assert!(
+            mt.list_marked_deleted_indexes(&tenant_db, None)
+                .await?
+                .table_indexes
+                .is_empty()
+        );
+        assert_eq!(
+            mt.list_marked_deleted_table_indexes(&tenant_sibling, Some(sibling_table_id))
+                .await?
+                .table_indexes
+                .len(),
+            1
         );
 
         Ok(())

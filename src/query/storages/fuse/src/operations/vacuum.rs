@@ -111,6 +111,8 @@ pub struct SnapshotGcSelection {
     pub gc_root_path: String,
     /// The owner LVT this round publishes: the GC root timestamp.
     pub gc_root_lvt: LeastVisibleTime,
+    /// Table snapshot statistics files referenced by protected owner snapshots.
+    pub protected_table_statistics: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -118,6 +120,14 @@ pub struct CloneDescendantMark {
     pub descendant_ids: HashSet<u64>,
     pub lvt_updates: Vec<LvtUpdate>,
     pub protected_snapshots: HashSet<String>,
+    pub protected_table_statistics: HashSet<String>,
+}
+
+struct MarkedCloneDescendant {
+    lvt_update: LvtUpdate,
+    segments: HashSet<Location>,
+    table_statistics: HashSet<String>,
+    protected_snapshot: Option<String>,
 }
 
 /// Object storage supported by Databend is expected to return entries sorted in ascending lexicographical
@@ -223,8 +233,10 @@ pub async fn is_gc_candidate_segment_block(
 impl FuseTable {
     /// Protect live table-tag references from VACUUM2 and remove expired tags.
     ///
-    /// Tagged snapshots keep their segments (`protected_segments`) and the
-    /// segment zone map file they point to (`protected_segment_zone_maps`).
+    /// Tagged snapshots keep their segments (`protected_segments`), the
+    /// segment zone map file they point to (`protected_segment_zone_maps`),
+    /// and the table statistics file they point to (`protected_table_statistics`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn protect_table_tag_references(
         &self,
         catalog: &Arc<dyn Catalog>,
@@ -232,6 +244,7 @@ impl FuseTable {
         snapshot_files_to_gc: &mut Vec<String>,
         protected_segments: &mut HashSet<Location>,
         protected_segment_zone_maps: &mut HashSet<String>,
+        protected_table_statistics: &mut HashSet<String>,
         policy: CachePolicy,
     ) -> Result<()> {
         let now = Utc::now();
@@ -277,6 +290,7 @@ impl FuseTable {
                     protected_segments.extend(snapshot.segments.iter().cloned());
                     protected_segment_zone_maps
                         .extend(snapshot.segment_zone_map_path().map(str::to_string));
+                    protected_table_statistics.extend(snapshot.table_statistics_location());
                 }
                 protected_snapshot_locs.insert(tag_snapshot_loc);
             }
@@ -419,12 +433,12 @@ impl FuseTable {
         }
     }
 
-    async fn table_tag_segments(
+    async fn table_tag_references(
         table_id: u64,
         operator: Operator,
         catalog: Arc<dyn Catalog>,
         policy: CachePolicy,
-    ) -> Result<HashSet<Location>> {
+    ) -> Result<(HashSet<Location>, HashSet<String>)> {
         let tags = catalog
             .list_table_tags(ListTableTagsReq {
                 table_id,
@@ -432,6 +446,7 @@ impl FuseTable {
             })
             .await?;
         let mut segments = HashSet::new();
+        let mut table_statistics = HashSet::new();
         for (_tag_name, seq_tag) in tags {
             // Tag listing and object reads are not atomic. A listed tag may be dropped or
             // expire before this read, allowing another GC to remove its snapshot. Tolerate
@@ -445,9 +460,10 @@ impl FuseTable {
             .await?
             {
                 segments.extend(snapshot.segments.iter().cloned());
+                table_statistics.extend(snapshot.table_statistics_location());
             }
         }
-        Ok(segments)
+        Ok((segments, table_statistics))
     }
 
     /// Validate a clone group's binding graph and return descendants of `source_table_id`.
@@ -518,7 +534,7 @@ impl FuseTable {
         observed_lvt: (u64, Option<DateTime<Utc>>),
         scan_time: DateTime<Utc>,
         publish_lvt: bool,
-    ) -> Result<(LvtUpdate, HashSet<Location>, Option<String>)> {
+    ) -> Result<MarkedCloneDescendant> {
         let table_id = table_info.ident.table_id;
         let (lvt_seq, lvt) = observed_lvt;
         let table = catalog.get_table_by_info(&table_info)?;
@@ -526,7 +542,7 @@ impl FuseTable {
         let mut candidate = lvt
             .map(LeastVisibleTime::new)
             .unwrap_or_else(LeastVisibleTime::unbounded);
-        let segments = if let Some(location) = descendant.snapshot_loc() {
+        let (segments, table_statistics) = if let Some(location) = descendant.snapshot_loc() {
             let expected_prefix = descendant
                 .meta_location_generator()
                 .snapshot_location_prefix();
@@ -551,11 +567,12 @@ impl FuseTable {
                 // Before its anchor is installed, a staged clone points directly to the selected
                 // source snapshot. Pin that snapshot and its segments, not a history under the
                 // target prefix. It has no target-local history whose LVT can be advanced yet.
-                return Ok((
-                    (table_id, lvt_seq, candidate),
-                    head.segments.iter().cloned().collect(),
-                    Some(location),
-                ));
+                return Ok(MarkedCloneDescendant {
+                    lvt_update: (table_id, lvt_seq, candidate),
+                    segments: head.segments.iter().cloned().collect(),
+                    table_statistics: head.table_statistics_location().into_iter().collect(),
+                    protected_snapshot: Some(location),
+                });
             }
             let head_time = head
                 .timestamp
@@ -576,6 +593,7 @@ impl FuseTable {
                 (lvt, None)
             };
             let mut protected = HashSet::new();
+            let mut protected_table_statistics = HashSet::new();
             let mut is_head = true;
             let (root, _) = descendant
                 .select_snapshot_history_gc_root(
@@ -589,6 +607,7 @@ impl FuseTable {
                             || lvt.is_none_or(|lvt| snapshot.timestamp.is_some_and(|ts| ts >= lvt))
                         {
                             protected.extend(snapshot.segments.iter().cloned());
+                            protected_table_statistics.extend(snapshot.table_statistics_location());
                         }
                         is_head = false;
                     },
@@ -602,7 +621,7 @@ impl FuseTable {
                 })?;
                 candidate.time = candidate.time.max(root_timestamp);
             }
-            protected
+            (protected, protected_table_statistics)
         } else {
             let statistics = &table_info.meta.statistics;
             if statistics.number_of_rows != 0
@@ -615,9 +634,14 @@ impl FuseTable {
                     "non-empty clone descendant {table_id} has no snapshot location"
                 )));
             }
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
-        Ok(((table_id, lvt_seq, candidate), segments, None))
+        Ok(MarkedCloneDescendant {
+            lvt_update: (table_id, lvt_seq, candidate),
+            segments,
+            table_statistics,
+            protected_snapshot: None,
+        })
     }
 
     /// Mark clone descendants. Base-data VACUUM publishes the returned LVT updates atomically;
@@ -639,6 +663,7 @@ impl FuseTable {
         let bindings = catalog.list_clone_group_bindings(clone_group_id).await?;
         let descendant_ids = Self::clone_descendant_ids(clone_group_id, self.get_id(), &bindings)?;
         let mut protected_snapshots = HashSet::new();
+        let mut protected_table_statistics = HashSet::new();
         let lvt_updates = self
             .scan_clone_descendants(
                 ctx,
@@ -646,6 +671,7 @@ impl FuseTable {
                 &descendant_ids,
                 segments,
                 &mut protected_snapshots,
+                &mut protected_table_statistics,
                 publish_lvt,
                 concurrency,
                 &status_callback,
@@ -655,6 +681,7 @@ impl FuseTable {
             descendant_ids,
             lvt_updates,
             protected_snapshots,
+            protected_table_statistics,
         })
     }
 
@@ -686,6 +713,7 @@ impl FuseTable {
             &new_ids,
             segments,
             &mut mark.protected_snapshots,
+            &mut mark.protected_table_statistics,
             false,
             concurrency,
             &status_callback,
@@ -695,6 +723,7 @@ impl FuseTable {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn scan_clone_descendants<T>(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -702,6 +731,7 @@ impl FuseTable {
         descendant_ids: &HashSet<u64>,
         segments: &mut HashSet<Location>,
         protected_snapshots: &mut HashSet<String>,
+        protected_table_statistics: &mut HashSet<String>,
         publish_lvt: bool,
         concurrency: usize,
         status_callback: &T,
@@ -773,18 +803,19 @@ impl FuseTable {
         }))
         .buffer_unordered(concurrency.max(1));
         let mut lvt_updates = Vec::new();
-        while let Some((update, protected, snapshot)) = scans.try_next().await? {
+        while let Some(marked) = scans.try_next().await? {
             status_callback(format!(
                 "gc clone refs: table {}, protected segments: {}",
-                update.0,
-                protected.len()
+                marked.lvt_update.0,
+                marked.segments.len()
             ));
-            if let Some(snapshot) = snapshot {
+            if let Some(snapshot) = marked.protected_snapshot {
                 protected_snapshots.insert(snapshot);
             } else if publish_lvt {
-                lvt_updates.push(update);
+                lvt_updates.push(marked.lvt_update);
             }
-            segments.extend(protected);
+            segments.extend(marked.segments);
+            protected_table_statistics.extend(marked.table_statistics);
         }
         Ok(lvt_updates)
     }
@@ -797,14 +828,37 @@ impl FuseTable {
         segments: &mut HashSet<Location>,
         policy: CachePolicy,
     ) -> Result<()> {
+        self.extend_clone_descendant_tag_references(
+            catalog,
+            descendant_ids,
+            concurrency,
+            segments,
+            None,
+            policy,
+        )
+        .await
+    }
+
+    pub async fn extend_clone_descendant_tag_references(
+        &self,
+        catalog: &Arc<dyn Catalog>,
+        descendant_ids: &HashSet<u64>,
+        concurrency: usize,
+        segments: &mut HashSet<Location>,
+        mut protected_table_statistics: Option<&mut HashSet<String>>,
+        policy: CachePolicy,
+    ) -> Result<()> {
         let operator = self.get_operator();
         let mut scans = stream::iter(descendant_ids.iter().copied().map(|table_id| {
-            Self::table_tag_segments(table_id, operator.clone(), catalog.clone(), policy)
+            Self::table_tag_references(table_id, operator.clone(), catalog.clone(), policy)
         }))
         .buffer_unordered(concurrency.max(1));
-        // Merge each table's tag segments as it completes instead of holding every per-table set.
-        while let Some(tag_segments) = scans.try_next().await? {
+        // Merge each table's tag references as it completes instead of holding every per-table set.
+        while let Some((tag_segments, tag_table_statistics)) = scans.try_next().await? {
             segments.extend(tag_segments);
+            if let Some(stats) = protected_table_statistics.as_deref_mut() {
+                stats.extend(tag_table_statistics);
+            }
         }
         Ok(())
     }
@@ -921,27 +975,35 @@ impl FuseTable {
 
         // Protect tags on base table as well.
         let catalog = ctx.get_catalog(self.get_table_info().catalog()).await?;
-        segments.extend(
-            Self::table_tag_segments(
-                self.get_id(),
-                self.get_operator(),
-                catalog.clone(),
-                ctx.cache_policy(),
-            )
-            .await?,
-        );
+        let (tag_segments, _) = Self::table_tag_references(
+            self.get_id(),
+            self.get_operator(),
+            catalog.clone(),
+            ctx.cache_policy(),
+        )
+        .await?;
+        segments.extend(tag_segments);
 
         // 3. Protect clone descendants without advancing their LVTs.
-        let mark = self
+        let mut mark = self
             .mark_clone_descendants(
                 ctx.clone(),
                 &catalog,
                 &mut segments,
                 false,
                 max_threads,
-                status_callback,
+                &status_callback,
             )
             .await?;
+        self.mark_new_clone_descendants(
+            ctx.clone(),
+            &catalog,
+            &mut mark,
+            &mut segments,
+            max_threads,
+            &status_callback,
+        )
+        .await?;
         self.extend_clone_descendant_tag_segments(
             &catalog,
             &mark.descendant_ids,
@@ -1112,6 +1174,8 @@ impl FuseTable {
     ) -> Result<Option<SnapshotGcSelection>> {
         let op = self.get_operator();
         let version = TableMetaLocationGenerator::snapshot_version(&latest_location);
+        let mut protected_table_statistics = HashSet::new();
+        protected_table_statistics.extend(latest_snapshot.table_statistics_location());
         let (gc_root_path, selected_root) = if is_vacuum_all {
             (latest_location, Some((latest_snapshot, version)))
         } else if let Some(lvt) = respect_flash_back {
@@ -1121,7 +1185,9 @@ impl FuseTable {
                     (latest_snapshot, version),
                     Some(lvt),
                     None,
-                    |_| {},
+                    |snapshot| {
+                        protected_table_statistics.extend(snapshot.table_statistics_location());
+                    },
                 )
                 .await?;
             // An intact chain may end at an anchor newer than the cutoff. It must still be
@@ -1144,6 +1210,7 @@ impl FuseTable {
                 CachePolicy::READ_ONLY.at_most(ctx.cache_policy()),
             )
             .await?;
+            protected_table_statistics.extend(anchor.table_statistics_location());
             let Some((gc_root_id, gc_root_ver)) = anchor.prev_snapshot_id else {
                 info!("anchor has no prev_snapshot_id, stop vacuuming");
                 return Ok(None);
@@ -1154,6 +1221,39 @@ impl FuseTable {
             if !is_uuid_v7(&gc_root_id) {
                 info!("gc_root {} is not v7", gc_root_path);
                 return Ok(None);
+            }
+            // Protect table statistics referenced by any retained intermediate snapshots
+            // between `latest_snapshot` and `gc_root` (for example under
+            // `ByNumOfSnapshotsToKeep` or after `FLASHBACK`).
+            if latest_snapshot.snapshot_id != gc_root_id
+                && let Some((prev_id, prev_ver)) = latest_snapshot.prev_snapshot_id
+            {
+                const MAX_INTERMEDIATE_STATS_WALK: usize = 1024;
+                let caches = FuseCaches::instance();
+                let location_gen = self.meta_location_generator();
+                if let Ok(prev_loc) = location_gen.gen_snapshot_location(&prev_id, prev_ver) {
+                    let mut history = snapshot_history(
+                        &caches.snapshots.with_policy(ctx.cache_policy()),
+                        op.clone(),
+                        prev_loc,
+                        prev_ver,
+                        location_gen.clone(),
+                    );
+                    let mut steps = 0usize;
+                    while steps < MAX_INTERMEDIATE_STATS_WALK {
+                        match history.try_next().await {
+                            Ok(Some((snapshot, _))) => {
+                                protected_table_statistics
+                                    .extend(snapshot.table_statistics_location());
+                                if snapshot.snapshot_id == gc_root_id {
+                                    break;
+                                }
+                                steps += 1;
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
             }
             (gc_root_path, None)
         };
@@ -1228,12 +1328,14 @@ impl FuseTable {
                 let timestamp = gc_root.timestamp.ok_or_else(|| {
                     ErrorCode::Internal(format!("GC root {} has no timestamp", gc_root_path))
                 })?;
+                protected_table_statistics.extend(gc_root.table_statistics_location());
                 Ok(Some(SnapshotGcSelection {
                     gc_root,
                     snapshots_to_gc,
                     gc_root_meta_ts,
                     gc_root_path,
                     gc_root_lvt: LeastVisibleTime::new(timestamp),
+                    protected_table_statistics,
                 }))
             }
             Err(e) => {

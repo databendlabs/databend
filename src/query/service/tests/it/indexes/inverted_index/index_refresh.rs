@@ -836,7 +836,7 @@ async fn test_refresh_batch_legacy_spatial_statistics_and_indexes() -> anyhow::R
             )?;
             let location = fuse
                 .meta_location_generator()
-                .block_spatial_index_location();
+                .block_spatial_index_location(TestFixture::default_table_meta_timestamps());
             block.spatial_index_size = Some(serialized.len() as u64);
             fuse.get_operator()
                 .write(&location.0, serialized.payload)

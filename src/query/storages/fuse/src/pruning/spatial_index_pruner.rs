@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ConstantFolder;
@@ -113,7 +114,15 @@ impl SpatialIndexPruner {
             let result = if let Some(result) = read_result.as_ref() {
                 result
             } else {
-                let result = self.reader.read(&location.0).await?;
+                // A dropped spatial index file may already have been reclaimed by VACUUM ALL
+                // while existing segment BlockMetas still reference its path. If a new spatial
+                // index is created before REFRESH rewrites those blocks, skip R-Tree pruning
+                // for that unrefreshed block rather than failing the query with 404.
+                let result = match self.reader.read(&location.0).await {
+                    Ok(result) => result,
+                    Err(err) if err.code() == ErrorCode::STORAGE_NOT_FOUND => return Ok(false),
+                    Err(err) => return Err(err),
+                };
                 read_result.insert(result)
             };
             let Some(column_index) = result.column_id_to_index.get(&predicate.column_id) else {

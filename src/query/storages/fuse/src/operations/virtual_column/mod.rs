@@ -37,5 +37,7 @@ pub use processors::WriteVirtualColumnTransform;
 pub use refresh::commit_refresh_virtual_column;
 pub use refresh::prepare_refresh_virtual_column;
 pub use vacuum::VirtualColumnVacuumResult;
+pub use vacuum::cleanup_unreferenced_virtual_column_v2_files;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;
+pub use vacuum::probe_virtual_column_files;
