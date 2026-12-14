@@ -90,6 +90,56 @@ fn is_internal(table_info: &TableInfo) -> bool {
         && !FuseTable::is_table_attached(&table_info.meta.options)
 }
 
+/// Add the restored TopN bound to the original filter, including ties.
+pub(super) fn bounded_prewhere(
+    ctx: &dyn TableContext,
+    plan: &DataSourcePlan,
+    schema: &TableSchema,
+) -> Option<PrewhereInfo> {
+    use databend_common_expression::Scalar;
+    let push = plan.push_downs.as_ref()?;
+    let mut info = push.prewhere.clone()?;
+    let (runtime, order) = ctx
+        .get_runtime_scan_filters(plan.scan_id)
+        .preferred_filter()?;
+    let bound @ Scalar::String(_) = runtime.initial_boundary()? else {
+        return None;
+    };
+    let (key, asc, nulls_first) = push.order_by.first()?;
+    let key = key.as_expr(&BUILTIN_FUNCTIONS);
+    let Expr::ColumnRef(col) = &key else {
+        return None;
+    };
+    let filter = info.filter.as_expr(&BUILTIN_FUNCTIONS);
+    // Do not introduce a new early column. A nullable key with NULLS FIRST
+    // needs an explicit null branch, so leave that scan unchanged.
+    if (*asc, *nulls_first) != (order.asc, order.nulls_first)
+        || schema.column_id_of(&col.id).ok()? != order.column_id
+        || col.data_type.remove_nullable() != DataType::String
+        || (col.data_type.is_nullable() && *nulls_first)
+        || filter.column_refs().get(&col.id) != Some(&col.data_type)
+    {
+        return None;
+    }
+    let compare = if *asc {
+        local_fn!("lte")
+    } else {
+        local_fn!("gte")
+    };
+    let predicate = compare
+        .call(vec![
+            key,
+            Expr::Constant(databend_common_expression::Constant {
+                span: None,
+                scalar: bound,
+                data_type: DataType::String,
+            }),
+        ])
+        .ok()?;
+    info.filter = conjunction(vec![filter, predicate]).ok()?.as_remote_expr();
+    Some(info)
+}
+
 /// The keys of a prewhere filter, or `None` if its results cannot be cached: a
 /// non-deterministic filter, a filter on virtual or internal columns.
 pub fn condition_keys(

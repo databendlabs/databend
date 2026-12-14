@@ -189,6 +189,37 @@ select k from t order by k desc limit 4
 196
 195
 
+# Restore the boundary on the second scan and reuse the combined predicate
+# on the third. The first key ties; rows at the boundary must survive.
+statement ok
+create or replace table phrases(s string not null, id int not null) row_per_block = 7
+
+statement ok
+insert into phrases select if(number % 3 = 0, '', if(number % 3 = 1, 'a', 'b')), number from numbers(84)
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query TI
+select s, id from phrases where s <> '' order by s, id desc limit 2
+----
+a 82
+a 79
+
+query I
+select count(*) from phrases where s <> ''
+----
+56
+
 statement ok
 unset enable_condition_cache
 
