@@ -558,16 +558,33 @@ impl<H: KeyHash> RouteKey for Pair64<H> {
     }
 }
 
-/// A group packed by [`GroupLayout`].
+/// A group packed by [`GroupLayout`], placed in its table by a hash seeded with `SEED`.
+///
+/// A table of groups grows as groups arrive, and groups that arrive in the order of their slots
+/// pile up in its first slots, where each insertion then probes past all the others. A build
+/// meets its groups in the order of the pair hashes of a bucket, and a combine in the order of
+/// the slots of the table of a build, so each of the three orders has a hash of its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Group(u64);
+struct Group<const SEED: u64>(u64);
 
-impl PrehashedKey for Group {
+/// A group in the table of a [`Build`].
+type BuildGroup = Group<0x9e3779b97f4a7c15>;
+/// A group in the table of a [`CountDistinctCombine`].
+type CombineGroup = Group<0xd6e8feb86659fd93>;
+
+#[cfg(test)]
+impl<const SEED: u64> Group<SEED> {
+    fn of(group: u64) -> Self {
+        Group(group)
+    }
+}
+
+impl<const SEED: u64> PrehashedKey for Group<SEED> {
     const EMPTY: Self = Group(u64::MAX);
 
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
-        hash_key(self.0)
+        hash_key(self.0 ^ SEED)
     }
 }
 
@@ -593,6 +610,8 @@ const BUFFER_BUDGET_FACTOR: usize = 8;
 /// A stream stops dropping the repeated keys of its buffers once a pass drops less than this
 /// fraction of them: its keys barely repeat, and the builds drop the rest anyway.
 const MIN_DROPPED_FRACTION: f64 = 0.1;
+/// The groups of NULL keys a stream keeps, at least, before it drops the repeated ones.
+const MIN_NULL_GROUPS_BUDGET: usize = 1 << 16;
 /// The recent keys a stream remembers to skip their repetitions, a power of two.
 const RECENT_KEYS: usize = 64;
 /// A spill writes the keys of each of these partitions of consecutive buckets into one row
@@ -809,6 +828,8 @@ struct Route<K: RouteKey> {
     budget: usize,
     recent: Vec<K>,
     null_groups: Vec<u64>,
+    /// The groups of NULL keys kept before the repeated ones are dropped.
+    null_groups_budget: usize,
     key_hashes: Vec<K::Hash>,
     packed_groups: Vec<u64>,
     bits: Vec<u64>,
@@ -846,6 +867,7 @@ impl<K: RouteKey> Route<K> {
             budget: INITIAL_BUFFER_BUDGET,
             recent: vec![K::EMPTY; RECENT_KEYS],
             null_groups: vec![],
+            null_groups_budget: MIN_NULL_GROUPS_BUDGET,
             key_hashes: vec![],
             packed_groups: vec![],
             bits: vec![],
@@ -896,6 +918,15 @@ impl<K: RouteKey> Route<K> {
         } else {
             self.budget.max(self.buffered * BUFFER_BUDGET_FACTOR)
         };
+    }
+
+    /// Drops the repeated groups of NULL keys, so that they stay bounded by the groups of the
+    /// stream. Sorted by group, not by hash: no table meets them in the order of its slots.
+    #[cold]
+    fn drop_repeated_null_groups(&mut self) {
+        self.null_groups.sort_unstable();
+        self.null_groups.dedup();
+        self.null_groups_budget = MIN_NULL_GROUPS_BUDGET.max(self.null_groups.len() * 2);
     }
 
     /// Spills the buffers if the memory is over the limit and they hold enough distinct keys.
@@ -1004,6 +1035,9 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
                 // A group still counts 0 when all its keys are NULL.
                 if grouped && self.null_groups.last() != Some(&group) {
                     self.null_groups.push(group);
+                    if self.null_groups.len() > self.null_groups_budget {
+                        self.drop_repeated_null_groups();
+                    }
                 }
                 continue;
             }
@@ -1050,7 +1084,7 @@ struct Build<K: RouteKey> {
     grouped: bool,
     partitions: usize,
     set: PrehashedTable<K, ()>,
-    counts: PrehashedTable<Group, u64>,
+    counts: PrehashedTable<BuildGroup, u64>,
     total: u64,
     keys: Vec<Vec<K>>,
     hashes: Vec<u64>,
@@ -1406,7 +1440,7 @@ fn uint64_column(data: &DataBlock, offset: usize) -> Result<&Buffer<u64>> {
 pub struct CountDistinctCombine {
     layout: GroupLayout,
     max_block_rows: usize,
-    counts: PrehashedTable<Group, u64>,
+    counts: PrehashedTable<CombineGroup, u64>,
 }
 
 impl CountDistinctCombine {
@@ -1497,6 +1531,9 @@ mod tests {
     use databend_common_expression::types::StringType;
     use databend_common_expression::types::UInt16Type;
 
+    use super::BuildGroup;
+    use super::CombineGroup;
+    use super::Group;
     use super::GroupLayout;
     use super::Hash128;
     use super::KeyHash;
@@ -1522,6 +1559,38 @@ mod tests {
         }
         // Both routing and initial probing should spread the pairs (mean ~39).
         assert!(buckets.iter().chain(&slots).all(|&n| (1..100).contains(&n)));
+    }
+
+    /// The fraction of `hashes` placed after the one before it: about a half unless the hashes
+    /// come in the order of their slots, or against it.
+    fn ascending(hashes: impl Iterator<Item = u64>) -> f64 {
+        let slots = hashes.map(|hash| hash as u32).collect::<Vec<_>>();
+        let ascending = slots.windows(2).filter(|pair| pair[0] < pair[1]).count();
+        ascending as f64 / (slots.len() - 1) as f64
+    }
+
+    #[test]
+    fn test_group_tables_do_not_meet_groups_in_slot_order() {
+        // A build meets the groups of a bucket in the order of the slots of their pairs: here
+        // with one key for all groups, the order closest to the one of the groups.
+        let mut pairs = PrehashedTable::<Pair64<u64>, ()>::with_slots(0);
+        for group in 0..100_000 {
+            pairs.value_mut(Pair64::new(group, hash_key(7)));
+        }
+        let groups = pairs.iter().map(|(pair, _)| pair.group());
+        let in_build =
+            ascending(groups.map(|group| PrehashedKey::slot_hash(&BuildGroup::of(group))));
+        assert!((0.45..0.55).contains(&in_build), "{in_build}");
+
+        // A combine meets the groups in the order of the slots of the table of a build.
+        let mut counts = PrehashedTable::<BuildGroup, u64>::with_slots(0);
+        for group in 0..100_000 {
+            counts.value_mut(Group(group));
+        }
+        let groups = counts.iter().map(|(Group(group), _)| group);
+        let in_combine =
+            ascending(groups.map(|group| PrehashedKey::slot_hash(&CombineGroup::of(group))));
+        assert!((0.45..0.55).contains(&in_combine), "{in_combine}");
     }
 
     #[test]

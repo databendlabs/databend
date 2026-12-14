@@ -167,6 +167,11 @@ impl<K: PrehashedKey, V: Copy + Default> PrehashedTable<K, V> {
         }
     }
 
+    /// The keys and values, in the order of their slots.
+    ///
+    /// Do not insert them in this order into a table that grows and places its keys by the same
+    /// `slot_hash`: they would fill its first slots and each insertion would probe past all the
+    /// others. Size that table for them first, or give its keys another hash.
     pub fn iter(&self) -> impl Iterator<Item = (K, V)> + '_ {
         let empty = self.empty.map(|value| (K::EMPTY, value));
         self.slots

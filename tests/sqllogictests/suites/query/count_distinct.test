@@ -338,6 +338,24 @@ settings (max_threads = 2, max_aggregate_spill_level = 0) select count(distinct 
 statement ok
 unset force_aggregate_data_spill
 
+# As many groups as rows: the tables of the groups grow as the groups arrive, and must not meet
+# them in the order of their slots.
+query II
+select count(), sum(c) from (select g, count() c from (select number g, number % 7 k from numbers(300000) group by g, k) group by g)
+----
+300000 300000
+
+query II
+select count(), sum(c) from (select g, count() c from (select number % 150000 g, number k from numbers(300000) group by g, k) group by g)
+----
+150000 300000
+
+# NULL keys whose groups change at every row: the even groups have only NULL keys and count 0.
+query II
+select count(), sum(c) from (select number % 1000 g, count(distinct if(number % 2 = 0, null, number % 3)) c from numbers(1000000) group by g)
+----
+1000 1500
+
 statement ok
 set enable_partitioned_count_distinct = 0
 

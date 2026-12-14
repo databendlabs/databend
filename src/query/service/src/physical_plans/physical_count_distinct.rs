@@ -29,6 +29,9 @@ use crate::pipelines::processors::transforms::aggregator::build_count_distinct_p
 use crate::pipelines::processors::transforms::aggregator::count_distinct_hashes_key;
 use crate::pipelines::processors::transforms::aggregator::count_distinct_key_bits;
 
+/// The estimated groups up to which [`CountDistinct`] counts per group.
+const MAX_GROUPS: f64 = 2_000_000.0;
+
 /// `COUNT` of the distinct values of one integer, Date, Timestamp or string column on one node,
 /// in total or per group of integer, Date or Timestamp columns that pack into 64 bits. Strings
 /// are counted by their 128-bit hash.
@@ -121,6 +124,15 @@ impl CountDistinct {
         };
         // A pair of a group and a NULL key would need one more bit.
         if count_null && !group_by.is_empty() {
+            return None;
+        }
+        // Each thread keeps a table of the groups it met. With more groups than this, those
+        // tables leave the CPU caches, and the regular aggregation is as fast with less memory.
+        let estimated_groups = count_final
+            .stat_info
+            .as_ref()
+            .map(|info| info.estimated_rows);
+        if !group_by.is_empty() && estimated_groups.is_some_and(|groups| groups > MAX_GROUPS) {
             return None;
         }
 
