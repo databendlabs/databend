@@ -1921,7 +1921,8 @@ mod tests {
         let num_runs = 8usize;
         let window = 3usize;
         let num_workers = 16usize;
-        let mut runs = Vec::with_capacity(num_runs);
+        let mut parts = Vec::with_capacity(num_runs);
+        let mut total_compressed = 0usize;
         let mut expected_keys = Vec::with_capacity(num_runs * 4);
         for idx in 0..num_runs {
             let path = format!("1/2/_b/w{idx}.parquet");
@@ -1930,11 +1931,13 @@ mod tests {
             expected_keys.extend_from_slice(&vals);
             let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vals)]);
             let (col_metas, bytes) = serialize_block(&WriteSettings::default(), &schema, block)?;
+            let file_len = bytes.len();
+            total_compressed += file_len;
             operator.write(&path, bytes).await?;
             let part = FuseBlockPartInfo::create(
-                path.clone(),
+                path,
                 None,
-                0,
+                file_len as u64,
                 4,
                 col_metas,
                 None,
@@ -1944,14 +1947,7 @@ mod tests {
                 None,
                 vec![],
             );
-            runs.push(RunInput {
-                part,
-                part_idx: idx as u32,
-                files: vec![path],
-                rows: 4,
-                fields: vec![vec![]],
-                bytes: 16,
-            });
+            parts.push(part);
         }
 
         let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
@@ -1965,6 +1961,19 @@ mod tests {
                 CachePolicy::READ_ONLY,
             )
         };
+        let reader = mk()?;
+        let key_reader = mk()?;
+        let input = Arc::new(TaskInput::try_create_from_parts(
+            &Partitions::create(
+                databend_common_catalog::plan::PartitionsShuffleKind::Seq,
+                parts,
+            ),
+            num_runs * 16,
+            total_compressed,
+            &reader,
+            1,
+            vec![0],
+        )?);
         let data_schema = DataSchemaRefExt::create(vec![DataField::new(
             "k",
             DataType::Number(NumberDataType::Int32),
@@ -1991,12 +2000,9 @@ mod tests {
             window,
         });
         let hub = LineageHub::create(
-            Arc::new(TaskInput {
-                runs,
-                key_fields: vec![0],
-            }),
-            mk()?,
-            mk()?,
+            input,
+            reader,
+            key_reader,
             ReadSettings::default(),
             spec,
             None,
