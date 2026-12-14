@@ -87,16 +87,68 @@ fn sort_slice_docs(pending: &mut Vec<SliceDoc>, scratch: &mut Vec<SliceDoc>, max
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct SliceTerm {
-    pub key: Range<usize>,
-    pub data: Range<usize>,
-    pub doc_freq: u32,
+/// Maximum scratch vector element capacity retained between terms in a window.
+const SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+
+/// Per-window memory bounds preventing oversized single terms (or high position expansion) from
+/// buffering gigabytes across all outputs before draining to `OutputWriter`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WindowMemoryLimits {
+    /// Maximum decoded/encoded postings bytes buffered inside one window before spilling a term to
+    /// [`SliceTermKind::Direct`].
+    pub decoded_limit: usize,
+    /// Maximum raw compressed `.idx`+`.pos` bytes retained per window or attached to direct terms.
+    pub raw_limit: usize,
+    /// Target decoded postings+positions bytes per destination row stripe in direct streaming.
+    pub direct_stripe_bytes: usize,
+}
+
+impl WindowMemoryLimits {
+    pub const DEFAULT: Self = Self {
+        decoded_limit: 32 << 20,
+        raw_limit: 32 << 20,
+        direct_stripe_bytes: 8 << 20,
+    };
+}
+
+/// Source postings reference for an oversized term streamed directly into `FieldSerializer`
+/// per output in memory-bounded row stripes.
+#[derive(Debug)]
+pub(super) struct DirectTermSource {
+    pub source: usize,
+    pub term_info: CompactTermInfo,
+    /// Zero-copy sliced raw `(postings, positions)` when total raw bytes stay within `raw_limit`;
+    /// `None` reads on demand from `sources[source]` one source at a time.
+    pub raw: Option<(OwnedBytes, Option<OwnedBytes>)>,
+}
+
+#[derive(Debug)]
+pub(super) struct DirectTermSpec {
+    pub sources: Vec<DirectTermSource>,
+    pub field_option: IndexRecordOption,
     pub record_freq: bool,
     pub has_positions: bool,
 }
 
-/// Compact varint-encoded postings one output receives from one window.
+#[derive(Debug, Clone)]
+pub(super) enum SliceTermKind {
+    Buffered {
+        data: Range<usize>,
+        doc_freq: u32,
+        record_freq: bool,
+        has_positions: bool,
+    },
+    Direct(Arc<DirectTermSpec>),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SliceTerm {
+    pub key: Range<usize>,
+    pub kind: SliceTermKind,
+}
+
+/// Compact varint-encoded postings (plus optional direct-streamed oversized term specs)
+/// that one output receives from one window.
 #[derive(Debug, Clone)]
 pub(super) struct OutputSlice {
     pub field: Field,
@@ -112,8 +164,8 @@ impl OutputSlice {
     }
 
     #[inline]
-    pub fn term_postings_data(&self, term: &SliceTerm) -> &[u8] {
-        &self.postings_data[term.data.start..term.data.end]
+    pub fn slice_postings_data(&self, data: &Range<usize>) -> &[u8] {
+        &self.postings_data[data.start..data.end]
     }
 }
 
@@ -181,6 +233,80 @@ impl SourceWindowBytes {
         let e = info.positions_end.checked_sub(*pos_base)?;
         Some((postings, pos_bytes.as_slice().get(s..e)?))
     }
+
+    #[inline]
+    fn owned_slices_for(
+        &self,
+        info: CompactTermInfo,
+        need_pos: bool,
+    ) -> Option<(OwnedBytes, Option<OwnedBytes>)> {
+        let ps = info.postings_start.checked_sub(self.postings_base)?;
+        let pe = info.postings_end.checked_sub(self.postings_base)?;
+        if pe > self.postings.len() || ps > pe {
+            return None;
+        }
+        let postings = self.postings.slice(ps..pe);
+        if !need_pos {
+            return Some((postings, None));
+        }
+        let (pos_bytes, pos_base) = self.positions.as_ref()?;
+        let s = info.positions_start.checked_sub(*pos_base)?;
+        let e = info.positions_end.checked_sub(*pos_base)?;
+        if e > pos_bytes.len() || s > e {
+            return None;
+        }
+        Some((postings, Some(pos_bytes.slice(s..e))))
+    }
+}
+
+pub(super) fn read_term_postings(
+    source: &MergeSourceReader,
+    field: Field,
+    info: CompactTermInfo,
+) -> io::Result<OwnedBytes> {
+    if info.postings_start == info.postings_end {
+        return Ok(OwnedBytes::empty());
+    }
+    let (postings_file, _) = source.field_slices(field);
+    postings_file
+        .ok_or_else(|| invalid("missing postings slice"))?
+        .slice(info.postings_start..info.postings_end)
+        .read_bytes()
+}
+
+pub(super) fn read_term_bytes(
+    source: &MergeSourceReader,
+    field: Field,
+    info: CompactTermInfo,
+    need_pos: bool,
+) -> io::Result<(OwnedBytes, Option<OwnedBytes>)> {
+    let (postings_file, positions_file) = source.field_slices(field);
+    let postings = if info.postings_start == info.postings_end {
+        OwnedBytes::empty()
+    } else {
+        postings_file
+            .ok_or_else(|| invalid("missing postings slice"))?
+            .slice(info.postings_start..info.postings_end)
+            .read_bytes()?
+    };
+    let positions = if need_pos && info.positions_len() > 0 {
+        let bytes = positions_file
+            .ok_or_else(|| invalid("missing positions slice"))?
+            .slice(info.positions_start..info.positions_end)
+            .read_bytes()?;
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok((postings, positions))
+}
+
+#[inline]
+fn clear_and_trim<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > SCRATCH_RETAIN_CAP {
+        v.shrink_to(SCRATCH_RETAIN_CAP);
+    }
 }
 
 fn read_window_bytes(
@@ -231,6 +357,7 @@ pub(super) fn merge_window(
     spans: &[Option<TermInfo>],
     output_range: Range<usize>,
     decomp: &mut zstd::bulk::Decompressor<'_>,
+    limits: WindowMemoryLimits,
     check_interrupt: &dyn Fn() -> io::Result<()>,
 ) -> tantivy::Result<Vec<OutputSlice>> {
     let field = window.field;
@@ -253,6 +380,23 @@ pub(super) fn merge_window(
     let out_len = output_range.len();
     let full_batch = output_range.start == 0 && output_range.end == mapping.num_outputs();
 
+    // Identify active sources for this output batch and skip bulk window prefetch when raw bytes
+    // exceed `limits.raw_limit` (e.g. a single oversized positional term).
+    let mut active_src = vec![false; num_sources];
+    let mut window_raw_bytes = 0usize;
+    for (src, span_opt) in spans.iter().enumerate() {
+        let Some(span) = span_opt else { continue };
+        if !full_batch && !output_range.clone().any(|o| mapping.rows_in(src, o) > 0) {
+            continue;
+        }
+        active_src[src] = true;
+        window_raw_bytes = window_raw_bytes.saturating_add(span.postings_range.len());
+        if field_option.has_positions() {
+            window_raw_bytes = window_raw_bytes.saturating_add(span.positions_range.len());
+        }
+    }
+    let bulk_read = window_raw_bytes <= limits.raw_limit;
+
     // Stagger source read order so concurrent workers avoid lockstep streaming chunk edges.
     let stagger = if num_sources > 1 {
         (window.id as usize).wrapping_mul(17) % num_sources
@@ -260,20 +404,22 @@ pub(super) fn merge_window(
         0
     };
     let mut source_bytes: Vec<Option<SourceWindowBytes>> = (0..num_sources).map(|_| None).collect();
-    for step in 0..num_sources {
-        check_interrupt()?;
-        let src = (step + stagger) % num_sources;
-        if !full_batch && !output_range.clone().any(|o| mapping.rows_in(src, o) > 0) {
-            continue;
-        }
-        if let Some(span) = &spans[src] {
-            source_bytes[src] = Some(read_window_bytes(&sources[src], field, span, field_option)?);
+    if bulk_read {
+        for step in 0..num_sources {
+            check_interrupt()?;
+            let src = (step + stagger) % num_sources;
+            if active_src[src]
+                && let Some(span) = &spans[src]
+            {
+                source_bytes[src] =
+                    Some(read_window_bytes(&sources[src], field, span, field_option)?);
+            }
         }
     }
 
     let mut streams = Vec::with_capacity(num_sources);
     for (src, inv) in inv_readers.iter().enumerate() {
-        if source_bytes[src].is_none() {
+        if !active_src[src] {
             continue;
         }
         streams.push(FastTermSstableReader::open_range(
@@ -302,9 +448,10 @@ pub(super) fn merge_window(
         .collect();
     let mut touched: Vec<u32> = Vec::with_capacity(out_len.min(16));
     let mut sort_scratch: Vec<SliceDoc> = Vec::new();
-    let mut skip_positions: Vec<u32> = Vec::new();
     let mut decoder = DirectPostingsDecoder::new();
     let mut visited = 0usize;
+    let mut window_buffered_bytes = 0usize;
+    let mut direct_retained_raw_bytes = 0usize;
 
     while merger.advance(decomp)? {
         check_interrupt()?;
@@ -315,71 +462,169 @@ pub(super) fn merge_window(
             field_option
         };
         let (has_freq, has_positions) = (option.has_freq(), option.has_positions());
+        let matches = merger.matches();
+        let term_raw_bytes: usize = matches.iter().fold(0usize, |acc, &(_, ti)| {
+            acc.saturating_add(ti.postings_len())
+                .saturating_add(if has_positions { ti.positions_len() } else { 0 })
+        });
 
-        for &(src, term_info) in merger.matches() {
-            let bytes = source_bytes[src]
-                .as_ref()
-                .ok_or_else(|| invalid("missing window bytes"))?;
-            let (postings_slice, positions_slice) = bytes
-                .slices_for(term_info, has_positions && term_info.positions_len() > 0)
-                .ok_or_else(|| invalid("term postings outside window span"))?;
-            decoder.decode_each(
-                postings_slice,
-                positions_slice,
-                term_info.doc_freq,
-                field_option,
-                has_freq,
-                has_positions,
-                |doc, term_freq, pos_dec| {
-                    visited += 1;
-                    if visited & 4095 == 0 {
-                        check_interrupt()?;
-                    }
-                    let (dest_ord, dest_row) = mapping.destination(src, doc);
-                    let Some(local_ord) = dest_ord
-                        .checked_sub(out_start)
-                        .filter(|&d| (d as usize) < out_len)
-                    else {
-                        if has_positions {
-                            skip_positions.clear();
-                            pos_dec.append_next(term_freq as usize, &mut skip_positions)?;
+        let slice_limit = limits.decoded_limit.saturating_mul(2);
+        let mut overflowed =
+            term_raw_bytes > limits.raw_limit || window_buffered_bytes >= slice_limit;
+        let mut term_decoded_bytes = 0usize;
+
+        if !overflowed {
+            for &(src, term_info) in matches {
+                let need_pos = has_positions && term_info.positions_len() > 0;
+                let (postings_owned, positions_owned);
+                let (postings_slice, positions_slice) = if bulk_read {
+                    let bytes = source_bytes[src]
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing window bytes"))?;
+                    bytes
+                        .slices_for(term_info, need_pos)
+                        .ok_or_else(|| invalid("term postings outside window span"))?
+                } else {
+                    let (p, pos) = read_term_bytes(&sources[src], field, term_info, need_pos)?;
+                    postings_owned = p;
+                    positions_owned = pos;
+                    (
+                        postings_owned.as_slice(),
+                        positions_owned.as_deref().unwrap_or(&[]),
+                    )
+                };
+                let dec_res = decoder.decode_each(
+                    postings_slice,
+                    positions_slice,
+                    term_info.doc_freq,
+                    field_option,
+                    has_freq,
+                    has_positions,
+                    |doc, term_freq, pos_dec| {
+                        visited += 1;
+                        if visited & 4095 == 0 {
+                            check_interrupt()?;
                         }
-                        return Ok(());
-                    };
-                    let bucket = &mut buckets[local_ord as usize];
-                    if bucket.pending.is_empty() {
-                        touched.push(local_ord);
-                        bucket.sorted = true;
-                        bucket.max_row = dest_row;
-                    } else {
-                        if dest_row < bucket.last_row {
-                            bucket.sorted = false;
+                        let (dest_ord, dest_row) = mapping.destination(src, doc);
+                        let Some(local_ord) = dest_ord
+                            .checked_sub(out_start)
+                            .filter(|&d| (d as usize) < out_len)
+                        else {
+                            if has_positions {
+                                pos_dec.skip_next(term_freq as usize)?;
+                            }
+                            return Ok(());
+                        };
+                        let doc_bytes =
+                            std::mem::size_of::<SliceDoc>().saturating_add(if has_positions {
+                                (term_freq as usize).saturating_mul(std::mem::size_of::<u32>())
+                            } else {
+                                0
+                            });
+                        term_decoded_bytes = term_decoded_bytes.saturating_add(doc_bytes);
+                        if term_decoded_bytes > limits.decoded_limit
+                            || window_buffered_bytes.saturating_add(term_decoded_bytes)
+                                > slice_limit
+                        {
+                            overflowed = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "direct term fallback",
+                            ));
                         }
-                        if dest_row > bucket.max_row {
+                        let bucket = &mut buckets[local_ord as usize];
+                        if bucket.pending.is_empty() {
+                            touched.push(local_ord);
+                            bucket.sorted = true;
                             bucket.max_row = dest_row;
+                        } else {
+                            if dest_row < bucket.last_row {
+                                bucket.sorted = false;
+                            }
+                            if dest_row > bucket.max_row {
+                                bucket.max_row = dest_row;
+                            }
                         }
+                        bucket.last_row = dest_row;
+                        let start = bucket.pending_positions.len() as u32;
+                        if has_positions {
+                            pos_dec
+                                .append_next(term_freq as usize, &mut bucket.pending_positions)?;
+                        }
+                        let end = bucket.pending_positions.len() as u32;
+                        bucket.pending.push(SliceDoc {
+                            dest_row,
+                            term_freq,
+                            pos_start: start,
+                            pos_end: end,
+                        });
+                        Ok(())
+                    },
+                );
+                if let Err(err) = dec_res {
+                    if overflowed {
+                        break;
                     }
-                    bucket.last_row = dest_row;
-                    let start = bucket.pending_positions.len() as u32;
-                    if has_positions {
-                        pos_dec.append_next(term_freq as usize, &mut bucket.pending_positions)?;
-                    }
-                    let end = bucket.pending_positions.len() as u32;
-                    bucket.pending.push(SliceDoc {
-                        dest_row,
-                        term_freq,
-                        pos_start: start,
-                        pos_end: end,
+                    return Err(err.into());
+                }
+            }
+        }
+
+        if overflowed {
+            for &local_ord in &touched {
+                let bucket = &mut buckets[local_ord as usize];
+                clear_and_trim(&mut bucket.pending);
+                clear_and_trim(&mut bucket.pending_positions);
+            }
+            touched.clear();
+            let retain_raw = term_raw_bytes <= limits.raw_limit
+                && direct_retained_raw_bytes.saturating_add(term_raw_bytes) <= limits.raw_limit;
+            let mut direct_sources = Vec::with_capacity(matches.len());
+            if bulk_read && retain_raw {
+                for &(src, term_info) in matches {
+                    let need_pos = has_positions && term_info.positions_len() > 0;
+                    let raw = source_bytes[src]
+                        .as_ref()
+                        .and_then(|b| b.owned_slices_for(term_info, need_pos));
+                    direct_sources.push(DirectTermSource {
+                        source: src,
+                        term_info,
+                        raw,
                     });
-                    Ok(())
-                },
-            )?;
+                }
+                direct_retained_raw_bytes =
+                    direct_retained_raw_bytes.saturating_add(term_raw_bytes);
+            } else {
+                for &(src, term_info) in matches {
+                    direct_sources.push(DirectTermSource {
+                        source: src,
+                        term_info,
+                        raw: None,
+                    });
+                }
+            }
+            let spec = Arc::new(DirectTermSpec {
+                sources: direct_sources,
+                field_option,
+                record_freq: has_freq,
+                has_positions,
+            });
+            for bucket in &mut buckets {
+                let key_start = bucket.slice.term_bytes.len();
+                bucket.slice.term_bytes.extend_from_slice(key);
+                bucket.slice.terms.push(SliceTerm {
+                    key: key_start..bucket.slice.term_bytes.len(),
+                    kind: SliceTermKind::Direct(spec.clone()),
+                });
+            }
+            continue;
         }
 
         for &local_ord in &touched {
             let bucket = &mut buckets[local_ord as usize];
             if !bucket.sorted {
                 sort_slice_docs(&mut bucket.pending, &mut sort_scratch, bucket.max_row);
+                clear_and_trim(&mut sort_scratch);
             }
             let slice = &mut bucket.slice;
             let key_start = slice.term_bytes.len();
@@ -401,15 +646,19 @@ pub(super) fn merge_window(
                     }
                 }
             }
+            let data_end = slice.postings_data.len();
+            window_buffered_bytes = window_buffered_bytes.saturating_add(data_end - data_start);
             slice.terms.push(SliceTerm {
                 key: key_start..slice.term_bytes.len(),
-                data: data_start..slice.postings_data.len(),
-                doc_freq: bucket.pending.len() as u32,
-                record_freq: has_freq,
-                has_positions,
+                kind: SliceTermKind::Buffered {
+                    data: data_start..data_end,
+                    doc_freq: bucket.pending.len() as u32,
+                    record_freq: has_freq,
+                    has_positions,
+                },
             });
-            bucket.pending.clear();
-            bucket.pending_positions.clear();
+            clear_and_trim(&mut bucket.pending);
+            clear_and_trim(&mut bucket.pending_positions);
         }
         touched.clear();
     }

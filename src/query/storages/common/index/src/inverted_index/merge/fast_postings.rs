@@ -130,6 +130,31 @@ impl<'a> SeqPositionDecoder<'a> {
     }
 
     #[inline]
+    fn fill_block(&mut self) -> io::Result<()> {
+        if self.block_idx < self.bit_widths.len() {
+            let bw = self.bit_widths[self.block_idx];
+            let byte_len = (bw as usize) * (COMPRESSION_BLOCK_SIZE / 8);
+            if self.pos_data.len() < byte_len {
+                return Err(eof("truncated bitpacked positions block"));
+            }
+            self.bitpacker.decompress(self.pos_data, self.buf, bw);
+            self.pos_data = &self.pos_data[byte_len..];
+            self.block_idx += 1;
+            self.buf_pos = 0;
+            self.buf_len = COMPRESSION_BLOCK_SIZE;
+        } else {
+            let n = uncompress_vint_until_end(self.pos_data, self.buf)?;
+            self.pos_data = &[];
+            self.buf_pos = 0;
+            self.buf_len = n;
+            if n == 0 {
+                return Err(eof("positions ended before expected term_freq"));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub(super) fn append_next(&mut self, count: usize, out: &mut Vec<u32>) -> io::Result<()> {
         if count == 0 || self.is_empty() {
             return Ok(());
@@ -138,29 +163,43 @@ impl<'a> SeqPositionDecoder<'a> {
         let mut rem = count;
         while rem > 0 {
             if self.buf_pos == self.buf_len {
-                if self.block_idx < self.bit_widths.len() {
-                    let bw = self.bit_widths[self.block_idx];
-                    let byte_len = (bw as usize) * (COMPRESSION_BLOCK_SIZE / 8);
-                    if self.pos_data.len() < byte_len {
-                        return Err(eof("truncated bitpacked positions block"));
-                    }
-                    self.bitpacker.decompress(self.pos_data, self.buf, bw);
-                    self.pos_data = &self.pos_data[byte_len..];
-                    self.block_idx += 1;
-                    self.buf_pos = 0;
-                    self.buf_len = COMPRESSION_BLOCK_SIZE;
-                } else {
-                    let n = uncompress_vint_until_end(self.pos_data, self.buf)?;
-                    self.pos_data = &[];
-                    self.buf_pos = 0;
-                    self.buf_len = n;
-                    if n == 0 {
-                        return Err(eof("positions ended before expected term_freq"));
-                    }
-                }
+                self.fill_block()?;
             }
             let take = rem.min(self.buf_len - self.buf_pos);
             out.extend_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            rem -= take;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn skip_next(&mut self, mut rem: usize) -> io::Result<()> {
+        if rem == 0 || self.is_empty() {
+            return Ok(());
+        }
+        let avail = self.buf_len - self.buf_pos;
+        if rem <= avail {
+            self.buf_pos += rem;
+            return Ok(());
+        }
+        rem -= avail;
+        self.buf_pos = self.buf_len;
+        while rem >= COMPRESSION_BLOCK_SIZE && self.block_idx < self.bit_widths.len() {
+            let bw = self.bit_widths[self.block_idx];
+            let byte_len = (bw as usize) * (COMPRESSION_BLOCK_SIZE / 8);
+            if self.pos_data.len() < byte_len {
+                return Err(eof("truncated bitpacked positions block"));
+            }
+            self.pos_data = &self.pos_data[byte_len..];
+            self.block_idx += 1;
+            rem -= COMPRESSION_BLOCK_SIZE;
+        }
+        while rem > 0 {
+            if self.buf_pos == self.buf_len {
+                self.fill_block()?;
+            }
+            let take = rem.min(self.buf_len - self.buf_pos);
             self.buf_pos += take;
             rem -= take;
         }

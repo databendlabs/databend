@@ -49,10 +49,16 @@ use tantivy::schema::Schema;
 use tantivy::schema::TantivyDocument;
 use tantivy::store::StoreWriter;
 
+use super::fast_postings::DirectPostingsDecoder;
 use super::invalid;
 use super::source::MergeSourceReader;
+use super::window::DirectTermSource;
+use super::window::DirectTermSpec;
 use super::window::OutputSlice;
+use super::window::SliceTermKind;
 use super::window::get_varint;
+use super::window::read_term_bytes;
+use super::window::read_term_postings;
 use crate::RowMapping;
 use crate::inverted_index::bundle::META_JSON_PATH;
 use crate::inverted_index::bundle_builder::BundleSizes;
@@ -71,6 +77,7 @@ pub(super) struct OutputWriteContext {
     pub mapping: Arc<RowMapping>,
     pub output: usize,
     pub fast_fields: OwnedBytes,
+    pub direct_stripe_bytes: usize,
     pub check_interrupt: MergeInterruptCheck,
 }
 
@@ -157,6 +164,7 @@ async fn write_output(
         mapping,
         output,
         fast_fields,
+        direct_stripe_bytes,
         check_interrupt,
     } = ctx;
     check_interrupt()?;
@@ -202,7 +210,15 @@ async fn write_output(
             let total_tokens = total_num_tokens(&sources, &mapping, output, field)?;
             let mut fs =
                 serializer.new_field(field, total_tokens, fieldnorm_readers.get_field(field)?)?;
-            write_slice(&mut fs, &first, &check_interrupt)?;
+            write_slice(
+                &mut fs,
+                &first,
+                &sources,
+                &mapping,
+                output,
+                direct_stripe_bytes,
+                &check_interrupt,
+            )?;
             drop(first);
             loop {
                 let Some(slice) = NextSlice(&queue).await else {
@@ -214,7 +230,15 @@ async fn write_output(
                     break;
                 }
                 check_interrupt()?;
-                write_slice(&mut fs, &slice, &check_interrupt)?;
+                write_slice(
+                    &mut fs,
+                    &slice,
+                    &sources,
+                    &mapping,
+                    output,
+                    direct_stripe_bytes,
+                    &check_interrupt,
+                )?;
                 drop(slice);
             }
             fs.close()?;
@@ -266,38 +290,286 @@ async fn write_output(
     Ok(sizes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_slice(
     fs: &mut FieldSerializer<'_>,
     slice: &OutputSlice,
+    sources: &[MergeSourceReader],
+    mapping: &RowMapping,
+    output: usize,
+    direct_stripe_bytes: usize,
     check_interrupt: &MergeInterruptCheck,
 ) -> tantivy::Result<()> {
     let (mut written, mut pos_buf) = (0usize, Vec::new());
     for term in &slice.terms {
-        fs.new_term(slice.term_key(term), term.doc_freq, term.record_freq)?;
-        let (mut cursor, mut dest_row) = (slice.term_postings_data(term), 0u32);
-        for _ in 0..term.doc_freq {
-            written += 1;
-            if written & 4095 == 0 {
-                check_interrupt()?;
+        match &term.kind {
+            SliceTermKind::Buffered {
+                data,
+                doc_freq,
+                record_freq,
+                has_positions,
+            } => {
+                fs.new_term(slice.term_key(term), *doc_freq, *record_freq)?;
+                let (mut cursor, mut dest_row) = (slice.slice_postings_data(data), 0u32);
+                for _ in 0..*doc_freq {
+                    written += 1;
+                    if written & 4095 == 0 {
+                        check_interrupt()?;
+                    }
+                    dest_row += get_varint(&mut cursor)?;
+                    let tf = if *record_freq {
+                        get_varint(&mut cursor)?
+                    } else {
+                        0
+                    };
+                    pos_buf.clear();
+                    if *has_positions {
+                        let count = get_varint(&mut cursor)? as usize;
+                        pos_buf.reserve(count);
+                        for _ in 0..count {
+                            pos_buf.push(get_varint(&mut cursor)?);
+                        }
+                    }
+                    fs.write_doc(dest_row, tf, &pos_buf);
+                }
+                fs.close_term()?;
             }
-            dest_row += get_varint(&mut cursor)?;
-            let tf = if term.record_freq {
-                get_varint(&mut cursor)?
-            } else {
-                0
-            };
-            pos_buf.clear();
-            if term.has_positions {
-                let count = get_varint(&mut cursor)? as usize;
-                pos_buf.reserve(count);
-                for _ in 0..count {
-                    pos_buf.push(get_varint(&mut cursor)?);
+            SliceTermKind::Direct(spec) => {
+                write_direct_term(
+                    fs,
+                    slice.field,
+                    slice.term_key(term),
+                    spec,
+                    sources,
+                    mapping,
+                    output,
+                    direct_stripe_bytes,
+                    check_interrupt,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct DirectDoc {
+    dest_row: u32,
+    term_freq: u32,
+    pos_start: usize,
+    pos_end: usize,
+}
+
+/// Streams one oversized term directly into `fs` for a single `output` in memory-bounded
+/// destination-row stripes (with adaptive halving under skewed row distributions).
+#[allow(clippy::too_many_arguments)]
+fn write_direct_term(
+    fs: &mut FieldSerializer<'_>,
+    field: Field,
+    key: &[u8],
+    spec: &DirectTermSpec,
+    sources: &[MergeSourceReader],
+    mapping: &RowMapping,
+    output: usize,
+    stripe_budget: usize,
+    check_interrupt: &MergeInterruptCheck,
+) -> tantivy::Result<()> {
+    let active: Vec<&DirectTermSource> = spec
+        .sources
+        .iter()
+        .filter(|ds| mapping.rows_in(ds.source, output) > 0)
+        .collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    let output_u32 = output as u32;
+    let stripe_budget = stripe_budget.max(64);
+    let mut decoder = DirectPostingsDecoder::new();
+    let mut visited = 0usize;
+
+    // Pass 1: postings-only scan (zero position decoding) for exact `doc_freq` and row bounds.
+    let (mut doc_freq, mut total_pos) = (0u32, 0u64);
+    let (mut min_row, mut max_row) = (u32::MAX, 0u32);
+    for ds in &active {
+        let owned;
+        let postings = match &ds.raw {
+            Some((p, _)) => p.as_slice(),
+            None => {
+                owned = read_term_postings(&sources[ds.source], field, ds.term_info)?;
+                owned.as_slice()
+            }
+        };
+        decoder.decode_each(
+            postings,
+            &[],
+            ds.term_info.doc_freq,
+            spec.field_option,
+            spec.record_freq,
+            false,
+            |doc, tf, _| {
+                visited += 1;
+                if visited & 4095 == 0 {
+                    check_interrupt()?;
+                }
+                let (dest_ord, dest_row) = mapping.destination(ds.source, doc);
+                if dest_ord == output_u32 {
+                    doc_freq += 1;
+                    if spec.has_positions {
+                        total_pos = total_pos.saturating_add(u64::from(tf));
+                    }
+                    min_row = min_row.min(dest_row);
+                    max_row = max_row.max(dest_row);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    if doc_freq == 0 {
+        return Ok(());
+    }
+
+    fs.new_term(key, doc_freq, spec.record_freq)?;
+
+    let avg_pos = if spec.has_positions {
+        total_pos.div_ceil(u64::from(doc_freq))
+    } else {
+        0
+    };
+    let avg_bytes =
+        (std::mem::size_of::<DirectDoc>() as u64).saturating_add(avg_pos.saturating_mul(4));
+    let target_docs = (stripe_budget as u64 / avg_bytes.max(1)).max(1);
+    let row_span = u64::from(max_row - min_row) + 1;
+    let mut stripe_len =
+        (row_span.saturating_mul(target_docs) / u64::from(doc_freq)).clamp(1, row_span);
+    let limit_row = u64::from(max_row) + 1;
+    let mut stripe_start = u64::from(min_row);
+    let mut pending: Vec<DirectDoc> = Vec::new();
+    let mut pending_positions: Vec<u32> = Vec::new();
+
+    while stripe_start < limit_row {
+        let mut stripe_end = (stripe_start + stripe_len).min(limit_row);
+        let mut sorted;
+        let emitted_bytes;
+        loop {
+            pending.clear();
+            pending_positions.clear();
+            sorted = true;
+            let (mut last_row, mut stripe_bytes, mut exceeded) = (0u32, 0usize, false);
+
+            for ds in &active {
+                let need_pos = spec.has_positions && ds.term_info.positions_len() > 0;
+                let owned_pair;
+                let (postings, positions) = match &ds.raw {
+                    Some((p, pos)) => (p.as_slice(), pos.as_deref().unwrap_or(&[])),
+                    None => {
+                        owned_pair =
+                            read_term_bytes(&sources[ds.source], field, ds.term_info, need_pos)?;
+                        (
+                            owned_pair.0.as_slice(),
+                            owned_pair.1.as_deref().unwrap_or(&[]),
+                        )
+                    }
+                };
+                let dec_res = decoder.decode_each(
+                    postings,
+                    positions,
+                    ds.term_info.doc_freq,
+                    spec.field_option,
+                    spec.record_freq,
+                    spec.has_positions,
+                    |doc, tf, pos_dec| {
+                        visited += 1;
+                        if visited & 4095 == 0 {
+                            check_interrupt()?;
+                        }
+                        let (dest_ord, dest_row) = mapping.destination(ds.source, doc);
+                        let row_u64 = u64::from(dest_row);
+                        if dest_ord != output_u32 || row_u64 < stripe_start || row_u64 >= stripe_end
+                        {
+                            if spec.has_positions {
+                                pos_dec.skip_next(tf as usize)?;
+                            }
+                            return Ok(());
+                        }
+                        let doc_bytes = std::mem::size_of::<DirectDoc>().saturating_add(
+                            if spec.has_positions {
+                                (tf as usize).saturating_mul(std::mem::size_of::<u32>())
+                            } else {
+                                0
+                            },
+                        );
+                        if !pending.is_empty()
+                            && stripe_bytes.saturating_add(doc_bytes)
+                                > stripe_budget.saturating_mul(2)
+                            && stripe_end - stripe_start > 1
+                        {
+                            exceeded = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "direct stripe overflow",
+                            ));
+                        }
+                        stripe_bytes = stripe_bytes.saturating_add(doc_bytes);
+                        if !pending.is_empty() && dest_row < last_row {
+                            sorted = false;
+                        }
+                        last_row = dest_row;
+                        let pos_start = pending_positions.len();
+                        if spec.has_positions {
+                            pos_dec.append_next(tf as usize, &mut pending_positions)?;
+                        }
+                        let pos_end = pending_positions.len();
+                        pending.push(DirectDoc {
+                            dest_row,
+                            term_freq: tf,
+                            pos_start,
+                            pos_end,
+                        });
+                        Ok(())
+                    },
+                );
+                if let Err(err) = dec_res {
+                    if exceeded {
+                        break;
+                    }
+                    return Err(err.into());
                 }
             }
-            fs.write_doc(dest_row, tf, &pos_buf);
+            if exceeded {
+                stripe_len = ((stripe_end - stripe_start) / 2).max(1);
+                stripe_end = stripe_start + stripe_len;
+                continue;
+            }
+            emitted_bytes = stripe_bytes;
+            break;
         }
-        fs.close_term()?;
+
+        if !sorted {
+            pending.sort_unstable_by_key(|d| d.dest_row);
+        }
+        for doc in &pending {
+            let pos = if spec.has_positions {
+                &pending_positions[doc.pos_start..doc.pos_end]
+            } else {
+                &[]
+            };
+            fs.write_doc(doc.dest_row, doc.term_freq, pos);
+        }
+        if pending.capacity() > 65_536 {
+            pending.clear();
+            pending.shrink_to(65_536);
+        }
+        if pending_positions.capacity() > 65_536 {
+            pending_positions.clear();
+            pending_positions.shrink_to(65_536);
+        }
+        if emitted_bytes < stripe_budget / 2 && stripe_len < row_span {
+            stripe_len = stripe_len.saturating_mul(2).min(row_span);
+        }
+        stripe_start = stripe_end;
     }
+
+    fs.close_term()?;
     Ok(())
 }
 

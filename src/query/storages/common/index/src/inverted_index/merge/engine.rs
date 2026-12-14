@@ -52,6 +52,7 @@ use super::source::MergeSource;
 use super::source::MergeSourceReader;
 use super::source::open_merge_source;
 use super::window::OutputSlice;
+use super::window::WindowMemoryLimits;
 use super::window::merge_window;
 use crate::RowMapping;
 use crate::SourceRows;
@@ -141,6 +142,29 @@ pub fn merge_sources_parallel(
     schema: &Schema,
     settings: IndexSettings,
     options: MergeOptions,
+    check_interrupt: MergeInterruptCheck,
+) -> tantivy::Result<Vec<BundleSizes>> {
+    merge_sources_parallel_with_limits(
+        operator,
+        sources,
+        outputs,
+        schema,
+        settings,
+        options,
+        WindowMemoryLimits::DEFAULT,
+        check_interrupt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_sources_parallel_with_limits(
+    operator: Operator,
+    sources: Vec<MergeSourceReader>,
+    outputs: Vec<MergeOutput>,
+    schema: &Schema,
+    settings: IndexSettings,
+    options: MergeOptions,
+    limits: WindowMemoryLimits,
     check_interrupt: MergeInterruptCheck,
 ) -> tantivy::Result<Vec<BundleSizes>> {
     check_interrupt()?;
@@ -290,6 +314,7 @@ pub fn merge_sources_parallel(
                     mapping: mapping.clone(),
                     output: o,
                     fast_fields: fast_fields[local].take().unwrap(),
+                    direct_stripe_bytes: limits.direct_stripe_bytes,
                     check_interrupt: check_interrupt.clone(),
                 })))
             })
@@ -357,6 +382,7 @@ pub fn merge_sources_parallel(
                                     &window_spans[w],
                                     batch_start..batch_end,
                                     &mut decomp,
+                                    limits,
                                     check.as_ref(),
                                 )?;
                                 scheduler.publish_window(w, slices);
@@ -993,6 +1019,114 @@ mod tests {
             let mut exp = a.clone();
             exp.extend_from_slice(&b);
             assert_matches(&op, "o/opt.index", sz[0].bundle, &s, &exp, true);
+        }
+
+        // DirectTerm streaming fallback for oversized positional/JSON terms: verify both
+        // zero-copy sliced `raw = Some` and on-demand `raw = None`, multi-stripe emission,
+        // and adaptive halving under skewed row distributions across multiple outputs.
+        for (tag, limits) in [
+            ("direct_raw_some", WindowMemoryLimits {
+                decoded_limit: 256,
+                raw_limit: 1 << 20,
+                direct_stripe_bytes: 128,
+            }),
+            ("direct_raw_none", WindowMemoryLimits {
+                decoded_limit: 256,
+                raw_limit: 64,
+                direct_stripe_bytes: 64,
+            }),
+        ] {
+            let readers = vec![
+                open_merge_source(op.clone(), &sources[0], Some(&s_full)).unwrap(),
+                open_merge_source(op.clone(), &sources[1], Some(&s_full)).unwrap(),
+                open_merge_source(op.clone(), &sources[2], Some(&s_full)).unwrap(),
+            ];
+            let outs = vec![
+                out(&format!("o/{tag}_0.index"), vec![
+                    (0, 0..150),
+                    (1, 0..100),
+                    (2, 0..100),
+                    (0, 150..250),
+                ]),
+                out(&format!("o/{tag}_1.index"), vec![
+                    (1, 100..250),
+                    (0, 250..500),
+                    (2, 100..300),
+                    (1, 250..400),
+                ]),
+            ];
+            let sz = merge_sources_parallel_with_limits(
+                op.clone(),
+                readers,
+                outs,
+                &s_full,
+                settings(),
+                MergeOptions {
+                    window_bytes: 4096,
+                    threads: 4,
+                    ..Default::default()
+                },
+                limits,
+                Arc::new(|| Ok(())),
+            )
+            .unwrap();
+            let mut e0 = a[0..150].to_vec();
+            e0.extend_from_slice(&b[0..100]);
+            e0.extend_from_slice(&c[0..100]);
+            e0.extend_from_slice(&a[150..250]);
+            let mut e1 = b[100..250].to_vec();
+            e1.extend_from_slice(&a[250..500]);
+            e1.extend_from_slice(&c[100..300]);
+            e1.extend_from_slice(&b[250..400]);
+            assert_matches(
+                &op,
+                &format!("o/{tag}_0.index"),
+                sz[0].bundle,
+                &s_full,
+                &e0,
+                false,
+            );
+            assert_matches(
+                &op,
+                &format!("o/{tag}_1.index"),
+                sz[1].bundle,
+                &s_full,
+                &e1,
+                false,
+            );
+            // Single-output merge under the same tiny limits verifies exact postings header too.
+            let readers_all = vec![
+                open_merge_source(op.clone(), &sources[0], Some(&s_full)).unwrap(),
+                open_merge_source(op.clone(), &sources[1], Some(&s_full)).unwrap(),
+                open_merge_source(op.clone(), &sources[2], Some(&s_full)).unwrap(),
+            ];
+            let sz_all = merge_sources_parallel_with_limits(
+                op.clone(),
+                readers_all,
+                vec![out(&format!("o/{tag}_all.index"), vec![
+                    (0, 0..500),
+                    (1, 0..400),
+                    (2, 0..300),
+                ])],
+                &s_full,
+                settings(),
+                MergeOptions {
+                    window_bytes: 4096,
+                    threads: 4,
+                    ..Default::default()
+                },
+                limits,
+                Arc::new(|| Ok(())),
+            )
+            .unwrap();
+            assert_matches(
+                &op,
+                &format!("o/{tag}_all.index"),
+                sz_all[0].bundle,
+                &s_full,
+                &all_ids,
+                true,
+            );
         }
     }
 
