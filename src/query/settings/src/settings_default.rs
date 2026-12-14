@@ -1669,6 +1669,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("disable_presign_download", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Disables PRESIGN DOWNLOAD, including PRESIGN without an explicit action. Does not affect PRESIGN UPLOAD.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Global,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("network_policy", DefaultSettingValue {
                     value: UserSettingValue::String("".to_owned()),
                     desc: "Network policy for all users in the tenant",

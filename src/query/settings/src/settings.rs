@@ -67,9 +67,9 @@ impl ScopeLevel {
 }
 
 /// Whether a config value of `key` takes precedence over the tenant's global value.
-/// The tenant's `enterprise_license` replaces the license in the config file.
+/// A node-local default must not override an explicit tenant license or download policy.
 fn config_overrides_global(key: &str) -> bool {
-    key != "enterprise_license"
+    !matches!(key, "enterprise_license" | "disable_presign_download")
 }
 
 impl Debug for ScopeLevel {
@@ -651,6 +651,19 @@ mod tests {
         settings.unset_setting(key);
         assert_eq!(settings.get_max_threads()?, 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_global_presign_download_policy_overrides_node_default() {
+        let key = "disable_presign_download";
+        let settings = settings_with_configs(HashMap::from([(
+            key.to_string(),
+            UserSettingValue::UInt64(0),
+        )]));
+        settings.apply_change(key.to_string(), change(ScopeLevel::Global, 1));
+        let item = settings.into_iter().find(|item| item.name == key).unwrap();
+        assert_eq!(item.level, ScopeLevel::Global);
+        assert_eq!(item.user_value, UserSettingValue::UInt64(1));
     }
 
     #[test]

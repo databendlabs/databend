@@ -38,6 +38,23 @@ impl Settings {
         user_api.setting_api(tenant).get_settings().await
     }
 
+    /// Check at signing time: an existing session can predate a change to the tenant policy.
+    pub async fn get_disable_presign_download(&self) -> Result<bool> {
+        let key = "disable_presign_download";
+        let setting = UserApiProvider::instance()
+            .setting_api(&self.tenant)
+            .get_setting(key)
+            .await?;
+        let value = match setting {
+            Some(setting) => setting.data.value.as_u64()?,
+            None => match self.configs.get(key) {
+                Some(value) => value.as_u64()?,
+                None => DefaultSettings::try_get_u64(key)?,
+            },
+        };
+        Ok(value != 0)
+    }
+
     /// Drops the tenant's global value of `key`. A session or config value of `key` is kept.
     #[async_backtrace::framed]
     pub async fn try_drop_global_setting(&self, key: &str) -> Result<()> {

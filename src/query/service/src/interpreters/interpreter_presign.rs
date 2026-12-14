@@ -79,6 +79,18 @@ impl Interpreter for PresignInterpreter {
         Box::pin(async move {
             debug!("ctx.id" = self.ctx.get_id().as_str(); "presign_interpreter_execute");
 
+            if self.plan.action == PresignAction::Download
+                && self
+                    .ctx
+                    .get_session_settings()
+                    .get_disable_presign_download()
+                    .await?
+            {
+                return Err(ErrorCode::PermissionDenied(
+                    "PRESIGN DOWNLOAD is disabled by disable_presign_download",
+                ));
+            }
+
             let op = init_stage_operator(&self.plan.stage)?;
             let start_time = std::time::Instant::now();
             let presigned_req = if op.info().full_capability().presign {

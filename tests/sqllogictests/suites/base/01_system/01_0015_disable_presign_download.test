@@ -1,0 +1,51 @@
+# Signing an external S3 request does not require the object to exist.
+statement ok
+CREATE OR REPLACE STAGE presign_policy_test URL = 's3://test-stage-bucket/demo/' CONNECTION = (access_key_id = 'test' secret_access_key = 'test' region = 'us-east-1')
+
+query T
+SELECT value FROM system.settings WHERE name = 'disable_presign_download'
+----
+0
+
+statement error 2803
+SET GLOBAL disable_presign_download = 2
+
+# The default connection was opened before the administrator disabled downloads.
+connection admin
+statement ok
+SET GLOBAL disable_presign_download = 1
+
+statement error Variable scope mismatch
+SET disable_presign_download = 0
+
+statement error Variable scope mismatch
+UNSET SESSION disable_presign_download
+
+statement error Variable scope mismatch
+SETTINGS (disable_presign_download = 0) SELECT 1
+
+statement error Variable scope mismatch
+SELECT /*+ SET_VAR(disable_presign_download = 0) */ 1
+
+statement error PRESIGN DOWNLOAD is disabled
+PRESIGN DOWNLOAD @presign_policy_test/file.csv
+
+statement error PRESIGN DOWNLOAD is disabled
+PRESIGN @~/file.csv
+
+query T?T
+PRESIGN UPLOAD @presign_policy_test/file.csv
+----
+PUT <slt:ignore> <slt:ignore>
+
+connection admin
+statement ok
+UNSET GLOBAL disable_presign_download
+
+query T?T
+PRESIGN @presign_policy_test/file.csv
+----
+GET <slt:ignore> <slt:ignore>
+
+statement ok
+DROP STAGE presign_policy_test
