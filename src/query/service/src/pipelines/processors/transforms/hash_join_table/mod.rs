@@ -18,12 +18,15 @@ mod traits;
 
 pub use databend_common_hashtable::RowPtr;
 pub use hashjoin_hashtable::HashJoinHashTable;
+pub(crate) use hashjoin_hashtable::PREFETCH_DISTANCE;
 pub use hashjoin_hashtable::RawEntry;
 pub use hashjoin_hashtable::combine_header;
 pub use hashjoin_hashtable::early_filtering;
 pub use hashjoin_hashtable::hash_bits;
 pub use hashjoin_hashtable::new_header;
+pub(crate) use hashjoin_hashtable::prefetch_entry;
 pub use hashjoin_hashtable::remove_header_tag;
+pub(crate) use hashjoin_hashtable::should_prefetch;
 pub use hashjoin_hashtable::tag;
 pub use hashjoin_string_hashtable::HashJoinStringHashTable;
 pub use hashjoin_string_hashtable::STRING_EARLY_SIZE;

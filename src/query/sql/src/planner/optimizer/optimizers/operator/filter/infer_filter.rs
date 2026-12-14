@@ -538,7 +538,13 @@ impl<'a> InferFilterOptimizer<'a> {
                     }
                 }
                 // We only derive new predicates when the predicate contains columns only from one side of the join.
-                if has_left && !has_right || !has_left && has_right {
+                // The derived predicate must stay on one side too: replacing `l.a` by `r.a` and
+                // `l.b` by `l.c` turns `l.a >= l.b` into `r.a >= l.c`, which spans both sides.
+                let new_columns = new_predicate.used_columns();
+                if (has_left && !has_right || !has_left && has_right)
+                    && (new_columns.is_subset(join_prop.left_columns)
+                        || new_columns.is_subset(join_prop.right_columns))
+                {
                     can_replace = true;
                 }
             } else if replace.column_set.len() == 1 {

@@ -40,6 +40,7 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::PhysicalPlanVisitor;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::ReclusterRangeSource;
 use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceInto;
 use crate::physical_plans::Sequence;
@@ -54,7 +55,6 @@ use crate::servers::flight::v1::exchange::NodeToNodeExchange;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 /// Visitor to split a `PhysicalPlan` into fragments.
@@ -65,7 +65,7 @@ pub struct Fragmenter {
 
 impl Fragmenter {
     pub fn try_create(ctx: Arc<QueryContext>) -> Result<Self> {
-        let query_id = ctx.get_id();
+        let query_id = ctx.get_exchange_query_id();
 
         Ok(Self { ctx, query_id })
     }
@@ -395,6 +395,10 @@ impl PhysicalPlanVisitor for FragmentTypeVisitor {
         }
 
         if TableScan::check_physical_plan(v) {
+            self.fragment_type = FragmentType::Source;
+        }
+
+        if ReclusterRangeSource::check_physical_plan(v) {
             self.fragment_type = FragmentType::Source;
         }
 

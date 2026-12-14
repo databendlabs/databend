@@ -304,7 +304,7 @@ mod tests {
                 }
             }
             let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![0, 1, 2])]);
-            let build = DataBlock::new_from_columns(vec![Int32Type::from_data((0..8).collect())]);
+            let build = DataBlock::new_from_columns(vec![Int32Type::from_data(0..8)]);
             let mut expected = Vec::new();
             for p in 0..3 {
                 for b in 0..8 {
@@ -329,10 +329,10 @@ mod tests {
     #[test]
     fn unfiltered_single_chunk_preserves_shared_columns() -> Result<()> {
         let build = [DataBlock::new_from_columns(vec![Int32Type::from_data(
-            (0..4096).collect(),
+            0..4096,
         )])];
         let source = int_buffer(&build[0], 0);
-        let probe = DataBlock::new_from_columns(vec![Int32Type::from_data((0..32).collect())]);
+        let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(0..32)]);
         let mut cursor = CrossJoinProbe::new(probe, 4096);
         for _ in 0..32 {
             let block = cursor
@@ -354,7 +354,7 @@ mod tests {
         let build = (0..4096)
             .map(|value| DataBlock::new_from_columns(vec![Int32Type::from_data(vec![value])]))
             .collect::<Vec<_>>();
-        let probe = DataBlock::new_from_columns(vec![Int32Type::from_data((0..32).collect())]);
+        let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(0..32)]);
         let mut cursor = CrossJoinProbe::new(probe, 4096);
         let first = cursor
             .next(&build, &BTreeSet::from([0]), &mut None, 65536)?
@@ -418,7 +418,7 @@ mod tests {
                 .map(|chunk| {
                     let count = (pattern >> (chunk * 2)) & 3;
                     let block = DataBlock::new_from_columns(vec![Int32Type::from_data(
-                        (offset..offset + count).collect(),
+                        offset..offset + count,
                     )]);
                     offset += count;
                     block
@@ -427,9 +427,8 @@ mod tests {
             for probe_rows in 0..8 {
                 for budget in 1..7 {
                     for filtered in [false, true] {
-                        let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(
-                            (0..probe_rows).collect(),
-                        )]);
+                        let probe =
+                            DataBlock::new_from_columns(vec![Int32Type::from_data(0..probe_rows)]);
                         let mut filter = filtered.then(probe_less_than_build).transpose()?;
                         let mut cursor = CrossJoinProbe::new(probe, offset as usize);
                         let mut actual = Vec::new();
@@ -465,7 +464,7 @@ mod tests {
 
     #[test]
     fn unfiltered_window_preserves_encoding_and_gathers_mixed_types() -> Result<()> {
-        let numbers = Int32Type::from_data((0..9).collect());
+        let numbers = Int32Type::from_data(0..9);
         let numbers = Column::Encoded(Box::new(EncodedColumn::For(
             ForColumn::try_encode(&numbers).unwrap(),
         )));

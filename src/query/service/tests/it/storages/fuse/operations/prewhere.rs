@@ -693,3 +693,107 @@ async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> R
     assert_eq!(res_partial.block.num_rows(), 2);
     Ok(())
 }
+
+// Sparse RowSelection pushdown on PLAIN-encoded String columns must compact pinned Parquet page
+// buffers instead of retaining the full block's uncompressed string pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_row_selection_compacts_string_view_buffers() -> Result<()> {
+    use databend_common_expression::types::StringType;
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("k", i32_t),
+        TableField::new("s", TableDataType::String),
+    ]));
+
+    // 20,000 unique ~64-byte strings so Parquet uses PLAIN encoding across multiple data pages.
+    let n = 20_000usize;
+    let ks: Vec<i32> = (0..n as i32).collect();
+    let ss: Vec<String> = (0..n)
+        .map(|i| format!("payload_row_{i:06}_abcdefghijklmnopqrstuvwxyz_0123456789"))
+        .collect();
+    let blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(ks),
+        StringType::from_data(ss.iter().map(String::as_str).collect::<Vec<_>>()),
+    ]);
+    let full_string_bytes = blk.get_by_offset(1).memory_size();
+    let ws = WriteSettings::default();
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+    let part = FuseBlockPartInfo {
+        location: "sparse_string_gc.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: n,
+        columns_meta: metas,
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+
+    // Select 1% of rows evenly scattered across every Parquet data page.
+    let prewhere_expr = check_function(
+        None,
+        "eq",
+        &[],
+        vec![
+            check_function(
+                None,
+                "modulo",
+                &[],
+                vec![
+                    Expr::ColumnRef(ColumnRef {
+                        span: None,
+                        id: "k".into(),
+                        data_type: DataType::Number(NumberDataType::Int32),
+                        display_name: "k".into(),
+                    }),
+                    Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(100)),
+                        data_type: DataType::Number(NumberDataType::Int32),
+                    }),
+                ],
+                &BUILTIN_FUNCTIONS,
+            )?,
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int32(0)),
+                data_type: DataType::Number(NumberDataType::Int32),
+            }),
+        ],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let prewhere_info = PrewhereInfo {
+        output_columns: Projection::Columns(vec![0, 1]),
+        prewhere_columns: Projection::Columns(vec![0]),
+        remain_columns: Projection::Columns(vec![1]),
+        filter: prewhere_expr.as_remote_expr(),
+        virtual_column_ids: None,
+    };
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    let reader = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op,
+        schema,
+        Projection::Columns(vec![0, 1]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut state = ReadState::create(ctx, 0, Some(&prewhere_info), false, reader)?;
+    let out = state.deserialize_and_filter(chunks, &part, false, None, false)?;
+    assert_eq!(out.block.num_rows(), 200);
+    let out_string_bytes = out.block.get_by_offset(1).memory_size();
+    assert!(
+        out_string_bytes * 5 < full_string_bytes,
+        "expected compacted StringView buffers after sparse RowSelection pushdown, got {out_string_bytes} vs full {full_string_bytes}"
+    );
+    Ok(())
+}

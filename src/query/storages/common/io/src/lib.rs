@@ -15,6 +15,7 @@
 mod blocking_write;
 mod buffer_reader;
 mod files;
+mod io_plan;
 mod merge_io_reader;
 mod merge_io_result;
 mod range_read;

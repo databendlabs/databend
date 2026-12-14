@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::meta::ClusterStatistics;
 use crate::meta::ColumnStatistics;
 use crate::meta::CompactSegmentInfo;
+use crate::meta::PackedVectorColumnStatistics;
 use crate::meta::SegmentStatistics;
 use crate::meta::SpatialStatistics;
 use crate::meta::VectorColumnStatistics;
@@ -57,6 +58,8 @@ pub type StatisticsOfColumns = HashMap<ColumnId, ColumnStatistics>;
 pub type StatisticsOfSpatialColumns = HashMap<ColumnId, SpatialStatistics>;
 pub type StatisticsOfVectorColumns =
     HashMap<(ColumnId, VectorDistanceType), VectorColumnStatistics>;
+pub type PackedStatisticsOfVectorColumns =
+    HashMap<(ColumnId, VectorDistanceType), PackedVectorColumnStatistics>;
 pub type BlockHLL = HashMap<ColumnId, MetaHLL>;
 pub type BlockTopN = HashMap<ColumnId, ColumnTopN>;
 pub type BlockCountMinSketch = HashMap<ColumnId, ColumnCountMinSketch>;

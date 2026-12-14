@@ -131,35 +131,26 @@ EvalScalar
     │       │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
     │       │       ├── push downs: [filters: [is_true(t1.a (#2) = t1.a (#2))], limit: NONE]
     │       │       └── estimated rows: 3.00
-    │       └── HashJoin(Probe)
+    │       └── AggregateFinal(Probe)
     │           ├── output columns: [c (#8)]
-    │           ├── join type: CROSS
-    │           ├── build keys: []
-    │           ├── probe keys: []
-    │           ├── keys is null equal: []
-    │           ├── filters: []
+    │           ├── group by: [c]
+    │           ├── aggregate functions: []
     │           ├── estimated rows: 1.33
-    │           ├── DummyTableScan(Build)
-    │           └── AggregateFinal(Probe)
-    │               ├── output columns: [c (#8)]
+    │           └── AggregatePartial
     │               ├── group by: [c]
     │               ├── aggregate functions: []
     │               ├── estimated rows: 1.33
-    │               └── AggregatePartial
-    │                   ├── group by: [c]
-    │                   ├── aggregate functions: []
-    │                   ├── estimated rows: 1.33
-    │                   └── TableScan
-    │                       ├── table: default.default.t2
-    │                       ├── scan id: 2
-    │                       ├── output columns: [c (#8)]
-    │                       ├── read rows: 4
-    │                       ├── read size: < 1 KiB
-    │                       ├── partitions total: 1
-    │                       ├── partitions scanned: 1
-    │                       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-    │                       ├── push downs: [filters: [], limit: NONE]
-    │                       └── estimated rows: 4.00
+    │               └── TableScan
+    │                   ├── table: default.default.t2
+    │                   ├── scan id: 2
+    │                   ├── output columns: [c (#8)]
+    │                   ├── read rows: 4
+    │                   ├── read size: < 1 KiB
+    │                   ├── partitions total: 1
+    │                   ├── partitions scanned: 1
+    │                   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    │                   ├── push downs: [filters: [], limit: NONE]
+    │                   └── estimated rows: 4.00
     └── TableScan(Probe)
         ├── table: default.default.t2
         ├── scan id: 0

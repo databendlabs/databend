@@ -43,6 +43,7 @@ use crate::meta::ColumnStatistics;
 use crate::meta::Compression;
 use crate::meta::FormatVersion;
 use crate::meta::Location;
+use crate::meta::PackedStatisticsOfVectorColumns;
 use crate::meta::PartitionStatistics;
 use crate::meta::SpatialStatistics;
 use crate::meta::Statistics;
@@ -50,6 +51,7 @@ use crate::meta::StatisticsOfVectorColumns;
 use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
 use crate::meta::Versioned;
+use crate::meta::pack_vector_statistics;
 use crate::meta::v0;
 use crate::meta::v1;
 
@@ -432,12 +434,21 @@ pub struct BlockMeta {
     pub spatial_index_size: Option<u64>,
     pub spatial_index_location: Option<Location>,
     pub spatial_stats: Option<HashMap<ColumnId, SpatialStatistics>>,
+    /// Legacy vector statistics with FP32 centroids: only those that do not pack.
+    /// Read through [`Self::vector_column_statistics`].
     #[serde(
         default,
         serialize_with = "serialize_vector_stats",
         deserialize_with = "deserialize_vector_stats"
     )]
     pub vector_stats: Option<StatisticsOfVectorColumns>,
+    /// Vector statistics with FP16 centroids, preferred over legacy ones.
+    #[serde(
+        default,
+        serialize_with = "serialize_vector_stats",
+        deserialize_with = "deserialize_vector_stats"
+    )]
+    pub packed_vector_stats: Option<PackedStatisticsOfVectorColumns>,
     /// The block meta of virtual columns.
     pub virtual_block_meta: Option<VirtualBlockMeta>,
     /// Block-local JSON path statistics keyed by source Variant column id.
@@ -507,6 +518,7 @@ impl BlockMeta {
             spatial_index_location,
             spatial_stats,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),
             virtual_block_meta,
@@ -550,6 +562,46 @@ impl BlockMeta {
 
     pub fn compression(&self) -> Compression {
         self.compression
+    }
+
+    /// The vector statistics of `column_id` for `distance_type`, packed or legacy.
+    pub fn vector_column_statistics(
+        &self,
+        column_id: ColumnId,
+        distance_type: VectorDistanceType,
+    ) -> Option<VectorColumnStatistics> {
+        let key = (column_id, distance_type);
+        if let Some(stats) = self.packed_vector_stats.as_ref().and_then(|s| s.get(&key)) {
+            return Some(stats.unpack());
+        }
+        self.vector_stats.as_ref()?.get(&key).cloned()
+    }
+
+    /// Packed statistics of `column_id` for `distance_type`: only blocks written by
+    /// the k-means recluster of this version have them.
+    pub fn packed_vector_column_statistics(
+        &self,
+        column_id: ColumnId,
+        distance_type: VectorDistanceType,
+    ) -> Option<VectorColumnStatistics> {
+        self.packed_vector_stats
+            .as_ref()?
+            .get(&(column_id, distance_type))
+            .map(|stats| stats.unpack())
+    }
+
+    /// All the vector statistics, packed or legacy.
+    pub fn all_vector_column_statistics(&self) -> StatisticsOfVectorColumns {
+        let mut stats = self.vector_stats.clone().unwrap_or_default();
+        for (key, packed) in self.packed_vector_stats.iter().flatten() {
+            stats.insert(*key, packed.unpack());
+        }
+        stats
+    }
+
+    /// Sets the vector statistics, packed where they can be.
+    pub fn set_vector_column_statistics(&mut self, stats: Option<StatisticsOfVectorColumns>) {
+        (self.packed_vector_stats, self.vector_stats) = pack_vector_statistics(stats);
     }
 }
 
@@ -679,6 +731,7 @@ impl BlockMeta {
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),
             virtual_block_meta: None,
@@ -716,6 +769,7 @@ impl BlockMeta {
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),
             virtual_block_meta: None,
@@ -737,13 +791,18 @@ impl From<(v0::SegmentInfo, &[TableField])> for SegmentInfo {
     }
 }
 
+/// Vector statistics by column and distance type, packed (`V` is
+/// `PackedVectorColumnStatistics`) or legacy.
+type VectorStatsMap<V> = HashMap<(ColumnId, VectorDistanceType), V>;
+
 // JSON needs key/value sequences for tuple keys; binary metadata keeps its native map encoding.
-fn serialize_vector_stats<S>(
-    stats: &Option<StatisticsOfVectorColumns>,
+fn serialize_vector_stats<S, V>(
+    stats: &Option<VectorStatsMap<V>>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error>
 where
     S: Serializer,
+    V: Serialize,
 {
     if !serializer.is_human_readable() {
         return stats.serialize(serializer);
@@ -752,14 +811,17 @@ where
     entries.serialize(serializer)
 }
 
-fn deserialize_vector_stats<'de, D>(
+fn deserialize_vector_stats<'de, D, V>(
     deserializer: D,
-) -> std::result::Result<Option<StatisticsOfVectorColumns>, D::Error>
-where D: Deserializer<'de> {
+) -> std::result::Result<Option<VectorStatsMap<V>>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
     if !deserializer.is_human_readable() {
-        return Option::<StatisticsOfVectorColumns>::deserialize(deserializer);
+        return Option::<VectorStatsMap<V>>::deserialize(deserializer);
     }
-    let entries: Option<Vec<((ColumnId, VectorDistanceType), VectorColumnStatistics)>> =
+    let entries: Option<Vec<((ColumnId, VectorDistanceType), V)>> =
         Deserialize::deserialize(deserializer)?;
     Ok(entries.map(|entries| entries.into_iter().collect()))
 }

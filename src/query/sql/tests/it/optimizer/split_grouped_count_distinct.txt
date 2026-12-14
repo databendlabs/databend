@@ -65,7 +65,7 @@ Aggregate(Final)
         └── limit: NONE
 
 === other_aggregate ===
-description: Another aggregate would be computed over the pairs: unchanged.
+description: Decomposable companion count(*) is pre-aggregated per (g, x) and rolled up via sum0.
 sql: SELECT g, count(DISTINCT x), count(*) FROM t GROUP BY g
 raw_plan:
 EvalScalar
@@ -84,15 +84,21 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.g (#0) AS (#0)]
-├── aggregate functions: [count_distinct(t.x (#2)) AS (#4), count() AS (#5)]
+├── aggregate functions: [count(t.x (#2)) AS (#4), sum0(__split_distinct_count_5 (#6)) AS (#5)]
 └── Aggregate(Partial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#4), count() AS (#5)]
-    └── Scan
-        ├── table: default.t (#0)
-        ├── filters: []
-        ├── order by: []
-        └── limit: NONE
+    ├── aggregate functions: [count(t.x (#2)) AS (#4), sum0(__split_distinct_count_5 (#6)) AS (#5)]
+    └── Aggregate(Final)
+        ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+        ├── aggregate functions: [count() AS (#6)]
+        └── Aggregate(Partial)
+            ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+            ├── aggregate functions: [count() AS (#6)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
 
 === bitmap_argument ===
 description: Group keys compare legacy bitmaps by their raw bytes, unlike the distinct set: unchanged.

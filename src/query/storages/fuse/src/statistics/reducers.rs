@@ -314,6 +314,8 @@ pub fn merge_statistics_mut(
         l.inverted_index_size.unwrap_or_default() + r.inverted_index_size.unwrap_or_default();
     let vector_index_size =
         l.vector_index_size.unwrap_or_default() + r.vector_index_size.unwrap_or_default();
+    let spatial_index_size =
+        l.spatial_index_size.unwrap_or_default() + r.spatial_index_size.unwrap_or_default();
     let virtual_column_size =
         l.virtual_column_size.unwrap_or_default() + r.virtual_column_size.unwrap_or_default();
 
@@ -321,6 +323,7 @@ pub fn merge_statistics_mut(
     l.ngram_index_size = Option::from(ngram_index_size).filter(|&x| x > 0);
     l.inverted_index_size = Option::from(inverted_index_size).filter(|&x| x > 0);
     l.vector_index_size = Option::from(vector_index_size).filter(|&x| x > 0);
+    l.spatial_index_size = Option::from(spatial_index_size).filter(|&x| x > 0);
     l.virtual_column_size = Option::from(virtual_column_size).filter(|&x| x > 0);
 
     let virtual_block_count =

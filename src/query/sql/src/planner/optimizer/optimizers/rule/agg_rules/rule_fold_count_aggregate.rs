@@ -87,6 +87,8 @@ impl Rule for RuleFoldCountAggregate {
             }
             _ => false,
         });
+        // Deriving the input statistics walks the whole input subtree, so only do it for
+        // aggregates that can be folded.
         if !is_foldable {
             return Ok(());
         }

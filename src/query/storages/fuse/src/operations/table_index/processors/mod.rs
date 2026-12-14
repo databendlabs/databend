@@ -12,15 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Refresh-specific pipeline processors.
+//! 3-stage table-index refresh pipeline processors:
+//! 1. `TableIndexRefreshSource` (`PrefetchAsyncSource` — async merge-IO prefetch)
+//! 2. `BuildTableIndexTransform` (`BlockMetaTransform` — sync CPU decode & index build)
+//! 3. `WriteTableIndexTransform` (`AsyncTransform` — async upload, metadata merge & `MutationLogs`)
 
 mod index_source;
-mod processor_join_indexes;
 mod transform_assemble_indexes;
 mod transform_build_index;
 
-pub use crate::operations::table_index::processors::index_source::ReadRefreshBlock;
-pub use crate::operations::table_index::processors::processor_join_indexes::JoinIndexes;
-pub use crate::operations::table_index::processors::transform_assemble_indexes::AssembleIndexes;
-pub use crate::operations::table_index::processors::transform_build_index::BuildIndex;
-pub use crate::operations::table_index::processors::transform_build_index::WriteIndexArtifacts;
+pub use crate::operations::table_index::processors::index_source::IndexRefreshPartSource;
+pub use crate::operations::table_index::processors::index_source::TableIndexRefreshSource;
+pub use crate::operations::table_index::processors::transform_assemble_indexes::WriteTableIndexTransform;
+pub use crate::operations::table_index::processors::transform_build_index::BuildTableIndexTransform;

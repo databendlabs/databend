@@ -692,6 +692,8 @@ HashJoin: INNER
             └── Scan: default.tpch_test.supplier (#0) (read rows: 10000)
 
 # Q15
+# Order the materialized CTE so it lands in one block across standalone/cluster
+# widths and constant-filter pruning keeps `read rows` deterministic.
 query T
 explain join with revenue as materialized (
     select
@@ -703,6 +705,8 @@ explain join with revenue as materialized (
             l_shipdate >= to_date ('1996-01-01')
       and l_shipdate < to_date ('1996-04-01')
     group by
+        l_suppkey
+    order by
         l_suppkey)
 select
     s_suppkey,
@@ -726,13 +730,9 @@ order by
 ----
 HashJoin: INNER
 ├── Build
-│   └── Scan: dummy, rows: 1
+│   └── Scan: default.tpch_test.revenue (#1) (read rows: 10000)
 └── Probe
-    └── HashJoin: INNER
-        ├── Build
-        │   └── Scan: default.tpch_test.revenue (#1) (read rows: 10000)
-        └── Probe
-            └── Scan: default.tpch_test.supplier (#0) (read rows: 10000)
+    └── Scan: default.tpch_test.supplier (#0) (read rows: 10000)
 
 
 # Q16

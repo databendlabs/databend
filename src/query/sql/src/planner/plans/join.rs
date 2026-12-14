@@ -487,6 +487,11 @@ impl Join {
 
     fn supports_broadcast_build(&self, s: &databend_common_settings::Settings) -> Result<bool> {
         use JoinType::*;
+        // Broadcasting the build side distributes the probe side across workers, which would
+        // split a `RightSingle` scalar subquery and miss multi-row cardinality violations.
+        if self.single_to_inner == Some(RightSingle) {
+            return Ok(false);
+        }
         match self.join_type {
             Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
             | RightAsof | FullAsof => Ok(false),
@@ -512,6 +517,40 @@ impl Join {
         }
     }
 
+    pub fn derive_children_required_columns(
+        &self,
+        parent_required: &ColumnSet,
+    ) -> (ColumnSet, ColumnSet) {
+        let mut others = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut others);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            others.extend(cache_info.columns.iter().copied());
+        }
+        let mut left = others.clone();
+        let mut right = others;
+        for condition in &self.equi_conditions {
+            condition.left.collect_used_columns(&mut left);
+            condition.right.collect_used_columns(&mut right);
+        }
+        (left, right)
+    }
+
+    pub fn build_required_columns(&self, parent_required: &ColumnSet) -> ColumnSet {
+        let mut required = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut required);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            required.extend(cache_info.columns.iter().copied());
+        }
+        for condition in &self.equi_conditions {
+            condition.right.collect_used_columns(&mut required);
+        }
+        required
+    }
+
     fn broadcast_build_is_preferred(
         &self,
         ctx: &dyn TableContext,
@@ -524,7 +563,7 @@ impl Join {
         if settings.get_enforce_broadcast_join()? {
             return Ok(true);
         }
-        let (allowed, eff_rows) = eval_bcast(ctx, rel_expr, self.join_type)?;
+        let (allowed, eff_rows) = eval_bcast(ctx, rel_expr, self)?;
         if !allowed {
             return Ok(false);
         }
@@ -859,7 +898,7 @@ impl PhysicalOperator for Join {
         if self.supports_broadcast_build(&settings)?
             && !settings.get_enforce_shuffle_join()?
             && (settings.get_enforce_broadcast_join()?
-                || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
+                || eval_bcast(ctx.as_ref(), rel_expr, self)?.0)
         {
             let left_distribution = self.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;

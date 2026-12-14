@@ -172,6 +172,39 @@ impl Mutation {
     pub fn schema(&self) -> DataSchemaRef {
         self.mutation_table_schema().unwrap()
     }
+
+    /// Replaces non-target columns in `required_columns` with those referenced by the
+    /// current MERGE clauses, preserving target table columns already required.
+    pub fn refresh_merge_required_columns(&mut self) {
+        debug_assert_eq!(self.mutation_type, MutationType::Merge);
+        let metadata = self.metadata.read();
+        let is_target_col =
+            |col| metadata.column(col).table_index() == Some(self.target_table_index);
+        self.required_columns.retain(|&col| is_target_col(col));
+
+        let mut used = ColumnSet::new();
+        for evaluator in &self.matched_evaluators {
+            if let Some(condition) = &evaluator.condition {
+                condition.collect_used_columns(&mut used);
+            }
+            if let Some(update) = &evaluator.update {
+                for expr in update.values() {
+                    expr.collect_used_columns(&mut used);
+                }
+            }
+        }
+        self.required_columns
+            .extend(used.into_iter().filter(|&col| !is_target_col(col)));
+
+        for evaluator in &self.unmatched_evaluators {
+            if let Some(condition) = &evaluator.condition {
+                condition.collect_used_columns(&mut *self.required_columns);
+            }
+            for expr in &evaluator.values {
+                expr.collect_used_columns(&mut *self.required_columns);
+            }
+        }
+    }
 }
 
 impl Eq for Mutation {}

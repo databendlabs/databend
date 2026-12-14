@@ -50,7 +50,6 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
-use crate::binder::ScalarFoldingPolicy;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
@@ -80,6 +79,7 @@ mod lambda;
 mod literal;
 mod persisted;
 mod pre_aggregate;
+pub use grouping_key::GroupingKeyIdentities;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
 mod rewrite_function;
@@ -99,7 +99,7 @@ mod vector;
 pub(crate) use vector::is_vector_distance_function;
 mod window;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CoreExprId {
     index: usize,
 }
@@ -603,10 +603,6 @@ pub struct TypeChecker<'a, A> {
     resolving_masking_where_aliases: Vec<String>,
     forbid_virtual_computed_column: bool,
 
-    // The folding policy of the expression that the body of a SQL UDF bound
-    // by this type checker is expanded in. The bind context of the body has
-    // no parent to derive it from, see `scalar_folding_policy`.
-    inherited_folding_policy: Option<ScalarFoldingPolicy>,
     // Grouping-key matching state, see `grouping_key.rs`.
     grouping_key: grouping_key::GroupingKeyState,
     // Grouping-key matching work memoized for the arena being bound, see

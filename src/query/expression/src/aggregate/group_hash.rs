@@ -1144,9 +1144,7 @@ mod tests {
         let validity = (0..ROWS).map(|i| i % 5 != 0).collect::<Bitmap>();
         let block = DataBlock::new(
             vec![
-                BlockEntry::from(Int32Type::from_data(
-                    (0..ROWS as i32).map(|i| i % 13).collect(),
-                )),
+                BlockEntry::from(Int32Type::from_data((0..ROWS as i32).map(|i| i % 13))),
                 BlockEntry::from(dict(300)),
                 BlockEntry::from(dict(4000).wrap_nullable(Some(validity))),
                 BlockEntry::from(dict(ROWS + 1)),

@@ -12,12 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use databend_common_ast::ast::Engine;
-use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -31,27 +28,13 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::number::NumberDataType;
 use databend_common_expression::types::number::NumberScalar;
-use databend_common_meta_app::schema::CreateOption;
-use databend_common_meta_app::tenant::Tenant;
-use databend_common_sql::plans::CreateTablePlan;
-use databend_common_sql::plans::DropTablePlan;
 use databend_common_storages_basic::RecursiveCteMemoryTable;
-use databend_query::interpreters::CreateTableInterpreter;
-use databend_query::interpreters::DropTableInterpreter;
-use databend_query::interpreters::Interpreter;
 use databend_query::interpreters::InterpreterFactory;
 use databend_query::sessions::QueryContext;
-use databend_query::sessions::TableContextCte;
 use databend_query::sessions::TableContextQueryIdentity;
 use databend_query::sessions::TableContextSettings;
-use databend_query::sessions::TableContextTableAccess;
-use databend_query::sessions::TableContextTableManagement;
 use databend_query::sql::Planner;
 use databend_query::test_kits::TestFixture;
-use databend_query::test_kits::rcte_hooks::RcteHookRegistry;
-use databend_storages_common_blocks::memory::IN_MEMORY_R_CTE_DATA;
-use databend_storages_common_blocks::memory::InMemoryDataKey;
-use databend_storages_common_table_meta::table::OPT_KEY_RECURSIVE_CTE;
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
 
@@ -117,51 +100,6 @@ async fn run_query_two_u64(ctx: Arc<QueryContext>, sql: &str) -> Result<(u64, u6
     Ok(extract_two_u64(blocks))
 }
 
-async fn create_internal_recursive_cte_memory_table(
-    ctx: Arc<QueryContext>,
-    database: &str,
-    table_name: &str,
-) -> Result<u64> {
-    let schema = TableSchemaRefExt::create(vec![TableField::new(
-        "a",
-        infer_schema_type(&DataType::Number(NumberDataType::Int32))?,
-    )]);
-
-    let mut options = BTreeMap::new();
-    options.insert(OPT_KEY_RECURSIVE_CTE.to_string(), "1".to_string());
-
-    let create_table_plan = CreateTablePlan {
-        schema,
-        create_option: CreateOption::Create,
-        tenant: Tenant {
-            tenant: ctx.get_tenant().tenant,
-        },
-        catalog: ctx.get_current_catalog(),
-        database: database.to_string(),
-        table: table_name.to_string(),
-        engine: Engine::Memory,
-        engine_options: Default::default(),
-        table_properties: Default::default(),
-        table_partition: None,
-        storage_params: None,
-        options,
-        field_comments: vec![],
-        field_stats_truncate_len: vec![],
-        cluster_key: None,
-        ttl: None,
-        as_select: None,
-        table_indexes: None,
-        table_constraints: None,
-        clone: None,
-        attached_columns: None,
-        index_user_dictionaries: None,
-    };
-    let interpreter = CreateTableInterpreter::try_create(ctx.clone(), create_table_plan)?;
-    interpreter.execute2().await?;
-
-    let table = ctx.get_table(CATALOG_DEFAULT, database, table_name).await?;
-    Ok(table.get_id())
-}
 async fn run_query_blocks(ctx: Arc<QueryContext>, sql: &str) -> Result<Vec<DataBlock>> {
     let mut planner = Planner::new(ctx.clone());
     let (plan, _) = planner.plan_sql(sql).await?;
@@ -259,149 +197,6 @@ SELECT s FROM x WHERE ind=0
 /// This is a stable (non-flaky) repro: it targets the legacy shared internal table name layout
 /// (`__rcte_<query_id>_0_lines`) between recursive step=0 and step=1, so step=1 reads no prepared
 /// blocks and recursion stops early.
-#[test]
-fn recursive_cte_deterministic_wrong_count_repro() -> anyhow::Result<()> {
-    let outer_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    outer_rt.block_on(async {
-        use databend_common_base::runtime::Runtime;
-
-        let fixture = Arc::new(TestFixture::setup().await?);
-
-        let db = fixture.default_db_name();
-        fixture
-            .execute_command(&format!("create database if not exists {db}"))
-            .await?;
-
-        let runtime = Runtime::with_worker_threads(2, None)?;
-
-        // Use the same QueryContext for running the query and applying interference, to avoid
-        // uncertainty around per-context table caching.
-        let ctx = fixture.new_query_ctx().await?;
-        ctx.set_current_database(db.clone()).await?;
-        ctx.get_settings().set_max_threads(8)?;
-
-        // Pause the recursive CTE executor before it starts step=1 (only for this query id).
-        let gate = RcteHookRegistry::global().install_pause_before_step(&ctx.get_id(), 1);
-
-        let ctx_q = ctx.clone();
-        let jh = runtime.spawn(async move {
-            // This query should normally return 1000.
-            // If the internal MEMORY table is recreated between step=0 and step=1,
-            // step=1 reads no prepared blocks and recursion stops early => count becomes 1.
-            let sql = "WITH RECURSIVE\n\
-                       lines(x) AS (\n\
-                         SELECT 1::UInt64\n\
-                         UNION ALL\n\
-                         SELECT x + 1\n\
-                         FROM lines\n\
-                         WHERE x < 1000\n\
-                       )\n\
-                       SELECT count(*) FROM lines";
-
-            run_query_single_u64(ctx_q, sql).await
-        });
-
-        // Wait until the query reaches step=1 and is blocked.
-        gate.wait_arrived_at_least(1).await;
-
-        // Deterministic interference: drop and recreate the legacy shared internal recursive
-        // MEMORY table name between
-        // step=0 (write prepared blocks) and step=1 (read prepared blocks).
-        //
-        // Important: QueryContext caches tables for consistency within a query. To make the query observe
-        // the recreated table, we also evict it from *the query's* table cache before resuming.
-        let legacy_shared_name = format!("__rcte_{}_0_lines", ctx.get_id());
-        let ctx_ddl = fixture.new_query_ctx().await?;
-        ctx_ddl.set_current_database(db.clone()).await?;
-
-        let drop_table_plan = DropTablePlan {
-            if_exists: true,
-            tenant: Tenant {
-                tenant: ctx_ddl.get_tenant().tenant,
-            },
-            catalog: ctx_ddl.get_current_catalog(),
-            database: db.clone(),
-            table: legacy_shared_name.clone(),
-            all: true,
-        };
-        let drop_table_interpreter =
-            DropTableInterpreter::try_create(ctx_ddl.clone(), drop_table_plan)?;
-        drop_table_interpreter.execute2().await?;
-
-        let schema = TableSchemaRefExt::create(vec![TableField::new(
-            "x",
-            infer_schema_type(&DataType::Number(NumberDataType::UInt64))?,
-        )]);
-
-        let mut options = BTreeMap::new();
-        options.insert(OPT_KEY_RECURSIVE_CTE.to_string(), "1".to_string());
-
-        let create_table_plan = CreateTablePlan {
-            schema,
-            create_option: CreateOption::Create,
-            tenant: Tenant {
-                tenant: ctx_ddl.get_tenant().tenant,
-            },
-            catalog: ctx_ddl.get_current_catalog(),
-            database: db.clone(),
-            table: legacy_shared_name.clone(),
-            engine: Engine::Memory,
-            engine_options: Default::default(),
-            table_properties: Default::default(),
-            table_partition: None,
-            storage_params: None,
-            options,
-            field_comments: vec![],
-            field_stats_truncate_len: vec![],
-            cluster_key: None,
-            ttl: None,
-            as_select: None,
-            table_indexes: None,
-            table_constraints: None,
-            clone: None,
-            attached_columns: None,
-            index_user_dictionaries: None,
-        };
-        let create_table_interpreter =
-            CreateTableInterpreter::try_create(ctx_ddl.clone(), create_table_plan)?;
-        let _ = create_table_interpreter.execute(ctx_ddl.clone()).await?;
-
-        // Evict in the *query* context so the resumed recursive step re-fetches the table.
-        ctx.evict_table_from_cache(&ctx.get_current_catalog(), &db, &legacy_shared_name)?;
-        // Allow the query to continue step=1.
-        gate.release(1);
-
-        let got = jh.await.map_err(|e| ErrorCode::Internal(e.to_string()))??;
-
-        // Without interference, this is 1000. If the bug is present, this becomes 1 (seed-only).
-        if got != 1000 {
-            return Err(ErrorCode::Internal(format!(
-                "deterministic wrong-result repro: expected 1000, got {got}"
-            )));
-        }
-
-        Ok::<(), ErrorCode>(())
-    })?;
-
-    Ok(())
-}
-
-/// Stress repro for flaky mismatch reported in issue #19498.
-///
-/// This test is intentionally ignored by default.
-/// Run it manually:
-///
-/// ```bash
-/// cargo test -p databend-query recursive_cte_issue_19498_stress_repro -- --ignored --nocapture
-/// ```
-///
-/// Optional env vars:
-/// - `RCTE_REPRO_ROUNDS` (default: 200)
-/// - `RCTE_REPRO_CONCURRENCY` (default: 16)
-/// - `RCTE_REPRO_SLEEP_MS` (default: 0)
 #[test]
 #[ignore = "manual stress repro for flaky CI issue #19498"]
 fn recursive_cte_issue_19498_stress_repro() -> anyhow::Result<()> {
@@ -533,59 +328,6 @@ fn recursive_cte_runtime_id_shared_across_child_contexts() -> anyhow::Result<()>
 }
 
 #[test]
-fn recursive_cte_temp_table_cleanup_drops_catalog_and_in_memory_state() -> anyhow::Result<()> {
-    let outer_rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-
-    outer_rt.block_on(async {
-        let fixture = Arc::new(TestFixture::setup().await?);
-        let db = fixture.default_db_name();
-        fixture
-            .execute_command(&format!("create database if not exists {db}"))
-            .await?;
-
-        let ctx = fixture.new_query_ctx().await?;
-        ctx.set_current_database(db.clone()).await?;
-
-        let table_name = "rcte_cleanup_catalog_drop";
-        let table_id =
-            create_internal_recursive_cte_memory_table(ctx.clone(), &db, table_name).await?;
-        let key = InMemoryDataKey {
-            temp_prefix: None,
-            table_id,
-        };
-        assert!(IN_MEMORY_R_CTE_DATA.read().contains_key(&key));
-
-        let catalog = ctx.get_current_catalog();
-        ctx.add_recursive_cte_temp_table(&catalog, &db, table_name);
-        ctx.drop_recursive_cte_temp_table().await?;
-
-        let check_ctx = fixture.new_query_ctx().await?;
-        check_ctx.set_current_database(db.clone()).await?;
-        if check_ctx
-            .get_table(CATALOG_DEFAULT, &db, table_name)
-            .await
-            .is_ok()
-        {
-            return Err(ErrorCode::Internal(
-                "expected recursive CTE cleanup to drop catalog table".to_string(),
-            ));
-        }
-
-        if IN_MEMORY_R_CTE_DATA.read().contains_key(&key) {
-            return Err(ErrorCode::Internal(
-                "expected recursive CTE cleanup to drop in-memory recursive state".to_string(),
-            ));
-        }
-
-        Ok::<(), ErrorCode>(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
 fn recursive_cte_reuse_with_multiple_correlated_subqueries_regression() -> anyhow::Result<()> {
     let outer_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -707,11 +449,14 @@ fn recursive_cte_cached_replay_checks_plan_types() -> anyhow::Result<()> {
         ctx.set_current_database(db.clone()).await?;
 
         // The recursive CTE of the query below gets logical id 0, so its source looks up
-        // this internal table. Seal it with cached output of another type.
+        // this working table. Seal it with cached output of another type.
         let runtime_id = ctx.get_or_create_logical_recursive_cte_runtime_id(0);
         let table_name = format!("__rcte_{}_{runtime_id}_0_t", ctx.get_id());
-        create_internal_recursive_cte_memory_table(ctx.clone(), &db, &table_name).await?;
-        let table = ctx.get_table(CATALOG_DEFAULT, &db, &table_name).await?;
+        let schema = TableSchemaRefExt::create(vec![TableField::new(
+            "a",
+            infer_schema_type(&DataType::Number(NumberDataType::Int32))?,
+        )]);
+        let table = ctx.get_or_create_recursive_cte_table(&table_name, schema)?;
         let memory_table = table
             .as_any()
             .downcast_ref::<RecursiveCteMemoryTable>()

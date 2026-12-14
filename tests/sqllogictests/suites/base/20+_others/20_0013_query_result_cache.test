@@ -322,7 +322,7 @@ EXPLAIN SELECT *, (SELECT MIN(b) FROM t_scalar_subquery) as min_val FROM t_scala
 ReadQueryResultCache
 ├── SQL: SELECT *, (SELECT MIN(b) FROM t_scalar_subquery) AS min_val FROM t_scalar_subquery ORDER BY a
 ├── Number of rows: 3
-└── Result size: 39
+└── Result size: 30
 
 statement ok
 DROP TABLE t_scalar_subquery;

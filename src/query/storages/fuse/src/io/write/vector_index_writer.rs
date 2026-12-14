@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
@@ -34,7 +35,9 @@ use databend_storages_common_index::normalize_vector;
 use databend_storages_common_index::vector_stat_distance;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VectorColumnStatistics;
+use databend_storages_common_table_meta::meta::fp16_centroid;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_DISTANCE;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_EF_CONSTRUCT;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_M;
@@ -54,13 +57,18 @@ use crate::io::write::block_index::PendingVectorIndex;
 
 const DEFAULT_M: usize = 16;
 const DEFAULT_EF_CONSTRUCT: usize = 100;
+/// Blocks of at least this many rows default to `LARGE_BLOCK_M`.
+const LARGE_BLOCK_ROWS: usize = 100_000;
+/// Larger graphs use more links per node to improve recall.
+const LARGE_BLOCK_M: usize = 24;
 
 /// The options of a vector index (`TableIndex::options`), as vector index writes,
 /// searches and the block size limit use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VectorIndexOptions {
-    pub m: usize,
-    pub ef_construct: usize,
+    /// `None` unless set: see [`hnsw_build_params`].
+    pub m: Option<usize>,
+    pub ef_construct: Option<usize>,
     /// The known distance types, in their configured order. Without any, no index
     /// is built.
     pub distances: Vec<DistanceType>,
@@ -69,15 +77,14 @@ pub(crate) struct VectorIndexOptions {
 }
 
 impl VectorIndexOptions {
-    /// An `m` or `ef_construct` that is not a number takes the default, and unknown
-    /// distance types are skipped. `refine` is validated at bind time too, and an
-    /// invalid persisted value is an error: it must not silently omit FP16 data.
+    /// Non-numeric `m` or `ef_construct` take the defaults (see [`hnsw_build_params`]);
+    /// unknown distances are skipped. An invalid `refine` is an error, so FP16 data is
+    /// never silently omitted. Other options are ignored.
     pub(crate) fn parse(options: &BTreeMap<String, String>) -> Result<Self> {
-        let number = |key: &str, default: usize| {
+        let number = |key: &str| {
             options
                 .get(key)
                 .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(default)
         };
         let distances = options
             .get(VECTOR_INDEX_OPT_DISTANCE)
@@ -97,8 +104,8 @@ impl VectorIndexOptions {
             })?,
         };
         Ok(Self {
-            m: number(VECTOR_INDEX_OPT_M, DEFAULT_M),
-            ef_construct: number(VECTOR_INDEX_OPT_EF_CONSTRUCT, DEFAULT_EF_CONSTRUCT),
+            m: number(VECTOR_INDEX_OPT_M),
+            ef_construct: number(VECTOR_INDEX_OPT_EF_CONSTRUCT),
             distances,
             refine,
         })
@@ -132,8 +139,8 @@ impl VectorIndexSearchOptions {
 struct VectorIndexParam {
     index_name: String,
     index_version: String,
-    m: usize,
-    ef_construct: usize,
+    m: Option<usize>,
+    ef_construct: Option<usize>,
     refine: bool,
     distances: Vec<DistanceType>,
     field_offsets: Vec<(usize, ColumnId)>,
@@ -152,20 +159,28 @@ pub struct VectorIndexBuilder {
 
 pub(crate) struct VectorIndexWriteSpec {
     builder: VectorIndexBuilder,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
 }
 
 impl BlockIndexSpec for VectorIndexWriteSpec {
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         Ok(Box::new(VectorIndexBlockWriter {
             builder: self.builder.clone(),
+            thresholds: self.thresholds,
+            build_threshold: self.build_threshold,
             locations: context.meta_locations,
+            table_meta_timestamps: context.table_meta_timestamps,
         }))
     }
 }
 
 struct VectorIndexBlockWriter {
     builder: VectorIndexBuilder,
+    thresholds: BlockThresholds,
+    build_threshold: usize,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
 }
 
 impl BlockIndexWriter for VectorIndexBlockWriter {
@@ -173,17 +188,45 @@ impl BlockIndexWriter for VectorIndexBlockWriter {
         self.builder.add_block(block)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn needs_file_size(&self, rows: usize, block_size: usize) -> bool {
+        !self
+            .thresholds
+            .should_build_vector_index(self.build_threshold, rows, block_size, 0)
+    }
+
+    fn finish(
+        mut self: Box<Self>,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
+        let pending =
+            self.builder
+                .finalize_block(&self.locations, self.table_meta_timestamps, |rows| {
+                    self.thresholds.should_build_vector_index(
+                        self.build_threshold,
+                        rows,
+                        block_size,
+                        file_size,
+                    )
+                })?;
         Ok(PendingBlockIndexOutput {
-            vector: Some(self.builder.finalize_block(&self.locations)?),
+            vector: Some(pending),
             ..Default::default()
         })
     }
 }
 
 impl VectorIndexBuilder {
-    pub(crate) fn into_write_spec(self) -> VectorIndexWriteSpec {
-        VectorIndexWriteSpec { builder: self }
+    pub(crate) fn into_write_spec(
+        self,
+        thresholds: BlockThresholds,
+        build_threshold: usize,
+    ) -> VectorIndexWriteSpec {
+        VectorIndexWriteSpec {
+            builder: self,
+            thresholds,
+            build_threshold,
+        }
     }
 
     pub fn try_create(
@@ -245,7 +288,7 @@ impl VectorIndexBuilder {
                     .or_insert((*column_id, distances[0]));
             }
             info!(
-                "Added vector index parameters for {}: m={}, ef_construct={}, distances={:?}",
+                "Added vector index parameters for {}: m={:?}, ef_construct={:?}, distances={:?}",
                 index.name, m, ef_construct, distances
             );
             let index_param = VectorIndexParam {
@@ -292,10 +335,12 @@ impl VectorIndexBuilder {
         Ok(())
     }
 
-    /// Builds one bundle file per index from the buffered rows.
+    /// Always build statistics, even when the block needs no index files.
     pub(crate) fn finalize_block(
         &mut self,
         locations: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
+        should_build: impl FnOnce(usize) -> bool,
     ) -> Result<PendingVectorIndex> {
         let start = Instant::now();
         let columns = self.take_concated_columns()?;
@@ -303,7 +348,13 @@ impl VectorIndexBuilder {
         // All columns are concatenated from the same blocks.
         let row_count = columns.values().next().map(Column::len).unwrap_or(0);
         let mut files = Vec::with_capacity(self.index_params.len());
-        for param in &self.index_params {
+        let params: &[VectorIndexParam] = if should_build(row_count) {
+            &self.index_params
+        } else {
+            &[]
+        };
+        for param in params {
+            let (m, ef_construct) = hnsw_build_params(param.m, param.ef_construct, row_count);
             let mut bundle = VectorBundleBuilder::new(
                 param.index_name.clone(),
                 param.index_version.clone(),
@@ -323,13 +374,8 @@ impl VectorIndexBuilder {
                     bundle.add_validity(column_id, bitmap)?;
                 }
                 for &distance in &param.distances {
-                    let (fields, entries) = HNSWIndex::build(
-                        param.m,
-                        param.ef_construct,
-                        column_id,
-                        column.clone(),
-                        distance,
-                    )?;
+                    let (fields, entries) =
+                        HNSWIndex::build(m, ef_construct, column_id, column.clone(), distance)?;
                     for (field, entry) in fields.into_iter().zip(entries) {
                         let column = entry.to_column();
                         let bytes = column
@@ -344,7 +390,8 @@ impl VectorIndexBuilder {
                 }
             }
             let file = PendingIndexFile {
-                location: locations.gen_vector_index_v2_location(&param.index_version),
+                location: locations
+                    .gen_vector_index_v2_location(&param.index_version, table_meta_timestamps),
                 data: Buffer::from(bundle.finish()?),
             };
             let meta = BlockIndexMeta {
@@ -396,6 +443,19 @@ impl VectorIndexBuilder {
 
         Ok((!statistics.is_empty()).then_some(statistics))
     }
+}
+
+/// HNSW `(m, ef_construct)` for a block of `rows` rows: the options when set,
+/// otherwise the defaults, with `LARGE_BLOCK_M` from `LARGE_BLOCK_ROWS` rows.
+fn hnsw_build_params(m: Option<usize>, ef_construct: Option<usize>, rows: usize) -> (usize, usize) {
+    let default_m = match rows >= LARGE_BLOCK_ROWS {
+        true => LARGE_BLOCK_M,
+        false => DEFAULT_M,
+    };
+    (
+        m.unwrap_or(default_m),
+        ef_construct.unwrap_or(DEFAULT_EF_CONSTRUCT),
+    )
 }
 
 fn vector_statistics_from_column(
@@ -467,6 +527,8 @@ fn vector_l1_l2_statistics_from_vectors(
         .into_iter()
         .map(|value| (value / rows as f64) as f32)
         .collect::<Vec<_>>();
+    // Rounded to FP16 when possible, so the statistics pack; the radius is around it.
+    let centroid = fp16_centroid(&centroid).unwrap_or(centroid);
 
     let mut radius = 0.0_f32;
     let vector_distance_type = distance_type.vector_distance_type();
@@ -509,6 +571,8 @@ fn vector_dot_statistics_from_vectors(
         .map(|value| (value / rows as f64) as f32)
         .collect::<Vec<_>>();
     normalize_vector(&mut centroid);
+    // Rounded to FP16 as above.
+    let centroid = fp16_centroid(&centroid).unwrap_or(centroid);
 
     let mut radius = 0.0_f32;
     let vector_distance_type = DistanceType::Dot.vector_distance_type();
@@ -525,4 +589,124 @@ fn vector_dot_statistics_from_vectors(
         radius: F32::from(radius),
         row_count: rows as u64,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchemaRefExt;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_expression::types::VectorDataType;
+
+    use super::*;
+
+    fn vector_index(name: &str, options: &[(&str, &str)]) -> TableIndex {
+        let mut options = options
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        options.insert(VECTOR_INDEX_OPT_DISTANCE.to_string(), "l2".to_string());
+        TableIndex {
+            index_type: TableIndexType::Vector,
+            name: name.to_string(),
+            column_ids: vec![1],
+            sync_creation: true,
+            version: format!("{name}_v1"),
+            options,
+        }
+    }
+
+    /// The indexes `finalize_block` writes for `rows` rows, and whether it builds statistics.
+    fn index_files(
+        indexes: &[TableIndex],
+        rows: usize,
+        build_threshold: usize,
+    ) -> Result<(Vec<String>, bool)> {
+        let schema = TableSchemaRefExt::create(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::UInt64)),
+            TableField::new(
+                "embedding",
+                TableDataType::Vector(VectorDataType::Float32(4)),
+            ),
+        ]);
+        let indexes = indexes
+            .iter()
+            .map(|index| (index.name.clone(), index.clone()))
+            .collect();
+        let builder = VectorIndexBuilder::try_create(&indexes, schema, true)?
+            .ok_or_else(|| ErrorCode::Internal("No vector index"))?;
+        let mut writer = Box::new(VectorIndexBlockWriter {
+            builder,
+            thresholds: BlockThresholds::default(),
+            build_threshold,
+            locations: TableMetaLocationGenerator::new("test".into()),
+            table_meta_timestamps: TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
+        });
+        let values = (0..rows * 4)
+            .map(|value| F32::from(value as f32))
+            .collect::<Vec<_>>();
+        let block = DataBlock::new_from_columns(vec![
+            UInt64Type::from_data(0..rows as u64),
+            Column::Vector(VectorColumn::Float32((values.into(), 4))),
+        ]);
+        let size = block.estimate_block_size(block.num_columns());
+        writer.write(&block)?;
+        assert_eq!(writer.needs_file_size(rows, size), rows < build_threshold);
+        let pending = writer.finish(size, 0)?.vector.unwrap();
+        let names = pending
+            .files
+            .iter()
+            .map(|(meta, _)| meta.index_name.clone())
+            .collect();
+        Ok((names, pending.statistics.is_some()))
+    }
+
+    /// Options set win; otherwise `LARGE_BLOCK_M` from `LARGE_BLOCK_ROWS` rows.
+    #[test]
+    fn test_hnsw_build_params() {
+        let large = LARGE_BLOCK_ROWS;
+        assert_eq!(hnsw_build_params(None, None, large - 1), (16, 100));
+        assert_eq!(hnsw_build_params(None, None, large), (24, 100));
+        assert_eq!(hnsw_build_params(Some(32), None, 10), (32, 100));
+        assert_eq!(hnsw_build_params(Some(8), Some(64), large), (8, 64));
+        assert_eq!(hnsw_build_params(None, Some(200), large), (24, 200));
+
+        // Unset or invalid options are unset.
+        let options = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let parsed = VectorIndexOptions::parse(&options(&[
+            (VECTOR_INDEX_OPT_M, "abc"),
+            (VECTOR_INDEX_OPT_EF_CONSTRUCT, "64"),
+        ]))
+        .unwrap();
+        assert_eq!((parsed.m, parsed.ef_construct), (None, Some(64)));
+    }
+
+    /// Small blocks respect the session threshold, not a per-index option.
+    #[test]
+    fn test_finalize_block_build_threshold() -> Result<()> {
+        crate::test_utils::init_test_globals()?;
+        let indexes = [
+            vector_index("idx_a", &[]),
+            vector_index("idx_b", &[("build_threshold", "0")]),
+        ];
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        assert_eq!(index_files(&indexes, 4, 5)?, (names(&[]), true));
+        assert_eq!(
+            index_files(&indexes, 5, 5)?,
+            (names(&["idx_a", "idx_b"]), true)
+        );
+        assert_eq!(
+            index_files(&indexes, 2, 0)?,
+            (names(&["idx_a", "idx_b"]), true)
+        );
+        Ok(())
+    }
 }

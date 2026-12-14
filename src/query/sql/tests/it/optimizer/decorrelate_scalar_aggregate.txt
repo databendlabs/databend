@@ -220,6 +220,7 @@ EvalScalar
     ├── build keys: [sa_outer.k (#1)]
     ├── probe keys: [sa_inner.k (#2)]
     ├── other filters: [gt(sa_outer.id (#0), 0.2 * (sum(v) / if(count(v) = 0, 1, count(v))) (#6))]
+    ├── runtime filters: [#0: sa_outer.id (#0) -> 0.2 * (sum(v) / if(count(v) = 0, 1, count(v))) (#6)]
     ├── Scan
     │   ├── table: default.sa_outer (#0)
     │   ├── filters: []

@@ -33,11 +33,14 @@ use databend_common_frozen_api::FrozenAPI;
 use databend_common_vector::angular_distance;
 use databend_common_vector::l1_distance;
 use databend_common_vector::l2_distance;
+use half::f16;
 use log::info;
 use serde::de::Error;
 
 use crate::meta::Location;
+use crate::meta::PackedStatisticsOfVectorColumns;
 use crate::meta::RawBlockHLL;
+use crate::meta::StatisticsOfVectorColumns;
 use crate::meta::supported_stat_type;
 use crate::meta::v0;
 
@@ -266,17 +269,26 @@ impl VectorColumnStatistics {
         Ok(distance <= self.radius.0 + other.radius.0)
     }
 
+    /// The distance from `query` to the centroid: angular for `Dot`.
+    pub fn centroid_distance(
+        &self,
+        query: &[f32],
+        distance_type: VectorDistanceType,
+    ) -> databend_common_exception::Result<f32> {
+        let centroid = self.centroid_values();
+        match distance_type {
+            VectorDistanceType::L1 => l1_distance(query, &centroid),
+            VectorDistanceType::L2 => l2_distance(query, &centroid),
+            VectorDistanceType::Dot => angular_distance(query, &centroid),
+        }
+    }
+
     pub fn distance_domain(
         &self,
         query: &[f32],
         distance_type: VectorDistanceType,
     ) -> databend_common_exception::Result<(f32, f32)> {
-        let centroid = self.centroid_values();
-        let distance = match distance_type {
-            VectorDistanceType::L1 => l1_distance(query, &centroid)?,
-            VectorDistanceType::L2 => l2_distance(query, &centroid)?,
-            VectorDistanceType::Dot => angular_distance(query, &centroid)?,
-        };
+        let distance = self.centroid_distance(query, distance_type)?;
         let lower_bound = (distance - self.radius.0).max(0.0);
         if matches!(distance_type, VectorDistanceType::Dot) {
             let upper_bound = (distance + self.radius.0).min(std::f32::consts::PI);
@@ -285,6 +297,89 @@ impl VectorColumnStatistics {
 
         Ok((lower_bound, distance + self.radius.0))
     }
+}
+
+/// [`VectorColumnStatistics`] with a little-endian FP16 centroid: 2 bytes a value in
+/// MessagePack instead of 5, decoded with one copy. Its own block meta field, so
+/// older binaries see no statistics rather than a centroid they cannot score.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, FrozenAPI)]
+pub struct PackedVectorColumnStatistics {
+    #[serde(with = "serde_bytes")]
+    pub centroid: Vec<u8>,
+    pub radius: F32,
+    pub row_count: u64,
+}
+
+impl PackedVectorColumnStatistics {
+    /// `stats` packed, or `None` when the centroid is not exact in FP16.
+    pub fn pack(stats: &VectorColumnStatistics) -> Option<Self> {
+        let mut centroid = Vec::with_capacity(stats.centroid.len() * 2);
+        for value in &stats.centroid {
+            let fp16 = f16::from_f32(value.0);
+            if fp16.to_f32().to_bits() != value.0.to_bits() {
+                return None;
+            }
+            centroid.extend_from_slice(&fp16.to_le_bytes());
+        }
+        Some(Self {
+            centroid,
+            radius: stats.radius,
+            row_count: stats.row_count,
+        })
+    }
+
+    pub fn unpack(&self) -> VectorColumnStatistics {
+        VectorColumnStatistics {
+            centroid: self
+                .centroid
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| F32::from(f16::from_le_bytes(*bytes).to_f32()))
+                .collect(),
+            radius: self.radius,
+            row_count: self.row_count,
+        }
+    }
+}
+
+/// `centroid` rounded to FP16, clamped to the finite range; `None` if a value is not
+/// finite. Any centroid works, as the radius is computed around it.
+pub fn fp16_centroid(centroid: &[f32]) -> Option<Vec<f32>> {
+    let max = f16::MAX.to_f32();
+    centroid
+        .iter()
+        .map(|value| {
+            value
+                .is_finite()
+                .then(|| f16::from_f32(value.clamp(-max, max)).to_f32())
+        })
+        .collect()
+}
+
+/// `stats` split into packed and other ones, for `packed_vector_stats` and `vector_stats`.
+pub fn pack_vector_statistics(
+    stats: Option<StatisticsOfVectorColumns>,
+) -> (
+    Option<PackedStatisticsOfVectorColumns>,
+    Option<StatisticsOfVectorColumns>,
+) {
+    let mut packed = PackedStatisticsOfVectorColumns::new();
+    let mut others = StatisticsOfVectorColumns::new();
+    for (key, stats) in stats.into_iter().flatten() {
+        match PackedVectorColumnStatistics::pack(&stats) {
+            Some(stats) => {
+                packed.insert(key, stats);
+            }
+            None => {
+                others.insert(key, stats);
+            }
+        }
+    }
+    (
+        (!packed.is_empty()).then_some(packed),
+        (!others.is_empty()).then_some(others),
+    )
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]

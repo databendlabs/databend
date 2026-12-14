@@ -31,6 +31,7 @@ DOC_LINKS = load_script("ci-check-doc-links.py", "ci_check_doc_links")
 OPT_RULES = load_script(
     "ci-check-optimizer-rule-patterns.py", "ci_check_optimizer_rule_patterns"
 )
+RUNTIME_USAGE = load_script("ci-check-runtime-usage.py", "ci_check_runtime_usage")
 
 
 class TestModuleLayoutTests(unittest.TestCase):
@@ -188,6 +189,62 @@ if filter.depends_on_other_rows() {
     def test_early_return_ok_passes(self):
         src = "if filter.depends_on_other_rows() { return Ok(()); }\n"
         self.assertEqual(OPT_RULES.find_self_transforms(src), [])
+
+
+class RuntimeUsageTests(unittest.TestCase):
+    def test_detects_spawn_blocking_outside_tests(self):
+        src = """
+fn work() {
+    // spawn_blocking(|| {}) ignored in comment
+    databend_common_base::runtime::spawn_blocking(|| 1);
+    let _ = try_spawn_blocking(|| 2);
+}
+
+#[cfg(test)]
+mod tests {
+    fn t() {
+        spawn_blocking(|| 3);
+    }
+}
+"""
+        self.assertEqual(RUNTIME_USAGE.find_spawn_blocking_calls(src), [4, 5])
+
+    def test_detects_cpu_decode_directly_inside_io_spawn(self):
+        src = """
+async fn bad() {
+    GlobalIORuntime::instance().spawn(async move {
+        reader.deserialize_files(1, &files, chunks, &fmt)
+    }).await;
+}
+
+async fn bad_bound() {
+    let runtime = GlobalIORuntime::instance();
+    runtime.spawn(async move {
+        let blocks = segment.block_metas()?;
+        let _ = block_reader.read_by_meta(&settings, &meta, &fmt).await?;
+        Ok(())
+    }).await;
+}
+"""
+        hits = RUNTIME_USAGE.find_cpu_work_in_io_spawns(src)
+        self.assertEqual(len(hits), 3)
+        self.assertTrue(any("deserialize_files" in call for _, call in hits))
+        self.assertTrue(any("block_metas" in call for _, call in hits))
+        self.assertTrue(any("read_by_meta" in call for _, call in hits))
+
+    def test_allows_pure_io_inside_io_spawn_and_cpu_outside(self):
+        src = """
+async fn good() {
+    let runtime = GlobalIORuntime::instance();
+    let raw = runtime.spawn(async move {
+        reader.read_files_by_merge_io(&settings, &files, &None).await
+    }).await??;
+    let _ = segment.block_metas()?;
+    let _block = reader.deserialize_files(1, &files, raw.columns_chunks()?, &fmt)?;
+    Ok(())
+}
+"""
+        self.assertEqual(RUNTIME_USAGE.find_cpu_work_in_io_spawns(src), [])
 
 
 if __name__ == "__main__":

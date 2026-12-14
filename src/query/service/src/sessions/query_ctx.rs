@@ -101,6 +101,7 @@ use databend_common_expression::TableDataType;
 #[cfg(feature = "storage-stage")]
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
 use databend_common_io::prelude::InputFormatSettings;
 use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_license::license::Feature;
@@ -118,7 +119,9 @@ use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::DropTableByIdReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
+use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::LockGuard;
@@ -131,6 +134,7 @@ use databend_common_storage::FileStatus;
 use databend_common_storage::StageFileInfo;
 use databend_common_storage::StageFilesInfo;
 use databend_common_storage::StorageMetrics;
+use databend_common_storages_basic::RecursiveCteMemoryTable;
 use databend_common_storages_basic::ResultScan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_iceberg::IcebergTable;
@@ -146,15 +150,12 @@ use databend_query_storage_stage_support::ArrowIpcMode;
 use databend_query_storage_stage_support::StageTable;
 #[cfg(feature = "storage-stage")]
 use databend_query_storage_stage_support::infer_arrow_schema_from_file;
-use databend_storages_common_blocks::memory::IN_MEMORY_R_CTE_DATA;
-use databend_storages_common_blocks::memory::InMemoryDataKey;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::drop_table_by_id;
 use databend_storages_common_table_meta::meta::SnapshotTimestampValidationContext;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::table::OPT_KEY_RECURSIVE_CTE;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
 use log::debug;
 use log::info;
@@ -265,7 +266,6 @@ impl QueryContext {
                 .cloned()
                 .unwrap_or_default();
             let table_id = table.get_table_info().ident.table_id;
-            let is_recursive_cte = table.options().contains_key(OPT_KEY_RECURSIVE_CTE);
             let drop_table_req = DropTableByIdReq {
                 if_exists: true,
                 tenant: tenant.clone(),
@@ -289,18 +289,6 @@ impl QueryContext {
                 let mut txn_mgr = txn_mgr_ref.lock();
                 txn_mgr.clear_temp_table_by_id(table_id);
             }
-
-            if is_recursive_cte {
-                let key = InMemoryDataKey {
-                    temp_prefix: if temp_prefix.is_empty() {
-                        None
-                    } else {
-                        Some(temp_prefix.clone())
-                    },
-                    table_id,
-                };
-                IN_MEMORY_R_CTE_DATA.write().remove(&key);
-            }
         }
         Ok(())
     }
@@ -313,6 +301,53 @@ impl QueryContext {
         ids.entry(logical_recursive_cte_id)
             .or_insert_with(GlobalUniq::unique)
             .clone()
+    }
+
+    /// Returns the working table of a recursive CTE scan, creating an empty one on first use.
+    ///
+    /// The table lives only in this query, so it is reachable by its internal name only
+    /// from this query's contexts.
+    pub fn get_or_create_recursive_cte_table(
+        &self,
+        table_name: &str,
+        schema: TableSchemaRef,
+    ) -> Result<Arc<dyn Table>> {
+        let mut tables = self.shared.recursive_cte_tables.write();
+        if let Some(table) = tables.get(table_name) {
+            return Ok(table.clone());
+        }
+
+        let table_info = TableInfo {
+            ident: TableIdent::new(tables.len() as u64, 0),
+            desc: format!("'{table_name}'"),
+            name: table_name.to_string(),
+            meta: TableMeta {
+                schema,
+                engine: "MEMORY".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let table: Arc<dyn Table> = RecursiveCteMemoryTable::try_create(table_info)?.into();
+        tables.insert(table_name.to_string(), table.clone());
+        Ok(table)
+    }
+
+    pub fn get_recursive_cte_table(&self, table_name: &str) -> Result<Arc<dyn Table>> {
+        self.shared
+            .recursive_cte_tables
+            .read()
+            .get(table_name)
+            .cloned()
+            .ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "recursive CTE working table {table_name} does not exist"
+                ))
+            })
+    }
+
+    pub fn clear_recursive_cte_tables(&self) {
+        self.shared.recursive_cte_tables.write().clear();
     }
 
     fn check_data_sharing_license(&self, table_info: &TableInfo) -> Result<()> {
@@ -560,6 +595,26 @@ impl QueryContext {
         self.shared.set_executor(weak_ptr)
     }
 
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        self.shared.finish_round_executor(cause)
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        self.shared.clear_pending_round_error()
+    }
+
+    pub fn get_exchange_query_id(&self) -> String {
+        self.shared.get_exchange_query_id()
+    }
+
+    pub fn next_exchange_generation(&self) {
+        self.shared.next_exchange_generation()
+    }
+
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        self.shared.reset_remote_nodes_memory_usage()
+    }
+
     pub(crate) fn kill<C>(&self, cause: ErrorCode<C>) {
         self.shared.kill(cause)
     }
@@ -752,7 +807,7 @@ impl QueryContext {
         format!(
             "_query_spill/{}/{}_{}",
             tenant.tenant_name(),
-            self.get_id(),
+            self.get_exchange_query_id(),
             node_index
         )
     }
@@ -1217,18 +1272,15 @@ mod tests {
         let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
         assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
-        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
         assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
         assert_eq!(sem_a.io.available_permits(), 2);
-        assert_eq!(sem_a.decode.available_permits(), 3);
         assert_eq!(sem_a.in_flight.available_permits(), 5);
 
-        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
-        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
-        assert!(sem_b.decode.try_acquire().is_err());
-        drop((p1, p2, p3));
+        // Two independent RowFetch operators in one query must obey one aggregate io/in-flight cap.
+        let p1 = sem_a.io.clone().try_acquire_owned().unwrap();
+        let p2 = sem_b.io.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.io.try_acquire().is_err());
+        drop((p1, p2));
 
         Ok(())
     }
