@@ -21,6 +21,7 @@ use databend_common_metrics::storage::metrics_inc_block_inverted_index_search_mi
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
+use databend_storages_common_io::ReadSettings;
 use opendal::Operator;
 use tantivy::Searcher;
 use tantivy::collector::DocSetCollector;
@@ -38,6 +39,7 @@ pub type InvertedIndexFilterResult = Option<(Vec<u32>, Option<Vec<F32>>)>;
 #[derive(Clone)]
 pub struct InvertedIndexReader {
     storage: DiskCachedStorage,
+    read_settings: ReadSettings,
     policy: CachePolicy,
     has_score: bool,
     top_k: Option<usize>,
@@ -53,11 +55,18 @@ impl InvertedIndexReader {
     ) -> Self {
         Self {
             storage: DiskCachedStorage::new(dal),
+            read_settings: ReadSettings::default(),
             policy,
             has_score,
             top_k: None,
             warmup,
         }
+    }
+
+    /// Override the MergeIO settings used when fetching missing index pages.
+    pub fn with_read_settings(mut self, read_settings: ReadSettings) -> Self {
+        self.read_settings = read_settings;
+        self
     }
 
     /// Set a per-block score limit after checking `PushDownInfo::inverted_index_top_k`.
@@ -96,7 +105,7 @@ impl InvertedIndexReader {
     ) -> Result<InvertedIndexFilterResult> {
         let (searcher, term_infos) =
             load_bundle_searcher(&self.storage, index_path, object_size, self.policy).await?;
-        with_bundle_search_scope(self.storage.clone(), async {
+        with_bundle_search_scope(self.storage.clone(), self.read_settings, async {
             let statistics = self
                 .warmup
                 .warm_searcher(&searcher, &term_infos, self.has_score)

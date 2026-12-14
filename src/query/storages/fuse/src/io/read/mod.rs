@@ -71,7 +71,6 @@ pub use utils::build_columns_meta;
 pub use vector_index::BundleReadCache;
 pub use vector_index::VectorIndexIdentity;
 pub use vector_index::VectorIndexReader;
-pub use vector_index::full_read_settings;
 pub use vector_index::load_bundle_reads;
 pub use vector_index::load_vector_index_files;
 pub use vector_index::load_vector_index_meta;

@@ -50,7 +50,6 @@ use super::cow_pipeline::MatchedBlockMutationKind;
 use super::cow_pipeline::MatchedBlockMutationTask;
 use super::cow_pipeline::MatchedBlockUploadTask;
 use super::cow_pipeline::MatchedMutationBatch;
-use super::cow_pipeline::coalesce_cow_full_block_read_settings;
 use super::cow_pipeline::compute_matched_prefetch_width;
 use super::cow_pipeline::compute_matched_upload_width;
 use super::cow_pipeline::limit_matched_io_operator;
@@ -125,7 +124,7 @@ impl MatchedAggregatorConfig {
         let target_table_schema =
             Arc::new(table.schema_with_stream().remove_virtual_computed_fields());
         let write_settings = table.get_write_settings();
-        let read_settings = coalesce_cow_full_block_read_settings(ReadSettings::from_ctx(&ctx)?);
+        let read_settings = ReadSettings::from_ctx(&ctx)?;
         let s = ctx.get_settings();
         let (mt, mio) = (
             s.get_max_threads()? as usize,

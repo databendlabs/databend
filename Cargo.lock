@@ -4356,6 +4356,7 @@ dependencies = [
  "databend-common-statistics",
  "databend-common-storage",
  "databend-storages-common-cache",
+ "databend-storages-common-io",
  "databend-storages-common-pruner",
  "databend-storages-common-stage",
  "databend-storages-common-table-meta",
