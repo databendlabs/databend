@@ -166,13 +166,31 @@ impl RuleNormalizeAggregateOptimizer {
             new_aggregate_functions.push(aggregate_function.clone());
         }
 
+        let mut group_items = aggregate.group_items;
+        // Recreate literal keys above the aggregate with their original symbols.
+        // Keep all-constant groups intact: removing the last key would produce
+        // a global aggregate, which returns a row even on empty input.
+        if aggregate.grouping_sets.is_none()
+            && aggregate.rank_limit.is_none()
+            && group_items.len() > 1
+            && group_items
+                .iter()
+                .any(|item| !matches!(item.scalar, ScalarExpr::ConstantExpr(_)))
+        {
+            let before = group_items.len();
+            post_aggregate_scalars.extend(group_items.extract_if(.., |item| {
+                matches!(item.scalar, ScalarExpr::ConstantExpr(_))
+            }));
+            rewritten |= group_items.len() != before;
+        }
+
         if !rewritten {
             return Ok(s_expr);
         }
 
         let new_aggregate = Aggregate {
             adaptive_topk_count: None,
-            group_items: aggregate.group_items,
+            group_items,
             aggregate_functions: new_aggregate_functions,
             from_distinct: aggregate.from_distinct,
             rank_limit: aggregate.rank_limit,
