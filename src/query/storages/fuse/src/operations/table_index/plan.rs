@@ -163,6 +163,8 @@ pub async fn plan_refresh_table_index(
     let cache = FuseCaches::instance().segments.with_policy(policy);
     let check_policy = ctx.cache_policy();
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
+    let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    let thresholds = table.get_block_thresholds();
     let io_concurrency = (max_threads * 4).clamp(32, 128);
     let user_limit = limit.map(|v| v as usize);
     let expected_checks = user_limit
@@ -233,9 +235,18 @@ pub async fn plan_refresh_table_index(
                                 && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
                         })
                     }
-                    TableIndexType::Vector => meta
-                        .vector_index_meta(&spec.index.name)
-                        .filter(|m| m.index_version == spec.index.version),
+                    TableIndexType::Vector => {
+                        if !thresholds.should_build_vector_index(
+                            vector_build_threshold,
+                            meta.row_count as usize,
+                            meta.block_size as usize,
+                            meta.file_size as usize,
+                        ) {
+                            continue;
+                        }
+                        meta.vector_index_meta(&spec.index.name)
+                            .filter(|m| m.index_version == spec.index.version)
+                    }
                     _ => continue,
                 };
                 match check {

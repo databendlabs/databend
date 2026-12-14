@@ -70,7 +70,12 @@ pub struct ReclusterIndexMergeInputs {
 }
 
 impl ReclusterIndexMergeInputs {
-    pub fn try_create(table: &FuseTable, task: &ReclusterTask) -> Result<Option<Self>> {
+    /// `vector_build_threshold` is the `vector_index_build_threshold` setting.
+    pub fn try_create(
+        table: &FuseTable,
+        task: &ReclusterTask,
+        vector_build_threshold: usize,
+    ) -> Result<Option<Self>> {
         if task.parts.is_empty() || task.inverted_index_sources.len() != task.parts.len() {
             return Ok(None);
         }
@@ -93,7 +98,8 @@ impl ReclusterIndexMergeInputs {
             .map(|(&num_rows, indexes)| BlockIndexMergeSource { num_rows, indexes })
             .collect::<Vec<_>>();
         let mut indexes = Vec::new();
-        for spec in create_block_index_specs(table, table.schema_with_stream())? {
+        let schema = table.schema_with_stream();
+        for spec in create_block_index_specs(table, schema, vector_build_threshold)? {
             if let Some(index) = spec.prepare_merge(&sources)? {
                 indexes.push(index);
             }

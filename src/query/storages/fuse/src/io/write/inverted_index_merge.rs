@@ -230,10 +230,10 @@ mod tests {
         let column = StringType::from_data(vec!["alpha", "beta"]);
         let mut writer = spec.new_writer(context.clone())?;
         writer.write(&DataBlock::new_from_columns(vec![column.clone()]))?;
-        let full = writer.finish()?;
+        let full = writer.finish(0, 0)?;
         let mut writer = spec.new_writer(context.clone())?;
         writer.write(&DataBlock::new_from_columns(vec![column]))?;
-        let second = writer.finish()?;
+        let second = writer.finish(0, 0)?;
         assert_ne!(full.inverted[0].location, second.inverted[0].location);
         for output in [full.inverted, second.inverted] {
             let meta = &output[0];

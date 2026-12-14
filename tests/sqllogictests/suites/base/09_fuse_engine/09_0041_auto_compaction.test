@@ -1,5 +1,9 @@
 # run-with-settings: enable_block_stream_write=0
 
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 create or replace database i15760;
 

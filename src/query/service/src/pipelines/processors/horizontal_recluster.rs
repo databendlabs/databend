@@ -705,9 +705,15 @@ impl ReclusterMergeFactory {
             CachePolicy::READ_ONLY,
         )?;
         let defaults = block_reader.default_values().to_vec();
+        // FuseLowLevelBlockReader opens a streaming MergeRangeReader per leaf column across
+        // up to 64 input runs, so cap its merge window to 512 KiB instead of inheriting the
+        // larger whole-column MergeIO read cap.
+        const MAX_STREAMING_MERGE_RANGE_BYTES: u64 = 512 * 1024;
         let read_settings = ReadSettings {
             max_gap_size: settings.get_storage_io_min_bytes_for_seek()?,
-            max_range_size: settings.get_storage_io_max_page_bytes_for_read()?,
+            max_range_size: settings
+                .get_storage_io_max_page_bytes_for_read()?
+                .min(MAX_STREAMING_MERGE_RANGE_BYTES),
             parquet_fast_read_bytes: settings.get_parquet_fast_read_bytes()?,
         };
         let requested_rows = (settings.get_max_block_size()? as usize).clamp(1, 8192);
@@ -1508,13 +1514,13 @@ mod tests {
                 .collect(),
         };
         use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_some());
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_some());
         // Interleaved source rows, with output serialization completing in reverse order.
         use databend_common_storages_fuse::operations::MutationLogs;
         use databend_common_storages_fuse::operations::ReclusterIndexOutput;
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
         use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
-        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
+        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.unwrap();
         let mut collector = TransformReclusterIndexMerge::new(
             admission_ctx.clone(),
             fuse.clone(),
@@ -1569,7 +1575,7 @@ mod tests {
             assert_eq!(searcher.num_docs(), 2);
             assert!(block_meta.block_meta.inverted_index_size.unwrap() >= meta.size);
         }
-        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
+        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.unwrap();
         let mut cancelled = TransformReclusterIndexMerge::new(
             admission_ctx.clone(),
             fuse.clone(),
@@ -1588,10 +1594,10 @@ mod tests {
         assert!(cancelled.on_finish(true).is_err());
         let source_metas = task.inverted_index_sources.clone();
         task.inverted_index_sources[0].clear();
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_none());
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_none());
         task.inverted_index_sources = source_metas;
         task.inverted_index_sources[0][0].index_version = "old-definition".into();
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_none());
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_none());
 
         let query = "select k,content from default.index_merge where match(content,'alpha OR beta') order by k,content";
         let before = execute_query(fixture.new_query_ctx().await?, query)

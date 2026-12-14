@@ -203,6 +203,10 @@ impl OptimizeGroupTask {
                 continue;
             }
 
+            optimizer
+                .memo
+                .propagate_required_columns(self.group_index, m_expr)?;
+
             let rel_expr = RelExpr::with_m_expr(m_expr, &optimizer.memo);
             let children_required_props = if optimizer.enforce_distribution() {
                 rel_expr.compute_required_prop_children(self.ctx.clone(), &self.required_prop)?

@@ -268,16 +268,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
                 ("storage_io_min_bytes_for_seek", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(48),
-                    desc: "Sets the minimum byte size of data that must be read from storage in a single I/O operation \
-                when seeking a new location in the data file.",
+                    value: UserSettingValue::UInt64(256 * 1024),
+                    desc: "Sets the maximum byte gap between two storage ranges that can be coalesced into a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512 * 1024),
-                    desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
+                    value: UserSettingValue::UInt64(8 * 1024 * 1024),
+                    desc: "Sets the maximum byte size of coalesced column ranges that can be read from storage in a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -1728,6 +1727,13 @@ impl DefaultSettings {
                 ("vector_search_ef", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

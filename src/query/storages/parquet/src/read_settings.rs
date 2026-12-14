@@ -26,8 +26,8 @@ pub struct ReadSettings {
 impl Default for ReadSettings {
     fn default() -> Self {
         Self {
-            max_gap_size: 48,
-            max_range_size: 512 * 1024,
+            max_gap_size: 256 * 1024,
+            max_range_size: 8 * 1024 * 1024,
             parquet_fast_read_bytes: u64::MAX,
             enable_cache: false,
         }

@@ -342,6 +342,34 @@ join (select a, _row_id as rid, s, p from t_staged where a % 2 = 0 and s <> 'x6'
 ----
 14700 14700
 
+# Sparse runtime-filter TwoStage scan with long PLAIN-encoded remain strings (coalesced kept_pre + maybe_gc).
+statement ok
+create or replace table t_rf_long_str (k bigint not null, payload string not null) row_per_block = 30000;
+
+statement ok
+insert into t_rf_long_str
+select number, concat(repeat('p', 40), '_', number::string)
+from numbers(30000);
+
+statement ok
+create or replace table t_rf_sparse_keys (k bigint not null);
+
+statement ok
+insert into t_rf_sparse_keys select number * 100 from numbers(300);
+
+statement ok
+set max_block_size = 4096;
+
+statement ok
+set prewhere_selectivity_threshold = 30;
+
+query IITT
+select count(*), sum(t.k), min(t.payload), max(t.payload)
+from t_rf_long_str t
+join t_rf_sparse_keys k on t.k = k.k;
+----
+300 4485000 pppppppppppppppppppppppppppppppppppppppp_0 pppppppppppppppppppppppppppppppppppppppp_9900
+
 statement ok
 unset prewhere_selectivity_threshold;
 

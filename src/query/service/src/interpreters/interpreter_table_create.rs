@@ -117,6 +117,7 @@ use crate::interpreters::common::table_option_validation::is_valid_recluster_dep
 use crate::interpreters::common::table_option_validation::is_valid_row_per_block;
 use crate::interpreters::common::table_option_validation::is_valid_s3_storage_class;
 use crate::interpreters::common::table_option_validation::is_valid_string_dictionary_page_size;
+use crate::interpreters::common::table_option_validation::is_valid_vector_block_size;
 use crate::interpreters::common::table_option_validation::is_valid_virtual_column_layout_options;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
@@ -1121,6 +1122,7 @@ impl CreateTableInterpreter {
         is_valid_block_per_segment(&table_meta.options)?;
         is_valid_row_per_block(&table_meta.options)?;
         is_valid_recluster_depth(&table_meta.options)?;
+        is_valid_vector_block_size(&table_meta.options)?;
         // check bloom_index_columns.
         is_valid_bloom_index_columns(&table_meta.options, table_meta.schema.clone())?;
         is_valid_bloom_index_type(&table_meta.options)?;

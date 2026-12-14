@@ -73,17 +73,19 @@ pub fn read_string_lengths_chunk(
     let Some(codec) = Codec::of(compression) else {
         return Ok(None);
     };
-    let data = flatten(&chunk);
-    let Some(pages) = page_header::pages(std::slice::from_ref(&data)) else {
+    let parts = page_header::chunk_parts(&chunk);
+    let Some(pages) = page_header::pages(&parts) else {
         return Ok(None);
     };
     let mut lengths = Lengths::new(num_rows, nullable);
     for page in &pages {
         let header = &page.header;
-        if data.get(page.data.clone()).is_none() {
+        if page.data.start > page.data.end || page.data.end > chunk.len() {
             return Ok(None);
         }
-        let payload = data.slice(page.data.clone());
+        // Slice one page at a time so multi-chunk buffers (from split remote reads or local FS
+        // reads) never flatten the entire column chunk at once.
+        let payload = chunk.slice(page.data.clone()).to_bytes();
         let read = match header.page_type {
             // Index pages carry no values.
             page_header::INDEX_PAGE => true,
@@ -98,14 +100,6 @@ pub fn read_string_lengths_chunk(
         }
     }
     Ok(Some(lengths.finish(num_rows, nullable)?))
-}
-
-/// The chunk as one piece of bytes, which the pages are told apart in.
-fn flatten(chunk: &Buffer) -> Bytes {
-    match page_header::chunk_parts(chunk).as_slice() {
-        [data] => data.clone(),
-        parts => Bytes::from(parts.concat()),
-    }
 }
 
 /// The codecs a payload is decompressed from here.
@@ -911,6 +905,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_read_string_lengths_multi_chunk_buffer() {
+        let values: Vec<_> = (0..3000)
+            .map(|i| (i % 11 != 0).then(|| format!("row-{i}-{}", "payload/".repeat(i % 40))))
+            .collect();
+        for compression in [
+            Compression::UNCOMPRESSED,
+            Compression::LZ4_RAW,
+            Compression::ZSTD(Default::default()),
+        ] {
+            let contiguous = column_chunk(
+                &values,
+                true,
+                WriterVersion::PARQUET_2_0,
+                compression,
+                false,
+                1 << 20,
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            );
+            let raw = contiguous.to_bytes();
+            // Split into small uneven pieces so both page headers and payloads cross chunk bounds.
+            let pieces: Vec<Bytes> = (0..raw.len())
+                .step_by(997)
+                .map(|start| raw.slice(start..(start + 997).min(raw.len())))
+                .collect();
+            assert!(pieces.len() > 2);
+            let split = Buffer::from(pieces);
+
+            let expected = read_string_lengths_chunk(contiguous, compression, values.len(), true)
+                .unwrap()
+                .unwrap()
+                .column(0..values.len())
+                .unwrap();
+            let actual = read_string_lengths_chunk(split, compression, values.len(), true)
+                .unwrap()
+                .unwrap()
+                .column(0..values.len())
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
