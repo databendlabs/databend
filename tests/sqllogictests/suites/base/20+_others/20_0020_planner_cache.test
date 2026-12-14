@@ -1349,6 +1349,56 @@ SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
 statement ok
 DROP DATABASE db20_20_ns;
 
+# A view read more than once, directly or through other views, or only by an unused CTE.
+statement ok
+CREATE VIEW db20_20.pc_d1 AS SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM db20_20.pc_ns;
+
+statement ok
+CREATE VIEW db20_20.pc_d2 AS SELECT n FROM db20_20.pc_d1 UNION ALL SELECT n FROM db20_20.pc_d1;
+
+query II
+SELECT count(*), sum(n) FROM db20_20.pc_d2
+----
+4 4
+
+query II
+SELECT count(*), sum(n) FROM db20_20.pc_d2
+----
+4 4
+
+query I
+WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
+----
+1
+
+query I
+WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
+----
+1
+
+statement ok
+INSERT INTO db20_20.pc_ns VALUES (2);
+
+query II
+SELECT count(*), sum(n) FROM db20_20.pc_d2
+----
+8 12
+
+query II
+SELECT count(*), sum(n) FROM db20_20.pc_d2
+----
+8 12
+
+query I
+WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
+----
+2
+
+query I
+WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
+----
+2
+
 statement ok
 SET enable_planner_cache = 0;
 

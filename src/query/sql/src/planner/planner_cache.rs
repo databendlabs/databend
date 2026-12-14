@@ -140,6 +140,7 @@ impl Planner {
             cte_names: HashSet::new(),
             skipped_cte_names: HashSet::new(),
             views: vec![],
+            visited_views: HashSet::new(),
             cache_miss: false,
             has_security_policy: false,
             mv_sources: vec![],
@@ -491,6 +492,8 @@ struct TableRefVisitor {
     skipped_cte_names: HashSet<String>,
     // The ids of the views being visited, the outermost first.
     views: Vec<u64>,
+    // The ids of the views whose definitions were visited.
+    visited_views: HashSet<u64>,
     cache_miss: bool,
     has_security_policy: bool,
 }
@@ -680,6 +683,15 @@ impl TableRefVisitor {
     #[recursive::recursive]
     fn visit_view(&mut self, view: &dyn Table) {
         let view_id = view.get_id();
+        if self.views.contains(&view_id) {
+            self.cache_miss = true;
+            return;
+        }
+        // A definition resolves the same wherever it is read: visit it once, else views that
+        // read a view twice would be visited exponentially often.
+        if !self.visited_views.insert(view_id) {
+            return;
+        }
         let stmt = view
             .options()
             .get(QUERY)
@@ -692,10 +704,6 @@ impl TableRefVisitor {
             self.cache_miss = true;
             return;
         };
-        if self.views.contains(&view_id) {
-            self.cache_miss = true;
-            return;
-        }
         let outer_scope = std::mem::replace(
             &mut self.scope,
             DefinitionScope::from_stored_options(view.options()),
