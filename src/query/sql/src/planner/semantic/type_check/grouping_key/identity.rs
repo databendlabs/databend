@@ -32,8 +32,10 @@
 //! - Keys are registered as GROUP BY binds them, so `a + 2` and
 //!   `a + (1 + 1)` are two parts of one key.
 //! - Lowering merges literal paths into one node, so `j['x']['y']` and
-//!   `j:x:y` are one node and hold no node `j['x']`. Such an access reads the
-//!   longest key that is a prefix of its paths and takes the rest from it.
+//!   `j:x:y` are one node and hold no node `j['x']`. An access over an alias
+//!   of an access is merged too: `k['y']` with `SELECT j['x'] AS k` is
+//!   `j['x']['y']`. Such an access reads the longest key that is a prefix of
+//!   its paths and takes the rest from it.
 //! - A SELECT alias expands to the expression of its item, whose names
 //!   resolve as in the SELECT list, as in Snowflake: `k + 1` is the key
 //!   `a + 1` with `SELECT a AS k`, however either is written. An alias of the
@@ -108,12 +110,43 @@ pub(super) type PartId = u32;
 
 type PartChildren = SmallVec<[PartId; 4]>;
 
+/// An access as the part of its base and its paths, merged as lowering
+/// merges written paths; no paths for any other node. The access need not be
+/// a part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AccessPath {
+    base: PartId,
+    paths: Vec<String>,
+}
+
+impl AccessPath {
+    fn node(base: PartId) -> Self {
+        Self {
+            base,
+            paths: vec![],
+        }
+    }
+}
+
+/// By position of the SELECT item.
+#[derive(Default)]
+pub(super) struct ItemMemo {
+    /// Looked up, see `item_access_path`.
+    paths: HashMap<usize, Option<AccessPath>>,
+    /// Inserted, see `insert_item_parts`.
+    parts: HashMap<usize, PartId>,
+    /// See `item_subqueries_out_of_domain`.
+    subqueries: HashMap<usize, Option<bool>>,
+}
+
 /// Several parts may be one key, e.g. `1 + 1` and `2`.
 #[derive(Clone, Debug, Default)]
 pub struct GroupingKeyIdentities {
     parts: HashMap<(NodeTag, PartChildren), PartId>,
     /// By part.
     column_free: Vec<bool>,
+    /// The parts that are accesses.
+    accesses: HashMap<PartId, AccessPath>,
     /// Part to position in the group items.
     keys: HashMap<PartId, usize>,
     /// SELECT item named by GROUP BY to position in the group items.
@@ -126,6 +159,7 @@ impl GroupingKeyIdentities {
     }
 
     fn insert(&mut self, node: (NodeTag, PartChildren)) -> PartId {
+        let node = self.merge_access(node);
         if let Some(part) = self.get(&node) {
             return part;
         }
@@ -133,8 +167,36 @@ impl GroupingKeyIdentities {
         let column_free = !matches!(node.0, NodeTag::Column(_))
             && node.1.iter().all(|child| self.column_free[*child as usize]);
         self.column_free.push(column_free);
+        if let (NodeTag::MapAccess(paths), [base]) = (&node.0, node.1.as_slice()) {
+            self.accesses.insert(part, AccessPath {
+                base: *base,
+                paths: paths.clone(),
+            });
+        }
         self.parts.insert(node, part);
         part
+    }
+
+    /// An access over an access, which an alias may be, is one access.
+    fn merge_access(&self, node: (NodeTag, PartChildren)) -> (NodeTag, PartChildren) {
+        if let (NodeTag::MapAccess(paths), [child]) = (&node.0, node.1.as_slice())
+            && let Some(inner) = self.accesses.get(child)
+        {
+            let paths = inner.paths.iter().chain(paths).cloned().collect();
+            return (NodeTag::MapAccess(paths), smallvec![inner.base]);
+        }
+        node
+    }
+
+    fn access_part(&self, base: PartId, paths: &[String]) -> Option<PartId> {
+        self.get(&(NodeTag::MapAccess(paths.to_vec()), smallvec![base]))
+    }
+
+    fn path_part(&self, path: &AccessPath) -> Option<PartId> {
+        match path.paths.is_empty() {
+            true => Some(path.base),
+            false => self.access_part(path.base, &path.paths),
+        }
     }
 
     fn insert_key(&mut self, part: PartId, key: usize) {
@@ -151,11 +213,6 @@ impl GroupingKeyIdentities {
 
     fn item_key(&self, position: usize) -> Option<usize> {
         self.item_keys.get(&position).copied()
-    }
-
-    fn insert_column_key(&mut self, column: Symbol, key: usize) {
-        let part = self.insert((NodeTag::Column(column), smallvec![]));
-        self.insert_key(part, key);
     }
 
     pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
@@ -492,20 +549,9 @@ where A: TypeCheckAdapter
         alias: &AliasReference,
         identities: &mut GroupingKeyIdentities,
     ) -> Result<PartId> {
-        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
-            return Err(ErrorCode::Internal("SELECT items are not available"));
-        };
         let mut result = None;
         for &position in &alias.positions {
-            let part = match &items.item(position).source {
-                SelectItemSource::Expr { root, .. } => self
-                    .with_select_item_names(position, |this| {
-                        this.insert_grouping_key_parts(items.arena(), *root, identities)
-                    })?,
-                SelectItemSource::Star { column, .. } => {
-                    identities.insert((NodeTag::Column(*column), smallvec![]))
-                }
-            };
+            let part = self.insert_item_parts(position, identities)?;
             match result {
                 Some(first) if first != part => {
                     return Err(ErrorCode::SemanticError(format!(
@@ -520,6 +566,31 @@ where A: TypeCheckAdapter
         result.ok_or_else(|| {
             ErrorCode::Internal(format!("alias {} names no SELECT item", alias.name))
         })
+    }
+
+    /// Memoized, as an item may be named many times, e.g. in `k + k`.
+    fn insert_item_parts(
+        &mut self,
+        position: usize,
+        identities: &mut GroupingKeyIdentities,
+    ) -> Result<PartId> {
+        if let Some(part) = self.grouping_key_memo.items.parts.get(&position) {
+            return Ok(*part);
+        }
+        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
+            return Err(ErrorCode::Internal("SELECT items are not available"));
+        };
+        let part = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self
+                .with_select_item_names(position, |this| {
+                    this.insert_grouping_key_parts(items.arena(), *root, identities)
+                })?,
+            SelectItemSource::Star { column, .. } => {
+                identities.insert((NodeTag::Column(*column), smallvec![]))
+            }
+        };
+        self.grouping_key_memo.items.parts.insert(position, part);
+        Ok(part)
     }
 
     pub(crate) fn add_grouping_sets_key(
@@ -544,22 +615,13 @@ where A: TypeCheckAdapter
         key: usize,
         identities: &mut GroupingKeyIdentities,
     ) -> Result<()> {
-        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
-            return Err(ErrorCode::Internal("SELECT items are not available"));
-        };
         identities.insert_item_key(position, key);
-        match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
-                if this.subqueries_out_of_domain(items.arena(), *root) == Some(true) {
-                    return Ok(());
-                }
-                this.add_grouping_sets_key(items.arena(), *root, key, identities)
-            }),
-            SelectItemSource::Star { column, .. } => {
-                identities.insert_column_key(*column, key);
-                Ok(())
-            }
+        if self.item_subqueries_out_of_domain(position) == Some(true) {
+            return Ok(());
         }
+        let part = self.insert_item_parts(position, identities)?;
+        identities.insert_key(part, key);
+        Ok(())
     }
 
     /// `Some(true)` if the nodes out of the domain, also in the items of
@@ -571,14 +633,9 @@ where A: TypeCheckAdapter
         id: CoreExprId,
     ) -> Option<bool> {
         if let Some(alias) = self.alias_reference(arena, id) {
-            let items = self.select_items.as_ref()?.exprs();
             let mut found = false;
             for &position in &alias.positions {
-                if let SelectItemSource::Expr { root, .. } = &items.item(position).source {
-                    found |= self.with_select_item_names(position, |this| {
-                        this.subqueries_out_of_domain(items.arena(), *root)
-                    })?;
-                }
+                found |= self.item_subqueries_out_of_domain(position)?;
             }
             return Some(found);
         }
@@ -592,6 +649,25 @@ where A: TypeCheckAdapter
             }
             None => matches!(arena.get(id), CoreExpr::Subquery { .. }).then_some(true),
         }
+    }
+
+    /// Memoized, as `insert_item_parts`.
+    fn item_subqueries_out_of_domain(&mut self, position: usize) -> Option<bool> {
+        if let Some(found) = self.grouping_key_memo.items.subqueries.get(&position) {
+            return *found;
+        }
+        let items = self.select_items.as_ref()?.exprs();
+        let found = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                this.subqueries_out_of_domain(items.arena(), *root)
+            }),
+            SelectItemSource::Star { .. } => Some(false),
+        };
+        self.grouping_key_memo
+            .items
+            .subqueries
+            .insert(position, found);
+        found
     }
 
     /// Only aliases at scope 0 expand. Only a node of the arena being bound may
@@ -613,7 +689,12 @@ where A: TypeCheckAdapter
             _ => None,
         };
         let part = match alias {
-            Some(alias) => self.alias_item_part(&alias, identities),
+            Some(alias) => self
+                .alias_access_path(&alias, identities)
+                .and_then(|path| identities.path_part(&path)),
+            None if matches!(arena.get(id), CoreExpr::MapAccess { .. }) => self
+                .access_path(arena, id, identities, scope, memo)
+                .and_then(|path| identities.path_part(&path)),
             None => self.identity_node(arena, id).and_then(|(tag, children)| {
                 let children = children
                     .into_iter()
@@ -628,37 +709,82 @@ where A: TypeCheckAdapter
         part
     }
 
-    fn alias_item_part(
+    /// The base of an access need be a part, but not the access, as lowering
+    /// holds no node for a prefix of written paths.
+    #[recursive::recursive]
+    fn access_path(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        identities: &GroupingKeyIdentities,
+        scope: usize,
+        memo: bool,
+    ) -> Option<AccessPath> {
+        if scope == 0
+            && let Some(alias) = self.alias_reference(arena, id)
+        {
+            return self.alias_access_path(&alias, identities);
+        }
+        match arena.get(id) {
+            CoreExpr::MapAccess { expr, paths, .. } => {
+                let mut path = self.access_path(arena, *expr, identities, scope, memo)?;
+                path.paths.extend(map_access_paths(paths));
+                Some(path)
+            }
+            _ => self
+                .grouping_key_part(arena, id, identities, scope, memo)
+                .map(AccessPath::node),
+        }
+    }
+
+    fn alias_access_path(
         &mut self,
         alias: &AliasReference,
         identities: &GroupingKeyIdentities,
-    ) -> Option<PartId> {
-        let mut result = None;
+    ) -> Option<AccessPath> {
+        let mut result: Option<AccessPath> = None;
         for &position in &alias.positions {
-            let part = self.select_item_part(position, identities)?;
-            if result.is_some_and(|first| first != part) {
+            let path = self.item_access_path(position, identities)?;
+            if result.as_ref().is_some_and(|first| *first != path) {
                 return None;
             }
-            result = Some(part);
+            result = Some(path);
         }
         result
     }
 
-    /// Not memoized: the item is not in the arena being bound.
+    /// Memoized by position, as the item is not in the arena being bound.
+    fn item_access_path(
+        &mut self,
+        position: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Option<AccessPath> {
+        if let Some(path) = self.grouping_key_memo.items.paths.get(&position) {
+            return path.clone();
+        }
+        let items = self.select_items.as_ref()?.exprs();
+        let path = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
+                this.access_path(items.arena(), *root, identities, 0, false)
+            }),
+            SelectItemSource::Star { column, .. } => identities
+                .get(&(NodeTag::Column(*column), smallvec![]))
+                .map(AccessPath::node),
+        };
+        self.grouping_key_memo
+            .items
+            .paths
+            .insert(position, path.clone());
+        path
+    }
+
     fn select_item_part(
         &mut self,
         position: usize,
         identities: &GroupingKeyIdentities,
     ) -> Option<PartId> {
-        let items = self.select_items.as_ref()?.exprs();
-        match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
-                this.grouping_key_part(items.arena(), *root, identities, 0, false)
-            }),
-            SelectItemSource::Star { column, .. } => {
-                identities.get(&(NodeTag::Column(*column), smallvec![]))
-            }
-        }
+        let path = self.item_access_path(position, identities)?;
+        identities.path_part(&path)
     }
 
     /// Only grouping sets have keys for `grouping()`; an argument that is no
@@ -755,7 +881,9 @@ where A: TypeCheckAdapter
 
     /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
     /// longest key wins, as the outermost node does. Over the key `j`, the
-    /// base itself matches, so this is not reached.
+    /// base itself matches, so this is not reached. Only the keys that end in
+    /// the paths of this node are tried: binding `expr`, which may be an alias
+    /// of an access, reads the others.
     fn grouping_sets_path_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -766,19 +894,18 @@ where A: TypeCheckAdapter
         let CoreExpr::MapAccess {
             span,
             expr_span,
-            expr,
             paths,
+            ..
         } = arena.get(id)
         else {
             return Ok(None);
         };
-        let Some(base) = self.grouping_key_part(arena, *expr, identities, scope, true) else {
+        let Some(path) = self.access_path(arena, id, identities, scope, true) else {
             return Ok(None);
         };
-        let tags = map_access_paths(paths);
-        let key = (1..tags.len()).rev().find_map(|len| {
-            let part =
-                identities.get(&(NodeTag::MapAccess(tags[..len].to_vec()), smallvec![base]))?;
+        let inner = path.paths.len() - paths.len();
+        let key = (inner + 1..path.paths.len()).rev().find_map(|len| {
+            let part = identities.access_part(path.base, &path.paths[..len])?;
             let key = identities
                 .key(part)
                 .filter(|_| scope == 0 || !identities.column_free[part as usize])?;
@@ -798,7 +925,7 @@ where A: TypeCheckAdapter
             span: *expr_span,
             column,
         };
-        let rest = paths.iter().skip(len).cloned().collect();
+        let rest = paths.iter().skip(len - inner).cloned().collect();
         let scalar =
             self.resolve_map_access_from_scalar(*span, *expr_span, output.into(), data_type, rest)?;
         Ok(Some(self.bind_derived_pair(scalar)))

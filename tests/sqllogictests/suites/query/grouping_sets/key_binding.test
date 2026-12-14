@@ -253,6 +253,12 @@ SELECT a AS k, k AS m, m + 1 FROM t GROUP BY GROUPING SETS ((a), (a + 1))
 NULL NULL 2
 NULL NULL 3
 
+# An item is expanded once however often aliases name it, here 2^30 times.
+query II
+SELECT count(*), sum(g) FROM (SELECT 0 AS k0, k0 + k0 AS k1, k1 + k1 AS k2, k2 + k2 AS k3, k3 + k3 AS k4, k4 + k4 AS k5, k5 + k5 AS k6, k6 + k6 AS k7, k7 + k7 AS k8, k8 + k8 AS k9, k9 + k9 AS k10, k10 + k10 AS k11, k11 + k11 AS k12, k12 + k12 AS k13, k13 + k13 AS k14, k14 + k14 AS k15, k15 + k15 AS k16, k16 + k16 AS k17, k17 + k17 AS k18, k18 + k18 AS k19, k19 + k19 AS k20, k20 + k20 AS k21, k21 + k21 AS k22, k22 + k22 AS k23, k23 + k23 AS k24, k24 + k24 AS k25, k25 + k25 AS k26, k26 + k26 AS k27, k27 + k27 AS k28, k28 + k28 AS k29, k29 + k29 AS k30, grouping(k30) AS g FROM t GROUP BY ROLLUP(k30))
+----
+2 1
+
 query II rowsort
 SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING k + 1 = 2
 ----
@@ -737,6 +743,45 @@ SELECT j['x']['y'], count(*) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y
 8 1
 NULL 1
 NULL 1
+
+# An access over an alias of an access is one access: `k['y']` is the key
+# `j['x']['y']`, in every clause and in grouping().
+query TTTII rowsort
+SELECT j['x'] AS k, k['y'], j['x']['y'], grouping(j['x']), grouping(j['x']['y']) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+NULL 7 7 1 0
+NULL 8 8 1 0
+{"y":7} NULL NULL 0 1
+{"y":8} NULL NULL 0 1
+
+query TI rowsort
+SELECT j['x'] AS k, grouping(k['y']) FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y']))
+----
+NULL 0
+NULL 0
+{"y":7} 1
+{"y":8} 1
+
+query TT
+SELECT j['x'] AS k, k['y'] FROM p GROUP BY GROUPING SETS ((j['x']), (j['x']['y'])) HAVING k['y'] = 7 ORDER BY k['y']
+----
+NULL 7
+
+query TT rowsort
+SELECT j['x'] AS k, k:y AS m FROM p GROUP BY GROUPING SETS ((m), (k))
+----
+NULL 7
+NULL 8
+{"y":7} NULL
+{"y":8} NULL
+
+# Over a shorter key, the alias reads it and the access the rest.
+query TT rowsort
+SELECT j['x'] AS k, k['y'] FROM p GROUP BY ROLLUP(j['x'])
+----
+NULL NULL
+{"y":7} 7
+{"y":8} 8
 
 # Over a key that is a column, an access reads the key output.
 query TI rowsort

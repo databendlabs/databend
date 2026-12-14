@@ -41,7 +41,7 @@
 //!   bind no subquery and allocate no symbol; candidates exclude the nodes
 //!   that would, and a long IN list stays a list. Debug builds check this.
 //! - [`GroupingKeyMemo`] is keyed by node index, so it is only valid for the
-//!   arena being bound.
+//!   arena being bound; only its SELECT items are keyed by position.
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -139,6 +139,9 @@ pub(super) struct GroupingKeyMemo {
     forms: HashMap<(usize, usize), Box<PreAggregateForm>>,
     /// By node and scope, see `identity.rs`.
     parts: HashMap<(usize, usize), Option<identity::PartId>>,
+    /// The SELECT items that aliases expand to, by position, see
+    /// `identity.rs`. An item is expanded once however often it is named.
+    items: identity::ItemMemo,
 }
 
 #[derive(Clone, Copy)]
