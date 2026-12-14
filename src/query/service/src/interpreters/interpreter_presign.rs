@@ -16,8 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use databend_common_config::GlobalConfig;
-use databend_common_config::PresignConfig;
-use databend_common_config::PresignMode;
+use databend_common_config::QueryConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -45,21 +44,21 @@ use crate::sql::plans::PresignPlan;
 pub struct PresignInterpreter {
     ctx: Arc<dyn TableContext>,
     plan: PresignPlan,
+    expire: Duration,
 }
 
 impl PresignInterpreter {
     /// Create a PresignInterpreter with context and [`PresignPlan`].
-    pub fn try_create(ctx: Arc<QueryContext>, mut plan: PresignPlan) -> Result<Self> {
-        let config = GlobalConfig::instance();
-        plan.expire = checked_expire(&config.query.common.presign, &plan.action, plan.expire)?;
-        Ok(PresignInterpreter { ctx, plan })
+    pub fn try_create(ctx: Arc<QueryContext>, plan: PresignPlan) -> Result<Self> {
+        let expire = checked_expire(&GlobalConfig::instance().query, &plan.action, plan.expire)?;
+        Ok(PresignInterpreter { ctx, plan, expire })
     }
 
     async fn presign_with_operator(&self, op: &Operator) -> Result<PresignedRequest> {
         Ok(match self.plan.action {
-            PresignAction::Download => op.presign_read(&self.plan.path, self.plan.expire).await?,
+            PresignAction::Download => op.presign_read(&self.plan.path, self.expire).await?,
             PresignAction::Upload => {
-                let mut fut = op.presign_write_with(&self.plan.path, self.plan.expire);
+                let mut fut = op.presign_write_with(&self.plan.path, self.expire);
                 if let Some(content_type) = &self.plan.content_type {
                     fut = fut.content_type(content_type);
                 }
@@ -70,23 +69,30 @@ impl PresignInterpreter {
 }
 
 fn checked_expire(
-    config: &PresignConfig,
+    config: &QueryConfig,
     action: &PresignAction,
-    requested: Duration,
+    requested: Option<Duration>,
 ) -> Result<Duration> {
-    let allowed = match action {
-        PresignAction::Upload => matches!(config.mode, PresignMode::All | PresignMode::Upload),
-        PresignAction::Download => matches!(config.mode, PresignMode::All | PresignMode::Download),
+    let (enabled, max_expire_secs) = match action {
+        PresignAction::Upload => {
+            let policy = &config.common.presign_upload;
+            (policy.enabled, policy.max_expire_secs)
+        }
+        PresignAction::Download => {
+            let policy = &config.common.presign_download;
+            (policy.enabled, policy.max_expire_secs)
+        }
     };
-    if !allowed {
+    if !enabled {
         return Err(ErrorCode::PermissionDenied(format!(
-            "PRESIGN {action:?} is disabled by query.presign.mode"
+            "PRESIGN {action:?} is disabled by server configuration"
         )));
     }
-    Ok(match config.max_expire_secs {
-        0 => requested,
-        secs => requested.min(Duration::from_secs(secs)),
-    })
+    if max_expire_secs == 0 {
+        return Ok(requested.unwrap_or(Duration::from_secs(3600)));
+    }
+    let max = Duration::from_secs(max_expire_secs);
+    Ok(requested.unwrap_or(max).min(max))
 }
 
 #[async_trait::async_trait]
@@ -120,7 +126,7 @@ impl Interpreter for PresignInterpreter {
                         content_type: self.plan.content_type.as_deref(),
                     },
                 };
-                azblob_user_delegation_presign(&cfg, &self.plan.path, op, self.plan.expire).await?
+                azblob_user_delegation_presign(&cfg, &self.plan.path, op, self.expire).await?
             } else {
                 return Err(ErrorCode::StorageUnsupported(
                     "storage doesn't support presign operation",
@@ -182,34 +188,43 @@ mod tests {
 
     #[test]
     fn test_presign_policy() {
-        let hour = Duration::from_secs(3600);
-        for (action, only, opposite) in [
-            (
-                PresignAction::Upload,
-                PresignMode::Upload,
-                PresignMode::Download,
-            ),
-            (
-                PresignAction::Download,
-                PresignMode::Download,
-                PresignMode::Upload,
-            ),
-        ] {
-            let defaults = PresignConfig::default();
-            assert_eq!(checked_expire(&defaults, &action, hour).unwrap(), hour);
+        use PresignAction::Download;
+        use PresignAction::Upload;
 
-            let mut config = PresignConfig {
-                mode: only,
-                max_expire_secs: 60,
-            };
-            for (requested, expected) in [(15, 15), (60, 60), (3600, 60), (7200, 60)] {
-                let expire = checked_expire(&config, &action, Duration::from_secs(requested));
-                assert_eq!(expire.unwrap().as_secs(), expected);
-            }
-            for mode in [opposite, PresignMode::None] {
-                config.mode = mode;
-                let err = checked_expire(&config, &action, hour).unwrap_err();
-                assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED);
+        let mut config = QueryConfig::default();
+        let hour = Duration::from_secs(3600);
+        let two_hours = Duration::from_secs(7200);
+        assert_eq!(checked_expire(&config, &Download, None).unwrap(), hour);
+        assert_eq!(
+            checked_expire(&config, &Upload, Some(two_hours)).unwrap(),
+            two_hours
+        );
+
+        config.common.presign_upload.max_expire_secs = 60;
+        config.common.presign_download.max_expire_secs = 7200;
+        for (action, requested, expected) in [
+            (Upload, None, 60),
+            (Upload, Some(15), 15),
+            (Upload, Some(60), 60),
+            (Upload, Some(7200), 60),
+            (Download, None, 7200),
+            (Download, Some(3600), 3600),
+            (Download, Some(86400), 7200),
+        ] {
+            let expire = checked_expire(&config, &action, requested.map(Duration::from_secs));
+            assert_eq!(expire.unwrap().as_secs(), expected);
+        }
+
+        for (upload, download) in [(false, true), (true, false), (false, false)] {
+            config.common.presign_upload.enabled = upload;
+            config.common.presign_download.enabled = download;
+            for (action, enabled) in [(Upload, upload), (Download, download)] {
+                let result = checked_expire(&config, &action, None);
+                if enabled {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result.unwrap_err().code(), ErrorCode::PERMISSION_DENIED);
+                }
             }
         }
     }

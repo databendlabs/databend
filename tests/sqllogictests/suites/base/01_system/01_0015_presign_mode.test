@@ -1,9 +1,0 @@
-# SQL PRESIGN policy is server configuration, not a session setting.
-query TT
-SELECT name, value FROM system.configs WHERE name LIKE 'presign.%' ORDER BY name
-----
-presign.max_expire_secs 0
-presign.mode all
-
-statement error 2801
-SET presign_mode = 'all'
