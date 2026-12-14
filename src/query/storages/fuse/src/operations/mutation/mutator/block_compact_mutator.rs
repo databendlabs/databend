@@ -56,12 +56,14 @@ use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::read::read_segment_stats;
 use crate::operations::CompactOptions;
+use crate::operations::TtlDrop;
 use crate::operations::acquire_task_permit;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::CompactBlockPartInfo;
 use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
+use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::effective_cluster_level;
@@ -82,6 +84,7 @@ pub struct BlockCompactMutator {
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
+    pub ttl: Option<Arc<TtlDrop>>,
 }
 
 impl BlockCompactMutator {
@@ -103,6 +106,7 @@ impl BlockCompactMutator {
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
             file_owner,
+            ttl: None,
         }
     }
 
@@ -138,8 +142,14 @@ impl BlockCompactMutator {
             SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
         let chunk_size = max_threads.max(1) * 4;
         let wait_secs = settings.get_compact_newest_data_wait_secs()?;
-        let mut collector =
-            UnitCollector::new(self, num_segment_limit, num_block_limit as u64, wait_secs);
+        let column_defaults = Arc::new(ColumnDefaults::new(self.ctx.clone(), schema));
+        let mut collector = UnitCollector::new(
+            self,
+            num_segment_limit,
+            num_block_limit as u64,
+            wait_secs,
+            column_defaults.clone(),
+        );
 
         let mut segment_idx = 0;
         for chunk in segment_locations.chunks(chunk_size) {
@@ -208,7 +218,8 @@ impl BlockCompactMutator {
                     self.thresholds,
                     self.virtual_column_layout_policy,
                     units,
-                    Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
+                    column_defaults,
+                    self.ttl.clone(),
                 )
                 .await?,
             )
@@ -238,9 +249,15 @@ impl BlockCompactMutator {
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         units: Vec<CompactLazyPartInfo>,
         column_defaults: Arc<ColumnDefaults>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Vec<PartInfoPtr>> {
         let start = Instant::now();
 
+        // Segments the TTL drops whole are removed without planning.
+        let (deleted, units): (Vec<_>, Vec<_>) = units
+            .into_iter()
+            .partition(|unit| unit.deleted_segment.is_some());
+        let expired = remove_expired_segments(deleted, cluster_key_info.as_ref());
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_concurrency = std::cmp::max(max_threads * 2, 10);
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
@@ -262,12 +279,13 @@ impl BlockCompactMutator {
             virtual_column_layout_policy,
             column_defaults,
             newest_data_wait_secs,
+            ttl,
         };
 
         let handles = units
             .into_iter()
             .map(|unit| planner.plan(unit, semaphore.clone(), decode_runtime.clone()));
-        let parts = futures::future::try_join_all(handles)
+        let mut parts = futures::future::try_join_all(handles)
             .await
             .map_err(|e| {
                 ErrorCode::StorageOther(format!(
@@ -278,6 +296,11 @@ impl BlockCompactMutator {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
+        if let Some(extra) = expired {
+            parts.push(Arc::new(Box::new(CompactBlockPartInfo::CompactExtraInfo(
+                extra,
+            ))));
+        }
         if parts.is_empty() {
             info!(
                 "[BLOCK-COMPACT] Planned no task: {} units over {} segments, {} with the newest data of their partition (compact_newest_data_wait_secs = {})",
@@ -294,6 +317,35 @@ impl BlockCompactMutator {
         metrics_inc_compact_block_build_task_milliseconds(elapsed_time.as_millis() as u64);
         Ok(parts)
     }
+}
+
+/// The removal of the segments the TTL drops whole. As when the TTL empties a unit (see
+/// `UnitPlanner::place`), one of them is written again empty and carries the others: the
+/// aggregator gets one entry, however many segments expired.
+fn remove_expired_segments(
+    units: Vec<CompactLazyPartInfo>,
+    cluster_key_info: Option<&ClusterKeyInfo>,
+) -> Option<CompactExtraInfo> {
+    let mut segments = units.into_iter().filter_map(|unit| unit.deleted_segment);
+    let DeletedSegmentInfo { index, summary } = segments.next()?;
+    let mut extra = CompactExtraInfo {
+        segment_index: index,
+        unchanged_blocks: Vec::new(),
+        virtual_schemas: Vec::new(),
+        removed_segment_indexes: Vec::new(),
+        deleted_rows: summary.row_count,
+        removed_segment_summary: summary,
+    };
+    for DeletedSegmentInfo { index, summary } in segments {
+        extra.removed_segment_indexes.push(index);
+        extra.deleted_rows += summary.row_count;
+        merge_statistics_mut(
+            &mut extra.removed_segment_summary,
+            &summary,
+            cluster_key_info,
+        );
+    }
+    Some(extra)
 }
 
 /// The partition its statistics tell: no values without PARTITION BY, `None` when the
@@ -329,7 +381,11 @@ struct UnitCollector {
     /// long write may still leave recent blocks.
     quiet: bool,
     wait_secs: u64,
-    age_runtime: Option<Runtime>,
+    /// Decodes block metadata off the IO runtime, to check block ages and TTL expiry.
+    meta_runtime: Option<Runtime>,
+    /// Drops the segments whose blocks all expired, see [`Self::expired_summary`].
+    ttl: Option<Arc<TtlDrop>>,
+    column_defaults: Arc<ColumnDefaults>,
     /// Keep an entry even after lending a stable segment: the partition has been seen.
     partitions: HashMap<Vec<Scalar>, PartitionState>,
     units: Vec<CompactLazyPartInfo>,
@@ -370,6 +426,7 @@ impl UnitCollector {
         segment_limit: usize,
         block_limit: u64,
         wait_secs: u64,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         let snapshot = &mutator.compact_params.base_snapshot;
         Self {
@@ -384,7 +441,9 @@ impl UnitCollector {
             block_limit,
             quiet: !is_recent(snapshot.timestamp, Utc::now(), wait_secs),
             wait_secs,
-            age_runtime: None,
+            meta_runtime: None,
+            ttl: mutator.ttl.clone(),
+            column_defaults,
             partitions: HashMap::new(),
             units: Vec::new(),
             taken_segments: 0,
@@ -440,11 +499,17 @@ impl UnitCollector {
     }
 
     fn take(&mut self, segment: &CompactSegmentInfo) {
+        let summary = &segment.summary;
+        self.take_blocks(
+            summary
+                .block_count
+                .saturating_sub(summary.perfect_block_count),
+        );
+    }
+
+    fn take_blocks(&mut self, imperfect_blocks: u64) {
         self.taken_segments += 1;
-        self.taken_imperfect_blocks += segment
-            .summary
-            .block_count
-            .saturating_sub(segment.summary.perfect_block_count);
+        self.taken_imperfect_blocks += imperfect_blocks;
         if self.taken_segments >= self.segment_limit {
             self.done = true;
         } else if self.taken_imperfect_blocks >= self.block_limit {
@@ -458,6 +523,7 @@ impl UnitCollector {
             segment_indices,
             compact_segments,
             newest,
+            deleted_segment: None,
         });
     }
 
@@ -469,16 +535,9 @@ impl UnitCollector {
             return Ok(true);
         }
 
-        let runtime = match &mut self.age_runtime {
-            Some(runtime) => runtime,
-            slot @ None => slot.insert(Runtime::with_worker_threads(
-                1,
-                Some("compact-segment-age".to_owned()),
-            )?),
-        };
         let segment = unit.segments[0].1.clone();
         let wait_secs = self.wait_secs;
-        runtime
+        self.meta_runtime()?
             .spawn(async move {
                 let blocks = segment.block_metas()?;
                 let now = Utc::now();
@@ -491,6 +550,38 @@ impl UnitCollector {
             .await
             .map_err(|e| {
                 ErrorCode::StorageOther(format!("[BLOCK-COMPACT] Failed to check block age: {e}"))
+            })?
+    }
+
+    fn meta_runtime(&mut self) -> Result<&Runtime> {
+        Ok(match &mut self.meta_runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(Runtime::with_worker_threads(
+                1,
+                Some("compact-segment-meta".to_owned()),
+            )?),
+        })
+    }
+
+    /// The summary of `segment` completed with defaults, when the TTL proves that every
+    /// block expired (see `TtlDrop::verify_expired_segment`).
+    async fn expired_summary(
+        &mut self,
+        segment: &Arc<CompactSegmentInfo>,
+    ) -> Result<Option<Statistics>> {
+        let Some(ttl) = self.ttl.clone() else {
+            return Ok(None);
+        };
+        if !ttl.segment_expiry_candidate(&segment.summary) {
+            return Ok(None);
+        }
+        let segment = segment.clone();
+        let column_defaults = self.column_defaults.clone();
+        self.meta_runtime()?
+            .spawn(async move { ttl.verify_expired_segment(&segment, &column_defaults) })
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!("[BLOCK-COMPACT] Failed to check TTL expiry: {e}"))
             })?
     }
 
@@ -570,6 +661,21 @@ impl UnitCollector {
     ) -> Result<()> {
         debug_assert!(!self.done);
         self.done = self.one_more;
+        if let Some(summary) = self.expired_summary(&segment).await? {
+            // At least one block: a run of expired perfect segments must not bypass the
+            // block limit.
+            let imperfect = summary
+                .block_count
+                .saturating_sub(summary.perfect_block_count);
+            self.take_blocks(imperfect.max(1));
+            self.units.push(CompactLazyPartInfo {
+                segment_indices: vec![index],
+                compact_segments: vec![],
+                newest: false,
+                deleted_segment: Some(DeletedSegmentInfo { index, summary }),
+            });
+            return Ok(());
+        }
         let stable = self.is_stable(&segment);
         let Some(key) = key else {
             if !stable {
@@ -641,6 +747,7 @@ struct UnitPlanner {
     column_defaults: Arc<ColumnDefaults>,
     /// Age window for a trailing run to wait instead of absorbing a full block; 0 disables it.
     newest_data_wait_secs: u64,
+    ttl: Option<Arc<TtlDrop>>,
 }
 
 /// The persisted statistics of a segment, read block by block without copying them. As in
@@ -680,6 +787,14 @@ struct UnitSegment {
     blocks: Vec<Arc<BlockMeta>>,
 }
 
+/// The blocks of a unit the TTL proves expired, dropped without reading them.
+#[derive(Default)]
+struct ExpiredBlocks {
+    /// Positions of the segments that lose blocks; they are laid out again.
+    segments: Vec<usize>,
+    rows: u64,
+}
+
 impl UnitPlanner {
     async fn plan(
         &self,
@@ -689,15 +804,21 @@ impl UnitPlanner {
     ) -> Result<Vec<PartInfoPtr>> {
         let newest = unit.newest;
         let segments = self.decode(unit, &semaphore, decode_runtime).await?;
-        let (layout, blocks) = self.plan_blocks(&segments);
-        let plan = plan_unit(&blocks, segments.len(), newest, &self.thresholds);
+        let (layout, blocks, expired) = self.plan_blocks(&segments);
+        let plan = plan_unit(
+            &blocks,
+            segments.len(),
+            newest,
+            &self.thresholds,
+            &expired.segments,
+        );
         if plan.is_empty() {
             return Ok(Vec::new());
         }
         let segment_stats = self
             .read_stats(&segments, &layout, &plan, &semaphore)
             .await?;
-        self.place(&segments, &layout, &segment_stats, &plan)
+        self.place(&segments, &layout, &segment_stats, &plan, expired.rows)
     }
 
     /// Decode block metadata in parallel and return segments in reverse scan order.
@@ -737,13 +858,32 @@ impl UnitPlanner {
             .collect()
     }
 
-    /// Build planner inputs and their source positions in write or cluster key order.
-    fn plan_blocks(&self, segments: &[UnitSegment]) -> (Vec<(usize, usize)>, Vec<PlanBlock>) {
+    /// Build planner inputs and their source positions in write or cluster key order,
+    /// leaving out the blocks the TTL proves expired.
+    fn plan_blocks(
+        &self,
+        segments: &[UnitSegment],
+    ) -> (Vec<(usize, usize)>, Vec<PlanBlock>, ExpiredBlocks) {
         let mut layout: Vec<(usize, usize)> = segments
             .iter()
             .enumerate()
             .flat_map(|(seg, segment)| (0..segment.blocks.len()).map(move |blk| (seg, blk)))
             .collect();
+        let mut expired = ExpiredBlocks::default();
+        if let Some(ttl) = &self.ttl {
+            // In segment order: the layout is not sorted yet.
+            layout.retain(|&(seg, blk)| {
+                let block = &segments[seg].blocks[blk];
+                if !ttl.block_expired(block) {
+                    return true;
+                }
+                expired.rows += block.row_count;
+                if expired.segments.last() != Some(&seg) {
+                    expired.segments.push(seg);
+                }
+                false
+            });
+        }
         let cluster_key_id = self
             .cluster_key_info
             .as_ref()
@@ -785,7 +925,7 @@ impl UnitPlanner {
                 recent: is_recent(meta.create_on, now, self.newest_data_wait_secs),
             });
         }
-        (layout, blocks)
+        (layout, blocks, expired)
     }
 
     /// The block HLLs and top-n of the segments laid out again, for the blocks they keep.
@@ -849,6 +989,7 @@ impl UnitPlanner {
         layout: &[(usize, usize)],
         segment_stats: &[Option<SegmentBlockStats>],
         plan: &UnitPlan,
+        deleted_rows: u64,
     ) -> Result<Vec<PartInfoPtr>> {
         let virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>> = segments
             .iter()
@@ -917,6 +1058,7 @@ impl UnitPlanner {
                     virtual_schemas: local_schemas,
                     removed_segment_indexes: Vec::new(),
                     removed_segment_summary: Statistics::default(),
+                    deleted_rows: 0,
                 });
             }
             removed_segment_indexes.extend_from_slice(&indexes[group.outputs.len()..]);
@@ -931,13 +1073,27 @@ impl UnitPlanner {
                 );
             }
         }
-        // The first segment written carries what the unit removes. A plan writes one at
-        // least: each task has an output, and without a task every segment keeps a block.
+        // The first segment written carries what the unit removes. Every plan writes one,
+        // unless the TTL dropped every block of the unit: an empty segment then carries it.
+        if extras.is_empty()
+            && deleted_rows > 0
+            && let Some(segment_index) = removed_segment_indexes.pop()
+        {
+            extras.push(CompactExtraInfo {
+                segment_index,
+                unchanged_blocks: Vec::new(),
+                virtual_schemas: Vec::new(),
+                removed_segment_indexes: Vec::new(),
+                removed_segment_summary: Statistics::default(),
+                deleted_rows: 0,
+            });
+        }
         let first = extras
             .first_mut()
             .ok_or_else(|| ErrorCode::Internal("compact plan writes no segment"))?;
         first.removed_segment_indexes = removed_segment_indexes;
         first.removed_segment_summary = removed_segment_summary;
+        first.deleted_rows = deleted_rows;
 
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(plan.tasks.len() + extras.len());
         for (task, outputs) in plan.tasks.iter().zip(task_outputs) {
@@ -972,5 +1128,85 @@ impl UnitPlanner {
             ))));
         }
         Ok(parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_storages_common_table_meta::meta::Compression;
+    use databend_storages_common_table_meta::meta::SegmentInfo;
+    use opendal::services::Memory;
+
+    use super::*;
+
+    fn segment(index: SegmentIndex, rows: u64) -> Result<UnitSegment> {
+        let block = Arc::new(BlockMeta::new(
+            rows,
+            rows,
+            rows,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            (format!("_b/{index}.parquet"), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4,
+            None,
+        ));
+        let summary = Statistics {
+            row_count: rows,
+            block_count: 1,
+            ..Default::default()
+        };
+        let info = SegmentInfo::new(vec![block.clone()], summary);
+        Ok(UnitSegment {
+            index,
+            info: Arc::new(CompactSegmentInfo::try_from(&info)?),
+            blocks: vec![block],
+        })
+    }
+
+    /// A segment whose blocks all expired stays in a unit only when its summary does not
+    /// prove what the blocks prove. SQL cannot write such a summary.
+    #[test]
+    fn test_unit_the_ttl_empties_writes_an_empty_segment() -> Result<()> {
+        let planner = UnitPlanner {
+            dal: Operator::new(Memory::default())?.finish(),
+            cache_policy: CachePolicy::DEFAULT,
+            cluster_key_info: None,
+            partition_key_count: 0,
+            partition_key_id: None,
+            thresholds: BlockThresholds::new(100, 1 << 40, 1 << 40, 4),
+            virtual_column_layout_policy: Default::default(),
+            column_defaults: Arc::new(ColumnDefaults::default()),
+            newest_data_wait_secs: 0,
+            ttl: None,
+        };
+        // The TTL dropped the blocks of both segments: no block is left to plan.
+        let segments = vec![segment(7, 2)?, segment(3, 5)?];
+        let plan = plan_unit(&[], segments.len(), false, &planner.thresholds, &[0, 1]);
+        let parts = planner.place(&segments, &[], &[None, None], &plan, 7)?;
+
+        let [part] = parts.as_slice() else {
+            panic!("{} parts", parts.len());
+        };
+        let CompactBlockPartInfo::CompactExtraInfo(extra) = CompactBlockPartInfo::from_part(part)?
+        else {
+            panic!("the part is not a segment layout");
+        };
+        assert_eq!(extra.segment_index, 3);
+        assert!(extra.unchanged_blocks.is_empty());
+        assert_eq!(extra.removed_segment_indexes, vec![7]);
+        assert_eq!(extra.removed_segment_summary.row_count, 7);
+        assert_eq!(extra.deleted_rows, 7);
+        Ok(())
     }
 }
