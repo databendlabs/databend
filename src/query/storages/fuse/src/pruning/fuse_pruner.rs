@@ -272,6 +272,7 @@ impl PruningContext {
         let lightweight_pruning = push_down.as_ref().is_some_and(|push_down| {
             push_down.read_partitions_pruning_mode == ReadPartitionsPruningMode::Lightweight
         });
+        let read_settings = ReadSettings::from_ctx(ctx)?;
         let bloom_pruner = if lightweight_pruning {
             None
         } else {
@@ -279,7 +280,7 @@ impl PruningContext {
                 func_ctx.clone(),
                 &table_schema,
                 dal.clone(),
-                ReadSettings::from_ctx(ctx)?,
+                read_settings,
                 ctx.cache_policy(),
                 filter_expr.as_ref(),
                 bloom_index_cols,
@@ -293,7 +294,12 @@ impl PruningContext {
         let inverted_index_pruner = if lightweight_pruning {
             None
         } else {
-            InvertedIndexPruner::try_create(dal.clone(), ctx.cache_policy(), push_down)?
+            InvertedIndexPruner::try_create(
+                dal.clone(),
+                read_settings,
+                ctx.cache_policy(),
+                push_down,
+            )?
         };
 
         // virtual column pruner, used to read virtual column metas and ignore source columns.

@@ -29,7 +29,6 @@ use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_storage::ConcurrentLimitLayer;
-use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use opendal::Operator;
 use tokio::sync::OwnedSemaphorePermit;
@@ -59,12 +58,6 @@ pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize
 
 pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 4, 64)
-}
-
-pub(super) fn coalesce_cow_full_block_read_settings(mut s: ReadSettings) -> ReadSettings {
-    s.max_range_size = s.max_range_size.max(32 * 1024 * 1024);
-    s.max_gap_size = s.max_gap_size.max(256 * 1024);
-    s
 }
 
 #[derive(Clone)]
@@ -426,7 +419,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_cow_pipeline_invariants() {
-        use databend_common_base::rangemap::RangeMerger;
         assert_eq!(compute_matched_prefetch_width(16, 64), 32);
         assert_eq!(compute_matched_upload_width(16, 64), 64);
         assert_eq!(compute_matched_prefetch_width(4, 4), 4);
@@ -437,18 +429,6 @@ mod tests {
         assert_eq!(compute_matched_upload_width(1, 1), 1);
         assert_eq!(compute_matched_prefetch_width(16, 4), 4);
         assert_eq!(compute_matched_upload_width(16, 4), 4);
-        let base = ReadSettings {
-            max_gap_size: 48,
-            max_range_size: 512 * 1024,
-            parquet_fast_read_bytes: 0,
-        };
-        let coal = coalesce_cow_full_block_read_settings(base);
-        let r: Vec<_> = (0..120u64)
-            .map(|i| (i * 150 * 1024)..((i + 1) * 150 * 1024))
-            .collect();
-        let m0 = RangeMerger::from_iter(r.clone(), base.max_gap_size, base.max_range_size);
-        let m1 = RangeMerger::from_iter(r, coal.max_gap_size, coal.max_range_size);
-        assert!(m0.ranges().len() >= 30 && m1.ranges().len() == 1);
 
         let meta = make_test_serialized("b.pq", b"x", "b.bf", b"y").block_meta;
         assert!(is_full_block_deleted(&None, &meta, &(0..8).collect()));
