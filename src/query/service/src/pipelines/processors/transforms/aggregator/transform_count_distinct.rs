@@ -44,6 +44,8 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_expression::types::number::Number;
+use databend_common_expression::with_integer_mapped_type;
 use databend_common_hashtable::PrehashedKey;
 use databend_common_hashtable::PrehashedTable;
 use databend_common_pipeline::core::Pipe;
@@ -78,14 +80,9 @@ use crate::spillers::SpillsDataWriter;
 /// [`read_bits`]: integers, Date and Timestamp, also inside `Nullable`. `None` for other types.
 pub fn count_distinct_key_bits(data_type: &DataType) -> Option<u32> {
     match data_type.remove_nullable() {
-        DataType::Number(NumberDataType::UInt8 | NumberDataType::Int8) => Some(8),
-        DataType::Number(NumberDataType::UInt16 | NumberDataType::Int16) => Some(16),
-        DataType::Number(NumberDataType::UInt32 | NumberDataType::Int32) | DataType::Date => {
-            Some(32)
-        }
-        DataType::Number(NumberDataType::UInt64 | NumberDataType::Int64) | DataType::Timestamp => {
-            Some(64)
-        }
+        DataType::Number(ty) if ty.is_integer() => Some(ty.bit_width().into()),
+        DataType::Date => Some(32),
+        DataType::Timestamp => Some(64),
         _ => None,
     }
 }
@@ -102,67 +99,42 @@ pub fn count_distinct_hashes_key(data_type: &DataType) -> bool {
 /// Appends the bits of the values of `column`, zero-extended to `u64`. NULL rows are read as
 /// whatever value they hold.
 fn read_bits(column: &Column, bits: &mut Vec<u64>) -> Result<()> {
-    match column {
-        Column::Number(NumberColumn::UInt8(v)) => bits.extend(v.iter().map(|v| *v as u64)),
-        Column::Number(NumberColumn::UInt16(v)) => bits.extend(v.iter().map(|v| *v as u64)),
-        Column::Number(NumberColumn::UInt32(v)) => bits.extend(v.iter().map(|v| *v as u64)),
-        Column::Number(NumberColumn::UInt64(v)) => bits.extend_from_slice(v),
-        Column::Number(NumberColumn::Int8(v)) => bits.extend(v.iter().map(|v| *v as u8 as u64)),
-        Column::Number(NumberColumn::Int16(v)) => bits.extend(v.iter().map(|v| *v as u16 as u64)),
-        Column::Number(NumberColumn::Int32(v)) | Column::Date(v) => {
-            bits.extend(v.iter().map(|v| *v as u32 as u64))
+    if let Column::Number(NumberColumn::UInt64(v)) = column {
+        bits.extend_from_slice(v);
+        return Ok(());
+    }
+    with_integer_mapped_type!(|NUM| match column {
+        Column::Number(NumberColumn::NUM(v)) => {
+            // Discard sign extension before packing adjacent group keys.
+            let mask = u64::MAX >> (u64::BITS - NUM::BITS);
+            bits.extend(v.iter().map(|v| *v as u64 & mask));
         }
-        Column::Number(NumberColumn::Int64(v)) | Column::Timestamp(v) => {
-            bits.extend(v.iter().map(|v| *v as u64))
-        }
+        Column::Date(v) => bits.extend(v.iter().map(|v| *v as u32 as u64)),
+        Column::Timestamp(v) => bits.extend(v.iter().map(|v| *v as u64)),
         column => {
             return Err(ErrorCode::Internal(format!(
                 "CountDistinct cannot read keys of type {}",
                 column.data_type()
             )));
         }
-    }
+    });
     Ok(())
 }
 
 /// The column of `data_type`, not nullable, of the values whose bits [`read_bits`] read.
 fn column_from_bits(data_type: &DataType, bits: impl Iterator<Item = u64>) -> Result<Column> {
-    fn buffer<T>(values: impl Iterator<Item = T>) -> Buffer<T> {
-        values.collect()
-    }
-    Ok(match data_type {
-        DataType::Number(NumberDataType::UInt8) => {
-            Column::Number(NumberColumn::UInt8(buffer(bits.map(|b| b as u8))))
+    Ok(with_integer_mapped_type!(|NUM| match data_type {
+        DataType::Number(NumberDataType::NUM) => {
+            Column::Number(NUM::upcast_column(bits.map(|b| b as NUM).collect()))
         }
-        DataType::Number(NumberDataType::UInt16) => {
-            Column::Number(NumberColumn::UInt16(buffer(bits.map(|b| b as u16))))
-        }
-        DataType::Number(NumberDataType::UInt32) => {
-            Column::Number(NumberColumn::UInt32(buffer(bits.map(|b| b as u32))))
-        }
-        DataType::Number(NumberDataType::UInt64) => {
-            Column::Number(NumberColumn::UInt64(buffer(bits)))
-        }
-        DataType::Number(NumberDataType::Int8) => {
-            Column::Number(NumberColumn::Int8(buffer(bits.map(|b| b as u8 as i8))))
-        }
-        DataType::Number(NumberDataType::Int16) => {
-            Column::Number(NumberColumn::Int16(buffer(bits.map(|b| b as u16 as i16))))
-        }
-        DataType::Number(NumberDataType::Int32) => {
-            Column::Number(NumberColumn::Int32(buffer(bits.map(|b| b as u32 as i32))))
-        }
-        DataType::Number(NumberDataType::Int64) => {
-            Column::Number(NumberColumn::Int64(buffer(bits.map(|b| b as i64))))
-        }
-        DataType::Date => Column::Date(buffer(bits.map(|b| b as u32 as i32))),
-        DataType::Timestamp => Column::Timestamp(buffer(bits.map(|b| b as i64))),
+        DataType::Date => Column::Date(bits.map(|b| b as i32).collect()),
+        DataType::Timestamp => Column::Timestamp(bits.map(|b| b as i64).collect()),
         data_type => {
             return Err(ErrorCode::Internal(format!(
                 "CountDistinct cannot build group keys of type {data_type}"
             )));
         }
-    })
+    }))
 }
 
 /// The values and validity of a column, nullable or not.
@@ -1608,6 +1580,21 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(Hash128::from_words(&words) == *hash);
             assert_eq!(hash.slot_hash(), hash.fold());
+        }
+    }
+
+    #[test]
+    fn test_integer_bits_round_trip() {
+        for &ty in databend_common_expression::types::number::ALL_INTEGER_TYPES {
+            let ty = DataType::Number(ty);
+            let width = super::count_distinct_key_bits(&ty).unwrap();
+            let mask = u64::MAX >> (64 - width);
+            let values = [0, 1, mask >> 1, 1 << (width - 1), mask];
+            let column = super::column_from_bits(&ty, values.into_iter()).unwrap();
+            assert_eq!(column.data_type(), ty);
+            let mut bits = Vec::new();
+            super::read_bits(&column, &mut bits).unwrap();
+            assert_eq!(bits, values);
         }
     }
 
