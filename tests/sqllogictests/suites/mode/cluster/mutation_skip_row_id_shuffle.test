@@ -140,6 +140,36 @@ CommitSink
                         ├── push downs: [filters: [t_explain.a (#0) > 2 and t_explain._block_name (#2) <> ''], limit: NONE]
                         └── estimated rows: 4.00
 
+query T
+EXPLAIN UPDATE t_explain SET s = concat(s, '_r') WHERE _row_id = 0
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── DataMutation
+        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
+        └── MutationManipulate
+            ├── matched update: [condition: None, update set s = concat(t_explain.s (#1), '_r')]
+            └── RowFetch
+                ├── output columns: [t_explain._row_id (#2), t_explain.a (#0), t_explain.s (#1)]
+                ├── columns to fetch: [a, s]
+                └── Filter
+                    ├── output columns: [t_explain._row_id (#2)]
+                    ├── filters: [t_explain._row_id (#2) = 0]
+                    ├── estimated rows: 2.00
+                    └── TableScan
+                        ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                        ├── scan id: 0
+                        ├── output columns: [_row_id (#2)]
+                        ├── read rows: 4
+                        ├── read size: 0
+                        ├── partitions total: 2
+                        ├── partitions scanned: 2
+                        ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+                        ├── push downs: [filters: [t_explain._row_id (#2) = 0], limit: NONE]
+                        └── estimated rows: 4.00
+
 # Subqueries become joins after decorrelation and keep the Hash exchange on `_row_id`.
 query T
 EXPLAIN DELETE FROM t_explain WHERE _block_name != '' AND a IN (SELECT a FROM t_source)
