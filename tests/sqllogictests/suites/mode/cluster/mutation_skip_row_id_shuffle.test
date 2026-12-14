@@ -287,26 +287,35 @@ DROP TABLE t_explain
 statement ok
 DROP TABLE t_source
 
-# 4 segments of 10-row blocks, so that both nodes scan and rewrite blocks.
+# 4 segments of several blocks each, so that every node scans and rewrites blocks.
+# The INSERTs run single-threaded, so the block layout does not depend on `max_threads`
+# (`numbers()` splits into one part per thread, and another file in this directory sets
+# `max_threads` globally).
 statement ok
 CREATE OR REPLACE TABLE t(a INT NOT NULL, s STRING NOT NULL) row_per_block = 10
 
 statement ok
-INSERT INTO t SELECT number, to_string(number) FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number, to_string(number) FROM numbers(100)
 
 statement ok
-INSERT INTO t SELECT number + 100, to_string(number + 100) FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 100, to_string(number + 100) FROM numbers(100)
 
 statement ok
-INSERT INTO t SELECT number + 200, to_string(number + 200) FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 200, to_string(number + 200) FROM numbers(100)
 
 statement ok
-INSERT INTO t SELECT number + 300, to_string(number + 300) FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 300, to_string(number + 300) FROM numbers(100)
 
-query IIB
-SELECT count(*), count(DISTINCT _segment_name), count(DISTINCT _block_name) >= 40 FROM t
+query I
+SELECT count(*) FROM t
 ----
-400 4 1
+400
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t GROUP BY _segment_name)
+----
+4 1
 
 # Some rows of every block.
 statement ok
@@ -385,13 +394,19 @@ statement ok
 CREATE OR REPLACE TABLE ct(a INT NOT NULL, s STRING NOT NULL) row_per_block = 10 change_tracking = true
 
 statement ok
-INSERT INTO ct SELECT number, to_string(number) FROM numbers(50)
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number, to_string(number) FROM numbers(50)
 
 statement ok
-INSERT INTO ct SELECT number + 50, to_string(number + 50) FROM numbers(50)
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number + 50, to_string(number + 50) FROM numbers(50)
 
 statement ok
-INSERT INTO ct SELECT number + 100, to_string(number + 100) FROM numbers(50)
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number + 100, to_string(number + 100) FROM numbers(50)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM ct GROUP BY _segment_name)
+----
+3 1
 
 statement ok
 CREATE OR REPLACE TABLE ct_row_id AS SELECT a, change$row_id AS rid FROM ct
@@ -438,16 +453,22 @@ statement ok
 CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
 
 statement ok
-INSERT INTO t_dist SELECT number, number FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
 
 statement ok
 DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
@@ -476,16 +497,22 @@ statement ok
 CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
 
 statement ok
-INSERT INTO t_dist SELECT number, number FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
 
 statement ok
 DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
@@ -514,16 +541,22 @@ statement ok
 CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
 
 statement ok
-INSERT INTO t_dist SELECT number, number FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
 
 statement ok
-INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
 
 statement ok
 DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
