@@ -675,7 +675,9 @@ impl TableRefVisitor {
         self.cte_names = outer_cte_names;
     }
 
-    /// Visits the definition of `view`, in its own namespace, as binding does.
+    /// Visits the definition of `view`, in its own namespace, as binding does. Views may nest
+    /// deeper than the stack allows, and this walk runs before binding and its guards.
+    #[recursive::recursive]
     fn visit_view(&mut self, view: &dyn Table) {
         let view_id = view.get_id();
         let stmt = view
