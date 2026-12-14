@@ -699,6 +699,656 @@ SELECT id, cosine_distance(embedding, [0, 1, 0]::VECTOR(3)) FROM t_vector ORDER 
 ----
 2 0.0
 
+# Statements that read CTEs, views, or functions the binder rewrites are cached. Each query
+# runs twice: the first run plans it, the second reuses the plan. A plan is not reused once a
+# table or a view it reads changes.
+statement ok
+CREATE TABLE pc_t (n INT)
+
+statement ok
+INSERT INTO pc_t VALUES (1), (2)
+
+statement ok
+CREATE VIEW pc_v AS SELECT n FROM pc_t WHERE n > 0
+
+statement ok
+CREATE VIEW pc_vv AS SELECT n FROM pc_v
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+# A CTE read twice is materialized.
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+2
+3
+4
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+2
+3
+4
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+
+statement ok
+INSERT INTO pc_t VALUES (3)
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+3
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+1
+2
+3
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+1
+2
+3
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+1
+2
+3
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+3
+4
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+3
+4
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+3 3
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+3 3
+
+statement ok
+CREATE OR REPLACE VIEW pc_v AS SELECT n + 10 AS n FROM pc_t
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+3
+
+query I
+WITH c AS (SELECT n FROM pc_t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+3
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+11
+12
+13
+
+query I
+SELECT n FROM pc_v ORDER BY n
+----
+11
+12
+13
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+11
+12
+13
+
+query I
+SELECT n FROM pc_vv ORDER BY n
+----
+11
+12
+13
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+11
+12
+13
+
+query I
+WITH c AS (SELECT n FROM pc_v) SELECT n FROM c ORDER BY n
+----
+11
+12
+13
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM pc_t) SELECT n FROM c ORDER BY n
+----
+1
+2
+3
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+3
+4
+
+query I
+WITH RECURSIVE r AS (SELECT max(n) AS n FROM pc_t UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n
+----
+3
+4
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+3 3
+
+query II
+SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
+----
+1 0
+2 2
+3 3
+
+# A table reference named like a CTE of the statement is not resolved before planning. Should
+# binding read a table of that name instead, the plan is not reused once the table changes.
+statement ok
+CREATE TABLE pc_b (n INT)
+
+statement ok
+INSERT INTO pc_b VALUES (200)
+
+statement ok
+CREATE TABLE pc_c (n INT)
+
+statement ok
+INSERT INTO pc_c VALUES (100)
+
+# The CTE `pc_c`, not the table.
+query I
+WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+----
+1
+
+query I
+WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+----
+1
+
+# The table `pc_c`, filtered by the CTE `pc_c` of the subquery. The statement also reads the
+# table `pc_b`, so that its plan is cached.
+query I
+SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+----
+100
+
+query I
+SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+----
+100
+
+statement ok
+INSERT INTO pc_c VALUES (101)
+
+query I
+WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+----
+1
+
+query I
+WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+----
+1
+
+query I
+SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+----
+100
+101
+
+query I
+SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+----
+100
+101
+
+# A literal compared with a column in a CTE is a parameter of the plan: a statement of another
+# value reuses the plan with it replaced. A constant of a view is not, even where its text is at
+# the place of a literal of the statement: `pc_w` and `pc_l` are named alike, so the `10` of the
+# view below is where the `10` of `SELECT n FROM db20_20.pc_w WHERE n < 10` is.
+statement ok
+CREATE TABLE pc_l (n INT)
+
+statement ok
+INSERT INTO pc_l VALUES (1), (2), (50)
+
+statement ok
+CREATE VIEW db20_20.pc_w AS SELECT n FROM db20_20.pc_l WHERE n < 10
+
+query I
+SELECT n FROM pc_l WHERE n < 10 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_l WHERE n < 10 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_l WHERE n < 100 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_l WHERE n < 100 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_l WHERE n < 2 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+
+query I
+SELECT n FROM pc_l WHERE n < 2 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+
+query I
+SELECT n FROM pc_l WHERE n < 10 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM pc_l WHERE n < 10 AND n IN (SELECT n FROM pc_w) ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 100) SELECT n FROM c ORDER BY n
+----
+1
+2
+50
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 100) SELECT n FROM c ORDER BY n
+----
+1
+2
+50
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 2) SELECT n FROM c ORDER BY n
+----
+1
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 2) SELECT n FROM c ORDER BY n
+----
+1
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT n FROM c ORDER BY n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 100) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+50
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 100) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+50
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 2) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 2) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+WITH c AS (SELECT n FROM pc_l WHERE n < 10) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n ORDER BY a.n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 10 ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 10 ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 100 ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 100 ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 2 ORDER BY n
+----
+1
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 2 ORDER BY n
+----
+1
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 10 ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_w WHERE n < 10 ORDER BY n
+----
+1
+2
+
+# An unqualified name resolves in the current database: a plan cached in one database is not
+# reused in another, even when every table the statement reads there is one the plan reads.
+statement ok
+DROP DATABASE IF EXISTS db20_20_ns;
+
+statement ok
+CREATE DATABASE db20_20_ns;
+
+statement ok
+CREATE TABLE db20_20.pc_ns(n INT);
+
+statement ok
+CREATE TABLE db20_20_ns.pc_ns(n INT);
+
+statement ok
+INSERT INTO db20_20.pc_ns VALUES (1);
+
+statement ok
+INSERT INTO db20_20_ns.pc_ns VALUES (2);
+
+statement ok
+USE db20_20_ns;
+
+query I
+SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
+----
+1
+2
+
+query I
+SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
+----
+1
+2
+
+statement ok
+USE db20_20;
+
+query I
+SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
+----
+1
+1
+
+statement ok
+DROP DATABASE db20_20_ns;
+
 statement ok
 SET enable_planner_cache = 0;
 
