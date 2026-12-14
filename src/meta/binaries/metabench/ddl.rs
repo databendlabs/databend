@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use anyhow::ensure;
@@ -411,14 +413,17 @@ pub(super) async fn run(
             targets.push((name, id));
         }
     }
+    let schema = schema();
+    let started_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
+    let start = Instant::now();
     let run = Arc::new(Run {
         params,
         tenant,
-        schema: schema(),
+        schema,
         targets,
         client_count: config.client,
         operations: config.number,
-        start: Instant::now(),
+        start,
         duration: (config.run_secs > 0).then(|| Duration::from_secs(config.run_secs)),
         windows: Mutex::default(),
     });
@@ -439,7 +444,9 @@ pub(super) async fn run(
         let width = (elapsed - Duration::from_secs(*sec)).min(Duration::from_secs(1));
         println!("ddl_window {sec} {}", window.report(width));
     }
-    println!("ddl_summary {}", summary.report(elapsed));
+    let mut report = summary.report(elapsed);
+    report["started_at_unix"] = json!(started_at);
+    println!("ddl_summary {report}");
     if run.params.mode == Mode::Mixed && config.run_secs == 0 {
         ensure!(
             summary.groups.errors.total() == 0,

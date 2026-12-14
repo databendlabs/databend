@@ -5,7 +5,6 @@ import argparse
 import json
 import re
 import subprocess
-import time
 from pathlib import Path
 
 
@@ -93,7 +92,6 @@ def main():
             "warn",
         ]
         path = output / f"{label}.log"
-        started_at = time.time()
         with path.open("w") as raw:
             subprocess.run(
                 command,
@@ -110,10 +108,10 @@ def main():
                 for line in raw
                 if line.startswith(marker)
             )
-        return result, started_at
+        return result
 
     workers_for_count = min(32, args.expected_databases)
-    before, _ = invoke("before", "count", workers_for_count)
+    before = invoke("before", "count", workers_for_count)
     if (before["databases"], before["tables"]) != (
         args.expected_databases,
         args.expected_tables,
@@ -134,10 +132,10 @@ def main():
                 "databases": hot or args.expected_databases,
             },
         )
-    result, started_at = invoke(
+    result = invoke(
         "workload", mode, args.clients, number=number, seconds=args.seconds, **extra
     )
-    after, _ = invoke("after", "count", workers_for_count)
+    after = invoke("after", "count", workers_for_count)
     for op in ("database", "table"):
         key = "databases" if op == "database" else "tables"
         result[op]["visible_growth"] = after[key] - before[key]
@@ -150,7 +148,7 @@ def main():
         "pool": min(args.pool, args.clients),
         "target_seconds": args.seconds,
         "number_per_worker": number,
-        "started_at_unix": started_at,
+        "started_at_unix": result.pop("started_at_unix"),
         "before": before,
         "after": after,
         "result": result,

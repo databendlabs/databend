@@ -52,7 +52,9 @@ A fresh offline copy of the same seed ran the same dispersed T64 workload with
 (2,243.0 tables/s, P99 47.3 ms) with zero errors and matching visible growth.
 None of the three voters advanced its snapshot log index during this window.
 In the offline-copy run at `1024`, the three voters reported an in-progress
-snapshot at 18, 17, and 17 of 18 samples, respectively.
+snapshot at 18, 17, and 17 of 18 samples, respectively. These historical
+samples were aligned using the client launch time, before the client finished
+loading the targets, so the sample counts are approximate for the write window.
 
 Throughput was 3.5× higher in the window without a new snapshot. This comparison
 indicates a substantial snapshot cost in this setup. It does not establish
