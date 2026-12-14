@@ -5005,6 +5005,7 @@ dependencies = [
  "clap",
  "databend-base",
  "databend-common-base",
+ "databend-common-expression",
  "databend-common-meta-api",
  "databend-common-meta-app",
  "databend-common-meta-control",
