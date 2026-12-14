@@ -283,8 +283,8 @@ mod tests {
             .collect::<Vec<_>>();
         DataBlock::new_from_columns(vec![
             UInt64Type::from_data(row_ids),
-            Int32Type::from_opt_data(rows.iter().map(|(_, x, _)| *x).collect()),
-            Int32Type::from_opt_data(rows.iter().map(|(_, _, y)| *y).collect()),
+            Int32Type::from_opt_data(rows.iter().map(|(_, x, _)| *x)),
+            Int32Type::from_opt_data(rows.iter().map(|(_, _, y)| *y)),
         ])
     }
 

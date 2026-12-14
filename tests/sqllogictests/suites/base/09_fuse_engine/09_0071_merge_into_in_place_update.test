@@ -923,7 +923,7 @@ statement ok
 INSERT INTO ca VALUES (1, 10, 0), (2, 20, 0)
 
 query I
-MERGE INTO ca AS d(b, a, c) USING (SELECT 1 AS id) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
+MERGE INTO ca AS d(b, a, c) USING (SELECT 1 AS id UNION ALL SELECT 99) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
 ----
 1
 
