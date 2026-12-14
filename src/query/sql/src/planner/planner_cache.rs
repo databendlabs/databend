@@ -24,7 +24,6 @@ use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
 use databend_common_catalog::table::Table;
-use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ContextDeps;
@@ -119,23 +118,25 @@ impl Planner {
         }
 
         let mut visitor = TableRefVisitor {
-            ctx: self.ctx.clone(),
-            table_snapshots: vec![],
+            current_catalog: self.ctx.get_current_catalog(),
+            current_database: self.ctx.get_current_database(),
             name_resolution_ctx: name_resolution_ctx.clone(),
+            table_names: vec![],
             cache_miss: false,
-            has_security_policy: false,
-            mv_sources: vec![],
         };
         stmt.drive(&mut visitor);
 
-        if visitor.cache_miss || visitor.table_snapshots.is_empty() {
+        if visitor.cache_miss || visitor.table_names.is_empty() {
             return Ok(None);
         }
-        let Some(mv_source_bindings) = self.read_mv_source_bindings(&visitor.mv_sources).await
+        let Some(read_tables) = self.resolve_read_tables(visitor.table_names).await else {
+            return Ok(None);
+        };
+        let Some(mv_source_bindings) = self.read_mv_source_bindings(&read_tables.mv_sources).await
         else {
             return Ok(None);
         };
-        let mv_fingerprints = visitor
+        let mv_fingerprints = read_tables
             .mv_sources
             .iter()
             .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
@@ -147,7 +148,7 @@ impl Planner {
         let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
                 stmt,
-                visitor.has_security_policy,
+                read_tables.has_security_policy,
                 &mv_fingerprints,
                 distributed,
             )
@@ -169,10 +170,48 @@ impl Planner {
         };
         Ok(Some(PlanCacheContext {
             cache_key,
-            table_snapshots: visitor.table_snapshots,
+            table_snapshots: read_tables.table_snapshots,
             mv_source_bindings,
             params,
         }))
+    }
+
+    /// Resolves the tables a statement reads, named as [`TableRefVisitor`] collected them.
+    /// `None` if one cannot be resolved or cached against; the statement is then not cached.
+    async fn resolve_read_tables(&self, table_names: Vec<TableName>) -> Option<ReadTables> {
+        let mut read_tables = ReadTables {
+            table_snapshots: Vec::with_capacity(table_names.len()),
+            mv_sources: vec![],
+            has_security_policy: false,
+        };
+        for TableName {
+            catalog,
+            database,
+            table,
+        } in table_names
+        {
+            let table = self
+                .ctx
+                .resolve_data_source(&catalog, &database, &table, None)
+                .await
+                .ok()?;
+            if table.engine() == MATERIALIZED_VIEW_ENGINE {
+                // A direct MV read may fall back to its live source endpoint, which is not
+                // represented by the ordinary table snapshot.
+                return None;
+            }
+            // Its materialized views are read once the whole statement is known to be
+            // cacheable: see `read_mv_source_bindings`. A table that records no MV has none to
+            // read; one created later rewrites its metadata, which changes the table snapshot
+            // of the cached plan.
+            if table.get_table_info().meta.may_have_materialized_views() {
+                read_tables.mv_sources.push((catalog, table.get_id()));
+            }
+            let snapshot = TableSnapshot::from_resolved_table(table.as_ref())?;
+            read_tables.has_security_policy |= snapshot.has_security_policy();
+            read_tables.table_snapshots.push(snapshot);
+        }
+        Some(read_tables)
     }
 
     /// The valid materialized views of each source table, once per table. `None` if one cannot
@@ -438,15 +477,31 @@ impl Planner {
     }
 }
 
+/// Collects the names of the tables a statement reads, and tells whether a plan of the
+/// statement may be cached. It only reads the statement: the tables are resolved afterwards,
+/// see [`Planner::resolve_read_tables`].
 #[derive(Visitor)]
 #[visitor(TableReference(enter), FunctionCall(enter))]
 struct TableRefVisitor {
-    ctx: Arc<dyn TableContext>,
+    current_catalog: String,
+    current_database: String,
+    name_resolution_ctx: NameResolutionContext,
+    table_names: Vec<TableName>,
+    cache_miss: bool,
+}
+
+/// A table a statement reads, by its normalized name.
+struct TableName {
+    catalog: String,
+    database: String,
+    table: String,
+}
+
+/// The tables a statement reads, as they are now.
+struct ReadTables {
     table_snapshots: Vec<TableSnapshot>,
     // The catalog and id of each table read, a possible source of materialized views.
     mv_sources: Vec<(String, u64)>,
-    name_resolution_ctx: NameResolutionContext,
-    cache_miss: bool,
     has_security_policy: bool,
 }
 
@@ -631,47 +686,21 @@ impl TableRefVisitor {
             }
             let catalog = table.catalog.clone().unwrap_or(Identifier {
                 span: None,
-                name: self.ctx.get_current_catalog(),
+                name: self.current_catalog.clone(),
                 quote: None,
                 ident_type: IdentifierType::None,
             });
             let database = table.database.clone().unwrap_or(Identifier {
                 span: None,
-                name: self.ctx.get_current_database(),
+                name: self.current_database.clone(),
                 quote: None,
                 ident_type: IdentifierType::None,
             });
 
-            let catalog_name = normalize_identifier(&catalog, &self.name_resolution_ctx).name;
-            let database_name = normalize_identifier(&database, &self.name_resolution_ctx).name;
-            let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
-
-            databend_common_base::runtime::block_on(async move {
-                if let Ok(table) = self
-                    .ctx
-                    .resolve_data_source(&catalog_name, &database_name, &table_name, None)
-                    .await
-                {
-                    if table.engine() == MATERIALIZED_VIEW_ENGINE {
-                        // A direct MV read may fall back to its live source endpoint, which is not
-                        // represented by the ordinary table snapshot.
-                        self.cache_miss = true;
-                        return;
-                    }
-                    // Its materialized views are read once the whole statement is known to be
-                    // cacheable: see `read_mv_source_bindings`. A table that records no MV has
-                    // none to read; one created later rewrites its metadata, which changes the
-                    // table snapshot of the cached plan.
-                    if table.get_table_info().meta.may_have_materialized_views() {
-                        self.mv_sources.push((catalog_name, table.get_id()));
-                    }
-                    if let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) {
-                        self.has_security_policy |= snapshot.has_security_policy();
-                        self.table_snapshots.push(snapshot);
-                        return;
-                    }
-                }
-                self.cache_miss = true;
+            self.table_names.push(TableName {
+                catalog: normalize_identifier(&catalog, &self.name_resolution_ctx).name,
+                database: normalize_identifier(&database, &self.name_resolution_ctx).name,
+                table: normalize_identifier(&table.table, &self.name_resolution_ctx).name,
             });
         }
     }
