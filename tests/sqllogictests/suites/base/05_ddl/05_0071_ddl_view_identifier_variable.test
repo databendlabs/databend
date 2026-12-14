@@ -212,6 +212,17 @@ with x as (select identifier($c1) from typed2) select * from x union all select 
 8
 8
 
+# Quoted names that fold while unquoted names do not is not a supported combination, so
+# a quoted value never has to be bound under it.
+statement ok
+set quoted_ident_case_sensitive = 0
+
+statement error 2004
+select identifier($c1) from typed2
+
+statement ok
+unset quoted_ident_case_sensitive
+
 statement ok
 unset unquoted_ident_case_sensitive
 
