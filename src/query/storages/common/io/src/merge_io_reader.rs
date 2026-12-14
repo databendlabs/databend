@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use bytes::Bytes;
 use bytes::BytesMut;
 use databend_common_base::runtime::UnlimitedFuture;
 use databend_common_exception::Result;
@@ -146,7 +145,8 @@ impl MergeIOReader {
     /// - Single oversized ranges on remote object storage (`>= 12 MiB`) are split into balanced
     ///   `~8 MiB` concurrent sub-requests (up to `MAX_SPLITS_PER_RANGE`), adaptively scaled down
     ///   without blocking via lock-free in-flight observation when concurrent remote reads already
-    ///   saturate the node's split target, and reassembled zero-copy into a multi-chunk [`Buffer`].
+    ///   saturate the node's split target, and filled in place into one contiguous `BytesMut`
+    ///   reassembled via `unsplit` into a single-chunk [`Buffer`].
     /// - Local `Fs` and `Memory` backends bypass remote splitting and activity tracking.
     #[async_backtrace::framed]
     pub async fn merge_io_read(
@@ -265,19 +265,38 @@ impl MergeIOReader {
                         }
 
                         let sub_ranges = split_range_balanced(seg.range, parts);
-                        let sub_futs = sub_ranges.into_iter().map(|sub| {
-                            let reader = reader.clone();
-                            async move {
+                        // Pre-allocate one contiguous buffer and split disjoint mutable slices so
+                        // parallel sub-reads fill it in place and `unsplit` reassembles a single
+                        // contiguous `Bytes` (`Buffer::count() == 1`) with zero extra copies.
+                        // Downstream byte-only consumers (e.g. vector index loaders, disk cache
+                        // fill, length-only scans) therefore clone the single `Bytes` in O(1)
+                        // instead of flattening a multi-chunk `Buffer`.
+                        let mut backing = BytesMut::zeroed(len as usize);
+                        let sub_futs: Vec<_> = sub_ranges
+                            .into_iter()
+                            .map(|sub| {
                                 let sub_len = sub.end - sub.start;
-                                metrics_inc_remote_io_seeks_after_merged(1);
-                                metrics_inc_remote_io_read_bytes_after_merged(sub_len);
-                                let mut buf = BytesMut::with_capacity(sub_len as usize);
-                                reader.read_into(&mut buf, sub).await?;
-                                Ok::<Bytes, opendal::Error>(buf.freeze())
-                            }
-                        });
-                        let chunks = try_join_all(sub_futs).await?;
-                        Ok((idx, Buffer::from(chunks)))
+                                let mut piece = backing.split_to(sub_len as usize);
+                                piece.clear();
+                                let reader = reader.clone();
+                                async move {
+                                    metrics_inc_remote_io_seeks_after_merged(1);
+                                    metrics_inc_remote_io_read_bytes_after_merged(sub_len);
+                                    reader.read_into(&mut piece, sub).await?;
+                                    Ok::<BytesMut, opendal::Error>(piece)
+                                }
+                            })
+                            .collect();
+                        debug_assert!(backing.is_empty());
+                        drop(backing);
+
+                        let pieces = try_join_all(sub_futs).await?;
+                        let mut iter = pieces.into_iter();
+                        let mut merged = iter.next().expect("split_range_balanced yields >= 1");
+                        for piece in iter {
+                            merged.unsplit(piece);
+                        }
+                        Ok((idx, Buffer::from(merged.freeze())))
                     })
                 });
 
@@ -504,8 +523,8 @@ mod tests {
             let (chunk_idx, offsets) = result.columns_chunk_offsets[&col_id].clone();
             let chunk = result.owner_memory.get_chunk(chunk_idx, "block").unwrap();
             if col_id == 2 {
-                // Multi-chunk zero-copy reassembled buffer.
-                assert_eq!(chunk.clone().count(), 3);
+                // Split sub-reads fill one contiguous BytesMut and unsplit into a single Bytes.
+                assert_eq!(chunk.clone().count(), 1);
             }
             assert_eq!(
                 chunk.slice(offsets).to_bytes().as_ref(),
