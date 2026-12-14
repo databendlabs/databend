@@ -173,6 +173,10 @@ impl RowsFetcher for ParquetRowsFetcher {
     type RawMetaBatch = RawParquetMetaBatch;
     type FetchState = ParquetFetchState;
 
+    fn max_meta_segments(&self) -> usize {
+        self.max_io_requests
+    }
+
     #[async_backtrace::framed]
     async fn initialize(&mut self) -> Result<()> {
         self.snapshot = self.table.read_table_snapshot().await?;

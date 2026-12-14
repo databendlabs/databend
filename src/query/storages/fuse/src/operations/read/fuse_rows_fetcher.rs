@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Projection;
+use databend_common_catalog::plan::split_prefix;
 use databend_common_catalog::plan::split_row_id;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -159,6 +160,12 @@ pub trait RowsFetcher: Send + Sync {
     type RawMetaBatch: Send + 'static;
     type FetchState: Send + 'static;
 
+    /// Maximum distinct segments fetched per `fetch_raw_metadata_batch` -> `decode_metadata_batch`
+    /// round so unprojected raw segment metadata stays bounded by `max_io_requests`.
+    fn max_meta_segments(&self) -> usize {
+        usize::MAX
+    }
+
     async fn initialize(&mut self) -> Result<()>;
 
     /// Async IO (`GlobalIORuntime`): fetch raw metadata without CPU decoding.
@@ -219,8 +226,14 @@ enum FetchStage<F: RowsFetcher> {
     Idle,
     Init,
     ScanInput,
-    FetchMetaIo(Vec<u64>),
-    DecodeMeta(F::RawMetaBatch),
+    FetchMetaIo {
+        batch: Vec<u64>,
+        rest: Vec<u64>,
+    },
+    DecodeMeta {
+        raw: F::RawMetaBatch,
+        rest: Vec<u64>,
+    },
     FetchBlocksIo(ActiveBatch<F::FetchState>),
     DecodeBlocks(ActiveBatch<F::FetchState>),
     Finished,
@@ -283,10 +296,10 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
         }
 
         match &self.stage {
-            FetchStage::Init | FetchStage::FetchMetaIo(_) | FetchStage::FetchBlocksIo(_) => {
+            FetchStage::Init | FetchStage::FetchMetaIo { .. } | FetchStage::FetchBlocksIo(_) => {
                 return Ok(Event::Async);
             }
-            FetchStage::ScanInput | FetchStage::DecodeMeta(_) | FetchStage::DecodeBlocks(_) => {
+            FetchStage::ScanInput | FetchStage::DecodeMeta { .. } | FetchStage::DecodeBlocks(_) => {
                 return Ok(Event::Sync);
             }
             FetchStage::Finished => {
@@ -324,12 +337,17 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
 
     fn process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.stage, FetchStage::Idle) {
-            FetchStage::DecodeMeta(raw) => {
+            FetchStage::DecodeMeta { raw, mut rest } => {
                 for (id, meta) in self.fetcher.decode_metadata_batch(raw)? {
                     if let Entry::Vacant(e) = self.metadata.entry(id) {
                         e.insert(meta);
                         self.metadata_order.push_back(id);
                     }
+                }
+                if !rest.is_empty() {
+                    let batch = pop_meta_segment_batch(&mut rest, self.fetcher.max_meta_segments());
+                    self.stage = FetchStage::FetchMetaIo { batch, rest };
+                    return Ok(());
                 }
                 self.discovered_cursor = self.pending_window_end;
                 self.process_scan_input()
@@ -370,12 +388,9 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
                     };
                 Ok(())
             }
-            FetchStage::FetchMetaIo(missing_block_ids) => {
-                let raw = self
-                    .fetcher
-                    .fetch_raw_metadata_batch(&missing_block_ids)
-                    .await?;
-                self.stage = FetchStage::DecodeMeta(raw);
+            FetchStage::FetchMetaIo { batch, rest } => {
+                let raw = self.fetcher.fetch_raw_metadata_batch(&batch).await?;
+                self.stage = FetchStage::DecodeMeta { raw, rest };
                 Ok(())
             }
             FetchStage::FetchBlocksIo(mut active) => {
@@ -544,9 +559,12 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
                             window_end,
                         );
                         if !missing_block_ids.is_empty() {
+                            let mut rest = missing_block_ids;
+                            let batch =
+                                pop_meta_segment_batch(&mut rest, self.fetcher.max_meta_segments());
                             self.pending_window_end = window_end;
                             self.input_data = Some(data);
-                            self.stage = FetchStage::FetchMetaIo(missing_block_ids);
+                            self.stage = FetchStage::FetchMetaIo { batch, rest };
                             return Ok(());
                         }
                         self.discovered_cursor = window_end;
@@ -742,6 +760,27 @@ impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
     }
 }
 
+fn pop_meta_segment_batch(missing: &mut Vec<u64>, max_segments: usize) -> Vec<u64> {
+    let cap = max_segments.max(1);
+    if missing.len() <= cap {
+        return std::mem::take(missing);
+    }
+    let mut segs = HashSet::with_capacity(cap);
+    let mut batch = Vec::new();
+    let mut rest = Vec::new();
+    for id in missing.drain(..) {
+        let seg = split_prefix(id).0;
+        if segs.contains(&seg) || segs.len() < cap {
+            segs.insert(seg);
+            batch.push(id);
+        } else {
+            rest.push(id);
+        }
+    }
+    *missing = rest;
+    batch
+}
+
 fn wrap_true_validity(column: &BlockEntry, num_rows: usize) -> BlockEntry {
     let (value, data_type) = (&column.value(), &column.data_type());
     let col = value.convert_to_full_column(data_type, num_rows);
@@ -788,6 +827,7 @@ mod tests {
         in_async: AtomicBool,
         meta_ids: AtomicUsize,
         meta_fetches: AtomicUsize,
+        max_meta_batch_segs: AtomicUsize,
         meta_decodes: AtomicUsize,
         row_bytes_calls: AtomicUsize,
         fetched_rows: AtomicUsize,
@@ -798,6 +838,7 @@ mod tests {
     struct TestFetcher {
         row_bytes: usize,
         io_rounds: usize,
+        max_meta_segs: usize,
         barrier: Option<Arc<Barrier>>,
         counters: Arc<TestCounters>,
     }
@@ -813,6 +854,10 @@ mod tests {
         type RawMetaBatch = Vec<u64>;
         type FetchState = TestState;
 
+        fn max_meta_segments(&self) -> usize {
+            self.max_meta_segs
+        }
+
         async fn initialize(&mut self) -> Result<()> {
             assert!(self.counters.in_async.load(Ordering::SeqCst));
             Ok(())
@@ -820,6 +865,10 @@ mod tests {
 
         async fn fetch_raw_metadata_batch(&self, block_ids: &[u64]) -> Result<Self::RawMetaBatch> {
             assert!(self.counters.in_async.load(Ordering::SeqCst));
+            let segs: HashSet<u64> = block_ids.iter().map(|id| split_prefix(*id).0).collect();
+            self.counters
+                .max_meta_batch_segs
+                .fetch_max(segs.len(), Ordering::SeqCst);
             self.counters.meta_fetches.fetch_add(1, Ordering::SeqCst);
             futures::stream::iter(block_ids.iter().copied())
                 .map(|id| async move {
@@ -922,6 +971,7 @@ mod tests {
                 TestFetcher {
                     row_bytes,
                     io_rounds,
+                    max_meta_segs: usize::MAX,
                     barrier,
                     counters: counters.clone(),
                 },
@@ -1084,6 +1134,33 @@ mod tests {
         );
         assert_eq!(h.counters.poll_io_calls.load(Ordering::SeqCst), 6);
         assert!(h.counters.meta_fetches.load(Ordering::SeqCst) >= 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn meta_batches_cap_distinct_segments_retained_per_round() -> Result<()> {
+        use databend_common_catalog::plan::compute_row_id_prefix;
+
+        let mut h = Harness::new(64, usize::MAX, 256, 8, 1, None);
+        h.proc().fetcher.max_meta_segs = 4;
+        // 20 distinct segments × 2 blocks each = 40 rows in one discovery window.
+        let mut ids = Vec::with_capacity(40);
+        for seg in 0..20u64 {
+            for blk in 0..2u64 {
+                ids.push(compute_row_id(compute_row_id_prefix(seg, blk), 0));
+            }
+        }
+        h.down.set_need_data();
+        h.up.push_data(Ok(DataBlock::new_from_columns(vec![
+            UInt64Type::from_data(ids),
+        ])));
+        h.up.finish();
+        let outs = h.drive(false).await?;
+        assert_eq!(outs.iter().map(DataBlock::num_rows).sum::<usize>(), 40);
+        assert_eq!(h.counters.max_meta_batch_segs.load(Ordering::SeqCst), 4);
+        assert_eq!(h.counters.meta_fetches.load(Ordering::SeqCst), 5);
+        assert_eq!(h.counters.meta_decodes.load(Ordering::SeqCst), 5);
+        assert_eq!(h.proc().discovery_rows_examined, 40);
         Ok(())
     }
 }
