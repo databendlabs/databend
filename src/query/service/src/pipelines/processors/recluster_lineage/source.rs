@@ -65,7 +65,6 @@ use databend_common_storages_fuse::operations::ReclusterIndexInput;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
-use databend_storages_common_index::RowMapping;
 use databend_storages_common_io::ReadSettings;
 use futures_util::FutureExt;
 use futures_util::StreamExt;
@@ -334,11 +333,11 @@ impl StreamState {
     }
 }
 
-/// Bridge from the lineage stream to the parallel index merge branch.
+/// Bridge from the lineage stream to the parallel index merge worker.
 struct IndexMerge {
     state: Arc<ReclusterIndexMergeState>,
     merged_names: Vec<String>,
-    mapping: OnceLock<Arc<RowMapping>>,
+    outputs: OnceLock<Vec<Vec<ReclusterIndexRowRange>>>,
 }
 
 impl IndexMerge {
@@ -346,17 +345,17 @@ impl IndexMerge {
         Self {
             merged_names: state.inputs.merged_names(),
             state,
-            mapping: OnceLock::new(),
+            outputs: OnceLock::new(),
         }
     }
 
     fn output_input(&self, output: usize, output_row: u64) -> Result<ReclusterIndexInput> {
-        let mapping = self
-            .mapping
+        let outputs = self
+            .outputs
             .get()
             .ok_or_else(|| ErrorCode::Internal("recluster index lineage is not published"))?;
         Ok(ReclusterIndexInput {
-            rows: mapping.output_lineage(output).to_vec(),
+            rows: outputs[output].clone(),
             output_row,
             merged_names: self.merged_names.clone(),
         })
@@ -387,6 +386,9 @@ impl LineageSource {
     /// Phase 1: reads and decodes cluster keys via `BlockReader`, merges them into the output
     /// lineage, and installs decoded key columns so Phase 2 never re-reads them.
     async fn init_state(&mut self) -> Result<()> {
+        if let Some(merge) = &self.index_merge {
+            merge.state.start();
+        }
         let key_reader = self
             .key_reader
             .take()
@@ -511,12 +513,11 @@ impl LineageSource {
             self.finished = true;
             return Ok(());
         }
-        // Publish lineage as soon as keys merge so the index branch runs while data columns stream.
+        // Publish lineage as soon as keys merge so the index worker runs while data columns stream.
         if let Some(merge) = &self.index_merge {
-            let mapping = merge
-                .state
-                .set_lineage(source_rows_from_plan(&self.input, &plan))?;
-            let _ = merge.mapping.set(mapping);
+            let rows = source_rows_from_plan(&self.input, &plan);
+            merge.state.set_lineage(rows.clone());
+            let _ = merge.outputs.set(rows);
         }
 
         let mut fields = Vec::with_capacity(num_runs);

@@ -28,10 +28,12 @@ const UNASSIGNED: u32 = u32::MAX;
 
 /// Where every row of one source goes: output ordinal and row within that output.
 struct SourceMap {
-    dest_ord: Vec<u16>,
+    dest_ord: Vec<u32>,
     dest_row: Vec<u32>,
-    /// Rows assigned to each output.
-    rows_per_output: Vec<u32>,
+    /// Set when every row of this source lands in a single output.
+    single_output: Option<u32>,
+    /// Sparse `(dest_ord, row_count)` sorted by `dest_ord` (only outputs with `row_count > 0`).
+    rows_per_output: Vec<(u32, u32)>,
 }
 
 /// Task-level source row to output row mapping of a recluster task, shared by every stage of
@@ -52,11 +54,11 @@ impl RowMapping {
     /// output `k` come from, in output row order. Every source row must be assigned exactly
     /// once: reclustering keeps all rows.
     pub fn build(source_rows: &[u32], outputs: Vec<Vec<SourceRows>>) -> io::Result<Self> {
-        if outputs.len() > u16::MAX as usize {
+        if outputs.len() > u32::MAX as usize {
             return Err(invalid(format!(
                 "{} outputs, at most {}",
                 outputs.len(),
-                u16::MAX
+                u32::MAX
             )));
         }
         let mut sources = source_rows
@@ -64,11 +66,13 @@ impl RowMapping {
             .map(|&rows| SourceMap {
                 dest_ord: vec![0; rows as usize],
                 dest_row: vec![UNASSIGNED; rows as usize],
-                rows_per_output: vec![0; outputs.len()],
+                single_output: None,
+                rows_per_output: Vec::new(),
             })
             .collect::<Vec<_>>();
         let mut output_rows = Vec::with_capacity(outputs.len());
         for (dest_ord, lineage) in outputs.iter().enumerate() {
+            let dest_ord_u32 = dest_ord as u32;
             let mut dest_row = 0u32;
             for origin in lineage {
                 if origin.rows.start >= origin.rows.end {
@@ -94,20 +98,32 @@ impl RowMapping {
                         )));
                     }
                     *slot = dest_row;
-                    map.dest_ord[row as usize] = dest_ord as u16;
+                    map.dest_ord[row as usize] = dest_ord_u32;
                     dest_row = dest_row
                         .checked_add(1)
                         .ok_or_else(|| invalid("output doc count exceeds UInt32"))?;
                 }
-                map.rows_per_output[dest_ord] += origin.rows.end - origin.rows.start;
+                let count = origin.rows.end - origin.rows.start;
+                if let Some((last_ord, last_count)) = map.rows_per_output.last_mut()
+                    && *last_ord == dest_ord_u32
+                {
+                    *last_count += count;
+                } else {
+                    map.rows_per_output.push((dest_ord_u32, count));
+                }
             }
             output_rows.push(dest_row);
         }
-        for (source, map) in sources.iter().enumerate() {
+        for (source, map) in sources.iter_mut().enumerate() {
             if let Some(row) = map.dest_row.iter().position(|slot| *slot == UNASSIGNED) {
                 return Err(invalid(format!(
                     "source {source} row {row} is assigned to no output"
                 )));
+            }
+            if map.rows_per_output.len() == 1
+                && map.rows_per_output[0].1 as usize == map.dest_row.len()
+            {
+                map.single_output = Some(map.rows_per_output[0].0);
             }
         }
         Ok(Self {
@@ -134,20 +150,32 @@ impl RowMapping {
     }
 
     #[inline]
-    pub fn destination(&self, source: usize, row: u32) -> (u16, u32) {
+    pub fn destination(&self, source: usize, row: u32) -> (u32, u32) {
         let map = &self.sources[source];
         (map.dest_ord[row as usize], map.dest_row[row as usize])
     }
 
+    /// The sole output receiving every row of `source`, if `source` is not split across outputs.
+    #[inline]
+    pub fn single_output(&self, source: usize) -> Option<usize> {
+        self.sources[source].single_output.map(|o| o as usize)
+    }
+
     /// Whether every row of `source` lands in output `dest_ord`.
+    #[inline]
     pub fn fully_in(&self, source: usize, dest_ord: usize) -> bool {
         let map = &self.sources[source];
-        map.rows_per_output[dest_ord] as usize == map.dest_row.len()
+        map.dest_row.is_empty() || map.single_output == Some(dest_ord as u32)
     }
 
     /// Rows of `source` that land in output `dest_ord`.
     pub fn rows_in(&self, source: usize, dest_ord: usize) -> u32 {
-        self.sources[source].rows_per_output[dest_ord]
+        let target = dest_ord as u32;
+        let entries = &self.sources[source].rows_per_output;
+        match entries.binary_search_by_key(&target, |&(ord, _)| ord) {
+            Ok(idx) => entries[idx].1,
+            Err(_) => 0,
+        }
     }
 
     /// Lineage ranges of `output` in output row order.
@@ -198,5 +226,21 @@ mod tests {
         assert!(RowMapping::build(&[2], vec![vec![rows(0, 1..1), rows(0, 0..2)]]).is_err());
         let fully = RowMapping::build(&[2], vec![vec![rows(0, 0..2)]]).unwrap();
         assert!(fully.fully_in(0, 0));
+        assert_eq!(fully.single_output(0), Some(0));
+    }
+
+    #[test]
+    fn test_mapping_supports_more_than_u16_max_outputs() {
+        let num_outputs = u16::MAX as usize + 100;
+        let outputs: Vec<Vec<SourceRows>> = (0..num_outputs as u32)
+            .map(|o| vec![rows(0, o..(o + 1))])
+            .collect();
+        let mapping = RowMapping::build(&[num_outputs as u32], outputs).unwrap();
+        assert_eq!(mapping.num_outputs(), num_outputs);
+        let last = (num_outputs - 1) as u32;
+        assert_eq!(mapping.destination(0, last), (last, 0));
+        assert_eq!(mapping.rows_in(0, last as usize), 1);
+        assert!(!mapping.fully_in(0, last as usize));
+        assert_eq!(mapping.single_output(0), None);
     }
 }

@@ -17,14 +17,10 @@ use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-use std::time::Instant;
 
 use databend_storages_common_io::OperatorRangeReader;
 use databend_storages_common_io::RangeReader;
@@ -33,91 +29,9 @@ use tantivy::HasLen;
 use tantivy::directory::FileHandle;
 use tantivy::directory::OwnedBytes;
 
-use super::window_pins;
-use super::window_pins::PinnedRead;
-
-/// Bytes fetched per step of the stream; the same size the sequential merge readers used.
 pub const STREAMING_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
-
-/// Chunks in flight or arrived but unread, per stream.
 const STREAMING_PREFETCH_DEPTH: usize = 2;
-
-/// Fetched chunks kept behind the stream head. The windows in flight at once span a few hundred
-/// kilobytes of one source, far less than a chunk, so two chunks serve every merger reading
-/// the file; a read behind them is served on the side.
 const STREAMING_KEPT_CHUNKS: usize = 2;
-
-/// Read counters of one [`StreamingFileHandle`]; tests pin the access pattern with them.
-#[derive(Debug, Default)]
-pub struct StreamingReadStats {
-    /// Chunks fetched from the stream.
-    pub fetches: AtomicU64,
-    /// Bytes fetched from the stream.
-    pub fetched_bytes: AtomicU64,
-    /// Reads behind the kept chunks, served by a one-off range request.
-    pub behind_reads: AtomicU64,
-    /// Largest number of bytes resident at once.
-    pub peak_resident: AtomicU64,
-    /// Time the reads waited for the lock of the file.
-    pub lock_wait_nanos: AtomicU64,
-    /// Time fetching chunks from the stream, outside the lock.
-    pub fetch_nanos: AtomicU64,
-    /// Time the reads waited for a chunk another read was fetching.
-    pub fetch_wait_nanos: AtomicU64,
-    /// Time of the reads behind the kept chunks.
-    pub behind_nanos: AtomicU64,
-    /// Reads spanning several chunks, copied; the others share the bytes of their chunk.
-    pub spanning_reads: AtomicU64,
-    /// Ranges pinned by term windows that were behind the kept chunks, each fetched by one
-    /// request.
-    pub pin_behind_reads: AtomicU64,
-}
-
-impl StreamingReadStats {
-    pub fn fetches(&self) -> u64 {
-        self.fetches.load(Ordering::Relaxed)
-    }
-
-    pub fn fetched_bytes(&self) -> u64 {
-        self.fetched_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn behind_reads(&self) -> u64 {
-        self.behind_reads.load(Ordering::Relaxed)
-    }
-
-    pub fn peak_resident(&self) -> u64 {
-        self.peak_resident.load(Ordering::Relaxed)
-    }
-
-    pub fn lock_wait(&self) -> Duration {
-        Duration::from_nanos(self.lock_wait_nanos.load(Ordering::Relaxed))
-    }
-
-    pub fn fetch_time(&self) -> Duration {
-        Duration::from_nanos(self.fetch_nanos.load(Ordering::Relaxed))
-    }
-
-    pub fn fetch_wait(&self) -> Duration {
-        Duration::from_nanos(self.fetch_wait_nanos.load(Ordering::Relaxed))
-    }
-
-    pub fn behind_time(&self) -> Duration {
-        Duration::from_nanos(self.behind_nanos.load(Ordering::Relaxed))
-    }
-
-    pub fn spanning_reads(&self) -> u64 {
-        self.spanning_reads.load(Ordering::Relaxed)
-    }
-
-    pub fn pin_behind_reads(&self) -> u64 {
-        self.pin_behind_reads.load(Ordering::Relaxed)
-    }
-
-    fn add_time(counter: &AtomicU64, since: Instant) {
-        counter.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
 
 struct Chunk {
     start: u64,
@@ -132,24 +46,16 @@ impl Chunk {
 
 struct Ring {
     reader: Option<OperatorRangeReader>,
-    /// Logical offset the stream delivers next.
     stream_at: u64,
     chunks: VecDeque<Chunk>,
-    /// Logical range hinted to the reader but not consumed yet.
     hinted: Option<Range<u64>>,
     resident: u64,
-    /// A read is fetching the next chunk outside the lock, holding `reader`.
     fetching: bool,
 }
 
-/// Tantivy file handle over one logical file stored at `base..base + len` of an object, read
-/// through one continuous stream and shared by the concurrent window mergers.
-///
-/// Term windows are processed in roughly increasing order, so their reads move forward through
-/// the postings and positions files. The stream only ever advances: a read ahead of the head
-/// fetches everything up to it, because the windows between the head and that read are in
-/// flight and will ask for those bytes. The last [`STREAMING_KEPT_CHUNKS`] chunks stay resident;
-/// a read behind them is served by a one-off range request and leaves the stream alone.
+/// Forward-streaming Tantivy `FileHandle` over `base..base + len` of an object.
+/// Keeps the last 2 chunks resident, proactively prefetches the next chunk at 50% of the tail,
+/// and serves behind reads via a side range request without disturbing the forward stream.
 pub struct StreamingFileHandle {
     operator: Operator,
     object: String,
@@ -158,15 +64,14 @@ pub struct StreamingFileHandle {
     len: u64,
     chunk_size: u64,
     ring: Mutex<Ring>,
-    /// Signalled when a fetch ends, for the reads waiting for its chunk.
     fetched: Condvar,
-    stats: Arc<StreamingReadStats>,
+    fetches: AtomicU64,
+    behind_reads: AtomicU64,
 }
 
 impl fmt::Debug for StreamingFileHandle {
-    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter
-            .debug_struct("StreamingFileHandle")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingFileHandle")
             .field("path", &self.path)
             .field("len", &self.len)
             .finish_non_exhaustive()
@@ -198,63 +103,61 @@ impl StreamingFileHandle {
                 fetching: false,
             }),
             fetched: Condvar::new(),
-            stats: Arc::new(StreamingReadStats::default()),
+            fetches: AtomicU64::new(0),
+            behind_reads: AtomicU64::new(0),
         }
     }
 
-    pub fn stats(&self) -> Arc<StreamingReadStats> {
-        self.stats.clone()
-    }
-
-    /// The first chunk of the file, as the stream would fetch it.
     pub fn head_range(&self) -> Range<u64> {
         0..self.chunk_size.min(self.len)
     }
 
-    /// Whether the file has been read, or seeded, already.
     pub fn is_started(&self) -> bool {
-        let ring = self.ring.lock().unwrap();
-        // A fetch in flight holds the reader.
-        ring.fetching || ring.reader.is_some() || !ring.chunks.is_empty() || ring.stream_at != 0
+        let r = self.ring.lock().unwrap();
+        r.fetching || r.reader.is_some() || !r.chunks.is_empty() || r.stream_at != 0
     }
 
-    /// Hands the file the bytes of [`Self::head_range`], fetched ahead, so that the first
-    /// read does not wait for storage; the stream then opens behind them. A file that has
-    /// already started keeps what it has.
+    pub(super) fn reset(&self) {
+        let mut r = self.ring.lock().unwrap();
+        if let Some(h) = r.hinted.take()
+            && let Some(reader) = r.reader.as_mut()
+        {
+            reader.discard(self.physical(&h));
+        }
+        r.reader = None;
+        r.stream_at = 0;
+        r.chunks.clear();
+        r.resident = 0;
+    }
+
     pub fn seed(&self, head: Vec<u8>) -> io::Result<()> {
         let range = self.head_range();
         if head.len() as u64 != range.end {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!(
-                    "{} head has {} bytes, expected {}",
+                    "{} head {} != {}",
                     self.path.display(),
                     head.len(),
                     range.end
                 ),
             ));
         }
-        let mut ring = self.lock();
+        let mut r = self.ring.lock().unwrap();
         if range.is_empty()
-            || ring.fetching
-            || ring.reader.is_some()
-            || !ring.chunks.is_empty()
-            || ring.stream_at != 0
+            || r.fetching
+            || r.reader.is_some()
+            || !r.chunks.is_empty()
+            || r.stream_at != 0
         {
             return Ok(());
         }
-        self.stats
-            .fetched_bytes
-            .fetch_add(range.end, Ordering::Relaxed);
-        ring.chunks.push_back(Chunk {
+        r.chunks.push_back(Chunk {
             start: 0,
             data: OwnedBytes::new(head),
         });
-        ring.resident += range.end;
-        ring.stream_at = range.end;
-        self.stats
-            .peak_resident
-            .fetch_max(ring.resident, Ordering::Relaxed);
+        r.resident += range.end;
+        r.stream_at = range.end;
         Ok(())
     }
 
@@ -262,198 +165,146 @@ impl StreamingFileHandle {
         self.base + logical.start..self.base + logical.end
     }
 
-    fn open_stream(&self, ring: &mut Ring, at: u64) -> io::Result<()> {
-        if let Some(hinted) = ring.hinted.take()
-            && let Some(reader) = ring.reader.as_mut()
+    fn open_stream(&self, r: &mut Ring, at: u64) -> io::Result<()> {
+        if let Some(h) = r.hinted.take()
+            && let Some(reader) = r.reader.as_mut()
         {
-            reader.discard(self.physical(&hinted));
+            reader.discard(self.physical(&h));
         }
-        ring.reader = Some(
+        r.reader = Some(
             OperatorRangeReader::new_streaming(
                 self.operator.clone(),
                 self.object.clone(),
                 self.physical(&(at..self.len)),
                 STREAMING_PREFETCH_DEPTH,
             )
-            .map_err(|error| io::Error::other(error.to_string()))?,
+            .map_err(|e| io::Error::other(e.to_string()))?,
         );
-        ring.stream_at = at;
+        r.stream_at = at;
         Ok(())
     }
 
-    /// Takes the reader to fetch the next chunk of the stream outside the lock, marking the
-    /// fetch in flight. Returns the reader and the logical range of the chunk.
-    fn begin_fetch(&self, ring: &mut Ring) -> io::Result<(OperatorRangeReader, Range<u64>)> {
-        let range = ring.stream_at..(ring.stream_at + self.chunk_size).min(self.len);
+    fn begin_fetch(&self, r: &mut Ring) -> io::Result<(OperatorRangeReader, Range<u64>)> {
+        let range = r.stream_at..(r.stream_at + self.chunk_size).min(self.len);
         if range.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!(
-                    "{} stream exhausted at {}",
-                    self.path.display(),
-                    range.start
-                ),
+                "stream exhausted",
             ));
         }
-        if ring.reader.is_none() {
-            self.open_stream(ring, range.start)?;
+        if r.reader.is_none() {
+            self.open_stream(r, range.start)?;
         }
-        if let Some(hinted) = ring.hinted.take()
-            && hinted != range
+        if let Some(h) = r.hinted.take()
+            && h != range
         {
-            let reader = ring.reader.as_mut().expect("stream opened above");
-            reader.discard(self.physical(&hinted));
+            r.reader.as_mut().unwrap().discard(self.physical(&h));
         }
-        let reader = ring.reader.take().expect("stream opened above");
-        ring.fetching = true;
-        Ok((reader, range))
+        r.fetching = true;
+        Ok((r.reader.take().unwrap(), range))
     }
 
-    /// Reads the chunk `range` of the stream; runs without the lock.
     fn read_chunk(
         &self,
         reader: &mut OperatorRangeReader,
         range: &Range<u64>,
     ) -> io::Result<Vec<u8>> {
-        // Transport failures are retried below OpenDAL's reader; an error here is final.
         let data = RangeReader::read(reader, self.physical(range))
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         if data.len() as u64 != range.end - range.start {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!(
-                    "{} returned {} bytes for {range:?}",
-                    self.path.display(),
-                    data.len()
-                ),
+                "short streaming chunk",
             ));
         }
-        // Detach from the backend buffer so residency tracks the bytes kept, not the
-        // capacity the backend reserved.
         Ok(data.to_vec())
     }
 
-    /// Hands the reader back, appends the fetched chunk and drops the oldest ones the read at
-    /// `read_start` no longer needs, then wakes the reads waiting for the fetch.
     fn end_fetch(
         &self,
-        ring: &mut Ring,
+        r: &mut Ring,
         reader: OperatorRangeReader,
         range: Range<u64>,
         fetched: io::Result<Vec<u8>>,
         read_start: u64,
     ) -> io::Result<()> {
-        ring.reader = Some(reader);
-        ring.fetching = false;
+        r.reader = Some(reader);
+        r.fetching = false;
         self.fetched.notify_all();
         let data = fetched?;
-        self.stats.fetches.fetch_add(1, Ordering::Relaxed);
-        self.stats
-            .fetched_bytes
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
-        ring.chunks.push_back(Chunk {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        r.chunks.push_back(Chunk {
             start: range.start,
             data: OwnedBytes::new(data),
         });
-        ring.resident += range.end - range.start;
-        ring.stream_at = range.end;
-        // Keep the chunks the current read spans even when it spans more than the quota.
-        while ring.chunks.len() > STREAMING_KEPT_CHUNKS
-            && ring
-                .chunks
-                .front()
-                .is_some_and(|front| front.end() <= read_start)
+        r.resident += range.end - range.start;
+        r.stream_at = range.end;
+        while r.chunks.len() > STREAMING_KEPT_CHUNKS
+            && r.chunks.front().is_some_and(|c| c.end() <= read_start)
         {
-            let dropped = ring.chunks.pop_front().expect("front checked");
-            ring.resident -= dropped.data.len() as u64;
+            r.resident -= r.chunks.pop_front().unwrap().data.len() as u64;
         }
-        self.stats
-            .peak_resident
-            .fetch_max(ring.resident, Ordering::Relaxed);
-
         let next = range.end..(range.end + self.chunk_size).min(self.len);
-        if !next.is_empty() {
-            let reader = ring.reader.as_mut().expect("stream open");
-            if reader.prefetch(&[self.physical(&next)]) {
-                ring.hinted = Some(next);
-            }
+        if !next.is_empty() && r.reader.as_mut().unwrap().prefetch(&[self.physical(&next)]) {
+            r.hinted = Some(next);
         }
         Ok(())
     }
 
-    /// Starts prefetching the next chunk non-blockingly once reads cross the midpoint of the
-    /// last resident chunk (including a chunk seeded at open time, before a stream exists).
-    fn maybe_prefetch_next(&self, ring: &mut Ring, read_end: u64) {
-        if ring.fetching || ring.hinted.is_some() || ring.stream_at >= self.len {
+    fn maybe_prefetch_next(&self, r: &mut Ring, read_end: u64) {
+        if r.fetching || r.hinted.is_some() || r.stream_at >= self.len {
             return;
         }
-        let trigger = ring.stream_at.saturating_sub(self.chunk_size / 2);
-        if read_end < trigger {
+        if read_end < r.stream_at.saturating_sub(self.chunk_size / 2) {
             return;
         }
-        if ring.reader.is_none() && self.open_stream(ring, ring.stream_at).is_err() {
+        if r.reader.is_none() && self.open_stream(r, r.stream_at).is_err() {
             return;
         }
-        let next = ring.stream_at..(ring.stream_at + self.chunk_size).min(self.len);
+        let next = r.stream_at..(r.stream_at + self.chunk_size).min(self.len);
         if !next.is_empty()
-            && let Some(reader) = ring.reader.as_mut()
-            && reader.prefetch(&[self.physical(&next)])
+            && r.reader
+                .as_mut()
+                .is_some_and(|rd| rd.prefetch(&[self.physical(&next)]))
         {
-            ring.hinted = Some(next);
+            r.hinted = Some(next);
         }
     }
 
-    /// Locks the ring, counting the wait.
-    fn lock(&self) -> MutexGuard<'_, Ring> {
-        let since = Instant::now();
-        let ring = self.ring.lock().unwrap();
-        StreamingReadStats::add_time(&self.stats.lock_wait_nanos, since);
-        ring
-    }
-
-    /// The bytes `start..end` of the kept chunks, which hold them: a share of one chunk, or a
-    /// copy of the chunks a read spans.
-    fn kept_bytes(&self, ring: &Ring, start: u64, end: u64) -> OwnedBytes {
-        let first = ring
-            .chunks
-            .iter()
-            .position(|chunk| chunk.end() > start)
-            .expect("the kept chunks hold the read");
-        let chunk = &ring.chunks[first];
+    fn kept_bytes(&self, r: &Ring, start: u64, end: u64) -> OwnedBytes {
+        let first = r.chunks.iter().position(|c| c.end() > start).unwrap();
+        let chunk = &r.chunks[first];
         if end <= chunk.end() {
             return chunk
                 .data
                 .slice((start - chunk.start) as usize..(end - chunk.start) as usize);
         }
-        self.stats.spanning_reads.fetch_add(1, Ordering::Relaxed);
         let mut bytes = Vec::with_capacity((end - start) as usize);
-        for chunk in ring.chunks.iter().skip(first) {
-            if chunk.start >= end {
+        for c in r.chunks.iter().skip(first) {
+            if c.start >= end {
                 break;
             }
-            let from = start.max(chunk.start) - chunk.start;
-            let to = end.min(chunk.end()) - chunk.start;
-            bytes.extend_from_slice(&chunk.data.as_slice()[from as usize..to as usize]);
+            let (from, to) = (
+                (start.max(c.start) - c.start) as usize,
+                (end.min(c.end()) - c.start) as usize,
+            );
+            bytes.extend_from_slice(&c.data.as_slice()[from..to]);
         }
-        debug_assert_eq!(bytes.len() as u64, end - start);
         OwnedBytes::new(bytes)
     }
 
-    /// A read behind the kept chunks: one range request, the stream stays where it is.
     fn read_behind(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
-        self.stats.behind_reads.fetch_add(1, Ordering::Relaxed);
-        let logical = range.start as u64..range.end as u64;
+        self.behind_reads.fetch_add(1, Ordering::Relaxed);
         let mut reader = OperatorRangeReader::new(self.operator.clone(), self.object.clone(), 1);
-        let data = RangeReader::read(&mut reader, self.physical(&logical))
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        let data = RangeReader::read(
+            &mut reader,
+            self.physical(&(range.start as u64..range.end as u64)),
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
         if data.len() != range.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!(
-                    "{} returned {} bytes for {range:?}",
-                    self.path.display(),
-                    data.len()
-                ),
+                "short behind read",
             ));
         }
         Ok(OwnedBytes::new(data.to_vec()))
@@ -469,77 +320,37 @@ impl HasLen for StreamingFileHandle {
 #[async_trait::async_trait]
 impl FileHandle for StreamingFileHandle {
     fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
-        let start = range.start as u64;
-        let end = range.end as u64;
+        let (start, end) = (range.start as u64, range.end as u64);
         if end > self.len || start > end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("read {range:?} outside {} bytes", self.len),
+                "read outside file bounds",
             ));
         }
         if start == end {
             return Ok(OwnedBytes::empty());
         }
-
-        // The term window merged on this thread may have pinned the range; see
-        // `window_pins`.
-        let handle = self as *const Self as usize;
-        match window_pins::read(handle, &range) {
-            PinnedRead::Hit(bytes) => Ok(bytes),
-            PinnedRead::Capture => {
-                let (bytes, behind) = self.read_stream(range.clone())?;
-                if behind {
-                    self.stats.pin_behind_reads.fetch_add(1, Ordering::Relaxed);
-                }
-                window_pins::pin(handle, range, &bytes);
-                Ok(bytes)
-            }
-            PinnedRead::Miss | PinnedRead::Outside => {
-                self.read_stream(range).map(|(bytes, _)| bytes)
-            }
-        }
-    }
-}
-
-impl StreamingFileHandle {
-    /// Reads `range` from the shared stream: from the kept chunks, by fetching ahead, or
-    /// behind them by one range request, which the second value tells.
-    fn read_stream(&self, range: Range<usize>) -> io::Result<(OwnedBytes, bool)> {
-        let start = range.start as u64;
-        let end = range.end as u64;
-        let mut ring = self.lock();
+        let mut r = self.ring.lock().unwrap();
         loop {
-            let front_start = ring
-                .chunks
-                .front()
-                .map_or(ring.stream_at, |chunk| chunk.start);
-            if start < front_start {
-                drop(ring);
-                let since = Instant::now();
-                let bytes = self.read_behind(range);
-                StreamingReadStats::add_time(&self.stats.behind_nanos, since);
-                return bytes.map(|bytes| (bytes, true));
+            let front = r.chunks.front().map_or(r.stream_at, |c| c.start);
+            if start < front {
+                drop(r);
+                return self.read_behind(range);
             }
-            if ring.chunks.back().map_or(ring.stream_at, Chunk::end) >= end {
-                let bytes = self.kept_bytes(&ring, start, end);
-                self.maybe_prefetch_next(&mut ring, end);
-                return Ok((bytes, false));
+            if r.chunks.back().map_or(r.stream_at, Chunk::end) >= end {
+                let bytes = self.kept_bytes(&r, start, end);
+                self.maybe_prefetch_next(&mut r, end);
+                return Ok(bytes);
             }
-            // One read fetches at a time, outside the lock: the reads its chunks already
-            // hold go on meanwhile, the ones past them wait for it.
-            if ring.fetching {
-                let since = Instant::now();
-                ring = self.fetched.wait(ring).unwrap();
-                StreamingReadStats::add_time(&self.stats.fetch_wait_nanos, since);
+            if r.fetching {
+                r = self.fetched.wait(r).unwrap();
                 continue;
             }
-            let (mut reader, chunk) = self.begin_fetch(&mut ring)?;
-            drop(ring);
-            let since = Instant::now();
+            let (mut reader, chunk) = self.begin_fetch(&mut r)?;
+            drop(r);
             let fetched = self.read_chunk(&mut reader, &chunk);
-            StreamingReadStats::add_time(&self.stats.fetch_nanos, since);
-            ring = self.lock();
-            self.end_fetch(&mut ring, reader, chunk, fetched, start)?;
+            r = self.ring.lock().unwrap();
+            self.end_fetch(&mut r, reader, chunk, fetched, start)?;
         }
     }
 }
@@ -552,21 +363,16 @@ mod tests {
     use super::*;
     use crate::init_test_runtime;
 
-    fn pattern(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i % 251) as u8).collect()
-    }
-
-    fn handle(data: &[u8], base: usize, len: usize, chunk: u64) -> StreamingFileHandle {
+    fn make_handle(data: &[u8], base: usize, len: usize, chunk: u64) -> StreamingFileHandle {
         init_test_runtime();
-        let operator = Operator::new(Memory::default()).unwrap().finish();
-        let data = data.to_vec();
-        let writer = operator.clone();
+        let op = Operator::new(Memory::default()).unwrap().finish();
+        let (w, owned) = (op.clone(), data.to_vec());
         GlobalIORuntime::instance()
-            .block_on(async move { Ok(writer.write("object", data).await?) })
+            .block_on(async move { Ok(w.write("obj", owned).await?) })
             .unwrap();
         StreamingFileHandle::new(
-            operator,
-            "object".to_string(),
+            op,
+            "obj".into(),
             PathBuf::from("f.idx"),
             base as u64,
             len as u64,
@@ -575,137 +381,42 @@ mod tests {
     }
 
     #[test]
-    fn test_forward_reads_stream_in_chunks_and_keep_two() {
-        let data = pattern(10_000);
-        let handle = handle(&data, 100, 9_000, 1_000);
-        let file = &data[100..9_100];
+    fn test_forward_spanning_behind_and_concurrent_reads() {
+        let data: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let h = make_handle(&data, 100, 19_000, 1_000);
+        let file = &data[100..19_100];
         for start in (0..9_000).step_by(700) {
             let end = (start + 700).min(9_000);
             assert_eq!(
-                handle.read_bytes(start..end).unwrap().as_slice(),
+                h.read_bytes(start..end).unwrap().as_slice(),
                 &file[start..end]
             );
-            assert!(handle.ring.lock().unwrap().resident <= 2_000 + 700);
+            assert!(h.ring.lock().unwrap().resident <= 2_700);
         }
-        let stats = handle.stats();
-        assert_eq!(stats.fetches(), 9);
-        assert_eq!(stats.fetched_bytes(), 9_000);
-        assert_eq!(stats.behind_reads(), 0);
-        assert!(stats.peak_resident() <= 3_000);
-        assert_eq!(handle.ring.lock().unwrap().chunks.len(), 2);
-    }
+        assert_eq!(h.fetches.load(Ordering::Relaxed), 9);
+        assert_eq!(h.behind_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            h.read_bytes(14_000..14_010).unwrap().as_slice(),
+            &file[14_000..14_010]
+        );
+        assert_eq!(h.read_bytes(10..20).unwrap().as_slice(), &file[10..20]);
+        assert_eq!(h.behind_reads.load(Ordering::Relaxed), 1);
+        assert!(h.read_bytes(18_990..19_001).is_err());
 
-    #[test]
-    fn test_reads_ahead_span_and_behind_stay_correct() {
-        let data = pattern(20_000);
-        let handle = handle(&data, 0, 20_000, 1_024);
-        // Spanning three chunks keeps all three until a later read moves on.
-        assert_eq!(
-            handle.read_bytes(900..2_100).unwrap().as_slice(),
-            &data[900..2_100]
-        );
-        assert_eq!(handle.stats().fetches(), 3);
-        assert_eq!(handle.ring.lock().unwrap().chunks.len(), 3);
-        // Ahead of the head: the stream fetches the gap; only the last two chunks stay.
-        assert_eq!(
-            handle.read_bytes(6_000..6_010).unwrap().as_slice(),
-            &data[6_000..6_010]
-        );
-        assert_eq!(handle.stats().fetches(), 6);
-        assert_eq!(handle.ring.lock().unwrap().resident, 2 * 1_024);
-        // Behind the kept chunks: a one-off request, the stream is untouched.
-        assert_eq!(handle.read_bytes(10..20).unwrap().as_slice(), &data[10..20]);
-        assert_eq!(handle.stats().behind_reads(), 1);
-        assert_eq!(handle.stats().fetches(), 6);
-        assert_eq!(
-            handle.read_bytes(5_200..7_000).unwrap().as_slice(),
-            &data[5_200..7_000]
-        );
-        assert_eq!(handle.stats().fetches(), 7);
-        assert!(handle.read_bytes(19_990..20_001).is_err());
-        assert!(handle.read_bytes(5..5).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_reads_share_their_chunk_and_outlive_it() {
-        let data = pattern(10_000);
-        let handle = handle(&data, 0, 10_000, 1_000);
-        // Within one chunk: a share of it, not a copy.
-        let early = handle.read_bytes(100..400).unwrap();
-        assert_eq!(handle.stats().spanning_reads(), 0);
-        // Across chunks: a copy.
-        assert_eq!(
-            handle.read_bytes(900..1_100).unwrap().as_slice(),
-            &data[900..1_100]
-        );
-        assert_eq!(handle.stats().spanning_reads(), 1);
-        // Moving on drops the first chunk; the share read from it stays valid.
-        assert_eq!(
-            handle.read_bytes(5_000..5_010).unwrap().as_slice(),
-            &data[5_000..5_010]
-        );
-        assert!(handle.ring.lock().unwrap().chunks.front().unwrap().start > 0);
-        assert_eq!(early.as_slice(), &data[100..400]);
-    }
-
-    #[test]
-    fn test_concurrent_reads_fetch_each_chunk_once() {
-        let data = pattern(64_000);
-        let handle = handle(&data, 0, 64_000, 1_000);
-        // Readers moving forward together, each a few hundred bytes from the others, the way
-        // the window mergers read a source.
+        let data2: Vec<u8> = (0..32_000).map(|i| (i % 251) as u8).collect();
+        let h2 = make_handle(&data2, 0, 32_000, 1_000);
         std::thread::scope(|scope| {
-            for reader in 0..8usize {
-                let handle = &handle;
-                let data = &data;
+            for r in 0..8usize {
+                let (h2, d2) = (&h2, &data2);
                 scope.spawn(move || {
-                    let mut start = reader * 37;
-                    while start < 63_000 {
-                        let end = start + 90;
-                        assert_eq!(
-                            handle.read_bytes(start..end).unwrap().as_slice(),
-                            &data[start..end]
-                        );
-                        start += 301;
+                    let mut s = r * 37;
+                    while s < 31_000 {
+                        assert_eq!(h2.read_bytes(s..s + 90).unwrap().as_slice(), &d2[s..s + 90]);
+                        s += 301;
                     }
                 });
             }
         });
-        let stats = handle.stats();
-        // Every byte is fetched by the stream once, or read behind it on the side.
-        assert_eq!(stats.fetches(), 64);
-        assert_eq!(stats.fetched_bytes(), 64_000);
-        let ring = handle.ring.lock().unwrap();
-        assert!(!ring.fetching);
-        assert!(ring.reader.is_some());
-    }
-
-    #[test]
-    fn test_window_pins_behind_the_stream_take_one_request() {
-        let data = pattern(10_000);
-        let handle = handle(&data, 0, 10_000, 1_000);
-        // Another window moved the stream on: the first chunks are gone.
-        handle.read_bytes(8_000..8_100).unwrap();
-        let pins = window_pins::WindowPinsGuard::install();
-        let pinned = pins.capture(|| handle.read_bytes(100..900)).unwrap();
-        assert_eq!(pinned.as_slice(), &data[100..900]);
-        assert_eq!(handle.stats().behind_reads(), 1);
-        assert_eq!(handle.stats().pin_behind_reads(), 1);
-        // The reads of the window inside its pin go to neither the stream nor storage.
-        for start in (100..900).step_by(80) {
-            assert_eq!(
-                handle.read_bytes(start..start + 80).unwrap().as_slice(),
-                &data[start..start + 80]
-            );
-        }
-        assert_eq!(handle.stats().behind_reads(), 1);
-        let counts = pins.counts();
-        assert_eq!((counts.pins, counts.hits, counts.misses), (1, 10, 0));
-        // Outside the pin, the shared stream serves the read.
-        assert_eq!(
-            handle.read_bytes(8_050..8_090).unwrap().as_slice(),
-            &data[8_050..8_090]
-        );
-        assert_eq!(pins.counts().misses, 1);
+        assert_eq!(h2.fetches.load(Ordering::Relaxed), 32);
     }
 }

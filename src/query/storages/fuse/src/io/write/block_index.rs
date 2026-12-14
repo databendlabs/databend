@@ -17,14 +17,12 @@
 //! Specs share ordinary writer configuration with optional, source-validated merge admission.
 //! Immutable specs carry no output locations: each writer binds a fresh location from context.
 
-use std::any::Any;
 use std::collections::HashMap;
-use std::fmt;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
-use databend_common_catalog::table_context::AbortChecker;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -32,8 +30,6 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_index::BloomIndex;
-use databend_storages_common_index::RowMapping;
-use databend_storages_common_index::SourceRows;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
@@ -179,146 +175,47 @@ pub struct BlockIndexMergeSource<'a> {
     pub indexes: &'a [BlockIndexMeta],
 }
 
-/// Consecutive rows of one source, in the order they appear in an output.
-pub type BlockIndexSourceRows = SourceRows;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockIndexSourceRows {
+    pub source: u32,
+    pub rows: Range<u32>,
+}
 
-/// Default size of a merge partition, in bytes of index data read for it.
-pub const BLOCK_INDEX_MERGE_PARTITION_BYTES: u64 = 1 << 20;
+pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
-/// What a merge needs from the table and the query.
-#[derive(Clone)]
+/// The caller verifies complete lineage; each output batch preserves source row order.
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
-    /// Names the merged index objects, as the output blocks are named.
     pub table_meta_timestamps: TableMetaTimestamps,
-    pub abort_checker: AbortChecker,
-    /// Work per partition; see [`BLOCK_INDEX_MERGE_PARTITION_BYTES`].
-    pub partition_bytes: u64,
+    pub outputs: Vec<Vec<BlockIndexSourceRows>>,
+    pub threads: usize,
+    pub max_live_writer_bytes: usize,
+    pub check_interrupt: BlockIndexMergeCheck,
 }
 
-/// The part of one partition that belongs to `output`. What it holds is the index kind's
-/// business; the pipeline only routes it.
-pub struct BlockIndexSlice {
-    pub output: u32,
-    /// Bytes the slice holds in memory.
-    pub bytes: usize,
-    data: Box<dyn Any + Send + Sync>,
+#[derive(Debug, Default)]
+pub struct WrittenBlockIndexOutput {
+    pub inverted: Vec<WrittenInvertedIndex>,
 }
 
-impl BlockIndexSlice {
-    pub fn new<T: Any + Send + Sync>(output: u32, bytes: usize, data: T) -> Self {
-        Self {
-            output,
-            bytes,
-            data: Box::new(data),
-        }
-    }
+/// Prepared merge capability of a block-index spec.
+pub trait BlockIndexMerge: Send + Sync {
+    fn index_name(&self) -> &str;
 
-    pub fn downcast<T: Any>(self) -> Result<T> {
-        match self.data.downcast::<T>() {
-            Ok(data) => Ok(*data),
-            Err(_) => Err(ErrorCode::Internal(format!(
-                "block index slice is not a {}",
-                std::any::type_name::<T>()
-            ))),
-        }
-    }
-}
-
-impl fmt::Debug for BlockIndexSlice {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockIndexSlice")
-            .field("output", &self.output)
-            .finish_non_exhaustive()
-    }
-}
-
-/// One source of one index, being opened or opened for a merge. What it holds is the index
-/// kind's business.
-pub struct BlockIndexOpenedSource {
-    data: Box<dyn Any + Send + Sync>,
-}
-
-impl BlockIndexOpenedSource {
-    pub fn new<T: Any + Send + Sync>(data: T) -> Self {
-        Self {
-            data: Box::new(data),
-        }
-    }
-
-    pub fn downcast<T: Any>(self) -> Result<T> {
-        match self.data.downcast::<T>() {
-            Ok(data) => Ok(*data),
-            Err(_) => Err(ErrorCode::Internal(format!(
-                "opened block index source is not a {}",
-                std::any::type_name::<T>()
-            ))),
-        }
-    }
-
-    pub fn downcast_ref<T: Any>(&self) -> Result<&T> {
-        match self.data.downcast_ref::<T>() {
-            Some(data) => Ok(data),
-            None => Err(ErrorCode::Internal(format!(
-                "opened block index source is not a {}",
-                std::any::type_name::<T>()
-            ))),
-        }
-    }
-}
-
-impl fmt::Debug for BlockIndexOpenedSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockIndexOpenedSource")
-            .finish_non_exhaustive()
-    }
-}
-
-/// A merged index of one output, written and ready to be recorded in its block metadata.
-pub trait BlockIndexMerged: Send + Sync + fmt::Debug {
-    fn apply(self: Box<Self>, block: &mut BlockMeta) -> Result<()>;
-}
-
-/// A merge of one index across the sources of a recluster task, with its sources open and its
-/// work cut into ordered partitions. Partitions are read on several threads at once; each
-/// output then replays its slices in partition order into one writer.
-pub trait BlockIndexMerger: Send + Sync {
-    fn num_partitions(&self) -> usize;
-
-    /// Partition `partition` across every source, its rows mapped to their outputs: one slice
-    /// per output, in output order.
-    fn partition(&self, mapping: &RowMapping, partition: usize) -> Result<Vec<BlockIndexSlice>>;
-
-    /// Whether [`Self::prepare_output`] has work to do.
-    fn prepares_outputs(&self) -> bool {
-        false
-    }
-
-    /// Does the part of `output` that depends on the sources and the row mapping only, ahead
-    /// of its writer and on another thread, while the partitions are read. A writer that
-    /// comes first does that part itself.
-    fn prepare_output(&self, _mapping: &RowMapping, _output: usize) -> Result<()> {
+    /// Optional upfront source open / prefetch step overlapped with the data branch.
+    fn prepare(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
         Ok(())
     }
 
-    /// The writer merging `output`; it receives the output's slices in partition order.
-    fn merge_writer(
-        &self,
-        mapping: Arc<RowMapping>,
-        output: usize,
-    ) -> Result<Box<dyn BlockIndexMergeWriter>>;
-}
+    fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>>;
 
-/// Writes one output of one index from its slices, appended in partition order.
-pub trait BlockIndexMergeWriter: Send {
-    fn append(&mut self, slice: BlockIndexSlice) -> Result<()>;
-
-    /// Writes the index. The output's block may still be in the making, so the result is
-    /// recorded in its metadata later.
-    fn finish(self: Box<Self>) -> Result<Box<dyn BlockIndexMerged>>;
+    fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
 }
 
 pub fn create_block_index_specs(
@@ -361,60 +258,12 @@ pub trait BlockIndexSpec: Send + Sync {
         None
     }
 
-    /// Whether this index can be merged from `sources` instead of rebuilt. Metadata only;
-    /// called while the pipeline is built.
-    fn can_merge(&self, _sources: &[BlockIndexMergeSource<'_>]) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Object and byte range that opening `source` reads first, for the pipeline to fetch off
-    /// the executor threads and pass to [`Self::open_merge_source`].
-    fn merge_source_prefetch(
+    /// None means rebuild; errors from a selected merge must not fall back to rebuilding.
+    fn prepare_merge(
         &self,
-        _source: &BlockIndexMergeSource<'_>,
-    ) -> Option<(String, Range<u64>)> {
-        None
-    }
-
-    /// Starts opening one source of an index `can_merge` accepted. Sources open independently
-    /// of each other, on several threads. Called while the pipeline runs: an error here, in
-    /// [`Self::finish_merge_source`] or in [`Self::new_merger`] must not fall back to
-    /// rebuilding.
-    fn open_merge_source(
-        &self,
-        _source: &BlockIndexMergeSource<'_>,
-        _prefetched: Option<Buffer>,
-        _context: &BlockIndexMergeContext,
-    ) -> Result<BlockIndexOpenedSource> {
-        Err(ErrorCode::Internal("this block index kind does not merge"))
-    }
-
-    /// Objects and byte ranges the merge reads first from the source being opened, for the
-    /// pipeline to fetch off the executor threads as well.
-    fn merge_source_warmup(
-        &self,
-        _opening: &BlockIndexOpenedSource,
-    ) -> Result<Vec<(String, Range<u64>)>> {
-        Ok(vec![])
-    }
-
-    /// Ends opening a source with the bytes of [`Self::merge_source_warmup`], in its order.
-    fn finish_merge_source(
-        &self,
-        opening: BlockIndexOpenedSource,
-        _warmup: Vec<Buffer>,
-        _context: &BlockIndexMergeContext,
-    ) -> Result<BlockIndexOpenedSource> {
-        Ok(opening)
-    }
-
-    /// Cuts the merge over the opened sources, given in source order, into partitions.
-    fn new_merger(
-        &self,
-        _sources: Vec<BlockIndexOpenedSource>,
-        _context: &BlockIndexMergeContext,
-    ) -> Result<Arc<dyn BlockIndexMerger>> {
-        Err(ErrorCode::Internal("this block index kind does not merge"))
+        _sources: &[BlockIndexMergeSource<'_>],
+    ) -> Result<Option<Arc<dyn BlockIndexMerge>>> {
+        Ok(None)
     }
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>>;
@@ -440,7 +289,7 @@ mod tests {
             num_rows: 10,
             indexes: &[],
         }];
-        assert!(!spec.can_merge(&sources).unwrap());
+        assert!(spec.prepare_merge(&sources).unwrap().is_none());
         assert!(spec.index_name().is_none());
     }
 

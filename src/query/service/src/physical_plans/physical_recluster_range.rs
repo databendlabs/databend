@@ -80,8 +80,8 @@ use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
-use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
@@ -554,6 +554,10 @@ impl IPhysicalPlan for ReclusterRangeSink {
             metrics_inc_recluster_block_bytes_to_read(local_bytes);
             metrics_inc_recluster_row_nums_to_read(local_rows);
             let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
+            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+            let query_mem = settings.get_max_memory_usage()? as usize;
+            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
             if settings.get_enable_recluster_inverted_index_merge()?
                 && !table
                     .schema()
@@ -567,18 +571,16 @@ impl IPhysicalPlan for ReclusterRangeSink {
                     None,
                 )?
             {
+                let max_live_writer_bytes = (lineage_budget / 2).max(256 << 20);
                 index_merge = Some(ReclusterIndexMergeState::create(
                     builder.ctx.clone(),
                     table,
                     inputs,
                     max_threads,
+                    max_live_writer_bytes,
                     self.table_meta_timestamps,
                 ));
             }
-            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
-            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
-            let query_mem = settings.get_max_memory_usage()? as usize;
-            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
             let rebuilds_inverted = index_merge.is_none()
                 && table.get_table_info().meta.indexes.values().any(|idx| {
                     matches!(
@@ -680,7 +682,10 @@ impl IPhysicalPlan for ReclusterRangeSink {
             .into_processor()
         })?;
         if let Some(index_merge) = index_merge {
-            build_recluster_index_merge_pipeline(&mut builder.main_pipeline, index_merge)?;
+            builder.main_pipeline.try_resize(1)?;
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(index_merge.clone())
+            });
         }
         Ok(())
     }

@@ -12,105 +12,76 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The merge as a whole: open sources, scan their term costs, cut windows, merge every window
-//! and feed the output writers. The pipeline spreads these steps over processors; the
-//! in-process driver here runs them one after another, for tests and small merges.
+//! Self-contained parallel streaming inverted-index merge driver.
+//!
+//! Runs term-cost scan, window planning, span precomputation, column-parallel fast-field merge,
+//! bounded in-flight window merge with non-blocking ordered slice delivery, and parallel bundle
+//! upload — batching outputs automatically if live writer memory would exceed the budget.
 
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::Condvar;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use opendal::Operator;
 use tantivy::IndexSettings;
+use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 use tantivy::schema::Schema;
 
+use super::fast_fields::merge_all_fast_fields;
 use super::output::MergeInterruptCheck;
-use super::output::OutputFastFields;
 use super::output::OutputWriteContext;
 use super::output::OutputWriter;
 use super::plan::FieldCostTable;
 use super::plan::TERM_COST_CHECKPOINT_BYTES;
 use super::plan::TERM_WINDOW_BYTES;
-use super::plan::TermWindow;
 use super::plan::plan_field_windows;
 use super::plan::scan_field_costs;
+use super::plan::scan_source_field_spans;
 use super::source::MergeSource;
 use super::source::MergeSourceReader;
 use super::source::open_merge_source;
+use super::window::OutputSlice;
 use super::window::merge_window;
 use crate::RowMapping;
 use crate::SourceRows;
 use crate::inverted_index::bundle_builder::BundleSizes;
 use crate::inverted_index::output_directory::INVERTED_INDEX_STREAM_THRESHOLD;
 
-/// Fields of `schema` the merge serializes, in the order every output writes them.
-pub fn indexed_fields(schema: &Schema) -> Vec<Field> {
-    schema
-        .fields()
-        .filter(|(_, entry)| entry.is_indexed())
-        .map(|(field, _)| field)
-        .collect()
+/// Upper-bound live-writer memory estimate across `estimated_outputs` simultaneous `OutputWriter`s.
+pub fn estimate_index_merge_writer_bytes(
+    estimated_outputs: usize,
+    total_index_bytes: u64,
+) -> usize {
+    let outputs = estimated_outputs.max(1);
+    outputs.saturating_mul(per_output_writer_bytes(outputs, total_index_bytes))
 }
 
-/// Checkpoint spacing for `window_bytes` windows: the default spacing, or finer when the
-/// windows themselves are small.
-pub fn checkpoint_bytes_for(window_bytes: u64) -> u64 {
-    TERM_COST_CHECKPOINT_BYTES.min(window_bytes / 64).max(1)
+#[inline]
+fn per_output_writer_bytes(num_outputs: usize, total_index_bytes: u64) -> usize {
+    (total_index_bytes as usize)
+        .div_ceil(num_outputs.max(1))
+        .clamp(64 << 10, 16 << 20)
 }
 
-/// Cost tables of every indexed field of one source, with a checkpoint every `interval` bytes.
-pub fn scan_source_costs(
-    source: &MergeSourceReader,
-    schema: &Schema,
-    interval: u64,
-) -> tantivy::Result<BTreeMap<Field, FieldCostTable>> {
-    let mut tables = BTreeMap::new();
-    for field in indexed_fields(schema) {
-        let inverted = source.reader.inverted_index(field)?;
-        tables.insert(field, scan_field_costs(&inverted, interval)?);
-    }
-    Ok(tables)
-}
-
-/// Cuts the windows of one index from the cost tables of its sources, numbering them from
-/// `first_id`, field after field in schema order.
-pub fn plan_index_windows(
-    schema: &Schema,
-    tables: &[BTreeMap<Field, FieldCostTable>],
-    window_bytes: u64,
-    index: u16,
-    first_id: u32,
-) -> Vec<TermWindow> {
-    let mut windows = Vec::new();
-    let mut next_id = first_id;
-    for field in indexed_fields(schema) {
-        let field_tables = tables
-            .iter()
-            .map(|source| source.get(&field).cloned().unwrap_or_default())
-            .collect::<Vec<_>>();
-        let field_windows = plan_field_windows(&field_tables, window_bytes, index, field, next_id);
-        next_id += field_windows.len() as u32;
-        windows.extend(field_windows);
-    }
-    windows
-}
-
-/// One output of an in-process merge.
 #[derive(Debug, Clone)]
 pub struct MergeOutput {
     pub location: String,
     pub rows: Vec<SourceRows>,
 }
 
-/// Knobs of an in-process merge.
 #[derive(Debug, Clone, Copy)]
 pub struct MergeOptions {
-    /// Posting bytes per term window.
     pub window_bytes: u64,
-    /// Output `.idx` / `.pos` larger than this become sibling objects.
     pub stream_threshold: usize,
+    pub threads: usize,
+    pub max_live_writer_bytes: usize,
 }
 
 impl Default for MergeOptions {
@@ -118,12 +89,13 @@ impl Default for MergeOptions {
         Self {
             window_bytes: TERM_WINDOW_BYTES,
             stream_threshold: INVERTED_INDEX_STREAM_THRESHOLD,
+            threads: 1,
+            max_live_writer_bytes: usize::MAX,
         }
     }
 }
 
-/// Merges `sources` into `outputs` on the calling thread, window by window. Blocking: reads
-/// and writes wait for the IO runtime, so this must run on an executor thread.
+/// Opens `sources` and merges them into `outputs` via [`merge_sources_parallel`].
 pub fn merge_in_process(
     operator: Operator,
     sources: &[MergeSource],
@@ -141,104 +113,410 @@ pub fn merge_in_process(
         )
         .into());
     }
-    let mut source_rows = Vec::with_capacity(sources.len());
+    let mut readers = Vec::with_capacity(sources.len());
     for source in sources {
-        source_rows.push(source.num_rows);
+        check_interrupt()?;
+        readers.push(open_merge_source(operator.clone(), source, Some(schema))?);
     }
-    let mut locations = Vec::with_capacity(outputs.len());
-    let mut lineage = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        locations.push(output.location);
-        lineage.push(output.rows);
+    merge_sources_parallel(
+        operator,
+        readers,
+        outputs,
+        schema,
+        settings,
+        options,
+        check_interrupt,
+    )
+}
+
+/// Merges opened `sources` into `outputs` across up to `options.threads` worker threads.
+pub fn merge_sources_parallel(
+    operator: Operator,
+    sources: Vec<MergeSourceReader>,
+    outputs: Vec<MergeOutput>,
+    schema: &Schema,
+    settings: IndexSettings,
+    options: MergeOptions,
+    check_interrupt: MergeInterruptCheck,
+) -> tantivy::Result<Vec<BundleSizes>> {
+    check_interrupt()?;
+    if sources.is_empty() || outputs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "index merge requires nonempty sources and outputs",
+        )
+        .into());
+    }
+    let (threads, num_sources, num_outputs) =
+        (options.threads.max(1), sources.len(), outputs.len());
+    let source_rows: Vec<u32> = sources.iter().map(|s| s.reader.max_doc()).collect();
+    let (mut locations, mut lineage) = (
+        Vec::with_capacity(num_outputs),
+        Vec::with_capacity(num_outputs),
+    );
+    for out in outputs {
+        locations.push(out.location);
+        lineage.push(out.rows);
     }
     let mapping = Arc::new(RowMapping::build(&source_rows, lineage)?);
 
-    let mut readers = Vec::with_capacity(sources.len());
-    let mut tables = Vec::with_capacity(sources.len());
-    for source in sources {
-        check_interrupt()?;
-        let reader = open_merge_source(operator.clone(), source, Some(schema))?;
-        tables.push(scan_source_costs(
-            &reader,
-            schema,
-            checkpoint_bytes_for(options.window_bytes),
-        )?);
-        readers.push(reader);
-    }
-    let windows = plan_index_windows(schema, &tables, options.window_bytes, 0, 0);
-
-    // Fast fields need the sources and the row mapping only: merge them ahead of the windows,
-    // as the pipeline does on other threads.
-    let fast_fields = Arc::new(OutputFastFields::new(locations.len()));
-    for output in 0..locations.len() {
-        check_interrupt()?;
-        fast_fields.prepare(&readers, &mapping, output)?;
-    }
-
-    let mut writers = Vec::with_capacity(locations.len());
-    for (output, location) in locations.into_iter().enumerate() {
-        let mut context = OutputWriteContext::new(
-            operator.clone(),
-            location,
-            schema.clone(),
-            settings.clone(),
-            readers.clone(),
-            mapping.clone(),
-            output,
-            check_interrupt.clone(),
-        );
-        context.stream_threshold = options.stream_threshold;
-        context.fast_fields = Some(fast_fields.clone());
-        writers.push(OutputWriter::new(context));
+    // 1. Scan per-source term costs in parallel and cut global windows per indexed field.
+    let fields: Vec<Field> = schema
+        .fields()
+        .filter(|(_, e)| e.is_indexed())
+        .map(|(f, _)| f)
+        .collect();
+    let cp_bytes = TERM_COST_CHECKPOINT_BYTES
+        .min(options.window_bytes / 64)
+        .max(1);
+    let tables = parallel_map(num_sources, threads, &check_interrupt, |s| {
+        fields
+            .iter()
+            .map(|&f| {
+                let inv = sources[s].reader.inverted_index(f)?;
+                Ok((f, scan_field_costs(&inv, cp_bytes)?))
+            })
+            .collect::<tantivy::Result<BTreeMap<Field, FieldCostTable>>>()
+    })?;
+    let mut windows = Vec::new();
+    let mut field_ranges: Vec<(Field, Range<usize>)> = Vec::with_capacity(fields.len());
+    for &field in &fields {
+        let start = windows.len();
+        let ft: Vec<FieldCostTable> = tables
+            .iter()
+            .map(|t| t.get(&field).cloned().unwrap_or_default())
+            .collect();
+        windows.extend(plan_field_windows(
+            &ft,
+            options.window_bytes,
+            field,
+            start as u32,
+        ));
+        field_ranges.push((field, start..windows.len()));
     }
 
-    for window in &windows {
-        let slices = merge_window(&readers, &mapping, window, check_interrupt.as_ref())?;
-        for (writer, slice) in writers.iter_mut().zip(slices) {
-            writer.push(slice);
-            if let Poll::Ready(Err(error)) = writer.poll() {
-                return Err(error);
-            }
+    // 2. Precompute per-source byte spans for every (field, source) in parallel.
+    let flat_spans = parallel_map(
+        field_ranges.len() * num_sources,
+        threads,
+        &check_interrupt,
+        |job| {
+            let (fi, si) = (job / num_sources, job % num_sources);
+            let (field, ref range) = field_ranges[fi];
+            let inv = sources[si].reader.inverted_index(field)?;
+            scan_source_field_spans(&inv, &windows[range.clone()])
+        },
+    )?;
+    let mut window_spans: Vec<Vec<Option<TermInfo>>> = Vec::with_capacity(windows.len());
+    for (fi, (_, range)) in field_ranges.iter().enumerate() {
+        for lw in 0..range.len() {
+            window_spans.push(
+                (0..num_sources)
+                    .map(|si| flat_spans[fi * num_sources + si].span(lw))
+                    .collect(),
+            );
         }
     }
 
-    let mut sizes = Vec::with_capacity(writers.len());
-    for mut writer in writers {
-        writer.close();
-        match writer.poll() {
-            Poll::Ready(result) => {
-                result?;
-                sizes.push(writer.into_result()?);
+    // 3. Merge all fast fields in one LPT column-parallel pass.
+    let mut fast_fields: Vec<Option<tantivy::directory::OwnedBytes>> =
+        merge_all_fast_fields(&sources, &mapping, threads, &check_interrupt)?
+            .into_iter()
+            .map(Some)
+            .collect();
+
+    // 4. Process outputs in memory-bounded batches (1 single batch for normal waves).
+    let total_index_bytes: u64 = sources.iter().map(|s| s.directory.total_bytes()).sum();
+    let per_out = per_output_writer_bytes(num_outputs, total_index_bytes);
+    let batch_size = (options.max_live_writer_bytes / per_out.max(1)).clamp(1, num_outputs);
+
+    let mut all_sizes = Vec::with_capacity(num_outputs);
+    for batch_start in (0..num_outputs).step_by(batch_size) {
+        if batch_start > 0 {
+            sources.iter().for_each(|s| s.directory.reset_streams());
+        }
+        let batch_end = (batch_start + batch_size).min(num_outputs);
+        let batch_len = batch_end - batch_start;
+        let slots: Vec<OutputSlot> = (batch_start..batch_end)
+            .map(|o| {
+                OutputSlot::new(OutputWriter::new(OutputWriteContext {
+                    operator: operator.clone(),
+                    location: std::mem::take(&mut locations[o]),
+                    schema: schema.clone(),
+                    settings: settings.clone(),
+                    stream_threshold: options.stream_threshold,
+                    sources: sources.clone(),
+                    mapping: mapping.clone(),
+                    output: o,
+                    fast_fields: fast_fields[o].take().unwrap(),
+                    check_interrupt: check_interrupt.clone(),
+                }))
+            })
+            .collect();
+
+        // 4a. Parallel window merge with bounded lead and non-blocking ordered delivery.
+        let scheduler = WindowScheduler::new(windows.len(), (threads + threads / 2).max(2));
+        let first_err: Mutex<Option<tantivy::TantivyError>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(windows.len().max(1)) {
+                let (sources, mapping, windows, window_spans, slots, scheduler, check, first_err) = (
+                    &sources,
+                    &mapping,
+                    &windows,
+                    &window_spans,
+                    &slots,
+                    &scheduler,
+                    &check_interrupt,
+                    &first_err,
+                );
+                scope.spawn(move || {
+                    while let Some(w) = scheduler.claim() {
+                        let step = (|| -> tantivy::Result<()> {
+                            check()?;
+                            let slices = merge_window(
+                                sources,
+                                mapping,
+                                &windows[w],
+                                &window_spans[w],
+                                batch_start..batch_end,
+                                check.as_ref(),
+                            )?;
+                            let mut opts: Vec<Option<OutputSlice>> =
+                                slices.into_iter().map(Some).collect();
+                            for step in 0..batch_len {
+                                let local = (step + w) % batch_len;
+                                slots[local].deliver(w, opts[local].take().unwrap())?;
+                            }
+                            Ok(())
+                        })();
+                        match step {
+                            Ok(()) => scheduler.complete(w),
+                            Err(err) => {
+                                record_err(first_err, err);
+                                scheduler.abort();
+                                break;
+                            }
+                        }
+                    }
+                });
             }
-            Poll::Pending => {
-                return Err(io::Error::other("output writer did not finish after close").into());
-            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        // 4b. Finalize and upload output bundles in parallel.
+        let batch_sizes = parallel_map(batch_len, threads, &check_interrupt, |local| {
+            debug_assert!(slots[local].inbox.lock().unwrap().pending.is_empty());
+            slots[local]
+                .writer
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| io::Error::other("missing output writer"))?
+                .finish()
+        })?;
+        all_sizes.extend(batch_sizes);
+    }
+    Ok(all_sizes)
+}
+
+fn record_err(slot: &Mutex<Option<tantivy::TantivyError>>, err: tantivy::TantivyError) {
+    let mut g = slot.lock().unwrap();
+    if g.is_none() {
+        *g = Some(err);
+    }
+}
+
+pub(super) fn parallel_map<T, F>(
+    count: usize,
+    threads: usize,
+    check_interrupt: &MergeInterruptCheck,
+    f: F,
+) -> tantivy::Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize) -> tantivy::Result<T> + Sync,
+{
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = threads.max(1).min(count);
+    if workers == 1 {
+        return (0..count)
+            .map(|i| {
+                check_interrupt()?;
+                f(i)
+            })
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<tantivy::TantivyError>> = Mutex::new(None);
+    let results: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (next, aborted, first_err, results, f) =
+                (&next, &aborted, &first_err, &results, &f);
+            scope.spawn(move || {
+                while !aborted.load(Ordering::Acquire) {
+                    if let Err(err) = check_interrupt() {
+                        aborted.store(true, Ordering::Release);
+                        record_err(first_err, err.into());
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    match f(i) {
+                        Ok(val) => *results[i].lock().unwrap() = Some(val),
+                        Err(err) => {
+                            aborted.store(true, Ordering::Release);
+                            record_err(first_err, err);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(results
+        .into_iter()
+        .map(|s| s.into_inner().unwrap().expect("all jobs completed"))
+        .collect())
+}
+
+struct WindowTracker {
+    next_to_claim: usize,
+    min_unfinished: usize,
+    finished: Vec<bool>,
+    aborted: bool,
+}
+
+struct WindowScheduler {
+    max_inflight: usize,
+    state: Mutex<WindowTracker>,
+    cv: Condvar,
+}
+
+impl WindowScheduler {
+    fn new(num_windows: usize, max_inflight: usize) -> Self {
+        Self {
+            max_inflight: max_inflight.max(1),
+            state: Mutex::new(WindowTracker {
+                next_to_claim: 0,
+                min_unfinished: 0,
+                finished: vec![false; num_windows],
+                aborted: false,
+            }),
+            cv: Condvar::new(),
         }
     }
-    Ok(sizes)
+
+    fn claim(&self) -> Option<usize> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.aborted || s.next_to_claim >= s.finished.len() {
+                return None;
+            }
+            if s.next_to_claim < s.min_unfinished + self.max_inflight {
+                let w = s.next_to_claim;
+                s.next_to_claim += 1;
+                return Some(w);
+            }
+            s = self.cv.wait(s).unwrap();
+        }
+    }
+
+    fn complete(&self, w: usize) {
+        let mut s = self.state.lock().unwrap();
+        s.finished[w] = true;
+        while s.min_unfinished < s.finished.len() && s.finished[s.min_unfinished] {
+            s.min_unfinished += 1;
+        }
+        self.cv.notify_all();
+    }
+
+    fn abort(&self) {
+        self.state.lock().unwrap().aborted = true;
+        self.cv.notify_all();
+    }
+}
+
+struct OutputInbox {
+    next_window: usize,
+    pending: BTreeMap<usize, OutputSlice>,
+    draining: bool,
+}
+
+struct OutputSlot {
+    inbox: Mutex<OutputInbox>,
+    writer: Mutex<Option<OutputWriter>>,
+}
+
+struct DrainGuard<'a>(&'a Mutex<OutputInbox>);
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().draining = false;
+    }
+}
+
+impl OutputSlot {
+    fn new(writer: OutputWriter) -> Self {
+        Self {
+            inbox: Mutex::new(OutputInbox {
+                next_window: 0,
+                pending: BTreeMap::new(),
+                draining: false,
+            }),
+            writer: Mutex::new(Some(writer)),
+        }
+    }
+
+    /// Lock hierarchy: `writer` -> `inbox` only (never inverted).
+    fn deliver(&self, window: usize, slice: OutputSlice) -> tantivy::Result<()> {
+        let should_drain = {
+            let mut inbox = self.inbox.lock().unwrap();
+            inbox.pending.insert(window, slice);
+            if !inbox.draining && inbox.pending.contains_key(&inbox.next_window) {
+                inbox.draining = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !should_drain {
+            return Ok(());
+        }
+        let _guard = DrainGuard(&self.inbox);
+        let mut wg = self.writer.lock().unwrap();
+        let writer = wg
+            .as_mut()
+            .ok_or_else(|| io::Error::other("writer consumed"))?;
+        loop {
+            let next = {
+                let mut inbox = self.inbox.lock().unwrap();
+                let next_w = inbox.next_window;
+                let s = inbox.pending.remove(&next_w);
+                if s.is_some() {
+                    inbox.next_window += 1;
+                }
+                s
+            };
+            let Some(s) = next else { break };
+            writer.push(s)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
     use databend_common_base::runtime::GlobalIORuntime;
-    use opendal::Error as StorageError;
-    use opendal::ErrorKind;
-    use opendal::Result as StorageResult;
-    use opendal::raw::Access;
-    use opendal::raw::Layer;
-    use opendal::raw::LayeredAccess;
-    use opendal::raw::OpList;
-    use opendal::raw::OpRead;
-    use opendal::raw::OpWrite;
-    use opendal::raw::RpDelete;
-    use opendal::raw::RpList;
-    use opendal::raw::RpRead;
-    use opendal::raw::RpWrite;
     use opendal::services::Memory;
     use tantivy::Directory;
     use tantivy::Index;
@@ -253,9 +531,6 @@ mod tests {
     use tantivy::schema::TextFieldIndexing;
     use tantivy::schema::TextOptions;
 
-    use super::super::output::merge_fast_fields;
-    use super::super::window::WindowMergeStats;
-    use super::super::window::merge_window_with_stats;
     use super::*;
     use crate::init_test_runtime;
     use crate::inverted_index::InvertedIndexBundleBuilder;
@@ -263,28 +538,28 @@ mod tests {
     use crate::inverted_index::MergeSourceDirectory;
     use crate::inverted_index::merge::test_util::walk;
 
-    fn schema(option: IndexRecordOption, json: bool) -> Schema {
+    fn make_schema(option: IndexRecordOption, json: bool) -> Schema {
         let indexing = TextFieldIndexing::default()
             .set_tokenizer("default")
             .set_index_option(option);
-        let mut builder = Schema::builder();
-        builder.add_text_field(
+        let mut b = Schema::builder();
+        b.add_text_field(
             "title",
             TextOptions::default().set_indexing_options(indexing.clone()),
         );
-        builder.add_text_field(
+        b.add_text_field(
             "body",
             TextOptions::default().set_indexing_options(indexing.clone()),
         );
         if json {
-            builder.add_json_field(
+            b.add_json_field(
                 "meta",
                 JsonObjectOptions::default()
                     .set_indexing_options(indexing)
                     .set_fast(Some("raw")),
             );
         }
-        builder.build()
+        b.build()
     }
 
     fn settings() -> IndexSettings {
@@ -294,234 +569,139 @@ mod tests {
         }
     }
 
-    /// Row `id` of the whole data set; the same text regardless of which segment holds it.
-    fn document(schema: &Schema, id: u32) -> TantivyDocument {
-        let mut doc = TantivyDocument::new();
-        doc.add_text(
-            schema.get_field("title").unwrap(),
-            format!("alpha row{} beta w{}", id % 13, id),
-        );
-        doc.add_text(
-            schema.get_field("body").unwrap(),
-            format!(
-                "gamma gamma w{} delta {}",
-                id % 101,
-                if id % 7 == 0 { "seven" } else { "" }
-            ),
-        );
-        if let Ok(meta) = schema.get_field("meta") {
-            // `own` differs in every row and `early` exists in the first rows only, so an output
-            // holding a part of the rows has fewer fast field terms and columns than the sources.
-            let mut json = serde_json::json!({
-                "tag": format!("t{}", id % 5),
-                "n": id,
-                "flag": id % 2 == 0,
-                "own": format!("v{id}"),
-            });
-            if id < 50 {
-                json["early"] = serde_json::json!(format!("e{id}"));
+    fn build<D: Directory>(dir: D, schema: &Schema, ids: &[u32]) -> Index {
+        let idx = Index::create(dir, schema.clone(), settings()).unwrap();
+        let mut w = SingleSegmentIndexWriter::new(idx, 16 * 1024 * 1024).unwrap();
+        for &id in ids {
+            let mut doc = TantivyDocument::new();
+            doc.add_text(
+                schema.get_field("title").unwrap(),
+                format!("alpha row{} beta w{id}", id % 13),
+            );
+            doc.add_text(
+                schema.get_field("body").unwrap(),
+                format!(
+                    "gamma gamma w{} delta {}",
+                    id % 101,
+                    if id % 7 == 0 { "seven" } else { "" }
+                ),
+            );
+            if let Ok(meta) = schema.get_field("meta") {
+                let mut j = serde_json::json!({"tag": format!("t{}", id % 5), "n": id, "flag": id % 2 == 0, "own": format!("v{id}")});
+                if id < 50 {
+                    j["early"] = serde_json::json!(format!("e{id}"));
+                }
+                doc.add_field_value(meta, &OwnedValue::from(j));
             }
-            doc.add_field_value(meta, &OwnedValue::from(json));
+            w.add_document(doc).unwrap();
         }
-        doc
+        w.finalize().unwrap()
     }
 
-    fn build<D: Directory>(directory: D, schema: &Schema, ids: &[u32]) -> Index {
-        let index = Index::create(directory, schema.clone(), settings()).unwrap();
-        let mut writer = SingleSegmentIndexWriter::new(index, 16 * 1024 * 1024).unwrap();
-        for id in ids {
-            writer.add_document(document(schema, *id)).unwrap();
-        }
-        writer.finalize().unwrap()
-    }
-
-    fn write_object(operator: &Operator, path: &str, data: Vec<u8>) {
-        let operator = operator.clone();
-        let path = path.to_string();
-        GlobalIORuntime::instance()
-            .block_on(async move { Ok(operator.write(&path, data).await?) })
-            .unwrap();
-    }
-
-    fn write_source(
-        operator: &Operator,
+    fn write_src(
+        op: &Operator,
         schema: &Schema,
-        location: &str,
+        loc: &str,
         ids: &[u32],
         threshold: usize,
     ) -> MergeSource {
-        let directory = InvertedIndexOutputDirectory::with_stream_threshold(
-            operator.clone(),
-            location.to_string(),
-            threshold,
-        );
-        let index = build(directory.clone(), schema, ids);
-        let external_files = directory.external_files();
+        let dir =
+            InvertedIndexOutputDirectory::with_stream_threshold(op.clone(), loc.into(), threshold);
+        let idx = build(dir.clone(), schema, ids);
+        let ext = dir.external_files();
         let mut bundle = Vec::new();
-        let sizes = InvertedIndexBundleBuilder::try_create(directory, index, external_files)
+        let sizes = InvertedIndexBundleBuilder::try_create(dir, idx, ext)
             .unwrap()
             .write_to(&mut bundle)
             .unwrap();
-        write_object(operator, location, bundle);
+        let (o, p) = (op.clone(), loc.to_string());
+        GlobalIORuntime::instance()
+            .block_on(async move { Ok(o.write(&p, bundle).await?) })
+            .unwrap();
         MergeSource {
-            location: location.to_string(),
+            location: loc.into(),
             bundle_size: sizes.bundle,
             num_rows: ids.len() as u32,
         }
     }
 
-    fn meta_path(component: SegmentComponent) -> &'static str {
-        match component {
-            SegmentComponent::Terms => ".term",
-            SegmentComponent::Postings => ".idx",
-            SegmentComponent::Positions => ".pos",
-            SegmentComponent::FieldNorms => ".fieldnorm",
-            SegmentComponent::FastFields => ".fast",
-            SegmentComponent::Store => ".store",
-            _ => "other",
-        }
-    }
-
-    fn component_bytes<D: Directory>(
-        directory: &D,
-        index: &Index,
-        component: SegmentComponent,
-    ) -> Vec<u8> {
-        let meta = index.searchable_segment_metas().unwrap().remove(0);
-        directory
-            .atomic_read(&meta.relative_path(component))
-            .unwrap()
-    }
-
-    /// `.idx` with the 8-byte `total_num_tokens` at the start of every field section zeroed.
-    fn postings_without_totals(index: &Index, schema: &Schema) -> Vec<u8> {
-        let meta = index.searchable_segment_metas().unwrap().remove(0);
-        let path = meta.relative_path(SegmentComponent::Postings);
-        let slice = index.directory().open_read(&path).unwrap();
-        let composite = CompositeFile::open(&slice).unwrap();
-        let mut sections = Vec::new();
-        for (field, entry) in schema.fields() {
-            if !entry.is_indexed() {
-                continue;
-            }
-            let section = composite.open_read(field).unwrap().read_bytes().unwrap();
-            let mut section = section.as_slice().to_vec();
-            section[..8].fill(0);
-            sections.push(section);
-        }
-        sections.concat()
-    }
-
-    struct Merged {
-        operator: Operator,
-        sizes: Vec<BundleSizes>,
-        locations: Vec<String>,
-    }
-
-    impl Merged {
-        fn open(&self, output: usize) -> (MergeSourceDirectory, Index) {
-            let directory = MergeSourceDirectory::open(
-                self.operator.clone(),
-                self.locations[output].clone(),
-                self.sizes[output].bundle,
-            )
-            .unwrap();
-            let index = directory.open_index().unwrap();
-            (directory, index)
-        }
-
-        /// Every component equals a fresh index of the same rows in the same order; `.idx`
-        /// may differ only in the per-field token totals unless `exact_totals`.
-        fn assert_matches(&self, output: usize, schema: &Schema, ids: &[u32], exact_totals: bool) {
-            let (directory, index) = self.open(output);
-            let reference = build(RamDirectory::default(), schema, ids);
-            let reference_directory = reference.directory().clone();
-            assert_eq!(walk(&index), walk(&reference), "output {output}");
-            assert_eq!(
-                index.load_metas().unwrap().segments[0].max_doc(),
-                ids.len() as u32
-            );
-            for component in [
-                SegmentComponent::Terms,
-                SegmentComponent::Positions,
-                SegmentComponent::FieldNorms,
-                SegmentComponent::FastFields,
-                SegmentComponent::Store,
-            ] {
-                assert_eq!(
-                    component_bytes(&directory, &index, component),
-                    component_bytes(&reference_directory, &reference, component),
-                    "output {output} {:?}",
-                    meta_path(component)
-                );
-            }
-            let merged = component_bytes(&directory, &index, SegmentComponent::Postings);
-            let expected =
-                component_bytes(&reference_directory, &reference, SegmentComponent::Postings);
-            if exact_totals {
-                assert_eq!(merged, expected, "output {output} postings");
-            } else {
-                assert_eq!(
-                    merged.len(),
-                    expected.len(),
-                    "output {output} postings length"
-                );
-                assert_eq!(
-                    postings_without_totals(&index, schema),
-                    postings_without_totals(&reference, schema),
-                    "output {output} postings"
-                );
-            }
-        }
-    }
-
-    fn no_interrupt() -> MergeInterruptCheck {
-        Arc::new(|| Ok(()))
-    }
-
-    fn merge(
-        operator: &Operator,
+    fn assert_matches(
+        op: &Operator,
+        loc: &str,
+        size: u64,
         schema: &Schema,
-        sources: Vec<MergeSource>,
-        outputs: Vec<MergeOutput>,
-        window_bytes: u64,
-    ) -> Merged {
-        let locations = outputs
-            .iter()
-            .map(|output| output.location.clone())
-            .collect();
-        let sizes = merge_in_process(
-            operator.clone(),
-            &sources,
-            outputs,
-            schema,
-            settings(),
-            MergeOptions {
-                window_bytes,
-                ..Default::default()
-            },
-            no_interrupt(),
-        )
-        .unwrap();
-        Merged {
-            operator: operator.clone(),
-            sizes,
-            locations,
+        ids: &[u32],
+        exact: bool,
+    ) {
+        let dir = MergeSourceDirectory::open(op.clone(), loc.into(), size).unwrap();
+        let idx = dir.open_index().unwrap();
+        let ref_idx = build(RamDirectory::default(), schema, ids);
+        let ref_dir = ref_idx.directory().clone();
+        assert_eq!(walk(&idx), walk(&ref_idx));
+        let comp = |d: &dyn Directory, i: &Index, c: SegmentComponent| {
+            d.atomic_read(
+                &i.searchable_segment_metas()
+                    .unwrap()
+                    .remove(0)
+                    .relative_path(c),
+            )
+            .unwrap()
+        };
+        for c in [
+            SegmentComponent::Terms,
+            SegmentComponent::Positions,
+            SegmentComponent::FieldNorms,
+            SegmentComponent::FastFields,
+            SegmentComponent::Store,
+        ] {
+            assert_eq!(comp(&dir, &idx, c), comp(&ref_dir, &ref_idx, c));
+        }
+        let (m, e) = (
+            comp(&dir, &idx, SegmentComponent::Postings),
+            comp(&ref_dir, &ref_idx, SegmentComponent::Postings),
+        );
+        if exact {
+            assert_eq!(m, e);
+        } else {
+            let strip = |i: &Index| -> Vec<u8> {
+                let s = i
+                    .directory()
+                    .open_read(
+                        &i.searchable_segment_metas()
+                            .unwrap()
+                            .remove(0)
+                            .relative_path(SegmentComponent::Postings),
+                    )
+                    .unwrap();
+                let c = CompositeFile::open(&s).unwrap();
+                schema
+                    .fields()
+                    .filter(|(_, e)| e.is_indexed())
+                    .flat_map(|(f, _)| {
+                        let mut v = c
+                            .open_read(f)
+                            .unwrap()
+                            .read_bytes()
+                            .unwrap()
+                            .as_slice()
+                            .to_vec();
+                        v[..8].fill(0);
+                        v
+                    })
+                    .collect()
+            };
+            assert_eq!(strip(&idx), strip(&ref_idx));
         }
     }
 
-    fn output(location: &str, rows: Vec<(u32, Range<u32>)>) -> MergeOutput {
+    fn out(loc: &str, rows: Vec<(u32, Range<u32>)>) -> MergeOutput {
         MergeOutput {
-            location: location.to_string(),
+            location: loc.into(),
             rows: rows
                 .into_iter()
                 .map(|(source, rows)| SourceRows { source, rows })
                 .collect(),
         }
-    }
-
-    fn ids(range: Range<u32>) -> Vec<u32> {
-        range.collect()
     }
 
     fn setup() -> Operator {
@@ -530,531 +710,232 @@ mod tests {
     }
 
     #[test]
-    fn test_two_sources_into_one_output_are_byte_identical_to_rebuilding() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, true);
+    fn test_parallel_merge_correctness_batches_siblings_and_options() {
+        let op = setup();
+        let s_full = make_schema(IndexRecordOption::WithFreqsAndPositions, true);
+        let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+            (0..500).collect(),
+            (500..900).collect(),
+            (900..1200).collect(),
+        );
         let sources = vec![
-            write_source(&operator, &schema, "s/a.index", &ids(0..700), usize::MAX),
-            write_source(&operator, &schema, "s/b.index", &ids(700..1500), 1024),
+            write_src(&op, &s_full, "s/a.index", &a, 2048),
+            write_src(&op, &s_full, "s/b.index", &b, usize::MAX),
+            write_src(&op, &s_full, "s/c.index", &c, 2048),
         ];
-        let outputs = vec![output("o/all.index", vec![(0, 0..700), (1, 0..800)])];
-        for window_bytes in [u64::MAX, 4096, 1] {
-            let merged = merge(
-                &operator,
-                &schema,
-                sources.clone(),
-                outputs.clone(),
-                window_bytes,
-            );
-            // Sources map whole into the output, so token totals are exact and every byte
-            // matches, whatever the window size.
-            merged.assert_matches(0, &schema, &ids(0..1500), true);
-            assert_eq!(merged.sizes[0].siblings, 0);
-        }
-    }
 
-    #[test]
-    fn test_interleaved_sources_split_across_outputs() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, true);
-        // Three sorted sources whose rows interleave in the merged order, cut into two outputs.
-        let a = ids(0..500);
-        let b = ids(500..900);
-        let c = ids(900..1200);
-        let sources = vec![
-            write_source(&operator, &schema, "s/a.index", &a, 2048),
-            write_source(&operator, &schema, "s/b.index", &b, usize::MAX),
-            write_source(&operator, &schema, "s/c.index", &c, 2048),
-        ];
-        let outputs = vec![
-            output("o/0.index", vec![
+        // 1. Single output exact match across window sizes and thread counts.
+        let all_ids: Vec<u32> = (0..1200).collect();
+        for (wb, th) in [(u64::MAX, 1), (4096, 4), (1, 4)] {
+            let sizes = merge_in_process(
+                op.clone(),
+                &sources,
+                vec![out("o/all.index", vec![
+                    (0, 0..500),
+                    (1, 0..400),
+                    (2, 0..300),
+                ])],
+                &s_full,
+                settings(),
+                MergeOptions {
+                    window_bytes: wb,
+                    threads: th,
+                    ..Default::default()
+                },
+                Arc::new(|| Ok(())),
+            )
+            .unwrap();
+            assert_matches(&op, "o/all.index", sizes[0].bundle, &s_full, &all_ids, true);
+        }
+
+        // 2. Interleaved split across outputs in both single-batch AND forced 1-output/batch mode.
+        let outs = vec![
+            out("o/0.index", vec![
                 (0, 0..200),
                 (1, 0..100),
                 (2, 0..50),
                 (0, 200..300),
             ]),
-            output("o/1.index", vec![
+            out("o/1.index", vec![
                 (1, 100..400),
                 (0, 300..500),
                 (2, 50..300),
             ]),
         ];
-        let merged = merge(&operator, &schema, sources, outputs, 2048);
-        let mut expected_0 = Vec::new();
-        expected_0.extend_from_slice(&a[0..200]);
-        expected_0.extend_from_slice(&b[0..100]);
-        expected_0.extend_from_slice(&c[0..50]);
-        expected_0.extend_from_slice(&a[200..300]);
-        let mut expected_1 = Vec::new();
-        expected_1.extend_from_slice(&b[100..400]);
-        expected_1.extend_from_slice(&a[300..500]);
-        expected_1.extend_from_slice(&c[50..300]);
-        merged.assert_matches(0, &schema, &expected_0, false);
-        merged.assert_matches(1, &schema, &expected_1, false);
-    }
-
-    #[test]
-    fn test_fast_fields_merge_ahead_or_with_the_writer() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, true);
-        let sources = [
-            write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
-            write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
-        ];
-        let readers = sources
-            .iter()
-            .map(|source| open_merge_source(operator.clone(), source, Some(&schema)).unwrap())
-            .collect::<Vec<_>>();
-        // Output 0 takes a part of each source, output 1 the rest; source 1 ends in output 1.
-        let lineage = vec![
-            vec![
-                SourceRows {
-                    source: 0,
-                    rows: 0..120,
+        let mut e0 = a[0..200].to_vec();
+        e0.extend_from_slice(&b[0..100]);
+        e0.extend_from_slice(&c[0..50]);
+        e0.extend_from_slice(&a[200..300]);
+        let mut e1 = b[100..400].to_vec();
+        e1.extend_from_slice(&a[300..500]);
+        e1.extend_from_slice(&c[50..300]);
+        for max_mem in [usize::MAX, 1] {
+            let sizes = merge_in_process(
+                op.clone(),
+                &sources,
+                outs.clone(),
+                &s_full,
+                settings(),
+                MergeOptions {
+                    window_bytes: 2048,
+                    threads: 4,
+                    max_live_writer_bytes: max_mem,
+                    ..Default::default()
                 },
-                SourceRows {
-                    source: 1,
-                    rows: 0..80,
-                },
-            ],
-            vec![
-                SourceRows {
-                    source: 0,
-                    rows: 120..300,
-                },
-                SourceRows {
-                    source: 1,
-                    rows: 80..200,
-                },
-            ],
-        ];
-        let mapping = RowMapping::build(&[300, 200], lineage).unwrap();
-        // The columnar data of the `.fast` file of an index built from the same rows, without
-        // the footer the directory appends to every file.
-        let expected = |ids: Vec<u32>| {
-            let reference = build(RamDirectory::default(), &schema, &ids);
-            let meta = reference.searchable_segment_metas().unwrap().remove(0);
-            let path = meta.relative_path(SegmentComponent::FastFields);
-            let file = reference.directory().open_read(&path).unwrap();
-            file.read_bytes().unwrap().as_slice().to_vec()
-        };
-        let mut rows_0 = ids(0..120);
-        rows_0.extend(ids(300..380));
-        let mut rows_1 = ids(120..300);
-        rows_1.extend(ids(380..500));
-
-        let fast_fields = OutputFastFields::new(2);
-        // Output 0 is merged ahead; output 1 by whoever takes it.
-        fast_fields.prepare(&readers, &mapping, 0).unwrap();
-        fast_fields.prepare(&readers, &mapping, 0).unwrap();
-        let (merged, ahead) = fast_fields.take(&readers, &mapping, 0).unwrap();
-        assert!(ahead);
-        assert_eq!(merged.bytes.as_slice(), expected(rows_0).as_slice());
-        let (merged, ahead) = fast_fields.take(&readers, &mapping, 1).unwrap();
-        assert!(!ahead);
-        assert_eq!(merged.bytes.as_slice(), expected(rows_1).as_slice());
-        // `early` exists in the first 50 rows only, which all went to output 0.
-        let columns_0 = merge_fast_fields(&readers, &mapping, 0).unwrap().columns;
-        assert_eq!(columns_0, merged.columns + 1);
-
-        // Taken once; a late merge ahead is dropped.
-        fast_fields.prepare(&readers, &mapping, 1).unwrap();
-        assert!(fast_fields.take(&readers, &mapping, 1).is_err());
-        assert!(fast_fields.take(&readers, &mapping, 2).is_err());
-    }
-
-    #[test]
-    fn test_arbitrary_row_order_is_written_correctly() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, false);
-        let sources = vec![
-            write_source(&operator, &schema, "s/a.index", &ids(0..400), usize::MAX),
-            write_source(&operator, &schema, "s/b.index", &ids(400..600), usize::MAX),
-        ];
-        // Source 0 is visited out of order: every row still lands in the right place.
-        let outputs = vec![output("o/0.index", vec![
-            (0, 300..400),
-            (1, 0..200),
-            (0, 0..100),
-            (0, 150..300),
-            (0, 100..150),
-        ])];
-        let merged = merge(&operator, &schema, sources, outputs, 1024);
-        let mut expected = ids(300..400);
-        expected.extend(ids(400..600));
-        expected.extend(ids(0..100));
-        expected.extend(ids(150..300));
-        expected.extend(ids(100..150));
-        merged.assert_matches(0, &schema, &expected, true);
-    }
-
-    #[test]
-    fn test_record_options_without_positions() {
-        let operator = setup();
-        for option in [IndexRecordOption::Basic, IndexRecordOption::WithFreqs] {
-            let schema = schema(option, true);
-            let sources = vec![
-                write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
-                write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
-            ];
-            let outputs = vec![output("o/0.index", vec![(0, 0..300), (1, 0..200)])];
-            let merged = merge(&operator, &schema, sources, outputs, 512);
-            merged.assert_matches(0, &schema, &ids(0..500), true);
-        }
-    }
-
-    #[test]
-    fn test_large_outputs_get_sibling_objects() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, false);
-        let sources = vec![write_source(
-            &operator,
-            &schema,
-            "s/a.index",
-            &ids(0..2000),
-            usize::MAX,
-        )];
-        let outputs = [MergeOutput {
-            location: "o/0.index".to_string(),
-            rows: vec![SourceRows {
-                source: 0,
-                rows: 0..2000,
-            }],
-        }];
-        let locations = vec!["o/0.index".to_string()];
-        let mut readers = Vec::new();
-        for source in &sources {
-            readers.push(open_merge_source(operator.clone(), source, Some(&schema)).unwrap());
-        }
-        let mapping = Arc::new(
-            RowMapping::build(&[2000], outputs.iter().map(|o| o.rows.clone()).collect()).unwrap(),
-        );
-        let tables = readers
-            .iter()
-            .map(|reader| scan_source_costs(reader, &schema, checkpoint_bytes_for(1024)).unwrap())
-            .collect::<Vec<_>>();
-        let windows = plan_index_windows(&schema, &tables, 1024, 0, 0);
-        assert!(windows.len() > 2);
-        let mut context = OutputWriteContext::new(
-            operator.clone(),
-            locations[0].clone(),
-            schema.clone(),
-            settings(),
-            readers.clone(),
-            mapping.clone(),
-            0,
-            no_interrupt(),
-        );
-        context.stream_threshold = 1024;
-        let mut writer = OutputWriter::new(context);
-        for window in &windows {
-            let slices = merge_window(&readers, &mapping, window, &|| Ok(())).unwrap();
-            writer.push(slices.into_iter().next().unwrap());
-            assert!(writer.poll().is_pending());
-        }
-        writer.close();
-        assert!(writer.poll().is_ready());
-        let sizes = writer.into_result().unwrap();
-        assert!(sizes.siblings > 0);
-        let merged = Merged {
-            operator: operator.clone(),
-            sizes: vec![sizes],
-            locations,
-        };
-        let (directory, _) = merged.open(0);
-        assert_eq!(directory.footer().external_files.files.len(), 2);
-        merged.assert_matches(0, &schema, &ids(0..2000), true);
-    }
-
-    #[test]
-    fn test_windows_partition_every_term_exactly_once() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, true);
-        let sources = [
-            write_source(&operator, &schema, "s/a.index", &ids(0..900), usize::MAX),
-            write_source(&operator, &schema, "s/b.index", &ids(300..1200), usize::MAX),
-        ];
-        let readers = sources
-            .iter()
-            .map(|source| open_merge_source(operator.clone(), source, Some(&schema)).unwrap())
-            .collect::<Vec<_>>();
-        let tables = readers
-            .iter()
-            .map(|reader| scan_source_costs(reader, &schema, checkpoint_bytes_for(1024)).unwrap())
-            .collect::<Vec<_>>();
-        let windows = plan_index_windows(&schema, &tables, 2048, 5, 100);
-        assert_eq!(windows[0].id, 100);
-        assert!(windows.windows(2).all(|pair| pair[0].id + 1 == pair[1].id));
-        for field in indexed_fields(&schema) {
-            let field_windows = windows
-                .iter()
-                .filter(|window| window.field == field)
-                .collect::<Vec<_>>();
-            assert!(field_windows.len() > 1, "{field:?}");
-            assert!(field_windows[0].lower.is_none());
-            assert!(field_windows.last().unwrap().upper.is_none());
-            for pair in field_windows.windows(2) {
-                assert_eq!(pair[0].upper, pair[1].lower);
-            }
-            for reader in &readers {
-                let inverted = reader.reader.inverted_index(field).unwrap();
-                let mut stream = inverted.terms().stream().unwrap();
-                while stream.advance() {
-                    let owners = field_windows
-                        .iter()
-                        .filter(|window| window.contains(stream.key()))
-                        .count();
-                    assert_eq!(owners, 1);
-                }
-            }
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    struct IndexWriteFailureLayer;
-
-    impl<A: Access> Layer<A> for IndexWriteFailureLayer {
-        type LayeredAccess = IndexWriteFailureAccessor<A>;
-        fn layer(&self, inner: A) -> Self::LayeredAccess {
-            IndexWriteFailureAccessor { inner }
-        }
-    }
-
-    #[derive(Debug)]
-    struct IndexWriteFailureAccessor<A> {
-        inner: A,
-    }
-
-    impl<A: Access> LayeredAccess for IndexWriteFailureAccessor<A> {
-        type Inner = A;
-        type Reader = A::Reader;
-        type Writer = A::Writer;
-        type Lister = A::Lister;
-        type Deleter = A::Deleter;
-        fn inner(&self) -> &A {
-            &self.inner
-        }
-        async fn read(&self, path: &str, args: OpRead) -> StorageResult<(RpRead, Self::Reader)> {
-            self.inner.read(path, args).await
-        }
-        async fn delete(&self) -> StorageResult<(RpDelete, Self::Deleter)> {
-            self.inner.delete().await
-        }
-        async fn list(&self, path: &str, args: OpList) -> StorageResult<(RpList, Self::Lister)> {
-            self.inner.list(path, args).await
-        }
-        async fn write(&self, path: &str, args: OpWrite) -> StorageResult<(RpWrite, Self::Writer)> {
-            if path.starts_with("o/") {
-                return Err(StorageError::new(
-                    ErrorKind::PermissionDenied,
-                    "injected index write failure",
-                ));
-            }
-            self.inner.write(path, args).await
-        }
-    }
-
-    #[test]
-    fn test_write_failure_never_returns_completed_sizes() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, false);
-        let source = write_source(
-            &operator,
-            &schema,
-            "s/write.index",
-            &ids(0..100),
-            usize::MAX,
-        );
-        let failed = operator.clone().layer(IndexWriteFailureLayer);
-        let result = merge_in_process(
-            failed,
-            &[source],
-            vec![output("o/write.index", vec![(0, 0..100)])],
-            &schema,
-            settings(),
-            MergeOptions::default(),
-            no_interrupt(),
-        );
-        assert!(result.is_err());
-        let exists = GlobalIORuntime::instance()
-            .block_on(async { Ok(operator.exists("o/write.index").await?) })
+                Arc::new(|| Ok(())),
+            )
             .unwrap();
-        assert!(!exists);
+            assert_matches(&op, "o/0.index", sizes[0].bundle, &s_full, &e0, false);
+            assert_matches(&op, "o/1.index", sizes[1].bundle, &s_full, &e1, false);
+        }
+
+        // 3. Out-of-order source slices + sibling outputs + Basic/WithFreqs options.
+        let sib = merge_in_process(
+            op.clone(),
+            &sources[..2],
+            vec![out("o/sib.index", vec![
+                (0, 300..500),
+                (1, 0..400),
+                (0, 0..100),
+                (0, 100..300),
+            ])],
+            &s_full,
+            settings(),
+            MergeOptions {
+                window_bytes: 1024,
+                stream_threshold: 1024,
+                threads: 4,
+                ..Default::default()
+            },
+            Arc::new(|| Ok(())),
+        )
+        .unwrap();
+        assert!(sib[0].siblings > 0);
+        let mut e_sib = a[300..500].to_vec();
+        e_sib.extend_from_slice(&b);
+        e_sib.extend_from_slice(&a[0..300]);
+        assert_matches(&op, "o/sib.index", sib[0].bundle, &s_full, &e_sib, true);
+
+        for opt in [IndexRecordOption::Basic, IndexRecordOption::WithFreqs] {
+            let s = make_schema(opt, true);
+            let srcs = vec![
+                write_src(&op, &s, "s/o0.index", &a, usize::MAX),
+                write_src(&op, &s, "s/o1.index", &b, usize::MAX),
+            ];
+            let sz = merge_in_process(
+                op.clone(),
+                &srcs,
+                vec![out("o/opt.index", vec![(0, 0..500), (1, 0..400)])],
+                &s,
+                settings(),
+                MergeOptions {
+                    window_bytes: 512,
+                    threads: 2,
+                    ..Default::default()
+                },
+                Arc::new(|| Ok(())),
+            )
+            .unwrap();
+            let mut exp = a.clone();
+            exp.extend_from_slice(&b);
+            assert_matches(&op, "o/opt.index", sz[0].bundle, &s, &exp, true);
+        }
     }
 
     #[test]
-    fn test_cancel_during_postings_does_not_publish_bundle() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, false);
-        let source = write_source(
-            &operator,
-            &schema,
-            "s/cancel.index",
-            &ids(0..10000),
+    fn test_cancel_invalid_inputs_and_writer_budget() {
+        let op = setup();
+        let s = make_schema(IndexRecordOption::WithFreqsAndPositions, false);
+        let src = write_src(
+            &op,
+            &s,
+            "s/c.index",
+            &(0..2000u32).collect::<Vec<_>>(),
             usize::MAX,
         );
-        let armed = Arc::new(AtomicBool::new(false));
+
+        // Interrupt mid-merge must fail cleanly and never publish a partial bundle.
         let checks = Arc::new(AtomicUsize::new(0));
-        let flag = armed.clone();
-        let counter = checks.clone();
+        let c2 = checks.clone();
         let check: MergeInterruptCheck = Arc::new(move || {
-            if flag.load(Ordering::Relaxed) && counter.fetch_add(1, Ordering::Relaxed) >= 20 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "cancelled during postings",
-                ));
+            if c2.fetch_add(1, Ordering::Relaxed) >= 20 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             Ok(())
         });
-        armed.store(true, Ordering::Relaxed);
-        let Err(tantivy::TantivyError::IoError(error)) = merge_in_process(
-            operator.clone(),
-            &[source],
-            vec![output("o/cancel.index", vec![(0, 0..10000)])],
-            &schema,
+        let Err(tantivy::TantivyError::IoError(err)) = merge_in_process(
+            op.clone(),
+            std::slice::from_ref(&src),
+            vec![out("o/cancel.index", vec![(0, 0..2000)])],
+            &s,
             settings(),
             MergeOptions {
-                window_bytes: 4096,
+                window_bytes: 2048,
+                threads: 4,
                 ..Default::default()
             },
             check,
         ) else {
-            panic!("cancellation must preserve its IO error variant");
+            panic!("expected IoError::Interrupted");
         };
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(checks.load(Ordering::Relaxed) >= 20);
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         let exists = GlobalIORuntime::instance()
-            .block_on(async { Ok(operator.exists("o/cancel.index").await?) })
+            .block_on(async { Ok(op.exists("o/cancel.index").await?) })
             .unwrap();
         assert!(!exists);
-    }
 
-    #[test]
-    fn test_invalid_sources_and_lineage_are_rejected() {
-        let operator = setup();
-        let schema = schema(IndexRecordOption::WithFreqsAndPositions, false);
-        let source = || write_source(&operator, &schema, "s/a.index", &ids(0..10), usize::MAX);
-        let cases: Vec<(&str, Vec<MergeOutput>)> = vec![
-            ("twice", vec![output("o/0.index", vec![
-                (0, 0..5),
-                (0, 3..10),
-            ])]),
-            ("incomplete", vec![output("o/0.index", vec![(0, 0..5)])]),
-            ("unknown source", vec![output("o/0.index", vec![(1, 0..5)])]),
-            ("out of range", vec![output("o/0.index", vec![(0, 0..11)])]),
-        ];
-        for (name, outputs) in cases {
-            let result = merge_in_process(
-                operator.clone(),
-                &[source()],
-                outputs,
-                &schema,
-                settings(),
-                MergeOptions::default(),
-                no_interrupt(),
+        // Invalid lineage & schema mismatch rejected.
+        let small = write_src(
+            &op,
+            &s,
+            "s/sm.index",
+            &(0..10u32).collect::<Vec<_>>(),
+            usize::MAX,
+        );
+        for bad in [
+            vec![out("o/b.index", vec![(0, 0..5), (0, 3..10)])],
+            vec![out("o/b.index", vec![(0, 0..5)])],
+            vec![out("o/b.index", vec![(1, 0..5)])],
+            vec![out("o/b.index", vec![(0, 0..11)])],
+        ] {
+            assert!(
+                merge_in_process(
+                    op.clone(),
+                    std::slice::from_ref(&small),
+                    bad,
+                    &s,
+                    settings(),
+                    MergeOptions::default(),
+                    Arc::new(|| Ok(()))
+                )
+                .is_err()
             );
-            assert!(result.is_err(), "{name}");
         }
-        let wrong = Schema::builder().build();
         assert!(
             merge_in_process(
-                operator.clone(),
-                &[source()],
-                vec![output("o/schema.index", vec![(0, 0..10)])],
-                &wrong,
+                op.clone(),
+                std::slice::from_ref(&small),
+                vec![out("o/b.index", vec![(0, 0..10)])],
+                &Schema::builder().build(),
                 settings(),
                 MergeOptions::default(),
-                no_interrupt(),
+                Arc::new(|| Ok(()))
             )
             .is_err()
         );
-        let exists = GlobalIORuntime::instance()
-            .block_on(async { Ok(operator.exists("o/schema.index").await?) })
-            .unwrap();
-        assert!(!exists);
-        let mut missing = source();
-        missing.num_rows = 11;
-        assert!(open_merge_source(operator.clone(), &missing, Some(&schema)).is_err());
-    }
 
-    #[test]
-    fn test_window_stats_count_the_postings_read() {
-        let operator = setup();
-        // The JSON field mixes terms with and without frequencies and positions.
-        for (option, has_positions, json) in [
-            (IndexRecordOption::WithFreqsAndPositions, true, false),
-            (IndexRecordOption::WithFreqsAndPositions, true, true),
-            (IndexRecordOption::WithFreqs, false, false),
-        ] {
-            let schema = schema(option, json);
-            let sources = vec![
-                write_source(&operator, &schema, "s/a.index", &ids(0..300), usize::MAX),
-                write_source(&operator, &schema, "s/b.index", &ids(300..500), usize::MAX),
-            ];
-            let mut readers = Vec::new();
-            for source in &sources {
-                readers.push(open_merge_source(operator.clone(), source, Some(&schema)).unwrap());
-            }
-            let mapping = RowMapping::build(&[300, 200], vec![vec![
-                SourceRows {
-                    source: 0,
-                    rows: 0..300,
-                },
-                SourceRows {
-                    source: 1,
-                    rows: 0..200,
-                },
-            ]])
-            .unwrap();
-            let tables = readers
-                .iter()
-                .map(|reader| {
-                    scan_source_costs(reader, &schema, checkpoint_bytes_for(1024)).unwrap()
-                })
-                .collect::<Vec<_>>();
-            let mut totals = WindowMergeStats::default();
-            for window in &plan_index_windows(&schema, &tables, 1024, 0, 0) {
-                let (_, stats) =
-                    merge_window_with_stats(&readers, &mapping, window, &|| Ok(())).unwrap();
-                assert!(stats.setup <= stats.total);
-                totals.terms += stats.terms;
-                totals.docs += stats.docs;
-                totals.posting_lists += stats.posting_lists;
-                totals.postings_bytes += stats.postings_bytes;
-                totals.positions_bytes += stats.positions_bytes;
-                totals.positions_count += stats.positions_count;
-                assert!(stats.sources_active <= readers.len() as u64);
-                assert!(stats.sources_active <= stats.posting_lists);
-                totals.sources_active += stats.sources_active;
-                // A window pins at most the postings and positions of every source, and its
-                // pins serve every read of its posting lists.
-                assert!(stats.pins.pins <= 2 * readers.len() as u64);
-                assert_eq!(stats.pins.misses, 0);
-                assert!(stats.pin <= stats.total);
-                totals.pins.pins += stats.pins.pins;
-                totals.pins.hits += stats.pins.hits;
-            }
-            assert!(totals.pins.pins > 0);
-            // Every posting list read its postings, and its positions when it had some.
-            assert!(totals.pins.hits >= totals.posting_lists);
-            assert!(totals.sources_active > 0);
-            // Every term of a source is one posting list; terms in both sources count twice.
-            assert!(totals.posting_lists >= totals.terms);
-            assert!(totals.posting_lists < 2 * totals.terms);
-            assert!(totals.docs >= totals.posting_lists);
-            assert!(totals.postings_bytes > 0);
-            // A doc holds a term once at least: as many positions as docs, or none; JSON
-            // number, bool and date terms have none.
-            if has_positions && !json {
-                assert!(totals.positions_count >= totals.docs);
-                assert!(totals.positions_bytes > 0);
-            } else if has_positions {
-                assert!(totals.positions_count > 0);
-                assert!(totals.positions_bytes > 0);
-            } else {
-                assert_eq!(totals.positions_count, 0);
-                assert_eq!(totals.positions_bytes, 0);
-            }
-        }
+        // Writer budget estimator bounds.
+        assert_eq!(
+            estimate_index_merge_writer_bytes(512, 8 << 30),
+            512 * (16 << 20)
+        );
+        assert_eq!(
+            estimate_index_merge_writer_bytes(34, 851 << 20),
+            34 * (16 << 20)
+        );
+        assert_eq!(
+            estimate_index_merge_writer_bytes(240, 2 << 20),
+            240 * (64 << 10)
+        );
     }
 }

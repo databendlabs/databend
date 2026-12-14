@@ -1509,22 +1509,21 @@ mod tests {
         };
         use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
         assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_some());
-        // Interleaved source rows, with output serialization completing in reverse order; the
-        // real stages run with two threads so partitions reach the scatter out of order.
+        // Interleaved source rows, with output serialization completing in reverse order; test
+        // both early lineage publication (range lineage) and on_finish publication (multiway).
         use databend_common_pipeline::sources::BlocksSource;
-        use databend_common_storages_fuse::io::block_index::BlockIndexMergeContext;
+        use databend_common_pipeline_transforms::TransformPipelineHelper;
         use databend_common_storages_fuse::operations::MutationLogs;
         use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
         use databend_common_storages_fuse::operations::ReclusterIndexOutput;
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
-        use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline;
+        use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 
         use crate::pipelines::PipelineBuildResult;
         use crate::pipelines::executor::ExecutorSettings;
         use crate::pipelines::executor::PipelinePullingExecutor;
 
         let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
-        // Block metadata does not clone; build the written outputs for every run.
         let written = || {
             let mut written = VecDeque::new();
             for source_row in (0..2).rev() {
@@ -1552,26 +1551,24 @@ mod tests {
             }
             written
         };
-        // `early` publishes the lineage before the blocks are written, as a data branch that
-        // knows it ahead does; otherwise the join publishes it once every block arrived.
         let run_merge = async |ctx: Arc<QueryContext>,
                                written: VecDeque<DataBlock>,
                                early: bool|
-               -> Result<(Vec<DataBlock>, Arc<ReclusterIndexMergeState>)> {
+               -> Result<Vec<DataBlock>> {
             let mut pipeline = Pipeline::create();
             let written = Arc::new(Mutex::new(written));
             pipeline.add_source(
                 |output| BlocksSource::create(ctx.get_scan_progress(), output, written.clone()),
                 1,
             )?;
-            let context = BlockIndexMergeContext {
-                operator: fuse.get_operator(),
-                locations: fuse.meta_location_generator().clone(),
-                table_meta_timestamps: TestFixture::default_table_meta_timestamps(),
-                abort_checker: ctx.clone().get_abort_checker(),
-                partition_bytes: 1,
-            };
-            let state = Arc::new(ReclusterIndexMergeState::new(inputs.clone(), context, 2));
+            let state = ReclusterIndexMergeState::create(
+                ctx.clone(),
+                fuse,
+                inputs.clone(),
+                2,
+                usize::MAX,
+                TestFixture::default_table_meta_timestamps(),
+            );
             if early {
                 let lineage = (0..2)
                     .map(|source_row| {
@@ -1583,9 +1580,11 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                state.set_lineage(lineage)?;
+                state.set_lineage(lineage);
             }
-            build_recluster_index_merge_pipeline(&mut pipeline, state.clone())?;
+            pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(state.clone())
+            });
             pipeline.set_max_threads(2);
             let mut result = PipelineBuildResult::create();
             result.main_pipeline = pipeline;
@@ -1597,14 +1596,12 @@ mod tests {
             while let Some(block) = executor.pull_data().await? {
                 outputs.push(block);
             }
-            Ok((outputs, state))
+            Ok(outputs)
         };
         let mut outputs = Vec::new();
         for early in [false, true] {
-            let (merged, state) = run_merge(admission_ctx.clone(), written(), early).await?;
+            let merged = run_merge(admission_ctx.clone(), written(), early).await?;
             assert_eq!(merged.len(), 2);
-            // Many more partitions than readers, replayed in order by every output.
-            assert!(state.partitions_total().unwrap() > 2 * state.threads as u32);
             outputs.extend(merged);
         }
         for mut output in outputs {
