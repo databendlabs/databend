@@ -533,8 +533,7 @@ fn merge_dict_column_all_outputs(
         for (dest_row, &addr) in out_origins.iter().enumerate() {
             let before = scratch.u64_vals.len();
             let s = addr.segment_ord as usize;
-            if let Some(col) = cols[s].as_ref() {
-                let route = routing[s].as_ref().unwrap();
+            if let (Some(col), Some(route)) = (cols[s].as_ref(), routing[s].as_ref()) {
                 let values = &col.ords().values;
                 for vi in col.ords().index.value_row_ids(addr.row_id) {
                     scratch
@@ -1208,6 +1207,40 @@ mod tests {
             assert_eq!(
                 actual.as_slice(),
                 reference_merge(&cols2, &mapping2, o).as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn test_fast_fields_subrange_skips_source_without_values_in_batch() {
+        // Source 0 has a value only on row 0 (routed to output 0) and is missing on row 1
+        // (routed to output 1), while source 1 populates output 1. Merging subrange `1..2`
+        // leaves `routing[0] == None` and must skip source 0's value-less row without panicking.
+        let s0 = build_columnar(|w| w.record_str(0, "k", "a"), 2);
+        let s1 = build_columnar(|w| w.record_str(0, "k", "b"), 1);
+        let mapping = RowMapping::build(&[2, 1], vec![
+            vec![SourceRows {
+                source: 0,
+                rows: 0..1,
+            }],
+            vec![
+                SourceRows {
+                    source: 0,
+                    rows: 1..2,
+                },
+                SourceRows {
+                    source: 1,
+                    rows: 0..1,
+                },
+            ],
+        ])
+        .unwrap();
+        let cols = [s0, s1];
+        for o in 0..mapping.num_outputs() {
+            let sub = run_merge_range(&cols, &mapping, o..o + 1);
+            assert_eq!(
+                sub[0].as_slice(),
+                reference_merge(&cols, &mapping, o).as_slice()
             );
         }
     }

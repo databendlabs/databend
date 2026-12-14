@@ -51,6 +51,23 @@ struct Ring {
     hinted: Option<Range<u64>>,
     resident: u64,
     fetching: bool,
+    aborted: bool,
+}
+
+struct FetchGuard<'a> {
+    handle: &'a StreamingFileHandle,
+    armed: bool,
+}
+
+impl Drop for FetchGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut r = self.handle.ring.lock().unwrap_or_else(|e| e.into_inner());
+            r.fetching = false;
+            r.aborted = true;
+            self.handle.fetched.notify_all();
+        }
+    }
 }
 
 /// Forward-streaming Tantivy `FileHandle` over `base..base + len` of an object.
@@ -101,6 +118,7 @@ impl StreamingFileHandle {
                 hinted: None,
                 resident: 0,
                 fetching: false,
+                aborted: false,
             }),
             fetched: Condvar::new(),
             fetches: AtomicU64::new(0),
@@ -128,6 +146,7 @@ impl StreamingFileHandle {
         r.stream_at = 0;
         r.chunks.clear();
         r.resident = 0;
+        r.aborted = false;
     }
 
     pub fn seed(&self, head: Vec<u8>) -> io::Result<()> {
@@ -223,14 +242,10 @@ impl StreamingFileHandle {
     fn end_fetch(
         &self,
         r: &mut Ring,
-        reader: OperatorRangeReader,
         range: Range<u64>,
         fetched: io::Result<Vec<u8>>,
         read_start: u64,
     ) -> io::Result<()> {
-        r.reader = Some(reader);
-        r.fetching = false;
-        self.fetched.notify_all();
         let data = fetched?;
         self.fetches.fetch_add(1, Ordering::Relaxed);
         r.chunks.push_back(Chunk {
@@ -332,6 +347,11 @@ impl FileHandle for StreamingFileHandle {
         }
         let mut r = self.ring.lock().unwrap();
         loop {
+            if r.aborted {
+                return Err(io::Error::other(
+                    "streaming reader aborted after fetch panic",
+                ));
+            }
             let front = r.chunks.front().map_or(r.stream_at, |c| c.start);
             if start < front {
                 drop(r);
@@ -347,10 +367,18 @@ impl FileHandle for StreamingFileHandle {
                 continue;
             }
             let (mut reader, chunk) = self.begin_fetch(&mut r)?;
+            let mut guard = FetchGuard {
+                handle: self,
+                armed: true,
+            };
             drop(r);
             let fetched = self.read_chunk(&mut reader, &chunk);
             r = self.ring.lock().unwrap();
-            self.end_fetch(&mut r, reader, chunk, fetched, start)?;
+            r.reader = Some(reader);
+            r.fetching = false;
+            self.fetched.notify_all();
+            guard.armed = false;
+            self.end_fetch(&mut r, chunk, fetched, start)?;
         }
     }
 }
@@ -418,5 +446,44 @@ mod tests {
             }
         });
         assert_eq!(h2.fetches.load(Ordering::Relaxed), 32);
+    }
+
+    #[test]
+    fn test_fetch_unwind_releases_waiters() {
+        use std::sync::Arc;
+        use std::sync::Barrier;
+
+        use databend_common_base::runtime::Thread;
+
+        let data: Vec<u8> = (0..4_096).map(|i| (i % 251) as u8).collect();
+        let h = Arc::new(make_handle(&data, 0, 4_096, 1_000));
+        let entered_fetch = Arc::new(Barrier::new(2));
+        let waiter_ready = Arc::new(Barrier::new(2));
+
+        let (hf, ef, wr) = (h.clone(), entered_fetch.clone(), waiter_ready.clone());
+        let fetcher = Thread::spawn(move || {
+            let mut r = hf.ring.lock().unwrap();
+            let (_reader, _chunk) = hf.begin_fetch(&mut r).unwrap();
+            let _guard = FetchGuard {
+                handle: &hf,
+                armed: true,
+            };
+            drop(r);
+            ef.wait();
+            wr.wait();
+            panic!("simulated OOM during streaming read_chunk");
+        });
+
+        entered_fetch.wait();
+        let hw = h.clone();
+        let waiter = Thread::spawn(move || hw.read_bytes(0..64));
+        // Wait until the waiter enters `read_bytes` and parks on `fetched`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        waiter_ready.wait();
+
+        assert!(fetcher.join().is_err());
+        let res = waiter.join().expect("waiter should wake instead of hang");
+        assert!(res.is_err());
+        assert!(h.read_bytes(0..64).is_err());
     }
 }
