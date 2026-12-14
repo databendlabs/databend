@@ -141,13 +141,8 @@ pub struct HNSWIndex {
     validity: Option<Bitmap>,
 }
 
-/// Maximum selectivity of filters to enable ACORN: the share of the points of
-/// the graph (the non-NULL rows of a block) that pass them. ACORN improves the recall of searches with
-/// low-selectivity filters, at cost of performance. Qdrant's default; measured
-/// on 1M Cohere 768-dim rows in 66k-row blocks, ACORN keeps recall@100 at 0.994
-/// up to 25% of the rows and 0.975 at 40%, where the plain search gets 0.953 at
-/// 1.5 times the throughput. Beyond, ACORN costs 30% to 45% of the throughput
-/// for 2 to 3 points of recall.
+/// Maximum fraction of non-NULL rows that may pass the filter for ACORN to run.
+/// Above this threshold, the recall gain rarely justifies the extra graph traversal.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
 
 /// The graph search algorithm for a filter that passes `passing` of the `points`

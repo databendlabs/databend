@@ -274,8 +274,7 @@ type BlockSearchBudgets = Arc<Vec<(usize, usize)>>;
 ///
 /// Only for the vector cluster key column, and only the blocks written under that
 /// cluster key (one region of the layout model each) with packed vector statistics
-/// are ranked; other blocks search as near ones. Saves 21% to 34% CPU at equal
-/// recall on Cohere, GIST and Bioasq.
+/// are ranked; other blocks search as near ones.
 #[derive(Clone, Copy, Debug)]
 struct CentroidSearchBudget {
     /// Default rows per block for the vector dimension.
@@ -1188,9 +1187,7 @@ impl VectorIndexPruner {
     }
 }
 
-/// Blocks passing at most this percent of their rows are scored row by row. On
-/// 1M Cohere 768-dim rows in 66k-row blocks, this beats the filtered graph
-/// search (ACORN) up to about 20% and loses beyond 25%.
+/// Score passing rows directly when at most this percentage of the block passes.
 const BRUTE_FORCE_PERCENT: usize = 20;
 
 /// Blocks passing at most this many rows are scored row by row, whatever their
@@ -1666,10 +1663,8 @@ mod tests {
         assert_eq!(mode(1001, 2000, 10, 1000), "graph");
     }
 
-    /// A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows is searched
-    /// through the graph, which finds the nearest passing rows as scanning them
-    /// does. As in qdrant's `test_filterable_hnsw`, the search is approximate and
-    /// the graph random, so a few queries out of 100 may miss a row.
+    /// Compare filtered graph search with an exact scan. The graph is random
+    /// and the search approximate, so a few queries out of 100 may miss a row.
     #[test]
     fn test_filtered_graph_search_of_block() -> Result<()> {
         use rand::Rng as _;

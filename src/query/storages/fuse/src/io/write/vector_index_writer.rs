@@ -59,8 +59,7 @@ const DEFAULT_M: usize = 16;
 const DEFAULT_EF_CONSTRUCT: usize = 100;
 /// Blocks of at least this many rows default to `LARGE_BLOCK_M`.
 const LARGE_BLOCK_ROWS: usize = 100_000;
-/// On Cohere 768-dim, 300,000-row blocks reach recall 0.993 with `m = 24` and 0.988
-/// with 16, at the same query CPU.
+/// Larger graphs use more links per node to improve recall.
 const LARGE_BLOCK_M: usize = 24;
 
 /// The options of a vector index (`TableIndex::options`), as vector index writes,

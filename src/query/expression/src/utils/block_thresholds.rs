@@ -20,9 +20,7 @@ use databend_common_io::constants::DEFAULT_BLOCK_ROW_COUNT;
 const MAX_BYTES_PER_BLOCK_FACTOR: usize = 2;
 /// Bytes of a vector value: an `f32`, as the index and k-means hold it.
 const VECTOR_VALUE_BYTES: usize = 4;
-/// Default vector block size, all columns together: the 1 GB segments of Doris and
-/// StarRocks. On Cohere 768-dim, 300,000-row blocks cut vector TopN CPU to a quarter
-/// of 40,000-row blocks at the same recall.
+/// Default target for a vector block: 1 GiB uncompressed across all columns.
 pub const DEFAULT_VECTOR_BLOCK_SIZE: usize = 1 << 30;
 /// Most rows the default size targets, cut from 400,000: low-dimension blocks do
 /// not grow beyond it.
