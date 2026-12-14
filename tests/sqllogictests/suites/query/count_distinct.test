@@ -303,6 +303,12 @@ settings (max_threads = 2) select sum(c), count() from (select g, count(distinct
 ----
 900003 3
 
+# k and n % 300001 have identical integer bits, including across spills.
+query II
+settings (max_threads = 2) select sum(c), count() from (select k, count(distinct n % 300001) c from spill group by k)
+----
+300001 300001
+
 query I
 settings (max_threads = 2) select count(distinct n::string) from spill
 ----

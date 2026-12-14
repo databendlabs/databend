@@ -249,10 +249,15 @@ fn hash_key(key: u64) -> u64 {
     hash
 }
 
-/// The hash of a pair of a packed group and the hash of a key.
+/// Rotate only the group so equal integer columns do not cancel under XOR.
 #[inline(always)]
-fn pair_hash(group: u64, key_hash: u64) -> u64 {
-    key_hash ^ hash_key(group)
+fn hash_group(group: u64) -> u64 {
+    hash_key(group).rotate_left(23)
+}
+
+#[inline(always)]
+fn pair_hash(group_hash: u64, key_hash: u64) -> u64 {
+    group_hash ^ key_hash
 }
 
 /// The partition of a hash, from its high 32 bits. [`PrehashedTable`] places it by its low bits.
@@ -379,7 +384,7 @@ impl KeyHash for Hash128 {
 }
 
 /// A routed key: the hash of a key, or with group keys, a pair of a group packed by
-/// [`GroupLayout`] and the hash of a key. Its `slot_hash` is `pair_hash(group, key_hash.fold())`,
+/// [`GroupLayout`] and the hash of a key. Its `slot_hash` is `pair_hash(hash_group(group), key_hash.fold())`,
 /// with a group of 0 without group keys, as the hash of 0 is 0.
 trait RouteKey: PrehashedKey + Send + 'static {
     type Hash: KeyHash;
@@ -481,7 +486,7 @@ impl<H: KeyHash> PrehashedKey for Pair32<H> {
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
         let key_hash = self.key_hash;
-        pair_hash(self.group as u64, key_hash.fold())
+        pair_hash(hash_group(self.group as u64), key_hash.fold())
     }
 }
 
@@ -524,7 +529,7 @@ impl<H: KeyHash> PrehashedKey for Pair64<H> {
 
     #[inline(always)]
     fn slot_hash(&self) -> u64 {
-        pair_hash(self.group, self.key_hash.fold())
+        pair_hash(hash_group(self.group), self.key_hash.fold())
     }
 }
 
@@ -999,10 +1004,10 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
                 continue;
             }
             if group_hash.0 != group {
-                group_hash = (group, hash_key(group));
+                group_hash = (group, hash_group(group));
             }
             let key = K::new(group, *key_hash);
-            let hash = key_hash.fold() ^ group_hash.1;
+            let hash = pair_hash(group_hash.1, key_hash.fold());
             // Skip a key that repeats a recent one: its first occurrence was routed.
             let recent = &mut self.recent[(hash >> 32) as usize & (RECENT_KEYS - 1)];
             if *recent == key && key != K::EMPTY {
@@ -1498,6 +1503,22 @@ mod tests {
     use super::RouteKey;
     use super::bucket_bits;
     use super::hash_key;
+
+    #[test]
+    fn test_equal_pair_hash_distribution() {
+        let mut buckets = [0; 256];
+        let mut slots = [0; 256];
+        for group in 0..10_000 {
+            let key = hash_key(group);
+            let hash = super::pair_hash(super::hash_group(group), key);
+            assert_eq!(Pair32::new(group, key).slot_hash(), hash);
+            assert_eq!(Pair64::new(group, key).slot_hash(), hash);
+            buckets[super::partition_of(hash, 256)] += 1;
+            slots[(hash as u32 >> 24) as usize] += 1;
+        }
+        // Both routing and initial probing should spread the pairs (mean ~39).
+        assert!(buckets.iter().chain(&slots).all(|&n| (1..100).contains(&n)));
+    }
 
     #[test]
     fn test_hash_table_counts_distinct_pairs_across_growth() {
