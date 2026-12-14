@@ -936,10 +936,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
         "CREATE OR REPLACE FUNCTION agg_udf AS (x) -> sum(x)",
         "CREATE OR REPLACE FUNCTION agg_udf2 AS (x, y) -> sum(x) + y",
     ];
-    const T_SQL_UDF: &[&str] = &[
-        "CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)",
-        "CREATE OR REPLACE FUNCTION inc AS (x) -> x + 1",
-    ];
     const T_SCRIPT_UDF: &[&str] = &[
         "CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)",
         TEST_SCRIPT_UDF_SQL,
@@ -1004,22 +1000,10 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT unnest([1, 2]), unnest([10, 20, 30]), count(*) FROM t GROUP BY unnest([1, 2])",
         },
         SqlTestCase {
-            name: "constant_srf_rollup_key_is_rejected",
-            description: "A set-returning function cannot be a key of grouping sets; it is expanded in a subquery instead.",
-            setup_sqls: T,
-            sql: "SELECT unnest([1, 2]), unnest([10, 20, 30]), grouping(unnest([1, 2]), unnest([10, 20, 30])), count(*) FROM t GROUP BY ROLLUP(unnest([1, 2]), unnest([10, 20, 30]))",
-        },
-        SqlTestCase {
             name: "constant_srf_inside_composite_key_cannot_expand_again",
             description: "A constant SRF hidden inside a composite key is rejected instead of expanding again above the aggregate.",
             setup_sqls: T,
             sql: "SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY unnest([1, 2]) + 10",
-        },
-        SqlTestCase {
-            name: "constant_srf_inside_rollup_key_is_rejected",
-            description: "A key of grouping sets with a set-returning function in it is rejected too.",
-            setup_sqls: T,
-            sql: "SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY ROLLUP(unnest([1, 2]) + 10)",
         },
         SqlTestCase {
             name: "order_by_srf_inside_composite_key_cannot_expand_again",
@@ -1149,12 +1133,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT agg_udf2(a, b) FROM t GROUP BY ROLLUP(b)",
         },
         SqlTestCase {
-            name: "srf_key_of_grouping_sets_by_alias_is_rejected",
-            description: "A SELECT item with a set-returning function cannot be a key of grouping sets by alias either.",
-            setup_sqls: T,
-            sql: "SELECT unnest([a, a + 1]) AS s, count(*) FROM t GROUP BY ROLLUP(s)",
-        },
-        SqlTestCase {
             name: "in_list_key_stays_a_list",
             description: "An IN list that is a key is not rewritten to a join, so the SELECT item matches the key.",
             setup_sqls: T,
@@ -1173,28 +1151,10 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT add_one(a), count(*) FROM t GROUP BY add_one(a)",
         },
         SqlTestCase {
-            name: "script_udf_key_of_grouping_sets_is_rejected",
-            description: "A user-defined function cannot be a key of grouping sets.",
-            setup_sqls: T_SCRIPT_UDF,
-            sql: "SELECT add_one(a), count(*) FROM t GROUP BY ROLLUP(add_one(a))",
-        },
-        SqlTestCase {
-            name: "sql_udf_key_of_grouping_sets_is_rejected",
-            description: "A SQL UDF cannot be a key of grouping sets, though its body could.",
-            setup_sqls: T_SQL_UDF,
-            sql: "SELECT inc(a), count(*) FROM t GROUP BY ROLLUP(inc(a))",
-        },
-        SqlTestCase {
             name: "nondeterministic_key_reads_key_output",
             description: "A non-deterministic key is read as the key output, so the SELECT item has the value grouped by.",
             setup_sqls: T,
             sql: "SELECT rand(), count(*) FROM t GROUP BY rand()",
-        },
-        SqlTestCase {
-            name: "async_function_key_of_grouping_sets_is_rejected",
-            description: "An async function call cannot be a key of grouping sets.",
-            setup_sqls: T,
-            sql: "SELECT sleep(a), count(*) FROM t GROUP BY ROLLUP(sleep(a))",
         },
         SqlTestCase {
             name: "lambda_key_reads_key_output",
@@ -1203,36 +1163,12 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)",
         },
         SqlTestCase {
-            name: "lambda_key_of_grouping_sets_is_rejected",
-            description: "A lambda function cannot be a key of grouping sets.",
-            setup_sqls: T,
-            sql: "SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY ROLLUP(array_transform([a], x -> x + 1))",
-        },
-        SqlTestCase {
-            name: "function_with_parameters_key_of_grouping_sets_is_rejected",
-            description: "A function with parameters cannot be a key of grouping sets.",
-            setup_sqls: T,
-            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(round(1)(a))",
-        },
-        SqlTestCase {
-            name: "session_function_key_of_grouping_sets_is_rejected",
-            description: "A function that depends on the session cannot be a key of grouping sets.",
-            setup_sqls: T,
-            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(current_user())",
-        },
-        SqlTestCase {
             name: "internal_column_key_reads_key_output",
             description: "An internal column that is a key is read as the key output.",
             setup_sqls: T,
             sql: "SELECT _row_id, count(*) FROM t GROUP BY ROLLUP(_row_id)",
         },
         // Which nodes are keys of grouping sets: those written as a key.
-        SqlTestCase {
-            name: "grouping_sets_key_written_otherwise_is_no_key",
-            description: "`a::INT32` is not the key `to_int32(a)`, though both bind to `a`, so its column `a` is not grouped; with an ordinary key it would be.",
-            setup_sqls: T,
-            sql: "SELECT a::INT32, count(*) FROM t GROUP BY ROLLUP(to_int32(a))",
-        },
         SqlTestCase {
             name: "grouping_sets_key_with_qualified_names_is_the_key",
             description: "Names resolve to columns before keys are compared, so `t.a + 1` is the key `a + 1`, while `1 + a` is `1` plus the key `a`.",
@@ -1252,12 +1188,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT array_sort([2, 1], concat('A', 'SC')) FROM t GROUP BY ROLLUP(array_sort([2, 1], concat('A', 'SC')))",
         },
         SqlTestCase {
-            name: "session_function_key_binds_before_rejection",
-            description: "A key that depends on the session is bound, folding its argument, and then rejected as a key.",
-            setup_sqls: T,
-            sql: "SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))",
-        },
-        SqlTestCase {
             name: "unrelated_projection_binds_after_aggregate",
             description: "A projection that is no key is bound after the aggregate only.",
             setup_sqls: T,
@@ -1270,12 +1200,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT * FROM t GROUP BY ROLLUP(a, b)",
         },
         SqlTestCase {
-            name: "star_column_is_no_key_written_otherwise",
-            description: "A column expanded from `*` is not the key `to_int32(a)`, which binds to it, as an explicit `a` is not.",
-            setup_sqls: T,
-            sql: "SELECT * FROM t GROUP BY ROLLUP(to_int32(a), b)",
-        },
-        SqlTestCase {
             name: "having_alias_of_same_name_column_is_the_column",
             description: "HAVING sees aliases first, and the alias of the item `a AS a` stands for the column, so `a + 1` is the key `a + 1`.",
             setup_sqls: T,
@@ -1286,12 +1210,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             description: "A subquery that aggregates without keys has no key to match, so `t.a + 1` after its aggregate is the key of the enclosing SELECT, and its own columns are still checked.",
             setup_sqls: T_U,
             sql: "SELECT a + 1, (SELECT count(*) + (t.a + 1) FROM u) FROM t GROUP BY a + 1",
-        },
-        SqlTestCase {
-            name: "global_aggregate_in_subquery_checks_its_columns",
-            description: "An ungrouped column of a subquery that aggregates without keys is rejected.",
-            setup_sqls: T_U,
-            sql: "SELECT a + 1, (SELECT n + count(*) FROM u) FROM t GROUP BY a + 1",
         },
         SqlTestCase {
             name: "outer_composite_key_is_read_in_subquery",
@@ -1322,18 +1240,6 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             description: "A bare alias in `grouping()` names its SELECT item as GROUP BY would; the item `t.a + 1` is written as the key `a + 1`, though GROUP BY does not name it, so `grouping(k)` reads the bit of that key, in HAVING and ORDER BY too.",
             setup_sqls: T,
             sql: "SELECT t.a + 1 AS k, grouping(k), count(*) FROM t GROUP BY ROLLUP(a + 1) HAVING grouping(k) >= 0 ORDER BY grouping(k)",
-        },
-        SqlTestCase {
-            name: "grouping_alias_of_item_written_otherwise",
-            description: "The item `1 + a`, valid over the key `a`, is not written as the key `a + 1`, so its alias is no key in `grouping()`.",
-            setup_sqls: T,
-            sql: "SELECT 1 + a AS k, grouping(k) FROM t GROUP BY ROLLUP(a + 1), a",
-        },
-        SqlTestCase {
-            name: "grouping_alias_inside_argument",
-            description: "An argument of `grouping()` is written as a key or is, as a whole, an alias of an item written as one; `k + 0` is neither.",
-            setup_sqls: T,
-            sql: "SELECT a + 1 AS k, grouping(k + 0) FROM t GROUP BY ROLLUP(a + 1)",
         },
         SqlTestCase {
             name: "grouping_alias_item_names_resolve_as_in_group_by",
@@ -1384,22 +1290,10 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT get(get(j, 'x'), 'y') FROM v GROUP BY GROUPING SETS ((get(j, 'x')), (j))",
         },
         SqlTestCase {
-            name: "get_is_not_access_key",
-            description: "`get(j, 'x')` is not written as the key `j['x']`, so it is a call over the ungrouped `j`.",
-            setup_sqls: V,
-            sql: "SELECT get(j, 'x') FROM v GROUP BY ROLLUP(j['x'])",
-        },
-        SqlTestCase {
             name: "get_over_access_key_reads_its_output",
             description: "A call over the key `j['x']`, `get` or `get_by_keypath`, reads its output.",
             setup_sqls: V,
             sql: "SELECT get(j['x'], 'y'), j['x'] -> 'y', get_by_keypath(j['x'], '{\"y\"}') FROM v GROUP BY ROLLUP(j['x'])",
-        },
-        SqlTestCase {
-            name: "ordinary_get_chain_is_unchanged",
-            description: "An ordinary GROUP BY is unchanged: binding takes the whole `get` chain, so the key `get(j, 'x')` in it is skipped and `j` is ungrouped.",
-            setup_sqls: V,
-            sql: "SELECT get(get(j, 'x'), 'y') FROM v GROUP BY get(j, 'x')",
         },
         SqlTestCase {
             name: "variant_cast_over_key_reads_key_output",

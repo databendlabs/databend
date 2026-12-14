@@ -116,6 +116,10 @@ SELECT *, coalesce(a, 100) FROM t GROUP BY ROLLUP(1)
 2 2
 NULL 100
 
+# It is no key written otherwise, as an explicit `a` is not.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT * FROM t GROUP BY ROLLUP(to_int32(a))
+
 ## Expressions over keys
 
 # The outermost node written as a key reads it: `a + 1` is a key of its own,
@@ -162,6 +166,10 @@ SELECT a + (1 + 1) FROM t GROUP BY ROLLUP(a + 2)
 
 statement error (?s)1065.*column "a" must appear in the GROUP BY clause
 SELECT y.a FROM t x JOIN t y ON x.a = y.a GROUP BY ROLLUP(x.a)
+
+# A cast is not the call it binds to.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a::INT32, count(*) FROM t GROUP BY ROLLUP(to_int32(a))
 
 # A call that is not written as the key converts the key output, NULL in the
 # grand total, to its own type.
@@ -658,6 +666,9 @@ statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part
 SELECT grouping_sets_inc(a), count(*) FROM t GROUP BY ROLLUP(grouping_sets_inc(a))
 
 statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_js_inc(a), count(*) FROM t GROUP BY ROLLUP(grouping_sets_js_inc(a))
+
+statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
 SELECT grouping_sets_js_inc(a) AS k, count(*) FROM t GROUP BY ROLLUP(k)
 
 statement error (?s)1065.*column "a" must appear in the GROUP BY clause
@@ -697,6 +708,9 @@ SELECT d, round(1)(d) FROM v GROUP BY ROLLUP(d, round(1)(d))
 # Functions that depend on the session.
 statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
 SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
+
+statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
+SELECT count(*) FROM t GROUP BY ROLLUP(current_user())
 
 # Stage locations.
 statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
@@ -823,6 +837,11 @@ SELECT get(get(j, 'x'), 'y') FROM p GROUP BY ROLLUP(get(j, 'x'))
 8
 NULL
 
+# `get(j, 'x')` is not written as the key `j['x']`, so it is a call over the
+# ungrouped `j`.
+statement error (?s)1065.*column "j" must appear in the GROUP BY clause
+SELECT get(j, 'x') FROM p GROUP BY ROLLUP(j['x'])
+
 ## grouping()
 
 # grouping() is evaluated after the aggregate of grouping sets. Each argument
@@ -851,6 +870,14 @@ NULL 1 2
 
 statement error (?s)1006.*Arguments of grouping should be group by expressions
 SELECT grouping(a + 1) FROM t GROUP BY ROLLUP(a)
+
+# An alias is a key only as a whole, and only if its item is written as one:
+# `1 + a` is valid over the key `a` but is not the key `a + 1`.
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT a + 1 AS k, grouping(k + 0) FROM t GROUP BY ROLLUP(a + 1)
+
+statement error (?s)1006.*Arguments of grouping should be group by expressions
+SELECT 1 + a AS k, grouping(k) FROM t GROUP BY ROLLUP(a + 1), a
 
 # The arguments are matched with their aliases expanded: `k + 1` is the key
 # `a + 1`, and `m` names the item `k`, which is the key `a`.

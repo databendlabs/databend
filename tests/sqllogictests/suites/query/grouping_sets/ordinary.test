@@ -351,6 +351,15 @@ SELECT * FROM t GROUP BY a
 statement error (?s)1065.*column "a" must appear in the GROUP BY clause
 SELECT a, sum(b) FROM t
 
+# A subquery that aggregates without keys checks its own columns.
+statement error (?s)1065.*column "number" must appear in the GROUP BY clause
+SELECT a + 1, (SELECT number + count(*) FROM numbers(3)) FROM t GROUP BY a + 1
+
+# Binding takes the whole `get` chain, so the key `get(j, 'x')` in it is not
+# matched and `j` is ungrouped; grouping sets match it, see key_binding.test.
+statement error (?s)1065.*column "j" must appear in the GROUP BY clause
+SELECT get(get(j, 'x'), 'y') FROM (SELECT parse_json('{"x":{"y":7}}') AS j) s GROUP BY get(j, 'x')
+
 statement ok
 USE default
 
