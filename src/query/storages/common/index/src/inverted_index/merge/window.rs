@@ -17,8 +17,10 @@
 
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 use tantivy::directory::OwnedBytes;
+use tantivy::index::InvertedIndexReader;
 use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 use tantivy::schema::FieldType;
@@ -29,15 +31,60 @@ use super::invalid;
 use super::plan::TermWindow;
 use super::source::MergeSourceReader;
 use super::source::json_term_record_option;
+use super::sstable::CompactTermInfo;
 use super::sstable::FastTermSstableReader;
 use super::sstable::KeyLoserTree;
 use crate::RowMapping;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct SliceDoc {
     dest_row: u32,
     term_freq: u32,
-    positions: Range<u32>,
+    pos_start: u32,
+    pos_end: u32,
+}
+
+/// Sorts `pending` by `dest_row` using 8-bit LSD radix sort for large postings lists (zero
+/// comparisons, reused scratch buffer) and `sort_unstable_by_key` for small lists.
+fn sort_slice_docs(pending: &mut Vec<SliceDoc>, scratch: &mut Vec<SliceDoc>, max_row: u32) {
+    let n = pending.len();
+    if n < 128 {
+        pending.sort_unstable_by_key(|doc| doc.dest_row);
+        return;
+    }
+    let passes = if max_row <= 0xFFFF {
+        2
+    } else if max_row <= 0xFF_FFFF {
+        3
+    } else {
+        4
+    };
+    scratch.resize(n, SliceDoc {
+        dest_row: 0,
+        term_freq: 0,
+        pos_start: 0,
+        pos_end: 0,
+    });
+    for pass in 0..passes {
+        let shift = pass * 8;
+        let mut counts = [0u32; 256];
+        for doc in pending.iter() {
+            counts[((doc.dest_row >> shift) & 0xFF) as usize] += 1;
+        }
+        let mut sum = 0u32;
+        for c in &mut counts {
+            let cnt = *c;
+            *c = sum;
+            sum += cnt;
+        }
+        for &doc in pending.iter() {
+            let b = ((doc.dest_row >> shift) & 0xFF) as usize;
+            let dst = counts[b] as usize;
+            counts[b] = (dst + 1) as u32;
+            scratch[dst] = doc;
+        }
+        std::mem::swap(pending, scratch);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +157,7 @@ struct Bucket {
     pending: Vec<SliceDoc>,
     pending_positions: Vec<u32>,
     last_row: u32,
+    max_row: u32,
     sorted: bool,
 }
 
@@ -121,16 +169,16 @@ struct SourceWindowBytes {
 
 impl SourceWindowBytes {
     #[inline]
-    fn slices_for(&self, info: &TermInfo, need_pos: bool) -> Option<(&[u8], &[u8])> {
-        let ps = info.postings_range.start.checked_sub(self.postings_base)?;
-        let pe = info.postings_range.end.checked_sub(self.postings_base)?;
+    fn slices_for(&self, info: CompactTermInfo, need_pos: bool) -> Option<(&[u8], &[u8])> {
+        let ps = info.postings_start.checked_sub(self.postings_base)?;
+        let pe = info.postings_end.checked_sub(self.postings_base)?;
         let postings = self.postings.as_slice().get(ps..pe)?;
         if !need_pos {
             return Some((postings, &[]));
         }
         let (pos_bytes, pos_base) = self.positions.as_ref()?;
-        let s = info.positions_range.start.checked_sub(*pos_base)?;
-        let e = info.positions_range.end.checked_sub(*pos_base)?;
+        let s = info.positions_start.checked_sub(*pos_base)?;
+        let e = info.positions_end.checked_sub(*pos_base)?;
         Some((postings, pos_bytes.as_slice().get(s..e)?))
     }
 }
@@ -174,12 +222,15 @@ fn window_lcp(window: &TermWindow) -> usize {
 }
 
 /// Decodes postings of `window` from active sources and distributes them to `output_range`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge_window(
     sources: &[MergeSourceReader],
+    inv_readers: &[Arc<InvertedIndexReader>],
     mapping: &RowMapping,
     window: &TermWindow,
     spans: &[Option<TermInfo>],
     output_range: Range<usize>,
+    decomp: &mut zstd::bulk::Decompressor<'_>,
     check_interrupt: &dyn Fn() -> io::Result<()>,
 ) -> tantivy::Result<Vec<OutputSlice>> {
     let field = window.field;
@@ -220,13 +271,11 @@ pub(super) fn merge_window(
         }
     }
 
-    let mut decomp = zstd::bulk::Decompressor::new()?;
     let mut streams = Vec::with_capacity(num_sources);
-    for (src, source) in sources.iter().enumerate() {
+    for (src, inv) in inv_readers.iter().enumerate() {
         if source_bytes[src].is_none() {
             continue;
         }
-        let inv = source.reader.inverted_index(field)?;
         streams.push(FastTermSstableReader::open_range(
             src,
             inv.terms(),
@@ -235,7 +284,7 @@ pub(super) fn merge_window(
         )?);
     }
 
-    let mut merger = KeyLoserTree::new(streams, window_lcp(window), &mut decomp)?;
+    let mut merger = KeyLoserTree::new(streams, window_lcp(window), decomp)?;
     let mut buckets: Vec<Bucket> = (0..out_len)
         .map(|_| Bucket {
             slice: OutputSlice {
@@ -247,15 +296,17 @@ pub(super) fn merge_window(
             pending: Vec::new(),
             pending_positions: Vec::new(),
             last_row: 0,
+            max_row: 0,
             sorted: true,
         })
         .collect();
     let mut touched: Vec<u32> = Vec::with_capacity(out_len.min(16));
+    let mut sort_scratch: Vec<SliceDoc> = Vec::new();
     let mut skip_positions: Vec<u32> = Vec::new();
     let mut decoder = DirectPostingsDecoder::new();
     let mut visited = 0usize;
 
-    while merger.advance(&mut decomp)? {
+    while merger.advance(decomp)? {
         check_interrupt()?;
         let key = merger.key();
         let option = if json {
@@ -265,16 +316,12 @@ pub(super) fn merge_window(
         };
         let (has_freq, has_positions) = (option.has_freq(), option.has_positions());
 
-        for (source, term_info) in merger.matches() {
-            let src = *source;
+        for &(src, term_info) in merger.matches() {
             let bytes = source_bytes[src]
                 .as_ref()
                 .ok_or_else(|| invalid("missing window bytes"))?;
             let (postings_slice, positions_slice) = bytes
-                .slices_for(
-                    term_info,
-                    has_positions && !term_info.positions_range.is_empty(),
-                )
+                .slices_for(term_info, has_positions && term_info.positions_len() > 0)
                 .ok_or_else(|| invalid("term postings outside window span"))?;
             decoder.decode_each(
                 postings_slice,
@@ -303,8 +350,14 @@ pub(super) fn merge_window(
                     if bucket.pending.is_empty() {
                         touched.push(local_ord);
                         bucket.sorted = true;
-                    } else if dest_row < bucket.last_row {
-                        bucket.sorted = false;
+                        bucket.max_row = dest_row;
+                    } else {
+                        if dest_row < bucket.last_row {
+                            bucket.sorted = false;
+                        }
+                        if dest_row > bucket.max_row {
+                            bucket.max_row = dest_row;
+                        }
                     }
                     bucket.last_row = dest_row;
                     let start = bucket.pending_positions.len() as u32;
@@ -315,7 +368,8 @@ pub(super) fn merge_window(
                     bucket.pending.push(SliceDoc {
                         dest_row,
                         term_freq,
-                        positions: start..end,
+                        pos_start: start,
+                        pos_end: end,
                     });
                     Ok(())
                 },
@@ -325,7 +379,7 @@ pub(super) fn merge_window(
         for &local_ord in &touched {
             let bucket = &mut buckets[local_ord as usize];
             if !bucket.sorted {
-                bucket.pending.sort_unstable_by_key(|doc| doc.dest_row);
+                sort_slice_docs(&mut bucket.pending, &mut sort_scratch, bucket.max_row);
             }
             let slice = &mut bucket.slice;
             let key_start = slice.term_bytes.len();
@@ -339,8 +393,8 @@ pub(super) fn merge_window(
                     put_varint(&mut slice.postings_data, doc.term_freq);
                 }
                 if has_positions {
-                    let pos = &bucket.pending_positions
-                        [doc.positions.start as usize..doc.positions.end as usize];
+                    let pos =
+                        &bucket.pending_positions[doc.pos_start as usize..doc.pos_end as usize];
                     put_varint(&mut slice.postings_data, pos.len() as u32);
                     for &delta in pos {
                         put_varint(&mut slice.postings_data, delta);
@@ -505,7 +559,19 @@ mod tests {
             let mut fast = KeyLoserTree::new(streams, 0, &mut decomp).unwrap();
             let mut actual = Vec::new();
             while fast.advance(&mut decomp).unwrap() {
-                actual.push((fast.key().to_vec(), fast.matches().to_vec()));
+                actual.push((
+                    fast.key().to_vec(),
+                    fast.matches()
+                        .iter()
+                        .map(|&(s, ci)| {
+                            (s, TermInfo {
+                                doc_freq: ci.doc_freq,
+                                postings_range: ci.postings_start..ci.postings_end,
+                                positions_range: ci.positions_start..ci.positions_end,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                ));
             }
             assert_eq!(actual, expected, "fan-in {num_sources}");
         }

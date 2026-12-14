@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use tantivy::Directory;
@@ -32,6 +33,7 @@ use tantivy::columnar::ColumnarReader;
 use tantivy::columnar::ColumnarWriter;
 use tantivy::columnar::DynamicColumn;
 use tantivy::columnar::DynamicColumnHandle;
+use tantivy::columnar::MonotonicallyMappableToU64;
 use tantivy::columnar::NumericalValue;
 use tantivy::columnar::RowAddr;
 use tantivy::columnar::column_index::SerializableColumnIndex;
@@ -355,11 +357,13 @@ fn merge_dict_column_all_outputs(
     column_type: ColumnType,
     handles: &[Option<DynamicColumnHandle>],
     mapping: &RowMapping,
+    output_range: Range<usize>,
     origins: &[Vec<RowAddr>],
     scratch: &mut WorkerScratch,
 ) -> io::Result<Vec<Option<EncodedColumn>>> {
-    let (num_sources, num_outputs) = (handles.len(), origins.len());
-    let mut results: Vec<Option<EncodedColumn>> = vec![None; num_outputs];
+    let (num_sources, batch_start, batch_len) =
+        (handles.len(), output_range.start, output_range.len());
+    let mut results: Vec<Option<EncodedColumn>> = vec![None; batch_len];
     let mut cols: Vec<Option<BytesColumn>> = Vec::with_capacity(num_sources);
     for h in handles {
         let Some(h) = h else {
@@ -379,8 +383,8 @@ fn merge_dict_column_all_outputs(
         cols.push((col.ords().values.num_vals() > 0).then_some(col));
     }
 
-    // Pass 1: record which outputs reference each `(source, old_term_ord)`.
-    let mut output_active = vec![false; num_outputs];
+    // Pass 1: record which batch-local outputs reference each `(source, old_term_ord)`.
+    let mut output_active = vec![false; batch_len];
     let mut routing: Vec<Option<SourceTermRouting>> = Vec::with_capacity(num_sources);
     let mut readers = Vec::new();
     for (s, col_opt) in cols.iter().enumerate() {
@@ -389,22 +393,42 @@ fn merge_dict_column_all_outputs(
             continue;
         };
         let (num_terms, src_rows) = (col.num_terms(), mapping.source_rows(s));
-        let mut route = SourceTermRouting::new(num_terms, num_outputs);
+        if src_rows == 0 {
+            routing.push(None);
+            continue;
+        }
+        let mut route = SourceTermRouting::new(num_terms, batch_len);
         let mut any = false;
-        if let Some(o) = (src_rows > 0).then(|| mapping.single_output(s)).flatten() {
-            route.mark_all_terms(num_terms, o);
-            output_active[o] = true;
-            any = true;
+        if let Some(o) = mapping.single_output(s) {
+            if let Some(local) = o.checked_sub(batch_start).filter(|&l| l < batch_len) {
+                route.mark_all_terms(num_terms, local);
+                output_active[local] = true;
+                any = true;
+            }
         } else {
             let ords = col.ords();
             match &ords.index {
                 ColumnIndex::Empty { .. } => {}
+                ColumnIndex::Full => {
+                    for row in 0..src_rows {
+                        let out = mapping.destination(s, row).0 as usize;
+                        if let Some(local) = out.checked_sub(batch_start).filter(|&l| l < batch_len)
+                        {
+                            route.mark(ords.values.get_val(row) as usize, local);
+                            output_active[local] = true;
+                            any = true;
+                        }
+                    }
+                }
                 ColumnIndex::Optional(opt) => {
                     for (vi, row) in opt.iter_non_null_docs().enumerate() {
                         let out = mapping.destination(s, row).0 as usize;
-                        route.mark(ords.values.get_val(vi as u32) as usize, out);
-                        output_active[out] = true;
-                        any = true;
+                        if let Some(local) = out.checked_sub(batch_start).filter(|&l| l < batch_len)
+                        {
+                            route.mark(ords.values.get_val(vi as u32) as usize, local);
+                            output_active[local] = true;
+                            any = true;
+                        }
                     }
                 }
                 _ => {
@@ -412,10 +436,14 @@ fn merge_dict_column_all_outputs(
                         let range = ords.index.value_row_ids(row);
                         if !range.is_empty() {
                             let out = mapping.destination(s, row).0 as usize;
-                            output_active[out] = true;
-                            any = true;
-                            for vi in range {
-                                route.mark(ords.values.get_val(vi) as usize, out);
+                            if let Some(local) =
+                                out.checked_sub(batch_start).filter(|&l| l < batch_len)
+                            {
+                                output_active[local] = true;
+                                any = true;
+                                for vi in range {
+                                    route.mark(ords.values.get_val(vi) as usize, local);
+                                }
                             }
                         }
                     }
@@ -434,7 +462,7 @@ fn merge_dict_column_all_outputs(
         return Ok(results);
     }
 
-    // Pass 2: single-pass loser-tree dictionary merge across all active outputs.
+    // Pass 2: single-pass loser-tree dictionary merge across active batch outputs.
     let mut writers: Vec<Option<FastVoidSstableWriter>> = output_active
         .iter()
         .map(|&a| a.then(FastVoidSstableWriter::new))
@@ -444,7 +472,7 @@ fn merge_dict_column_all_outputs(
     while tree.advance(&mut scratch.decomp)? {
         let (key, matches) = (tree.key(), tree.matches());
         active_outputs.clear();
-        if num_outputs <= 64 {
+        if batch_len <= 64 {
             let mut mask = 0u64;
             for &(s, old_ord) in matches {
                 if let Some(SourceTermRouting::SingleWord { bits, .. }) = routing[s].as_ref() {
@@ -546,11 +574,14 @@ fn merge_dict_column_all_outputs(
     Ok(results)
 }
 
-/// Merges a primitive column (`I64`/`U64`/`F64`/`Bool`/`DateTime`/`IpAddr`) across all outputs
-/// via Tantivy's `ColumnarWriter`, preserving exact numerical coercion and codec parity.
+/// Merges a primitive column (`I64`/`U64`/`F64`/`Bool`/`DateTime`/`IpAddr`) across `origins`.
+/// Homogeneous u64-mappable columns serialize directly via [`serialize_u64_column`] (zero
+/// `ColumnarWriter` / `ColumnarReader` round-trip); mixed numerical types and `IpAddr` delegate to
+/// Tantivy's `ColumnarWriter` for exact numerical coercion and u128 codec parity.
 fn merge_primitive_column_all_outputs(
     handles: &[Option<DynamicColumnHandle>],
     origins: &[Vec<RowAddr>],
+    scratch: &mut WorkerScratch,
 ) -> io::Result<Vec<Option<EncodedColumn>>> {
     let raw_cols: Vec<Option<DynamicColumn>> = handles
         .iter()
@@ -561,9 +592,97 @@ fn merge_primitive_column_all_outputs(
         })
         .collect::<io::Result<_>>()?;
     let mut results: Vec<Option<EncodedColumn>> = vec![None; origins.len()];
-    if !raw_cols.iter().any(Option::is_some) {
+    let mut uniform_type: Option<ColumnType> = None;
+    let mut mixed = false;
+    for col in raw_cols.iter().flatten() {
+        let ct = col.column_type();
+        match uniform_type {
+            None => uniform_type = Some(ct),
+            Some(prev) if prev != ct => {
+                mixed = true;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    let Some(first_type) = uniform_type else {
+        return Ok(results);
+    };
+
+    if !mixed
+        && matches!(
+            first_type,
+            ColumnType::I64
+                | ColumnType::U64
+                | ColumnType::F64
+                | ColumnType::Bool
+                | ColumnType::DateTime
+        )
+    {
+        for (o, out_origins) in origins.iter().enumerate() {
+            scratch.u64_vals.clear();
+            scratch.non_null_rows.clear();
+            scratch.start_offsets.clear();
+            let mut mv = false;
+            for (dest_row, &addr) in out_origins.iter().enumerate() {
+                let Some(col) = raw_cols[addr.segment_ord as usize].as_ref() else {
+                    continue;
+                };
+                let range = col.column_index().value_row_ids(addr.row_id);
+                if range.is_empty() {
+                    continue;
+                }
+                let before = scratch.u64_vals.len();
+                match col {
+                    DynamicColumn::I64(c) => {
+                        range.for_each(|vi| scratch.u64_vals.push(c.values.get_val(vi).to_u64()))
+                    }
+                    DynamicColumn::U64(c) => {
+                        range.for_each(|vi| scratch.u64_vals.push(c.values.get_val(vi).to_u64()))
+                    }
+                    DynamicColumn::F64(c) => {
+                        range.for_each(|vi| scratch.u64_vals.push(c.values.get_val(vi).to_u64()))
+                    }
+                    DynamicColumn::Bool(c) => {
+                        range.for_each(|vi| scratch.u64_vals.push(c.values.get_val(vi).to_u64()))
+                    }
+                    DynamicColumn::DateTime(c) => {
+                        range.for_each(|vi| scratch.u64_vals.push(c.values.get_val(vi).to_u64()))
+                    }
+                    _ => unreachable!(),
+                }
+                let count = scratch.u64_vals.len() - before;
+                if count > 1 && !mv {
+                    scratch
+                        .start_offsets
+                        .extend(0..scratch.non_null_rows.len() as u32);
+                    mv = true;
+                }
+                if mv {
+                    scratch.start_offsets.push(before as u32);
+                }
+                scratch.non_null_rows.push(dest_row as u32);
+            }
+            if scratch.u64_vals.is_empty() {
+                continue;
+            }
+            if mv {
+                scratch.start_offsets.push(scratch.u64_vals.len() as u32);
+            }
+            let mut col_bytes = Vec::new();
+            serialize_u64_column(
+                out_origins.len() as u32,
+                &scratch.non_null_rows,
+                &scratch.start_offsets,
+                mv,
+                &scratch.u64_vals,
+                &mut col_bytes,
+            )?;
+            results[o] = Some((first_type, col_bytes));
+        }
         return Ok(results);
     }
+
     let mut buf = Vec::new();
     for (o, out_origins) in origins.iter().enumerate() {
         let mut writer = ColumnarWriter::default();
@@ -634,8 +753,8 @@ fn group_columns(columnars: &[ColumnarReader]) -> io::Result<Vec<ColumnGroup>> {
         .collect())
 }
 
-fn build_all_origins(mapping: &RowMapping) -> Vec<Vec<RowAddr>> {
-    (0..mapping.num_outputs())
+fn build_origins_for_range(mapping: &RowMapping, output_range: Range<usize>) -> Vec<Vec<RowAddr>> {
+    output_range
         .map(|o| {
             let mut origins = Vec::with_capacity(mapping.output_rows(o) as usize);
             for l in mapping.output_lineage(o) {
@@ -691,13 +810,16 @@ fn assemble_output_columnar(
     Ok(OwnedBytes::new(out))
 }
 
-/// Merges fast fields for all outputs in one LPT column-parallel pass across up to `threads` workers.
+/// Merges fast fields for `output_range` in one LPT column-parallel pass across up to `threads`.
 pub(super) fn merge_all_fast_fields(
     sources: &[MergeSourceReader],
     mapping: &RowMapping,
+    output_range: Range<usize>,
     threads: usize,
     check_interrupt: &MergeInterruptCheck,
 ) -> tantivy::Result<Vec<OwnedBytes>> {
+    let batch_start = output_range.start;
+    let batch_len = output_range.len();
     let mut columnars = Vec::with_capacity(sources.len());
     for reader in sources {
         let meta = reader.index.searchable_segment_metas()?.remove(0);
@@ -708,9 +830,9 @@ pub(super) fn merge_all_fast_fields(
         columnars.push(ColumnarReader::open(file)?);
     }
     let groups = group_columns(&columnars)?;
-    let (num_outputs, num_cols) = (mapping.num_outputs(), groups.len());
+    let num_cols = groups.len();
     if num_cols == 0 {
-        return (0..num_outputs)
+        return output_range
             .map(|o| {
                 let mut bytes = Vec::new();
                 ColumnarWriter::default().serialize(mapping.output_rows(o), &mut bytes)?;
@@ -719,7 +841,9 @@ pub(super) fn merge_all_fast_fields(
             .collect();
     }
 
-    // LPT column order: largest dictionary columns first to eliminate tail stragglers.
+    // LPT work queue: split giant dictionary columns (>= 4 MiB) across output subranges so one
+    // high-cardinality JSON string column cannot stall 15 cores during Pass 1–3 / Zstd encode.
+    const DICT_SHARD_MIN_BYTES: usize = 4 << 20;
     let col_sizes: Vec<usize> = groups
         .iter()
         .map(|g| {
@@ -730,55 +854,77 @@ pub(super) fn merge_all_fast_fields(
                 .sum()
         })
         .collect();
-    let mut work_order: Vec<usize> = (0..num_cols).collect();
-    work_order.sort_unstable_by(|&a, &b| col_sizes[b].cmp(&col_sizes[a]));
+    let mut work_items: Vec<(usize, Range<usize>, usize)> = Vec::with_capacity(num_cols);
+    for (col_idx, &sz) in col_sizes.iter().enumerate() {
+        let is_dict = matches!(
+            groups[col_idx].category,
+            ColumnTypeCategory::Str | ColumnTypeCategory::Bytes
+        );
+        if is_dict && threads > 1 && batch_len >= 4 && sz >= DICT_SHARD_MIN_BYTES {
+            let shards = (sz / DICT_SHARD_MIN_BYTES)
+                .clamp(2, threads.min(batch_len / 2))
+                .min(batch_len);
+            let step = batch_len.div_ceil(shards);
+            for local_start in (0..batch_len).step_by(step) {
+                let local_end = (local_start + step).min(batch_len);
+                work_items.push((col_idx, local_start..local_end, sz / shards));
+            }
+        } else {
+            work_items.push((col_idx, 0..batch_len, sz));
+        }
+    }
+    work_items.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
 
-    let origins = build_all_origins(mapping);
-    let per_output_cols: Vec<Vec<ColumnCell>> = (0..num_outputs)
+    let origins = build_origins_for_range(mapping, output_range.clone());
+    let per_output_cols: Vec<Vec<ColumnCell>> = (0..batch_len)
         .map(|_| (0..num_cols).map(|_| Mutex::new(None)).collect())
         .collect();
     let scratch_pool: Mutex<Vec<WorkerScratch>> = Mutex::new(Vec::new());
 
-    parallel_map(num_cols, threads, check_interrupt, |idx| {
-        let col_idx = work_order[idx];
+    parallel_map(work_items.len(), threads, check_interrupt, |idx| {
+        let (col_idx, ref local_range, _) = work_items[idx];
         let group = &groups[col_idx];
+        let sub_global = (batch_start + local_range.start)..(batch_start + local_range.end);
+        let sub_origins = &origins[local_range.clone()];
+        let mut scratch = match scratch_pool.lock().unwrap().pop() {
+            Some(s) => s,
+            None => WorkerScratch::new()?,
+        };
         let merged = match group.category {
             ColumnTypeCategory::Str | ColumnTypeCategory::Bytes => {
-                let mut scratch = match scratch_pool.lock().unwrap().pop() {
-                    Some(s) => s,
-                    None => WorkerScratch::new()?,
-                };
                 let ct = if group.category == ColumnTypeCategory::Str {
                     ColumnType::Str
                 } else {
                     ColumnType::Bytes
                 };
-                let res = merge_dict_column_all_outputs(
+                merge_dict_column_all_outputs(
                     ct,
                     &group.handles,
                     mapping,
-                    &origins,
+                    sub_global,
+                    sub_origins,
                     &mut scratch,
-                );
-                scratch_pool.lock().unwrap().push(scratch);
-                res
+                )
             }
-            _ => merge_primitive_column_all_outputs(&group.handles, &origins),
+            _ => merge_primitive_column_all_outputs(&group.handles, sub_origins, &mut scratch),
         };
-        for (o, cell) in merged?.into_iter().enumerate() {
+        scratch_pool.lock().unwrap().push(scratch);
+        for (sub_local, cell) in merged?.into_iter().enumerate() {
             if cell.is_some() {
-                *per_output_cols[o][col_idx].lock().unwrap() = cell;
+                *per_output_cols[local_range.start + sub_local][col_idx]
+                    .lock()
+                    .unwrap() = cell;
             }
         }
         Ok(())
     })?;
     drop(origins);
 
-    parallel_map(num_outputs, threads, check_interrupt, |o| {
+    parallel_map(batch_len, threads, check_interrupt, |local| {
         Ok(assemble_output_columnar(
-            mapping.output_rows(o),
+            mapping.output_rows(batch_start + local),
             &groups,
-            &per_output_cols[o],
+            &per_output_cols[local],
         )?)
     })
 }
@@ -847,10 +993,15 @@ mod tests {
         bytes
     }
 
-    fn run_merge(columnars: &[ColumnarReader], mapping: &RowMapping) -> Vec<OwnedBytes> {
+    fn run_merge_range(
+        columnars: &[ColumnarReader],
+        mapping: &RowMapping,
+        output_range: Range<usize>,
+    ) -> Vec<OwnedBytes> {
         let groups = group_columns(columnars).unwrap();
-        let origins = build_all_origins(mapping);
-        let per_out: Vec<Vec<ColumnCell>> = (0..mapping.num_outputs())
+        let origins = build_origins_for_range(mapping, output_range.clone());
+        let batch_len = output_range.len();
+        let per_out: Vec<Vec<ColumnCell>> = (0..batch_len)
             .map(|_| (0..groups.len()).map(|_| Mutex::new(None)).collect())
             .collect();
         let mut scratch = WorkerScratch::new().unwrap();
@@ -860,6 +1011,7 @@ mod tests {
                     ColumnType::Str,
                     &g.handles,
                     mapping,
+                    output_range.clone(),
                     &origins,
                     &mut scratch,
                 )
@@ -868,23 +1020,35 @@ mod tests {
                     ColumnType::Bytes,
                     &g.handles,
                     mapping,
+                    output_range.clone(),
                     &origins,
                     &mut scratch,
                 )
                 .unwrap(),
-                _ => merge_primitive_column_all_outputs(&g.handles, &origins).unwrap(),
+                _ => {
+                    merge_primitive_column_all_outputs(&g.handles, &origins, &mut scratch).unwrap()
+                }
             };
-            for (o, c) in cols.into_iter().enumerate() {
+            for (local, c) in cols.into_iter().enumerate() {
                 if c.is_some() {
-                    *per_out[o][ci].lock().unwrap() = c;
+                    *per_out[local][ci].lock().unwrap() = c;
                 }
             }
         }
-        (0..mapping.num_outputs())
-            .map(|o| {
-                assemble_output_columnar(mapping.output_rows(o), &groups, &per_out[o]).unwrap()
+        (0..batch_len)
+            .map(|local| {
+                assemble_output_columnar(
+                    mapping.output_rows(output_range.start + local),
+                    &groups,
+                    &per_out[local],
+                )
+                .unwrap()
             })
             .collect()
+    }
+
+    fn run_merge(columnars: &[ColumnarReader], mapping: &RowMapping) -> Vec<OwnedBytes> {
+        run_merge_range(columnars, mapping, 0..mapping.num_outputs())
     }
 
     #[test]
@@ -904,6 +1068,17 @@ mod tests {
                     }
                     w.record_bytes(r, "raw_bytes", &[r as u8, (r >> 8) as u8, 0xff]);
                     w.record_numerical(r, "mixed_num", -(r as i64));
+                    w.record_numerical(r, "pure_i64", -(r as i64) * 7);
+                    w.record_numerical(r, "pure_f64", (r as f64) * 1.25);
+                    w.record_numerical(
+                        r,
+                        "wide_u64",
+                        if r < 100 {
+                            u64::MAX - u64::from(r)
+                        } else {
+                            u64::from(r)
+                        },
+                    );
                     w.record_numerical(r, "pure_u64", u64::from(r) * 100);
                     w.record_bool(r, "flag", r % 2 == 0);
                     w.record_datetime(
@@ -975,6 +1150,14 @@ mod tests {
         for (o, actual) in run_merge(&cols, &mapping).iter().enumerate() {
             assert_eq!(
                 actual.as_slice(),
+                reference_merge(&cols, &mapping, o).as_slice()
+            );
+        }
+        // Verify subrange batching produces identical `.fast` bytes for each output slice.
+        for o in 0..mapping.num_outputs() {
+            let single = run_merge_range(&cols, &mapping, o..o + 1);
+            assert_eq!(
+                single[0].as_slice(),
                 reference_merge(&cols, &mapping, o).as_slice()
             );
         }

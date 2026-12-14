@@ -23,7 +23,6 @@ use std::ops::Range;
 use tantivy::HasLen;
 use tantivy::columnar::BytesColumn;
 use tantivy::directory::OwnedBytes;
-use tantivy::postings::TermInfo;
 use tantivy::termdict::TermDictionary;
 use tantivy_common::VInt;
 use tantivy_sstable::SSTableIndexBuilder;
@@ -296,18 +295,42 @@ impl KeyStream for FastVoidSstableReader {
     }
 }
 
+/// `Copy` equivalent of `TermInfo` cached inline on `FastTermSstableReader` to avoid per-match
+/// `Range::clone` and random heap chasing during high-fan-in loser-tree merges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompactTermInfo {
+    pub doc_freq: u32,
+    pub postings_start: usize,
+    pub postings_end: usize,
+    pub positions_start: usize,
+    pub positions_end: usize,
+}
+
+impl CompactTermInfo {
+    #[inline(always)]
+    pub(super) fn postings_len(self) -> usize {
+        self.postings_end - self.postings_start
+    }
+
+    #[inline(always)]
+    pub(super) fn positions_len(self) -> usize {
+        self.positions_end - self.positions_start
+    }
+}
+
 /// Streaming reader for `.term` (`Dictionary<TermSSTable>`) supporting `(lower, upper]` ranges.
-pub(super) struct FastTermSstableReader {
+pub(super) struct FastTermSstableReader<'a> {
     source_ord: usize,
     cursor: SstableBlockCursor,
-    term_infos: Vec<TermInfo>,
+    term_infos: Vec<CompactTermInfo>,
     val_idx: usize,
-    lower: Option<Vec<u8>>,
-    upper: Option<Vec<u8>>,
+    current_info: CompactTermInfo,
+    lower: Option<&'a [u8]>,
+    upper: Option<&'a [u8]>,
     past_lower: bool,
 }
 
-impl FastTermSstableReader {
+impl<'a> FastTermSstableReader<'a> {
     pub(super) fn open_all(terms: &TermDictionary) -> io::Result<Self> {
         Self::open_range(0, terms, None, None)
     }
@@ -315,8 +338,8 @@ impl FastTermSstableReader {
     pub(super) fn open_range(
         source_ord: usize,
         terms: &TermDictionary,
-        lower: Option<&[u8]>,
-        upper: Option<&[u8]>,
+        lower: Option<&'a [u8]>,
+        upper: Option<&'a [u8]>,
     ) -> io::Result<Self> {
         let raw = if terms.num_terms() == 0 {
             OwnedBytes::empty()
@@ -336,8 +359,9 @@ impl FastTermSstableReader {
             cursor: SstableBlockCursor::new(raw, empty),
             term_infos: Vec::new(),
             val_idx: 0,
-            lower: lower.map(|b| b.to_vec()),
-            upper: upper.map(|b| b.to_vec()),
+            current_info: CompactTermInfo::default(),
+            lower,
+            upper,
             past_lower: lower.is_none(),
         })
     }
@@ -358,10 +382,12 @@ impl FastTermSstableReader {
                 let doc_freq = VInt::deserialize_u64(&mut data)? as u32;
                 let p_len = VInt::deserialize_u64(&mut data)? as usize;
                 let pos_len = VInt::deserialize_u64(&mut data)? as usize;
-                self.term_infos.push(TermInfo {
+                self.term_infos.push(CompactTermInfo {
                     doc_freq,
-                    postings_range: p_start..p_start + p_len,
-                    positions_range: pos_start..pos_start + pos_len,
+                    postings_start: p_start,
+                    postings_end: p_start + p_len,
+                    positions_start: pos_start,
+                    positions_end: pos_start + pos_len,
                 });
                 p_start += p_len;
                 pos_start += pos_len;
@@ -373,13 +399,13 @@ impl FastTermSstableReader {
     }
 
     #[inline(always)]
-    pub(super) fn term_info(&self) -> &TermInfo {
-        &self.term_infos[self.val_idx - 1]
+    pub(super) fn term_info(&self) -> CompactTermInfo {
+        self.current_info
     }
 }
 
-impl KeyStream for FastTermSstableReader {
-    type Value = TermInfo;
+impl KeyStream for FastTermSstableReader<'_> {
+    type Value = CompactTermInfo;
     #[inline(always)]
     fn source_ord(&self) -> usize {
         self.source_ord
@@ -389,8 +415,8 @@ impl KeyStream for FastTermSstableReader {
         &self.cursor.key
     }
     #[inline(always)]
-    fn value(&self) -> TermInfo {
-        self.term_infos[self.val_idx - 1].clone()
+    fn value(&self) -> CompactTermInfo {
+        self.current_info
     }
     #[inline]
     fn advance(&mut self, decomp: &mut zstd::bulk::Decompressor<'_>) -> io::Result<bool> {
@@ -405,39 +431,30 @@ impl KeyStream for FastTermSstableReader {
                 }
             }
             self.cursor.decode_next_key()?;
-            self.val_idx += 1;
+            let idx = self.val_idx;
+            self.val_idx = idx + 1;
             if !self.past_lower {
-                if self
-                    .lower
-                    .as_deref()
-                    .is_some_and(|l| self.cursor.key.as_slice() <= l)
-                {
+                if self.lower.is_some_and(|l| self.cursor.key.as_slice() <= l) {
                     continue;
                 }
                 self.past_lower = true;
             }
-            if self
-                .upper
-                .as_deref()
-                .is_some_and(|u| self.cursor.key.as_slice() > u)
-            {
+            if self.upper.is_some_and(|u| self.cursor.key.as_slice() > u) {
                 self.cursor.exhausted = true;
                 return Ok(false);
             }
+            self.current_info = self.term_infos[idx];
             return Ok(true);
         }
     }
 }
 
-struct TreeSlot<S> {
-    stream: S,
-    prefix: u64,
-    active: bool,
-}
-
-/// K-way merger backed by an L1-resident loser tree with 8-byte key prefix caching.
+/// K-way merger backed by an L1-resident SoA loser tree (`prefixes`/`active` kept hot in L1
+/// cache separately from cold `streams` so high-fan-in replays avoid cache misses).
 pub(super) struct KeyLoserTree<S: KeyStream> {
-    slots: Vec<TreeSlot<S>>,
+    streams: Vec<S>,
+    prefixes: Vec<u64>,
+    active: Vec<bool>,
     tree: Vec<u32>,
     size: usize,
     lcp: usize,
@@ -447,22 +464,24 @@ pub(super) struct KeyLoserTree<S: KeyStream> {
 
 impl<S: KeyStream> KeyLoserTree<S> {
     pub(super) fn new(
-        streams: Vec<S>,
+        streams_in: Vec<S>,
         lcp: usize,
         decomp: &mut zstd::bulk::Decompressor<'_>,
     ) -> io::Result<Self> {
-        let mut slots = Vec::with_capacity(streams.len());
-        for mut stream in streams {
+        let cap = streams_in.len();
+        let (mut streams, mut prefixes, mut active) = (
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+        );
+        for mut stream in streams_in {
             if stream.advance(decomp)? {
-                let prefix = key_prefix_u64(stream.key(), lcp);
-                slots.push(TreeSlot {
-                    stream,
-                    prefix,
-                    active: true,
-                });
+                prefixes.push(key_prefix_u64(stream.key(), lcp));
+                active.push(true);
+                streams.push(stream);
             }
         }
-        let n = slots.len();
+        let n = streams.len();
         let (size, tree) = if n == 0 {
             (0, Vec::new())
         } else {
@@ -477,7 +496,11 @@ impl<S: KeyStream> KeyLoserTree<S> {
                 let (win, lose) = match (l == LOSER_SENTINEL, r == LOSER_SENTINEL) {
                     (true, _) => (r, l),
                     (_, true) => (l, r),
-                    (false, false) if Self::slot_less(&slots, lcp, l as usize, r as usize) => {
+                    (false, false)
+                        if Self::slot_less(
+                            &streams, &prefixes, &active, lcp, l as usize, r as usize,
+                        ) =>
+                    {
                         (l, r)
                     }
                     (false, false) => (r, l),
@@ -489,7 +512,9 @@ impl<S: KeyStream> KeyLoserTree<S> {
             (size, tree)
         };
         Ok(Self {
-            slots,
+            streams,
+            prefixes,
+            active,
             tree,
             size,
             lcp,
@@ -499,22 +524,29 @@ impl<S: KeyStream> KeyLoserTree<S> {
     }
 
     #[inline]
-    fn slot_less(slots: &[TreeSlot<S>], lcp: usize, a: usize, b: usize) -> bool {
-        let (sa, sb) = (&slots[a], &slots[b]);
-        match (sa.active, sb.active) {
-            (true, false) => true,
-            (false, true) => false,
-            (false, false) => a < b,
-            (true, true) => {
-                if sa.prefix != sb.prefix {
-                    return sa.prefix < sb.prefix;
-                }
-                match sa.stream.key()[lcp..].cmp(&sb.stream.key()[lcp..]) {
-                    Ordering::Less => true,
-                    Ordering::Greater => false,
-                    Ordering::Equal => sa.stream.source_ord() < sb.stream.source_ord(),
-                }
-            }
+    fn slot_less(
+        streams: &[S],
+        prefixes: &[u64],
+        active: &[bool],
+        lcp: usize,
+        a: usize,
+        b: usize,
+    ) -> bool {
+        let (aa, ab) = (active[a], active[b]);
+        if aa != ab {
+            return aa;
+        }
+        if !aa {
+            return a < b;
+        }
+        let (pa, pb) = (prefixes[a], prefixes[b]);
+        if pa != pb {
+            return pa < pb;
+        }
+        match streams[a].key()[lcp..].cmp(&streams[b].key()[lcp..]) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => streams[a].source_ord() < streams[b].source_ord(),
         }
     }
 
@@ -524,11 +556,10 @@ impl<S: KeyStream> KeyLoserTree<S> {
         idx: usize,
         decomp: &mut zstd::bulk::Decompressor<'_>,
     ) -> io::Result<()> {
-        let slot = &mut self.slots[idx];
-        if slot.stream.advance(decomp)? {
-            slot.prefix = key_prefix_u64(slot.stream.key(), self.lcp);
+        if self.streams[idx].advance(decomp)? {
+            self.prefixes[idx] = key_prefix_u64(self.streams[idx].key(), self.lcp);
         } else {
-            slot.active = false;
+            self.active[idx] = false;
         }
         Ok(())
     }
@@ -540,7 +571,14 @@ impl<S: KeyStream> KeyLoserTree<S> {
         while node > 0 {
             let challenger = self.tree[node];
             if challenger != LOSER_SENTINEL
-                && Self::slot_less(&self.slots, self.lcp, challenger as usize, winner as usize)
+                && Self::slot_less(
+                    &self.streams,
+                    &self.prefixes,
+                    &self.active,
+                    self.lcp,
+                    challenger as usize,
+                    winner as usize,
+                )
             {
                 self.tree[node] = winner;
                 winner = challenger;
@@ -558,13 +596,13 @@ impl<S: KeyStream> KeyLoserTree<S> {
         let Some(&first) = self.tree.first() else {
             return Ok(false);
         };
-        if first == LOSER_SENTINEL || !self.slots[first as usize].active {
+        if first == LOSER_SENTINEL || !self.active[first as usize] {
             return Ok(false);
         }
         let fi = first as usize;
-        let win_prefix = self.slots[fi].prefix;
+        let win_prefix = self.prefixes[fi];
         self.key.clear();
-        self.key.extend_from_slice(self.slots[fi].stream.key());
+        self.key.extend_from_slice(self.streams[fi].key());
         let lcp = self.lcp;
         loop {
             let w = self.tree[0];
@@ -572,15 +610,14 @@ impl<S: KeyStream> KeyLoserTree<S> {
                 break;
             }
             let wi = w as usize;
-            let slot = &self.slots[wi];
-            if !slot.active
-                || slot.prefix != win_prefix
-                || slot.stream.key()[lcp..] != self.key[lcp..]
+            if !self.active[wi]
+                || self.prefixes[wi] != win_prefix
+                || self.streams[wi].key()[lcp..] != self.key[lcp..]
             {
                 break;
             }
             self.matches
-                .push((slot.stream.source_ord(), slot.stream.value()));
+                .push((self.streams[wi].source_ord(), self.streams[wi].value()));
             self.advance_slot(wi, decomp)?;
             self.replay(wi);
         }
@@ -730,6 +767,7 @@ mod tests {
     use tantivy::Index;
     use tantivy::TantivyDocument;
     use tantivy::directory::RamDirectory;
+    use tantivy::postings::TermInfo;
     use tantivy::schema::IndexRecordOption;
     use tantivy::schema::Schema;
     use tantivy::schema::TextFieldIndexing;
@@ -786,7 +824,12 @@ mod tests {
             let mut fs = FastTermSstableReader::open_range(0, terms, lower, upper).unwrap();
             let mut actual = Vec::new();
             while fs.advance(&mut decomp).unwrap() {
-                actual.push((fs.key().to_vec(), fs.term_info().clone()));
+                let ci = fs.term_info();
+                actual.push((fs.key().to_vec(), TermInfo {
+                    doc_freq: ci.doc_freq,
+                    postings_range: ci.postings_start..ci.postings_end,
+                    positions_range: ci.positions_start..ci.positions_end,
+                }));
             }
             assert_eq!(actual, expected);
         }

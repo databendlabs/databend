@@ -350,6 +350,39 @@ SELECT k FROM rebuilt WHERE match(content, 'rb421')
 ----
 421
 
+# 7. Renaming an indexed column falls back to rebuilding the index instead of failing RECLUSTER FINAL.
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+statement ok
+CREATE TABLE renamed_idx(
+    k int,
+    old_doc string,
+    inverted index text_idx(old_doc)
+) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO renamed_idx SELECT number*2, concat('rn', to_string(number*2), ' shared') FROM numbers(400)
+
+statement ok
+INSERT INTO renamed_idx SELECT number*2+1, concat('rn', to_string(number*2+1), ' shared') FROM numbers(400)
+
+statement ok
+ALTER TABLE renamed_idx RENAME COLUMN old_doc TO new_doc
+
+statement ok
+ALTER TABLE renamed_idx RECLUSTER FINAL
+
+query II
+SELECT count(), sum(k) FROM renamed_idx WHERE match(new_doc, 'shared')
+----
+800 319600
+
+query I
+SELECT k FROM renamed_idx WHERE match(new_doc, 'rn421')
+----
+421
+
 statement ok
 UNSET recluster_block_size
 

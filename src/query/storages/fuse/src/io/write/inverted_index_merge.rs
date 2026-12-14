@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -39,12 +40,15 @@ use databend_storages_common_index::check_schema;
 use databend_storages_common_index::merge_source_tail_range;
 use databend_storages_common_index::merge_sources_parallel;
 use databend_storages_common_index::open_merge_source_with_tail;
+use databend_storages_common_index::streaming_chunk_size;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use opendal::Operator;
 use tantivy::IndexSettings;
 use tantivy::schema::Schema;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 
 use super::block_index::BlockIndexMerge;
 use super::block_index::BlockIndexMergeCheck;
@@ -101,97 +105,159 @@ impl InvertedIndexMerge {
     }
 }
 
+/// Cap total eagerly prefetched sibling `.idx`/`.pos` head bytes across all sources so large
+/// fan-ins never pin gigabytes of unconsumed heads before window merging begins.
+const MAX_PREFETCH_HEAD_BYTES: usize = 640 << 20;
+
 /// Async source-opener concurrency: scales above CPU `threads` to hide object-storage GET latency
 /// while staying bounded to `<= 128` and never panicking when `threads > 128`.
 fn opener_concurrency(threads: usize, total_sources: usize) -> usize {
     threads
         .max(1)
-        .saturating_mul(4)
+        .saturating_mul(8)
         .min(128)
         .min(total_sources.max(1))
 }
 
+struct TailQueue {
+    items: VecDeque<(usize, Vec<u8>, OwnedSemaphorePermit)>,
+    closed: bool,
+}
+
+struct CloseQueueOnDrop<'a> {
+    queue: &'a Mutex<TailQueue>,
+    cv: &'a Condvar,
+}
+
+impl Drop for CloseQueueOnDrop<'_> {
+    fn drop(&mut self) {
+        self.queue.lock().unwrap().closed = true;
+        self.cv.notify_all();
+    }
+}
+
+struct FailOpenOnDrop<'a> {
+    failed: &'a AtomicBool,
+    tail_sem: &'a Semaphore,
+    cv: &'a Condvar,
+    armed: bool,
+}
+
+impl Drop for FailOpenOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.store(true, Ordering::Release);
+            self.tail_sem.close();
+            self.cv.notify_all();
+        }
+    }
+}
+
 fn open_sources_concurrent(
+    index_name: &str,
     operator: &Operator,
     sources: &[MergeSource],
     schema: &Schema,
     threads: usize,
     check_interrupt: &BlockIndexMergeCheck,
 ) -> Result<Vec<MergeSourceReader>> {
+    let t_open = Instant::now();
     let n = sources.len();
     let concurrency = opener_concurrency(threads, n);
+    let chunk_size = streaming_chunk_size(n);
 
-    // Phase 1: fetch bundle tails concurrently on GlobalIORuntime (pure async).
-    let tails: Vec<Vec<u8>> = GlobalIORuntime::instance().block_on(async {
-        let mut fetched: Vec<Option<Vec<u8>>> = vec![None; n];
-        let mut stream = futures::stream::iter(sources.iter().enumerate().map(|(i, src)| {
-            let op = operator.clone();
-            let loc = src.location.clone();
-            let range = merge_source_tail_range(src.bundle_size);
-            let check = check_interrupt.clone();
-            async move {
-                check().map_err(|e| ErrorCode::AbortedQuery(e.to_string()))?;
-                let bytes = op.read_with(&loc).range(range).await?;
-                Ok::<_, ErrorCode>((i, bytes.to_vec()))
-            }
-        }))
-        .buffer_unordered(concurrency);
-        while let Some((i, tail)) = stream.try_next().await? {
-            fetched[i] = Some(tail);
-        }
-        Ok::<_, ErrorCode>(fetched.into_iter().map(Option::unwrap).collect())
-    })?;
-
-    // Phase 2: open Tantivy readers in parallel on OS threads (safe if fallback range-read runs).
-    let next = AtomicUsize::new(0);
+    // Overlap async S3 bundle-tail GETs with parallel CPU bundle opens on OS threads.
+    // `tail_sem` strictly bounds peak in-flight + queued raw 4 MiB tails to `<= concurrency`.
+    let tail_sem = Arc::new(Semaphore::new(concurrency));
+    let queue = Mutex::new(TailQueue {
+        items: VecDeque::with_capacity(concurrency),
+        closed: false,
+    });
+    let cv = Condvar::new();
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<ErrorCode>> = Mutex::new(None);
     let readers: Vec<Mutex<Option<MergeSourceReader>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    let tail_slots: Vec<Mutex<Option<Vec<u8>>>> =
-        tails.into_iter().map(|t| Mutex::new(Some(t))).collect();
     let workers = threads.max(1).min(n);
     let parent_name = std::thread::current().name().map(str::to_owned);
+
+    let record_err = |err: ErrorCode| {
+        failed.store(true, Ordering::Release);
+        tail_sem.close();
+        let mut g = first_err.lock().unwrap();
+        if g.is_none() {
+            *g = Some(err);
+        }
+        cv.notify_all();
+    };
+
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let mut builder = std::thread::Builder::new();
             if let Some(ref name) = parent_name {
                 builder = builder.name(name.clone());
             }
-            let f = ThreadTracker::tracking_function(|| {
+            let (queue, cv, failed, first_err, readers, tail_sem) =
+                (&queue, &cv, &failed, &first_err, &readers, &tail_sem);
+            let f = ThreadTracker::tracking_function(move || {
+                let mut fail_guard = FailOpenOnDrop {
+                    failed,
+                    tail_sem,
+                    cv,
+                    armed: true,
+                };
                 loop {
-                    if failed.load(Ordering::Acquire) {
+                    let item = {
+                        let mut q = queue.lock().unwrap();
+                        loop {
+                            if failed.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            if let Some(item) = q.items.pop_front() {
+                                break Some(item);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = cv.wait(q).unwrap();
+                        }
+                    };
+                    let Some((i, tail, permit)) = item else {
                         break;
-                    }
+                    };
                     if let Err(err) = check_interrupt() {
                         failed.store(true, Ordering::Release);
+                        tail_sem.close();
                         let mut g = first_err.lock().unwrap();
                         if g.is_none() {
                             *g = Some(ErrorCode::AbortedQuery(err.to_string()));
                         }
+                        cv.notify_all();
+                        drop(permit);
                         break;
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let tail = tail_slots[i].lock().unwrap().take();
-                    match open_merge_source_with_tail(
+                    let opened = open_merge_source_with_tail(
                         operator.clone(),
                         &sources[i],
                         Some(schema),
-                        tail,
-                    ) {
+                        Some(tail),
+                        Some(chunk_size),
+                    );
+                    drop(permit);
+                    match opened {
                         Ok(r) => *readers[i].lock().unwrap() = Some(r),
                         Err(err) => {
                             failed.store(true, Ordering::Release);
+                            tail_sem.close();
                             let mut g = first_err.lock().unwrap();
                             if g.is_none() {
                                 *g = Some(ErrorCode::StorageOther(err.to_string()));
                             }
+                            cv.notify_all();
                             break;
                         }
                     }
                 }
+                fail_guard.armed = false;
             });
             builder
                 .spawn_scoped(scope, move || {
@@ -199,6 +265,47 @@ fn open_sources_concurrent(
                     f();
                 })
                 .expect("spawn source opener thread");
+        }
+
+        let _close_guard = CloseQueueOnDrop {
+            queue: &queue,
+            cv: &cv,
+        };
+        let fetch_res: Result<()> = GlobalIORuntime::instance().block_on(async {
+            let mut stream = futures::stream::iter(sources.iter().enumerate().map(|(i, src)| {
+                let op = operator.clone();
+                let loc = src.location.clone();
+                let range = merge_source_tail_range(src.bundle_size);
+                let check = check_interrupt.clone();
+                let sem = tail_sem.clone();
+                let failed = &failed;
+                async move {
+                    if failed.load(Ordering::Acquire) {
+                        return Ok::<_, ErrorCode>(None);
+                    }
+                    check().map_err(|e| ErrorCode::AbortedQuery(e.to_string()))?;
+                    let Ok(permit) = sem.acquire_owned().await else {
+                        return Ok(None);
+                    };
+                    if failed.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let bytes = op.read_with(&loc).range(range).await?;
+                    Ok(Some((i, bytes.to_vec(), permit)))
+                }
+            }))
+            .buffer_unordered(concurrency);
+            while let Some(item) = stream.try_next().await? {
+                let Some(entry) = item else {
+                    break;
+                };
+                queue.lock().unwrap().items.push_back(entry);
+                cv.notify_one();
+            }
+            Ok(())
+        });
+        if let Err(err) = fetch_res {
+            record_err(err);
         }
     });
     if let Some(err) = first_err.into_inner().unwrap() {
@@ -209,17 +316,24 @@ fn open_sources_concurrent(
         .map(|s| s.into_inner().unwrap().unwrap())
         .collect();
 
-    // Phase 3: concurrently prefetch unseeded sibling `.idx`/`.pos` stream heads (pure async).
+    // Concurrently prefetch unseeded sibling `.idx`/`.pos` stream heads up to MAX_PREFETCH_HEAD_BYTES.
     let mut head_jobs: Vec<(usize, StreamHead)> = Vec::new();
-    for (i, reader) in readers.iter().enumerate() {
+    let mut prefetch_bytes = 0usize;
+    'collect_heads: for (i, reader) in readers.iter().enumerate() {
         for head in reader
             .directory
             .stream_heads()
             .map_err(|e| ErrorCode::StorageOther(e.to_string()))?
         {
+            let len = (head.range.end - head.range.start) as usize;
+            if prefetch_bytes.saturating_add(len) > MAX_PREFETCH_HEAD_BYTES {
+                break 'collect_heads;
+            }
+            prefetch_bytes += len;
             head_jobs.push((i, head));
         }
     }
+    let prefetched_heads = head_jobs.len();
     if !head_jobs.is_empty() {
         let head_conc = opener_concurrency(threads, head_jobs.len());
         let fetched_heads: Vec<(usize, PathBuf, Vec<u8>)> =
@@ -245,6 +359,11 @@ fn open_sources_concurrent(
         }
     }
 
+    log::info!(
+        "recluster opened inverted index sources: name={index_name}, sources={n}, chunk_kb={}, prefetched_heads={prefetched_heads}, elapsed_ms={}",
+        chunk_size / 1024,
+        t_open.elapsed().as_millis()
+    );
     Ok(readers)
 }
 
@@ -263,6 +382,7 @@ impl BlockIndexMerge for InvertedIndexMerge {
             return Ok(());
         }
         let readers = open_sources_concurrent(
+            &self.name,
             operator,
             &self.sources,
             &self.schema,
@@ -278,6 +398,7 @@ impl BlockIndexMerge for InvertedIndexMerge {
         let readers = match self.opened.lock().unwrap().take() {
             Some(r) => r,
             None => open_sources_concurrent(
+                &self.name,
                 &context.operator,
                 &self.sources,
                 &self.schema,
@@ -388,7 +509,8 @@ mod tests {
 
     #[test]
     fn test_opener_concurrency_bounds() {
-        assert_eq!(opener_concurrency(16, 80), 64);
+        assert_eq!(opener_concurrency(16, 80), 80);
+        assert_eq!(opener_concurrency(16, 500), 128);
         assert_eq!(opener_concurrency(16, 10), 10);
         assert_eq!(opener_concurrency(256, 2), 2);
         assert_eq!(opener_concurrency(256, 500), 128);

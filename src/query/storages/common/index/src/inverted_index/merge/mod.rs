@@ -29,6 +29,7 @@ pub use engine::merge_in_process;
 pub use engine::merge_sources_parallel;
 pub use output::MergeInterruptCheck;
 pub use plan::TERM_WINDOW_BYTES;
+pub use source::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 pub use source::MergeSource;
 pub use source::MergeSourceDirectory;
 pub use source::MergeSourceReader;
@@ -38,6 +39,7 @@ pub use source::check_schema;
 pub use source::merge_source_tail_range;
 pub use source::open_merge_source;
 pub use source::open_merge_source_with_tail;
+pub use source::streaming_chunk_size;
 
 pub(super) use crate::index_common::invalid_input as invalid;
 

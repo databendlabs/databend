@@ -241,9 +241,11 @@ impl ReclusterIndexMergeState {
                 .try_check_aborting()
                 .map_err(|e| io::Error::new(io::ErrorKind::Interrupted, e.to_string()))
         });
-        for index in &self.inputs.indexes {
+        // Pre-open only the first index while Parquet columns stream so multi-index tables never
+        // retain source readers and stream heads for all indexes simultaneously.
+        if let Some(first) = self.inputs.indexes.first() {
             check().map_err(|e| ErrorCode::AbortedQuery(e.to_string()))?;
-            index.prepare(&self.operator, self.threads, &check)?;
+            first.prepare(&self.operator, self.threads, &check)?;
         }
         let outputs = {
             let mut slot = self.lineage.lock().unwrap();

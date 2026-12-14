@@ -50,7 +50,7 @@ pub(super) fn scan_field_costs(
     let mut last_key = Vec::new();
     while stream.advance(&mut decomp)? {
         let info = stream.term_info();
-        let bytes = (info.postings_range.len() + info.positions_range.len()) as u64;
+        let bytes = (info.postings_len() + info.positions_len()) as u64;
         cost += bytes;
         since += bytes;
         count += 1;
@@ -176,8 +176,8 @@ pub(super) fn scan_source_field_spans(
         }
         if windows[w].upper.as_deref().is_some_and(|u| key > u) {
             if let Some(prev) = active_w.take() {
-                postings_bounds[prev + 1] = info.postings_range.start;
-                positions_bounds[prev + 1] = info.positions_range.start;
+                postings_bounds[prev + 1] = info.postings_start;
+                positions_bounds[prev + 1] = info.positions_start;
             }
             break;
         }
@@ -187,18 +187,18 @@ pub(super) fn scan_source_field_spans(
         if let Some(prev) = active_w
             && prev != w
         {
-            postings_bounds[prev + 1] = info.postings_range.start;
-            positions_bounds[prev + 1] = info.positions_range.start;
+            postings_bounds[prev + 1] = info.postings_start;
+            positions_bounds[prev + 1] = info.positions_start;
             active_w = None;
         }
         if active_w.is_none() {
             non_empty[w / 64] |= 1u64 << (w % 64);
-            postings_bounds[w] = info.postings_range.start;
-            positions_bounds[w] = info.positions_range.start;
+            postings_bounds[w] = info.postings_start;
+            positions_bounds[w] = info.positions_start;
             active_w = Some(w);
         }
-        last_p = info.postings_range.end;
-        last_pos = info.positions_range.end;
+        last_p = info.postings_end;
+        last_pos = info.positions_end;
     }
     if let Some(prev) = active_w {
         postings_bounds[prev + 1] = last_p;

@@ -19,6 +19,7 @@
 //! upload — batching outputs automatically if live writer memory would exceed the budget.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
@@ -27,10 +28,12 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use databend_common_base::runtime::ThreadTracker;
 use opendal::Operator;
 use tantivy::IndexSettings;
+use tantivy::index::InvertedIndexReader;
 use tantivy::postings::TermInfo;
 use tantivy::schema::Field;
 use tantivy::schema::Schema;
@@ -148,6 +151,7 @@ pub fn merge_sources_parallel(
         )
         .into());
     }
+    let merge_start = Instant::now();
     let (threads, num_sources, num_outputs) =
         (options.threads.max(1), sources.len(), outputs.len());
     let source_rows: Vec<u32> = sources.iter().map(|s| s.reader.max_doc()).collect();
@@ -161,7 +165,8 @@ pub fn merge_sources_parallel(
     }
     let mapping = Arc::new(RowMapping::build(&source_rows, lineage)?);
 
-    // 1. Scan per-source term costs in parallel and cut global windows per indexed field.
+    // 1. Pre-open per-(field, source) inverted index readers, scan term costs, and cut windows.
+    let t_costs = Instant::now();
     let fields: Vec<Field> = schema
         .fields()
         .filter(|(_, e)| e.is_indexed())
@@ -170,42 +175,65 @@ pub fn merge_sources_parallel(
     let cp_bytes = TERM_COST_CHECKPOINT_BYTES
         .min(options.window_bytes / 64)
         .max(1);
+    let field_readers: Vec<Vec<Arc<InvertedIndexReader>>> = fields
+        .iter()
+        .map(|&f| {
+            sources
+                .iter()
+                .map(|s| s.reader.inverted_index(f))
+                .collect::<tantivy::Result<Vec<_>>>()
+        })
+        .collect::<tantivy::Result<_>>()?;
     let tables = parallel_map(num_sources, threads, &check_interrupt, |s| {
         fields
             .iter()
-            .map(|&f| {
-                let inv = sources[s].reader.inverted_index(f)?;
-                Ok((f, scan_field_costs(&inv, cp_bytes)?))
-            })
+            .enumerate()
+            .map(|(fi, &f)| Ok((f, scan_field_costs(&field_readers[fi][s], cp_bytes)?)))
             .collect::<tantivy::Result<BTreeMap<Field, FieldCostTable>>>()
     })?;
     let mut windows = Vec::new();
+    let mut window_field_idx: Vec<usize> = Vec::new();
     let mut field_ranges: Vec<(Field, Range<usize>)> = Vec::with_capacity(fields.len());
-    for &field in &fields {
+    let target_windows = (threads * 4).max(16) as u64;
+    let max_window_bytes = options.window_bytes.max(16 * 1024 * 1024);
+    for (fi, &field) in fields.iter().enumerate() {
         let start = windows.len();
         let ft: Vec<FieldCostTable> = tables
             .iter()
             .map(|t| t.get(&field).cloned().unwrap_or_default())
             .collect();
-        windows.extend(plan_field_windows(
-            &ft,
-            options.window_bytes,
-            field,
-            start as u32,
-        ));
+        // For production window sizes (>= TERM_WINDOW_BYTES), scale window bytes to ~4 * threads
+        // windows (up to 16 MiB) so high-fan-in waves (500+ sources) avoid re-decompressing the
+        // same 4 KiB `.term` SSTable blocks across hundreds of tiny windows.
+        let field_window_bytes = if options.window_bytes >= TERM_WINDOW_BYTES {
+            let total_cost: u64 = ft
+                .iter()
+                .filter_map(|t| t.checkpoints.last().map(|c| c.cost))
+                .sum();
+            options
+                .window_bytes
+                .max(total_cost.div_ceil(target_windows))
+                .min(max_window_bytes)
+        } else {
+            options.window_bytes
+        };
+        let planned = plan_field_windows(&ft, field_window_bytes, field, start as u32);
+        window_field_idx.extend(std::iter::repeat_n(fi, planned.len()));
+        windows.extend(planned);
         field_ranges.push((field, start..windows.len()));
     }
+    let costs_ms = t_costs.elapsed().as_millis();
 
     // 2. Precompute per-source byte spans for every (field, source) in parallel.
+    let t_spans = Instant::now();
     let flat_spans = parallel_map(
         field_ranges.len() * num_sources,
         threads,
         &check_interrupt,
         |job| {
             let (fi, si) = (job / num_sources, job % num_sources);
-            let (field, ref range) = field_ranges[fi];
-            let inv = sources[si].reader.inverted_index(field)?;
-            scan_source_field_spans(&inv, &windows[range.clone()])
+            let (_, ref range) = field_ranges[fi];
+            scan_source_field_spans(&field_readers[fi][si], &windows[range.clone()])
         },
     )?;
     let mut window_spans: Vec<Vec<Option<TermInfo>>> = Vec::with_capacity(windows.len());
@@ -218,29 +246,41 @@ pub fn merge_sources_parallel(
             );
         }
     }
+    let spans_ms = t_spans.elapsed().as_millis();
 
-    // 3. Merge all fast fields in one LPT column-parallel pass.
-    let mut fast_fields: Vec<Option<tantivy::directory::OwnedBytes>> =
-        merge_all_fast_fields(&sources, &mapping, threads, &check_interrupt)?
-            .into_iter()
-            .map(Some)
-            .collect();
-
-    // 4. Process outputs in memory-bounded batches (1 single batch for normal waves).
+    // 3. Process outputs in memory-bounded batches (1 single batch for normal waves).
+    // Fast fields are materialized per batch so peak output memory stays bounded by `batch_size`.
     let total_index_bytes: u64 = sources.iter().map(|s| s.directory.total_bytes()).sum();
     let per_out = per_output_writer_bytes(num_outputs, total_index_bytes);
     let batch_size = (options.max_live_writer_bytes / per_out.max(1)).clamp(1, num_outputs);
 
     let mut all_sizes = Vec::with_capacity(num_outputs);
+    let (mut ff_ms, mut merge_ms, mut fin_ms, mut num_batches) = (0u128, 0u128, 0u128, 0usize);
     for batch_start in (0..num_outputs).step_by(batch_size) {
+        num_batches += 1;
         if batch_start > 0 {
             sources.iter().for_each(|s| s.directory.reset_streams());
         }
         let batch_end = (batch_start + batch_size).min(num_outputs);
         let batch_len = batch_end - batch_start;
-        let slots: Vec<OutputSlot> = (batch_start..batch_end)
-            .map(|o| {
-                OutputSlot::new(OutputWriter::new(OutputWriteContext {
+
+        let t_ff = Instant::now();
+        let mut fast_fields: Vec<Option<tantivy::directory::OwnedBytes>> = merge_all_fast_fields(
+            &sources,
+            &mapping,
+            batch_start..batch_end,
+            threads,
+            &check_interrupt,
+        )?
+        .into_iter()
+        .map(Some)
+        .collect();
+        ff_ms += t_ff.elapsed().as_millis();
+
+        let writers: Vec<Mutex<Option<OutputWriter>>> = (batch_start..batch_end)
+            .enumerate()
+            .map(|(local, o)| {
+                Mutex::new(Some(OutputWriter::new(OutputWriteContext {
                     operator: operator.clone(),
                     location: std::mem::take(&mut locations[o]),
                     schema: schema.clone(),
@@ -249,89 +289,129 @@ pub fn merge_sources_parallel(
                     sources: sources.clone(),
                     mapping: mapping.clone(),
                     output: o,
-                    fast_fields: fast_fields[o].take().unwrap(),
+                    fast_fields: fast_fields[local].take().unwrap(),
                     check_interrupt: check_interrupt.clone(),
-                }))
+                })))
             })
             .collect();
 
-        // 4a. Parallel window merge with bounded lead and non-blocking ordered delivery.
-        let scheduler = WindowScheduler::new(windows.len(), (threads + threads / 2).max(2));
+        // 3a. Unified work-stealing pool: workers prioritize draining ready output writers in
+        // parallel while claiming new term windows up to `max_inflight` ahead of `min_output_next`.
+        let t_merge = Instant::now();
+        let scheduler =
+            MergeScheduler::new(windows.len(), batch_len, (threads + threads / 2).max(4));
         let first_err: Mutex<Option<tantivy::TantivyError>> = Mutex::new(None);
         let parent_name = std::thread::current().name().map(str::to_owned);
+        let workers = threads.min(windows.len().max(batch_len).max(1));
         std::thread::scope(|scope| {
-            for _ in 0..threads.min(windows.len().max(1)) {
-                let (sources, mapping, windows, window_spans, slots, scheduler, check, first_err) = (
+            for _ in 0..workers {
+                let (
+                    sources,
+                    field_readers,
+                    window_field_idx,
+                    mapping,
+                    windows,
+                    window_spans,
+                    writers,
+                    scheduler,
+                    check,
+                    first_err,
+                ) = (
                     &sources,
+                    &field_readers,
+                    &window_field_idx,
                     &mapping,
                     &windows,
                     &window_spans,
-                    &slots,
+                    &writers,
                     &scheduler,
                     &check_interrupt,
                     &first_err,
                 );
                 spawn_scoped(scope, parent_name.as_deref(), move || {
-                    while let Some(w) = scheduler.claim() {
-                        let step = (|| -> tantivy::Result<()> {
-                            check()?;
-                            let slices = merge_window(
-                                sources,
-                                mapping,
-                                &windows[w],
-                                &window_spans[w],
-                                batch_start..batch_end,
-                                check.as_ref(),
-                            )?;
-                            let mut opts: Vec<Option<OutputSlice>> =
-                                slices.into_iter().map(Some).collect();
-                            for step in 0..batch_len {
-                                let local = (step + w) % batch_len;
-                                slots[local].deliver(w, opts[local].take().unwrap())?;
-                            }
-                            Ok(())
-                        })();
-                        match step {
-                            Ok(()) => scheduler.complete(w),
-                            Err(err) => {
-                                record_err(first_err, err);
-                                scheduler.abort();
-                                break;
-                            }
+                    let mut abort_guard = AbortOnDrop {
+                        scheduler,
+                        armed: true,
+                    };
+                    let mut decomp = match zstd::bulk::Decompressor::new() {
+                        Ok(d) => d,
+                        Err(err) => {
+                            record_err(first_err, err.into());
+                            scheduler.abort();
+                            return;
+                        }
+                    };
+                    while let Some(work) = scheduler.claim() {
+                        let step = match work {
+                            Work::MergeWindow(w) => (|| -> tantivy::Result<()> {
+                                check()?;
+                                let slices = merge_window(
+                                    sources,
+                                    &field_readers[window_field_idx[w]],
+                                    mapping,
+                                    &windows[w],
+                                    &window_spans[w],
+                                    batch_start..batch_end,
+                                    &mut decomp,
+                                    check.as_ref(),
+                                )?;
+                                scheduler.publish_window(w, slices);
+                                Ok(())
+                            })(),
+                            Work::DrainOutput(local) => (|| -> tantivy::Result<()> {
+                                let mut wg = writers[local].lock().unwrap();
+                                let writer = wg
+                                    .as_mut()
+                                    .ok_or_else(|| io::Error::other("writer consumed"))?;
+                                let mut drained = 0usize;
+                                while drained < DRAIN_SLICE_QUOTA {
+                                    let Some(slice) = scheduler.take_next_slice(local) else {
+                                        break;
+                                    };
+                                    check()?;
+                                    writer.push(slice)?;
+                                    drained += 1;
+                                }
+                                drop(wg);
+                                scheduler.finish_drain(local);
+                                Ok(())
+                            })(),
+                        };
+                        if let Err(err) = step {
+                            record_err(first_err, err);
+                            scheduler.abort();
+                            break;
                         }
                     }
+                    abort_guard.armed = false;
                 });
             }
         });
+        merge_ms += t_merge.elapsed().as_millis();
         if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
         }
+        scheduler.verify_all_drained(batch_start)?;
 
-        // 4b. Finalize and upload output bundles in parallel.
-        let batch_sizes = parallel_map(batch_len, threads, &check_interrupt, |local| {
-            {
-                let inbox = slots[local].inbox.lock().unwrap();
-                if !inbox.pending.is_empty() || inbox.next_window != windows.len() {
-                    return Err(io::Error::other(format!(
-                        "output {} finalized with {} undelivered window slices ({}/{})",
-                        batch_start + local,
-                        inbox.pending.len(),
-                        inbox.next_window,
-                        windows.len(),
-                    ))
-                    .into());
-                }
-            }
-            slots[local]
-                .writer
+        // 3b. Finalize and upload output bundles in parallel (I/O-bound, bounded to <= 48 workers).
+        let t_fin = Instant::now();
+        let finish_workers = batch_len.min(threads.saturating_mul(3).min(48)).max(1);
+        let batch_sizes = parallel_map(batch_len, finish_workers, &check_interrupt, |local| {
+            writers[local]
                 .lock()
                 .unwrap()
                 .take()
                 .ok_or_else(|| io::Error::other("missing output writer"))?
                 .finish()
         })?;
+        fin_ms += t_fin.elapsed().as_millis();
         all_sizes.extend(batch_sizes);
     }
+    log::info!(
+        "inverted index merge finished: sources={num_sources}, outputs={num_outputs}, windows={}, batches={num_batches}, costs_ms={costs_ms}, spans_ms={spans_ms}, ff_ms={ff_ms}, merge_ms={merge_ms}, fin_ms={fin_ms}, total_ms={}",
+        windows.len(),
+        merge_start.elapsed().as_millis()
+    );
     Ok(all_sizes)
 }
 
@@ -424,138 +504,159 @@ where
         .collect())
 }
 
-struct WindowTracker {
-    next_to_claim: usize,
-    min_unfinished: usize,
-    finished: Vec<bool>,
+const DRAIN_SLICE_QUOTA: usize = 4;
+
+enum Work {
+    DrainOutput(usize),
+    MergeWindow(usize),
+}
+
+struct SchedState {
+    num_windows: usize,
+    next_window: usize,
+    output_next: Vec<usize>,
+    output_draining: Vec<bool>,
+    output_pending: Vec<BTreeMap<usize, OutputSlice>>,
+    ready_outputs: VecDeque<usize>,
+    min_output_next: usize,
     aborted: bool,
 }
 
-struct WindowScheduler {
+/// Unified work-stealing scheduler coordinating term-window merges and per-output ordered slice
+/// drains across one worker pool with strict in-flight window memory bounds.
+struct MergeScheduler {
     max_inflight: usize,
-    state: Mutex<WindowTracker>,
+    state: Mutex<SchedState>,
     cv: Condvar,
 }
 
-impl WindowScheduler {
-    fn new(num_windows: usize, max_inflight: usize) -> Self {
+struct AbortOnDrop<'a> {
+    scheduler: &'a MergeScheduler,
+    armed: bool,
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler.abort();
+        }
+    }
+}
+
+impl MergeScheduler {
+    fn new(num_windows: usize, batch_len: usize, max_inflight: usize) -> Self {
+        let min_output_next = if batch_len == 0 || num_windows == 0 {
+            num_windows
+        } else {
+            0
+        };
         Self {
             max_inflight: max_inflight.max(1),
-            state: Mutex::new(WindowTracker {
-                next_to_claim: 0,
-                min_unfinished: 0,
-                finished: vec![false; num_windows],
+            state: Mutex::new(SchedState {
+                num_windows,
+                next_window: 0,
+                output_next: vec![0; batch_len],
+                output_draining: vec![false; batch_len],
+                output_pending: (0..batch_len).map(|_| BTreeMap::new()).collect(),
+                ready_outputs: VecDeque::new(),
+                min_output_next,
                 aborted: false,
             }),
             cv: Condvar::new(),
         }
     }
 
-    fn claim(&self) -> Option<usize> {
+    fn claim(&self) -> Option<Work> {
         let mut s = self.state.lock().unwrap();
         loop {
-            if s.aborted || s.next_to_claim >= s.finished.len() {
+            if s.aborted {
                 return None;
             }
-            if s.next_to_claim < s.min_unfinished + self.max_inflight {
-                let w = s.next_to_claim;
-                s.next_to_claim += 1;
-                return Some(w);
+            if let Some(local) = s.ready_outputs.pop_front() {
+                s.output_draining[local] = true;
+                return Some(Work::DrainOutput(local));
+            }
+            if s.next_window < s.num_windows
+                && s.next_window < s.min_output_next.saturating_add(self.max_inflight)
+            {
+                let w = s.next_window;
+                s.next_window += 1;
+                return Some(Work::MergeWindow(w));
+            }
+            if s.min_output_next >= s.num_windows
+                && s.next_window >= s.num_windows
+                && !s.output_draining.iter().any(|&d| d)
+            {
+                return None;
             }
             s = self.cv.wait(s).unwrap();
         }
     }
 
-    fn complete(&self, w: usize) {
+    fn publish_window(&self, w: usize, slices: Vec<OutputSlice>) {
         let mut s = self.state.lock().unwrap();
-        s.finished[w] = true;
-        while s.min_unfinished < s.finished.len() && s.finished[s.min_unfinished] {
-            s.min_unfinished += 1;
+        if s.aborted {
+            return;
+        }
+        for (local, slice) in slices.into_iter().enumerate() {
+            let became_ready = !s.output_draining[local] && s.output_next[local] == w;
+            s.output_pending[local].insert(w, slice);
+            if became_ready {
+                s.ready_outputs.push_back(local);
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    fn take_next_slice(&self, local: usize) -> Option<OutputSlice> {
+        let mut s = self.state.lock().unwrap();
+        if s.aborted {
+            return None;
+        }
+        let next_w = s.output_next[local];
+        let slice = s.output_pending[local].remove(&next_w)?;
+        s.output_next[local] = next_w + 1;
+        if s.min_output_next == next_w {
+            let new_min = s.output_next.iter().copied().min().unwrap_or(s.num_windows);
+            if new_min > s.min_output_next {
+                s.min_output_next = new_min;
+                self.cv.notify_all();
+            }
+        }
+        Some(slice)
+    }
+
+    fn finish_drain(&self, local: usize) {
+        let mut s = self.state.lock().unwrap();
+        s.output_draining[local] = false;
+        let next_w = s.output_next[local];
+        if !s.aborted && s.output_pending[local].contains_key(&next_w) {
+            s.ready_outputs.push_back(local);
         }
         self.cv.notify_all();
     }
 
     fn abort(&self) {
-        self.state.lock().unwrap().aborted = true;
+        let mut s = self.state.lock().unwrap();
+        s.aborted = true;
+        s.output_pending.iter_mut().for_each(BTreeMap::clear);
+        s.ready_outputs.clear();
         self.cv.notify_all();
     }
-}
 
-struct OutputInbox {
-    next_window: usize,
-    pending: BTreeMap<usize, OutputSlice>,
-    draining: bool,
-}
-
-struct OutputSlot {
-    inbox: Mutex<OutputInbox>,
-    writer: Mutex<Option<OutputWriter>>,
-}
-
-struct DrainGuard<'a> {
-    inbox: &'a Mutex<OutputInbox>,
-    armed: bool,
-}
-
-impl Drop for DrainGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.inbox.lock().unwrap().draining = false;
-        }
-    }
-}
-
-impl OutputSlot {
-    fn new(writer: OutputWriter) -> Self {
-        Self {
-            inbox: Mutex::new(OutputInbox {
-                next_window: 0,
-                pending: BTreeMap::new(),
-                draining: false,
-            }),
-            writer: Mutex::new(Some(writer)),
-        }
-    }
-
-    /// Lock hierarchy: `writer` -> `inbox` only (never inverted).
-    /// Releases `draining` atomically under the same `inbox` lock that observes the empty inbox.
-    fn deliver(&self, window: usize, slice: OutputSlice) -> tantivy::Result<()> {
-        let should_drain = {
-            let mut inbox = self.inbox.lock().unwrap();
-            inbox.pending.insert(window, slice);
-            if !inbox.draining && inbox.pending.contains_key(&inbox.next_window) {
-                inbox.draining = true;
-                true
-            } else {
-                false
+    fn verify_all_drained(&self, batch_start: usize) -> tantivy::Result<()> {
+        let s = self.state.lock().unwrap();
+        for local in 0..s.output_next.len() {
+            if !s.output_pending[local].is_empty() || s.output_next[local] != s.num_windows {
+                return Err(io::Error::other(format!(
+                    "output {} finalized with {} undelivered window slices ({}/{})",
+                    batch_start + local,
+                    s.output_pending[local].len(),
+                    s.output_next[local],
+                    s.num_windows,
+                ))
+                .into());
             }
-        };
-        if !should_drain {
-            return Ok(());
-        }
-        let mut guard = DrainGuard {
-            inbox: &self.inbox,
-            armed: true,
-        };
-        let mut wg = self.writer.lock().unwrap();
-        let writer = wg
-            .as_mut()
-            .ok_or_else(|| io::Error::other("writer consumed"))?;
-        loop {
-            let next = {
-                let mut inbox = self.inbox.lock().unwrap();
-                let next_w = inbox.next_window;
-                if let Some(s) = inbox.pending.remove(&next_w) {
-                    inbox.next_window += 1;
-                    Some(s)
-                } else {
-                    inbox.draining = false;
-                    guard.armed = false;
-                    None
-                }
-            };
-            let Some(s) = next else { break };
-            writer.push(s)?;
         }
         Ok(())
     }
@@ -984,5 +1085,31 @@ mod tests {
             estimate_index_merge_writer_bytes(240, 2 << 20),
             240 * (64 << 10)
         );
+
+        // Worker panic unwind must abort MergeScheduler and wake sibling waiters without hanging.
+        let sched = Arc::new(MergeScheduler::new(10, 2, 2));
+        let sched_bg = sched.clone();
+        let res = databend_common_base::runtime::Thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    let sched = &*sched_bg;
+                    scope.spawn(move || {
+                        let mut guard = AbortOnDrop {
+                            scheduler: sched,
+                            armed: true,
+                        };
+                        while let Some(work) = sched.claim() {
+                            if let Work::MergeWindow(0) = work {
+                                panic!("simulated OOM unwind");
+                            }
+                        }
+                        guard.armed = false;
+                    });
+                }
+            });
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(sched.claim().is_none());
     }
 }

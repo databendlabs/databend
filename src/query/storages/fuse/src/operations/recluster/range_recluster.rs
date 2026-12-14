@@ -1469,6 +1469,7 @@ impl FuseTable {
                     || matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
             });
         let merge_specs: Vec<Arc<dyn BlockIndexSpec>> = if table_supports_lineage
+            && !carry.index_merge_disabled
             && settings.get_enable_recluster_inverted_index_merge()?
             && !self.table_info.meta.indexes.is_empty()
         {

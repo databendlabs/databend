@@ -52,6 +52,19 @@ use crate::inverted_index::read_only_directory;
 
 const STREAMED_EXTENSIONS: [&str; 2] = ["idx", "pos"];
 pub const SOURCE_OPEN_TAIL_READ_SIZE: u64 = 4 * 1024 * 1024;
+/// Marker included in source-schema mismatch errors so recluster can fall back to index rebuild
+/// (e.g. after `ALTER TABLE ... RENAME COLUMN` preserved the index version on older bundles).
+pub const INVERTED_INDEX_MERGE_SCHEMA_MISMATCH: &str = "RECLUSTER_INDEX_MERGE_SCHEMA_MISMATCH";
+
+/// Bounds streaming ring-buffer chunk sizes across large source fan-ins (`2 kept chunks × up to
+/// 2 streamed files` per source) to keep total ring memory `<= ~2 GiB` while preserving full
+/// `4 MiB` chunks for waves up to `128` sources.
+pub fn streaming_chunk_size(num_sources: usize) -> u64 {
+    let budget: u64 = 2 * 1024 * 1024 * 1024;
+    let per_stream = budget / (num_sources.max(1) as u64 * 4);
+    let aligned = (per_stream / (256 * 1024)) * (256 * 1024);
+    aligned.clamp(256 * 1024, STREAMING_CHUNK_SIZE)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamHead {
@@ -103,7 +116,7 @@ pub fn open_merge_source(
     source: &MergeSource,
     expected_schema: Option<&Schema>,
 ) -> tantivy::Result<MergeSourceReader> {
-    open_merge_source_with_tail(operator, source, expected_schema, None)
+    open_merge_source_with_tail(operator, source, expected_schema, None, None)
 }
 
 pub fn open_merge_source_with_tail(
@@ -111,12 +124,13 @@ pub fn open_merge_source_with_tail(
     source: &MergeSource,
     expected_schema: Option<&Schema>,
     tail: Option<Vec<u8>>,
+    chunk_size: Option<u64>,
 ) -> tantivy::Result<MergeSourceReader> {
     let directory = MergeSourceDirectory::open_with(
         operator,
         source.location.clone(),
         source.bundle_size,
-        STREAMING_CHUNK_SIZE,
+        chunk_size.unwrap_or(STREAMING_CHUNK_SIZE),
         SOURCE_OPEN_TAIL_READ_SIZE,
         tail,
         true,
@@ -148,7 +162,7 @@ pub fn open_merge_source_with_tail(
     check_schema(&schema)?;
     if expected_schema.is_some_and(|expected| *expected != schema) {
         return Err(invalid(format!(
-            "{} has a schema that differs from the current index definition",
+            "{INVERTED_INDEX_MERGE_SCHEMA_MISMATCH}: {} has a schema that differs from the current index definition",
             source.location
         ))
         .into());
@@ -273,15 +287,14 @@ impl MergeSourceDirectory {
         Ok(directory)
     }
 
-    fn stream(&self, path: &Path) -> io::Result<Arc<StreamingFileHandle>> {
+    fn maybe_stream(&self, path: &Path) -> io::Result<Option<Arc<StreamingFileHandle>>> {
         self.get_file_handle(path)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.inner
-            .streams
-            .lock()
-            .unwrap()
-            .get(path)
-            .cloned()
+        Ok(self.inner.streams.lock().unwrap().get(path).cloned())
+    }
+
+    fn stream(&self, path: &Path) -> io::Result<Arc<StreamingFileHandle>> {
+        self.maybe_stream(path)?
             .ok_or_else(|| io::Error::other(format!("{} is not streamed", path.display())))
     }
 
@@ -300,7 +313,9 @@ impl MergeSourceDirectory {
             let Some((object, range)) = self.locate(path) else {
                 continue;
             };
-            let stream = self.stream(path)?;
+            let Some(stream) = self.maybe_stream(path)? else {
+                continue;
+            };
             let head = stream.head_range();
             if head.is_empty() {
                 continue;
@@ -442,11 +457,13 @@ fn read_whole_files(
     let mut missing: Vec<(&PathBuf, Range<u64>)> = Vec::new();
     let mut union: Option<Range<u64>> = None;
     for (path, range) in &footer.file_ranges.files {
-        if MergeSourceDirectory::is_streamed(path) {
-            continue;
-        }
+        // Any inline file (including small `.idx`/`.pos` in bundles <= 4 MiB) already fully
+        // fetched inside `tail` is retained directly in memory to avoid re-fetching from storage.
         if let Some(bytes) = tail.slice(range) {
             handles.insert(path.clone(), Arc::new(OwnedBytes::new(bytes.to_vec())));
+            continue;
+        }
+        if MergeSourceDirectory::is_streamed(path) {
             continue;
         }
         union = Some(match union {

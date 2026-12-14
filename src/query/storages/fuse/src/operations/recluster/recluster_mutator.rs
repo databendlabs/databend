@@ -278,6 +278,10 @@ pub struct ReclusterFinalCarry {
     // lineage-gather fallback (e.g. session-dependent cluster key reordering
     // or page-by-page decode incompatibility), so retries use range shuffle.
     pub(crate) lineage_disabled: bool,
+    // Disabled for the remainder of this statement after a source inverted-index
+    // schema mismatch (e.g. older bundles written before `ALTER TABLE RENAME COLUMN`),
+    // so retries rebuild inverted indexes from the current table schema.
+    pub(crate) index_merge_disabled: bool,
     // Cached candidates must match this cluster key.
     pub(crate) cluster_key_id: u32,
     // Reuse block-meta decode workers across rounds of one FINAL statement.
@@ -297,13 +301,17 @@ impl ReclusterFinalCarry {
         self.vector_full_pass = Some(Arc::new(blocks));
     }
 
-    /// Forgets the scan state, keeping a started vector full pass and lineage fallback state.
+    /// Forgets the scan state, keeping a started vector full pass and fallback state.
     pub fn reset(&mut self) {
-        let (vector_full_pass, lineage_disabled) =
-            (self.vector_full_pass.take(), self.lineage_disabled);
+        let (vector_full_pass, lineage_disabled, index_merge_disabled) = (
+            self.vector_full_pass.take(),
+            self.lineage_disabled,
+            self.index_merge_disabled,
+        );
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
         self.lineage_disabled = lineage_disabled;
+        self.index_merge_disabled = index_merge_disabled;
     }
 
     /// Current segment scan cursor in the snapshot for progress reporting.
@@ -326,6 +334,17 @@ impl ReclusterFinalCarry {
     /// Whether key-first lineage gather has been disabled for this FINAL statement.
     pub fn is_lineage_disabled(&self) -> bool {
         self.lineage_disabled
+    }
+
+    /// Disable inverted-index merge reuse for subsequent rounds/retries of this statement
+    /// so indexes are rebuilt from the current table schema.
+    pub fn disable_index_merge(&mut self) {
+        self.index_merge_disabled = true;
+    }
+
+    /// Whether inverted-index merge reuse has been disabled for this statement.
+    pub fn is_index_merge_disabled(&self) -> bool {
+        self.index_merge_disabled
     }
 
     /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
