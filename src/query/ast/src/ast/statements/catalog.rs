@@ -13,17 +13,20 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CatalogType;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_string_map;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
@@ -31,8 +34,8 @@ pub struct ShowCatalogsStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowCatalogsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCatalogsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CATALOGS")?;
         if let Some(limit) = &self.limit {
             write!(f, " {}", limit)?
@@ -47,8 +50,8 @@ pub struct ShowCreateCatalogStmt {
     pub catalog: Identifier,
 }
 
-impl Display for ShowCreateCatalogStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateCatalogStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE CATALOG {}", self.catalog)
     }
 }
@@ -61,8 +64,8 @@ pub struct CreateCatalogStmt {
     pub catalog_options: BTreeMap<String, String>,
 }
 
-impl Display for CreateCatalogStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateCatalogStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE CATALOG")?;
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
@@ -81,8 +84,8 @@ pub struct DropCatalogStmt {
     pub catalog: Identifier,
 }
 
-impl Display for DropCatalogStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropCatalogStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP CATALOG ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -90,3 +93,10 @@ impl Display for DropCatalogStmt {
         write!(f, "{}", self.catalog)
     }
 }
+
+impl_display_by_sql_format!(
+    ShowCatalogsStmt,
+    ShowCreateCatalogStmt,
+    CreateCatalogStmt,
+    DropCatalogStmt,
+);

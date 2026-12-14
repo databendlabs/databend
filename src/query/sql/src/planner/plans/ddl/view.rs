@@ -30,7 +30,11 @@ pub struct CreateViewPlan {
     pub database: String,
     pub view_name: String,
     pub column_names: Vec<String>,
+    /// The query of the view, which is bound to check it.
     pub subquery: String,
+    /// The SQL text stored as the definition of the view: `subquery`, with the columns
+    /// renamed to `column_names` when there are any.
+    pub definition: String,
     pub query_plan: Option<Box<Plan>>,
 }
 
@@ -72,6 +76,7 @@ impl PartialEq for CreateViewPlan {
             && self.view_name == other.view_name
             && self.column_names == other.column_names
             && self.subquery == other.subquery
+            && self.definition == other.definition
     }
 }
 
@@ -84,7 +89,11 @@ pub struct AlterViewPlan {
     pub database: String,
     pub view_name: String,
     pub column_names: Vec<String>,
+    /// The query of the view, which is bound to check it.
     pub subquery: String,
+    /// The SQL text stored as the definition of the view, see
+    /// [`CreateViewPlan::definition`].
+    pub definition: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

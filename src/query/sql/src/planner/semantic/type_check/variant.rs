@@ -891,7 +891,7 @@ where A: super::TypeCheckAdapter
             };
         }
 
-        let inner_column_ident = Identifier::from_name(span, names.join(":"));
+        let inner_column_ident = Identifier::unquoted(span, names.join(":"));
         match self.bind_context.resolve_name(
             column.database_name.as_deref(),
             column.table_name.as_deref(),

@@ -64,7 +64,7 @@ fn json_to_expr(value: &serde_json::Value) -> Expr {
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => Expr::FunctionCall {
             span: None,
             func: FunctionCall {
-                name: Identifier::from_name(None, "parse_json"),
+                name: Identifier::plain(None, "parse_json"),
                 args: vec![Expr::Literal {
                     span: None,
                     value: Literal::String(serde_json::to_string(value).unwrap_or_default()),

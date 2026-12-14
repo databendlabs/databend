@@ -17,5 +17,6 @@
 mod decimal;
 mod display;
 mod parser;
+mod sql_format;
 mod token;
 mod visit;

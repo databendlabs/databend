@@ -25,7 +25,6 @@ use databend_common_ast::ast::DeclareItem;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Indirection;
 use databend_common_ast::ast::IterableItem;
 use databend_common_ast::ast::Literal;
@@ -476,7 +475,7 @@ impl Compiler {
                 from: vec![TableReference::TableFunction {
                     span: variable.span,
                     lateral: false,
-                    name: Identifier::from_name(variable.span, "generate_series"),
+                    name: Identifier::plain(variable.span, "generate_series"),
                     params: vec![start, end, Expr::Literal {
                         span: variable.span,
                         value: Literal::Decimal256 {
@@ -842,7 +841,7 @@ impl Compiler {
 
     fn rewrite_sql_hole_expr(&self, expr: &mut Expr) -> Result<()> {
         if let Expr::Hole { span, name } = expr {
-            let index = self.lookup_var(&Identifier::from_name(*span, name.clone()))?;
+            let index = self.lookup_var(&Identifier::unquoted(*span, name.clone()))?;
             *expr = Expr::Hole {
                 span: *span,
                 name: index.index.to_string(),
@@ -854,8 +853,7 @@ impl Compiler {
     fn rewrite_sql_hole_ident(&self, ident: &mut Identifier) -> Result<()> {
         if ident.is_hole() {
             let index = self.lookup_var(ident)?;
-            *ident = Identifier::from_name(ident.span, index.index.to_string());
-            ident.ident_type = IdentifierType::Hole;
+            *ident = Identifier::hole(ident.span, index.index);
         }
         Ok(())
     }
@@ -1300,7 +1298,7 @@ fn wrap_is_true(expr: Expr) -> Expr {
         span: expr.span(),
         func: FunctionCall {
             distinct: false,
-            name: Identifier::from_name(expr.span(), "is_true"),
+            name: Identifier::plain(expr.span(), "is_true"),
             args: vec![expr],
             params: vec![],
             order_by: vec![],

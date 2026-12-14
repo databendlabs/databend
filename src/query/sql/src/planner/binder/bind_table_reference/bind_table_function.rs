@@ -96,7 +96,7 @@ impl Binder {
                         span: *span,
                         func: ASTFunctionCall {
                             distinct: false,
-                            name: databend_common_ast::ast::Identifier::from_name(
+                            name: databend_common_ast::ast::Identifier::unquoted(
                                 *span,
                                 &func_name.name,
                             ),

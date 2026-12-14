@@ -16,6 +16,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use databend_common_ast::ast::DataMaskPolicy;
+use databend_common_ast::ast::FormatOptions;
+use databend_common_ast::ast::format_sql;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -40,9 +44,11 @@ impl CreateDatamaskPolicyPlan {
     }
 }
 
-impl From<CreateDatamaskPolicyPlan> for CreateDatamaskReq {
-    fn from(p: CreateDatamaskPolicyPlan) -> Self {
-        CreateDatamaskReq {
+impl TryFrom<CreateDatamaskPolicyPlan> for CreateDatamaskReq {
+    type Error = ErrorCode;
+
+    fn try_from(p: CreateDatamaskPolicyPlan) -> Result<Self> {
+        Ok(CreateDatamaskReq {
             name: DataMaskNameIdent::new(p.tenant.clone(), &p.name),
             data_mask_meta: DatamaskMeta {
                 // CRITICAL: Normalize parameter names to lowercase at creation time
@@ -60,12 +66,12 @@ impl From<CreateDatamaskPolicyPlan> for CreateDatamaskReq {
                     })
                     .collect(),
                 return_type: p.policy.return_type.to_string(),
-                body: p.policy.body.to_string(),
+                body: format_sql(&p.policy.body, FormatOptions::PERSISTED)?,
                 comment: p.policy.comment,
                 create_on: Utc::now(),
                 update_on: None,
             },
-        }
+        })
     }
 }
 

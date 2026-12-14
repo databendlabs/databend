@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_string_list;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut, Walk, WalkMut)]
@@ -29,11 +31,13 @@ pub struct CallStmt {
     pub args: Vec<String>,
 }
 
-impl Display for CallStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CallStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CALL {}(", self.name)?;
         write_comma_separated_string_list(f, self.args.clone())?;
         write!(f, ")")?;
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(CallStmt,);

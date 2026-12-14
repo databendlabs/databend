@@ -81,8 +81,8 @@ impl Dataframe {
         let table = TableReference::Table {
             table: TableRef {
                 catalog: None,
-                database: db.map(|db| Identifier::from_name(None, db)),
-                table: Identifier::from_name(None, table_name),
+                database: db.map(|db| Identifier::unquoted(None, db)),
+                table: Identifier::unquoted(None, table_name),
             },
             span: None,
             alias: None,
@@ -183,7 +183,7 @@ impl Dataframe {
                 span: None,
                 func: FunctionCall {
                     distinct: false,
-                    name: Identifier::from_name(None, "count"),
+                    name: Identifier::plain(None, "count"),
                     args: vec![],
                     params: vec![],
                     order_by: vec![],
@@ -430,8 +430,8 @@ impl Dataframe {
             let table = TableReference::Table {
                 table: TableRef {
                     catalog: None,
-                    database: db.map(|db| Identifier::from_name(None, db)),
-                    table: Identifier::from_name(None, table_name),
+                    database: db.map(|db| Identifier::unquoted(None, db)),
+                    table: Identifier::unquoted(None, table_name),
                 },
                 span: None,
                 alias: None,

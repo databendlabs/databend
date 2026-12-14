@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -33,8 +35,8 @@ pub struct CreateSequenceStmt {
     pub comment: Option<String>,
 }
 
-impl Display for CreateSequenceStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateSequenceStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -65,8 +67,8 @@ pub struct DropSequenceStmt {
     pub sequence: Identifier,
 }
 
-impl Display for DropSequenceStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropSequenceStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP SEQUENCE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -75,3 +77,5 @@ impl Display for DropSequenceStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(CreateSequenceStmt, DropSequenceStmt,);

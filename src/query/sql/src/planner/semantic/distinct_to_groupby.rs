@@ -134,15 +134,13 @@ impl DistinctToGroupBy {
                                 span: None,
                                 func: FunctionCall {
                                     distinct: false,
-                                    name: Identifier::from_name(*span, "count"),
+                                    name: Identifier::plain(*span, "count"),
                                     args: vec![Expr::ColumnRef {
                                         span: None,
                                         column: ColumnRef {
                                             database: None,
                                             table: None,
-                                            column: ColumnID::Name(Identifier::from_name(
-                                                None, "_1",
-                                            )),
+                                            column: ColumnID::Name(Identifier::plain(None, "_1")),
                                         },
                                     }],
                                     params: vec![],
@@ -159,8 +157,8 @@ impl DistinctToGroupBy {
                             lateral: false,
                             subquery: Box::new(subquery),
                             alias: Some(TableAlias {
-                                name: Identifier::from_name(None, sub_query_name),
-                                columns: vec![Identifier::from_name(None, "_1")],
+                                name: Identifier::plain(None, sub_query_name),
+                                columns: vec![Identifier::plain(None, "_1")],
                                 keep_database_name: false,
                             }),
                             pivot: None,

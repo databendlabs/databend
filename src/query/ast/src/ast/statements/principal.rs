@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -29,8 +31,8 @@ pub struct ShareNameIdent {
     pub share: Identifier,
 }
 
-impl Display for ShareNameIdent {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShareNameIdent {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}.{}", self.tenant, self.share)
     }
 }
@@ -41,8 +43,8 @@ pub struct UserIdentity {
     pub hostname: String,
 }
 
-impl Display for UserIdentity {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UserIdentity {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "{}@{}",
@@ -58,8 +60,8 @@ pub enum PrincipalIdentity {
     Role(String),
 }
 
-impl Display for PrincipalIdentity {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for PrincipalIdentity {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             PrincipalIdentity::User(u) => write!(f, " USER {u}"),
             PrincipalIdentity::Role(r) => write!(f, " ROLE '{r}'"),
@@ -83,8 +85,8 @@ pub enum AuthType {
     KeyPair,
 }
 
-impl Display for AuthType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AuthType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", match self {
             AuthType::NoPassword => "no_password",
             AuthType::Sha256Password => "sha256_password",
@@ -103,8 +105,8 @@ pub enum CatalogType {
     Paimon,
 }
 
-impl Display for CatalogType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CatalogType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             CatalogType::Default => write!(f, "DEFAULT"),
             CatalogType::Hive => write!(f, "HIVE"),
@@ -182,8 +184,8 @@ pub enum UserPrivilegeType {
     Set,
 }
 
-impl Display for UserPrivilegeType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UserPrivilegeType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", match self {
             UserPrivilegeType::Usage => "USAGE",
             UserPrivilegeType::Create => "CREATE",
@@ -231,8 +233,8 @@ pub enum ShareGrantObjectPrivilege {
     Select,
 }
 
-impl Display for ShareGrantObjectPrivilege {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShareGrantObjectPrivilege {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match *self {
             ShareGrantObjectPrivilege::Usage => write!(f, "USAGE"),
             ShareGrantObjectPrivilege::ReferenceUsage => write!(f, "REFERENCE_USAGE"),
@@ -240,3 +242,13 @@ impl Display for ShareGrantObjectPrivilege {
         }
     }
 }
+
+impl_display_by_sql_format!(
+    ShareNameIdent,
+    UserIdentity,
+    PrincipalIdentity,
+    AuthType,
+    CatalogType,
+    UserPrivilegeType,
+    ShareGrantObjectPrivilege,
+);

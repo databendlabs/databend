@@ -232,7 +232,7 @@ where A: super::TypeCheckAdapter
                         column: ColumnRef {
                             database: None,
                             table: None,
-                            column: ColumnID::Name(Identifier::from_name(
+                            column: ColumnID::Name(Identifier::unquoted(
                                 constant_expr.span,
                                 field_boosts[0].trim(),
                             )),
@@ -416,7 +416,7 @@ where A: super::TypeCheckAdapter
                 column: ColumnRef {
                     database: None,
                     table: None,
-                    column: ColumnID::Name(Identifier::from_name(query_scalar.span(), field)),
+                    column: ColumnID::Name(Identifier::unquoted(query_scalar.span(), field)),
                 },
             };
             let deref!((field_scalar, _)) = self.resolve(&column_expr)?;

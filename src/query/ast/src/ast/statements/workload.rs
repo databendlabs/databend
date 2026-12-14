@@ -13,22 +13,26 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::time::Duration;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::AsDebug;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct ShowWorkloadGroupsStmt {}
 
-impl Display for ShowWorkloadGroupsStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for ShowWorkloadGroupsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW WORKLOAD GROUPS")
     }
 }
@@ -141,11 +145,11 @@ impl QuotaValueStmt {
     }
 }
 
-impl Display for QuotaValueStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for QuotaValueStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             QuotaValueStmt::Percentage(v) => write!(f, "{}%", v),
-            QuotaValueStmt::Duration(v) => write!(f, "{:?}", v),
+            QuotaValueStmt::Duration(v) => write!(f, "{}", AsDebug(v)),
             QuotaValueStmt::Bytes(v) => write!(f, "{}", v),
             QuotaValueStmt::Number(v) => write!(f, "{}", v),
         }
@@ -160,8 +164,8 @@ pub struct CreateWorkloadGroupStmt {
     pub quotas: BTreeMap<String, QuotaValueStmt>,
 }
 
-impl Display for CreateWorkloadGroupStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for CreateWorkloadGroupStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE WORKLOAD GROUP")?;
 
         if self.if_not_exists {
@@ -192,8 +196,8 @@ pub struct DropWorkloadGroupStmt {
     pub if_exists: bool,
 }
 
-impl Display for DropWorkloadGroupStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for DropWorkloadGroupStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP WORKLOAD GROUP ")?;
 
         if self.if_exists {
@@ -210,8 +214,8 @@ pub struct RenameWorkloadGroupStmt {
     pub new_name: Identifier,
 }
 
-impl Display for RenameWorkloadGroupStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for RenameWorkloadGroupStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "RENAME WORKLOAD GROUP {} TO {}",
@@ -227,8 +231,8 @@ pub struct SetWorkloadGroupQuotasStmt {
     pub quotas: BTreeMap<String, QuotaValueStmt>,
 }
 
-impl Display for SetWorkloadGroupQuotasStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for SetWorkloadGroupQuotasStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER WORKLOAD GROUP {}", self.name)?;
 
         if !self.quotas.is_empty() {
@@ -254,8 +258,8 @@ pub struct UnsetWorkloadGroupQuotasStmt {
     pub quotas: Vec<Identifier>,
 }
 
-impl Display for UnsetWorkloadGroupQuotasStmt {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for UnsetWorkloadGroupQuotasStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER WORKLOAD GROUP {}", self.name)?;
 
         if !self.quotas.is_empty() {
@@ -283,6 +287,16 @@ impl Display for UnsetWorkloadGroupQuotasStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    ShowWorkloadGroupsStmt,
+    QuotaValueStmt,
+    CreateWorkloadGroupStmt,
+    DropWorkloadGroupStmt,
+    RenameWorkloadGroupStmt,
+    SetWorkloadGroupQuotasStmt,
+    UnsetWorkloadGroupQuotasStmt,
+);
 
 #[cfg(test)]
 mod tests {

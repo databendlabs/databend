@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
 use crate::ast::DatabaseRef;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShareRef;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::statements::show::ShowLimit;
 use crate::ast::write_dot_separated_list;
 
@@ -34,8 +36,8 @@ pub struct ShowDatabasesStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowDatabasesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowDatabasesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW ")?;
         if self.full {
             write!(f, "FULL ")?;
@@ -58,8 +60,8 @@ pub struct ShowDropDatabasesStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowDropDatabasesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowDropDatabasesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW DROP DATABASES")?;
         if let Some(catalog) = &self.catalog {
             write!(f, " FROM {catalog}")?;
@@ -78,8 +80,8 @@ pub struct ShowCreateDatabaseStmt {
     pub database: Identifier,
 }
 
-impl Display for ShowCreateDatabaseStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowCreateDatabaseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW CREATE DATABASE ")?;
         write_dot_separated_list(f, self.catalog.iter().chain(Some(&self.database)))?;
 
@@ -96,8 +98,8 @@ pub struct CreateDatabaseStmt {
     pub options: Vec<SQLProperty>,
 }
 
-impl Display for CreateDatabaseStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateDatabaseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -139,8 +141,8 @@ pub struct DropDatabaseStmt {
     pub database: Identifier,
 }
 
-impl Display for DropDatabaseStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropDatabaseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP DATABASE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -157,8 +159,8 @@ pub struct UndropDatabaseStmt {
     pub database: Identifier,
 }
 
-impl Display for UndropDatabaseStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for UndropDatabaseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "UNDROP DATABASE ")?;
         write_dot_separated_list(f, self.catalog.iter().chain(Some(&self.database)))?;
         Ok(())
@@ -173,8 +175,8 @@ pub struct AlterDatabaseStmt {
     pub action: AlterDatabaseAction,
 }
 
-impl Display for AlterDatabaseStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterDatabaseStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER DATABASE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -216,8 +218,8 @@ pub enum DatabaseEngine {
     Share,
 }
 
-impl Display for DatabaseEngine {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DatabaseEngine {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             DatabaseEngine::Default => write!(f, "DEFAULT"),
             DatabaseEngine::Share => write!(f, "SHARE"),
@@ -230,3 +232,14 @@ pub struct SQLProperty {
     pub name: String,
     pub value: String,
 }
+
+impl_display_by_sql_format!(
+    ShowDatabasesStmt,
+    ShowDropDatabasesStmt,
+    ShowCreateDatabaseStmt,
+    CreateDatabaseStmt,
+    DropDatabaseStmt,
+    UndropDatabaseStmt,
+    AlterDatabaseStmt,
+    DatabaseEngine,
+);

@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use educe::Educe;
@@ -27,12 +26,16 @@ use crate::Result;
 use crate::Span;
 use crate::ast::Expr;
 use crate::ast::FileLocation;
+use crate::ast::FormatResult;
 use crate::ast::Hint;
 use crate::ast::Identifier;
 use crate::ast::Lambda;
 use crate::ast::SelectStageOptions;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TableRef;
 use crate::ast::WindowDefinition;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_comma_separated_string_map;
@@ -59,8 +62,8 @@ pub struct Query {
     pub ignore_result: bool,
 }
 
-impl Display for Query {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Query {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         // CTE, with clause
         if let Some(with) = &self.with {
             write!(f, "WITH {with} ")?;
@@ -101,9 +104,9 @@ pub struct With {
     pub ctes: Vec<CTE>,
 }
 
-impl Display for With {
+impl SqlFormat for With {
     #[recursive::recursive]
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if self.recursive {
             write!(f, "RECURSIVE ")?;
         }
@@ -122,9 +125,9 @@ pub struct CTE {
     pub query: Box<Query>,
 }
 
-impl Display for CTE {
+impl SqlFormat for CTE {
     #[recursive::recursive]
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{} AS ", self.alias)?;
         if self.user_specified_materialized {
             write!(f, "MATERIALIZED ")?;
@@ -173,8 +176,8 @@ pub struct SelectStmt {
     pub qualify: Option<Expr>,
 }
 
-impl Display for SelectStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SelectStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         // SELECT clause
         write!(f, "SELECT ")?;
         if let Some(hints) = &self.hints {
@@ -249,8 +252,8 @@ impl GroupBy {
     }
 }
 
-impl Display for GroupBy {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for GroupBy {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             GroupBy::Normal(exprs) => {
                 write_comma_separated_list(f, exprs)?;
@@ -309,9 +312,9 @@ pub enum SetExpr {
     Values { span: Span, values: Vec<Vec<Expr>> },
 }
 
-impl Display for SetExpr {
+impl SqlFormat for SetExpr {
     #[recursive::recursive]
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             SetExpr::Select(select_stmt) => {
                 write!(f, "{select_stmt}")?;
@@ -400,8 +403,8 @@ pub struct OrderByExpr {
     pub nulls_first: Option<bool>,
 }
 
-impl Display for OrderByExpr {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for OrderByExpr {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", self.expr)?;
         if let Some(asc) = self.asc {
             if asc {
@@ -482,8 +485,8 @@ impl SelectTarget {
     }
 }
 
-impl Display for SelectTarget {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SelectTarget {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             SelectTarget::AliasedExpr { expr, alias } => {
                 write!(f, "{expr}")?;
@@ -549,8 +552,8 @@ pub enum Indirection {
     Star(Span),
 }
 
-impl Display for Indirection {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Indirection {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Indirection::Identifier(ident) => {
                 write!(f, "{ident}")?;
@@ -577,8 +580,8 @@ pub enum TimeTravelPoint {
     TableTag(Identifier),
 }
 
-impl Display for TimeTravelPoint {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TimeTravelPoint {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TimeTravelPoint::Snapshot(expr) => {
                 write!(f, "(SNAPSHOT => {expr})")?;
@@ -624,8 +627,8 @@ pub struct Pivot {
     pub values: PivotValues,
 }
 
-impl Display for Pivot {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Pivot {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "PIVOT({} FOR {} IN (", self.aggregate, self.value_column)?;
         match &self.values {
             PivotValues::ColumnValues(column_values) => {
@@ -653,8 +656,8 @@ pub struct UnpivotName {
     pub alias: Option<String>,
 }
 
-impl Display for UnpivotName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl SqlFormat for UnpivotName {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match &self.alias {
             Some(alias) => {
                 write!(f, "{} AS {}", self.ident, QuotedString(alias, '\''))
@@ -671,8 +674,8 @@ pub struct Unpivot {
     pub column_names: Vec<UnpivotName>,
 }
 
-impl Display for Unpivot {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Unpivot {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "UNPIVOT({} FOR {} IN (",
@@ -688,8 +691,8 @@ pub struct WithOptions {
     pub options: BTreeMap<String, String>,
 }
 
-impl Display for WithOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for WithOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "WITH (")?;
         write_comma_separated_string_map(f, &self.options)?;
         write!(f, ")")
@@ -725,8 +728,8 @@ pub struct ChangesInterval {
     pub end_point: Option<TimeTravelPoint>,
 }
 
-impl Display for ChangesInterval {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ChangesInterval {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CHANGES (INFORMATION => ")?;
         if self.append_only {
             write!(f, "APPEND_ONLY")?;
@@ -750,8 +753,8 @@ pub enum TemporalClause {
     Changes(ChangesInterval),
 }
 
-impl Display for TemporalClause {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TemporalClause {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TemporalClause::TimeTravel { point, no_check } => {
                 if *no_check {
@@ -840,8 +843,8 @@ impl SampleConfig {
 
 impl Eq for SampleConfig {}
 
-impl Display for SampleConfig {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SampleConfig {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SAMPLE ")?;
         if let Some(block_level) = self.block_level {
             write!(f, "BLOCK ({}) ", block_level)?;
@@ -940,9 +943,9 @@ impl TableReference {
     }
 }
 
-impl Display for TableReference {
+impl SqlFormat for TableReference {
     #[recursive::recursive]
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TableReference::Table {
                 span: _,
@@ -1133,8 +1136,8 @@ pub struct TableAlias {
     pub keep_database_name: bool,
 }
 
-impl Display for TableAlias {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TableAlias {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", self.name)?;
         if !self.columns.is_empty() {
             write!(f, "(")?;
@@ -1210,3 +1213,25 @@ impl SetExpr {
         }
     }
 }
+
+impl_display_by_sql_format!(
+    Query,
+    With,
+    CTE,
+    SelectStmt,
+    GroupBy,
+    SetExpr,
+    OrderByExpr,
+    SelectTarget,
+    Indirection,
+    TimeTravelPoint,
+    Pivot,
+    UnpivotName,
+    Unpivot,
+    WithOptions,
+    ChangesInterval,
+    TemporalClause,
+    SampleConfig,
+    TableReference,
+    TableAlias,
+);

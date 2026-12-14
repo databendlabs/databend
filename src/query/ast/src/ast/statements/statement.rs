@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 use derive_visitor::Visitor;
@@ -30,8 +29,12 @@ use super::*;
 use crate::Span;
 use crate::ast::CreateOption;
 use crate::ast::ExternalAccessStmt;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Query;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::statements::connection::CreateConnectionStmt;
 use crate::ast::statements::pipe::CreatePipeStmt;
@@ -1030,8 +1033,8 @@ impl Statement {
     }
 }
 
-impl Display for Statement {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Statement {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Statement::Explain {
                 options: (_, options),
@@ -1089,11 +1092,12 @@ impl Display for Statement {
                     write!(f, "SETTINGS (")?;
                     let ids = &setting.identifiers;
                     if let SetValues::Expr(values) = &setting.values {
-                        let mut expr = Vec::with_capacity(ids.len());
-                        for (id, value) in ids.iter().zip(values.iter()) {
-                            expr.push(format!("{} = {}", id, value));
+                        for (i, (id, value)) in ids.iter().zip(values.iter()).enumerate() {
+                            if i > 0 {
+                                write!(f, ", ")?;
+                            }
+                            write!(f, "{} = {}", id, value)?;
                         }
-                        write_comma_separated_list(f, expr)?;
                     } else {
                         unreachable!();
                     }
@@ -1537,8 +1541,8 @@ pub struct StatementWithFormat {
     pub(crate) format: Option<String>,
 }
 
-impl Display for StatementWithFormat {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for StatementWithFormat {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "{}", self.stmt)?;
         if let Some(format) = &self.format {
             write!(f, " FORMAT {}", format)?;
@@ -1546,3 +1550,5 @@ impl Display for StatementWithFormat {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(Statement, StatementWithFormat,);

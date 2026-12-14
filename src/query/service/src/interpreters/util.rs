@@ -209,6 +209,10 @@ impl Client for ScriptClient {
         Ok(QueryResult { schema, block })
     }
 
+    fn unquoted_ident_case_sensitive(&self) -> databend_common_exception::Result<bool> {
+        self.ctx.get_settings().get_unquoted_ident_case_sensitive()
+    }
+
     fn var_to_ast(&self, scalar: &Self::Var) -> databend_common_exception::Result<Expr> {
         let scalar = scalar.to_string();
         let ast = parse_expr(&tokenize_sql(&scalar)?, Dialect::PostgreSQL)?;

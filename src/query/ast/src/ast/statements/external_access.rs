@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
-
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 use crate::visit::VisitControl;
@@ -113,8 +116,8 @@ impl WalkMut for ExternalAccessStmt {
     }
 }
 
-impl fmt::Display for ExternalAccessStmt {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl SqlFormat for ExternalAccessStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Self::CreateNetworkRule {
                 name,
@@ -210,3 +213,5 @@ impl fmt::Display for ExternalAccessStmt {
         }
     }
 }
+
+impl_display_by_sql_format!(ExternalAccessStmt,);

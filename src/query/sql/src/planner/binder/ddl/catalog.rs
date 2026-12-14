@@ -19,9 +19,11 @@ use std::fmt::Write;
 use chrono::Utc;
 use databend_common_ast::ast::CreateCatalogStmt;
 use databend_common_ast::ast::DropCatalogStmt;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::ShowCatalogsStmt;
 use databend_common_ast::ast::ShowCreateCatalogStmt;
 use databend_common_ast::ast::ShowLimit;
+use databend_common_ast::ast::format_sql;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
 use databend_common_exception::ErrorCode;
@@ -69,7 +71,12 @@ impl Binder {
                 write!(query, " WHERE name LIKE {}", QuotedString(pattern, '\'')).unwrap();
             }
             Some(ShowLimit::Where { selection }) => {
-                write!(query, " WHERE {selection}").unwrap();
+                write!(
+                    query,
+                    " WHERE {}",
+                    format_sql(&selection, FormatOptions::SESSION_SQL)?
+                )
+                .unwrap();
             }
             None => (),
         }

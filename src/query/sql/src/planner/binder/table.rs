@@ -558,7 +558,10 @@ impl Binder {
                 column: ColumnRef {
                     database: None,
                     table: None,
-                    column: ast::ColumnID::Name(Identifier::from_name(None, t.name.to_string())),
+                    column: ast::ColumnID::Name(Identifier::resolved_as_unquoted(
+                        None,
+                        t.name.to_string(),
+                    )),
                 },
             })
             .collect();

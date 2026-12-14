@@ -12,17 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShowLimit;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_dot_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -35,8 +37,8 @@ pub struct RefreshVirtualColumnStmt {
     pub overwrite: bool,
 }
 
-impl Display for RefreshVirtualColumnStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RefreshVirtualColumnStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REFRESH VIRTUAL COLUMN ON ")?;
         write_dot_separated_list(
             f,
@@ -66,8 +68,8 @@ pub struct ShowVirtualColumnsStmt {
     pub limit: Option<ShowLimit>,
 }
 
-impl Display for ShowVirtualColumnsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowVirtualColumnsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW VIRTUAL COLUMNS")?;
         if let Some(table) = &self.table {
             write!(f, " FROM {}", table)?;
@@ -95,8 +97,8 @@ pub struct VacuumVirtualColumnStmt {
     pub table: Identifier,
 }
 
-impl Display for VacuumVirtualColumnStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for VacuumVirtualColumnStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "VACUUM VIRTUAL COLUMN FROM ")?;
         write_dot_separated_list(
             f,
@@ -107,3 +109,9 @@ impl Display for VacuumVirtualColumnStmt {
         )
     }
 }
+
+impl_display_by_sql_format!(
+    RefreshVirtualColumnStmt,
+    ShowVirtualColumnsStmt,
+    VacuumVirtualColumnStmt,
+);

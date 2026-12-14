@@ -28,6 +28,24 @@ use syn::Type;
 use syn::parse_macro_input;
 use syn::spanned::Spanned;
 
+mod sql_write;
+
+/// `write!` for an AST `SqlWriter`: see the `sql_write` module.
+#[proc_macro]
+pub fn write(input: TokenStream) -> TokenStream {
+    sql_write::expand(input.into(), false)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+/// `writeln!` for an AST `SqlWriter`: see the `sql_write` module.
+#[proc_macro]
+pub fn writeln(input: TokenStream) -> TokenStream {
+    sql_write::expand(input.into(), true)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 #[proc_macro_derive(Walk)]
 pub fn derive_walk(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

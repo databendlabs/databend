@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -31,8 +33,8 @@ pub struct CreateNotificationStmt {
     pub comments: Option<String>,
 }
 
-impl Display for CreateNotificationStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateNotificationStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE NOTIFICATION INTEGRATION")?;
         if self.if_not_exists {
             write!(f, " IF NOT EXISTS")?;
@@ -64,8 +66,8 @@ pub struct NotificationWebhookOptions {
     pub authorization_header: Option<String>,
 }
 
-impl Display for NotificationWebhookOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for NotificationWebhookOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         let NotificationWebhookOptions {
             url,
             method,
@@ -116,8 +118,8 @@ pub struct DropNotificationStmt {
     pub name: String,
 }
 
-impl Display for DropNotificationStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropNotificationStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP NOTIFICATION INTEGRATION")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -207,8 +209,8 @@ pub struct AlterNotificationUnsetOptions {
     pub webhook_body_template: bool,
 }
 
-impl Display for AlterNotificationStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterNotificationStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER NOTIFICATION INTEGRATION {}", self.name)?;
         match &self.options {
             AlterNotificationOptions::Set(set_opts) => {
@@ -247,8 +249,16 @@ pub struct DescribeNotificationStmt {
     pub name: String,
 }
 
-impl Display for DescribeNotificationStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescribeNotificationStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESCRIBE NOTIFICATION INTEGRATION {}", self.name)
     }
 }
+
+impl_display_by_sql_format!(
+    CreateNotificationStmt,
+    NotificationWebhookOptions,
+    DropNotificationStmt,
+    AlterNotificationStmt,
+    DescribeNotificationStmt,
+);

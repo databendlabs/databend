@@ -28,7 +28,7 @@ fn test_normalize_identifier_default() {
 
     {
         // Unquoted
-        let ident = Identifier::from_name(
+        let ident = Identifier::unquoted(
             None,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
         );
@@ -87,7 +87,7 @@ fn test_normalize_identifier_unquoted_case_sensitive() {
 
     {
         // Unquoted
-        let ident = Identifier::from_name(
+        let ident = Identifier::unquoted(
             None,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
         );

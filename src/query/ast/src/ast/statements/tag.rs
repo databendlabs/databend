@@ -12,19 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::Literal;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::TypeName;
 use crate::ast::UserIdentity;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::statements::show::ShowLimit;
 use crate::ast::write_comma_separated_list;
@@ -38,8 +40,8 @@ pub struct CreateTagStmt {
     pub comment: Option<String>,
 }
 
-impl Display for CreateTagStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTagStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         write!(f, "TAG ")?;
         if let CreateOption::CreateIfNotExists = self.create_option {
@@ -69,8 +71,8 @@ pub struct TagSetItem {
     pub tag_value: String,
 }
 
-impl Display for TagSetItem {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TagSetItem {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "{} = {}",
@@ -86,8 +88,8 @@ pub struct DropTagStmt {
     pub name: Identifier,
 }
 
-impl Display for DropTagStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropTagStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP TAG ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -103,8 +105,8 @@ pub struct ShowTagsStmt {
     pub limit: Option<u64>,
 }
 
-impl Display for ShowTagsStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowTagsStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW TAGS")?;
         if let Some(filter) = &self.filter {
             write!(f, " {filter}")?;
@@ -122,8 +124,8 @@ pub struct AlterObjectTagStmt {
     pub action: AlterObjectTagAction,
 }
 
-impl Display for AlterObjectTagStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterObjectTagStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER {}", self.object)?;
         write!(f, " {}", self.action)
     }
@@ -181,8 +183,8 @@ pub enum AlterObjectTagTarget {
     },
 }
 
-impl Display for AlterObjectTagTarget {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterObjectTagTarget {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterObjectTagTarget::Database {
                 if_exists,
@@ -311,8 +313,8 @@ pub enum AlterObjectTagAction {
     Unset { tags: Vec<Identifier> },
 }
 
-impl Display for AlterObjectTagAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterObjectTagAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterObjectTagAction::Set { tags } => {
                 write!(f, "SET TAG ")?;
@@ -334,3 +336,13 @@ impl Display for AlterObjectTagAction {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    CreateTagStmt,
+    TagSetItem,
+    DropTagStmt,
+    ShowTagsStmt,
+    AlterObjectTagStmt,
+    AlterObjectTagTarget,
+    AlterObjectTagAction,
+);

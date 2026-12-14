@@ -13,16 +13,19 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
 use crate::ast::write_space_separated_string_map;
@@ -37,8 +40,8 @@ pub enum TableIndexType {
     Spatial,
 }
 
-impl Display for TableIndexType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for TableIndexType {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             TableIndexType::Inverted => {
                 write!(f, "INVERTED")
@@ -72,8 +75,8 @@ pub struct CreateTableIndexStmt {
     pub index_options: BTreeMap<String, String>,
 }
 
-impl Display for CreateTableIndexStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateTableIndexStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE ")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, "OR REPLACE ")?;
@@ -118,8 +121,8 @@ pub struct DropTableIndexStmt {
     pub table: Identifier,
 }
 
-impl Display for DropTableIndexStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropTableIndexStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP {} INDEX", self.index_type)?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -148,8 +151,8 @@ pub struct RefreshTableIndexStmt {
     pub limit: Option<u64>,
 }
 
-impl Display for RefreshTableIndexStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RefreshTableIndexStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "REFRESH {} INDEX", self.index_type)?;
         write!(f, " {}", self.index_name)?;
         write!(f, " ON ")?;
@@ -166,3 +169,10 @@ impl Display for RefreshTableIndexStmt {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(
+    TableIndexType,
+    CreateTableIndexStmt,
+    DropTableIndexStmt,
+    RefreshTableIndexStmt,
+);

@@ -202,8 +202,8 @@ fn build_subquery(
     fields: &[Field],
     model_table_name: &str,
 ) -> Box<Query> {
-    let database = ident(database);
-    let table_name = ident(table_name);
+    let database = Identifier::resolved_as_unquoted(None, database);
+    let table_name = Identifier::resolved_as_unquoted(None, table_name);
 
     let table = TableReference::Table {
         span: None,
@@ -227,7 +227,10 @@ fn build_subquery(
                 ColumnRef {
                     database: Some(database.clone()),
                     table: Some(table_name.clone()),
-                    column: ColumnID::Name(ident(field.name.clone())),
+                    column: ColumnID::Name(Identifier::resolved_as_unquoted(
+                        None,
+                        field.name.clone(),
+                    )),
                 },
                 5,
                 field.name.clone(),
@@ -242,7 +245,7 @@ fn build_subquery(
             let input = ColumnRef {
                 database: Some(database.clone()),
                 table: Some(table_name.clone()),
-                column: ColumnID::Name(ident(field.name.clone())),
+                column: ColumnID::Name(Identifier::resolved_as_unquoted(None, field.name.clone())),
             };
             match &field.params {
                 Params::None => SelectTarget::AliasedExpr {
@@ -255,8 +258,11 @@ fn build_subquery(
                 Params::Markov { seed, gen_params } => markov_generate(
                     ColumnRef {
                         database: None,
-                        table: Some(ident(model_table_name.to_string())),
-                        column: ColumnID::Name(ident(field.name.clone())),
+                        table: Some(Identifier::plain(None, model_table_name)),
+                        column: ColumnID::Name(Identifier::resolved_as_unquoted(
+                            None,
+                            field.name.clone(),
+                        )),
                     },
                     gen_params.clone(),
                     *seed,
@@ -288,7 +294,7 @@ fn build_subquery(
                 ignore_result: false,
             }),
             alias: Some(TableAlias {
-                name: ident(model_table_name.to_string()),
+                name: Identifier::plain(None, model_table_name),
                 columns: vec![],
                 keep_database_name: false,
             }),
@@ -324,7 +330,7 @@ fn markov_generate(
             span: None,
             func: FunctionCall {
                 distinct: false,
-                name: ident("markov_generate".to_string()),
+                name: Identifier::plain(None, "markov_generate"),
                 args: vec![
                     Expr::ColumnRef {
                         span: None,
@@ -350,7 +356,7 @@ fn markov_generate(
                 lambda: None,
             },
         }),
-        alias: Some(ident(alias)),
+        alias: Some(Identifier::resolved_as_unquoted(None, alias)),
     }
 }
 
@@ -360,7 +366,7 @@ fn markov_train(src: ColumnRef, order: u64, alias: String) -> SelectTarget {
             span: None,
             func: FunctionCall {
                 distinct: false,
-                name: ident("markov_train".to_string()),
+                name: Identifier::plain(None, "markov_train"),
                 params: vec![Expr::Literal {
                     span: None,
                     value: Literal::UInt64(order),
@@ -375,7 +381,7 @@ fn markov_train(src: ColumnRef, order: u64, alias: String) -> SelectTarget {
                 lambda: None,
             },
         }),
-        alias: Some(ident(alias)),
+        alias: Some(Identifier::resolved_as_unquoted(None, alias)),
     }
 }
 
@@ -385,7 +391,7 @@ fn feistel_obfuscate(src: ColumnRef, seed: u64, alias: String) -> SelectTarget {
             span: None,
             func: FunctionCall {
                 distinct: false,
-                name: ident("feistel_obfuscate".to_string()),
+                name: Identifier::plain(None, "feistel_obfuscate"),
                 params: vec![],
                 args: vec![
                     Expr::ColumnRef {
@@ -403,7 +409,7 @@ fn feistel_obfuscate(src: ColumnRef, seed: u64, alias: String) -> SelectTarget {
                 lambda: None,
             },
         }),
-        alias: Some(ident(alias)),
+        alias: Some(Identifier::resolved_as_unquoted(None, alias)),
     }
 }
 
@@ -420,15 +426,6 @@ fn zero_select_stmt() -> SelectStmt {
         having: None,
         window_list: None,
         qualify: None,
-    }
-}
-
-fn ident(name: String) -> Identifier {
-    Identifier {
-        span: None,
-        name,
-        quote: None,
-        ident_type: Default::default(),
     }
 }
 

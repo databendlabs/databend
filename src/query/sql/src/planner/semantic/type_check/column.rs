@@ -397,9 +397,9 @@ where A: TypeCheckAdapter
                         Ok(Expr::ColumnRef {
                             span: None,
                             column: ast::ColumnRef {
-                                database: database.map(|d| Identifier::from_name(None, d.to_string())),
-                                table: table.map(|t| Identifier::from_name(None, t.to_string())),
-                                column: ast::ColumnID::Name(Identifier::from_name(
+                                database: database.map(|d| Identifier::resolved_as_unquoted(None, d.to_string())),
+                                table: table.map(|t| Identifier::resolved_as_unquoted(None, t.to_string())),
+                                column: ast::ColumnID::Name(Identifier::resolved_as_unquoted(
                                     None, field_name,
                                 )),
                             },

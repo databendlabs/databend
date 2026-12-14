@@ -14,7 +14,10 @@
 
 use std::io::Write;
 
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::format_sql;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::ast::quote::display_ident;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
@@ -172,5 +175,131 @@ fn test_identifier_semantics() -> Result<()> {
     )?;
     writeln!(file)?;
 
+    Ok(())
+}
+
+fn contexts() -> Vec<NameResolutionContext> {
+    let mut contexts = vec![];
+    for unquoted_ident_case_sensitive in [false, true] {
+        for quoted_ident_case_sensitive in [false, true] {
+            contexts.push(NameResolutionContext {
+                unquoted_ident_case_sensitive,
+                quoted_ident_case_sensitive,
+                deny_column_reference: false,
+            });
+        }
+    }
+    contexts
+}
+
+const NAMES: [&str; 18] = [
+    "pan",
+    "Pan",
+    "PAN",
+    "列",
+    "Ä",
+    "my col",
+    "My Col",
+    "a`b",
+    r#"a\"b"#,
+    "from",
+    "FROM",
+    "Row",
+    "div",
+    "DIV",
+    "top",
+    "Current_Date",
+    "default",
+    "Database",
+];
+
+#[derive(derive_visitor::Visitor)]
+#[visitor(Identifier(enter))]
+struct IdentifierCollector(Vec<Identifier>);
+
+impl IdentifierCollector {
+    fn enter_identifier(&mut self, ident: &Identifier) {
+        self.0.push(ident.clone());
+    }
+}
+
+/// The names that the identifiers of `sql` resolve to in `context`, in order.
+fn resolved_names(
+    sql: &str,
+    dialect: Dialect,
+    context: &NameResolutionContext,
+) -> Option<Vec<String>> {
+    use derive_visitor::Drive;
+
+    let (stmt, _) = parse_sql(&tokenize_sql(sql).ok()?, dialect).ok()?;
+    let mut collector = IdentifierCollector(vec![]);
+    stmt.drive(&mut collector);
+    Some(
+        collector
+            .0
+            .iter()
+            .map(|ident| context.normalize_identifier(ident).name)
+            .collect(),
+    )
+}
+
+/// Written as SQL text and parsed back with the same settings, the identifier that a
+/// context builds for a resolved name at a position resolves to that name, whenever an
+/// identifier for the name there can; otherwise it is an error.
+#[test]
+fn test_resolved_identifier_resolves_back_with_the_same_settings() -> Result<()> {
+    let positions = [
+        (
+            NamePosition::Ident,
+            &[
+                "SELECT a FROM zzph.t",
+                "SELECT a FROM zzph.zzph.t",
+                "SELECT * FROM (SELECT 1) AS v(zzph)",
+            ][..],
+        ),
+        (
+            NamePosition::AfterAs,
+            &["SELECT * FROM (SELECT 1) AS zzph(a)"][..],
+        ),
+        (
+            NamePosition::ColumnQualifier,
+            &["SELECT zzph.t.c FROM t", "SELECT 1, zzph.c FROM t"][..],
+        ),
+    ];
+    for context in contexts() {
+        for name in NAMES
+            .iter()
+            .chain(&["Top", "Row", "Div", "warehouse", "Warehouse"])
+        {
+            for (position, templates) in positions {
+                // Whether `written` for the name resolves to the name in every template.
+                let resolves = |written: &str| {
+                    templates.iter().all(|template| {
+                        let expected = resolved_names(template, Dialect::PostgreSQL, &context)
+                            .unwrap()
+                            .into_iter()
+                            .map(|n| if n == "zzph" { name.to_string() } else { n })
+                            .collect::<Vec<_>>();
+                        let sql = template.replace("zzph", written);
+                        [Dialect::PostgreSQL, Dialect::MySQL]
+                            .into_iter()
+                            .all(|dialect| {
+                                resolved_names(&sql, dialect, &context).as_ref() == Some(&expected)
+                            })
+                    })
+                };
+                let some_resolves =
+                    resolves(name) || resolves(&format!("`{}`", name.replace('`', "``")));
+                let case = format!("{name:?} {position:?} {context:?}");
+                match context.resolved_identifier(None, *name, position) {
+                    Ok(ident) => {
+                        let written = format_sql(&ident, FormatOptions::PERSISTED)?;
+                        assert!(resolves(&written), "{case}: {written}");
+                    }
+                    Err(error) => assert!(!some_resolves, "{case}: {error}"),
+                }
+            }
+        }
+    }
     Ok(())
 }

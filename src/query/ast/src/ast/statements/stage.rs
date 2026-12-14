@@ -14,16 +14,19 @@
 
 use std::collections::BTreeMap;
 use std::default::Default;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
 use crate::ast::FileFormatOptions;
+use crate::ast::FormatResult;
 use crate::ast::LiteralStringOrVariable;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
 use crate::ast::UriLocation;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::write_comma_separated_string_list;
 use crate::ast::write_comma_separated_string_map;
 
@@ -38,8 +41,8 @@ pub struct CreateStageStmt {
     pub comments: String,
 }
 
-impl Display for CreateStageStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateStageStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -92,8 +95,8 @@ pub enum AlterStageUnsetTarget {
     Comment,
 }
 
-impl Display for AlterStageStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterStageStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER STAGE")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
@@ -199,8 +202,8 @@ impl SelectStageOptions {
 // [ REGION => <'region'> ]
 // [ ENABLE_VIRTUAL_HOST_STYLE => true|false ]
 // )]
-impl Display for SelectStageOptions {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for SelectStageOptions {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, " (")?;
 
         if let Some(files) = self.files.as_ref() {
@@ -228,3 +231,5 @@ impl Display for SelectStageOptions {
         Ok(())
     }
 }
+
+impl_display_by_sql_format!(CreateStageStmt, AlterStageStmt, SelectStageOptions,);

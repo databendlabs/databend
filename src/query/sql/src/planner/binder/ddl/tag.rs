@@ -117,7 +117,7 @@ impl Binder {
                 ));
             }
             Some(ShowLimit::Where { selection }) => {
-                select_builder.with_filter(format!("({selection})"));
+                select_builder.with_filter_expr(selection)?;
             }
             None => {}
         }

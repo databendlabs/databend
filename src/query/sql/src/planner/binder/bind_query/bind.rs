@@ -24,6 +24,7 @@ use databend_common_ast::ast::CreateTableSource;
 use databend_common_ast::ast::CreateTableStmt;
 use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::FormatOptions;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::SetExpr;
@@ -31,6 +32,8 @@ use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::TableType;
 use databend_common_ast::ast::With;
+use databend_common_ast::ast::format_sql;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::VisitorMut;
@@ -340,8 +343,16 @@ impl Binder {
         let catalog = self.ctx.get_current_catalog();
         let create_table_stmt = CreateTableStmt {
             create_option: CreateOption::Create,
-            catalog: Some(Identifier::from_name(Span::None, catalog.clone())),
-            database: Some(Identifier::from_name(Span::None, database.clone())),
+            catalog: Some(self.name_resolution_ctx.resolved_identifier(
+                Span::None,
+                &catalog,
+                NamePosition::Ident,
+            )?),
+            database: Some(self.name_resolution_ctx.resolved_identifier(
+                Span::None,
+                &database,
+                NamePosition::Ident,
+            )?),
             table: table_identifier,
             source,
             engine: Some(engine),
@@ -360,7 +371,7 @@ impl Binder {
             table_type: TableType::Temporary,
         };
 
-        let create_table_sql = create_table_stmt.to_string();
+        let create_table_sql = format_sql(&create_table_stmt, FormatOptions::SESSION_SQL)?;
         log::info!("[CTE]create_table_sql: {create_table_sql}");
         if let Some(subquery_executor) = &self.subquery_executor {
             let scope = self.definition_scope.clone();
@@ -390,10 +401,12 @@ pub struct TableNameReplacer {
 }
 
 impl VisitorMut for TableNameReplacer {
+    type Error = ErrorCode;
+
     fn visit_table_reference(
         &mut self,
         table_reference: &mut TableReference,
-    ) -> std::result::Result<VisitControl, !> {
+    ) -> Result<VisitControl> {
         if let TableReference::Table {
             span, table, alias, ..
         } = table_reference
@@ -417,14 +430,22 @@ impl VisitorMut for TableNameReplacer {
                 }
                 table.table.name.clone_from(new_name);
                 // Temporary CTE tables live in the session namespace, not in the view.
-                table.catalog = Some(Identifier::from_name(*span, self.catalog.clone()));
-                table.database = Some(Identifier::from_name(*span, self.database.clone()));
+                table.catalog = Some(self.name_resolution_ctx.resolved_identifier(
+                    *span,
+                    &self.catalog,
+                    NamePosition::Ident,
+                )?);
+                table.database = Some(self.name_resolution_ctx.resolved_identifier(
+                    *span,
+                    &self.database,
+                    NamePosition::Ident,
+                )?);
             }
         }
         Ok(VisitControl::Continue)
     }
 
-    fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
         if let Expr::ColumnRef { column, .. } = expr
             && self.cte_resolution == CteResolution::IgnoreQualifier
             && let Some(table_identifier) = &mut column.table
@@ -433,7 +454,11 @@ impl VisitorMut for TableNameReplacer {
         {
             // The table reference now names the session temporary table, so a
             // database-qualified column must follow it there.
-            *database = Identifier::from_name(database.span, self.database.clone());
+            *database = self.name_resolution_ctx.resolved_identifier(
+                database.span,
+                &self.database,
+                NamePosition::ColumnQualifier,
+            )?;
         }
         Ok(VisitControl::Continue)
     }
@@ -523,7 +548,7 @@ mod tests {
                 NameResolutionContext::default(),
                 cte_resolution,
             );
-            let Ok(_) = query.walk_mut(&mut replacer);
+            query.walk_mut(&mut replacer).unwrap();
             assert_eq!(query.to_string(), expected);
         }
     }

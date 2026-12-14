@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
+
+use crate::ast::FormatResult;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
 pub enum Priority {
     HIGH,
@@ -24,8 +27,8 @@ pub enum Priority {
     LOW,
 }
 
-impl Display for Priority {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for Priority {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             Priority::HIGH => write!(f, "HIGH"),
             Priority::MEDIUM => write!(f, "MEDIUM"),
@@ -33,3 +36,5 @@ impl Display for Priority {
         }
     }
 }
+
+impl_display_by_sql_format!(Priority,);

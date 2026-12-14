@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use databend_common_ast_visit_derive::Walk;
 use databend_common_ast_visit_derive::WalkMut;
+use databend_common_ast_visit_derive::write;
 use derive_visitor::Drive;
 use derive_visitor::DriveMut;
 
 use crate::ast::CreateOption;
+use crate::ast::FormatResult;
 use crate::ast::Identifier;
 use crate::ast::ShareGrantObjectPrivilege;
 use crate::ast::ShowOptions;
+use crate::ast::SqlFormat;
+use crate::ast::SqlWriter;
+use crate::ast::format::impl_display_by_sql_format;
 use crate::ast::quote::QuotedString;
 use crate::ast::write_comma_separated_list;
 
@@ -33,8 +35,8 @@ pub struct ShareRef {
     pub share: Identifier,
 }
 
-impl Display for ShareRef {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShareRef {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         if let Some(tenant) = &self.tenant {
             write!(f, "{tenant}.")?;
         }
@@ -50,8 +52,8 @@ pub struct CreateShareStmt {
     pub comment: Option<String>,
 }
 
-impl Display for CreateShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for CreateShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "CREATE")?;
         if let CreateOption::CreateOrReplace = self.create_option {
             write!(f, " OR REPLACE")?;
@@ -77,8 +79,8 @@ pub struct DropShareStmt {
     pub name: Identifier,
 }
 
-impl Display for DropShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DropShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DROP SHARE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -94,8 +96,8 @@ pub struct AlterShareStmt {
     pub action: AlterShareAction,
 }
 
-impl Display for AlterShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "ALTER SHARE ")?;
         if self.if_exists {
             write!(f, "IF EXISTS ")?;
@@ -119,8 +121,8 @@ pub enum AlterShareAction {
     },
 }
 
-impl Display for AlterShareAction {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for AlterShareAction {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             AlterShareAction::AddAccounts { accounts } => {
                 write!(f, "ADD ACCOUNTS = ")?;
@@ -158,8 +160,8 @@ pub enum ShareGrantObjectName {
     Table(Option<Identifier>, Identifier),
 }
 
-impl Display for ShareGrantObjectName {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShareGrantObjectName {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         match self {
             ShareGrantObjectName::Database(database) => write!(f, "DATABASE {database}"),
             ShareGrantObjectName::Table(database, table) => {
@@ -180,8 +182,8 @@ pub struct GrantShareStmt {
     pub share: Identifier,
 }
 
-impl Display for GrantShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for GrantShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "GRANT {} ON {} TO SHARE {}",
@@ -197,8 +199,8 @@ pub struct RevokeShareStmt {
     pub share: Identifier,
 }
 
-impl Display for RevokeShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for RevokeShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(
             f,
             "REVOKE {} ON {} FROM SHARE {}",
@@ -212,8 +214,8 @@ pub struct ShowSharesStmt {
     pub show_options: Option<ShowOptions>,
 }
 
-impl Display for ShowSharesStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for ShowSharesStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "SHOW SHARES")?;
         if let Some(show_options) = &self.show_options {
             write!(f, " {show_options}")?;
@@ -227,8 +229,21 @@ pub struct DescShareStmt {
     pub name: ShareRef,
 }
 
-impl Display for DescShareStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+impl SqlFormat for DescShareStmt {
+    fn fmt_sql(&self, f: &mut SqlWriter<'_>) -> FormatResult {
         write!(f, "DESC SHARE {}", self.name)
     }
 }
+
+impl_display_by_sql_format!(
+    ShareRef,
+    CreateShareStmt,
+    DropShareStmt,
+    AlterShareStmt,
+    AlterShareAction,
+    ShareGrantObjectName,
+    GrantShareStmt,
+    RevokeShareStmt,
+    ShowSharesStmt,
+    DescShareStmt,
+);

@@ -99,7 +99,7 @@ impl AggregateRewriter {
                                     span: l.span(),
                                     func: FunctionCall {
                                         distinct: false,
-                                        name: Identifier::from_name(l.span(), "count"),
+                                        name: Identifier::plain(l.span(), "count"),
                                         args: vec![other.clone()],
                                         params: vec![],
                                         order_by: vec![],
@@ -113,7 +113,7 @@ impl AggregateRewriter {
                                 span: other.span(),
                                 func: FunctionCall {
                                     distinct: false,
-                                    name: Identifier::from_name(other.span(), "sum"),
+                                    name: Identifier::plain(other.span(), "sum"),
                                     args: vec![other.clone()],
                                     params: vec![],
                                     order_by: vec![],
@@ -134,7 +134,7 @@ impl AggregateRewriter {
                                 span: other.span(),
                                 func: FunctionCall {
                                     distinct: false,
-                                    name: Identifier::from_name(other.span(), "sum"),
+                                    name: Identifier::plain(other.span(), "sum"),
                                     args: vec![other.clone()],
                                     params: vec![],
                                     order_by: vec![],
@@ -151,7 +151,7 @@ impl AggregateRewriter {
                                     span: l.span(),
                                     func: FunctionCall {
                                         distinct: false,
-                                        name: Identifier::from_name(l.span(), "count"),
+                                        name: Identifier::plain(l.span(), "count"),
                                         args: vec![other.clone()],
                                         params: vec![],
                                         order_by: vec![],
@@ -182,7 +182,7 @@ impl AggregateRewriter {
                 span: args[0].span(),
                 func: FunctionCall {
                     distinct: false,
-                    name: Identifier::from_name(args[0].span(), "sum"),
+                    name: Identifier::plain(args[0].span(), "sum"),
                     args: vec![args[0].clone()],
                     params: vec![],
                     order_by: vec![],
@@ -195,7 +195,7 @@ impl AggregateRewriter {
                 span: args[0].span(),
                 func: FunctionCall {
                     distinct: false,
-                    name: Identifier::from_name(args[0].span(), "if"),
+                    name: Identifier::plain(args[0].span(), "if"),
                     args: vec![
                         Expr::BinaryOp {
                             span: args[0].span(),
@@ -204,7 +204,7 @@ impl AggregateRewriter {
                                 span: args[0].span(),
                                 func: FunctionCall {
                                     distinct: false,
-                                    name: Identifier::from_name(args[0].span(), "count"),
+                                    name: Identifier::plain(args[0].span(), "count"),
                                     args: vec![args[0].clone()],
                                     params: vec![],
                                     order_by: vec![],
@@ -226,7 +226,7 @@ impl AggregateRewriter {
                             span: args[0].span(),
                             func: FunctionCall {
                                 distinct: false,
-                                name: Identifier::from_name(args[0].span(), "count"),
+                                name: Identifier::plain(args[0].span(), "count"),
                                 args: vec![args[0].clone()],
                                 params: vec![],
                                 order_by: vec![],
