@@ -38,7 +38,8 @@ const HASH_INDEX_LOAD_FACTOR: f64 = 1.35;
 /// The slots of a chunk, whatever the width of its ids: an index of `n` chunks has
 /// `n * CHUNK_SLOTS` slots.
 pub(in crate::aggregate) const CHUNK_SLOTS: usize = 12;
-/// Prefetch the chunks of the rows this far ahead, once the index outgrows the caches.
+/// Prefetch the chunks of the rows this far ahead, once the index outgrows the caches, and the
+/// rows of the groups to compare this far ahead.
 pub(in crate::aggregate) const PREFETCH_DISTANCE: usize = 16;
 const PREFETCH_MIN_BYTES: usize = 1 << 20;
 

@@ -80,6 +80,7 @@ use crate::operations::recluster::ReclusterGroup;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterMutator;
 use crate::operations::recluster::ReclusterProperties;
+use crate::operations::recluster::ScalarSlice;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::statistics::reducers::merge_statistics_mut;
 
@@ -111,7 +112,7 @@ fn max_overlap_depth(idxs: &[usize], blocks: &[&ReclusterBlock]) -> usize {
         let s = blocks[i].stats();
         if s.min().is_empty()
             || s.min().len() != s.max().len()
-            || cmp_scalars(s.min(), s.max()).is_gt()
+            || ScalarSlice(s.min()) > ScalarSlice(s.max())
         {
             unbounded += 1;
             continue;
@@ -119,7 +120,7 @@ fn max_overlap_depth(idxs: &[usize], blocks: &[&ReclusterBlock]) -> usize {
         events.push((s.min().as_slice(), 0u8));
         events.push((s.max().as_slice(), 1u8));
     }
-    events.sort_unstable_by(|a, b| cmp_scalars(a.0, b.0).then(a.1.cmp(&b.1)));
+    events.sort_unstable_by_key(|&(key, kind)| (ScalarSlice(key), kind));
     let (mut cur, mut peak) = (0usize, 0usize);
     for (_, kind) in events {
         if kind == 0 {
@@ -851,12 +852,6 @@ fn estimate_block_comp(blk: &ReclusterBlock) -> usize {
     }
 }
 
-fn cmp_scalars(a: &[Scalar], b: &[Scalar]) -> std::cmp::Ordering {
-    a.iter()
-        .map(Scalar::as_ref)
-        .cmp(b.iter().map(Scalar::as_ref))
-}
-
 fn estimate_candidates_phase_a_comp(
     candidates: &[usize],
     blocks: &[&ReclusterBlock],
@@ -877,21 +872,21 @@ fn estimate_candidates_phase_a_comp(
             && !s.min().is_empty()
             && s.min().len() == s.max().len()
     };
-    let mut mins: Vec<&[Scalar]> = candidates
+    let mut mins: Vec<_> = candidates
         .iter()
         .filter(|&&i| is_valid(blocks[i]))
-        .map(|&i| blocks[i].stats().min().as_slice())
+        .map(|&i| ScalarSlice(blocks[i].stats().min()))
         .collect();
     if mins.len() < slots * 2 {
         return est;
     }
-    mins.sort_unstable_by(|a, b| cmp_scalars(a, b));
-    let splits: Vec<&[Scalar]> = (1..slots).map(|i| mins[(mins.len() * i) / slots]).collect();
+    mins.sort_unstable();
+    let splits: Vec<_> = (1..slots).map(|i| mins[(mins.len() * i) / slots]).collect();
     for (pos, &i) in candidates.iter().enumerate() {
         if is_valid(blocks[i]) {
             let s = blocks[i].stats();
-            let lo = splits.partition_point(|b| cmp_scalars(b, s.min()).is_lt());
-            let hi = splits.partition_point(|b| cmp_scalars(b, s.max()).is_le());
+            let lo = splits.partition_point(|&b| b < ScalarSlice(s.min()));
+            let hi = splits.partition_point(|&b| b <= ScalarSlice(s.max()));
             if lo / slots_per_node == hi / slots_per_node && hi.saturating_sub(lo) <= 1 {
                 est[pos] = (est[pos] / 8).max(1);
             }
@@ -1200,7 +1195,7 @@ fn scan_hotspot_candidates(
 #[allow(clippy::too_many_arguments)]
 fn pick_best_wave_group(
     props: &ReclusterProperties,
-    groups: BTreeMap<(ReclusterGroup, Vec<Scalar>), Vec<usize>>,
+    groups: BTreeMap<(ReclusterGroup, ScalarSlice<'_>), Vec<usize>>,
     blocks: &[&ReclusterBlock],
     nodes: usize,
     budgets: RangeWaveBudgets,
@@ -1215,9 +1210,7 @@ fn pick_best_wave_group(
     if props.mode == ReclusterMode::Aggressive {
         let mut by_part: BTreeMap<_, (usize, Vec<usize>)> = BTreeMap::new();
         for ((_, part), idxs) in &groups {
-            let e = by_part
-                .entry(part.clone())
-                .or_insert_with(|| (0, Vec::new()));
+            let e = by_part.entry(*part).or_insert_with(|| (0, Vec::new()));
             e.0 += 1;
             e.1.extend_from_slice(idxs);
         }
@@ -1352,11 +1345,9 @@ impl FuseTable {
                 });
         if mutator.properties.cluster_key_info.cluster_type != ClusterType::Linear
             || !mutator.strategy.supports_ordered_merge()
-            || !mutator
-                .properties
-                .scalar_cluster_key_types
+            || !prepared
                 .iter()
-                .all(VariableRowConverter::support_data_type)
+                .all(|key| VariableRowConverter::support_data_type(&key.data_type))
             || schema_fields
                 .fields()
                 .iter()
@@ -1473,7 +1464,8 @@ impl FuseTable {
             && settings.get_enable_recluster_inverted_index_merge()?
             && !self.table_info.meta.indexes.is_empty()
         {
-            create_block_index_specs(self, self.schema_with_stream())?
+            let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
+            create_block_index_specs(self, self.schema_with_stream(), vector_build_threshold)?
                 .into_iter()
                 .filter(|spec| spec.index_name().is_some())
                 .collect()
@@ -1504,15 +1496,8 @@ impl FuseTable {
             };
 
         for win_segs in windows {
-            let win_seg_idxs: Vec<_> = win_segs.iter().map(|s| s.loc.segment_idx).collect();
-            let win_infos: Vec<_> = win_segs.iter().map(|s| s.info.clone()).collect();
-            let gather_in = win_segs
-                .into_iter()
-                .enumerate()
-                .map(|(p, s)| (p, s.loc.location, s.info))
-                .collect();
             let mut blocks_by_seg = mutator
-                .gather_blocks(gather_in, decode_rt.clone(), decode_sem.clone())
+                .gather_blocks(&win_segs, decode_rt.clone(), decode_sem.clone())
                 .await?;
             let blocks: Vec<&ReclusterBlock> =
                 blocks_by_seg.iter().flat_map(|s| s.iter()).collect();
@@ -1812,7 +1797,7 @@ impl FuseTable {
                 Vec::new(),
             );
             for (wpos, bidxs) in by_win {
-                let info = &win_infos[wpos];
+                let info = &win_segs[wpos].info;
                 let seg_info = Arc::new(SegmentInfo {
                     format_version: info.format_version,
                     blocks: blocks_by_seg[wpos].drain(..).map(|b| b.meta).collect(),
@@ -1829,7 +1814,7 @@ impl FuseTable {
                         .segment_summary(&seg_info.summary, &seg_info.blocks),
                     Some(&mutator.properties.cluster_key_info),
                 );
-                removed_idxs.push(win_seg_idxs[wpos]);
+                removed_idxs.push(win_segs[wpos].loc.segment_idx);
                 let sel_set: HashSet<usize> = bidxs.into_iter().collect();
                 let unsel: Vec<_> = (0..seg_info.blocks.len())
                     .filter(|b| !sel_set.contains(b))

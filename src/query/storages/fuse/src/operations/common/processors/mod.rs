@@ -49,4 +49,5 @@ pub use transform_reaggregate_aggregate_state::add_aggregate_state_reaggregate_t
 pub use transform_serialize_block::TransformSerializeBlock;
 pub use transform_serialize_segment::TransformSerializeSegment;
 pub use transform_serialize_segment::new_serialize_segment_processor;
+pub use transform_vector_cluster::SharedVectorLayout;
 pub use transform_vector_cluster::TransformVectorCluster;

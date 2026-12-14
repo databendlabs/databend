@@ -96,7 +96,10 @@ impl FuseTable {
         let ndv_columns_map = self
             .approx_distinct_cols()
             .distinct_column_fields(new_schema.clone(), RangeIndex::supported_table_type)?;
-        let block_index_specs = create_block_index_specs(self, new_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(self, new_schema.clone(), vector_build_threshold)?;
 
         let json_path_statistics_builder = if self.enable_virtual_column() {
             JsonPathStatisticsBuilder::try_create(

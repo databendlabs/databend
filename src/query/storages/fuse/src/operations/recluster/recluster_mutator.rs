@@ -31,11 +31,11 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_storage::ColumnNodes;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
@@ -51,6 +51,7 @@ use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
+use super::linear_recluster::ReclusterDepthStats;
 use crate::DEFAULT_RECLUSTER_DEPTH;
 use crate::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use crate::FuseTable;
@@ -63,6 +64,7 @@ use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::common::BlockMetaIndex as BlockIndex;
 use crate::operations::recluster::CandidateScore;
+use crate::operations::recluster::LinearReclusterStrategy;
 use crate::operations::recluster::ReclusterBlock;
 use crate::operations::recluster::ReclusterBlockStats;
 use crate::operations::recluster::ReclusterGroup;
@@ -71,6 +73,7 @@ use crate::operations::recluster::ReclusterProperties;
 use crate::operations::recluster::ReclusterStrategy;
 use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::ReclusterTaskCandidate;
+use crate::operations::recluster::ScalarSlice;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
 use crate::operations::recluster::task_candidate;
@@ -564,36 +567,24 @@ impl ReclusterMutator {
         decode_semaphore: Arc<Semaphore>,
     ) -> Result<ReclusterCandidateWindow> {
         debug_assert!(task_limit > 0);
-        let mut window_segments = Vec::with_capacity(compact_segments.len());
-        let mut window_segment_infos = Vec::with_capacity(compact_segments.len());
-        let mut selected_segments = Vec::with_capacity(compact_segments.len());
-        let mut total_block_count = 0usize;
-        for (window_pos, segment) in compact_segments.into_iter().enumerate() {
-            total_block_count += segment.info.summary.block_count as usize;
-            selected_segments.push((
-                window_pos,
-                segment.loc.location.clone(),
-                segment.info.clone(),
-            ));
-            window_segments.push((segment.loc.location, None));
-            window_segment_infos.push(segment.info);
-        }
-
         // Read blocks once; materialization reuses cached selected SegmentInfo.
         let mut blocks_by_segment = self
-            .gather_blocks(selected_segments, decode_runtime, decode_semaphore)
+            .gather_blocks(&compact_segments, decode_runtime, decode_semaphore)
             .await?;
+        let total_block_count = blocks_by_segment.iter().map(Vec::len).sum();
         let mut blocks = Vec::with_capacity(total_block_count);
         for segment_blocks in &blocks_by_segment {
             blocks.extend(segment_blocks.iter());
         }
-
         let mut candidate_window = ReclusterCandidateWindow {
-            segments: window_segments,
+            segments: compact_segments
+                .iter()
+                .map(|s| (s.loc.location.clone(), None))
+                .collect(),
             tasks: Vec::new(),
             atomic_tasks: false,
         };
-        let mut selected_window_positions = vec![false; window_segment_infos.len()];
+        let mut selected_window_positions = vec![false; compact_segments.len()];
 
         // Persisted Linear also covers vector clustering. Only scalar inputs use
         // joint-gain selection; other strategies retain their own geometry.
@@ -635,7 +626,7 @@ impl ReclusterMutator {
                     ) == cmp::Ordering::Greater
                 })
             };
-            let selected_segment_count = window_segment_infos.len();
+            let selected_segment_count = compact_segments.len();
             let target_segment_count =
                 total_block_count.div_ceil(self.properties.block_thresholds.block_per_segment);
             let compactable_repack = total_block_count > 0
@@ -667,7 +658,7 @@ impl ReclusterMutator {
             if !selected {
                 continue;
             }
-            let info = &window_segment_infos[window_pos];
+            let info = &compact_segments[window_pos].info;
             let blocks = blocks_by_segment[window_pos]
                 .drain(..)
                 .map(|block| block.meta)
@@ -682,10 +673,10 @@ impl ReclusterMutator {
         Ok(candidate_window)
     }
 
-    pub(super) fn bin_blocks_into_groups(
+    pub(super) fn bin_blocks_into_groups<'a>(
         &self,
-        blocks: &[&ReclusterBlock],
-    ) -> BTreeMap<(ReclusterGroup, Vec<Scalar>), Vec<usize>> {
+        blocks: &[&'a ReclusterBlock],
+    ) -> BTreeMap<(ReclusterGroup, ScalarSlice<'a>), Vec<usize>> {
         let mut groups = BTreeMap::new();
         for (idx, block) in blocks.iter().enumerate() {
             let level = block.stats().level;
@@ -709,18 +700,18 @@ impl ReclusterMutator {
                 ReclusterGroup::assign(level, self.properties.mode)
             };
             let partition = if self.properties.partition_key_count == 0 {
-                Vec::new()
+                &[][..]
             } else if let Some(partition) = partition_values(
                 block.meta.partition_stats.as_ref(),
                 self.properties.partition_key_count,
                 self.properties.partition_key_id,
             ) {
-                partition.to_vec()
+                partition
             } else {
                 continue;
             };
             groups
-                .entry((group, partition))
+                .entry((group, ScalarSlice(partition)))
                 .or_insert_with(Vec::new)
                 .push(idx);
         }
@@ -779,8 +770,7 @@ impl ReclusterMutator {
         .map(Some)
     }
 
-    /// The sole scalar overlap selector, shared by whole windows and prepared groups.
-    /// Preparation may split unordered inputs or compact small blocks before reaching here.
+    /// Joint-gain selection for whole Linear windows and prepared groups.
     pub(super) fn plan_linear_tasks(
         properties: &ReclusterProperties,
         blocks: &[&ReclusterBlock],
@@ -788,6 +778,9 @@ impl ReclusterMutator {
         task_budget: Option<ReclusterTaskBudget>,
         task_limit: usize,
     ) -> Result<Vec<ReclusterTaskCandidate>> {
+        // Scan closed intervals in the same order used for joint gain.
+        let (ranges, points) =
+            ReclusterDepthStats::index_blocks(blocks, &properties.scalar_cluster_key_types)?;
         let mut groups = Vec::new();
         let mut peaks = Vec::new();
         for (group, indices) in block_groups {
@@ -799,9 +792,8 @@ impl ReclusterMutator {
             {
                 continue;
             }
-            let Some(scan) = super::linear_recluster::LinearReclusterStrategy::scan_hotspots(
-                properties, group, &indices, blocks,
-            ) else {
+            let bounds = indices.iter().map(|&idx| Some(ranges[idx]));
+            let Some(scan) = LinearReclusterStrategy::scan_ranges(properties, group, bounds) else {
                 continue;
             };
             let group_idx = groups.len();
@@ -822,6 +814,7 @@ impl ReclusterMutator {
                 })
         });
         let selected_peaks = &peaks[..peaks.len().min(MULTI_PEAK_LIMIT)];
+        let stats = ReclusterDepthStats::create(blocks, ranges, points);
         let make_tasks = |group_idx: usize,
                           peak: usize,
                           height: usize,
@@ -839,6 +832,9 @@ impl ReclusterMutator {
                 properties.memory_threshold,
             )
             .into_iter()
+            .filter(|(selected, bytes)| {
+                !stats.only_moves_boundaries(selected, *bytes, &properties.block_thresholds)
+            })
             .map(|(selected, bytes)| PlannedLinearTask {
                 group: *group,
                 blocks: selected,
@@ -1001,10 +997,6 @@ impl ReclusterMutator {
         }
         batches.truncate(MAX_BATCH_GAIN_CALLS);
 
-        let stats = super::linear_recluster::ReclusterDepthStats::create(
-            blocks,
-            &properties.scalar_cluster_key_types,
-        )?;
         let mut best_gain = 0i64;
         let mut best_bytes = usize::MAX;
         let mut best = Vec::new();
@@ -1170,6 +1162,41 @@ impl ReclusterMutator {
         Ok(tasks)
     }
 
+    /// Size parallel outputs from the winning inputs' closed intervals (starts before ends).
+    fn merge_overlap_depth<'a>(
+        &self,
+        blocks: impl ExactSizeIterator<Item = &'a BlockMeta>,
+    ) -> Result<usize> {
+        let mut events = Vec::with_capacity(2 * blocks.len());
+        for block in blocks {
+            let Some(stats) = block.cluster_stats.as_ref().filter(|stats| {
+                self.strategy
+                    .can_reuse_cluster_stats(&self.properties, stats)
+            }) else {
+                return Err(ErrorCode::Internal(
+                    "MergeBlocks requires sources ordered by the current cluster key",
+                ));
+            };
+            let (min, max) = (ScalarSlice(stats.min()), ScalarSlice(stats.max()));
+            if min > max {
+                return Err(ErrorCode::Internal("Invalid recluster block range"));
+            }
+            events.push((min, false));
+            events.push((max, true));
+        }
+        events.sort_unstable();
+        let (mut depth, mut peak) = (0usize, 0usize);
+        for (_, end) in events {
+            if end {
+                depth -= 1;
+            } else {
+                depth += 1;
+                peak = peak.max(depth);
+            }
+        }
+        Ok(peak)
+    }
+
     /// Convert selected in-memory candidates into physical recluster parts.
     pub async fn materialize_task_candidates(
         &self,
@@ -1234,19 +1261,11 @@ impl ReclusterMutator {
                     }
                 }
 
-                if self.properties.split_sort_tasks
-                    && candidate.kind == ReclusterTaskKind::MergeBlocks
-                    && block_metas.iter().any(|(_, meta)| {
-                        !meta.cluster_stats.as_ref().is_some_and(|stats| {
-                            self.strategy
-                                .can_reuse_cluster_stats(&self.properties, stats)
-                        })
-                    })
-                {
-                    return Err(ErrorCode::Internal(
-                        "MergeBlocks requires sources ordered by the current cluster key",
-                    ));
-                }
+                let overlap_depth = if candidate.kind == ReclusterTaskKind::MergeBlocks {
+                    self.merge_overlap_depth(block_metas.iter().map(|(_, meta)| meta.as_ref()))?
+                } else {
+                    candidate.score.max_depth
+                };
 
                 let (stats, parts) = FuseTable::to_partitions(
                     Some(&self.schema),
@@ -1276,7 +1295,7 @@ impl ReclusterMutator {
                     level: candidate.base_level,
                     input_level_stats: candidate.input_level_stats.clone(),
                     kind: candidate.kind,
-                    overlap_depth: candidate.score.max_depth,
+                    overlap_depth,
                     virtual_column_layout,
                     inverted_index_sources: match self
                         .ctx
@@ -1528,7 +1547,7 @@ impl ReclusterMutator {
                     continue;
                 };
                 segments_by_partition
-                    .entry(partition.to_vec())
+                    .entry(ScalarSlice(partition))
                     .or_insert_with(Vec::new)
                     .push((location.clone(), segment.clone()));
             }
@@ -1544,10 +1563,15 @@ impl ReclusterMutator {
             windows
         };
 
+        // Several segments can start at the same key and overshoot a sweep cut.
+        let cap = self
+            .properties
+            .max_window_segments
+            .unwrap_or(MAX_RECLUSTER_WINDOW_SEGMENTS);
         let mut split_windows = Vec::with_capacity(windows.len());
         for window in windows {
             let segment_count = window.len();
-            let window_count = segment_count.div_ceil(MAX_RECLUSTER_WINDOW_SEGMENTS);
+            let window_count = segment_count.div_ceil(cap);
             if window_count <= 1 {
                 split_windows.push(window);
                 continue;
@@ -1562,7 +1586,7 @@ impl ReclusterMutator {
             }
             debug!(
                 "recluster: split oversized candidate window segments={} windows={} max_window_segments={}",
-                segment_count, window_count, MAX_RECLUSTER_WINDOW_SEGMENTS,
+                segment_count, window_count, cap,
             );
         }
         Ok(split_windows)
@@ -1571,30 +1595,24 @@ impl ReclusterMutator {
     #[async_backtrace::framed]
     pub(super) async fn gather_blocks(
         &self,
-        compact_segments: Vec<(usize, Location, Arc<CompactSegmentInfo>)>,
+        segments: &[SelectedReclusterSegment],
         decode_runtime: Arc<Runtime>,
         decode_semaphore: Arc<Semaphore>,
     ) -> Result<Vec<Vec<ReclusterBlock>>> {
-        let segment_count = compact_segments.len();
         let segment_cache = FuseCaches::instance()
             .segments
             .with_policy(self.ctx.cache_policy());
-        let tasks = compact_segments
-            .into_iter()
-            .map(|(segment_idx, location, v)| {
-                let segment_cache = segment_cache.clone();
-                move |permit| {
-                    async move {
-                        let _permit = permit;
-                        // Reuse immutable block metas decoded from the same segment path
-                        // across probes and queries.
-                        let block_metas =
-                            segment_cache.block_metas(&location.0, || v.block_metas())?;
-                        Ok::<_, ErrorCode>((segment_idx, block_metas))
-                    }
-                    .in_span(Span::enter_with_local_parent(func_path!()))
+        let tasks = segments.iter().cloned().map(|segment| {
+            let segment_cache = segment_cache.clone();
+            move |permit| {
+                async move {
+                    let _permit = permit;
+                    segment_cache
+                        .block_metas(&segment.loc.location.0, || segment.info.block_metas())
                 }
-            });
+                .in_span(Span::enter_with_local_parent(func_path!()))
+            }
+        });
 
         let joint = decode_runtime
             .try_spawn_batch_with_owned_semaphore(decode_semaphore, tasks)
@@ -1603,10 +1621,9 @@ impl ReclusterMutator {
             .await?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        let mut blocks_by_segment = std::iter::repeat_with(Vec::new)
-            .take(segment_count)
-            .collect::<Vec<_>>();
-        for (segment_idx, block_metas) in segment_block_metas {
+        // try_join_all preserves window order, not the snapshot segment indices.
+        let mut blocks_by_segment = Vec::with_capacity(segments.len());
+        for (segment_idx, block_metas) in segment_block_metas.into_iter().enumerate() {
             let mut segment_blocks = Vec::with_capacity(block_metas.len());
             for (block_idx, block_meta) in block_metas.iter().enumerate() {
                 let stats = if block_meta.cluster_stats.as_ref().is_some_and(|stats| {
@@ -1631,7 +1648,7 @@ impl ReclusterMutator {
                     stats,
                 });
             }
-            blocks_by_segment[segment_idx] = segment_blocks;
+            blocks_by_segment.push(segment_blocks);
         }
         Ok(blocks_by_segment)
     }

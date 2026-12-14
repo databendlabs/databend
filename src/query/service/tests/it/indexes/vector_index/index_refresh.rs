@@ -39,10 +39,10 @@ use futures_util::TryStreamExt;
 async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
 
-    fixture
-        .default_session()
-        .get_settings()
-        .set_data_retention_time_in_days(0)?;
+    let settings = fixture.default_session().get_settings();
+    settings.set_data_retention_time_in_days(0)?;
+    // The blocks of the test have a few rows only.
+    settings.set_vector_index_build_threshold(0)?;
     fixture.create_default_database().await?;
 
     // Create a table with vector columns
