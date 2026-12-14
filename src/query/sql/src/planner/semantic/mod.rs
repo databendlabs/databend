@@ -55,6 +55,7 @@ pub use type_check::AuthFunction;
 pub(crate) use type_check::CoreExprArena;
 pub(crate) use type_check::CoreExprId;
 pub use type_check::FullTypeCheckAdapter;
+pub use type_check::GroupingKeyIdentities;
 pub use type_check::NamespaceFunction;
 pub use type_check::PersistedTypeCheckAdapter;
 pub use type_check::SessionFunction;

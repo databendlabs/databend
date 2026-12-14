@@ -137,7 +137,7 @@ where A: TypeCheckAdapter
     ) -> Result<Option<ScalarExpr>> {
         let exprs = items.exprs();
         let root = match &exprs.item(position).source {
-            SelectItemSource::Star(scalar) => return Ok(Some(scalar.clone())),
+            SelectItemSource::Star { scalar, .. } => return Ok(Some(scalar.clone())),
             SelectItemSource::Expr { root, .. } => *root,
         };
         match items.form(position) {
