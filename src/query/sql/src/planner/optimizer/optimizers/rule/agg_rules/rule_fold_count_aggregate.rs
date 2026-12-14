@@ -68,9 +68,6 @@ impl Rule for RuleFoldCountAggregate {
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let agg: Aggregate = s_expr.plan().clone().try_into()?;
 
-        let rel_expr = RelExpr::with_s_expr(s_expr);
-        let input_stat_info = rel_expr.derive_cardinality_child(0, &self.stat_context)?;
-
         let is_simple_count = agg.group_items.is_empty()
             && agg.aggregate_functions.iter().all(|agg| match &agg.scalar {
                 ScalarExpr::AggregateFunction(agg_func) => {
@@ -78,12 +75,17 @@ impl Rule for RuleFoldCountAggregate {
                 }
                 _ => false,
             });
+        // Deriving the input statistics walks the whole input subtree, so only do it for
+        // aggregates that can be folded.
+        if !is_simple_count {
+            return Ok(());
+        }
 
-        if let (true, column_stats, Some(table_card)) = (
-            is_simple_count,
-            &input_stat_info.statistics.column_stats,
-            &input_stat_info.statistics.precise_cardinality,
-        ) {
+        let rel_expr = RelExpr::with_s_expr(s_expr);
+        let input_stat_info = rel_expr.derive_cardinality_child(0, &self.stat_context)?;
+
+        let column_stats = &input_stat_info.statistics.column_stats;
+        if let Some(table_card) = &input_stat_info.statistics.precise_cardinality {
             let mut scalars = agg.aggregate_functions;
             for item in scalars.iter_mut() {
                 let ScalarExpr::AggregateFunction(agg_func) = item.scalar.clone() else {

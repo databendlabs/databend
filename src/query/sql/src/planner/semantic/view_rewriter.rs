@@ -14,13 +14,14 @@
 
 use std::collections::HashSet;
 
-use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::VisitorMut;
 use databend_common_ast::visit::Walk;
+use databend_common_exception::ErrorCode;
 
 use crate::NameResolutionContext;
 use crate::normalize_identifier;
@@ -52,7 +53,9 @@ impl ViewRewriter {
 }
 
 impl VisitorMut for ViewRewriter {
-    fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl, !> {
+    type Error = ErrorCode;
+
+    fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl, ErrorCode> {
         if self.cte_names.is_none() {
             let mut collector = CteNameCollector {
                 names: HashSet::new(),
@@ -64,7 +67,10 @@ impl VisitorMut for ViewRewriter {
         Ok(VisitControl::Continue)
     }
 
-    fn visit_table_reference(&mut self, table_ref: &mut TableReference) -> Result<VisitControl, !> {
+    fn visit_table_reference(
+        &mut self,
+        table_ref: &mut TableReference,
+    ) -> Result<VisitControl, ErrorCode> {
         if let TableReference::Table { span, table, .. } = table_ref
             && table.database.is_none()
         {
@@ -74,7 +80,11 @@ impl VisitorMut for ViewRewriter {
                 .as_ref()
                 .is_some_and(|names| names.contains(&name))
             {
-                table.database = Some(Identifier::from_name(*span, self.current_database.clone()));
+                table.database = Some(self.name_resolution_ctx.resolved_identifier(
+                    *span,
+                    &self.current_database,
+                    NamePosition::Ident,
+                )?);
             }
         }
         Ok(VisitControl::Continue)
