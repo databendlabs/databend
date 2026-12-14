@@ -304,6 +304,10 @@ pub fn merge_sources_parallel(
         let parent_name = std::thread::current().name().map(str::to_owned);
         let workers = threads.min(windows.len().max(batch_len).max(1));
         std::thread::scope(|scope| {
+            let mut spawn_guard = AbortOnDrop {
+                scheduler: &scheduler,
+                armed: true,
+            };
             for _ in 0..workers {
                 let (
                     sources,
@@ -386,6 +390,7 @@ pub fn merge_sources_parallel(
                     abort_guard.armed = false;
                 });
             }
+            spawn_guard.armed = false;
         });
         merge_ms += t_merge.elapsed().as_millis();
         if let Some(err) = first_err.into_inner().unwrap() {
@@ -567,7 +572,7 @@ impl MergeScheduler {
     }
 
     fn claim(&self) -> Option<Work> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if s.aborted {
                 return None;
@@ -589,12 +594,12 @@ impl MergeScheduler {
             {
                 return None;
             }
-            s = self.cv.wait(s).unwrap();
+            s = self.cv.wait(s).unwrap_or_else(|e| e.into_inner());
         }
     }
 
     fn publish_window(&self, w: usize, slices: Vec<OutputSlice>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.aborted {
             return;
         }
@@ -609,7 +614,7 @@ impl MergeScheduler {
     }
 
     fn take_next_slice(&self, local: usize) -> Option<OutputSlice> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.aborted {
             return None;
         }
@@ -627,7 +632,7 @@ impl MergeScheduler {
     }
 
     fn finish_drain(&self, local: usize) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.output_draining[local] = false;
         let next_w = s.output_next[local];
         if !s.aborted && s.output_pending[local].contains_key(&next_w) {
@@ -637,7 +642,7 @@ impl MergeScheduler {
     }
 
     fn abort(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.aborted = true;
         s.output_pending.iter_mut().for_each(BTreeMap::clear);
         s.ready_outputs.clear();
@@ -1111,5 +1116,33 @@ mod tests {
         .join();
         assert!(res.is_err());
         assert!(sched.claim().is_none());
+
+        // A panic while holding `MergeScheduler::state` poisons the mutex; `AbortOnDrop` must
+        // recover the poisoned lock without double-panicking and wake sibling waiters cleanly.
+        let poisoned = Arc::new(MergeScheduler::new(10, 2, 1));
+        let poisoned_bg = poisoned.clone();
+        let res2 = databend_common_base::runtime::Thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    let sched = &*poisoned_bg;
+                    scope.spawn(move || {
+                        let mut guard = AbortOnDrop {
+                            scheduler: sched,
+                            armed: true,
+                        };
+                        while let Some(work) = sched.claim() {
+                            if let Work::MergeWindow(0) = work {
+                                let _state = sched.state.lock().unwrap();
+                                panic!("simulated OOM while holding scheduler mutex");
+                            }
+                        }
+                        guard.armed = false;
+                    });
+                }
+            });
+        })
+        .join();
+        assert!(res2.is_err());
+        assert!(poisoned.claim().is_none());
     }
 }

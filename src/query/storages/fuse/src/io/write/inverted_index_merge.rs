@@ -131,7 +131,7 @@ struct CloseQueueOnDrop<'a> {
 
 impl Drop for CloseQueueOnDrop<'_> {
     fn drop(&mut self) {
-        self.queue.lock().unwrap().closed = true;
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.cv.notify_all();
     }
 }
@@ -139,6 +139,7 @@ impl Drop for CloseQueueOnDrop<'_> {
 struct FailOpenOnDrop<'a> {
     failed: &'a AtomicBool,
     tail_sem: &'a Semaphore,
+    queue: &'a Mutex<TailQueue>,
     cv: &'a Condvar,
     armed: bool,
 }
@@ -148,6 +149,7 @@ impl Drop for FailOpenOnDrop<'_> {
         if self.armed {
             self.failed.store(true, Ordering::Release);
             self.tail_sem.close();
+            let _q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             self.cv.notify_all();
         }
     }
@@ -183,14 +185,19 @@ fn open_sources_concurrent(
     let record_err = |err: ErrorCode| {
         failed.store(true, Ordering::Release);
         tail_sem.close();
-        let mut g = first_err.lock().unwrap();
+        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             *g = Some(err);
         }
+        let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
         cv.notify_all();
     };
 
     std::thread::scope(|scope| {
+        let _close_guard = CloseQueueOnDrop {
+            queue: &queue,
+            cv: &cv,
+        };
         for _ in 0..workers {
             let mut builder = std::thread::Builder::new();
             if let Some(ref name) = parent_name {
@@ -202,12 +209,13 @@ fn open_sources_concurrent(
                 let mut fail_guard = FailOpenOnDrop {
                     failed,
                     tail_sem,
+                    queue,
                     cv,
                     armed: true,
                 };
                 loop {
                     let item = {
-                        let mut q = queue.lock().unwrap();
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if failed.load(Ordering::Acquire) {
                                 break None;
@@ -218,7 +226,7 @@ fn open_sources_concurrent(
                             if q.closed {
                                 break None;
                             }
-                            q = cv.wait(q).unwrap();
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let Some((i, tail, permit)) = item else {
@@ -227,10 +235,11 @@ fn open_sources_concurrent(
                     if let Err(err) = check_interrupt() {
                         failed.store(true, Ordering::Release);
                         tail_sem.close();
-                        let mut g = first_err.lock().unwrap();
+                        let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                         if g.is_none() {
                             *g = Some(ErrorCode::AbortedQuery(err.to_string()));
                         }
+                        let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         cv.notify_all();
                         drop(permit);
                         break;
@@ -248,10 +257,11 @@ fn open_sources_concurrent(
                         Err(err) => {
                             failed.store(true, Ordering::Release);
                             tail_sem.close();
-                            let mut g = first_err.lock().unwrap();
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
                                 *g = Some(ErrorCode::StorageOther(err.to_string()));
                             }
+                            let _q = queue.lock().unwrap_or_else(|e| e.into_inner());
                             cv.notify_all();
                             break;
                         }
@@ -267,10 +277,6 @@ fn open_sources_concurrent(
                 .expect("spawn source opener thread");
         }
 
-        let _close_guard = CloseQueueOnDrop {
-            queue: &queue,
-            cv: &cv,
-        };
         let fetch_res: Result<()> = GlobalIORuntime::instance().block_on(async {
             let mut stream = futures::stream::iter(sources.iter().enumerate().map(|(i, src)| {
                 let op = operator.clone();
@@ -299,7 +305,11 @@ fn open_sources_concurrent(
                 let Some(entry) = item else {
                     break;
                 };
-                queue.lock().unwrap().items.push_back(entry);
+                queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .items
+                    .push_back(entry);
                 cv.notify_one();
             }
             Ok(())
