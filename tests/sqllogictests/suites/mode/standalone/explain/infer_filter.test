@@ -1046,3 +1046,35 @@ DROP TABLE infer_filter_decimal_edges;
 
 statement ok
 DROP TABLE infer_filter_constraints;
+
+# `l.a >= l.b AND l.c = l.b` with `l.a = r.a` must not derive `r.a >= l.c`: it spans both
+# sides, and was turned into the hash key `l.c = r.a`, which drops every match below.
+statement ok
+CREATE OR REPLACE TABLE infer_filter_cross_l(a INT NULL, b INT NULL, c BIGINT NULL);
+
+statement ok
+CREATE OR REPLACE TABLE infer_filter_cross_r(a INT NULL, x INT NULL);
+
+statement ok
+INSERT INTO infer_filter_cross_l VALUES (10, 0, 0);
+
+statement ok
+INSERT INTO infer_filter_cross_r VALUES (10, 1), (10, NULL), (5, 5);
+
+query II rowsort
+SELECT l.a, r.x FROM infer_filter_cross_l l INNER JOIN infer_filter_cross_r r ON l.a = r.a WHERE l.a >= l.b AND l.c = l.b;
+----
+10 1
+10 NULL
+
+query II rowsort
+SELECT l.a, r.x FROM infer_filter_cross_l l LEFT JOIN infer_filter_cross_r r ON l.a = r.a WHERE l.a + 1 >= l.b AND l.c = l.b;
+----
+10 1
+10 NULL
+
+statement ok
+DROP TABLE infer_filter_cross_l;
+
+statement ok
+DROP TABLE infer_filter_cross_r;
