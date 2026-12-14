@@ -13,7 +13,11 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use databend_common_config::GlobalConfig;
+use databend_common_config::PresignConfig;
+use databend_common_config::PresignMode;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -45,7 +49,9 @@ pub struct PresignInterpreter {
 
 impl PresignInterpreter {
     /// Create a PresignInterpreter with context and [`PresignPlan`].
-    pub fn try_create(ctx: Arc<QueryContext>, plan: PresignPlan) -> Result<Self> {
+    pub fn try_create(ctx: Arc<QueryContext>, mut plan: PresignPlan) -> Result<Self> {
+        let config = GlobalConfig::instance();
+        plan.expire = checked_expire(&config.query.common.presign, &plan.action, plan.expire)?;
         Ok(PresignInterpreter { ctx, plan })
     }
 
@@ -61,6 +67,26 @@ impl PresignInterpreter {
             }
         })
     }
+}
+
+fn checked_expire(
+    config: &PresignConfig,
+    action: &PresignAction,
+    requested: Duration,
+) -> Result<Duration> {
+    let allowed = match action {
+        PresignAction::Upload => matches!(config.mode, PresignMode::All | PresignMode::Upload),
+        PresignAction::Download => matches!(config.mode, PresignMode::All | PresignMode::Download),
+    };
+    if !allowed {
+        return Err(ErrorCode::PermissionDenied(format!(
+            "PRESIGN {action:?} is disabled by query.presign.mode"
+        )));
+    }
+    Ok(match config.max_expire_secs {
+        0 => requested,
+        secs => requested.min(Duration::from_secs(secs)),
+    })
 }
 
 #[async_trait::async_trait]
@@ -147,5 +173,44 @@ impl Interpreter for PresignInterpreter {
 
             PipelineBuildResult::from_blocks(vec![block])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_presign_policy() {
+        let hour = Duration::from_secs(3600);
+        for (action, only, opposite) in [
+            (
+                PresignAction::Upload,
+                PresignMode::Upload,
+                PresignMode::Download,
+            ),
+            (
+                PresignAction::Download,
+                PresignMode::Download,
+                PresignMode::Upload,
+            ),
+        ] {
+            let defaults = PresignConfig::default();
+            assert_eq!(checked_expire(&defaults, &action, hour).unwrap(), hour);
+
+            let mut config = PresignConfig {
+                mode: only,
+                max_expire_secs: 60,
+            };
+            for (requested, expected) in [(15, 15), (60, 60), (3600, 60), (7200, 60)] {
+                let expire = checked_expire(&config, &action, Duration::from_secs(requested));
+                assert_eq!(expire.unwrap().as_secs(), expected);
+            }
+            for mode in [opposite, PresignMode::None] {
+                config.mode = mode;
+                let err = checked_expire(&config, &action, hour).unwrap_err();
+                assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED);
+            }
+        }
     }
 }

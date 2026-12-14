@@ -1670,6 +1670,28 @@ impl serde::de::Visitor<'_> for SettingVisitor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PresignMode {
+    #[default]
+    All,
+    Upload,
+    Download,
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(default, deny_unknown_fields)]
+pub struct PresignConfig {
+    /// Allowed SQL PRESIGN operations on all stages.
+    #[clap(long = "presign-mode", value_enum, default_value_t)]
+    pub mode: PresignMode,
+
+    /// Cap both the default and explicit EXPIRE in seconds. Zero disables the cap.
+    #[clap(long = "presign-max-expire-secs", default_value_t)]
+    pub max_expire_secs: u64,
+}
+
 /// Query config group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
@@ -1943,6 +1965,9 @@ pub struct QueryConfig {
     /// Disable some system load(For example system.configs) for cloud security.
     #[clap(long, value_name = "VALUE")]
     pub disable_system_table_load: bool,
+
+    #[clap(flatten)]
+    pub presign: PresignConfig,
 
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_python_script: bool,
@@ -4143,6 +4168,32 @@ mod test {
             setting_default, config_default,
             "default setting is different from default config, please check again"
         )
+    }
+
+    #[test]
+    fn test_presign_config() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[query.presign]\nmode = 'upload'\nmax_expire_secs = 60",
+        )
+        .unwrap();
+        with_vars(
+            [
+                ("QUERY_PRESIGN_MODE", None::<&str>),
+                ("QUERY_PRESIGN_MAX_EXPIRE_SECS", None),
+            ],
+            || {
+                let config = Config::default()
+                    .merge(file.path().to_str().unwrap())
+                    .unwrap();
+                let inner: InnerConfig = config.try_into().unwrap();
+                assert_eq!(inner.query.common.presign.mode, PresignMode::Upload);
+                assert_eq!(inner.query.common.presign.max_expire_secs, 60);
+            },
+        );
+        assert!(toml::from_str::<Config>("[query.presign]\nmode = 'invalid'").is_err());
+        assert!(toml::from_str::<Config>("[query.presign]\nmax_expire_secs = -1").is_err());
     }
 
     #[test]
