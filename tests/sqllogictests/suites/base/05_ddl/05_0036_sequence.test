@@ -250,5 +250,19 @@ DROP TABLE t2
 statement ok
 DROP SEQUENCE seq;
 
+# `start + increment` overflows u64, so nextval fails. It fails again: the failed
+# call did not move the sequence.
+statement ok
+CREATE OR REPLACE SEQUENCE seq_overflow start = 18446744073709551610 increment = 10;
+
+statement error (?s)3101.*out of range
+select nextval(seq_overflow);
+
+statement error (?s)3101.*out of range
+select nextval(seq_overflow);
+
+statement ok
+DROP SEQUENCE seq_overflow;
+
 statement ok
 DROP DATABASE seq_db;
