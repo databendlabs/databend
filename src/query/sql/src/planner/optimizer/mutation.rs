@@ -107,6 +107,7 @@ pub(super) async fn optimize_mutation(
         input,
         schema,
     } = PreparedMutation::prepare(opt_ctx.clone(), &s_expr).await?;
+    opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
     let mut planned_input = plan_input(opt_ctx.clone(), input.clone(), false).await?;
 
     // Apply the mutation consumer policy until requirements are part of
