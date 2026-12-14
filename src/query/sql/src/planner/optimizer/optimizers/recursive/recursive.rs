@@ -104,16 +104,28 @@ impl RecursiveRuleOptimizer {
     /// Run the optimizer on the given expression.
     #[recursive::recursive]
     pub fn optimize_sync(&self, s_expr: SExpr) -> Result<SExpr> {
-        self.optimize_expression(s_expr, self.materialized_view_output_columns.as_ref())
+        let (s_expr, _) =
+            self.optimize_expression(s_expr, self.materialized_view_output_columns.as_ref())?;
+        Ok(s_expr)
     }
 
+    /// Returns the optimized expression and whether it differs from `s_expr`.
+    ///
+    /// An unchanged expression is returned as the same node, so its cached relational
+    /// properties and statistics stay valid. Rules such as `FoldCountAggregate` derive the
+    /// statistics of a whole subtree on every visit, and every rule rewrite re-traverses the
+    /// subtree below it; rebuilding unchanged nodes would discard those caches each time.
+    ///
+    /// The caches are not keyed by `StatContext`, so `s_expr` must not carry statistics that
+    /// were derived under a different context (for example another timezone).
     #[recursive::recursive]
     fn optimize_expression(
         &self,
         s_expr: SExpr,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
-    ) -> Result<SExpr> {
+    ) -> Result<(SExpr, bool)> {
         let mut current = s_expr;
+        let mut changed = false;
 
         loop {
             // Materialized-view substitution must inspect the largest query subtree before its
@@ -128,6 +140,7 @@ impl RecursiveRuleOptimizer {
                 )?
             {
                 current = new_expr;
+                changed = true;
                 continue;
             }
 
@@ -137,15 +150,22 @@ impl RecursiveRuleOptimizer {
                     materialized_view_output_columns,
                 )?;
             let mut optimized_children = Vec::with_capacity(current.children.len());
+            let mut children_changed = false;
             for expr in std::mem::take(&mut current.children) {
-                let optimized_child = self.optimize_expression(
+                let (optimized_child, child_changed) = self.optimize_expression(
                     Arc::unwrap_or_clone(expr),
                     child_materialized_view_output_columns.as_ref(),
                 )?;
+                children_changed |= child_changed;
                 optimized_children.push(Arc::new(optimized_child));
             }
 
-            current = current.replace_children(optimized_children);
+            if children_changed {
+                current = current.replace_children(optimized_children);
+                changed = true;
+            } else {
+                current.children = optimized_children;
+            }
 
             match self.apply_transform_rules(
                 &current,
@@ -154,8 +174,9 @@ impl RecursiveRuleOptimizer {
             )? {
                 Some(new_expr) => {
                     current = new_expr;
+                    changed = true;
                 }
-                None => return Ok(current),
+                None => return Ok((current, changed)),
             }
         }
     }
