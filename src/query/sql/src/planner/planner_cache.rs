@@ -141,6 +141,7 @@ impl Planner {
             scope: DefinitionScope::session(),
             cte_names: HashSet::new(),
             skipped_cte_names: HashSet::new(),
+            cte_read_twice: false,
             views: vec![],
             visited_views: HashSet::new(),
             cache_miss: false,
@@ -165,7 +166,9 @@ impl Planner {
         let func_ctx = self.ctx.get_function_context()?;
         // The plan of other values keys the query result cache by the statement, and binding
         // keys it by the query of `SETTINGS (...) SELECT ...`: such a statement is cached whole.
-        let params = matches!(stmt, Statement::Query(_))
+        // A CTE read twice may be bound twice, its constants with the same spans, and the
+        // optimizer may fold one of them away: replacing the other then plans another query.
+        let params = (matches!(stmt, Statement::Query(_)) && !visitor.cte_read_twice)
             .then(|| {
                 LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
             })
@@ -492,6 +495,8 @@ struct TableRefVisitor {
     cte_names: HashSet<String>,
     // The names of the table references read as CTEs, not resolved as tables.
     skipped_cte_names: HashSet<String>,
+    // Whether a name was read as a CTE more than once.
+    cte_read_twice: bool,
     // The ids of the views being visited, the outermost first.
     views: Vec<u64>,
     // The ids of the views whose definitions were visited.
@@ -792,7 +797,7 @@ impl TableRefVisitor {
                 .may_reference_cte(table.database.is_some())
                 && self.cte_names.contains(&table_name)
             {
-                self.skipped_cte_names.insert(table_name);
+                self.cte_read_twice |= !self.skipped_cte_names.insert(table_name);
                 return;
             }
             // An unqualified table is in the namespace of the definition, else of the session.

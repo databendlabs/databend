@@ -1064,8 +1064,8 @@ WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
 ----
 1
 
-# The table `pc_c`, filtered by the CTE `pc_c` of the subquery. The statement also reads the
-# table `pc_b`, so that its plan is cached.
+# The table `pc_c`, filtered by the CTE `pc_c` of the subquery. The table is named like a CTE
+# of the statement, so it is not resolved before planning and the plan is never reused.
 query I
 SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
 ----
@@ -1513,6 +1513,88 @@ DROP DATABASE "PC_D";
 
 statement ok
 DROP DATABASE pc_d;
+
+# A CTE read twice may be bound twice, its literals with the same spans, and the optimizer may
+# fold one copy into another filter: a statement of another value plans again.
+statement ok
+CREATE TABLE db20_20.pc_r(n INT);
+
+statement ok
+INSERT INTO db20_20.pc_r VALUES (1), (2), (3), (4), (6);
+
+query I
+WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+3
+3
+4
+4
+6
+
+query I
+WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+3
+3
+4
+4
+6
+
+query I
+WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 3) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+
+statement ok
+SET enable_auto_materialize_cte = 0;
+
+query I
+WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+3
+3
+4
+4
+6
+
+query I
+WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+3
+3
+4
+4
+6
+
+query I
+WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 3) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
+----
+1
+1
+2
+2
+
+statement ok
+UNSET enable_auto_materialize_cte;
 
 statement ok
 SET enable_planner_cache = 0;
