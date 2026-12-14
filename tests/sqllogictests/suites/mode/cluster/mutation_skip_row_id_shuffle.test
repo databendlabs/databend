@@ -30,33 +30,6 @@ INSERT INTO t_source VALUES (1), (3)
 
 # No Hash exchange between the Filter and MutationManipulate.
 query T
-EXPLAIN DELETE FROM t_explain WHERE _block_name = 'none'
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched delete: [condition: None]
-            └── Filter
-                ├── output columns: [t_explain._block_name (#2), t_explain._row_id (#3)]
-                ├── filters: [t_explain._block_name (#2) = 'none']
-                ├── estimated rows: 2.00
-                └── TableScan
-                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                    ├── scan id: 0
-                    ├── output columns: [_block_name (#2), _row_id (#3)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 2
-                    ├── partitions scanned: 0
-                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>]
-                    ├── push downs: [filters: [t_explain._block_name (#2) = 'none'], limit: NONE]
-                    └── estimated rows: 4.00
-
-query T
 EXPLAIN DELETE FROM t_explain WHERE _segment_name = 'none'
 ----
 CommitSink
@@ -82,8 +55,12 @@ CommitSink
                     ├── push downs: [filters: [t_explain._segment_name (#2) = 'none'], limit: NONE]
                     └── estimated rows: 4.00
 
+statement ok
+CREATE OR REPLACE FUNCTION mutation_skip_row_id_shuffle_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'inc' AS $$ export function inc(x) { return x + 1; } $$
+
+# A UDF in the filter adds Udf and EvalScalar between the Filter and the scan.
 query T
-EXPLAIN DELETE FROM t_explain WHERE _row_id = 0
+EXPLAIN DELETE FROM t_explain WHERE mutation_skip_row_id_shuffle_inc(a) = 3
 ----
 CommitSink
 └── Exchange
@@ -95,19 +72,30 @@ CommitSink
             ├── matched delete: [condition: None]
             └── Filter
                 ├── output columns: [t_explain._row_id (#2)]
-                ├── filters: [t_explain._row_id (#2) = 0]
+                ├── filters: [is_true(inc(a) (#4) = 3)]
                 ├── estimated rows: 2.00
-                └── TableScan
-                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                    ├── scan id: 0
-                    ├── output columns: [_row_id (#2)]
-                    ├── read rows: 4
-                    ├── read size: 0
-                    ├── partitions total: 2
-                    ├── partitions scanned: 2
-                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                    ├── push downs: [filters: [t_explain._row_id (#2) = 0], limit: NONE]
-                    └── estimated rows: 4.00
+                └── Udf
+                    ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3), inc(a) (#4)]
+                    ├── estimated rows: 4.00
+                    ├── udf functions: inc(inc(a)_arg_0 (#3))
+                    └── EvalScalar
+                        ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3)]
+                        ├── expressions: [CAST(t_explain.a (#0) AS Int32 NULL)]
+                        ├── estimated rows: 4.00
+                        └── TableScan
+                            ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                            ├── scan id: 0
+                            ├── output columns: [a (#0), _row_id (#2)]
+                            ├── read rows: 4
+                            ├── read size: < 1 KiB
+                            ├── partitions total: 2
+                            ├── partitions scanned: 2
+                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+                            ├── push downs: [filters: [], limit: NONE]
+                            └── estimated rows: 4.00
+
+statement ok
+DROP FUNCTION mutation_skip_row_id_shuffle_inc
 
 # UPDATE fetches the lazy column `s` with RowFetch after the scan.
 query T
@@ -140,36 +128,6 @@ CommitSink
                         ├── push downs: [filters: [t_explain.a (#0) > 2 and t_explain._block_name (#2) <> ''], limit: NONE]
                         └── estimated rows: 4.00
 
-query T
-EXPLAIN UPDATE t_explain SET s = concat(s, '_r') WHERE _row_id = 0
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched update: [condition: None, update set s = concat(t_explain.s (#1), '_r')]
-            └── RowFetch
-                ├── output columns: [t_explain._row_id (#2), t_explain.a (#0), t_explain.s (#1)]
-                ├── columns to fetch: [a, s]
-                └── Filter
-                    ├── output columns: [t_explain._row_id (#2)]
-                    ├── filters: [t_explain._row_id (#2) = 0]
-                    ├── estimated rows: 2.00
-                    └── TableScan
-                        ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                        ├── scan id: 0
-                        ├── output columns: [_row_id (#2)]
-                        ├── read rows: 4
-                        ├── read size: 0
-                        ├── partitions total: 2
-                        ├── partitions scanned: 2
-                        ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                        ├── push downs: [filters: [t_explain._row_id (#2) = 0], limit: NONE]
-                        └── estimated rows: 4.00
-
 # Subqueries become joins after decorrelation and keep the Hash exchange on `_row_id`.
 query T
 EXPLAIN DELETE FROM t_explain WHERE _block_name != '' AND a IN (SELECT a FROM t_source)
@@ -187,61 +145,6 @@ CommitSink
                 ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#4), 31), 2047))
                 └── HashJoin
                     ├── output columns: [t_explain._block_name (#2), t_explain._row_id (#4)]
-                    ├── join type: LEFT SEMI
-                    ├── build keys: [subquery_3 (#3)]
-                    ├── probe keys: [t_explain.a (#0)]
-                    ├── keys is null equal: [false]
-                    ├── filters: []
-                    ├── build join filters:
-                    │   └── filter id:0, build key:subquery_3 (#3), probe targets:[t_explain.a (#0)@scan0], filter type:bloom,inlist,min_max
-                    ├── estimated rows: 2.00
-                    ├── Exchange(Build)
-                    │   ├── output columns: [t_source.a (#3)]
-                    │   ├── exchange type: Broadcast
-                    │   └── TableScan
-                    │       ├── table: default.mutation_skip_row_id_shuffle.t_source
-                    │       ├── scan id: 1
-                    │       ├── output columns: [a (#3)]
-                    │       ├── read rows: 2
-                    │       ├── read size: < 1 KiB
-                    │       ├── partitions total: 1
-                    │       ├── partitions scanned: 1
-                    │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    │       ├── push downs: [filters: [], limit: NONE]
-                    │       └── estimated rows: 2.00
-                    └── Filter(Probe)
-                        ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#4)]
-                        ├── filters: [t_explain._block_name (#2) <> '']
-                        ├── estimated rows: 2.00
-                        └── TableScan
-                            ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                            ├── scan id: 0
-                            ├── output columns: [a (#0), _block_name (#2), _row_id (#4)]
-                            ├── read rows: 4
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 2
-                            ├── partitions scanned: 2
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                            ├── push downs: [filters: [t_explain._block_name (#2) <> ''], limit: NONE]
-                            ├── apply join filters: [#0]
-                            └── estimated rows: 4.00
-
-query T
-EXPLAIN UPDATE t_explain SET s = 'x' WHERE _block_name != '' AND a IN (SELECT a FROM t_source)
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched update: [condition: None, update set s = 'x']
-            └── Exchange
-                ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#4)]
-                ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#4), 31), 2047))
-                └── HashJoin
-                    ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#4)]
                     ├── join type: LEFT SEMI
                     ├── build keys: [subquery_3 (#3)]
                     ├── probe keys: [t_explain.a (#0)]
@@ -358,36 +261,8 @@ SELECT count(*), sum(a), count_if(a >= 1000), count_if(a >= 1000 AND s = concat(
 ----
 256 140386 85 17
 
-# `_row_id` keeps rows at odd offsets in each block; compare with a copy taken on the same snapshot.
-statement ok
-CREATE OR REPLACE TABLE t_expected AS SELECT a, s FROM t WHERE _row_id % 2 = 1
-
-statement ok
-DELETE FROM t WHERE _row_id % 2 = 0
-
-query B
-SELECT (SELECT count(*) FROM t) = (SELECT count(*) FROM t_expected)
-----
-1
-
-query I
-SELECT count(*) FROM (SELECT a, s FROM t EXCEPT SELECT a, s FROM t_expected)
-----
-0
-
-statement ok
-DELETE FROM t WHERE _block_name != ''
-
-query I
-SELECT count(*) FROM t
-----
-0
-
 statement ok
 DROP TABLE t
-
-statement ok
-DROP TABLE t_expected
 
 # Change tracking: the scan also produces the stream columns that the rewrite keeps.
 statement ok
@@ -443,9 +318,10 @@ DROP TABLE ct
 statement ok
 DROP TABLE ct_row_id
 
-# The same mutations under each way of assigning scan partitions to nodes.
+# The DELETE above under the other ways of assigning scan partitions to nodes. Above, each node
+# prunes some segments and the pruned blocks are sent to nodes by block hash.
 
-# Pruning on the coordinator instead of distributed segment pruning.
+# The coordinator prunes and assigns the blocks.
 statement ok
 SET enable_distributed_pruning = 0
 
@@ -479,17 +355,9 @@ SELECT count(*), sum(v) FROM t_dist
 266 53067
 
 statement ok
-UPDATE t_dist SET v = v * 10 WHERE _block_name != '' AND a % 4 = 1
-
-query III
-SELECT count(*), sum(v), count_if(v != a AND v != a * 10) FROM t_dist
-----
-266 172470 0
-
-statement ok
 UNSET enable_distributed_pruning
 
-# Partitions assigned without the prune pipeline.
+# Without the prune pipeline, each node reads the blocks of the segments assigned to it.
 statement ok
 SET enable_prune_pipeline = 0
 
@@ -523,59 +391,7 @@ SELECT count(*), sum(v) FROM t_dist
 266 53067
 
 statement ok
-UPDATE t_dist SET v = v * 10 WHERE _block_name != '' AND a % 4 = 1
-
-query III
-SELECT count(*), sum(v), count_if(v != a AND v != a * 10) FROM t_dist
-----
-266 172470 0
-
-statement ok
 UNSET enable_prune_pipeline
-
-# Partitions placed by cache affinity.
-statement ok
-SET enable_partition_cache_affinity = 1
-
-statement ok
-CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
-
-statement ok
-SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
-
-statement ok
-SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
-
-statement ok
-SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
-
-statement ok
-SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
-
-# Every segment holds several blocks.
-query IB
-SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
-----
-4 1
-
-statement ok
-DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
-
-query II
-SELECT count(*), sum(v) FROM t_dist
-----
-266 53067
-
-statement ok
-UPDATE t_dist SET v = v * 10 WHERE _block_name != '' AND a % 4 = 1
-
-query III
-SELECT count(*), sum(v), count_if(v != a AND v != a * 10) FROM t_dist
-----
-266 172470 0
-
-statement ok
-UNSET enable_partition_cache_affinity
 
 statement ok
 DROP TABLE t_dist

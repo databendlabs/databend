@@ -175,9 +175,9 @@ pub(super) async fn optimize_mutation(
             // Without a join, target rows flow locally from the target `Scan`, which gives
             // each block to exactly one node. Every node then already holds all matched rows
             // of the blocks it rewrites, so the post-scan block_id shuffle can be skipped.
-            // A join (e.g. a decorrelated subquery) keeps the shuffle.
+            // A join (e.g. a decorrelated subquery) keeps the shuffle. A `Direct` mutation needs
+            // no check: its input ends at `MutationSource`, not `Scan`, and it has no such shuffle.
             if mutation.distributed
-                && mutation.strategy == MutationStrategy::MatchedOnly
                 && target_is_local_input(&planned_input, mutation.target_table_index)?
             {
                 mutation.row_id_shuffle = false;
