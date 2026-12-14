@@ -171,7 +171,19 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update | MutationType::Delete => {
+            // Without a join, target rows flow locally from the target `Scan`, which gives
+            // each block to exactly one node. Every node then already holds all matched rows
+            // of the blocks it rewrites, so the post-scan block_id shuffle can be skipped.
+            // A join (e.g. a decorrelated subquery) keeps the shuffle.
+            if mutation.distributed
+                && mutation.strategy == MutationStrategy::MatchedOnly
+                && target_is_local_input(&planned_input, mutation.target_table_index)?
+            {
+                mutation.row_id_shuffle = false;
+            }
+            planned_input
+        }
     };
 
     Ok(Plan::DataMutation {
@@ -260,29 +272,43 @@ fn target_is_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bo
     if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
         return Ok(false);
     }
+    walk_local_target(s_expr.child(0)?, target_table_index, true)
+}
 
-    fn walk_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
-        if matches!(
-            RelExpr::with_p_expr(s_expr)
-                .derive_physical_prop()?
-                .distribution,
-            Distribution::Broadcast | Distribution::Serial
-        ) {
-            return Ok(false);
-        }
-        match s_expr.plan() {
-            PhysicalRelOperator::Scan(scan) => Ok(scan.table_index == target_table_index),
-            PhysicalRelOperator::Exchange(_) => Ok(false),
-            PhysicalRelOperator::Filter(_)
-            | PhysicalRelOperator::EvalScalar(_)
-            | PhysicalRelOperator::Udf(_)
-            | PhysicalRelOperator::AsyncFunction(_)
-            | PhysicalRelOperator::Join(_) => {
-                walk_local_probe(s_expr.child(0)?, target_table_index)
-            }
-            _ => Ok(false),
-        }
+/// Returns true only if `s_expr` itself reaches the target `Scan` exclusively through
+/// block-locality-preserving unary operators, with no `Join`, no `Exchange` and no
+/// `Broadcast` or `Serial` distribution along the path.
+fn target_is_local_input(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
+    walk_local_target(s_expr, target_table_index, false)
+}
+
+/// Walks from `s_expr` down to the target `Scan`. `through_join` allows passing a `Join`
+/// along its probe side (`child(0)`).
+fn walk_local_target(
+    s_expr: &PExpr,
+    target_table_index: usize,
+    through_join: bool,
+) -> Result<bool> {
+    if matches!(
+        RelExpr::with_p_expr(s_expr)
+            .derive_physical_prop()?
+            .distribution,
+        Distribution::Broadcast | Distribution::Serial
+    ) {
+        return Ok(false);
     }
-
-    walk_local_probe(s_expr.child(0)?, target_table_index)
+    match s_expr.plan() {
+        PhysicalRelOperator::Scan(scan) => Ok(scan.table_index == target_table_index),
+        PhysicalRelOperator::Exchange(_) => Ok(false),
+        PhysicalRelOperator::Filter(_)
+        | PhysicalRelOperator::EvalScalar(_)
+        | PhysicalRelOperator::Udf(_)
+        | PhysicalRelOperator::AsyncFunction(_) => {
+            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
+        }
+        PhysicalRelOperator::Join(_) if through_join => {
+            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
+        }
+        _ => Ok(false),
+    }
 }

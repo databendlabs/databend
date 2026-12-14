@@ -35,6 +35,8 @@ struct ExpectedMutation {
     empty_target: bool,
     local_retry: bool,
     predicate_column: bool,
+    /// A distributed plan without a join skips the block_id shuffle.
+    skip_row_id_shuffle: bool,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -103,6 +105,22 @@ async fn test_mutation_preparation() -> Result<()> {
             "subquery_delete",
             "DELETE FROM target WHERE k IN (SELECT k FROM source)",
             ExpectedMutation::default(),
+        ),
+        (
+            "row_id_delete",
+            "DELETE FROM target WHERE _row_id = 0",
+            ExpectedMutation {
+                skip_row_id_shuffle: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "row_id_update",
+            "UPDATE target SET v = v + 1 WHERE _row_id = 0",
+            ExpectedMutation {
+                skip_row_id_shuffle: true,
+                ..Default::default()
+            },
         ),
         (
             "matched_merge",
@@ -226,6 +244,11 @@ async fn test_mutation_preparation() -> Result<()> {
                 "{name}"
             );
             assert_eq!(mutation.truncate_table, expected.truncate, "{name}");
+            assert_eq!(
+                mutation.row_id_shuffle,
+                !(distributed && expected.skip_row_id_shuffle),
+                "{name}"
+            );
             assert_eq!(mutation.no_effect, expected.no_effect, "{name}");
             assert_eq!(
                 mutation.predicate_column_index.is_some(),
