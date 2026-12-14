@@ -44,7 +44,7 @@ struct RunStats {
     visits: u64,
     /// Times a rule matched a node and ran.
     matched: u64,
-    /// Times a rule rewrote a node.
+    /// Times a rule returned a result, which is almost always a rewrite.
     applied: u64,
 }
 
@@ -179,6 +179,7 @@ impl RecursiveRuleOptimizer {
         let mut changed = false;
 
         loop {
+            run.count(|stats| stats.visits += 1);
             // Materialized-view substitution must inspect the largest query subtree before its
             // children. A bottom-up attempt at Filter's child treats predicate-only columns as
             // required outputs and cannot consume a predicate guaranteed by the MV definition.
@@ -220,7 +221,6 @@ impl RecursiveRuleOptimizer {
                 current.children = optimized_children;
             }
 
-            run.count(|stats| stats.visits += 1);
             match self.apply_transform_rules(
                 &current,
                 run,
@@ -351,6 +351,7 @@ impl Optimizer for RecursiveRuleOptimizer {
     }
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        self.last_run_stats = None;
         let (s_expr, stats) = self.run(s_expr)?;
         self.last_run_stats = Some(stats);
         Ok(s_expr)
