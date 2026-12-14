@@ -177,6 +177,21 @@ pub struct QueryEnv {
     /// statements bypass the disk cache (`TableContextCachePolicy`).
     #[serde(default)]
     pub cache_policy: CachePolicy,
+    /// The roles the coordinator session authorizes with. Workers restore them so the
+    /// privilege checks of fragments, like those of `read_file` and `nextval`, see the
+    /// same effective roles. `None` comes from a coordinator of an older version.
+    #[serde(default)]
+    pub session_roles: Option<SessionRoles>,
+}
+
+/// The role state of a session, see `SessionPrivilegeManager::get_all_effective_roles`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionRoles {
+    pub current_role: Option<String>,
+    /// The role granted by an external authenticator, which limits the available roles.
+    pub auth_role: Option<String>,
+    /// `None` is `SET SECONDARY ROLES ALL`, `Some([])` is `SET SECONDARY ROLES NONE`.
+    pub secondary_roles: Option<Vec<String>>,
 }
 
 impl QueryEnv {
@@ -208,6 +223,19 @@ impl QueryEnv {
 
         if let Some(workload_group) = &self.workload_group {
             session.set_current_workload_group(workload_group.clone());
+        }
+
+        if let Some(roles) = &self.session_roles {
+            // Without them the session would authorize with the user's default role and all
+            // the secondary roles, more than the coordinator may use. A current role that is
+            // not available here fails the query rather than falling back to PUBLIC.
+            session
+                .set_authed_user(self.user.clone(), roles.auth_role.clone())
+                .await?;
+            if let Some(role) = &roles.current_role {
+                session.set_current_role_checked(role).await?;
+            }
+            session.set_secondary_roles_unchecked(roles.secondary_roles.clone());
         }
 
         let query_ctx = session.create_query_context_with_cluster(
