@@ -5,13 +5,11 @@
 # Guards IO/CPU runtime boundaries across production Rust code:
 #   1. `spawn_blocking` / `try_spawn_blocking` run on the current Tokio runtime's
 #      blocking pool (typically `GlobalIORuntime`) and are restricted to an explicit
-#      allowlist of blocking OS syscalls, FFI/IPC, and meta-runtime bridges.
-#      CPU-intensive work must use `Event::Sync` (`QueryWorkerPool`) inside pipelines,
-#      or `databend_common_base::runtime::{spawn_cpu, run_cpu}` (`GlobalCpuRuntime`)
-#      from non-pipeline async contexts.
+#      allowlist of blocking OS syscalls, FFI/IPC, meta-runtime bridges, and
+#      permit-bounded metadata compaction. CPU-intensive query work must run in
+#      Pipeline `Processor::process` (`Event::Sync` on `QueryWorkerPool`).
 #   2. Tasks spawned onto `GlobalIORuntime` must not directly execute synchronous
-#      Parquet decode/serialize or segment decompression calls without offloading them
-#      via `run_cpu` / `spawn_cpu`.
+#      Parquet decode/serialize or segment decompression calls.
 
 from __future__ import annotations
 
@@ -38,9 +36,9 @@ FORBIDDEN_IO_CPU_CALL_RE = re.compile(
     r"deserialize_chunks_with_part_info|deserialize_parquet_files|read_by_meta|"
     r"block_metas)\s*\(|\bserialize_block\s*\("
 )
-CPU_OFFLOAD_RE = re.compile(r"\b(?:run_cpu|spawn_cpu)\s*\(")
 
-# Strict allowlist for blocking OS syscalls, FFI/IPC, and meta runtime bridges.
+# Strict allowlist for blocking OS syscalls, FFI/IPC, meta runtime bridges,
+# and permit-bounded non-pipeline metadata compaction.
 ALLOWED_SPAWN_BLOCKING: dict[str, int] = {
     "src/common/base/src/base/dma.rs": 1,
     "src/meta/runtime/src/client_bridge.rs": 1,
@@ -51,6 +49,8 @@ ALLOWED_SPAWN_BLOCKING: dict[str, int] = {
     "src/query/service/src/servers/flight/v1/exchange/exchange_manager.rs": 1,
     "src/query/storages/common/cache/src/disk/disk_cache.rs": 1,
     "src/query/storages/common/cache/src/disk/disk_cached_storage.rs": 1,
+    # Metadata-only `OPTIMIZE TABLE COMPACT SEGMENT`, bounded by `decode_permits` (max_threads).
+    "src/query/storages/fuse/src/operations/mutation/mutator/segment_compact_mutator.rs": 2,
 }
 
 # Implementation file defining `spawn_blocking` itself.
@@ -157,23 +157,6 @@ def find_balanced_paren_end(text: str, open_idx: int) -> int:
     return len(text)
 
 
-def mask_cpu_offload_calls(span: str) -> str:
-    """Replace contents of `run_cpu(...)` and `spawn_cpu(...)` calls with spaces."""
-    chars = list(span)
-    pos = 0
-    while True:
-        m = CPU_OFFLOAD_RE.search(span, pos)
-        if not m:
-            break
-        open_idx = m.end() - 1
-        end_idx = find_balanced_paren_end(span, open_idx)
-        for i in range(open_idx, end_idx):
-            if chars[i] != "\n":
-                chars[i] = " "
-        pos = end_idx
-    return "".join(chars)
-
-
 def find_spawn_blocking_calls(source: str) -> list[int]:
     """Return 1-based line numbers of `spawn_blocking` / `try_spawn_blocking` calls."""
     cleaned = strip_comments_and_strings(strip_test_module(source))
@@ -203,7 +186,7 @@ def find_cpu_work_in_io_spawns(source: str) -> list[tuple[int, str]]:
     seen: set[tuple[int, str]] = set()
     for open_idx in sorted(set(spawn_matches)):
         end_idx = find_balanced_paren_end(cleaned, open_idx)
-        body = mask_cpu_offload_calls(cleaned[open_idx:end_idx])
+        body = cleaned[open_idx:end_idx]
         base_line = cleaned.count("\n", 0, open_idx) + 1
         for hit in FORBIDDEN_IO_CPU_CALL_RE.finditer(body):
             lineno = base_line + body.count("\n", 0, hit.start())
@@ -252,9 +235,8 @@ def main(repo_root: Path | None = None) -> int:
             violations.append(
                 f"  {rel}: found {len(sb_hits)} `spawn_blocking` call(s) ({lines_str}), "
                 f"allowed={allowed}. Do not dispatch CPU work via `spawn_blocking` "
-                "(it uses GlobalIORuntime's blocking pool); use `Event::Sync` in pipeline "
-                "processors or `databend_common_base::runtime::{{spawn_cpu, run_cpu}}` "
-                "in non-pipeline async code."
+                "(it uses GlobalIORuntime's blocking pool); separate IO (`Event::Async`) "
+                "and CPU (`Event::Sync` on `QueryWorkerPool`) in pipeline processors."
             )
         elif len(sb_hits) < allowed:
             stale.append(
@@ -265,8 +247,8 @@ def main(repo_root: Path | None = None) -> int:
         for lineno, call in find_cpu_work_in_io_spawns(source):
             violations.append(
                 f"  {rel}:L{lineno}: synchronous CPU call `{call}` directly inside "
-                "`GlobalIORuntime` spawn. Offload CPU work via `Event::Sync` (in pipelines) "
-                "or `databend_common_base::runtime::{spawn_cpu, run_cpu}`."
+                "`GlobalIORuntime` spawn. Keep `GlobalIORuntime` tasks pure IO and run "
+                "CPU decode/sketching/serialization in `Processor::process` (`Event::Sync`)."
             )
 
     for rel in sorted(set(ALLOWED_SPAWN_BLOCKING) - seen_allowlist):

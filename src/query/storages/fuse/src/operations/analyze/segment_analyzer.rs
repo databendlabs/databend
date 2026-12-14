@@ -16,12 +16,9 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnId;
@@ -46,6 +43,7 @@ use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
+use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::decode_column_hll;
 use databend_storages_common_table_meta::meta::encode_column_hll;
@@ -55,6 +53,7 @@ use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
+use crate::BlockReadResult;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
@@ -180,11 +179,45 @@ impl CollectPolicy {
     }
 }
 
+/// Raw segment metadata and persisted statistics fetched asynchronously (pure IO).
+pub struct FetchedSegment {
+    pub location: Location,
+    pub segment: Arc<CompactSegmentInfo>,
+    pub persisted: Option<SegmentStatistics>,
+}
+
+/// CPU-planned block scan work for a segment whose persisted statistics were incomplete
+/// or need rescanning (e.g., Top-N / CMS / KLL).
+pub struct SegmentScanPlan {
+    pub location: Location,
+    pub summary: Statistics,
+    pub block_metas: Vec<Arc<BlockMeta>>,
+    pub persisted: SegmentStatistics,
+    pub scan_blocks: Vec<usize>,
+    pub rescan_top_n: Option<usize>,
+}
+
+/// Raw Parquet column chunks for one block fetched asynchronously (pure IO).
+pub struct RawScannedBlock {
+    pub block_idx: usize,
+    pub block_meta: Arc<BlockMeta>,
+    pub raw: BlockReadResult,
+}
+
+/// Serialized persisted statistics and segment info ready to write asynchronously (pure IO).
+pub struct PreparedStatsWrite {
+    segment_location: String,
+    stats_location: String,
+    stats_bytes: Vec<u8>,
+    segment_info: SegmentInfo,
+}
+
 /// Collects ANALYZE statistics from one segment at a time.
 ///
 /// The collect sources drive it over the snapshot being analyzed, and the sink drives it
 /// over segments appended concurrently before the statistics are committed, so both paths
-/// observe exactly the same reuse-or-scan decisions.
+/// observe exactly the same reuse-or-scan decisions while keeping storage IO in
+/// `Event::Async` (`GlobalIORuntime`) and decoding/sketching in `Event::Sync` (`QueryWorkerPool`).
 pub struct SegmentAnalyzer {
     policy: Arc<CollectPolicy>,
     io_request_semaphore: Arc<Semaphore>,
@@ -237,37 +270,57 @@ impl SegmentAnalyzer {
         self.cluster_key_info.as_ref()
     }
 
-    /// Fold one segment into `acc`, reusing persisted block statistics where possible and
-    /// scanning block data otherwise. Blocks that had to be scanned get their HLL and Top-N
-    /// written back to the segment so later runs can reuse them.
+    /// Async IO step: read compact segment metadata and persisted block statistics (if any).
     #[async_backtrace::framed]
-    pub async fn analyze(&self, location: &Location, acc: &mut AnalyzeAccumulator) -> Result<()> {
-        let segment = self.read_segment(location).await?;
+    pub async fn fetch_segment(&self, location: Location) -> Result<FetchedSegment> {
+        let segment = self.read_segment(&location).await?;
+        let persisted = if location.1 < 2 {
+            None
+        } else {
+            let block_count = segment.summary.block_count as usize;
+            Some(
+                self.read_persisted_block_stats(&segment, block_count)
+                    .await?,
+            )
+        };
+        Ok(FetchedSegment {
+            location,
+            segment,
+            persisted,
+        })
+    }
+
+    /// Sync CPU step (runs on `QueryWorkerPool`): decode `block_metas` if needed, fold
+    /// persisted statistics into `acc`, and return any blocks that must be scanned.
+    pub fn plan_segment(
+        &self,
+        fetched: FetchedSegment,
+        acc: &mut AnalyzeAccumulator,
+    ) -> Result<Option<SegmentScanPlan>> {
+        let FetchedSegment {
+            location,
+            segment,
+            persisted,
+        } = fetched;
         // A summary that lacks a column is completed from the blocks for the snapshot
         // summary only. The segment keeps its summary: a clone shares the segment, and can
         // give the column another default.
-        let blocks = match self.column_defaults.is_complete(&segment.summary) {
-            true => Vec::new(),
-            false => {
-                let seg = segment.clone();
-                run_cpu(move || seg.block_metas()).await?
-            }
+        let mut decoded_blocks = match self.column_defaults.is_complete(&segment.summary) {
+            true => None,
+            false => Some(segment.block_metas()?),
         };
         let summary = self
             .column_defaults
-            .segment_summary(&segment.summary, &blocks);
+            .segment_summary(&segment.summary, decoded_blocks.as_deref().unwrap_or(&[]));
         acc.segment_stats
             .fold(&summary, self.cluster_key_info.as_ref());
-        if location.1 < 2 {
-            // Legacy segments carry no block statistics at all.
+        let Some(mut persisted) = persisted else {
+            // Legacy segments (version < 2) carry no block statistics at all.
             acc.unstats_rows += segment.summary.row_count;
-            return Ok(());
-        }
+            return Ok(None);
+        };
 
         let block_count = segment.summary.block_count as usize;
-        let mut persisted = self
-            .read_persisted_block_stats(&segment, block_count)
-            .await?;
         let SegmentPlan::Fold {
             persisted_hlls,
             top_n,
@@ -275,7 +328,7 @@ impl SegmentAnalyzer {
         } = self.policy.plan(block_count, &persisted)?
         else {
             acc.unstats_rows += segment.summary.row_count;
-            return Ok(());
+            return Ok(None);
         };
 
         merge_column_hll_mut(&mut acc.column_hlls, &persisted_hlls);
@@ -288,31 +341,29 @@ impl SegmentAnalyzer {
         acc.row_count += segment.summary.row_count;
 
         if scan_blocks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let block_metas = {
-            let seg = segment.clone();
-            run_cpu(move || seg.block_metas()).await?
+        let block_metas = match decoded_blocks.take() {
+            Some(blocks) => blocks,
+            None => segment.block_metas()?,
         };
         let rescan_top_n = match top_n {
             TopNSource::Rescan { capacity } => Some(capacity),
             TopNSource::Skip | TopNSource::Persisted => None,
         };
-        let scanned = self
-            .scan_blocks(&scan_blocks, &block_metas, rescan_top_n)
-            .await?;
-        let changed =
-            self.fold_scanned_blocks(acc, &mut persisted, scan_blocks, scanned, rescan_top_n)?;
-        if changed {
-            self.write_persisted_block_stats(
-                location,
-                segment.summary.clone(),
-                block_metas,
-                persisted,
-            )
-            .await?;
+        if rescan_top_n.is_some() {
+            persisted
+                .block_top_ns
+                .resize(persisted.block_hlls.len(), HashMap::new());
         }
-        Ok(())
+        Ok(Some(SegmentScanPlan {
+            location,
+            summary: segment.summary.clone(),
+            block_metas,
+            persisted,
+            scan_blocks,
+            rescan_top_n,
+        }))
     }
 
     async fn read_segment(&self, location: &Location) -> Result<Arc<CompactSegmentInfo>> {
@@ -340,141 +391,136 @@ impl SegmentAnalyzer {
         Ok(stats)
     }
 
-    /// Read the listed blocks and build the requested statistics for each of them.
-    /// `rescan_top_n` is the Top-N capacity when Top-N has to be rebuilt from block data.
-    async fn scan_blocks(
+    /// Async IO step: read raw column chunks for one block, bounded by `io_request_semaphore`.
+    #[async_backtrace::framed]
+    pub async fn fetch_block(
         &self,
-        block_indexes: &[usize],
-        block_metas: &[Arc<BlockMeta>],
-        rescan_top_n: Option<usize>,
-    ) -> Result<Vec<(Option<BlockStats>, HashMap<ColumnId, KllSketch>)>> {
-        let runtime = GlobalIORuntime::instance();
-        let mut handlers = Vec::with_capacity(block_indexes.len());
-        for &idx in block_indexes {
-            let permit = acquire_task_permit(self.io_request_semaphore.clone()).await?;
-            let block_reader = self.block_reader.clone();
-            let settings = self.settings;
-            let storage_format = self.storage_format;
-            let block_meta = block_metas[idx].clone();
-            let policy = self.policy.clone();
-            handlers.push(runtime.spawn(async move {
-                let raw = block_reader
-                    .read_files_by_merge_io(&settings, &block_meta.data_files(), &None)
-                    .await?;
-                drop(permit);
-                run_cpu(move || {
-                    let block = block_reader.deserialize_files(
-                        block_meta.row_count as usize,
-                        &block_meta.data_files(),
-                        raw.columns_chunks()?,
-                        &storage_format,
-                    )?;
-                    let top_n =
-                        rescan_top_n.map(|capacity| (&policy.frequency_columns_map, capacity));
-                    let count_min_sketch = policy
-                        .count_min_sketch_error_rate
-                        .map(|rate| (&policy.frequency_columns_map, rate));
-                    let mut builder =
-                        BlockStatsBuilder::new(&policy.ndv_columns_map, top_n, count_min_sketch)?;
-                    builder.add_block(&block)?;
-                    let stats = builder.finalize_with_top_n()?;
-                    let kll_histograms = build_kll_histograms(
-                        &block,
-                        &policy.kll_columns_map,
-                        policy.kll_relative_error,
-                    )?;
-                    Ok((stats, kll_histograms))
-                })
-                .await
-            }));
-        }
-
-        let joint = futures::future::try_join_all(handlers).await.map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "[ANALYZE-TABLE] Failed to build NDV statistics: {}",
-                e
-            ))
-        })?;
-        joint.into_iter().collect()
+        block_idx: usize,
+        block_meta: Arc<BlockMeta>,
+    ) -> Result<RawScannedBlock> {
+        let _permit = acquire_task_permit(self.io_request_semaphore.clone()).await?;
+        let raw = self
+            .block_reader
+            .read_files_by_merge_io(&self.settings, &block_meta.data_files(), &None)
+            .await?;
+        Ok(RawScannedBlock {
+            block_idx,
+            block_meta,
+            raw,
+        })
     }
 
-    /// Merge scanned block statistics into `acc` and refresh the persisted copies.
-    /// Returns whether any persisted block statistic changed.
-    fn fold_scanned_blocks(
+    /// Sync CPU step (runs on `QueryWorkerPool`): deserialize one block, build requested
+    /// HLL/Top-N/CMS/KLL statistics, fold into `acc`, and return persisted entries to store
+    /// back into the segment's [`SegmentStatistics`].
+    pub fn sketch_and_fold_block(
         &self,
-        acc: &mut AnalyzeAccumulator,
-        persisted: &mut SegmentStatistics,
-        scan_blocks: Vec<usize>,
-        scanned: Vec<(Option<BlockStats>, HashMap<ColumnId, KllSketch>)>,
+        raw_block: RawScannedBlock,
         rescan_top_n: Option<usize>,
-    ) -> Result<bool> {
-        let block_top_n_template = rescan_top_n
-            .map(|capacity| empty_block_top_n(&self.policy.frequency_columns_map, capacity));
-        if block_top_n_template.is_some() {
-            persisted
-                .block_top_ns
-                .resize(persisted.block_hlls.len(), HashMap::new());
-        }
+        acc: &mut AnalyzeAccumulator,
+    ) -> Result<(usize, Option<Vec<u8>>, Option<BlockTopN>)> {
+        let RawScannedBlock {
+            block_idx,
+            block_meta,
+            raw,
+        } = raw_block;
+        let block = self.block_reader.deserialize_files(
+            block_meta.row_count as usize,
+            &block_meta.data_files(),
+            raw.columns_chunks()?,
+            &self.storage_format,
+        )?;
+        let top_n = rescan_top_n.map(|capacity| (&self.policy.frequency_columns_map, capacity));
+        let count_min_sketch = self
+            .policy
+            .count_min_sketch_error_rate
+            .map(|rate| (&self.policy.frequency_columns_map, rate));
+        let mut builder =
+            BlockStatsBuilder::new(&self.policy.ndv_columns_map, top_n, count_min_sketch)?;
+        builder.add_block(&block)?;
+        let stats = builder.finalize_with_top_n()?;
+        let kll_histograms = build_kll_histograms(
+            &block,
+            &self.policy.kll_columns_map,
+            self.policy.kll_relative_error,
+        )?;
 
-        let mut changed = false;
-        for ((stats, kll_histograms), idx) in scanned.into_iter().zip(scan_blocks) {
-            let (hll, top_n, count_min_sketch, dropped_top_n) = split_block_stats(stats);
-            for column_id in dropped_top_n {
-                acc.dropped_top_n_columns.insert(column_id);
-                acc.top_n.remove(&column_id);
-            }
-            if let Some(hll) = hll {
+        let (hll, top_n, count_min_sketch, dropped_top_n) = split_block_stats(stats);
+        for column_id in dropped_top_n {
+            acc.dropped_top_n_columns.insert(column_id);
+            acc.top_n.remove(&column_id);
+        }
+        let persisted_hll = match hll {
+            Some(hll) => {
                 merge_column_hll_mut(&mut acc.column_hlls, &hll);
-                persisted.block_hlls[idx] = encode_column_hll(&hll)?;
-                changed = true;
+                Some(encode_column_hll(&hll)?)
             }
-            if let Some(template) = &block_top_n_template {
-                let mut complete_top_n = template.clone();
+            None => None,
+        };
+        let persisted_top_n = match rescan_top_n {
+            Some(capacity) => {
+                let mut complete_top_n =
+                    empty_block_top_n(&self.policy.frequency_columns_map, capacity);
                 merge_column_top_n_mut(&mut complete_top_n, top_n)?;
                 let mut projected =
                     project_block_top_n(&complete_top_n, &self.policy.frequency_columns_map);
                 projected.retain(|column_id, _| !acc.dropped_top_n_columns.contains(column_id));
                 merge_column_top_n_mut(&mut acc.top_n, projected)?;
-                persisted.block_top_ns[idx] = complete_top_n;
-                changed = true;
+                Some(complete_top_n)
             }
-            merge_column_count_min_sketch_mut(&mut acc.count_min_sketch, count_min_sketch);
-            for (column_id, sketch) in kll_histograms {
-                match acc.kll_histograms.get_mut(&column_id) {
-                    Some(existing) => existing.merge(sketch)?,
-                    None => {
-                        acc.kll_histograms.insert(column_id, sketch);
-                    }
+            None => None,
+        };
+        merge_column_count_min_sketch_mut(&mut acc.count_min_sketch, count_min_sketch);
+        for (column_id, sketch) in kll_histograms {
+            match acc.kll_histograms.get_mut(&column_id) {
+                Some(existing) => existing.merge(sketch)?,
+                None => {
+                    acc.kll_histograms.insert(column_id, sketch);
                 }
             }
         }
-        Ok(changed)
+        Ok((block_idx, persisted_hll, persisted_top_n))
     }
 
-    async fn write_persisted_block_stats(
+    /// Sync CPU step: serialize updated persisted statistics and construct the new segment info.
+    pub fn prepare_persisted_block_stats_write(
         &self,
         location: &Location,
-        mut summary: databend_storages_common_table_meta::meta::Statistics,
+        mut summary: Statistics,
         block_metas: Vec<Arc<BlockMeta>>,
         persisted: SegmentStatistics,
-    ) -> Result<()> {
-        let segment_loc = location.0.as_str();
-        let data = persisted.to_bytes()?;
-        let size = data.len() as u64;
+    ) -> Result<PreparedStatsWrite> {
+        let segment_location = location.0.clone();
+        let stats_bytes = persisted.to_bytes()?;
+        let size = stats_bytes.len() as u64;
         let stats_location =
             TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(
-                segment_loc,
+                segment_location.as_str(),
             );
-        self.dal.write(&stats_location, data).await?;
-        self.segment_cache.evict_stats(&stats_location);
-
         summary.additional_stats_meta = Some(AdditionalStatsMeta {
             size,
-            location: (stats_location, SegmentStatistics::VERSION),
+            location: (stats_location.clone(), SegmentStatistics::VERSION),
             ..Default::default()
         });
-        SegmentInfo::new(block_metas, summary)
-            .write_meta_through_cache(&self.dal, segment_loc)
+        let segment_info = SegmentInfo::new(block_metas, summary);
+        Ok(PreparedStatsWrite {
+            segment_location,
+            stats_location,
+            stats_bytes,
+            segment_info,
+        })
+    }
+
+    /// Async IO step: write serialized persisted statistics and segment info to storage.
+    #[async_backtrace::framed]
+    pub async fn write_persisted_block_stats(&self, prepared: PreparedStatsWrite) -> Result<()> {
+        self.dal
+            .write(&prepared.stats_location, prepared.stats_bytes)
+            .await?;
+        self.segment_cache.evict_stats(&prepared.stats_location);
+        prepared
+            .segment_info
+            .write_meta_through_cache(&self.dal, &prepared.segment_location)
             .await
     }
 }

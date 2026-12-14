@@ -14,10 +14,13 @@
 
 //! Streaming lineage-gather pipeline source with strict IO/CPU runtime separation.
 //!
-//! Pure async S3 reads run on `GlobalIORuntime` inside a lightweight IO driver task,
-//! while all CPU work (cluster-key decoding, lineage planning, Parquet page cutting,
-//! page decoding, and output block gathering) runs on `QueryWorkerPool` (`PipeWkr-*`)
-//! via `LineageWorker` processors returning `Event::Sync`.
+//! Following the `LineagePartitioner + LineageWorker` pipeline pattern:
+//! - `LineageIoProcessor` (an `Event::Async`-only source processor in the pipe) owns all
+//!   async S3 reads on `GlobalIORuntime`, never pushes data blocks, and automatically
+//!   aborts in-flight reads when dropped by the pipeline executor.
+//! - `N` `LineageWorker` processors run all CPU work (cluster-key decoding, lineage
+//!   planning, Parquet page cutting, page decoding, and output block gathering) on
+//!   `QueryWorkerPool` (`PipeWkr-*`) via `Event::Sync`.
 
 use std::any::Any;
 use std::cmp::Reverse;
@@ -32,7 +35,6 @@ use std::time::Instant;
 
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
-use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::spawn;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::PartInfoPtr;
@@ -193,7 +195,16 @@ pub fn build_recluster_lineage_pipeline(
         ctx.get_scan_progress(),
         io_limit,
     );
-    let mut items = Vec::with_capacity(workers);
+    let mut items = Vec::with_capacity(workers + 1);
+    let io_out = OutputPort::create();
+    items.push(PipeItem::create(
+        ProcessorPtr::create(Box::new(LineageIoProcessor::new(
+            hub.clone(),
+            io_out.clone(),
+        ))),
+        vec![],
+        vec![io_out],
+    ));
     for _ in 0..workers {
         let out = OutputPort::create();
         let worker = LineageWorker::new(hub.clone(), out.clone());
@@ -203,7 +214,7 @@ pub fn build_recluster_lineage_pipeline(
             vec![out],
         ));
     }
-    pipeline.add_pipe(Pipe::create(0, workers, items));
+    pipeline.add_pipe(Pipe::create(0, workers + 1, items));
     pipeline.try_resize(serializers)
 }
 
@@ -418,7 +429,6 @@ enum HubPhase {
 }
 
 struct HubInner {
-    started: bool,
     cancelled: bool,
     error: Option<ErrorCode>,
     phase: HubPhase,
@@ -478,8 +488,8 @@ enum PopResult {
     Finished,
 }
 
-/// Shared coordinator between the pure-IO driver task (`GlobalIORuntime`) and the
-/// parallel `LineageWorker` CPU processors (`QueryWorkerPool` `PipeWkr-*`).
+/// Shared coordinator between the pure-IO `LineageIoProcessor` (`GlobalIORuntime`) and
+/// the parallel `LineageWorker` CPU processors (`QueryWorkerPool` `PipeWkr-*`).
 struct LineageHub {
     input: Arc<TaskInput>,
     reader: Arc<BlockReader>,
@@ -494,17 +504,8 @@ struct LineageHub {
     budget: usize,
     started_at: Instant,
     inner: Mutex<HubInner>,
-    io_driver: Mutex<Option<JoinHandle<()>>>,
     io_wake: Notify,
     cpu_wake: Notify,
-}
-
-impl Drop for LineageHub {
-    fn drop(&mut self) {
-        if let Some(handle) = self.io_driver.lock().take() {
-            handle.abort();
-        }
-    }
 }
 
 impl LineageHub {
@@ -546,45 +547,13 @@ impl LineageHub {
             budget: (io_limit * MAX_WINDOW).max(256 << 20),
             started_at: Instant::now(),
             inner: Mutex::new(HubInner {
-                started: num_runs == 0,
                 cancelled: false,
                 error: None,
                 phase,
             }),
-            io_driver: Mutex::new(None),
             io_wake: Notify::new(),
             cpu_wake: Notify::new(),
         })
-    }
-
-    fn ensure_started(self: &Arc<Self>) {
-        let should_start = {
-            let mut g = self.inner.lock();
-            if g.started || g.cancelled || g.error.is_some() {
-                false
-            } else {
-                g.started = true;
-                true
-            }
-        };
-        if !should_start {
-            return;
-        }
-        if let Some(merge) = &self.index_merge {
-            merge.state.start();
-        }
-        let hub = self.clone();
-        let handle = GlobalIORuntime::instance().spawn(async move {
-            hub.run_io_driver().await;
-        });
-        let mut slot = self.io_driver.lock();
-        // If cancelled concurrently before installing the handle, abort immediately.
-        let inner = self.inner.lock();
-        if inner.cancelled || inner.error.is_some() || matches!(inner.phase, HubPhase::Finished) {
-            handle.abort();
-        } else {
-            *slot = Some(handle);
-        }
     }
 
     fn fail(&self, err: ErrorCode) {
@@ -594,9 +563,6 @@ impl LineageHub {
                 g.error = Some(err);
             }
         }
-        if let Some(handle) = self.io_driver.lock().take() {
-            handle.abort();
-        }
         self.io_wake.notify_waiters();
         self.cpu_wake.notify_waiters();
     }
@@ -605,9 +571,6 @@ impl LineageHub {
         {
             let mut g = self.inner.lock();
             g.cancelled = true;
-        }
-        if let Some(handle) = self.io_driver.lock().take() {
-            handle.abort();
         }
         self.io_wake.notify_waiters();
         self.cpu_wake.notify_waiters();
@@ -628,18 +591,6 @@ impl LineageHub {
         ))
     }
 
-    /// Pure async S3 I/O pump running on `GlobalIORuntime`.
-    /// Performs zero Parquet decode, page cutting, planning, or gathering.
-    async fn run_io_driver(self: Arc<Self>) {
-        if let Err(err) = self.run_phase1_key_reads().await {
-            self.fail(err);
-            return;
-        }
-        if let Err(err) = self.run_phase2_data_reads().await {
-            self.fail(err);
-        }
-    }
-
     async fn run_phase1_key_reads(&self) -> Result<()> {
         let num_runs = self.input.runs.len();
         let mut in_flight: AbortSet<Result<(usize, PartInfoPtr, BlockReadResult)>> =
@@ -647,6 +598,10 @@ impl LineageHub {
         let mut next_run = 0usize;
 
         loop {
+            let notified = self.io_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             if self.is_stopped() {
                 return Ok(());
             }
@@ -673,6 +628,7 @@ impl LineageHub {
 
             let item = tokio::select! {
                 res = in_flight.0.next() => res,
+                _ = &mut notified => None,
                 _ = tokio::time::sleep(WAIT_SLICE) => None,
             };
             if let Some(res) = item {
@@ -777,7 +733,6 @@ impl LineageHub {
 
     /// Pop the next ready synchronous CPU task for a `LineageWorker`, or signal wait/finish.
     fn try_pop_work(self: &Arc<Self>) -> Result<PopResult> {
-        self.ensure_started();
         self.abort.try_check_aborting()?;
 
         let mut wake_io = false;
@@ -1349,6 +1304,106 @@ impl LineageHub {
             self.cpu_wake.notify_waiters();
         }
         Ok(Some(block))
+    }
+}
+
+enum IoPhase {
+    Keys,
+    Data,
+    Done,
+}
+
+/// Pure async S3 I/O source processor in the lineage pipe: owns all in-flight object-storage
+/// reads, never pushes data blocks, and aborts all reads automatically when dropped by the
+/// pipeline executor.
+struct LineageIoProcessor {
+    hub: Arc<LineageHub>,
+    output: Arc<OutputPort>,
+    started: bool,
+    phase: IoPhase,
+}
+
+impl LineageIoProcessor {
+    fn new(hub: Arc<LineageHub>, output: Arc<OutputPort>) -> Self {
+        Self {
+            hub,
+            output,
+            started: false,
+            phase: IoPhase::Keys,
+        }
+    }
+}
+
+impl Drop for LineageIoProcessor {
+    fn drop(&mut self) {
+        if !matches!(self.phase, IoPhase::Done) {
+            self.hub.cancel();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Processor for LineageIoProcessor {
+    fn name(&self) -> String {
+        "ReclusterLineageIo".to_string()
+    }
+
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn event(&mut self) -> Result<Event> {
+        if self.output.is_finished() {
+            self.hub.cancel();
+            self.phase = IoPhase::Done;
+            return Ok(Event::Finished);
+        }
+        if matches!(self.phase, IoPhase::Done) || self.hub.is_stopped() {
+            self.phase = IoPhase::Done;
+            self.output.finish();
+            return Ok(Event::Finished);
+        }
+        // Start once the pipeline pulls this task so queued node tasks do not prefetch early.
+        if !self.started {
+            if !self.output.can_push() {
+                return Ok(Event::NeedConsume);
+            }
+            self.started = true;
+            if let Some(merge) = &self.hub.index_merge {
+                merge.state.start();
+            }
+        }
+        Ok(Event::Async)
+    }
+
+    #[async_backtrace::framed]
+    async fn async_process(&mut self) -> Result<()> {
+        let res = match self.phase {
+            IoPhase::Keys => {
+                let r = self.hub.run_phase1_key_reads().await;
+                if r.is_ok() {
+                    self.phase = if self.hub.is_stopped() {
+                        IoPhase::Done
+                    } else {
+                        IoPhase::Data
+                    };
+                }
+                r
+            }
+            IoPhase::Data => {
+                let r = self.hub.run_phase2_data_reads().await;
+                if r.is_ok() {
+                    self.phase = IoPhase::Done;
+                }
+                r
+            }
+            IoPhase::Done => Ok(()),
+        };
+        if let Err(err) = &res {
+            self.hub.fail(err.clone());
+            self.phase = IoPhase::Done;
+        }
+        res
     }
 }
 

@@ -304,7 +304,7 @@ impl<'a> SegmentCompactor<'a> {
         for locations in segments.rchunks(chunk_size) {
             let chunk_start = chunk_end - locations.len();
             chunk_end = chunk_start;
-            let mut chunk = SegmentsIO::read_segments_with_semaphore::<Arc<CompactSegmentInfo>>(
+            let mut chunk = SegmentsIO::read_segments_with_semaphore(
                 self.operator.clone(),
                 self.schema.clone(),
                 locations,
@@ -529,7 +529,7 @@ impl MergeTasks {
             let permit = decode_permits.clone().acquire_owned().await.map_err(|e| {
                 ErrorCode::Internal(format!("compact segment decode permits closed: {e}"))
             })?;
-            tasks.push(databend_common_base::runtime::spawn_cpu(move || {
+            tasks.push(databend_common_base::runtime::spawn_blocking(move || {
                 // Keep the permit until decoding finishes, even if the caller
                 // stops waiting for this task.
                 let _permit = permit;
@@ -832,9 +832,9 @@ where
         .acquire_owned()
         .await
         .map_err(|e| ErrorCode::Internal(format!("compact segment CPU permits closed: {e}")))?;
-    databend_common_base::runtime::run_cpu(move || {
+    databend_common_base::runtime::spawn_blocking(move || {
         let _permit = permit;
         work()
     })
-    .await
+    .await?
 }

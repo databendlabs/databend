@@ -15,6 +15,7 @@
 databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -27,7 +28,6 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
@@ -73,6 +73,7 @@ use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_sql::StreamContext;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_storages_fuse::BlockReadResult;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
@@ -811,6 +812,15 @@ struct TightPrefetchCtx {
     tight_blocks: NodeTightBlocks,
 }
 
+struct TightDecodeWork {
+    pctx: Arc<TightPrefetchCtx>,
+    part_ptr: PartInfoPtr,
+    data: BlockReadResult,
+    lo: usize,
+    hi: usize,
+    reservation: TightGuard,
+}
+
 struct NodeReclusterState {
     cluster_stats_gen: ClusterStatsGenerator,
     sort_schema: DataSchemaRef,
@@ -840,6 +850,9 @@ struct NodeReclusterState {
     tight_live_bytes: Arc<AtomicUsize>,
     tight_notify: Arc<Notify>,
     unpack_notify: Notify,
+    tight_decode_queue: Mutex<VecDeque<TightDecodeWork>>,
+    tight_decode_queued: AtomicUsize,
+    tight_decode_permits: Arc<Semaphore>,
     bucket_blockers: Vec<AtomicUsize>,
     tight_blockers: Vec<AtomicUsize>,
     buckets_dispatched: AtomicUsize,
@@ -959,6 +972,9 @@ impl NodeReclusterState {
             tight_live_bytes: Arc::new(AtomicUsize::new(0)),
             tight_notify: Arc::new(Notify::new()),
             unpack_notify: Notify::new(),
+            tight_decode_queue: Mutex::new(VecDeque::new()),
+            tight_decode_queued: AtomicUsize::new(0),
+            tight_decode_permits: Arc::new(Semaphore::new(conc)),
             bucket_blockers,
             tight_blockers,
             buckets_dispatched: AtomicUsize::new(0),
@@ -982,6 +998,8 @@ impl NodeReclusterState {
         if let Some(h) = self.prefetch_handle.lock().unwrap().take() {
             h.abort();
         }
+        self.tight_decode_queue.lock().unwrap().clear();
+        self.tight_decode_queued.store(0, Ordering::Release);
         for ch in &self.channels {
             ch.lock().unwrap().clear();
         }
@@ -1194,7 +1212,6 @@ impl NodeReclusterState {
         } else {
             tight_base
         };
-        let decode_permits = Arc::new(Semaphore::new((self.num_workers / 2).clamp(2, 8)));
         let mut in_flight = AbortTasks(FuturesUnordered::new());
         let mut next = 0usize;
 
@@ -1208,7 +1225,9 @@ impl NodeReclusterState {
             if let Err(err) = pctx.abort_checker.try_check_aborting() {
                 return self.fail_prefetch(err);
             }
-            while next < total && in_flight.0.len() < io_conc {
+            while next < total
+                && in_flight.0.len() + self.tight_decode_queued.load(Ordering::Acquire) < io_conc
+            {
                 let (lo_u16, hi_u16, est_u64) = pctx.tight_blocks.spans[next];
                 let (lo, hi) = (
                     (lo_u16 as usize).min(self.buckets_per_node - 1),
@@ -1224,7 +1243,8 @@ impl NodeReclusterState {
                     && self.tight_blockers[first_unready].load(Ordering::Acquire) > 0
                     && lo <= first_unready
                     && self.ready_rx.is_empty()
-                    && in_flight.0.is_empty();
+                    && in_flight.0.is_empty()
+                    && self.tight_decode_queued.load(Ordering::Acquire) == 0;
                 if (self
                     .tight_live_bytes
                     .load(Ordering::Relaxed)
@@ -1243,11 +1263,11 @@ impl NodeReclusterState {
                     self.tight_notify.clone(),
                     est,
                 );
-                let (shared, pc, dp) = (self.clone(), pctx.clone(), decode_permits.clone());
+                let (shared, pc) = (self.clone(), pctx.clone());
                 in_flight
                     .0
                     .push(GlobalIORuntime::instance().spawn(async move {
-                        shared.read_tight_block(pc, dp, part_ptr, lo, hi, res).await
+                        shared.read_tight_block(pc, part_ptr, lo, hi, res).await
                     }));
             }
             if in_flight.0.is_empty() && next >= total {
@@ -1267,7 +1287,6 @@ impl NodeReclusterState {
     async fn read_tight_block(
         self: Arc<Self>,
         pctx: Arc<TightPrefetchCtx>,
-        decode_permits: Arc<Semaphore>,
         part_ptr: PartInfoPtr,
         lo: usize,
         hi: usize,
@@ -1278,30 +1297,67 @@ impl NodeReclusterState {
             .block_reader
             .read_files_by_merge_io(&pctx.read_settings, &part.data_files(), &None)
             .await?;
-        let _permit = decode_permits
-            .acquire_owned()
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("decode semaphore closed: {e}")))?;
-        let shared = self.clone();
-        run_cpu(move || -> Result<()> {
-            let part = FuseBlockPartInfo::from_part(&part_ptr)?;
-            let mut block = pctx.block_reader.deserialize_files(
-                part.nums_rows,
-                &part.data_files(),
-                data.columns_chunks()?,
-                &pctx.storage_format,
-            )?;
-            if block.is_empty() {
-                reservation.commit(0);
-                return Ok(());
-            }
+        if self.ready_tx.is_closed() || self.live_workers.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        self.push_tight_decode_work(TightDecodeWork {
+            pctx,
+            part_ptr,
+            data,
+            lo,
+            hi,
+            reservation,
+        });
+        Ok(())
+    }
+
+    fn push_tight_decode_work(&self, work: TightDecodeWork) {
+        self.tight_decode_queue.lock().unwrap().push_back(work);
+        self.tight_decode_queued.fetch_add(1, Ordering::Release);
+        self.unpack_notify.notify_waiters();
+    }
+
+    fn has_tight_decode_work(&self) -> bool {
+        self.tight_decode_queued.load(Ordering::Acquire) > 0
+    }
+
+    fn poll_tight_decode_work(&self) -> Option<TightDecodeWork> {
+        let work = self.tight_decode_queue.lock().unwrap().pop_front()?;
+        self.tight_decode_queued.fetch_sub(1, Ordering::AcqRel);
+        self.tight_notify.notify_waiters();
+        Some(work)
+    }
+
+    fn process_tight_decode_work(
+        &self,
+        work: TightDecodeWork,
+        converter: &VariableRowConverter,
+    ) -> Result<()> {
+        let TightDecodeWork {
+            pctx,
+            part_ptr,
+            data,
+            lo,
+            hi,
+            reservation,
+        } = work;
+        let part = FuseBlockPartInfo::from_part(&part_ptr)?;
+        let mut block = pctx.block_reader.deserialize_files(
+            part.nums_rows,
+            &part.data_files(),
+            data.columns_chunks()?,
+            &pctx.storage_format,
+        )?;
+        if block.is_empty() {
+            reservation.commit(0);
+        } else {
             pctx.scan_progress.incr(&ProgressValues {
                 rows: block.num_rows(),
                 bytes: block.memory_size(),
             });
-            for op in &shared.cluster_stats_gen.eval_operators {
+            for op in &self.cluster_stats_gen.eval_operators {
                 block = op
-                    .execute(&shared.cluster_stats_gen.func_ctx, block)
+                    .execute(&self.cluster_stats_gen.func_ctx, block)
                     .map_err(|e| {
                         if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT {
                             ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: {e}"))
@@ -1310,34 +1366,32 @@ impl NodeReclusterState {
                         }
                     })?;
             }
-            let converter = VariableRowConverter::new(shared.key_desc.clone())?;
             let mut actual = 0usize;
             for (local_b, sub) in route_and_scatter_rows(
                 block,
                 lo,
                 hi,
-                shared.node_bucket_start,
-                &shared.split_keys,
-                &converter,
-                &shared.salt,
+                self.node_bucket_start,
+                &self.split_keys,
+                converter,
+                &self.salt,
             )? {
                 let (sz, nr) = (sub.memory_size(), sub.num_rows());
                 actual = actual.saturating_add(sz);
-                let mut b = shared.buckets[local_b].lock().unwrap();
+                let mut b = self.buckets[local_b].lock().unwrap();
                 b.tight_bytes = b.tight_bytes.saturating_add(sz);
                 b.rows = b.rows.saturating_add(nr);
                 check_bucket_cap(
                     local_b,
                     bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
-                    shared.max_bucket_bytes,
+                    self.max_bucket_bytes,
                 )?;
                 b.blocks.push(sub);
             }
             reservation.commit(actual);
-            shared.check_node_headroom(0)?;
-            check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)
-        })
-        .await?;
+            self.check_node_headroom(0)?;
+            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
+        }
         for b in lo..=hi {
             self.tight_blockers[b].fetch_sub(1, Ordering::AcqRel);
             self.release_bucket_blocker(b);
@@ -1583,6 +1637,7 @@ enum WorkerState {
     PhaseAFlush(Vec<DataBlock>),
     PhaseAFlushAll,
     PhaseBWait,
+    PhaseBTightDecode(TightDecodeWork, OwnedSemaphorePermit),
     PhaseBUnpack(usize, FlightData, OwnedSemaphorePermit),
     PhaseBSort(BucketInputs, OwnedSemaphorePermit),
     PhaseBGather(ActiveSortedBucket),
@@ -1741,6 +1796,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
             WorkerState::PhaseALocalRoute(..)
             | WorkerState::PhaseAFlush(..)
             | WorkerState::PhaseAFlushAll
+            | WorkerState::PhaseBTightDecode(..)
             | WorkerState::PhaseBUnpack(..)
             | WorkerState::PhaseBSort(..) => Ok(Event::Sync),
             WorkerState::PhaseBWait => Ok(Event::Async),
@@ -1816,6 +1872,13 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         self.flush_local_buf(slot)?;
                     }
                     self.shared.on_phase_a_worker_done();
+                }
+                WorkerState::PhaseBTightDecode(work, permit) => {
+                    let r = self.shared.process_tight_decode_work(work, &self.converter);
+                    drop(permit);
+                    self.shared.unpack_notify.notify_waiters();
+                    self.shared.tight_notify.notify_waiters();
+                    r?;
                 }
                 WorkerState::PhaseBUnpack(ch, fd, permit) => {
                     let r = self.shared.process_unpack_work(ch, fd, &self.converter);
@@ -1913,6 +1976,15 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     }
                 }
             }
+            if self.shared.has_tight_decode_work()
+                && let Ok(permit) = self.shared.tight_decode_permits.clone().try_acquire_owned()
+            {
+                if let Some(work) = self.shared.poll_tight_decode_work() {
+                    self.state = WorkerState::PhaseBTightDecode(work, permit);
+                    return Ok(());
+                }
+                drop(permit);
+            }
             if self.shared.has_unpack_work()
                 && let Ok(permit) = self.shared.unpack_permits.clone().try_acquire_owned()
             {
@@ -1929,7 +2001,10 @@ impl Processor for ReclusterStreamingBucketProcessor {
             let fut = self.shared.unpack_notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            if (self.shared.has_unpack_work() && self.shared.unpack_permits.available_permits() > 0)
+            if (self.shared.has_tight_decode_work()
+                && self.shared.tight_decode_permits.available_permits() > 0)
+                || (self.shared.has_unpack_work()
+                    && self.shared.unpack_permits.available_permits() > 0)
                 || (!self.shared.ready_rx.is_empty()
                     && self.shared.sort_permits.available_permits() > 0)
                 || (self.shared.ready_rx.is_closed() && self.shared.ready_rx.is_empty())

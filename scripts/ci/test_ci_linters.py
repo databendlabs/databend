@@ -232,18 +232,16 @@ async fn bad_bound() {
         self.assertTrue(any("block_metas" in call for _, call in hits))
         self.assertTrue(any("read_by_meta" in call for _, call in hits))
 
-    def test_allows_offloaded_run_cpu_inside_io_spawn(self):
+    def test_allows_pure_io_inside_io_spawn_and_cpu_outside(self):
         src = """
 async fn good() {
     let runtime = GlobalIORuntime::instance();
-    runtime.spawn(async move {
-        let raw = reader.read_files_by_merge_io(&settings, &files, &None).await?;
-        let block = run_cpu(move || {
-            let _ = segment.block_metas()?;
-            reader.deserialize_files(1, &files, raw.columns_chunks()?, &fmt)
-        }).await?;
-        Ok(block)
-    }).await;
+    let raw = runtime.spawn(async move {
+        reader.read_files_by_merge_io(&settings, &files, &None).await
+    }).await??;
+    let _ = segment.block_metas()?;
+    let _block = reader.deserialize_files(1, &files, raw.columns_chunks()?, &fmt)?;
+    Ok(())
 }
 """
         self.assertEqual(RUNTIME_USAGE.find_cpu_work_in_io_spawns(src), [])

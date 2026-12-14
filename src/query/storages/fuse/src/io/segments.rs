@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::TypeId;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::execute_futures_in_parallel;
-use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -118,21 +116,21 @@ impl SegmentsIO {
         .await
     }
 
-    /// Read a batch on the global IO runtime using a caller's shared IO budget.
+    /// Read a batch of compact segments on the global IO runtime using a caller's shared IO budget.
     /// Results follow input order. Submitted reads may finish after cancellation;
     /// acquiring before spawn bounds tasks waiting for IO permits.
+    ///
+    /// Returns [`CompactSegmentInfo`] without decompressing `block_metas` so CPU-bound
+    /// metadata decoding never runs on [`GlobalIORuntime`].
     #[async_backtrace::framed]
     #[fastrace::trace]
-    pub async fn read_segments_with_semaphore<T>(
+    pub async fn read_segments_with_semaphore(
         dal: Operator,
         table_schema: TableSchemaRef,
         segment_locations: &[Location],
         policy: CachePolicy,
         semaphore: Arc<Semaphore>,
-    ) -> Result<Vec<Result<T>>>
-    where
-        T: TryFrom<Arc<CompactSegmentInfo>> + Send + 'static,
-    {
+    ) -> Result<Vec<Result<Arc<CompactSegmentInfo>>>> {
         let runtime = GlobalIORuntime::instance();
         let mut tasks = Vec::with_capacity(segment_locations.len());
         for location in segment_locations {
@@ -144,20 +142,8 @@ impl SegmentsIO {
             let schema = table_schema.clone();
             let location = location.clone();
             tasks.push(runtime.spawn(async move {
-                let segment = Self::read_compact_segment(dal, location, schema, policy).await?;
-                drop(permit);
-                if TypeId::of::<T>() == TypeId::of::<Arc<CompactSegmentInfo>>() {
-                    segment
-                        .try_into()
-                        .map_err(|_| ErrorCode::Internal("Failed to convert compact segment info"))
-                } else {
-                    run_cpu(move || {
-                        segment.try_into().map_err(|_| {
-                            ErrorCode::Internal("Failed to convert compact segment info")
-                        })
-                    })
-                    .await
-                }
+                let _permit = permit;
+                Self::read_compact_segment(dal, location, schema, policy).await
             }));
         }
         futures::future::try_join_all(tasks)

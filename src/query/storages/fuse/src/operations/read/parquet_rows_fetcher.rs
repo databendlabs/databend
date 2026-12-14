@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::future::Future;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use databend_common_base::runtime::run_cpu;
 use databend_common_base::runtime::spawn;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::block_idx_in_segment;
@@ -35,6 +34,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
 use databend_storages_common_cache::Reader;
+#[cfg(test)]
 use databend_storages_common_cache::SingleFlight;
 use databend_storages_common_cache::size::hash_map as map_heap_bytes;
 use databend_storages_common_cache::size::option as option_heap_bytes;
@@ -47,10 +47,11 @@ use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use futures_util::FutureExt;
 use futures_util::TryStreamExt;
 use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt;
-use itertools::Itertools;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -74,6 +75,10 @@ impl<T> AbortOnDropTasks<T> {
         Self {
             inner: FuturesUnordered::new(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 
     fn len(&self) -> usize {
@@ -152,8 +157,6 @@ pub(super) struct ParquetRowsFetcher {
     in_flight_semaphore: Arc<Semaphore>,
     // Query-wide cap on concurrent S3 reads; permits are dropped before CPU decode.
     io_semaphore: Arc<Semaphore>,
-    // Cross-lane cap on concurrent in-RAM Parquet block decodes (`max_threads`).
-    decode_semaphore: Arc<Semaphore>,
 
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
@@ -162,47 +165,77 @@ pub(super) struct ParquetRowsFetcher {
     fetched_segments: Arc<RowFetchSegmentCache>,
 }
 
+enum RawSegmentMetaEntry {
+    Projected(ProjectedSegment),
+    Decoded {
+        blocks: Arc<Vec<Arc<BlockMeta>>>,
+    },
+    Compact {
+        location: Location,
+        compact: Arc<CompactSegmentInfo>,
+    },
+}
+
+pub struct RawParquetMetaBatch {
+    entries: Vec<(u64, Vec<u64>, RawSegmentMetaEntry)>,
+}
+
+struct RawBlockTaskResult {
+    final_index: u32,
+    metadata: Arc<RowsFetchMetadataImpl>,
+    take_indices: Vec<u32>,
+    chunk: BlockReadResult,
+    _in_flight_permit: OwnedSemaphorePermit,
+}
+
+pub struct ParquetFetchState {
+    pending: VecDeque<(u32, Arc<RowsFetchMetadataImpl>, Vec<u32>)>,
+    in_flight: AbortOnDropTasks<Result<RawBlockTaskResult>>,
+    ready: Vec<RawBlockTaskResult>,
+    final_blocks: Vec<Option<DataBlock>>,
+    final_indices: Vec<(u32, u32)>,
+}
+
 #[async_trait::async_trait]
 impl RowsFetcher for ParquetRowsFetcher {
     type Metadata = Arc<RowsFetchMetadataImpl>;
+    type RawMetaBatch = RawParquetMetaBatch;
+    type FetchState = ParquetFetchState;
 
     #[async_backtrace::framed]
     async fn initialize(&mut self) -> Result<()> {
         self.snapshot = self.table.read_table_snapshot().await?;
         Ok(())
     }
-    async fn fetch_metadata(&self, block_id: u64) -> Result<Self::Metadata> {
-        let (segment, block) = split_prefix(block_id);
-        let blocks = self.load_segment_blocks(segment).await?;
-        resolve_block_metadata(segment, block, &blocks)
-    }
 
-    async fn fetch_metadata_batch(&self, block_ids: &[u64]) -> Result<Vec<(u64, Self::Metadata)>> {
+    async fn fetch_raw_metadata_batch(&self, block_ids: &[u64]) -> Result<Self::RawMetaBatch> {
         let owner = self.table.file_owner();
-        fetch_segment_block_metas(
+        fetch_raw_segment_block_metas(
             block_ids,
             self.max_io_requests,
             &self.fetched_segments,
             &self.segment_cache,
             &self.segment_reader,
             &self.io_semaphore,
-            &self.decode_semaphore,
             |seg| self.resolve_segment_location(seg),
-            |blocks| self.project_segment(blocks),
             |err| owner.missing_file_error("Segment file", err),
         )
         .await
     }
 
-    #[async_backtrace::framed]
-    async fn fetch(
-        &mut self,
+    fn decode_metadata_batch(&self, raw: Self::RawMetaBatch) -> Result<Vec<(u64, Self::Metadata)>> {
+        decode_segment_block_metas(raw, &self.fetched_segments, &self.segment_cache, |blocks| {
+            self.project_segment(blocks)
+        })
+    }
+
+    fn prepare_fetch(
+        &self,
         row_ids: &[u64],
         metadata: &HashMap<u64, Self::Metadata>,
-    ) -> Result<DataBlock> {
+    ) -> Self::FetchState {
         // Dense output block indices for blocks in this batch (cached metadata stays separate).
         let mut tasks_indices: HashMap<u64, (u32, Vec<u32>)> = HashMap::new();
-        // take rows from blocks
         let mut final_indices = Vec::with_capacity(row_ids.len());
 
         for row_id in row_ids {
@@ -211,7 +244,6 @@ impl RowsFetcher for ParquetRowsFetcher {
             match tasks_indices.entry(block_id) {
                 Entry::Occupied(mut v) => {
                     let (final_block_idx, task_indices) = v.get_mut();
-
                     let final_index = task_indices.len() as u32;
                     task_indices.push(idx as u32);
                     final_indices.push((*final_block_idx, final_index));
@@ -223,46 +255,98 @@ impl RowsFetcher for ParquetRowsFetcher {
             }
         }
 
-        let mut final_blocks = HashMap::with_capacity(tasks_indices.len());
+        let num_blocks = tasks_indices.len();
+        let pending = tasks_indices
+            .into_iter()
+            .map(|(block_id, (final_index, take_indices))| {
+                (final_index, metadata[&block_id].clone(), take_indices)
+            })
+            .collect();
 
-        // Two-layer cap: per-lane FuturesUnordered window + shared io_semaphore (released before decode).
-        let max_concurrency = self.max_io_requests;
-        let mut in_flight = AbortOnDropTasks::new();
-        let mut tasks_indices = tasks_indices.into_iter();
-        loop {
-            // Fill the window up to max_concurrency.
-            while in_flight.len() < max_concurrency {
-                let Some((block_id, (final_take_index, task_indices))) = tasks_indices.next()
-                else {
-                    break;
-                };
-                let metadata = &metadata[&block_id];
-                in_flight.push(spawn(self.fetch_block(
-                    metadata.clone(),
-                    final_take_index,
-                    task_indices,
-                )));
-            }
+        ParquetFetchState {
+            pending,
+            in_flight: AbortOnDropTasks::new(),
+            ready: Vec::new(),
+            final_blocks: vec![None; num_blocks],
+            final_indices,
+        }
+    }
 
-            // Drain the first completed task to make room for the next block.
-            let Some(result) = in_flight.next().await else {
-                break;
+    #[async_backtrace::framed]
+    async fn poll_fetch_io(&self, state: &mut Self::FetchState) -> Result<()> {
+        // Two-layer cap: per-lane FuturesUnordered window + shared in_flight/io semaphores.
+        // Only await `in_flight_semaphore` when this lane has no active reads so we never
+        // hold permits while blocking for additional permits (deadlock-free across lanes).
+        while state.in_flight.len() < self.max_io_requests && !state.pending.is_empty() {
+            let in_flight_permit = if state.in_flight.is_empty() && state.ready.is_empty() {
+                self.in_flight_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("row-fetch in-flight semaphore never closed")
+            } else {
+                match self.in_flight_semaphore.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
             };
-            let (final_index, block) = match result.expect("row-fetch task panicked") {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            final_blocks.insert(final_index, block);
+            let (final_index, metadata, take_indices) = state.pending.pop_front().unwrap();
+            let settings = self.settings;
+            let reader = self.reader.clone();
+            let io_semaphore = self.io_semaphore.clone();
+            state.in_flight.push(spawn(async move {
+                let io_permit = io_semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("row-fetch io semaphore never closed");
+                let chunk = reader
+                    .read_files_by_merge_io(&settings, &metadata.data_files(), &None)
+                    .await?;
+                drop(io_permit);
+                Ok(RawBlockTaskResult {
+                    final_index,
+                    metadata,
+                    take_indices,
+                    chunk,
+                    _in_flight_permit: in_flight_permit,
+                })
+            }));
         }
 
-        let final_blocks = final_blocks
-            .into_iter()
-            .sorted_by_key(|(idx, _)| *idx)
-            .map(|(_idx, block)| block)
-            .collect::<Vec<_>>();
+        // Wait for the first completed S3 read, then opportunistically drain any
+        // already-completed reads so `Event::Sync` decodes them in one turn while
+        // remaining S3 reads continue flying in the background on GlobalIORuntime.
+        if let Some(result) = state.in_flight.next().await {
+            let raw = result.expect("row-fetch task panicked")?;
+            state.ready.push(raw);
+            while let Some(Some(more)) = state.in_flight.next().now_or_never() {
+                let raw = more.expect("row-fetch task panicked")?;
+                state.ready.push(raw);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_ready_or_finish(&self, state: &mut Self::FetchState) -> Result<Option<DataBlock>> {
+        for raw in state.ready.drain(..) {
+            let block = Self::build_block(&self.reader, &raw.metadata, raw.chunk)?;
+            check_take_indices(&block, &raw.take_indices, &raw.metadata.location)?;
+            let taken = block.take(raw.take_indices.as_slice())?;
+            state.final_blocks[raw.final_index as usize] = Some(taken);
+        }
+
+        if !state.pending.is_empty() || !state.in_flight.is_empty() {
+            return Ok(None);
+        }
+
+        let final_blocks: Vec<DataBlock> = state
+            .final_blocks
+            .drain(..)
+            .map(|b| b.expect("all row-fetch blocks should be decoded"))
+            .collect();
 
         // check if row index is in valid bounds cause we don't ensure rowid is valid
-        for (block_idx, row_idx) in final_indices.iter() {
+        for (block_idx, row_idx) in state.final_indices.iter() {
             if *block_idx as usize >= final_blocks.len()
                 || *row_idx as usize >= final_blocks[*block_idx as usize].num_rows()
             {
@@ -274,7 +358,10 @@ impl RowsFetcher for ParquetRowsFetcher {
             }
         }
 
-        Ok(DataBlock::take_blocks(&final_blocks, &final_indices))
+        Ok(Some(DataBlock::take_blocks(
+            &final_blocks,
+            &state.final_indices,
+        )))
     }
 }
 
@@ -288,7 +375,6 @@ impl ParquetRowsFetcher {
         max_io_requests: usize,
         in_flight_semaphore: Arc<Semaphore>,
         io_semaphore: Arc<Semaphore>,
-        decode_semaphore: Arc<Semaphore>,
         fetched_segments: Arc<RowFetchSegmentCache>,
     ) -> Self {
         let schema = table.schema();
@@ -307,7 +393,6 @@ impl ParquetRowsFetcher {
             max_io_requests: max_io_requests.max(1),
             in_flight_semaphore,
             io_semaphore,
-            decode_semaphore,
             segment_cache,
             fetched_segments,
         }
@@ -332,23 +417,6 @@ impl ParquetRowsFetcher {
             })
     }
 
-    async fn load_segment_blocks(&self, segment: u64) -> Result<ProjectedSegment> {
-        let location = self.resolve_segment_location(segment)?;
-        let owner = self.table.file_owner();
-        load_segment_blocks_cached(
-            &self.fetched_segments,
-            &self.segment_cache,
-            &self.segment_reader,
-            &self.io_semaphore,
-            &self.decode_semaphore,
-            segment,
-            &location,
-            |blocks| self.project_segment(blocks),
-            |err| owner.missing_file_error("Segment file", err),
-        )
-        .await
-    }
-
     fn project_segment(&self, blocks: &[Arc<BlockMeta>]) -> Result<ProjectedSegment> {
         let projected = blocks
             .iter()
@@ -361,41 +429,6 @@ impl ParquetRowsFetcher {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(projected))
-    }
-
-    fn fetch_block(
-        &self,
-        metadata: Arc<RowsFetchMetadataImpl>,
-        final_index: u32,
-        take_indices: Vec<u32>,
-    ) -> impl Future<Output = Result<(u32, DataBlock)>> + use<> {
-        {
-            let settings = self.settings;
-            let reader = self.reader.clone();
-            let in_flight_semaphore = self.in_flight_semaphore.clone();
-            let io_semaphore = self.io_semaphore.clone();
-            let decode_semaphore = self.decode_semaphore.clone();
-            async move {
-                let read_reader = reader.clone();
-                let read_metadata = metadata.clone();
-                run_staged_fetch_step(
-                    in_flight_semaphore,
-                    io_semaphore,
-                    decode_semaphore,
-                    async move {
-                        read_reader
-                            .read_files_by_merge_io(&settings, &read_metadata.data_files(), &None)
-                            .await
-                    },
-                    move |chunk| {
-                        let block = Self::build_block(&reader, &metadata, chunk)?;
-                        check_take_indices(&block, &take_indices, &metadata.location)?;
-                        Ok((final_index, block.take(take_indices.as_slice())?))
-                    },
-                )
-                .await
-            }
-        }
     }
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
@@ -478,61 +511,16 @@ impl<R: Reader> Reader for IoBudgetedReader<'_, R> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn load_segment_blocks_cached<R>(
-    fetched_segments: &RowFetchSegmentCache,
-    segment_cache: &SegmentCache,
-    reader: &R,
-    io_semaphore: &Semaphore,
-    decode_semaphore: &Semaphore,
-    segment: u64,
-    location: &Location,
-    project: impl FnOnce(&[Arc<BlockMeta>]) -> Result<ProjectedSegment>,
-    map_read_err: impl Fn(ErrorCode) -> ErrorCode,
-) -> Result<ProjectedSegment>
-where
-    R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
-{
-    fetched_segments
-        .get_or_load(segment, || async {
-            // The process-wide `segment_block_metas` cache, when enabled, saves the decode.
-            if let Some(blocks) = segment_cache.lookup_block_metas(&location.0) {
-                return project(&blocks);
-            }
-            let budgeted_reader = IoBudgetedReader {
-                inner: reader,
-                io_semaphore,
-            };
-            let compact_segment_info = segment_cache
-                .get(&budgeted_reader, location.clone())
-                .await
-                .map_err(&map_read_err)?;
-            let _decode_permit = decode_semaphore
-                .acquire()
-                .await
-                .expect("row-fetch decode semaphore never closed");
-            let cache = segment_cache.clone();
-            let loc_key = location.0.clone();
-            let blocks =
-                run_cpu(move || cache.block_metas(&loc_key, || compact_segment_info.block_metas()))
-                    .await?;
-            project(&blocks)
-        })
-        .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_segment_block_metas<R>(
+async fn fetch_raw_segment_block_metas<R>(
     block_ids: &[u64],
     max_io_requests: usize,
     fetched_segments: &RowFetchSegmentCache,
     segment_cache: &SegmentCache,
     reader: &R,
     io_semaphore: &Semaphore,
-    decode_semaphore: &Semaphore,
     resolve_location: impl Fn(u64) -> Result<Location>,
-    project: impl Fn(&[Arc<BlockMeta>]) -> Result<ProjectedSegment>,
     map_read_err: impl Fn(ErrorCode) -> ErrorCode,
-) -> Result<Vec<(u64, Arc<RowsFetchMetadataImpl>)>>
+) -> Result<RawParquetMetaBatch>
 where
     R: Reader<Key = Location, Item = Arc<CompactSegmentInfo>>,
 {
@@ -541,36 +529,64 @@ where
         by_seg.entry(split_prefix(id).0).or_default().push(id);
     }
     let resolve_ref = &resolve_location;
-    let project_ref = &project;
     let map_err_ref = &map_read_err;
-    let per_seg: Vec<Vec<_>> = futures_util::stream::iter(by_seg)
+    let entries = futures_util::stream::iter(by_seg)
         .map(|(seg, ids)| async move {
+            if let Some(projected) = fetched_segments.get_cached(seg) {
+                return Ok::<_, ErrorCode>((seg, ids, RawSegmentMetaEntry::Projected(projected)));
+            }
             let loc = resolve_ref(seg)?;
-            let blocks = load_segment_blocks_cached(
-                fetched_segments,
-                segment_cache,
-                reader,
+            // The process-wide `segment_block_metas` cache, when enabled, avoids S3 IO.
+            if let Some(blocks) = segment_cache.lookup_block_metas(&loc.0) {
+                return Ok((seg, ids, RawSegmentMetaEntry::Decoded { blocks }));
+            }
+            let budgeted_reader = IoBudgetedReader {
+                inner: reader,
                 io_semaphore,
-                decode_semaphore,
-                seg,
-                &loc,
-                project_ref,
-                map_err_ref,
-            )
-            .await?;
-            ids.into_iter()
-                .map(|id| {
-                    Ok((
-                        id,
-                        resolve_block_metadata(seg, split_prefix(id).1, &blocks)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
+            };
+            let compact = segment_cache
+                .get(&budgeted_reader, loc.clone())
+                .await
+                .map_err(map_err_ref)?;
+            Ok((seg, ids, RawSegmentMetaEntry::Compact {
+                location: loc,
+                compact,
+            }))
         })
         .buffer_unordered(max_io_requests)
         .try_collect()
         .await?;
-    Ok(per_seg.into_iter().flatten().collect())
+    Ok(RawParquetMetaBatch { entries })
+}
+
+fn decode_segment_block_metas(
+    raw: RawParquetMetaBatch,
+    fetched_segments: &RowFetchSegmentCache,
+    segment_cache: &SegmentCache,
+    project: impl Fn(&[Arc<BlockMeta>]) -> Result<ProjectedSegment>,
+) -> Result<Vec<(u64, Arc<RowsFetchMetadataImpl>)>> {
+    let mut out = Vec::new();
+    for (seg, ids, entry) in raw.entries {
+        let blocks = match entry {
+            RawSegmentMetaEntry::Projected(projected) => projected,
+            RawSegmentMetaEntry::Decoded { blocks } => {
+                fetched_segments.get_or_insert_sync(seg, || project(&blocks))?
+            }
+            RawSegmentMetaEntry::Compact { location, compact } => fetched_segments
+                .get_or_insert_sync(seg, || {
+                    let blocks =
+                        segment_cache.block_metas(&location.0, || compact.block_metas())?;
+                    project(&blocks)
+                })?,
+        };
+        for id in ids {
+            out.push((
+                id,
+                resolve_block_metadata(seg, split_prefix(id).1, &blocks)?,
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_block_metadata(
@@ -590,39 +606,6 @@ fn resolve_block_metadata(
             "RowID is invalid, block {location} has no rows"
         ))),
     }
-}
-
-/// A block that a row id points to holds at least that row. The row size estimate of
-/// [`ParquetRowsFetcher::build_metadata`] divides by the row count of the block.
-async fn run_staged_fetch_step<Chunk, Out, ReadFut, DecodeFn>(
-    in_flight_semaphore: Arc<Semaphore>,
-    io_semaphore: Arc<Semaphore>,
-    decode_semaphore: Arc<Semaphore>,
-    read_fut: ReadFut,
-    decode_fn: DecodeFn,
-) -> Result<Out>
-where
-    Chunk: Send + 'static,
-    Out: Send + 'static,
-    ReadFut: Future<Output = Result<Chunk>>,
-    DecodeFn: FnOnce(Chunk) -> Result<Out> + Send + 'static,
-{
-    let _in_flight_permit = in_flight_semaphore
-        .acquire_owned()
-        .await
-        .expect("row-fetch in-flight semaphore never closed");
-    let io_permit = io_semaphore
-        .acquire_owned()
-        .await
-        .expect("row-fetch io semaphore never closed");
-    let chunk = read_fut.await?;
-    drop(io_permit);
-
-    let _decode_permit = decode_semaphore
-        .acquire_owned()
-        .await
-        .expect("row-fetch decode semaphore never closed");
-    run_cpu(move || decode_fn(chunk)).await
 }
 
 /// Validates the row offsets against the block before taking rows.
@@ -667,6 +650,7 @@ fn projected_segment_bytes(blocks: &ProjectedSegment) -> usize {
 /// coalescing across parallel `RowFetch` lanes.
 pub(super) struct RowFetchSegmentCache {
     cache: InMemoryLruCache<FetchedSegment>,
+    #[cfg(test)]
     inflight: SingleFlight<ProjectedSegment>,
 }
 
@@ -689,15 +673,39 @@ impl RowFetchSegmentCache {
                 String::from("RowFetchSegmentCache"),
                 bytes_capacity,
             ),
+            #[cfg(test)]
             inflight: SingleFlight::default(),
         }
     }
 
+    fn get_cached(&self, segment: u64) -> Option<ProjectedSegment> {
+        let key = segment.to_string();
+        self.cache.get(&key).map(|entry| entry.blocks.clone())
+    }
+
+    fn get_or_insert_sync<F>(&self, segment: u64, build: F) -> Result<ProjectedSegment>
+    where F: FnOnce() -> Result<ProjectedSegment> {
+        let key = segment.to_string();
+        if let Some(entry) = self.cache.get(&key) {
+            return Ok(entry.blocks.clone());
+        }
+        let blocks = build()?;
+        let bytes = projected_segment_bytes(&blocks);
+        if bytes <= self.cache.bytes_capacity() as usize {
+            self.cache.insert(key, FetchedSegment {
+                blocks: blocks.clone(),
+                bytes,
+            });
+        }
+        Ok(blocks)
+    }
+
     /// Returns projected block metas of `segment`, coalescing concurrent misses.
+    #[cfg(test)]
     async fn get_or_load<F, Fut>(&self, segment: u64, load: F) -> Result<ProjectedSegment>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<ProjectedSegment>>,
+        Fut: std::future::Future<Output = Result<ProjectedSegment>>,
     {
         let key = segment.to_string();
         if let Some(entry) = self.cache.get(&key) {
@@ -911,75 +919,6 @@ mod tests {
         assert_eq!(semaphore.available_permits(), 1);
     }
 
-    #[tokio::test]
-    async fn staged_fetch_step_caps_in_flight_chunks_and_decodes() {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-
-        let in_flight_cap = 6usize;
-        let io_cap = 4usize;
-        let decode_cap = 2usize;
-        let in_flight_sem = Arc::new(Semaphore::new(in_flight_cap));
-        let io_sem = Arc::new(Semaphore::new(io_cap));
-        let decode_sem = Arc::new(Semaphore::new(decode_cap));
-
-        let resident_chunks = Arc::new(AtomicUsize::new(0));
-        let max_resident = Arc::new(AtomicUsize::new(0));
-        let active_decodes = Arc::new(AtomicUsize::new(0));
-        let max_decodes = Arc::new(AtomicUsize::new(0));
-
-        struct TrackedChunk(Arc<AtomicUsize>);
-        impl Drop for TrackedChunk {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        let mut handles = Vec::new();
-        for i in 0..32usize {
-            let in_flight_sem = in_flight_sem.clone();
-            let io_sem = io_sem.clone();
-            let decode_sem = decode_sem.clone();
-            let resident_chunks = resident_chunks.clone();
-            let max_resident = max_resident.clone();
-            let active_decodes = active_decodes.clone();
-            let max_decodes = max_decodes.clone();
-            handles.push(spawn(async move {
-                run_staged_fetch_step(
-                    in_flight_sem,
-                    io_sem,
-                    decode_sem,
-                    async {
-                        tokio::task::yield_now().await;
-                        let cur = resident_chunks.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_resident.fetch_max(cur, Ordering::SeqCst);
-                        Ok((i, TrackedChunk(resident_chunks)))
-                    },
-                    move |(idx, chunk)| {
-                        let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_decodes.fetch_max(cur, Ordering::SeqCst);
-                        std::thread::yield_now();
-                        active_decodes.fetch_sub(1, Ordering::SeqCst);
-                        drop(chunk);
-                        Ok(idx)
-                    },
-                )
-                .await
-                .unwrap()
-            }));
-        }
-
-        for (i, h) in handles.into_iter().enumerate() {
-            assert_eq!(h.await.unwrap(), i);
-        }
-        assert!(max_resident.load(Ordering::SeqCst) <= in_flight_cap);
-        assert!(max_decodes.load(Ordering::SeqCst) <= decode_cap);
-        assert_eq!(resident_chunks.load(Ordering::SeqCst), 0);
-        assert_eq!(in_flight_sem.available_permits(), in_flight_cap);
-        assert_eq!(io_sem.available_permits(), io_cap);
-        assert_eq!(decode_sem.available_permits(), decode_cap);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cold_segment_loads_share_io_budget_across_lanes_and_hits_bypass_it() -> Result<()> {
         use std::borrow::Cow;
@@ -1036,12 +975,8 @@ mod tests {
         use databend_common_catalog::plan::compute_row_id_prefix;
 
         let io_cap = 4usize;
-        let decode_cap = 2usize;
         let io_sem = Arc::new(Semaphore::new(io_cap));
-        let decode_sem = Arc::new(Semaphore::new(decode_cap));
         let shared_cache = Arc::new(RowFetchSegmentCache::new(DEFAULT_SEGMENT_CACHE_BYTES));
-        let active_decodes = Arc::new(AtomicUsize::new(0));
-        let peak_decodes = Arc::new(AtomicUsize::new(0));
         let lanes = 8usize;
         let segs_per_lane = 8usize;
 
@@ -1075,42 +1010,34 @@ mod tests {
         });
         let block_meta = sample_meta("1/2/_b/0.parquet", 1);
 
-        // 8 concurrent fetcher lanes over 64 distinct cold segments stay within both `io_cap`
-        // and `decode_cap`.
+        // 8 concurrent fetcher lanes over 64 distinct cold segments stay within `io_cap`
+        // during async IO and decode metadata synchronously afterwards.
         let mut handles = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let segment_cache = segment_cache.clone();
             let reader = reader.clone();
             let io_sem = io_sem.clone();
-            let decode_sem = decode_sem.clone();
             let shared_cache = shared_cache.clone();
-            let active_decodes = active_decodes.clone();
-            let peak_decodes = peak_decodes.clone();
             let block_meta = block_meta.clone();
             handles.push(spawn(async move {
                 let base = (lane * segs_per_lane) as u64;
                 let block_ids: Vec<u64> = (base..base + segs_per_lane as u64)
                     .map(|s| compute_row_id_prefix(s, 0))
                     .collect();
-                fetch_segment_block_metas(
+                let raw = fetch_raw_segment_block_metas(
                     &block_ids,
                     16,
                     &shared_cache,
                     &segment_cache,
                     reader.as_ref(),
                     &io_sem,
-                    &decode_sem,
                     |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
-                    |_| {
-                        let cur = active_decodes.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak_decodes.fetch_max(cur, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(2));
-                        active_decodes.fetch_sub(1, Ordering::SeqCst);
-                        Ok(Arc::new(vec![Ok(block_meta.clone())]))
-                    },
                     |e| e,
                 )
-                .await
+                .await?;
+                decode_segment_block_metas(raw, &shared_cache, &segment_cache, |_| {
+                    Ok(Arc::new(vec![Ok(block_meta.clone())]))
+                })
             }));
         }
         for h in handles {
@@ -1126,32 +1053,31 @@ mod tests {
             peak >= 2,
             "expected concurrent multi-lane contention, got {peak}"
         );
-        assert!(peak_decodes.load(Ordering::SeqCst) <= decode_cap);
         assert_eq!(reader.total.load(Ordering::SeqCst), lanes * segs_per_lane);
         assert_eq!(io_sem.available_permits(), io_cap);
-        assert_eq!(decode_sem.available_permits(), decode_cap);
 
         // Warm cache hits in a fresh cache bypass both `io_semaphore` and the storage reader.
         let zero_io_sem = Semaphore::new(0);
         let warm_lane_cache = RowFetchSegmentCache::new(DEFAULT_SEGMENT_CACHE_BYTES);
         let warm_ids: Vec<u64> = (0..16).map(|s| compute_row_id_prefix(s, 0)).collect();
-        let warm = timeout(
+        let warm_raw = timeout(
             Duration::from_secs(1),
-            fetch_segment_block_metas(
+            fetch_raw_segment_block_metas(
                 &warm_ids,
                 16,
                 &warm_lane_cache,
                 &segment_cache,
                 reader.as_ref(),
                 &zero_io_sem,
-                &decode_sem,
                 |s| Ok((format!("1/2/_sg/{s}.mpk"), SegmentInfo::VERSION)),
-                |_| Ok(Arc::new(vec![Ok(block_meta.clone())])),
                 |e| e,
             ),
         )
         .await
         .expect("warm segment cache hits must not block on 0-permit io_semaphore")?;
+        let warm = decode_segment_block_metas(warm_raw, &warm_lane_cache, &segment_cache, |_| {
+            Ok(Arc::new(vec![Ok(block_meta.clone())]))
+        })?;
         assert_eq!(warm.len(), 16);
         assert_eq!(reader.total.load(Ordering::SeqCst), lanes * segs_per_lane);
         Ok(())

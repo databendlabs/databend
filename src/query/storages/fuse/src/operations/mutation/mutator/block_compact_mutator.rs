@@ -19,7 +19,6 @@ use std::time::Instant;
 use std::vec;
 
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::run_cpu;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -692,75 +691,68 @@ impl CompactTaskBuilder {
         let mut unchanged_blocks = Vec::new();
         let mut removed_segment_summary = Statistics::default();
 
+        // Fetch optional segment statistics files concurrently on GlobalIORuntime (pure IO),
+        // then decode `block_metas()` and align statistics on the caller's runtime.
         let runtime = GlobalIORuntime::instance();
-        let mut handlers = Vec::with_capacity(compact_segments.len());
-        for segment in compact_segments.into_iter().rev() {
-            let permit = acquire_task_permit(semaphore.clone()).await?;
-            let op = self.dal.clone();
-            let cache_policy = self.cache_policy;
-            let handler = runtime.spawn(async move {
-                let seg_for_decode = segment.clone();
-                let blocks = run_cpu(move || seg_for_decode.block_metas()).await?;
-                let stats = match segment.summary.additional_stats_loc() {
-                    Some(loc) => {
-                        let stats = read_segment_stats(op.clone(), loc, cache_policy).await?;
-                        drop(permit);
-                        let num_blocks = blocks.len();
-                        let stats = run_cpu(move || {
-                            let mut stats = Arc::unwrap_or_clone(stats);
-                            stats.align_to_blocks(num_blocks)?;
-                            Ok(stats)
-                        })
-                        .await?;
-                        Some(stats)
-                    }
-                    _ => {
-                        drop(permit);
-                        None
-                    }
-                };
-                Ok::<_, ErrorCode>((
-                    blocks,
-                    segment.summary.clone(),
-                    stats,
-                    segment.summary.virtual_segment_schema.clone(),
+        let segments: Vec<Arc<CompactSegmentInfo>> = compact_segments.into_iter().rev().collect();
+        let mut stats_handlers = Vec::new();
+        for (idx, segment) in segments.iter().enumerate() {
+            if let Some(loc) = segment.summary.additional_stats_loc() {
+                let permit = acquire_task_permit(semaphore.clone()).await?;
+                let op = self.dal.clone();
+                let cache_policy = self.cache_policy;
+                stats_handlers.push(runtime.spawn(async move {
+                    let _permit = permit;
+                    let stats = read_segment_stats(op, loc, cache_policy).await?;
+                    Ok::<_, ErrorCode>((idx, stats))
+                }));
+            }
+        }
+        let fetched_stats = futures::future::try_join_all(stats_handlers)
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "[BLOCK-COMPACT] Failed to read segment statistics: {}",
+                    e
                 ))
-            });
-            handlers.push(handler);
+            })?;
+        let mut stats_by_idx = vec![None; segments.len()];
+        for res in fetched_stats {
+            let (idx, stats) = res?;
+            stats_by_idx[idx] = Some(stats);
         }
 
-        let joint = futures::future::try_join_all(handlers).await.map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "[BLOCK-COMPACT] Failed to deserialize segment blocks: {}",
-                e
-            ))
-        })?;
+        let mut blocks = Vec::new();
+        for (segment, maybe_stats) in segments.into_iter().zip(stats_by_idx) {
+            let seg_blocks = segment.block_metas()?;
+            let hlls = match maybe_stats {
+                Some(stats) => {
+                    let mut stats = Arc::unwrap_or_clone(stats);
+                    stats.align_to_blocks(seg_blocks.len())?;
+                    Some(stats)
+                }
+                None => None,
+            };
+            merge_statistics_mut(
+                &mut removed_segment_summary,
+                &self
+                    .column_defaults
+                    .segment_summary(&segment.summary, &seg_blocks),
+                self.cluster_key_info.as_ref(),
+            );
 
-        let blocks = joint
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flat_map(|(blocks, summary, hlls, virtual_schema)| {
-                merge_statistics_mut(
-                    &mut removed_segment_summary,
-                    &self.column_defaults.segment_summary(&summary, &blocks),
-                    self.cluster_key_info.as_ref(),
-                );
-
-                let virtual_schema_index = self.virtual_schemas.len();
-                self.virtual_schemas.push(virtual_schema.map(Arc::new));
-                blocks
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(idx, block_meta)| RetainedBlockMeta {
-                        block_meta,
-                        hll: hlls.as_ref().and_then(|v| v.block_hlls.get(idx)).cloned(),
-                        top_n: hlls.as_ref().and_then(|v| v.block_top_ns.get(idx)).cloned(),
-                        virtual_schema_index,
-                    })
-            })
-            .collect::<Vec<_>>();
-        let mut blocks = blocks;
+            let virtual_schema_index = self.virtual_schemas.len();
+            self.virtual_schemas
+                .push(segment.summary.virtual_segment_schema.clone().map(Arc::new));
+            blocks.extend(seg_blocks.into_iter().enumerate().map(|(idx, block_meta)| {
+                RetainedBlockMeta {
+                    block_meta,
+                    hll: hlls.as_ref().and_then(|v| v.block_hlls.get(idx)).cloned(),
+                    top_n: hlls.as_ref().and_then(|v| v.block_top_ns.get(idx)).cloned(),
+                    virtual_schema_index,
+                }
+            }));
+        }
 
         if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
             let default_cluster_key = cluster_key_info.cluster_key_id();

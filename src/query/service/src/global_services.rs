@@ -19,7 +19,6 @@ use databend_common_base::base::BuildInfoRef;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GLOBAL_QUERIES_MANAGER;
 use databend_common_base::runtime::GlobalControlRuntime;
-use databend_common_base::runtime::GlobalCpuRuntime;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::GlobalPruningRuntime;
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -145,7 +144,6 @@ impl GlobalServices {
 
         // 3. runtime init.
         GlobalIORuntime::init(config.storage.num_cpus as usize)?;
-        GlobalCpuRuntime::init(num_cpus::get())?;
         GlobalControlRuntime::init()?;
         GlobalQueryRuntime::init(config.storage.num_cpus as usize)?;
 
