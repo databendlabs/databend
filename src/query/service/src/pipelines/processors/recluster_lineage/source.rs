@@ -1521,8 +1521,8 @@ mod tests {
                 Ok(())
             }
         }
-        let _fixture = TestFixture::setup().await?;
-        let ctx = _fixture.new_query_ctx().await?;
+        let fixture = TestFixture::setup().await?;
+        let ctx = fixture.new_query_ctx().await?;
         let tctx: Arc<dyn TableContext> = ctx.clone();
         let operator = Operator::new(Memory::default())?.finish();
         let schema = Arc::new(TableSchema::new(vec![TableField::new(
