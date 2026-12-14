@@ -109,15 +109,8 @@ impl RecursiveRuleOptimizer {
         Ok(s_expr)
     }
 
-    /// Returns the optimized expression and whether it differs from `s_expr`.
-    ///
-    /// An unchanged expression is returned as the same node, so its cached relational
-    /// properties and statistics stay valid. Rules such as `FoldCountAggregate` derive the
-    /// statistics of a whole subtree on every visit, and every rule rewrite re-traverses the
-    /// subtree below it; rebuilding unchanged nodes would discard those caches each time.
-    ///
-    /// The caches are not keyed by `StatContext`, so `s_expr` must not carry statistics that
-    /// were derived under a different context (for example another timezone).
+    /// Returns the optimized expression and whether it changed. Unchanged nodes are kept
+    /// as is, so their cached properties and statistics survive re-traversals.
     #[recursive::recursive]
     fn optimize_expression(
         &self,
