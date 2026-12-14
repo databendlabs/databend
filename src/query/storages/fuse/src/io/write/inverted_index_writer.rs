@@ -991,7 +991,7 @@ mod merge_tests {
         let outputs = vec![
             MergeOutput {
                 location: "o/0.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 0..700,
@@ -1004,11 +1004,11 @@ mod merge_tests {
                         source: 2,
                         rows: 0..100,
                     },
-                ],
+                ]),
             },
             MergeOutput {
                 location: "o/1.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 700..1500,
@@ -1021,7 +1021,7 @@ mod merge_tests {
                         source: 2,
                         rows: 100..400,
                     },
-                ],
+                ]),
             },
         ];
         let (schema, _) = schemas();

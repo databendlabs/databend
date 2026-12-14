@@ -108,7 +108,7 @@ pub struct TransformSerializeBlock {
     partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
-    recluster_index_rows: Option<Vec<ReclusterIndexRowRange>>,
+    recluster_index_rows: Option<Arc<Vec<ReclusterIndexRowRange>>>,
     recluster_output_row: u64,
     recluster_merged_names: Vec<String>,
 }

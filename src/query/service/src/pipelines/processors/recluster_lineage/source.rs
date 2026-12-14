@@ -62,6 +62,7 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::ReclusterIndexInput;
+use databend_common_storages_fuse::operations::ReclusterIndexLineage;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -337,7 +338,7 @@ impl StreamState {
 struct IndexMerge {
     state: Arc<ReclusterIndexMergeState>,
     merged_names: Vec<String>,
-    outputs: OnceLock<Vec<Vec<ReclusterIndexRowRange>>>,
+    outputs: OnceLock<ReclusterIndexLineage>,
 }
 
 impl IndexMerge {
@@ -883,10 +884,7 @@ impl LineageSource {
 }
 
 /// Coalesces per-output `(run, row)` lineage into consecutive ranges per original part index.
-fn source_rows_from_plan(
-    input: &TaskInput,
-    plan: &LineagePlan,
-) -> Vec<Vec<ReclusterIndexRowRange>> {
+fn source_rows_from_plan(input: &TaskInput, plan: &LineagePlan) -> ReclusterIndexLineage {
     let mut outputs = Vec::with_capacity(plan.ranges.len());
     for range in &plan.ranges {
         let mut rows: Vec<ReclusterIndexRowRange> = Vec::new();
@@ -902,9 +900,9 @@ fn source_rows_from_plan(
                 }),
             }
         }
-        outputs.push(rows);
+        outputs.push(Arc::new(rows));
     }
-    outputs
+    Arc::new(outputs)
 }
 
 #[async_trait::async_trait]

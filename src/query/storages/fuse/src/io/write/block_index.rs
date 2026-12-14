@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -175,11 +174,7 @@ pub struct BlockIndexMergeSource<'a> {
     pub indexes: &'a [BlockIndexMeta],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockIndexSourceRows {
-    pub source: u32,
-    pub rows: Range<u32>,
-}
+pub use databend_storages_common_index::SourceRows as BlockIndexSourceRows;
 
 pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
@@ -188,7 +183,7 @@ pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
     pub table_meta_timestamps: TableMetaTimestamps,
-    pub outputs: Vec<Vec<BlockIndexSourceRows>>,
+    pub outputs: Arc<Vec<Arc<Vec<BlockIndexSourceRows>>>>,
     pub threads: usize,
     pub max_live_writer_bytes: usize,
     pub check_interrupt: BlockIndexMergeCheck,

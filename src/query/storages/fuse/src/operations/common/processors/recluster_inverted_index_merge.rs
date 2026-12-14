@@ -60,10 +60,14 @@ use crate::io::block_index::create_block_index_specs;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 
+/// Shared wave-level lineage across `LineageSource`, `ReclusterIndexMergeState`, and `RowMapping`
+/// so early lineage publication retains one copy per output instead of cloning full vectors.
+pub type ReclusterIndexLineage = Arc<Vec<Arc<Vec<ReclusterIndexRowRange>>>>;
+
 /// Final block lineage, attached after compact and removed before serialization.
 #[derive(Debug)]
 pub struct ReclusterIndexInput {
-    pub rows: Vec<ReclusterIndexRowRange>,
+    pub rows: Arc<Vec<ReclusterIndexRowRange>>,
     pub output_row: u64,
     pub merged_names: Vec<String>,
 }
@@ -77,7 +81,7 @@ impl BlockMetaInfo for ReclusterIndexInput {}
 pub struct ReclusterIndexOutput {
     pub meta: ExtendedBlockMeta,
     pub output_row: u64,
-    pub rows: Vec<ReclusterIndexRowRange>,
+    pub rows: Arc<Vec<ReclusterIndexRowRange>>,
 }
 
 local_block_meta_serde!(ReclusterIndexOutput);
@@ -159,7 +163,7 @@ impl ReclusterIndexMergeInputs {
 }
 
 struct LineageWait {
-    outputs: Option<Vec<Vec<ReclusterIndexRowRange>>>,
+    outputs: Option<ReclusterIndexLineage>,
     aborted: bool,
 }
 
@@ -221,7 +225,7 @@ impl ReclusterIndexMergeState {
         }
     }
 
-    pub fn set_lineage(self: &Arc<Self>, outputs: Vec<Vec<ReclusterIndexRowRange>>) {
+    pub fn set_lineage(self: &Arc<Self>, outputs: ReclusterIndexLineage) {
         self.start();
         let mut slot = self.lineage.lock().unwrap();
         if slot.outputs.is_none() {
@@ -345,7 +349,7 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
                 ErrorCode::Internal("recluster index merge requires ReclusterIndexOutput")
             })?;
         let mut rows = 0u64;
-        for origin in &output.rows {
+        for origin in output.rows.iter() {
             let source_rows = self
                 .state
                 .inputs
@@ -414,22 +418,34 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
                 .checked_add(out.meta.block_meta.row_count)
                 .ok_or_else(|| ErrorCode::Internal("recluster index output rows overflow"))?;
         }
-        let actual_lineage: Vec<_> = self.outputs.iter().map(|o| o.rows.clone()).collect();
-        if self
+        let mismatch = self
             .state
             .lineage
             .lock()
             .unwrap()
             .outputs
             .as_ref()
-            .is_some_and(|e| *e != actual_lineage)
-        {
-            self.state.abort();
-            return Err(ErrorCode::Internal(
-                "early recluster index lineage differs from written outputs",
-            ));
+            .map(|expected| {
+                expected.len() != self.outputs.len()
+                    || expected
+                        .iter()
+                        .zip(&self.outputs)
+                        .any(|(e, o)| !Arc::ptr_eq(e, &o.rows) && **e != *o.rows)
+            });
+        match mismatch {
+            Some(true) => {
+                self.state.abort();
+                return Err(ErrorCode::Internal(
+                    "early recluster index lineage differs from written outputs",
+                ));
+            }
+            Some(false) => {}
+            None => {
+                let actual_lineage =
+                    Arc::new(self.outputs.iter().map(|o| o.rows.clone()).collect());
+                self.state.set_lineage(actual_lineage);
+            }
         }
-        self.state.set_lineage(actual_lineage);
 
         let all_written = self.state.wait_results()?;
         for (index, written_list) in self.state.inputs.indexes.iter().zip(all_written) {

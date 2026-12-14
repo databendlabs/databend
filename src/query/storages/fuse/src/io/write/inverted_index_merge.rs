@@ -34,7 +34,6 @@ use databend_storages_common_index::MergeOptions;
 use databend_storages_common_index::MergeOutput;
 use databend_storages_common_index::MergeSource;
 use databend_storages_common_index::MergeSourceReader;
-use databend_storages_common_index::SourceRows;
 use databend_storages_common_index::StreamHead;
 use databend_storages_common_index::check_schema;
 use databend_storages_common_index::merge_source_tail_range;
@@ -419,19 +418,15 @@ impl BlockIndexMerge for InvertedIndexMerge {
 
         let mut locations = Vec::with_capacity(context.outputs.len());
         let mut outputs = Vec::with_capacity(context.outputs.len());
-        for rows in context.outputs {
+        for rows in context.outputs.iter() {
             let location = context
                 .locations
                 .gen_inverted_index_v2_location(&self.version, context.table_meta_timestamps);
             locations.push((location.clone(), INVERTED_INDEX_FILE_FORMAT_VERSION));
-            let rows = rows
-                .into_iter()
-                .map(|origin| SourceRows {
-                    source: origin.source,
-                    rows: origin.rows,
-                })
-                .collect();
-            outputs.push(MergeOutput { location, rows });
+            outputs.push(MergeOutput {
+                location,
+                rows: rows.clone(),
+            });
         }
 
         let settings = IndexSettings {

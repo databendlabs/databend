@@ -24,6 +24,7 @@ mod transform_mutation_aggregator;
 mod transform_partition_by;
 mod transform_reaggregate_aggregate_state;
 pub use recluster_inverted_index_merge::ReclusterIndexInput;
+pub use recluster_inverted_index_merge::ReclusterIndexLineage;
 pub use recluster_inverted_index_merge::ReclusterIndexMergeInputs;
 pub use recluster_inverted_index_merge::ReclusterIndexMergeState;
 pub use recluster_inverted_index_merge::ReclusterIndexOutput;

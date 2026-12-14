@@ -77,7 +77,7 @@ fn per_output_writer_bytes(num_outputs: usize, total_index_bytes: u64) -> usize 
 #[derive(Debug, Clone)]
 pub struct MergeOutput {
     pub location: String,
-    pub rows: Vec<SourceRows>,
+    pub rows: Arc<Vec<SourceRows>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -850,10 +850,11 @@ mod tests {
     fn out(loc: &str, rows: Vec<(u32, Range<u32>)>) -> MergeOutput {
         MergeOutput {
             location: loc.into(),
-            rows: rows
-                .into_iter()
-                .map(|(source, rows)| SourceRows { source, rows })
-                .collect(),
+            rows: Arc::new(
+                rows.into_iter()
+                    .map(|(source, rows)| SourceRows { source, rows })
+                    .collect(),
+            ),
         }
     }
 

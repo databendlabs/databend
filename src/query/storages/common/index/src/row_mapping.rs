@@ -14,6 +14,7 @@
 
 use std::io;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::index_common::invalid_input as invalid;
 
@@ -45,7 +46,7 @@ pub struct RowMapping {
     sources: Vec<SourceMap>,
     /// Lineage of every output in output row order, kept for the row-ordered
     /// passes (fieldnorms, fast fields) that walk an output from its first row.
-    outputs: Vec<Vec<SourceRows>>,
+    outputs: Vec<Arc<Vec<SourceRows>>>,
     output_rows: Vec<u32>,
 }
 
@@ -53,7 +54,11 @@ impl RowMapping {
     /// `source_rows[s]` is the row count of source `s`; `outputs[k]` lists where the rows of
     /// output `k` come from, in output row order. Every source row must be assigned exactly
     /// once: reclustering keeps all rows.
-    pub fn build(source_rows: &[u32], outputs: Vec<Vec<SourceRows>>) -> io::Result<Self> {
+    pub fn build(
+        source_rows: &[u32],
+        outputs: impl IntoIterator<Item = impl Into<Arc<Vec<SourceRows>>>>,
+    ) -> io::Result<Self> {
+        let outputs: Vec<Arc<Vec<SourceRows>>> = outputs.into_iter().map(Into::into).collect();
         if outputs.len() > u32::MAX as usize {
             return Err(invalid(format!(
                 "{} outputs, at most {}",
@@ -74,7 +79,7 @@ impl RowMapping {
         for (dest_ord, lineage) in outputs.iter().enumerate() {
             let dest_ord_u32 = dest_ord as u32;
             let mut dest_row = 0u32;
-            for origin in lineage {
+            for origin in lineage.iter() {
                 if origin.rows.start >= origin.rows.end {
                     return Err(invalid("index merge source range is empty or inverted"));
                 }

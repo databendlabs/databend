@@ -94,6 +94,9 @@ const MAX_TARGET_BUCKET_UNCOMP_BYTES: usize = 3 << 30;
 const MAX_BUCKETS_PER_NODE: usize = 256;
 const MAX_TIGHT_BUCKET_SPAN: usize = 4;
 const LINEAGE_COL_OVERSHOOT_CAP: usize = 8 << 20;
+/// Per-row memory of shared index-merge lineage (`SourceRows`, 12 B) plus `RowMapping`
+/// destination arrays (`dest_ord` + `dest_row`, 8 B).
+const INDEX_MERGE_LINEAGE_BYTES_PER_ROW: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LineageStreamCosts {
@@ -103,6 +106,11 @@ struct LineageStreamCosts {
     /// Per-source-block amortized memory of simultaneously live inverted-index `OutputWriter`s
     /// (`0` when this wave does not merge inverted indexes).
     avg_idx_writer: usize,
+    /// Per-source-block amortized resident source index bytes (`.term`/`.fast`/`.fieldnorm`/inline)
+    /// for the largest mergeable inverted index opened at once (`0` when not merging indexes).
+    avg_idx_resident: usize,
+    /// Extra per-row memory for shared index-merge lineage + `RowMapping` (`0` when not merging).
+    index_lineage_per_row: usize,
 }
 
 /// Maximum point overlap across sorted blocks using their cluster-key `[min, max]` intervals.
@@ -239,39 +247,66 @@ fn estimate_lineage_stream_costs(
             avg_over: avg_over.max(avg_blk.min(1 << 20)).max(1),
             avg_key,
             avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
         },
     )
 }
 
-/// Amortized per-source-block memory of simultaneously live inverted-index `OutputWriter`s
-/// (`OutputFileWrite` tail rings + upload/metadata buffers) for a mergeable wave.
-fn estimate_lineage_index_writer_per_block(
+/// Populates inverted-index merge memory costs on `costs` for a mergeable wave:
+/// - amortized live `OutputWriter` buffers for the largest mergeable index,
+/// - amortized resident source index bytes (`.term`/`.fast`/`.fieldnorm`/inline) for the largest
+///   single mergeable index (opened one index at a time), and
+/// - per-row shared index-lineage + `RowMapping` allocations (`20 B/row`).
+fn apply_lineage_index_merge_costs(
+    costs: &mut LineageStreamCosts,
+    specs: &[Arc<dyn BlockIndexSpec>],
     group_idxs: &[usize],
     blocks: &[&ReclusterBlock],
     thresholds: &databend_common_expression::BlockThresholds,
-) -> usize {
+) {
     if group_idxs.is_empty() {
-        return 0;
+        return;
     }
     let (mut total_rows, mut total_bytes, mut total_compressed, mut total_inv_bytes) =
         (0usize, 0usize, 0usize, 0u64);
+    let mut per_index_bytes: HashMap<&str, u64> = HashMap::new();
+    for spec in specs {
+        if let Some(name) = spec.index_name() {
+            per_index_bytes.entry(name).or_insert(0);
+        }
+    }
     for &i in group_idxs {
         let m = &blocks[i].meta;
         total_rows = total_rows.saturating_add(m.row_count as usize);
         total_bytes = total_bytes.saturating_add(m.block_size as usize);
         total_compressed = total_compressed.saturating_add(m.file_size as usize);
         total_inv_bytes = total_inv_bytes.saturating_add(m.inverted_index_size.unwrap_or(0));
+        if let Some(metas) = m.inverted_index_metas.as_deref() {
+            for meta in metas {
+                if let Some(sum) = per_index_bytes.get_mut(meta.index_name.as_str()) {
+                    *sum = sum.saturating_add(meta.size);
+                }
+            }
+        }
     }
+    costs.index_lineage_per_row = INDEX_MERGE_LINEAGE_BYTES_PER_ROW;
+    let max_single_index_bytes = per_index_bytes
+        .into_values()
+        .max()
+        .filter(|&sz| sz > 0)
+        .unwrap_or(total_inv_bytes);
+    costs.avg_idx_resident = (max_single_index_bytes as usize).div_ceil(group_idxs.len());
     if total_rows == 0 || total_bytes == 0 || total_compressed == 0 {
-        return 0;
+        return;
     }
     let (rpb, bpb) = thresholds.calc_rows_for_recluster(total_rows, total_bytes, total_compressed);
     let est_outputs = total_rows
         .div_ceil(rpb.max(1))
         .max(total_bytes.div_ceil(bpb.max(1)))
         .max(1);
-    let total_writer_bytes = estimate_index_merge_writer_bytes(est_outputs, total_inv_bytes);
-    total_writer_bytes.div_ceil(group_idxs.len())
+    let total_writer_bytes = estimate_index_merge_writer_bytes(est_outputs, max_single_index_bytes);
+    costs.avg_idx_writer = total_writer_bytes.div_ceil(group_idxs.len());
 }
 
 /// Computes `(window_outputs, window_bytes)` for lineage gather planning, matching the executor's
@@ -305,17 +340,19 @@ fn lineage_peak_mem(
         .iter()
         .map(|&i| blocks[i].meta.row_count as usize)
         .fold(0usize, usize::saturating_add)
-        .saturating_mul(8);
+        .saturating_mul(8usize.saturating_add(costs.index_lineage_per_row));
     let key_bytes = idxs.len().saturating_mul(costs.avg_key);
     let active_runs = max_overlap_depth(idxs, blocks)
         .saturating_add(window_outputs.saturating_mul(2))
         .min(idxs.len());
-    let idx_writer_bytes = idxs.len().saturating_mul(costs.avg_idx_writer);
+    let idx_mem_bytes = idxs
+        .len()
+        .saturating_mul(costs.avg_idx_writer.saturating_add(costs.avg_idx_resident));
     window_bytes
         .saturating_add(active_runs.saturating_mul(costs.avg_over))
         .saturating_add(key_bytes)
         .saturating_add(lineage_bytes)
-        .saturating_add(idx_writer_bytes)
+        .saturating_add(idx_mem_bytes)
 }
 
 fn cap_indices_by_segments(
@@ -1530,7 +1567,9 @@ impl FuseTable {
                         )
                         .is_some_and(|mut costs| {
                             if merge_ok {
-                                costs.avg_idx_writer = estimate_lineage_index_writer_per_block(
+                                apply_lineage_index_merge_costs(
+                                    &mut costs,
+                                    &merge_specs,
                                     cands,
                                     &blocks,
                                     &mutator.properties.block_thresholds,
@@ -1567,7 +1606,9 @@ impl FuseTable {
                     )
                     .map(|mut costs| {
                         if has_mergeable_index {
-                            costs.avg_idx_writer = estimate_lineage_index_writer_per_block(
+                            apply_lineage_index_merge_costs(
+                                &mut costs,
+                                &merge_specs,
                                 &group_idxs,
                                 &blocks,
                                 &mutator.properties.block_thresholds,
@@ -2117,12 +2158,16 @@ mod tests {
             avg_over: 55 << 20,
             avg_key: 1 << 20,
             avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
         };
         let giant = LineageStreamCosts {
             avg_blk: 180 << 20,
             avg_over: 10 << 20,
             avg_key: 1 << 20,
             avg_idx_writer: 0,
+            avg_idx_resident: 0,
+            index_lineage_per_row: 0,
         };
 
         // Low-overlap vs high-overlap single-node sizing.
@@ -2563,6 +2608,8 @@ mod tests {
             avg_over: 1 << 20,
             avg_key: 1 << 20,
             avg_idx_writer: 16 << 20,
+            avg_idx_resident: 0,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
         };
         let blk_512: Vec<ReclusterBlock> = (0..512)
             .map(|i| {
@@ -2585,6 +2632,66 @@ mod tests {
         assert!((2..512).contains(&capped.len()));
         assert!(
             lineage_peak_mem(&capped, &refs_512, streamed_idx_costs, 8, 1800 << 20) <= (7 << 30)
+        );
+
+        // Resident source dictionaries (128 sources × 64 MiB = 8 GiB) bound wave admission
+        // below a 7 GiB budget even when data & writer estimates are small.
+        let resident_dict_costs = LineageStreamCosts {
+            avg_blk: 64 << 20,
+            avg_over: 1 << 20,
+            avg_key: 1 << 20,
+            avg_idx_writer: 1 << 20,
+            avg_idx_resident: 64 << 20,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
+        };
+        let all_128: Vec<usize> = (0..128).collect();
+        let capped_dicts = select_lineage_wave_indices(
+            &all_128,
+            &refs_512,
+            resident_dict_costs,
+            4,
+            512 << 20,
+            7 << 30,
+            1024,
+        );
+        assert!((2..128).contains(&capped_dicts.len()));
+        assert!(
+            lineage_peak_mem(&capped_dicts, &refs_512, resident_dict_costs, 4, 512 << 20)
+                <= (7 << 30)
+        );
+
+        // High-row-count waves charge `8 + 20 = 28 B/row` for shared index lineage + RowMapping,
+        // bounding a 500M-row wave (14 GiB lineage) below a 7 GiB budget.
+        let dense_blocks: Vec<ReclusterBlock> = (0..100)
+            .map(|i| {
+                let mut b = make_col_blk(&[(0, 1 << 20), (1, 1 << 20)], 20 << 20);
+                Arc::make_mut(&mut b.meta).row_count = 5_000_000;
+                b.index.segment_idx = i;
+                b
+            })
+            .collect();
+        let dense_refs: Vec<&ReclusterBlock> = dense_blocks.iter().collect();
+        let all_100: Vec<usize> = (0..100).collect();
+        let dense_costs = LineageStreamCosts {
+            avg_blk: 20 << 20,
+            avg_over: 1 << 20,
+            avg_key: 1 << 20,
+            avg_idx_writer: 64 << 10,
+            avg_idx_resident: 64 << 10,
+            index_lineage_per_row: INDEX_MERGE_LINEAGE_BYTES_PER_ROW,
+        };
+        let capped_rows = select_lineage_wave_indices(
+            &all_100,
+            &dense_refs,
+            dense_costs,
+            4,
+            512 << 20,
+            7 << 30,
+            1024,
+        );
+        assert!((2..100).contains(&capped_rows.len()));
+        assert!(
+            lineage_peak_mem(&capped_rows, &dense_refs, dense_costs, 4, 512 << 20) <= (7 << 30)
         );
     }
 }

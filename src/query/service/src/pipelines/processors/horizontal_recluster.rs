@@ -152,13 +152,15 @@ impl Transform for TransformPrepareReclusterIndex {
         }
         block.pop_columns(1);
         let (block, origins) = extract_recluster_lineage(block)?;
-        let rows = origins
-            .into_iter()
-            .map(|origin| ReclusterIndexRowRange {
-                source: origin.source_ordinal,
-                rows: origin.rows,
-            })
-            .collect();
+        let rows = Arc::new(
+            origins
+                .into_iter()
+                .map(|origin| ReclusterIndexRowRange {
+                    source: origin.source_ordinal,
+                    rows: origin.rows,
+                })
+                .collect(),
+        );
         block.add_meta(Some(Box::new(ReclusterIndexInput {
             rows,
             output_row,
@@ -1543,12 +1545,14 @@ mod tests {
                     column_hlls: None,
                     column_top_n: None,
                 };
-                let rows = (0..2)
-                    .map(|source| ReclusterIndexRowRange {
-                        source,
-                        rows: source_row..source_row + 1,
-                    })
-                    .collect();
+                let rows = Arc::new(
+                    (0..2)
+                        .map(|source| ReclusterIndexRowRange {
+                            source,
+                            rows: source_row..source_row + 1,
+                        })
+                        .collect(),
+                );
                 written.push_back(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
                     meta: output,
                     rows,
@@ -1576,16 +1580,20 @@ mod tests {
                 TestFixture::default_table_meta_timestamps(),
             );
             if early {
-                let lineage = (0..2)
-                    .map(|source_row| {
-                        (0..2)
-                            .map(|source| ReclusterIndexRowRange {
-                                source,
-                                rows: source_row..source_row + 1,
-                            })
-                            .collect()
-                    })
-                    .collect();
+                let lineage = Arc::new(
+                    (0..2)
+                        .map(|source_row| {
+                            Arc::new(
+                                (0..2)
+                                    .map(|source| ReclusterIndexRowRange {
+                                        source,
+                                        rows: source_row..source_row + 1,
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                );
                 state.set_lineage(lineage);
             }
             pipeline.add_accumulating_transformer(move || {
