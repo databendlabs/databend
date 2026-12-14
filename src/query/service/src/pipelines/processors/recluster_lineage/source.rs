@@ -547,12 +547,22 @@ impl LineageHub {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if self.is_stopped() {
-                return Ok(());
-            }
+            let decoded_runs = {
+                let g = self.inner.lock();
+                if g.cancelled || g.error.is_some() {
+                    return Ok(());
+                }
+                match &g.phase {
+                    HubPhase::KeyPhase(kp) => kp.decoded_runs,
+                    HubPhase::Streaming(_) | HubPhase::Finished => return Ok(()),
+                }
+            };
             self.abort.try_check_aborting()?;
 
-            while in_flight.0.len() < self.io_limit && next_run < num_runs {
+            // Bound total un-decoded key reads (in-flight S3 reads + queued raw key_reads
+            // + active KeyDecodes) by `io_limit` so slow CPU decoding cannot retain unbounded
+            // raw MergeIO buffers.
+            while next_run.saturating_sub(decoded_runs) < self.io_limit && next_run < num_runs {
                 let run_idx = next_run;
                 next_run += 1;
                 let part = self.input.runs[run_idx].part.clone();
@@ -566,12 +576,12 @@ impl LineageHub {
                     Ok((run_idx, part, data))
                 }));
             }
-            if in_flight.0.is_empty() {
+            if next_run == num_runs && in_flight.0.is_empty() {
                 return Ok(());
             }
 
             let item = tokio::select! {
-                res = in_flight.0.next() => res,
+                Some(res) = in_flight.0.next(), if !in_flight.0.is_empty() => Some(res),
                 _ = &mut notified => None,
                 _ = tokio::time::sleep(WAIT_SLICE) => None,
             };
@@ -804,6 +814,7 @@ impl LineageHub {
             raw.columns_chunks()?,
             &FuseStorageFormat::Parquet,
         )?;
+        drop(raw);
         if kblk.num_rows() != run.rows {
             return Err(ErrorCode::Internal(format!(
                 "recluster key block of run {run_idx} has {} of {} rows",
@@ -867,6 +878,7 @@ impl LineageHub {
         if let Some((key_blocks, key_cols)) = plan_inputs {
             return self.exec_plan_lineage(key_blocks, key_cols);
         }
+        self.io_wake.notify_waiters();
         Ok(None)
     }
 
@@ -1509,8 +1521,8 @@ mod tests {
                 Ok(())
             }
         }
-        let fixture = TestFixture::setup().await?;
-        let ctx = fixture.new_query_ctx().await?;
+        let _fixture = TestFixture::setup().await?;
+        let ctx = _fixture.new_query_ctx().await?;
         let tctx: Arc<dyn TableContext> = ctx.clone();
         let operator = Operator::new(Memory::default())?.finish();
         let schema = Arc::new(TableSchema::new(vec![TableField::new(
@@ -1650,6 +1662,174 @@ mod tests {
         assert!(hub.is_stopped());
         assert!(matches!(io_proc.event()?, Event::Finished));
         assert!(io_down.is_finished());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_key_reads_stay_bounded_by_io_limit_until_key_decode_completes() -> Result<()> {
+        use databend_common_storages_fuse::io::WriteSettings;
+        use databend_common_storages_fuse::io::serialize_block;
+
+        struct NeverAbort;
+        impl CheckAbort for NeverAbort {
+            fn try_check_aborting(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let ctx = _fixture.new_query_ctx().await?;
+        let tctx: Arc<dyn TableContext> = ctx.clone();
+        let operator = Operator::new(Memory::default())?.finish();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "k",
+            TableDataType::Number(NumberDataType::Int32),
+        )]));
+        let num_runs = 5usize;
+        let io_limit = 2usize;
+        let mut runs = Vec::with_capacity(num_runs);
+        for idx in 0..num_runs {
+            let path = format!("1/2/_b/{idx}.parquet");
+            let base = (idx as i32) * 10;
+            let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![
+                base,
+                base + 1,
+                base + 2,
+                base + 3,
+            ])]);
+            let (col_metas, bytes) = serialize_block(&WriteSettings::default(), &schema, block)?;
+            operator.write(&path, bytes).await?;
+            let part = FuseBlockPartInfo::create(
+                path.clone(),
+                None,
+                0,
+                4,
+                col_metas,
+                None,
+                Compression::Zstd,
+                None,
+                None,
+                None,
+                vec![],
+            );
+            runs.push(RunInput {
+                part,
+                part_idx: idx as u32,
+                files: vec![path],
+                rows: 4,
+                fields: vec![vec![]],
+                bytes: 16,
+            });
+        }
+
+        let owner = Arc::new(TableFileOwner::new("test.t".to_string(), false));
+        let mk = || {
+            BlockReader::create(
+                tctx.clone(),
+                owner.clone(),
+                operator.clone(),
+                schema.clone(),
+                Projection::Columns(vec![0]),
+                CachePolicy::READ_ONLY,
+            )
+        };
+        let data_schema = DataSchemaRefExt::create(vec![DataField::new(
+            "k",
+            DataType::Number(NumberDataType::Int32),
+        )]);
+        let spec = Arc::new(OutputSpec {
+            keys: SortKeyDescription::new(
+                Arc::from(vec![SortColumnDescription {
+                    offset: 0,
+                    asc: true,
+                    nulls_first: false,
+                }]),
+                data_schema,
+                false,
+            )?,
+            enable_fixed_rows: false,
+            thresholds: BlockThresholds::default(),
+            operators: vec![],
+            func_ctx: FunctionContext::default(),
+            data_types: vec![DataType::Number(NumberDataType::Int32)],
+            window: 2,
+        });
+        let hub = LineageHub::create(
+            Arc::new(TaskInput {
+                runs,
+                key_fields: vec![0],
+            }),
+            mk()?,
+            mk()?,
+            ReadSettings::default(),
+            spec,
+            None,
+            operator,
+            Arc::new(NeverAbort),
+            ctx.get_scan_progress(),
+            io_limit,
+        );
+
+        let hub_io = hub.clone();
+        let io_task = databend_common_base::runtime::GlobalIORuntime::instance()
+            .spawn(async move { hub_io.run_key_reads().await });
+
+        // Wait until the first `io_limit` reads complete and queue up without any worker decoding.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let queued = {
+                    let g = hub.inner.lock();
+                    match &g.phase {
+                        HubPhase::KeyPhase(kp) => kp.key_reads.len(),
+                        _ => 0,
+                    }
+                };
+                if queued == io_limit {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial key reads did not reach io_limit");
+
+        // Give run_key_reads extra time to verify it does NOT read beyond io_limit while
+        // KeyDecode has not completed.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !io_task.is_finished(),
+            "run_key_reads must wait for KeyDecode completion instead of finishing early"
+        );
+        {
+            let g = hub.inner.lock();
+            let HubPhase::KeyPhase(kp) = &g.phase else {
+                panic!("expected KeyPhase");
+            };
+            assert_eq!(kp.key_reads.len(), io_limit);
+            assert_eq!(kp.decoded_runs, 0);
+        }
+
+        // Decode all 5 runs via LineageWorker; run_key_reads must refill and finish cleanly.
+        let (_, _, w_out, w_down) = connected_ports();
+        w_down.set_need_data();
+        let mut worker = LineageWorker::new(hub.clone(), w_out);
+        for _ in 0..num_runs {
+            loop {
+                match worker.event()? {
+                    Event::Sync => {
+                        worker.process()?;
+                        break;
+                    }
+                    Event::Async => worker.async_process().await?,
+                    other => panic!("unexpected worker event during key phase: {other:?}"),
+                }
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), io_task)
+            .await
+            .expect("run_key_reads did not complete after all key decodes finished")
+            .unwrap()?;
+        assert!(matches!(hub.inner.lock().phase, HubPhase::Streaming(_)));
         Ok(())
     }
 }

@@ -16,9 +16,12 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::JoinHandle;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnId;
@@ -50,6 +53,9 @@ use databend_storages_common_table_meta::meta::encode_column_hll;
 use databend_storages_common_table_meta::meta::merge_column_count_min_sketch_mut;
 use databend_storages_common_table_meta::meta::merge_column_hll_mut;
 use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
+use futures::FutureExt;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
@@ -220,6 +226,7 @@ pub struct PreparedStatsWrite {
 /// `Event::Async` (`GlobalIORuntime`) and decoding/sketching in `Event::Sync` (`QueryWorkerPool`).
 pub struct SegmentAnalyzer {
     policy: Arc<CollectPolicy>,
+    io_window: usize,
     io_request_semaphore: Arc<Semaphore>,
 
     block_reader: Arc<BlockReader>,
@@ -247,10 +254,12 @@ impl SegmentAnalyzer {
             table.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
         let dal = table.get_operator();
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
+        let io_window = std::cmp::max(max_threads * 2, 10);
         let column_defaults = ColumnDefaults::new(ctx.clone(), table_schema.clone());
         Ok(Arc::new(Self {
             policy: Arc::new(policy),
-            io_request_semaphore: Arc::new(Semaphore::new(std::cmp::max(max_threads * 2, 10))),
+            io_window,
+            io_request_semaphore: Arc::new(Semaphore::new(io_window)),
             block_reader,
             settings: ReadSettings::from_ctx(ctx)?,
             storage_format: table.get_storage_format(),
@@ -410,6 +419,27 @@ impl SegmentAnalyzer {
         })
     }
 
+    fn spawn_fetch_block(
+        &self,
+        block_idx: usize,
+        block_meta: Arc<BlockMeta>,
+    ) -> JoinHandle<Result<RawScannedBlock>> {
+        let sem = self.io_request_semaphore.clone();
+        let reader = self.block_reader.clone();
+        let settings = self.settings;
+        GlobalIORuntime::instance().spawn(async move {
+            let _permit = acquire_task_permit(sem).await?;
+            let raw = reader
+                .read_files_by_merge_io(&settings, &block_meta.data_files(), &None)
+                .await?;
+            Ok(RawScannedBlock {
+                block_idx,
+                block_meta,
+                raw,
+            })
+        })
+    }
+
     /// Sync CPU step (runs on `QueryWorkerPool`): deserialize one block, build requested
     /// HLL/Top-N/CMS/KLL statistics, fold into `acc`, and return persisted entries to store
     /// back into the segment's [`SegmentStatistics`].
@@ -525,20 +555,97 @@ impl SegmentAnalyzer {
     }
 }
 
+/// Abort-on-drop bounded prefetch window for async block reads during ANALYZE rebase.
+pub struct BlockFetchWindow<T = RawScannedBlock> {
+    in_flight: FuturesUnordered<JoinHandle<Result<T>>>,
+}
+
+impl<T> Default for BlockFetchWindow<T> {
+    fn default() -> Self {
+        Self {
+            in_flight: FuturesUnordered::new(),
+        }
+    }
+}
+
+impl<T> Drop for BlockFetchWindow<T> {
+    fn drop(&mut self) {
+        for task in self.in_flight.iter() {
+            task.abort();
+        }
+    }
+}
+
+impl<T> BlockFetchWindow<T> {
+    fn is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    /// Fill up to `io_window` concurrent reads, await at least one completion (draining up to
+    /// half the window of already-ready reads), and refill remaining slots before returning so
+    /// storage prefetching overlaps with `Event::Sync` CPU sketching while keeping
+    /// `in_flight.len() + ready.len() <= io_window`.
+    async fn next_batch<F>(
+        &mut self,
+        scan_blocks: &[usize],
+        next_pos: &mut usize,
+        io_window: usize,
+        mut spawn_read: F,
+    ) -> Result<Vec<T>>
+    where
+        F: FnMut(usize) -> JoinHandle<Result<T>>,
+    {
+        let window = io_window.max(1);
+        let batch_cap = (window / 2).max(1);
+        while self.in_flight.len() < window && *next_pos < scan_blocks.len() {
+            let idx = scan_blocks[*next_pos];
+            *next_pos += 1;
+            self.in_flight.push(spawn_read(idx));
+        }
+        let Some(first) = self.in_flight.next().await else {
+            return Ok(Vec::new());
+        };
+        let mut ready = Vec::with_capacity(batch_cap);
+        ready.push(first.unwrap_or_else(|e| {
+            Err(ErrorCode::StorageOther(format!(
+                "[ANALYZE-TABLE] block fetch task failed: {e}"
+            )))
+        })?);
+        while ready.len() < batch_cap {
+            let Some(res) = self.in_flight.next().now_or_never().flatten() else {
+                break;
+            };
+            ready.push(res.unwrap_or_else(|e| {
+                Err(ErrorCode::StorageOther(format!(
+                    "[ANALYZE-TABLE] block fetch task failed: {e}"
+                )))
+            })?);
+        }
+        while self.in_flight.len() + ready.len() < window && *next_pos < scan_blocks.len() {
+            let idx = scan_blocks[*next_pos];
+            *next_pos += 1;
+            self.in_flight.push(spawn_read(idx));
+        }
+        Ok(ready)
+    }
+}
+
 /// Reusable single-segment Async(IO) <-> Sync(CPU) stepper shared by rebase commits.
 pub enum SegmentAnalyzeStepper {
     FetchSeg(Location),
     Plan(FetchedSegment),
     FetchBlk {
         plan: SegmentScanPlan,
-        pos: usize,
+        next_pos: usize,
+        window: BlockFetchWindow,
         changed: bool,
     },
     Sketch {
         plan: SegmentScanPlan,
-        pos: usize,
+        next_pos: usize,
+        window: BlockFetchWindow,
         changed: bool,
-        raw: RawScannedBlock,
+        ready: Vec<RawScannedBlock>,
     },
     Write(PreparedStatsWrite),
     Done,
@@ -563,32 +670,36 @@ impl SegmentAnalyzeStepper {
                 if let Some(plan) = analyzer.plan_segment(fetched, acc)? {
                     *self = Self::FetchBlk {
                         plan,
-                        pos: 0,
+                        next_pos: 0,
+                        window: BlockFetchWindow::default(),
                         changed: false,
                     };
                 }
             }
             Self::Sketch {
                 mut plan,
-                pos,
+                next_pos,
+                window,
                 mut changed,
-                raw,
+                ready,
             } => {
-                let (idx, hll, top_n) =
-                    analyzer.sketch_and_fold_block(raw, plan.rescan_top_n, acc)?;
-                if let Some(hll) = hll {
-                    plan.persisted.block_hlls[idx] = hll;
-                    changed = true;
+                for raw in ready {
+                    let (idx, hll, top_n) =
+                        analyzer.sketch_and_fold_block(raw, plan.rescan_top_n, acc)?;
+                    if let Some(hll) = hll {
+                        plan.persisted.block_hlls[idx] = hll;
+                        changed = true;
+                    }
+                    if let Some(top_n) = top_n {
+                        plan.persisted.block_top_ns[idx] = top_n;
+                        changed = true;
+                    }
                 }
-                if let Some(top_n) = top_n {
-                    plan.persisted.block_top_ns[idx] = top_n;
-                    changed = true;
-                }
-                let next = pos + 1;
-                if next < plan.scan_blocks.len() {
+                if next_pos < plan.scan_blocks.len() || !window.is_empty() {
                     *self = Self::FetchBlk {
                         plan,
-                        pos: next,
+                        next_pos,
+                        window,
                         changed,
                     };
                 } else if changed {
@@ -611,15 +722,26 @@ impl SegmentAnalyzeStepper {
             Self::FetchSeg(loc) => {
                 *self = Self::Plan(analyzer.fetch_segment(loc).await?);
             }
-            Self::FetchBlk { plan, pos, changed } => {
-                let idx = plan.scan_blocks[pos];
-                let meta = plan.block_metas[idx].clone();
-                let raw = analyzer.fetch_block(idx, meta).await?;
+            Self::FetchBlk {
+                plan,
+                mut next_pos,
+                mut window,
+                changed,
+            } => {
+                let ready = window
+                    .next_batch(
+                        &plan.scan_blocks,
+                        &mut next_pos,
+                        analyzer.io_window,
+                        |idx| analyzer.spawn_fetch_block(idx, plan.block_metas[idx].clone()),
+                    )
+                    .await?;
                 *self = Self::Sketch {
                     plan,
-                    pos,
+                    next_pos,
+                    window,
                     changed,
-                    raw,
+                    ready,
                 };
             }
             Self::Write(prepared) => {
@@ -1043,5 +1165,91 @@ mod tests {
             project_block_top_n(&top_n, &columns),
             HashMap::from([(10, requested)])
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_fetch_window_prefetches_concurrently_within_bound_and_aborts_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use tokio::sync::Barrier;
+
+        let io_window = 4usize;
+        let scan_blocks: Vec<usize> = (0..8).collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        // All 4 initial tasks must enter concurrently to pass the barrier (fails if serialized).
+        let barrier = Arc::new(Barrier::new(io_window));
+
+        let mut window = BlockFetchWindow::<usize>::default();
+        let mut next_pos = 0usize;
+        let mut seen = Vec::new();
+        while next_pos < scan_blocks.len() || !window.is_empty() {
+            let ready = window
+                .next_batch(&scan_blocks, &mut next_pos, io_window, |idx| {
+                    let active = active.clone();
+                    let peak = peak.clone();
+                    let barrier = barrier.clone();
+                    databend_common_base::runtime::spawn(async move {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(cur, Ordering::AcqRel);
+                        if idx < io_window {
+                            barrier.wait().await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        Ok(idx)
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(!ready.is_empty());
+            assert!(
+                ready.len() + window.in_flight.len() <= io_window,
+                "resident blocks ({}) + in_flight ({}) exceeded io_window ({io_window})",
+                ready.len(),
+                window.in_flight.len(),
+            );
+            seen.extend(ready);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, scan_blocks);
+        assert_eq!(peak.load(Ordering::Acquire), io_window);
+
+        // Dropping the window mid-scan aborts pending background tasks.
+        let aborted_count = Arc::new(AtomicUsize::new(0));
+        struct DropGuard(Arc<AtomicUsize>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let mut drop_window = BlockFetchWindow::<usize>::default();
+        let mut pos = 0usize;
+        let ready = drop_window
+            .next_batch(&[0, 1, 2, 3], &mut pos, 4, |idx| {
+                let aborted_count = aborted_count.clone();
+                databend_common_base::runtime::spawn(async move {
+                    if idx == 0 {
+                        Ok(idx)
+                    } else {
+                        let _guard = DropGuard(aborted_count);
+                        std::future::pending::<Result<usize>>().await
+                    }
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(ready, vec![0]);
+        assert_eq!(drop_window.in_flight.len(), 3);
+        drop(drop_window);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while aborted_count.load(Ordering::Acquire) < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-flight block fetch tasks were not aborted when window dropped");
     }
 }
