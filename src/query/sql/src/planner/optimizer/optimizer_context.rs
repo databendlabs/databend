@@ -24,6 +24,7 @@ use databend_common_settings::Settings;
 use educe::Educe;
 use parking_lot::RwLock;
 
+use crate::ColumnSet;
 use crate::Metadata;
 use crate::MetadataRef;
 use crate::optimizer::ir::StatContext;
@@ -63,6 +64,10 @@ pub struct OptimizerContext {
     // Enable optimizer tracing
     #[educe(Debug(ignore))]
     enable_trace: RwLock<bool>,
+
+    // Authoritative query/mutation root output columns for top-down required-column estimation.
+    #[educe(Debug(ignore))]
+    output_columns: RwLock<Option<ColumnSet>>,
 }
 
 impl OptimizerContext {
@@ -100,6 +105,7 @@ impl OptimizerContext {
             grouping_sets_to_union,
             flags: RwLock::new(HashMap::new()),
             enable_trace: RwLock::new(false),
+            output_columns: RwLock::new(None),
         })
     }
 
@@ -203,6 +209,14 @@ impl OptimizerContext {
 
     pub fn get_enable_trace(&self) -> bool {
         *self.enable_trace.read()
+    }
+
+    pub fn set_output_columns(&self, output_columns: Option<ColumnSet>) {
+        *self.output_columns.write() = output_columns;
+    }
+
+    pub fn get_output_columns(&self) -> Option<ColumnSet> {
+        self.output_columns.read().clone()
     }
 
     /// Check if a rule is disabled. Equivalent to `is_optimizer_disabled(&rule_id.to_string())`,

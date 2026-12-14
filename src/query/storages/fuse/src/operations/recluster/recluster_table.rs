@@ -326,10 +326,8 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let mutator = Arc::new(
-            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-                .with_vector_full_pass(carry.vector_full_pass.clone()),
-        );
+        let mut mutator = ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
+            .with_vector_full_pass(carry.vector_full_pass.clone());
 
         // Carry is tied to the current cluster key because cached block metas
         // may be normalized during candidate probing.
@@ -353,10 +351,15 @@ impl FuseTable {
         // LIMIT is applied to scan/window sizing, not task selection. It is a
         // soft scan bound because recluster still keeps a minimum candidate window.
         let chunk_size = segment_limit.max(max_threads * 4);
-        // LIMIT also caps one candidate window; select_segments treats this as
-        // a soft upper bound when hotspot blocks are inseparable.
         let max_seg_num =
             segment_limit.min((max_threads * 2).max(DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW));
+        // Only scalar Linear uses shared placement. Range builds a separate mutator
+        // and keeps its fixed windows and wave budgets.
+        let cap = segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM);
+        if mutator.task_budget.is_some() && cap > max_seg_num {
+            mutator.properties.max_window_segments = Some(cap);
+        }
+        let mutator = Arc::new(mutator);
 
         // Snapshot index for carry validation and task materialization.
         let live_segments = snapshot
@@ -526,7 +529,9 @@ impl FuseTable {
                     let decode_semaphore = decode_semaphore
                         .get_or_insert_with(|| Arc::new(Semaphore::new(max_threads * 2)))
                         .clone();
-                    let mut segment_windows = segment_windows.into_iter();
+                    // Bound concurrent decoding when windows grow, always admitting one.
+                    let probe_segments = probe_parallelism * max_seg_num * 2;
+                    let mut segment_windows = segment_windows.into_iter().peekable();
                     while early_accept_count < mutator.max_tasks {
                         // Early accepts are competitors, not resource reservations.
                         // Each window may propose a complete executor-feasible batch.
@@ -535,10 +540,17 @@ impl FuseTable {
                             |budget| budget.max_tasks(),
                         );
 
-                        let batch = segment_windows
-                            .by_ref()
-                            .take(probe_parallelism)
-                            .collect::<Vec<_>>();
+                        let mut batch = Vec::with_capacity(probe_parallelism);
+                        let mut segments = 0;
+                        while let Some(window) = segment_windows.next_if(|window| {
+                            batch.is_empty()
+                                || batch.len() < probe_parallelism
+                                    && (mutator.properties.max_window_segments.is_none()
+                                        || segments + window.len() <= probe_segments)
+                        }) {
+                            segments += window.len();
+                            batch.push(window);
+                        }
                         if batch.is_empty() {
                             break;
                         }

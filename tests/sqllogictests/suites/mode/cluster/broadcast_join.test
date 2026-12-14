@@ -634,6 +634,69 @@ DROP TABLE t_bcast_lim_l
 statement ok
 DROP TABLE t_bcast_lim_r
 
+# Multi-block distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI covering dense bitset sync
+# (high match rate), sparse ID sync (low match rate), and zero matches, verified against shuffle.
+statement ok
+CREATE TABLE t_sync_probe (k INT NOT NULL)
+
+statement ok
+INSERT INTO t_sync_probe SELECT number FROM numbers(200)
+
+statement ok
+INSERT INTO t_sync_probe SELECT number + 200 FROM numbers(200)
+
+statement ok
+CREATE TABLE t_sync_build (k INT NOT NULL, v VARCHAR NOT NULL)
+
+statement ok
+INSERT INTO t_sync_build SELECT number, concat('r0_', number::VARCHAR) FROM numbers(250)
+
+statement ok
+INSERT INTO t_sync_build SELECT number + 250, concat('r1_', (number + 250)::VARCHAR) FROM numbers(250)
+
+query II
+SELECT count(*), count(l.k) FROM t_sync_probe l RIGHT OUTER JOIN t_sync_build r ON l.k = r.k
+----
+500 400
+
+query I
+SELECT count(*) FROM t_sync_probe l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+400
+
+query II
+SELECT count(*), min(r.k) FROM t_sync_probe l RIGHT ANTI JOIN t_sync_build r ON l.k = r.k
+----
+100 400
+
+# Sparse match rate (2 matched out of 500 build rows -> sparse ID sync path)
+query II
+SELECT count(*), sum(r.k) FROM (SELECT k FROM t_sync_probe WHERE k IN (5, 395)) l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+2 400
+
+query II
+SELECT count(*), count(l.k) FROM (SELECT k FROM t_sync_probe WHERE k IN (5, 395)) l RIGHT OUTER JOIN t_sync_build r ON l.k = r.k
+----
+500 2
+
+# Zero matches (empty sync path)
+query I
+SELECT count(*) FROM (SELECT k FROM t_sync_probe WHERE k < 0) l RIGHT ANTI JOIN t_sync_build r ON l.k = r.k
+----
+500
+
+query I
+SELECT count(*) FROM (SELECT k FROM t_sync_probe WHERE k < 0) l RIGHT SEMI JOIN t_sync_build r ON l.k = r.k
+----
+0
+
+statement ok
+DROP TABLE t_sync_probe
+
+statement ok
+DROP TABLE t_sync_build
+
 statement ok
 SET disable_join_reorder = 0
 
@@ -700,3 +763,82 @@ DROP TABLE t_serial_probe_l
 
 statement ok
 DROP TABLE t_serial_probe_r
+
+# Broadcast byte budget prunes unreferenced build columns while still rejecting projected VARIANT builds
+statement ok
+CREATE TABLE t_budget_probe (k BIGINT NOT NULL, v VARCHAR NOT NULL)
+
+statement ok
+INSERT INTO t_budget_probe SELECT number, concat('p_', number::VARCHAR) FROM numbers(5000)
+
+statement ok
+CREATE TABLE t_budget_wide (k BIGINT NOT NULL, nm VARCHAR NOT NULL, payload VARIANT NOT NULL)
+
+statement ok
+INSERT INTO t_budget_wide SELECT number, concat('n_', number::VARCHAR), parse_json(concat('{"k":', number::VARCHAR, '}')) FROM numbers(200)
+
+statement ok
+CREATE TABLE t_budget_mid (ok BIGINT NOT NULL, ck BIGINT NOT NULL, payload VARIANT NOT NULL)
+
+statement ok
+INSERT INTO t_budget_mid SELECT number, number, parse_json(concat('{"m":', number::VARCHAR, '}')) FROM numbers(600)
+
+statement ok
+SET disable_join_reorder = 1
+
+statement ok
+SET enable_cbo = 1
+
+statement ok
+SET max_memory_usage = 1048576
+
+# Projected VARIANT column (~800 KiB) exceeds the 256 KiB wide broadcast cap -> Hash Shuffle
+query T
+EXPLAIN SELECT p.k, b.payload FROM t_budget_probe p INNER JOIN t_budget_wide b ON p.k = b.k
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Hash(b.k (#2))
+<slt:ignore>t_budget_wide
+<slt:ignore>── exchange type: Hash(p.k (#0))
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+# Unreferenced VARIANT column is pruned from the broadcast budget -> Broadcast
+query T
+EXPLAIN SELECT count(*) FROM t_budget_probe p INNER JOIN t_budget_wide b ON p.k = b.k
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>t_budget_wide
+<slt:ignore>── TableScan(Probe)
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+# Multi-table build subtree with unreferenced VARIANT columns stays Broadcast through nested Joins
+query T
+EXPLAIN SELECT d.nm, p.v FROM t_budget_probe p INNER JOIN (SELECT m.ok, w.nm FROM t_budget_mid m INNER JOIN t_budget_wide w ON m.ck = w.k) d ON p.k = d.ok
+----
+<slt:ignore>HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>── HashJoin
+<slt:ignore>── exchange type: Broadcast
+<slt:ignore>t_budget_wide
+<slt:ignore>t_budget_mid
+<slt:ignore>── TableScan(Probe)
+<slt:ignore>t_budget_probe
+<slt:ignore>
+
+statement ok
+UNSET max_memory_usage
+
+statement ok
+SET disable_join_reorder = 0
+
+statement ok
+DROP TABLE t_budget_probe
+
+statement ok
+DROP TABLE t_budget_wide
+
+statement ok
+DROP TABLE t_budget_mid
