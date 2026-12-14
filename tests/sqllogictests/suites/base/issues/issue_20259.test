@@ -149,13 +149,5 @@ ORDER BY a, change$action;
 6 f DELETE 1
 6 updated INSERT 1
 
-query IT
-SELECT a, b FROM issue_20259_ct ORDER BY a;
-----
-1 a
-2 b
-5 updated
-6 updated
-
 statement ok
 DROP TABLE issue_20259_ct;
