@@ -646,174 +646,249 @@ impl DictLoserTree {
     }
 }
 
-/// Per-source compact bitset tracking which outputs reference each `old_term_ord`, paired with a
+/// Per-source routing table tracking which outputs reference each `old_term_ord`, paired with a
 /// zero-HashMap CSR remap table `(old_term_ord, output) -> new_term_ord`.
 ///
-/// For `num_outputs <= 64`, each term uses a single `u64` mask (`1` word):
-/// - Terms used by 1 output store `new_term_ord` inline in `single_or_offset[t]`.
-/// - Terms used by `>= 2` outputs store a base offset into `multi_ords`, indexed in 2 cycles via
-///   `(mask & ((1u64 << output) - 1)).count_ones()`.
-///
-/// Worst-case total memory across all sources is bounded by `<= num_values * 4 bytes` (no
-/// `O * S * num_terms` blowup).
-struct SourceTermRouting {
-    words_per_term: usize,
-    bits: Vec<u64>,
-    single_or_offset: Vec<u32>,
-    multi_ords: Vec<u32>,
+/// - For `num_outputs <= 64` (`SingleWord`), each term uses one `u64` mask (8 bytes/term): terms
+///   used by 1 output store `new_term_ord` inline in `single_or_offset[t]`, and multi-output terms
+///   index `multi_ords` in 2 cycles via `(mask & ((1u64 << output) - 1)).count_ones()`.
+/// - For `num_outputs > 64` (`Sparse`), stores a strictly sparse CSR `(offsets, outputs, new_ords)`
+///   (or a single `full_output` slot when the whole source lands in one output) so memory stays
+///   `O(num_terms + distinct_pairs)` instead of `O(num_terms * num_outputs)`.
+enum SourceTermRouting {
+    SingleWord {
+        bits: Vec<u64>,
+        single_or_offset: Vec<u32>,
+        multi_ords: Vec<u32>,
+    },
+    Sparse {
+        num_terms: usize,
+        full_output: Option<u32>,
+        pending_pairs: Vec<(u32, u32)>,
+        offsets: Vec<u32>,
+        outputs: Vec<u32>,
+        new_ords: Vec<u32>,
+    },
 }
 
 impl SourceTermRouting {
     fn new(num_terms: usize, num_outputs: usize) -> Self {
-        let words_per_term = num_outputs.div_ceil(64).max(1);
-        Self {
-            words_per_term,
-            bits: vec![0u64; num_terms * words_per_term],
-            single_or_offset: vec![0u32; num_terms],
-            multi_ords: Vec::new(),
+        if num_outputs <= 64 {
+            Self::SingleWord {
+                bits: vec![0u64; num_terms],
+                single_or_offset: vec![0u32; num_terms],
+                multi_ords: Vec::new(),
+            }
+        } else {
+            Self::Sparse {
+                num_terms,
+                full_output: None,
+                pending_pairs: Vec::new(),
+                offsets: Vec::new(),
+                outputs: Vec::new(),
+                new_ords: Vec::new(),
+            }
         }
     }
 
     #[inline(always)]
     fn mark(&mut self, term_ord: usize, output: usize) {
-        if self.words_per_term == 1 {
-            self.bits[term_ord] |= 1u64 << output;
-        } else {
-            self.bits[term_ord * self.words_per_term + (output >> 6)] |= 1u64 << (output & 63);
+        match self {
+            Self::SingleWord { bits, .. } => {
+                bits[term_ord] |= 1u64 << output;
+            }
+            Self::Sparse { pending_pairs, .. } => {
+                if pending_pairs.len() == pending_pairs.capacity() && pending_pairs.len() >= 131_072
+                {
+                    pending_pairs.sort_unstable();
+                    pending_pairs.dedup();
+                }
+                pending_pairs.push((term_ord as u32, output as u32));
+            }
         }
     }
 
     fn mark_all_terms(&mut self, num_terms: usize, output: usize) {
-        if self.words_per_term == 1 {
-            let bit = 1u64 << output;
-            for m in &mut self.bits[..num_terms] {
-                *m |= bit;
+        match self {
+            Self::SingleWord { bits, .. } => {
+                let bit = 1u64 << output;
+                for m in &mut bits[..num_terms] {
+                    *m |= bit;
+                }
             }
-        } else {
-            let word = output >> 6;
-            let bit = 1u64 << (output & 63);
-            for t in 0..num_terms {
-                self.bits[t * self.words_per_term + word] |= bit;
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn contains(&self, term_ord: usize, output: usize) -> bool {
-        if self.words_per_term == 1 {
-            (self.bits[term_ord] & (1u64 << output)) != 0
-        } else {
-            (self.bits[term_ord * self.words_per_term + (output >> 6)] & (1u64 << (output & 63)))
-                != 0
-        }
-    }
-
-    #[inline(always)]
-    fn union_into(&self, term_ord: usize, acc: &mut [u64]) {
-        if self.words_per_term == 1 {
-            acc[0] |= self.bits[term_ord];
-        } else {
-            let base = term_ord * self.words_per_term;
-            for (dst, &src) in acc
-                .iter_mut()
-                .zip(&self.bits[base..base + self.words_per_term])
-            {
-                *dst |= src;
+            Self::Sparse { full_output, .. } => {
+                *full_output = Some(output as u32);
             }
         }
     }
 
     #[inline(always)]
-    fn popcount(&self, term_ord: usize) -> u32 {
-        if self.words_per_term == 1 {
-            self.bits[term_ord].count_ones()
-        } else {
-            let base = term_ord * self.words_per_term;
-            self.bits[base..base + self.words_per_term]
-                .iter()
-                .map(|w| w.count_ones())
-                .sum()
+    fn single_word_mask(&self, term_ord: usize) -> u64 {
+        match self {
+            Self::SingleWord { bits, .. } => bits[term_ord],
+            Self::Sparse { .. } => {
+                unreachable!("single_word_mask only used when num_outputs <= 64")
+            }
         }
     }
 
     #[inline(always)]
-    fn rank(&self, term_ord: usize, output: usize) -> usize {
-        if self.words_per_term == 1 {
-            let mask = (1u64 << output) - 1;
-            (self.bits[term_ord] & mask).count_ones() as usize
-        } else {
-            let base = term_ord * self.words_per_term;
-            let word = output >> 6;
-            let bit = output & 63;
-            let mut r = 0usize;
-            for w in 0..word {
-                r += self.bits[base + w].count_ones() as usize;
+    fn push_outputs(&self, term_ord: usize, out: &mut Vec<u32>) {
+        match self {
+            Self::SingleWord { .. } => {
+                unreachable!("push_outputs only used when num_outputs > 64")
             }
-            let mask = (1u64 << bit) - 1;
-            r + (self.bits[base + word] & mask).count_ones() as usize
+            Self::Sparse {
+                full_output,
+                offsets,
+                outputs,
+                ..
+            } => {
+                if let Some(full) = *full_output {
+                    out.push(full);
+                } else {
+                    let start = offsets[term_ord] as usize;
+                    let end = offsets[term_ord + 1] as usize;
+                    out.extend_from_slice(&outputs[start..end]);
+                }
+            }
         }
     }
 
     fn finalize_layout(&mut self) {
-        let num_terms = self.single_or_offset.len();
-        let mut multi_total = 0usize;
-        if self.words_per_term == 1 {
-            for t in 0..num_terms {
-                let m = self.bits[t];
-                if m & m.wrapping_sub(1) != 0 {
-                    self.single_or_offset[t] = multi_total as u32;
-                    multi_total += m.count_ones() as usize;
+        match self {
+            Self::SingleWord {
+                bits,
+                single_or_offset,
+                multi_ords,
+            } => {
+                let num_terms = single_or_offset.len();
+                let mut multi_total = 0usize;
+                for t in 0..num_terms {
+                    let m = bits[t];
+                    if m & m.wrapping_sub(1) != 0 {
+                        single_or_offset[t] = multi_total as u32;
+                        multi_total += m.count_ones() as usize;
+                    }
                 }
+                *multi_ords = vec![0u32; multi_total];
             }
-        } else {
-            for t in 0..num_terms {
-                let pop = self.popcount(t);
-                if pop >= 2 {
-                    self.single_or_offset[t] = multi_total as u32;
-                    multi_total += pop as usize;
+            Self::Sparse {
+                num_terms,
+                full_output,
+                pending_pairs,
+                offsets,
+                outputs,
+                new_ords,
+            } => {
+                if full_output.is_some() {
+                    *new_ords = vec![0u32; *num_terms];
+                    return;
                 }
+                let mut pairs = std::mem::take(pending_pairs);
+                pairs.sort_unstable();
+                pairs.dedup();
+                *offsets = vec![0u32; *num_terms + 1];
+                for &(t, _) in &pairs {
+                    offsets[t as usize + 1] += 1;
+                }
+                for t in 0..*num_terms {
+                    offsets[t + 1] += offsets[t];
+                }
+                *outputs = pairs.into_iter().map(|(_, o)| o).collect();
+                *new_ords = vec![0u32; outputs.len()];
             }
         }
-        self.multi_ords = vec![0u32; multi_total];
     }
 
     #[inline(always)]
-    fn set_new_ord(&mut self, term_ord: usize, output: usize, new_ord: u32) {
-        if self.words_per_term == 1 {
-            let m = self.bits[term_ord];
-            if m & (m - 1) == 0 {
-                self.single_or_offset[term_ord] = new_ord;
-            } else {
-                let off = self.single_or_offset[term_ord] as usize;
-                let rank = (m & ((1u64 << output) - 1)).count_ones() as usize;
-                self.multi_ords[off + rank] = new_ord;
+    fn try_set_new_ord(&mut self, term_ord: usize, output: usize, new_ord: u32) {
+        match self {
+            Self::SingleWord {
+                bits,
+                single_or_offset,
+                multi_ords,
+            } => {
+                let m = bits[term_ord];
+                if (m & (1u64 << output)) == 0 {
+                    return;
+                }
+                if m & (m - 1) == 0 {
+                    single_or_offset[term_ord] = new_ord;
+                } else {
+                    let off = single_or_offset[term_ord] as usize;
+                    let rank = (m & ((1u64 << output) - 1)).count_ones() as usize;
+                    multi_ords[off + rank] = new_ord;
+                }
             }
-        } else if self.popcount(term_ord) == 1 {
-            self.single_or_offset[term_ord] = new_ord;
-        } else {
-            let off = self.single_or_offset[term_ord] as usize;
-            let rank = self.rank(term_ord, output);
-            self.multi_ords[off + rank] = new_ord;
+            Self::Sparse {
+                full_output,
+                offsets,
+                outputs,
+                new_ords,
+                ..
+            } => {
+                let out_u32 = output as u32;
+                if let Some(full) = *full_output {
+                    if full == out_u32 {
+                        new_ords[term_ord] = new_ord;
+                    }
+                    return;
+                }
+                let start = offsets[term_ord] as usize;
+                let end = offsets[term_ord + 1] as usize;
+                let slice = &outputs[start..end];
+                if slice.len() == 1 {
+                    if slice[0] == out_u32 {
+                        new_ords[start] = new_ord;
+                    }
+                } else if let Ok(pos) = slice.binary_search(&out_u32) {
+                    new_ords[start + pos] = new_ord;
+                }
+            }
         }
     }
 
     #[inline(always)]
     fn get_new_ord(&self, term_ord: usize, output: usize) -> u64 {
-        if self.words_per_term == 1 {
-            let m = self.bits[term_ord];
-            if m & (m - 1) == 0 {
-                u64::from(self.single_or_offset[term_ord])
-            } else {
-                let off = self.single_or_offset[term_ord] as usize;
-                let rank = (m & ((1u64 << output) - 1)).count_ones() as usize;
-                u64::from(self.multi_ords[off + rank])
+        match self {
+            Self::SingleWord {
+                bits,
+                single_or_offset,
+                multi_ords,
+            } => {
+                let m = bits[term_ord];
+                if m & (m - 1) == 0 {
+                    u64::from(single_or_offset[term_ord])
+                } else {
+                    let off = single_or_offset[term_ord] as usize;
+                    let rank = (m & ((1u64 << output) - 1)).count_ones() as usize;
+                    u64::from(multi_ords[off + rank])
+                }
             }
-        } else if self.popcount(term_ord) == 1 {
-            u64::from(self.single_or_offset[term_ord])
-        } else {
-            let off = self.single_or_offset[term_ord] as usize;
-            let rank = self.rank(term_ord, output);
-            u64::from(self.multi_ords[off + rank])
+            Self::Sparse {
+                full_output,
+                offsets,
+                outputs,
+                new_ords,
+                ..
+            } => {
+                if full_output.is_some() {
+                    return u64::from(new_ords[term_ord]);
+                }
+                let start = offsets[term_ord] as usize;
+                let end = offsets[term_ord + 1] as usize;
+                let slice = &outputs[start..end];
+                if slice.len() == 1 {
+                    debug_assert_eq!(slice[0], output as u32);
+                    u64::from(new_ords[start])
+                } else {
+                    let pos = slice
+                        .binary_search(&(output as u32))
+                        .expect("routed output present in sparse CSR");
+                    u64::from(new_ords[start + pos])
+                }
+            }
         }
     }
 }
@@ -1147,8 +1222,7 @@ fn merge_dict_column_all_outputs(
         .iter()
         .map(|&active| active.then(FastVoidSSTableWriter::new))
         .collect();
-    let words = num_outputs.div_ceil(64).max(1);
-    let mut combined_mask = vec![0u64; words];
+    let mut active_outputs: Vec<u32> = Vec::new();
 
     let mut tree = DictLoserTree::build(readers, &mut scratch.decompressor)?;
     while tree.next_term(
@@ -1156,27 +1230,43 @@ fn merge_dict_column_all_outputs(
         &mut scratch.matching,
         &mut scratch.decompressor,
     )? {
-        combined_mask.fill(0);
-        for &(s, old_ord) in &scratch.matching {
-            if let Some(route) = routing[s].as_ref() {
-                route.union_into(old_ord as usize, &mut combined_mask);
-            }
-        }
         let key = scratch.current_key.as_slice();
-        for (word_idx, &word_val) in combined_mask.iter().enumerate() {
-            let mut rem = word_val;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let out = (word_idx << 6) + bit;
+        if num_outputs <= 64 {
+            let mut combined_mask = 0u64;
+            for &(s, old_ord) in &scratch.matching {
+                if let Some(route) = routing[s].as_ref() {
+                    combined_mask |= route.single_word_mask(old_ord as usize);
+                }
+            }
+            while combined_mask != 0 {
+                let out = combined_mask.trailing_zeros() as usize;
+                combined_mask &= combined_mask - 1;
                 let writer = writers[out].as_mut().expect("active output writer");
                 let new_ord = writer.num_terms();
                 writer.insert(key, &mut scratch.compressor, &mut scratch.compressed_buf)?;
                 for &(s, old_ord) in &scratch.matching {
-                    if let Some(route) = routing[s].as_mut()
-                        && route.contains(old_ord as usize, out)
-                    {
-                        route.set_new_ord(old_ord as usize, out, new_ord);
+                    if let Some(route) = routing[s].as_mut() {
+                        route.try_set_new_ord(old_ord as usize, out, new_ord);
+                    }
+                }
+            }
+        } else {
+            active_outputs.clear();
+            for &(s, old_ord) in &scratch.matching {
+                if let Some(route) = routing[s].as_ref() {
+                    route.push_outputs(old_ord as usize, &mut active_outputs);
+                }
+            }
+            active_outputs.sort_unstable();
+            active_outputs.dedup();
+            for &out_u32 in &active_outputs {
+                let out = out_u32 as usize;
+                let writer = writers[out].as_mut().expect("active output writer");
+                let new_ord = writer.num_terms();
+                writer.insert(key, &mut scratch.compressor, &mut scratch.compressed_buf)?;
+                for &(s, old_ord) in &scratch.matching {
+                    if let Some(route) = routing[s].as_mut() {
+                        route.try_set_new_ord(old_ord as usize, out, new_ord);
                     }
                 }
             }
@@ -2267,19 +2357,38 @@ mod tests {
     }
 
     #[test]
-    fn test_fast_fields_more_than_64_outputs_bitset_path() {
-        // 70 outputs exercises the multi-word (> 64 outputs) `SourceTermRouting` bitset path.
+    fn test_fast_fields_more_than_64_outputs_sparse_csr_path() {
+        // 131 outputs exercises the sparse CSR (> 64 outputs) `SourceTermRouting` path across both
+        // a split multi-output source (c0, with shared, unique, optional, and multivalued terms)
+        // and a full single-output source (c1, exercising `full_output`).
         let c0 = build_columnar(
             |w| {
-                for r in 0..140u32 {
+                for r in 0..260u32 {
                     w.record_str(r, "shared", &format!("k{}", r % 5));
                     w.record_str(r, "unique", &format!("u{r:04}"));
+                    if r % 3 != 0 {
+                        w.record_str(r, "opt", &format!("o{}", r % 7));
+                    }
+                    w.record_str(r, "mv", &format!("m{}", r % 4));
+                    if r % 2 == 0 {
+                        w.record_str(r, "mv", &format!("m_extra_{}", r % 3));
+                    }
                     w.record_numerical(r, "n", i64::from(r));
                 }
             },
-            140,
+            260,
         );
-        let outputs: Vec<Vec<SourceRows>> = (0..70u32)
+        let c1 = build_columnar(
+            |w| {
+                for r in 0..20u32 {
+                    w.record_str(r, "shared", &format!("k{}", r % 5));
+                    w.record_str(r, "unique", &format!("full_{r:04}"));
+                    w.record_numerical(r, "n", i64::from(1000 + r));
+                }
+            },
+            20,
+        );
+        let mut outputs: Vec<Vec<SourceRows>> = (0..130u32)
             .map(|o| {
                 vec![SourceRows {
                     source: 0,
@@ -2287,16 +2396,41 @@ mod tests {
                 }]
             })
             .collect();
-        let mapping = RowMapping::build(&[140], outputs).unwrap();
-        let columnars = [c0];
+        outputs.push(vec![SourceRows {
+            source: 1,
+            rows: 0..20,
+        }]);
+        let mapping = RowMapping::build(&[260, 20], outputs).unwrap();
+        let columnars = [c0, c1];
         let merged = run_multi_output_merge(&columnars, &mapping);
         for (o, actual) in merged.iter().enumerate() {
             let expected = reference_merge_columnar(&columnars, &mapping, o);
             assert_eq!(
                 actual.bytes.as_slice(),
                 expected.as_slice(),
-                "output {o} (70-output path) differed from merge_columnar"
+                "output {o} (131-output sparse CSR path) differed from merge_columnar"
             );
+        }
+
+        // Verify sparse routing uses O(num_terms + distinct_pairs) rather than dense O(terms*outputs).
+        let mut sparse = SourceTermRouting::new(1000, 4096);
+        for t in 0..1000 {
+            sparse.mark(t, (t * 7) % 4096);
+            sparse.mark(t, (t * 7) % 4096); // duplicate
+        }
+        sparse.finalize_layout();
+        match &sparse {
+            SourceTermRouting::Sparse {
+                offsets,
+                outputs,
+                new_ords,
+                ..
+            } => {
+                assert_eq!(offsets.len(), 1001);
+                assert_eq!(outputs.len(), 1000);
+                assert_eq!(new_ords.len(), 1000);
+            }
+            SourceTermRouting::SingleWord { .. } => panic!("expected Sparse variant"),
         }
     }
 }

@@ -423,6 +423,9 @@ fn write_fieldnorms(
 /// Token total of `field` for the output. Exact for a source that lies entirely in the output;
 /// otherwise estimated from fieldnorms, as Tantivy does for segments with deletes. Only BM25's
 /// average length depends on it.
+///
+/// Visits only the rows routed to `output` via `mapping.output_lineage(output)` so total work
+/// across all outputs is `O(N)` instead of `O(O * N)`.
 fn total_num_tokens(
     sources: &[MergeSourceReader],
     mapping: &RowMapping,
@@ -430,6 +433,8 @@ fn total_num_tokens(
     field: Field,
 ) -> tantivy::Result<u64> {
     let mut total = 0u64;
+    let mut partial_fieldnorms: Vec<Option<FieldNormReader>> = vec![None; sources.len()];
+    let mut has_partial = false;
     for (source_ord, source) in sources.iter().enumerate() {
         let rows = mapping.rows_in(source_ord, output);
         if rows == 0 {
@@ -440,20 +445,26 @@ fn total_num_tokens(
             total += source_total;
             continue;
         }
-        let num_rows = mapping.source_rows(source_ord);
         match source.reader.fieldnorms_readers().get_field(field)? {
             Some(fieldnorms) => {
-                for row in 0..num_rows {
-                    if mapping.destination(source_ord, row).0 as usize == output {
-                        total += u64::from(FieldNormReader::id_to_fieldnorm(
-                            fieldnorms.fieldnorm_id(row),
-                        ));
-                    }
-                }
+                partial_fieldnorms[source_ord] = Some(fieldnorms);
+                has_partial = true;
             }
             None => {
+                let num_rows = mapping.source_rows(source_ord);
                 let ratio = rows as f64 / num_rows as f64;
                 total += (source_total as f64 * ratio) as u64;
+            }
+        }
+    }
+    if has_partial {
+        for lineage in mapping.output_lineage(output) {
+            if let Some(fieldnorms) = &partial_fieldnorms[lineage.source as usize] {
+                for row in lineage.rows.clone() {
+                    total += u64::from(FieldNormReader::id_to_fieldnorm(
+                        fieldnorms.fieldnorm_id(row),
+                    ));
+                }
             }
         }
     }

@@ -254,7 +254,7 @@ pub fn build_recluster_index_merge_pipeline(
     let total_sources = state.inputs.source_rows().len() * state.inputs.specs().len();
     // Source openers spend most of their time awaiting async object-storage GETs without holding
     // executor threads, so allow higher async I/O concurrency than CPU `threads` (up to 128).
-    let openers = (threads * 4).clamp(threads, 128).min(total_sources.max(1));
+    let openers = opener_concurrency(threads, total_sources);
     let mut items = Vec::with_capacity(openers);
     for _ in 0..openers {
         let output = OutputPort::create();
@@ -358,4 +358,29 @@ pub fn build_recluster_index_merge_pipeline(
         vec![output],
     )]));
     Ok(())
+}
+
+/// Async source-opener concurrency for index merge: scales above CPU `threads` for object-storage
+/// GET latency while staying bounded to `<= 128` and never panicking when `threads > 128`.
+fn opener_concurrency(threads: usize, total_sources: usize) -> usize {
+    threads
+        .max(1)
+        .saturating_mul(4)
+        .min(128)
+        .min(total_sources.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opener_concurrency;
+
+    #[test]
+    fn test_opener_concurrency_bounds() {
+        assert_eq!(opener_concurrency(16, 80), 64);
+        assert_eq!(opener_concurrency(16, 10), 10);
+        assert_eq!(opener_concurrency(256, 2), 2);
+        assert_eq!(opener_concurrency(256, 500), 128);
+        assert_eq!(opener_concurrency(1024, 500), 128);
+        assert_eq!(opener_concurrency(0, 0), 1);
+    }
 }
