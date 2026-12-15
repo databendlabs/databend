@@ -15,6 +15,7 @@
 use crate::pipelines::processors::transforms::InnerHashJoin;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::memory::AntiLeftHashJoin;
+use crate::pipelines::processors::transforms::memory::OuterFullHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterRightHashJoin;
 use crate::pipelines::processors::transforms::memory::RightSemiAntiHashJoin;
@@ -49,6 +50,13 @@ impl GraceMemoryJoin for AntiLeftHashJoin {
 }
 
 impl GraceMemoryJoin for OuterRightHashJoin {
+    fn reset_memory(&mut self) {
+        self.finished = false;
+        self.basic_hash_join.reset();
+    }
+}
+
+impl GraceMemoryJoin for OuterFullHashJoin {
     fn reset_memory(&mut self) {
         self.finished = false;
         self.basic_hash_join.reset();
