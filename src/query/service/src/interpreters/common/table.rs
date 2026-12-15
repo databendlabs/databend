@@ -37,11 +37,7 @@ pub(crate) fn check_expected_table_id(actual_id: u64, expected_id: Option<u64>) 
     Ok(())
 }
 
-/// Whether the writes into the table must run on the node that owns the session.
-///
-/// The AUTOINCREMENT counters of a temporary table live in the session's temporary table
-/// manager, so only that node can generate the values. The query feeding the write can
-/// still run on the cluster.
+/// AUTOINCREMENT counters of a temporary table exist only on the node that owns the session.
 pub(crate) fn requires_local_write(table_info: &TableInfo) -> bool {
     table_info.meta.options.contains_key(OPT_KEY_TEMP_PREFIX)
         && table_info

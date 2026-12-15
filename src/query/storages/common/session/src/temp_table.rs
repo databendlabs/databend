@@ -68,12 +68,8 @@ pub struct TempTblMgr {
     // Atomic CTAS tables that have not been published yet.
     staged_tables: HashMap<u64, TempTable>,
 
-    // AUTOINCREMENT counters by table id and column id. Each holds the distance already
-    // handed out from the start value of the column.
-    //
-    // Temporary table ids are only unique within a manager, so the counters live here
-    // instead of in the meta-service. They are kept apart from `TempTable`, which a
-    // transaction copies and writes back, so a commit cannot move a counter back.
+    // AUTOINCREMENT counters by table id and column id, as offsets from the start value.
+    // Kept out of `TempTable`, which a transaction copies and writes back.
     auto_increments: HashMap<u64, HashMap<u32, u64>>,
 }
 
@@ -283,11 +279,7 @@ impl TempTblMgr {
         table
     }
 
-    /// Allocates `count` values of the AUTOINCREMENT column `column_id` of a temporary table
-    /// and returns the range `[start, end)`, which holds values `start + i * step`.
-    ///
-    /// Only the node that owns the session has the table, so a node running a fragment of
-    /// another node's query fails here instead of handing out values of its own.
+    /// Allocates `count` AUTOINCREMENT values and returns the range `[start, end)`.
     pub fn next_auto_increment(
         &mut self,
         table_id: u64,

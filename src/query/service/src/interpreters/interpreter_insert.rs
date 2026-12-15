@@ -178,8 +178,6 @@ pub fn build_insert_select_physical_plan(
     };
     let input_prepared = input_prepared || needs_pk_route;
 
-    // A write that must stay on this node goes above the Merge, the query still runs on the
-    // cluster.
     if table.support_distributed_insert()
         && !requires_local_write(&table_info)
         && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
