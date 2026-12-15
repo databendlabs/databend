@@ -23,12 +23,12 @@
 //! The domain is columns, literals, calls but `grouping()`, casts, tuples,
 //! arrays, maps, accesses with literal paths, IN lists and special functions
 //! that do not depend on the session. Ordinary keys also have set-returning,
-//! lambda, async and user-defined functions, and functions with parameters;
-//! a lambda parameter is identified by its position. An ordinary key out of
-//! the domain is only matched where its SELECT item is named. A key of
-//! grouping sets out of it is rejected, but for
-//! subqueries in a SELECT item that GROUP BY names by position or alias: the
-//! item reads the key output itself, and nothing is matched to it.
+//! lambda, async, user-defined and session functions, and functions with
+//! parameters; a lambda parameter is identified by its position. An ordinary
+//! key out of the domain is only matched where its SELECT item is named. A
+//! key of grouping sets out of it is rejected, but for subqueries in a SELECT
+//! item that GROUP BY names by position or alias: the item reads the key
+//! output itself, and nothing is matched to it.
 //!
 //! Details:
 //! - `t.a + 1` is the key `a + 1`, `1 + a` is not, and `get(j, 'x')`, an
@@ -69,6 +69,7 @@ use super::super::CoreExprId;
 use super::super::TypeCheckAdapter;
 use super::super::TypeChecker;
 use super::super::async_functions::CoreAsyncFunction;
+use super::super::lambda::LambdaBodyState;
 use super::super::scalar_fold::BoundScalar;
 use super::super::special_function::SpecialFunction;
 use super::context_chain;
@@ -112,14 +113,12 @@ enum NodeTag {
         index: usize,
     },
     Async(String),
-    Udf {
-        name: String,
-        arg_names: Vec<String>,
-    },
+    Udf(String),
     ScalarFunction {
         func_name: &'static str,
         params: Vec<String>,
     },
+    Session(&'static str),
 }
 
 impl NodeTag {
@@ -131,8 +130,9 @@ impl NodeTag {
                 | NodeTag::Lambda { .. }
                 | NodeTag::LambdaParam { .. }
                 | NodeTag::Async(_)
-                | NodeTag::Udf { .. }
+                | NodeTag::Udf(_)
                 | NodeTag::ScalarFunction { .. }
+                | NodeTag::Session(_)
         )
     }
 }
@@ -285,9 +285,8 @@ fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
     }
 }
 
-/// `None` for a function that depends on the session.
-fn special_function_tag(function: &SpecialFunction) -> Option<String> {
-    Some(match function {
+fn special_function_tag(function: &SpecialFunction) -> NodeTag {
+    NodeTag::Special(match function {
         SpecialFunction::Coalesce { .. } => "coalesce".to_string(),
         SpecialFunction::Decode { .. } => "decode".to_string(),
         SpecialFunction::ArraySort {
@@ -310,13 +309,13 @@ fn special_function_tag(function: &SpecialFunction) -> Option<String> {
         } => format!("{func_name}/{ignore_nulls}"),
         SpecialFunction::DecodeString { func_name, .. }
         | SpecialFunction::Scalar { func_name, .. } => func_name.to_string(),
-        SpecialFunction::Namespace(_)
-        | SpecialFunction::Session(_)
-        | SpecialFunction::Auth(_)
-        | SpecialFunction::IsRoleInSession { .. }
-        | SpecialFunction::Timezone
-        | SpecialFunction::LastQueryId { .. }
-        | SpecialFunction::GetVariable { .. } => return None,
+        SpecialFunction::Namespace(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::Session(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::Auth(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::IsRoleInSession { .. } => return NodeTag::Session("is_role_in_session"),
+        SpecialFunction::Timezone => return NodeTag::Session("timezone"),
+        SpecialFunction::LastQueryId { .. } => return NodeTag::Session("last_query_id"),
+        SpecialFunction::GetVariable { .. } => return NodeTag::Session("getvariable"),
     })
 }
 
@@ -439,7 +438,7 @@ where A: TypeCheckAdapter
                 std::iter::once(*expr).chain(list.iter().copied()).collect(),
             ),
             CoreExpr::SpecialFunction { function, .. } => (
-                NodeTag::Special(special_function_tag(function)?),
+                special_function_tag(function),
                 function.args().into_iter().collect(),
             ),
             CoreExpr::SetReturningFunction {
@@ -469,10 +468,7 @@ where A: TypeCheckAdapter
                 has_window: false,
                 ..
             } => (
-                NodeTag::Udf {
-                    name: normalize_identifier(name, self.name_resolution_ctx).name,
-                    arg_names: args.iter().map(|(name, _)| name.clone()).collect(),
-                },
+                NodeTag::Udf(normalize_identifier(name, self.name_resolution_ctx).name),
                 args.iter().map(|(_, arg)| *arg).collect(),
             ),
             CoreExpr::ScalarFunction {
@@ -509,7 +505,7 @@ where A: TypeCheckAdapter
     }
 
     /// Run `f` on `child` of the node `id`, with the parameters in scope if
-    /// it is the body of a lambda.
+    /// it is the body of a lambda, whose names resolve as `LambdaBodyState`.
     fn with_identity_child<T>(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -521,9 +517,11 @@ where A: TypeCheckAdapter
         else {
             return f(self);
         };
+        let state = LambdaBodyState::enter(self);
         self.grouping_key.identity_lambda_params.push(params);
         let result = f(self);
         self.grouping_key.identity_lambda_params.pop();
+        state.leave(self);
         result
     }
 

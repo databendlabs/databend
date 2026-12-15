@@ -423,7 +423,9 @@ where A: TypeCheckAdapter
     }
 
     pub(super) fn matches_grouping_keys(&self) -> bool {
-        !self.keyed_scopes().is_empty()
+        self.keyed_scopes()
+            .first()
+            .is_some_and(|(position, _)| *position == 0)
     }
 
     pub(super) fn in_active_grouping_scope(&self) -> bool {
