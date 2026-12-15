@@ -15,7 +15,6 @@
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
-use std::io::Write;
 use std::marker::PhantomData;
 
 use databend_common_exception::ErrorCode;
@@ -30,7 +29,9 @@ use snap::raw::Decoder as SnapDecoder;
 #[cfg(feature = "dev")]
 use snap::raw::Encoder as SnapEncoder;
 use zstd::Decoder as ZstdDecoder;
-use zstd::Encoder as ZstdEncoder;
+
+/// Largest content size a ZSTD frame header may claim for a single allocation.
+const MAX_PREALLOC_META_BYTES: u64 = 256 * 1024 * 1024;
 
 // Formerly defined in internal_columns.rs, for dependency reasons, we move it here.
 // The "_row_id" of internal column assumes that the max block count of a segment is 2^11
@@ -66,10 +67,14 @@ impl TryFrom<u8> for MetaCompression {
 pub fn compress(compression: &MetaCompression, data: Vec<u8>) -> Result<Vec<u8>> {
     match compression {
         MetaCompression::None => Ok(data),
+        // A single-shot frame records its content size, which lets `decompress`
+        // allocate the output once. Streaming readers decode it unchanged.
         MetaCompression::Zstd => {
-            let mut encoder = ZstdEncoder::new(Vec::new(), 0)?;
-            encoder.write_all(&data)?;
-            Ok(encoder.finish()?)
+            let mut compressed = zstd::bulk::compress(&data, 0)?;
+            // The buffer is reserved for the worst case, and may stay cached
+            // as raw block metadata.
+            compressed.shrink_to_fit();
+            Ok(compressed)
         }
         #[cfg(feature = "dev")]
         MetaCompression::Snappy => Ok(SnapEncoder::new()
@@ -87,6 +92,15 @@ pub fn decompress(compression: &MetaCompression, data: Vec<u8>) -> Result<Vec<u8
     match compression {
         MetaCompression::None => Ok(data),
         MetaCompression::Zstd => {
+            // The size comes from the file, so bound the allocation it implies.
+            // Older writers streamed frames without a size. Decode those, and any
+            // input the single-shot path rejects, as a stream.
+            if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(&data)
+                && size <= MAX_PREALLOC_META_BYTES
+                && let Ok(decompressed) = zstd::bulk::decompress(&data, size as usize)
+            {
+                return Ok(decompressed);
+            }
             let mut decoder = ZstdDecoder::new(&data[..])?;
             let mut decompressed_data = Vec::new();
             decoder
@@ -204,4 +218,56 @@ where R: Read {
 pub fn load_json<T>(r: impl Read, _v: &PhantomData<T>) -> Result<T>
 where T: DeserializeOwned {
     Ok(serde_json::from_reader(r)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn payload() -> Vec<u8> {
+        (0..200_000u32)
+            .flat_map(|i| (i % 977).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn test_zstd_reads_streamed_frames_from_older_writers() {
+        let raw = payload();
+        let mut encoder = zstd::Encoder::new(Vec::new(), 0).unwrap();
+        encoder.write_all(&raw).unwrap();
+        let streamed = encoder.finish().unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&streamed).unwrap(),
+            None
+        );
+        assert_eq!(decompress(&MetaCompression::Zstd, streamed).unwrap(), raw);
+    }
+
+    #[test]
+    fn test_zstd_round_trip_records_size() {
+        for raw in [vec![], b"x".to_vec(), payload()] {
+            let compressed = compress(&MetaCompression::Zstd, raw.clone()).unwrap();
+            assert_eq!(compressed.capacity(), compressed.len());
+            assert_eq!(
+                zstd::zstd_safe::get_frame_content_size(&compressed).unwrap(),
+                Some(raw.len() as u64)
+            );
+            let mut decoder = zstd::Decoder::new(&compressed[..]).unwrap();
+            let mut streamed = Vec::new();
+            decoder.read_to_end(&mut streamed).unwrap();
+            assert_eq!(streamed, raw);
+            assert_eq!(decompress(&MetaCompression::Zstd, compressed).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn test_zstd_rejects_a_frame_larger_than_its_header() {
+        let mut frame = zstd::bulk::compress(&payload(), 0).unwrap();
+        // Descriptor 0xA0: a 4-byte content size follows it at bytes 5..9.
+        assert_eq!(frame[4], 0xA0);
+        frame[5..9].copy_from_slice(&10u32.to_le_bytes());
+        assert!(decompress(&MetaCompression::Zstd, frame).is_err());
+    }
 }
