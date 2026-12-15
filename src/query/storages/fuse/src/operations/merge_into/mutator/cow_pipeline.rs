@@ -164,6 +164,7 @@ macro_rules! impl_stage_meta {
         }
     };
 }
+pub(super) use impl_stage_meta;
 
 pub(crate) enum MatchedBlockPrefetchedTask {
     Log(MutationLogs, BatchCompletion),

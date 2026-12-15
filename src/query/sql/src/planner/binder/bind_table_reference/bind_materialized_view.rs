@@ -112,6 +112,7 @@ struct MaterializedViewChangeScanSampler<'a> {
 
 impl VisitorMut for MaterializedViewChangeScanSampler<'_> {
     type Error = !;
+    type Break = ();
 
     fn visit_table_reference(
         &mut self,
@@ -128,6 +129,7 @@ impl VisitorMut for MaterializedViewChangeScanSampler<'_> {
 
 impl Visitor for MaterializedViewChangeScanFinder {
     type Error = !;
+    type Break = ();
 
     fn visit_table_reference(
         &mut self,

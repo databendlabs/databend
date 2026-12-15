@@ -19,55 +19,11 @@ use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
 use databend_common_expression::*;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::plans::MatchedEvaluator;
+pub(super) use databend_common_sql::plans::all_matched_clauses_guarded;
+pub(super) use databend_common_sql::plans::extend_required_eager_guard_columns;
 use databend_common_sql::*;
 
-fn update_depends_on_other_rows(ev: &MatchedEvaluator) -> bool {
-    ev.update
-        .as_ref()
-        .is_some_and(|u| u.values().any(|rhs| rhs.depends_on_other_rows()))
-}
-
-pub(super) fn all_matched_clauses_guarded(s: &MutationStrategy, evs: &[MatchedEvaluator]) -> bool {
-    use MutationStrategy::*;
-    let ok = matches!(s, MatchedOnly | MixedMatched);
-    let multi = evs.len() > 1;
-    ok && !evs.is_empty()
-        && evs.iter().all(|e| {
-            !update_depends_on_other_rows(e)
-                && e.condition
-                    .as_ref()
-                    .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
-        })
-}
-pub(super) fn extend_required_eager_guard_columns(
-    metadata: &MetadataRef,
-    tid: usize,
-    evs: &[MatchedEvaluator],
-    req: &mut ColumnSet,
-) {
-    use DataType::*;
-    let mut cols = BTreeSet::new();
-    for c in evs.iter().filter_map(|e| e.condition.as_ref()) {
-        c.collect_used_columns(&mut cols);
-    }
-    let (mut extra, mut ok, meta) = (0usize, true, metadata.read());
-    for col in &cols {
-        if !req.contains(col)
-            && let ColumnEntry::BaseTableColumn(c) = meta.column(*col)
-            && c.table_index == tid
-        {
-            extra += 1;
-            let t = DataType::from(&c.data_type);
-            let t = t.remove_nullable();
-            ok &= matches!(t, Boolean | Number(_) | Date | Timestamp | Decimal(_));
-        }
-    }
-    if ok && extra <= 8 {
-        req.extend(cols);
-    }
-}
 pub(super) fn build_matched_pre_filter(
     fctx: &FunctionContext,
     evs: &[MatchedEvaluator],
@@ -84,7 +40,7 @@ pub(super) fn build_matched_pre_filter(
         cond.collect_used_columns(&mut used);
         let miss = used.iter().any(|c| !schema.has_field(&c.to_string()));
         if cond.depends_on_other_rows()
-            || update_depends_on_other_rows(ev)
+            || ev.update_depends_on_other_rows()
             || (evs.len() > 1 && !cond.is_deterministic())
             || miss
         {
@@ -153,6 +109,7 @@ pub(super) fn prune_lazy_columns(
 mod tests {
     use databend_common_column::bitmap::Bitmap as Bmp;
     use databend_common_expression::types::*;
+    use databend_common_sql::binder::MutationStrategy;
     use databend_common_sql::plans::FunctionCall;
     use databend_common_sql::plans::*;
 

@@ -469,18 +469,6 @@ impl AsMetaRef for Arc<RowGroupMetaData> {
     }
 }
 
-/// Takes a function and spawns it to a tokio blocking pool if available
-pub async fn maybe_spawn_blocking<F, T>(f: F) -> Result<T>
-where
-    F: FnOnce() -> Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    match databend_common_base::runtime::try_spawn_blocking(f) {
-        Ok(handler) => handler.await.map_err(ErrorCode::from_std_error)?,
-        Err(f) => f(),
-    }
-}
-
 /// Implements [`PageIterator`] for a single column chunk, yielding a single [`PageReader`]
 ///
 /// It is a private struct in apache `parquet` crate, so we just copied it here.
