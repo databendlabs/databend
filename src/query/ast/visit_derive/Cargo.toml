@@ -1,6 +1,7 @@
 [package]
 name = "databend-common-ast-visit-derive"
 version = "0.1.0"
+rust-version = "1.88"
 publish = true
 description = "Walk and WalkMut derive macros for databend-common-ast"
 repository = "https://github.com/databendlabs/databend/tree/main/src/query/ast/visit_derive"
