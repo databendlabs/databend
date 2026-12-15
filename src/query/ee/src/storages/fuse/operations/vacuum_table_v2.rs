@@ -1450,13 +1450,29 @@ mod tests {
                 mem.write(path, vec![1]).await?;
             }
 
-            let removed =
+            let (removed, complete) =
                 FuseTable::remove_spatial_index_files_by_op(ctx.clone(), &mem, &loc_gen, cutoff)
                     .await?;
-            assert_eq!(removed, 1);
+            assert_eq!((removed, complete), (1, false));
             assert!(!mem.exists(&old_h).await?);
             assert!(mem.exists(&at_cutoff_h).await?);
             assert!(mem.exists(&concurrent_new_h).await?);
+            assert!(mem.exists(&malformed_h).await?);
+
+            // Once `before_timestamp` advances past the previously leased objects, cleanup
+            // removes them and reports `complete = true` (malformed anomalies do not block
+            // tombstone reclamation).
+            let (removed_after_lease, complete_after_lease) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx.clone(),
+                    &mem,
+                    &loc_gen,
+                    cutoff + chrono::Duration::seconds(10),
+                )
+                .await?;
+            assert_eq!((removed_after_lease, complete_after_lease), (2, true));
+            assert!(!mem.exists(&at_cutoff_h).await?);
+            assert!(!mem.exists(&concurrent_new_h).await?);
             assert!(mem.exists(&malformed_h).await?);
 
             let dir = tempfile::tempdir()?;
@@ -1466,26 +1482,29 @@ mod tests {
             let legacy = format!("{prefix}0123456789abcdef41238123456789ab_v1.parquet");
             fs.write(&legacy, vec![1]).await?;
 
-            // Legacy non-h file written after `before_timestamp` survives concurrent cleanup.
-            let removed_before_write = FuseTable::remove_spatial_index_files_by_op(
-                ctx.clone(),
-                &fs,
-                &loc_gen,
-                Utc::now() - chrono::Duration::minutes(1),
-            )
-            .await?;
-            assert_eq!(removed_before_write, 0);
+            // Legacy non-h file written after `before_timestamp` survives concurrent cleanup
+            // and leaves `complete = false` so its tombstone is retained for retry.
+            let (removed_before_write, complete_before_write) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx.clone(),
+                    &fs,
+                    &loc_gen,
+                    Utc::now() - chrono::Duration::minutes(1),
+                )
+                .await?;
+            assert_eq!((removed_before_write, complete_before_write), (0, false));
             assert!(fs.exists(&legacy).await?);
 
-            // Legacy non-h file written before `before_timestamp` is removed.
-            let removed_after_write = FuseTable::remove_spatial_index_files_by_op(
-                ctx,
-                &fs,
-                &loc_gen,
-                Utc::now() + chrono::Duration::minutes(1),
-            )
-            .await?;
-            assert_eq!(removed_after_write, 1);
+            // Legacy non-h file written before `before_timestamp` is removed and completes.
+            let (removed_after_write, complete_after_write) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx,
+                    &fs,
+                    &loc_gen,
+                    Utc::now() + chrono::Duration::minutes(1),
+                )
+                .await?;
+            assert_eq!((removed_after_write, complete_after_write), (1, true));
             assert!(!fs.exists(&legacy).await?);
             Ok(())
         }

@@ -488,12 +488,14 @@ pub trait Table: Sync + Send {
         Ok(0)
     }
 
+    /// Returns `(removed_files, complete)` where `complete` is `false` if any
+    /// unexpired spatial index objects were skipped due to `before_timestamp`.
     async fn remove_spatial_index_files(
         &self,
         _ctx: Arc<dyn TableContext>,
         _before_timestamp: DateTime<Utc>,
-    ) -> Result<u64> {
-        Ok(0)
+    ) -> Result<(u64, bool)> {
+        Ok((0, true))
     }
 
     fn is_column_oriented(&self) -> bool {

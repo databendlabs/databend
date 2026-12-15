@@ -282,48 +282,13 @@ pub async fn cleanup_vacuum_virtual_column_files(
     operator.remove_all(&v1_prefix).await?;
 
     // List candidate `_vb_v2` objects BEFORE reloading the latest table snapshot
-    // graph (`T_list <= T_snapshot`) so any sidecar whose snapshot committed
-    // concurrently during listing is guaranteed to appear in the referenced set.
+    // graph (`T_list <= T_snapshot`) and apply the same writer-lease filter used by
+    // lock-free vacuum so concurrent uncommitted INSERTs (`acquire_commit_lock = false`)
+    // never lose their freshly uploaded sidecars.
     let mut all_virtual_locations = Vec::new();
     let v2_prefix = format!("{}/{}/", table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX);
     collect_virtual_locations(&operator, &v2_prefix, &mut all_virtual_locations).await?;
-    if all_virtual_locations.is_empty() {
-        return Ok(0);
-    }
-
-    let latest_table = if fuse_table.is_temp() {
-        None
-    } else {
-        fuse_table.refresh(ctx.as_ref()).await.ok()
-    };
-    let active_fuse = latest_table
-        .as_deref()
-        .and_then(|t| FuseTable::try_from_table(t).ok())
-        .unwrap_or(fuse_table);
-
-    let snapshot_referenced_segments = match active_fuse
-        .get_snapshot_referenced_segments(ctx.clone(), |status| ctx.set_status_info(&status))
-        .await
-    {
-        Ok(Some(segments)) => segments,
-        Ok(None) => return Ok(0),
-        Err(err) if err.code() == ErrorCode::STORAGE_NOT_FOUND => {
-            info!("defer virtual column v2 vacuum: incomplete history: {err}");
-            return Ok(0);
-        }
-        Err(err) => return Err(err),
-    };
-
-    let referenced_virtual_locations =
-        collect_referenced_virtual_locations(&ctx, active_fuse, &snapshot_referenced_segments)
-            .await?;
-
-    let files_to_remove: Vec<_> = all_virtual_locations
-        .into_iter()
-        .filter(|location| !referenced_virtual_locations.contains(location))
-        .collect();
-
-    delete_virtual_column_files(ctx, fuse_table.get_operator(), &files_to_remove).await
+    cleanup_unreferenced_virtual_column_v2_files(ctx, fuse_table, all_virtual_locations).await
 }
 
 #[async_backtrace::framed]

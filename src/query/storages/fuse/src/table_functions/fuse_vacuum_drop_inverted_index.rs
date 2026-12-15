@@ -169,7 +169,7 @@ impl IndexRemover {
         &self,
         ctx: Arc<dyn TableContext>,
         before_timestamp: DateTime<Utc>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         match self {
             IndexRemover::Table(table) => {
                 table
@@ -431,46 +431,58 @@ async fn vacuum_dropped_table_indexes_for_table(
         table_id, indexes_to_be_vacuumed
     );
 
-    let mut removed_spatial = false;
+    let mut spatial_sweep_complete: Option<bool> = None;
     let mut vacuumed = Vec::with_capacity(indexes_to_be_vacuumed.len());
     let mut removed_pairs = Vec::with_capacity(indexes_to_be_vacuumed.len());
 
     for (index_name, index_version, index_type) in indexes_to_be_vacuumed {
-        let num_removed_files = match index_type {
-            MarkedDeletedIndexType::INVERTED => {
+        let (num_removed_files, complete) = match index_type {
+            MarkedDeletedIndexType::INVERTED => (
                 remover
                     .remove_inverted(ctx.clone(), index_name.clone(), index_version.clone())
-                    .await?
-            }
-            MarkedDeletedIndexType::VECTOR => {
+                    .await?,
+                true,
+            ),
+            MarkedDeletedIndexType::VECTOR => (
                 remover
                     .remove_vector(ctx.clone(), index_version.clone())
-                    .await?
-            }
+                    .await?,
+                true,
+            ),
             MarkedDeletedIndexType::SPATIAL => {
-                if !active_indexes.has_spatial && !removed_spatial {
-                    removed_spatial = true;
-                    remover.remove_spatial(ctx.clone(), scan_time).await?
+                if active_indexes.has_spatial {
+                    (0, true)
+                } else if let Some(complete) = spatial_sweep_complete {
+                    (0, complete)
                 } else {
-                    0
+                    let (removed, complete) =
+                        remover.remove_spatial(ctx.clone(), scan_time).await?;
+                    spatial_sweep_complete = Some(complete);
+                    (removed, complete)
                 }
             }
             MarkedDeletedIndexType::NGRAM
             | MarkedDeletedIndexType::BLOOM
-            | MarkedDeletedIndexType::AGGREGATING => 0,
+            | MarkedDeletedIndexType::AGGREGATING => (0, true),
         };
-        removed_pairs.push((index_name.clone(), index_version.clone()));
-        vacuumed.push(VacuumedDroppedIndex {
-            table_id,
-            index_name,
-            index_version,
-            num_removed_files,
-        });
+        if complete {
+            removed_pairs.push((index_name.clone(), index_version.clone()));
+        }
+        if complete || num_removed_files > 0 {
+            vacuumed.push(VacuumedDroppedIndex {
+                table_id,
+                index_name,
+                index_version,
+                num_removed_files,
+            });
+        }
     }
 
-    catalog
-        .remove_marked_deleted_table_indexes(tenant, table_id, &removed_pairs)
-        .await?;
+    if !removed_pairs.is_empty() {
+        catalog
+            .remove_marked_deleted_table_indexes(tenant, table_id, &removed_pairs)
+            .await?;
+    }
 
     Ok(vacuumed)
 }

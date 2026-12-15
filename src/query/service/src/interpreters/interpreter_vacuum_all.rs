@@ -89,8 +89,7 @@ impl VacuumAllInterpreter {
             return Ok(());
         }
 
-        let probe_concurrency =
-            (self.ctx.get_settings().get_max_vacuum_threads()? as usize).clamp(1, 16);
+        let probe_concurrency = (self.ctx.get_settings().get_max_threads()? as usize).clamp(1, 16);
         let mut probes = stream::iter(candidates.into_iter().map(
             |(db_name, table_name, table)| async move {
                 let probe = probe_virtual_column_files(&table).await;

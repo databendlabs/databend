@@ -554,12 +554,15 @@ impl FuseTable {
         .await
     }
 
+    /// Returns `(removed_files, complete)` where `complete` is `false` when any
+    /// timestamp-filtered `_i_s/` objects remain at or after `before_timestamp`,
+    /// signalling callers to retain the dropped-index tombstone for retry.
     pub async fn remove_spatial_index_files_by_op(
         ctx: Arc<dyn TableContext>,
         op: &Operator,
         loc_gen: &TableMetaLocationGenerator,
         before_timestamp: DateTime<Utc>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         // `_i_s/` is shared across all spatial index definitions on a table. Only delete
         // objects created strictly before `before_timestamp` (captured before verifying the
         // table has no active spatial index) so a concurrent `CREATE SPATIAL INDEX` + write
@@ -572,11 +575,12 @@ impl FuseTable {
         );
         let mut lister = match op.lister_with(prefix).recursive(true).await {
             Ok(lister) => lister,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((0, true)),
             Err(err) => return Err(err.into()),
         };
 
         let mut files = Vec::new();
+        let mut skipped_unexpired = false;
         while let Some(entry) = lister.try_next().await? {
             if let Err(err) = ctx.check_aborting() {
                 return Err(err.with_context("remove spatial index files aborted while listing"));
@@ -589,7 +593,11 @@ impl FuseTable {
             if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
                 match try_extract_uuid_v7_timestamp_from_path(path) {
                     Ok(Some(ts)) if ts < before_timestamp => files.push(path.to_string()),
-                    Ok(_) => continue,
+                    Ok(Some(_)) => {
+                        skipped_unexpired = true;
+                        continue;
+                    }
+                    Ok(None) => continue,
                     Err(err) => {
                         warn!(
                             "skip spatial index object with unparsable UUID during dropped index vacuum: path={}, error={}",
@@ -610,6 +618,7 @@ impl FuseTable {
                 if let Some(lm) = last_modified {
                     let lm = DateTime::<Utc>::from(SystemTime::from(lm));
                     if lm >= before_timestamp {
+                        skipped_unexpired = true;
                         continue;
                     }
                 }
@@ -618,7 +627,7 @@ impl FuseTable {
         }
 
         if files.is_empty() {
-            return Ok(0);
+            return Ok((0, !skipped_unexpired));
         }
         let len = files.len() as u64;
         let table_files = TableFiles::create(ctx.clone(), op.clone());
@@ -632,7 +641,7 @@ impl FuseTable {
             }
             table_files.remove_file_in_batch(chunk).await?;
         }
-        Ok(len)
+        Ok((len, !skipped_unexpired))
     }
 
     async fn remove_index_files_under_prefixes<P, F>(
@@ -2002,7 +2011,7 @@ impl Table for FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         before_timestamp: DateTime<Utc>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, bool)> {
         Self::remove_spatial_index_files_by_op(
             ctx,
             &self.operator,
