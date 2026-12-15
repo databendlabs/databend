@@ -437,9 +437,6 @@ fn eval_string_to_binary_with_format(
     match format.to_ascii_lowercase().as_str() {
         "hex" => eval_unhex(val, ctx),
         "base64" => eval_from_base64(val, ctx),
-        // WHATWG maps Latin-1 to Windows-1252. Canal-JSON needs the original byte
-        // for every code point through U+00FF, including U+0080..U+009F.
-        "latin1" | "latin-1" | "iso-8859-1" => eval_latin1_bytes(val, ctx),
         _ => eval_encode_charset(val, format, ctx),
     }
 }
@@ -461,6 +458,15 @@ fn eval_binary_to_string_with_format(
         })(val, ctx),
         _ => eval_decode_charset(val, format, ctx),
     }
+}
+
+// WHATWG maps Latin-1 to Windows-1252. Canal-JSON needs a one-to-one mapping
+// in both directions, including bytes 0x80..0x9F.
+fn is_latin1(label: &str) -> bool {
+    let label = label.trim_ascii();
+    label.eq_ignore_ascii_case("latin1")
+        || label.eq_ignore_ascii_case("latin-1")
+        || label.eq_ignore_ascii_case("iso-8859-1")
 }
 
 /// Resolve a charset label (WHATWG encoding label, case-insensitive) such as `utf-8`, `gbk`,
@@ -495,6 +501,15 @@ fn eval_decode_charset(
     charset: &str,
     ctx: &mut EvalContext,
 ) -> Value<StringType> {
+    if is_latin1(charset) {
+        return try_vectorize_with_row_builder_1_arg::<BinaryType, StringType, String>(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
+                output.put_char_iter(val.iter().copied().map(char::from));
+                Ok(())
+            },
+        )(val, ctx);
+    }
     let encoding = match resolve_charset(charset) {
         Ok(encoding) => encoding,
         Err(message) => return conversion_error(matches!(val, Value::Column(_)), ctx, &message),
@@ -518,6 +533,9 @@ fn eval_encode_charset(
     charset: &str,
     ctx: &mut EvalContext,
 ) -> Value<BinaryType> {
+    if is_latin1(charset) {
+        return eval_latin1_bytes(val, ctx);
+    }
     let encoding = match resolve_charset(charset) {
         Ok(encoding) => encoding,
         Err(message) => return conversion_error(matches!(val, Value::Column(_)), ctx, &message),
