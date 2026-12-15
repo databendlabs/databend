@@ -718,7 +718,7 @@ DROP TABLE t_auto_copy
 statement ok
 DROP STAGE st_temp_auto
 
-# A step whose delta overflows is rejected instead of moving the counter back.
+# A step whose delta overflows is rejected and leaves the counters of other tables alone.
 statement ok
 CREATE TEMP TABLE t_auto_overflow(id INT AUTOINCREMENT (0, 9223372036854775807) ORDER, v INT)
 
@@ -742,3 +742,26 @@ DROP TABLE t_auto_mem
 
 statement ok
 DROP TABLE t_auto_overflow
+
+# A request whose range ends past u64::MAX is rejected and leaves the counter of the table
+# unchanged, so a later request that fits continues from the last committed value.
+statement ok
+CREATE TEMP TABLE t_auto_overflow_end(id BIGINT UNSIGNED AUTOINCREMENT (18446744073709551612, 1) ORDER, v INT)
+
+statement ok
+INSERT INTO t_auto_overflow_end(v) VALUES (1)
+
+statement error 3102
+INSERT INTO t_auto_overflow_end(v) VALUES (2), (3), (4)
+
+statement ok
+INSERT INTO t_auto_overflow_end(v) VALUES (5)
+
+query II
+SELECT id, v FROM t_auto_overflow_end ORDER BY v
+----
+18446744073709551612 1
+18446744073709551613 5
+
+statement ok
+DROP TABLE t_auto_overflow_end
