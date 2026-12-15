@@ -24,9 +24,6 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
-use databend_common_expression::Value;
-use databend_common_expression::types::BooleanType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
@@ -42,8 +39,8 @@ use super::direct_update::DirectUpdatePlan;
 use super::direct_update::cast_blk;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogs;
-use crate::operations::merge_into::mutator::DeleteByExprMutator;
-use crate::operations::merge_into::mutator::UpdateByExprMutator;
+use crate::operations::merge_into::mutator::MatchedOps;
+use crate::operations::merge_into::mutator::MatchedOpsResult;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct SourceFullMatched;
@@ -57,12 +54,6 @@ impl BlockMetaInfo for SourceFullMatched {
     fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
         Box::new(self.clone())
     }
-}
-
-#[allow(dead_code)]
-enum MutationKind {
-    Update(UpdateDataBlockMutation),
-    Delete(DeleteDataBlockMutation),
 }
 
 // if we use hash shuffle join strategy, the enum
@@ -103,19 +94,12 @@ impl BlockMetaInfo for RowIdKind {
     }
 }
 
-struct UpdateDataBlockMutation {
-    update_mutator: UpdateByExprMutator,
-}
-
-struct DeleteDataBlockMutation {
-    delete_mutator: DeleteByExprMutator,
-}
-
 pub struct MatchedSplitProcessor {
     input_port: Arc<InputPort>,
     output_port_row_id: Arc<OutputPort>,
     output_port_updated: Arc<OutputPort>,
-    ops: Vec<MutationKind>,
+    /// The matched clauses, unless the update is column-only or a direct update.
+    ops: Option<MatchedOps>,
     ctx: Arc<dyn TableContext>,
     update_projections: Vec<usize>,
     direct_update: Option<DirectUpdatePlan>,
@@ -125,7 +109,6 @@ pub struct MatchedSplitProcessor {
     output_data_updated_data: Option<DataBlock>,
     target_table_schema: DataSchemaRef,
     target_build_optimization: bool,
-    enable_update_column_only: bool,
 }
 
 impl MatchedSplitProcessor {
@@ -150,7 +133,7 @@ impl MatchedSplitProcessor {
         let output_target_schema =
             Arc::new(databend_common_expression::DataSchema::new(out_fields));
         let mut update_projections = Vec::with_capacity(out_indices.len());
-        let mut ops = Vec::<MutationKind>::new();
+        let mut ops = None;
         let (mut enable_update_column_only, mut direct_update) = (false, None);
 
         if direct_update_without_predicate {
@@ -168,39 +151,15 @@ impl MatchedSplitProcessor {
         }
 
         if !enable_update_column_only && direct_update.is_none() {
-            for item in matched.iter() {
-                // delete
-                if item.1.is_none() {
-                    let filter = item.0.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
-                    ops.push(MutationKind::Delete(DeleteDataBlockMutation {
-                        delete_mutator: DeleteByExprMutator::create(
-                            filter,
-                            ctx.get_function_context()?,
-                            row_id_idx,
-                            input_schema.num_fields(),
-                            target_build_optimization,
-                        ),
-                    }))
-                } else {
-                    let update_lists = item.1.as_ref().unwrap();
-                    let filter = item
-                        .0
-                        .as_ref()
-                        .map(|condition| condition.as_expr(&BUILTIN_FUNCTIONS));
-
-                    ops.push(MutationKind::Update(UpdateDataBlockMutation {
-                        update_mutator: UpdateByExprMutator::create(
-                            filter,
-                            ctx.get_function_context()?,
-                            field_index_of_input_schema.clone(),
-                            update_lists.clone(),
-                            input_schema.num_fields(),
-                        ),
-                    }))
-                }
-            }
-
-            if ops.iter().any(|op| matches!(op, MutationKind::Update(_))) {
+            ops = Some(MatchedOps::create(
+                &ctx.get_function_context()?,
+                row_id_idx,
+                &matched,
+                field_index_of_input_schema.clone(),
+                input_schema.num_fields(),
+                target_build_optimization,
+            ));
+            if matched.iter().any(|(_, update_list)| update_list.is_some()) {
                 for &idx in &out_indices {
                     update_projections.push(*field_index_of_input_schema.get(&idx).unwrap());
                 }
@@ -224,7 +183,6 @@ impl MatchedSplitProcessor {
             direct_update,
             target_table_schema: output_target_schema,
             target_build_optimization,
-            enable_update_column_only,
         })
     }
 
@@ -319,49 +277,21 @@ impl Processor for MatchedSplitProcessor {
                 return Ok(());
             }
             // insert-only, we need to remove this pipeline according to strategy.
-            if self.ops.is_empty()
-                && !self.enable_update_column_only
-                && self.direct_update.is_none()
-            {
+            if self.ops.as_ref().is_some_and(MatchedOps::is_empty) {
                 return Ok(());
             }
             let start = Instant::now();
             let mut current_block = data_block;
-            if !self.enable_update_column_only && self.direct_update.is_none() {
-                for op in self.ops.iter() {
-                    match op {
-                        MutationKind::Update(update_mutation) => {
-                            let stage_block = update_mutation
-                                .update_mutator
-                                .update_by_expr(current_block)?;
-                            current_block = stage_block;
-                        }
-
-                        MutationKind::Delete(delete_mutation) => {
-                            let (stage_block, mut row_ids) = delete_mutation
-                                .delete_mutator
-                                .delete_by_expr(current_block)?;
-
-                            // delete all
-                            if !row_ids.is_empty() {
-                                row_ids = row_ids.add_meta(Some(Box::new(RowIdKind::Delete)))?;
-                                self.output_data_row_id_data.push(row_ids);
-                            }
-
-                            if stage_block.is_empty() {
-                                return Ok(());
-                            }
-                            current_block = stage_block;
-                        }
-                    }
+            if let Some(ops) = &self.ops {
+                let MatchedOpsResult {
+                    delete_row_ids,
+                    updated,
+                } = ops.apply(current_block)?;
+                for row_ids in delete_row_ids {
+                    self.output_data_row_id_data
+                        .push(row_ids.add_meta(Some(Box::new(RowIdKind::Delete)))?);
                 }
-
-                let filter: Value<BooleanType> = current_block
-                    .get_by_offset(current_block.num_columns() - 1)
-                    .value()
-                    .try_downcast()
-                    .unwrap();
-                current_block = current_block.filter_boolean_value(&filter)?;
+                current_block = updated;
             }
 
             if !current_block.is_empty() {
