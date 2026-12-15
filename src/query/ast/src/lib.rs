@@ -14,7 +14,6 @@
 
 // TODO(xuanwo): Add crate level documents here.
 
-#![cfg_attr(feature = "nightly", feature(associated_type_defaults))]
 #[allow(clippy::collapsible_match)]
 pub mod ast;
 pub mod parser;

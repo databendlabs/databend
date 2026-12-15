@@ -936,6 +936,9 @@ impl MaxColumnPosition {
 }
 
 impl Visitor for MaxColumnPosition {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, !> {
         if let Expr::ColumnRef { column, .. } = expr {
             match &column.column {

@@ -63,6 +63,9 @@ struct CTERefCounter {
 }
 
 impl Visitor for CTERefCounter {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -400,6 +403,7 @@ pub struct TableNameReplacer {
 
 impl VisitorMut for TableNameReplacer {
     type Error = ErrorCode;
+    type Break = ();
 
     fn visit_table_reference(
         &mut self,

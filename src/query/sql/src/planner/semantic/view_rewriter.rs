@@ -54,6 +54,7 @@ impl ViewRewriter {
 
 impl VisitorMut for ViewRewriter {
     type Error = ErrorCode;
+    type Break = ();
 
     fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl, ErrorCode> {
         if self.cte_names.is_none() {
@@ -97,6 +98,9 @@ struct CteNameCollector<'a> {
 }
 
 impl Visitor for CteNameCollector<'_> {
+    type Error = !;
+    type Break = ();
+
     fn visit_query(&mut self, query: &Query) -> Result<VisitControl, !> {
         if let Some(with) = &query.with {
             self.names.extend(

@@ -8,10 +8,6 @@ license = { workspace = true }
 edition = { workspace = true }
 repository = "https://github.com/datafuselabs/databend/tree/main/src/query/ast"
 
-[features]
-# Databend uses nightly visitor defaults. Published consumers can use stable Rust.
-nightly = []
-
 [dependencies]
 databend-common-ast-visit-derive = { workspace = true }
 derive-visitor = { workspace = true }

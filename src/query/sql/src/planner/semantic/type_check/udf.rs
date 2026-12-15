@@ -1731,6 +1731,7 @@ impl AstVisitor for FreeNames<'_> {
 
 impl AstVisitorMut for SqlUdfParameterSubstitution<'_> {
     type Error = ErrorCode;
+    type Break = ();
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
         match expr {
