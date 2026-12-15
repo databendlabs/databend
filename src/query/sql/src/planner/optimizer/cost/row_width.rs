@@ -188,6 +188,86 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
         .or(limit)
 }
 
+fn derived_wide_expr_bytes(scalar: &ScalarExpr, sum: &SubtreeSummary, depth: usize) -> Option<f64> {
+    if depth >= 8 {
+        return None;
+    }
+    match scalar {
+        ScalarExpr::BoundColumnRef(col_ref) => {
+            let src = col_ref.column.index;
+            sum.exact_col_bytes
+                .get(&src)
+                .copied()
+                .or_else(|| sum.column_widths.get(&src).map(|w| w.1))
+        }
+        ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _) => match &c.value {
+            databend_common_expression::Scalar::Null => Some(1.0),
+            databend_common_expression::Scalar::String(s) => {
+                Some((s.len() as f64).clamp(16.0, 4096.0))
+            }
+            _ => Some(16.0),
+        },
+        ScalarExpr::CastExpr(cast) => {
+            let target_ty = scalar.data_type();
+            let (w, kind) = ty_width(target_ty.as_ref());
+            if kind == 0 {
+                return Some(w);
+            }
+            derived_wide_expr_bytes(cast.argument.as_ref(), sum, depth + 1)
+        }
+        ScalarExpr::LambdaFunction(_) => Some(128.0),
+        ScalarExpr::FunctionCall(fc) => match fc.func_name.as_str() {
+            "get" | "get_ignore_case" | "get_path" | "get_by_keypath" => {
+                let parent_col = fc.arguments.first().and_then(|arg| match arg {
+                    ScalarExpr::BoundColumnRef(c) => Some(c.column.index),
+                    _ => None,
+                });
+                let subfield_bytes = parent_col
+                    .and_then(|src| {
+                        sum.exact_col_bytes
+                            .get(&src)
+                            .copied()
+                            .or_else(|| sum.column_widths.get(&src).map(|w| w.1))
+                    })
+                    .map_or(64.0, |b| b.clamp(8.0, 64.0));
+                Some(subfield_bytes)
+            }
+            "object_construct"
+            | "object_construct_keep_null"
+            | "try_object_construct"
+            | "try_object_construct_keep_null" => {
+                let pairs = (fc.arguments.len() / 2) as f64;
+                Some((16.0 + 16.0 * pairs).clamp(48.0, 512.0))
+            }
+            "array_flatten" | "array_remove" | "array_distinct" | "array_compact"
+            | "array_concat" | "array_slice" => Some(128.0),
+            "if" if fc.arguments.len() >= 3 && !fc.arguments.len().is_multiple_of(2) => {
+                let mut best: Option<f64> = None;
+                let last = fc.arguments.len() - 1;
+                for idx in (1..last).step_by(2).chain(std::iter::once(last)) {
+                    let b = derived_wide_expr_bytes(&fc.arguments[idx], sum, depth + 1)?;
+                    best = Some(best.map_or(b, |cur| cur.max(b)));
+                }
+                best
+            }
+            "coalesce" | "ifnull" if !fc.arguments.is_empty() => {
+                let mut best: Option<f64> = None;
+                for arg in &fc.arguments {
+                    let b = derived_wide_expr_bytes(arg, sum, depth + 1)?;
+                    best = Some(best.map_or(b, |cur| cur.max(b)));
+                }
+                best
+            }
+            "parse_json" | "try_parse_json" => fc
+                .arguments
+                .first()
+                .and_then(|arg| derived_wide_expr_bytes(arg, sum, depth + 1)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn propagate_scalar_alias(target: Symbol, scalar: &ScalarExpr, sum: &mut SubtreeSummary) {
     let target_ty = scalar.data_type().into_owned();
     sum.column_types
@@ -209,10 +289,11 @@ fn propagate_scalar_alias(target: Symbol, scalar: &ScalarExpr, sum: &mut Subtree
                     .or_insert(width);
             }
         }
-        ScalarExpr::CastExpr(cast) => {
+        ScalarExpr::CastExpr(cast)
             if ty_width(&target_ty).1 != 0
-                && let ScalarExpr::BoundColumnRef(col_ref) = cast.argument.as_ref()
-            {
+                && matches!(cast.argument.as_ref(), ScalarExpr::BoundColumnRef(_)) =>
+        {
+            if let ScalarExpr::BoundColumnRef(col_ref) = cast.argument.as_ref() {
                 let src = col_ref.column.index;
                 if let Some(&exact) = sum.exact_col_bytes.get(&src) {
                     sum.exact_col_bytes
@@ -260,6 +341,18 @@ fn propagate_scalar_alias(target: Symbol, scalar: &ScalarExpr, sum: &mut Subtree
                     .entry(target)
                     .and_modify(|v| *v = (v.0.max(capped.0), v.1.max(capped.1)))
                     .or_insert(capped);
+            }
+        }
+        other if ty_width(&target_ty).1 == 2 => {
+            // Synthesized semi-structured expressions (OBJECT_CONSTRUCT, array_transform, CASE
+            // returning OBJECT_CONSTRUCT, TRY_CAST(... AS VARIANT)) have no base-table storage
+            // stats; estimate from the constructor shape rather than multiplying each output column
+            // by the 4 KiB unmeasured root-document fallback.
+            if let Some(bytes) = derived_wide_expr_bytes(other, sum, 0) {
+                sum.exact_col_bytes
+                    .entry(target)
+                    .and_modify(|v| *v = v.max(bytes))
+                    .or_insert(bytes);
             }
         }
         _ => {}

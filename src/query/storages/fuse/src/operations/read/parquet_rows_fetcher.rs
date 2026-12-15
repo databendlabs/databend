@@ -650,8 +650,11 @@ const DEFAULT_SEGMENT_CACHE_BYTES: usize = 256 << 20;
 const MIN_SEGMENT_CACHE_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_CACHE_BYTES: usize = 512 << 20;
 
-/// Byte budget for the operator-shared decoded-block LRU cache (`<= 64 MiB`).
-const MAX_DECODED_BLOCK_CACHE_BYTES: usize = 64 << 20;
+/// Default and clamped byte budgets for the operator-shared decoded-block LRU cache.
+/// Scales as `max_memory_usage / 32` up to 512 MiB so wide staging blocks (50-200 MiB decoded)
+/// hit the cache across streaming batches on large nodes while staying tight on small nodes.
+const DEFAULT_DECODED_BLOCK_CACHE_BYTES: usize = 64 << 20;
+const MAX_DECODED_BLOCK_CACHE_BYTES: usize = 512 << 20;
 
 pub(super) fn segment_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
     if max_memory_usage == 0 {
@@ -663,7 +666,7 @@ pub(super) fn segment_cache_bytes_for_memory_limit(max_memory_usage: usize) -> u
 
 pub(super) fn decoded_block_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
     if max_memory_usage == 0 {
-        MAX_DECODED_BLOCK_CACHE_BYTES
+        DEFAULT_DECODED_BLOCK_CACHE_BYTES
     } else {
         (max_memory_usage / 32).min(MAX_DECODED_BLOCK_CACHE_BYTES)
     }

@@ -321,5 +321,58 @@ mod tests {
         let first = summarize_memo_group(&memo, root_id);
         let second = summarize_memo_group(&memo, root_id);
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Synthesized OBJECT_CONSTRUCT VARIANT columns use constructor-based estimates for CBO
+        // instead of multiplying each output column by 4 KiB, while broadcast budget retains the
+        // conservative 4 KiB floor.
+        let obj_items: Vec<ScalarItem> = (0..16)
+            .map(|i| {
+                let sym = Symbol::new(100 + i);
+                let obj = ScalarExpr::FunctionCall(FunctionCall {
+                    span: None,
+                    func_name: "object_construct".to_string(),
+                    params: vec![],
+                    arguments: vec![
+                        ScalarExpr::ConstantExpr(crate::plans::ConstantExpr {
+                            span: None,
+                            value: databend_common_expression::Scalar::String("k".to_string()),
+                        }),
+                        ScalarExpr::ConstantExpr(crate::plans::ConstantExpr {
+                            span: None,
+                            value: databend_common_expression::Scalar::String("v".to_string()),
+                        }),
+                    ],
+                    return_type: Box::new(Variant),
+                });
+                let cast = ScalarExpr::CastExpr(CastExpr {
+                    span: None,
+                    is_try: true,
+                    argument: Box::new(obj),
+                    target_type: Box::new(Nullable(Box::new(Variant))),
+                });
+                ScalarItem {
+                    scalar: cast,
+                    index: sym,
+                }
+            })
+            .collect();
+        let obj_cols: ColumnSet = obj_items.iter().map(|i| i.index).collect();
+        let obj_eval = SExpr::create_unary(
+            EvalScalar { items: obj_items },
+            Arc::new(SExpr::create_leaf(Scan {
+                columns: ColumnSet::from([s1]),
+                ..Default::default()
+            })),
+        );
+        let obj_sum = summarize_s_expr(&obj_eval);
+        let obj_cbo = estimate_row_width(&obj_cols, None, &obj_sum);
+        // 16 B header + 16 * 48 B = 784 B (factor ~1.53x), NOT 16 * 4096 B = 65552 B (128x).
+        assert!(obj_cbo.row_bytes < 2048.0, "got {}", obj_cbo.row_bytes);
+        let obj_bcast = estimate_broadcast_row_width(&obj_cols, None, &obj_sum);
+        assert!(
+            obj_bcast.row_bytes >= 16.0 * 4096.0,
+            "got {}",
+            obj_bcast.row_bytes
+        );
     }
 }
