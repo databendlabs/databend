@@ -102,7 +102,7 @@ impl<T: Ord> FixedLengthPriorityQueue<T> {
         self.heap.peek().map(|x| &x.0)
     }
 
-    #[cfg(test)]
+    /// Returns actual length of the queue
     pub(crate) fn len(&self) -> usize {
         self.heap.len()
     }
