@@ -374,5 +374,96 @@ mod tests {
             "got {}",
             obj_bcast.row_bytes
         );
+
+        // Deferred wide MERGE source projecting only (id, _row_id: UInt64) must NOT charge the
+        // table's 64 KiB avg_row_bytes through the internal row ID.
+        let rid_sym = Symbol::new(201);
+        let id_sym = Symbol::new(200);
+        let mut deferred_types = std::collections::HashMap::new();
+        deferred_types.insert(id_sym, Number(NumberDataType::Int64));
+        deferred_types.insert(rid_sym, Number(NumberDataType::UInt64));
+        let deferred_scan = SExpr::create_leaf(Scan {
+            columns: ColumnSet::from([id_sym, rid_sym]),
+            statistics: Arc::new(crate::plans::Statistics {
+                table_stats: Some(databend_common_catalog::table::TableStatistics {
+                    num_rows: Some(1_000),
+                    data_size: Some(1_000 * 65_536),
+                    ..Default::default()
+                }),
+                column_data_types: deferred_types,
+                total_table_columns: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let deferred_sum = summarize_s_expr(&deferred_scan);
+        let deferred_cols = ColumnSet::from([id_sym, rid_sym]);
+        let deferred_w = estimate_row_width(&deferred_cols, None, &deferred_sum);
+        assert!(
+            deferred_w.row_bytes <= 64.0 && !deferred_w.is_wide,
+            "deferred (id, _row_id) must stay narrow, got {:?}",
+            deferred_w
+        );
+        assert_eq!(row_width_factor(deferred_w.row_bytes), 1.0);
+
+        // OBJECT_CONSTRUCT('blob', wide_64k_string) must retain the wide argument's measured width
+        // rather than shrinking to a 48 B pair-count estimate.
+        let blob_src = Symbol::new(210);
+        let blob_out = Symbol::new(211);
+        let mut blob_types = std::collections::HashMap::new();
+        blob_types.insert(blob_src, DataType::String);
+        let blob_scan = Arc::new(SExpr::create_leaf(Scan {
+            columns: ColumnSet::from([blob_src]),
+            statistics: Arc::new(crate::plans::Statistics {
+                table_stats: Some(databend_common_catalog::table::TableStatistics {
+                    num_rows: Some(3_000),
+                    data_size: Some(3_000 * 65_536),
+                    ..Default::default()
+                }),
+                column_data_types: blob_types,
+                total_table_columns: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let blob_eval = SExpr::create_unary(
+            EvalScalar {
+                items: vec![ScalarItem {
+                    index: blob_out,
+                    scalar: ScalarExpr::FunctionCall(FunctionCall {
+                        span: None,
+                        func_name: "object_construct".to_string(),
+                        params: vec![],
+                        arguments: vec![
+                            ScalarExpr::ConstantExpr(crate::plans::ConstantExpr {
+                                span: None,
+                                value: databend_common_expression::Scalar::String(
+                                    "blob".to_string(),
+                                ),
+                            }),
+                            ScalarExpr::BoundColumnRef(BoundColumnRef {
+                                span: None,
+                                column: ColumnBindingBuilder::new(
+                                    "payload".to_string(),
+                                    blob_src,
+                                    Box::new(DataType::String),
+                                    Visibility::Visible,
+                                )
+                                .build(),
+                            }),
+                        ],
+                        return_type: Box::new(Variant),
+                    }),
+                }],
+            },
+            blob_scan,
+        );
+        let blob_sum = summarize_s_expr(&blob_eval);
+        let blob_w = estimate_row_width(&ColumnSet::from([blob_out]), None, &blob_sum);
+        assert!(
+            blob_w.row_bytes >= 65_536.0 && blob_w.is_wide,
+            "OBJECT_CONSTRUCT wrapping 64 KiB string must stay wide, got {:?}",
+            blob_w
+        );
     }
 }

@@ -143,7 +143,11 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
         .filter(|&(r, b)| r > 0 && b > 0)
     {
         let avg_row_bytes = data_size as f64 / num_rows as f64;
-        let num_cols = st.total_table_columns.max(st.column_data_types.len());
+        let num_cols = if st.total_table_columns > 0 {
+            st.total_table_columns
+        } else {
+            st.column_data_types.len()
+        };
         let avg_col_bytes =
             (avg_row_bytes / num_cols.max(scan.columns.len()).max(1) as f64).max(1.0);
 
@@ -195,10 +199,17 @@ fn derived_wide_expr_bytes(scalar: &ScalarExpr, sum: &SubtreeSummary, depth: usi
     match scalar {
         ScalarExpr::BoundColumnRef(col_ref) => {
             let src = col_ref.column.index;
+            if let Some(ty) = sum.column_types.get(&src) {
+                let (w, kind) = ty_width(ty);
+                if kind == 0 {
+                    return Some(w);
+                }
+            }
             sum.exact_col_bytes
                 .get(&src)
                 .copied()
                 .or_else(|| sum.column_widths.get(&src).map(|w| w.1))
+                .or_else(|| sum.column_types.get(&src).map(|ty| ty_width(ty).0))
         }
         ScalarExpr::ConstantExpr(c) | ScalarExpr::TypedConstantExpr(c, _) => match &c.value {
             databend_common_expression::Scalar::Null => Some(1.0),
@@ -215,13 +226,24 @@ fn derived_wide_expr_bytes(scalar: &ScalarExpr, sum: &SubtreeSummary, depth: usi
             }
             derived_wide_expr_bytes(cast.argument.as_ref(), sum, depth + 1)
         }
-        ScalarExpr::LambdaFunction(_) => Some(128.0),
+        ScalarExpr::LambdaFunction(lambda) => {
+            let mut total = 0.0_f64;
+            for arg in &lambda.args {
+                match derived_wide_expr_bytes(arg, sum, depth + 1) {
+                    Some(b) => total += b,
+                    None if ty_width(arg.data_type().as_ref()).1 == 2 => return None,
+                    None => {}
+                }
+            }
+            Some(total.max(128.0))
+        }
         ScalarExpr::FunctionCall(fc) => match fc.func_name.as_str() {
             "get" | "get_ignore_case" | "get_path" | "get_by_keypath" => {
                 let parent_col = fc.arguments.first().and_then(|arg| match arg {
                     ScalarExpr::BoundColumnRef(c) => Some(c.column.index),
                     _ => None,
                 });
+                let cap = if depth > 0 { 24.0 } else { 64.0 };
                 let subfield_bytes = parent_col
                     .and_then(|src| {
                         sum.exact_col_bytes
@@ -229,19 +251,52 @@ fn derived_wide_expr_bytes(scalar: &ScalarExpr, sum: &SubtreeSummary, depth: usi
                             .copied()
                             .or_else(|| sum.column_widths.get(&src).map(|w| w.1))
                     })
-                    .map_or(64.0, |b| b.clamp(8.0, 64.0));
+                    .map_or(cap, |b| b.clamp(8.0, cap));
                 Some(subfield_bytes)
             }
             "object_construct"
             | "object_construct_keep_null"
             | "try_object_construct"
             | "try_object_construct_keep_null" => {
-                let pairs = (fc.arguments.len() / 2) as f64;
-                Some((16.0 + 16.0 * pairs).clamp(48.0, 512.0))
+                let mut total = 16.0_f64;
+                for pair in fc.arguments.chunks(2) {
+                    let key_bytes = pair
+                        .first()
+                        .and_then(|k| derived_wide_expr_bytes(k, sum, depth + 1))
+                        .unwrap_or(8.0)
+                        .clamp(4.0, 64.0);
+                    let val_bytes = match pair.get(1) {
+                        None => 0.0,
+                        Some(v) => match derived_wide_expr_bytes(v, sum, depth + 1) {
+                            Some(b) => b,
+                            None => {
+                                let (w, kind) = ty_width(v.data_type().as_ref());
+                                if kind == 2 {
+                                    return None;
+                                }
+                                w.min(32.0)
+                            }
+                        },
+                    };
+                    total += key_bytes + val_bytes;
+                }
+                Some(total.max(48.0))
             }
-            "array_flatten" | "array_remove" | "array_distinct" | "array_compact"
-            | "array_concat" | "array_slice" => Some(128.0),
-            "if" if fc.arguments.len() >= 3 && !fc.arguments.len().is_multiple_of(2) => {
+            "array" | "array_flatten" | "array_remove" | "array_distinct" | "array_compact"
+            | "array_concat" | "array_slice" => {
+                let mut total = 0.0_f64;
+                for arg in &fc.arguments {
+                    match derived_wide_expr_bytes(arg, sum, depth + 1) {
+                        Some(b) => total += b,
+                        None if ty_width(arg.data_type().as_ref()).1 == 2 => return None,
+                        None => {}
+                    }
+                }
+                Some(total.max(128.0))
+            }
+            "if" | "multi_if"
+                if fc.arguments.len() >= 3 && !fc.arguments.len().is_multiple_of(2) =>
+            {
                 let mut best: Option<f64> = None;
                 let last = fc.arguments.len() - 1;
                 for idx in (1..last).step_by(2).chain(std::iter::once(last)) {
