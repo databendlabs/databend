@@ -166,8 +166,6 @@ impl PlanProfile {
             self.errors.push(errors.clone());
         }
 
-        // A node reports the metrics of a plan once per execution, and a query may execute a
-        // plan many times, e.g. the rounds of RECLUSTER FINAL or the steps of a recursive CTE.
         for (id, metrics) in &profile.metrics {
             merge_metric_samples(self.metrics.entry(id.clone()).or_default(), metrics);
         }
