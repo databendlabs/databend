@@ -182,7 +182,7 @@ struct LeafCollector<'a, F> {
     on_leaf: F,
 }
 
-impl<F: FnMut(u32, LeafPos)> LeafVisitor for LeafCollector<'_, F> {
+impl<F: FnMut(u32, LeafPos)> LeafVisitor<'_> for LeafCollector<'_, F> {
     type Node = u32;
 
     #[inline]
@@ -192,6 +192,10 @@ impl<F: FnMut(u32, LeafPos)> LeafVisitor for LeafCollector<'_, F> {
 
     #[inline]
     fn leaf(&mut self, node: u32, leaf: Leaf<'_>) {
+        // A root that is a scalar or an empty object has no path.
+        if node == ROOT_NODE_ID {
+            return;
+        }
         (self.on_leaf)(self.trie.ensure_path_id(node), leaf.pos());
     }
 }
@@ -213,8 +217,14 @@ pub(super) fn visit_raw_jsonb_object_leaves<F>(
 where
     F: FnMut(u32, LeafPos),
 {
+    let raw = RawJsonb::new(row_bytes);
+    // A root array has no path to be a leaf at, so it is not walked, which
+    // would validate all of it.
+    if matches!(raw.is_array(), Ok(true)) {
+        return Ok(());
+    }
     let mut collector = LeafCollector { trie, on_leaf };
-    RawJsonb::new(row_bytes).visit_leaves(ROOT_NODE_ID, &mut collector)
+    raw.visit_leaves(ROOT_NODE_ID, &mut collector)
 }
 
 /// Counts the path of every leaf, interning new paths until there are
@@ -228,7 +238,7 @@ struct PathCounter<'a> {
     weight: u64,
 }
 
-impl LeafPathVisitor for PathCounter<'_> {
+impl LeafPathVisitor<'_> for PathCounter<'_> {
     type Node = Option<u32>;
 
     #[inline]
@@ -247,6 +257,10 @@ impl LeafPathVisitor for PathCounter<'_> {
             *self.complete = false;
             return;
         };
+        // A root that is not an object with members has no path.
+        if node == ROOT_NODE_ID {
+            return;
+        }
         if let Some(pid) = self.trie.path_id(node) {
             self.counts[pid as usize] += self.weight;
         } else if self.counts.len() < self.max_paths {
