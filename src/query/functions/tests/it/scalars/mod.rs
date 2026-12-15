@@ -47,6 +47,7 @@ mod control;
 mod datetime;
 mod deep_expression;
 mod encoded;
+mod full_domain;
 mod geo;
 // NOTE:(everpcpc) result different on macos
 // TODO: fix this in running on linux

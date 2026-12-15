@@ -23,6 +23,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_frozen_api::FrozenAPI;
 use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
+pub use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 
 use super::dynamic_table_keys::OPT_KEY_AS_QUERY;
@@ -193,6 +194,7 @@ pub static RESERVED_TABLE_OPTION_KEYS: LazyLock<HashSet<&'static str>> = LazyLoc
     r.insert(OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON);
     r.insert(OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS);
     r.insert(OPT_KEY_MATERIALIZED_VIEW_AGGREGATE_COMPACTION_DELTA_BLOCKS);
+    r.insert(OPT_KEY_MATERIALIZED_VIEW_COUNT);
     r.insert(OPT_KEY_AS_QUERY);
     r.insert(OPT_KEY_SOURCE_TABLE_IDS);
     r
@@ -220,6 +222,7 @@ pub static INTERNAL_TABLE_OPTION_KEYS: LazyLock<HashSet<&'static str>> = LazyLoc
     r.insert(OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON);
     r.insert(OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS);
     r.insert(OPT_KEY_MATERIALIZED_VIEW_AGGREGATE_COMPACTION_DELTA_BLOCKS);
+    r.insert(OPT_KEY_MATERIALIZED_VIEW_COUNT);
     r.insert(OPT_KEY_AS_QUERY);
     r.insert(OPT_KEY_SOURCE_TABLE_IDS);
     r
@@ -377,6 +380,8 @@ mod tests {
         assert!(is_internal_opt_key(
             OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON
         ));
+        assert!(is_reserved_opt_key(OPT_KEY_MATERIALIZED_VIEW_COUNT));
+        assert!(is_internal_opt_key(OPT_KEY_MATERIALIZED_VIEW_COUNT));
         assert!(is_reserved_opt_key(
             OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS
         ));

@@ -744,8 +744,15 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, table);
 
         let table = self.ctx.get_table(&catalog, &database, &table).await?;
-        if is_materialized_view_engine(table.engine()) {
+        let is_materialized_view = is_materialized_view_engine(table.engine());
+        if is_materialized_view {
             self.check_materialized_view_license()?;
+        }
+        if table.is_read_only() && !is_materialized_view {
+            return Err(ErrorCode::UnsupportedIndex(format!(
+                "Table {} is read-only, dropping index not allowed",
+                table.name()
+            )));
         }
         if !table.support_index() {
             return Err(ErrorCode::UnsupportedIndex(format!(
@@ -780,7 +787,7 @@ impl Binder {
             catalog,
             database,
             table,
-            limit: _,
+            limit,
         } = stmt;
 
         let (catalog, database, table) =
@@ -794,6 +801,7 @@ impl Binder {
             table,
             index_name,
             segment_locs: None,
+            limit: *limit,
         };
         Ok(Plan::RefreshTableIndex(Box::new(plan)))
     }

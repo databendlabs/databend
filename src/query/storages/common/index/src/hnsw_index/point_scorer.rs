@@ -122,10 +122,9 @@ impl RawScorer<'_> {
 
 pub struct FilteredScorer<'a> {
     raw_scorer: &'a RawScorer<'a>,
-    /// Qdrant's filter context: the points the search may return, one bit per
-    /// row of the block. `None` allows every point. Other points are neither
-    /// scored nor expanded, so a filter that passes few points leaves the graph
-    /// with holes; callers score such blocks without the graph.
+    /// One bit per row marks the points the search may return. `None` allows
+    /// every point. Rejected points are neither scored nor expanded, so callers
+    /// bypass the graph when few points pass.
     filter_context: Option<&'a Bitmap>,
     points_buffer: Vec<ScoredPointOffset>,
 }

@@ -12,20 +12,20 @@ FROM get_lineage('lineage_history_nested.script_dst', 'TABLE', 'UPSTREAM', 1)
 ----
 1 lineage_history_nested src lineage_history_nested script_dst
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_nested.script_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 a x
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_nested.script_dst.y', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 b y
 
 # Statements after the first one in a script are recorded too, and chain across the script.
-query ITSTS rowsort
+query ITTTT rowsort
 SELECT distance, source_object_name, source_column_name, target_object_name, target_column_name
 FROM get_lineage('lineage_history_nested.script_ctas_dst.z', 'COLUMN', 'UPSTREAM', 2)
 ----
@@ -34,7 +34,7 @@ FROM get_lineage('lineage_history_nested.script_ctas_dst.z', 'COLUMN', 'UPSTREAM
 2 src a script_dst x
 2 src b script_dst y
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_nested.procedure_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----

@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use databend_common_exception::ErrorCode;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
@@ -259,5 +260,90 @@ async fn test_catalogs_get_table_with_db_id() -> anyhow::Result<()> {
         .get_table_with_db_id(&tenant, "default", "no_such_table")
         .await;
     assert!(missing.is_err());
+    Ok(())
+}
+
+/// A name read again resolves to the current table after the table or its database changes: the
+/// ids it resolved to before are only a hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_catalogs_get_table_after_replace() -> anyhow::Result<()> {
+    let tenant = Tenant::new_literal("test");
+    let catalog = create_catalog().await?;
+    catalog
+        .create_database(CreateDatabaseReq {
+            override_existing: false,
+            catalog_name: None,
+            name_ident: DatabaseNameIdent::new(&tenant, "db_hint"),
+            meta: DatabaseMeta::default(),
+        })
+        .await?;
+    let create_table = async || {
+        catalog
+            .create_table(CreateTableReq {
+                create_option: CreateOption::Create,
+                catalog_name: None,
+                name_ident: TableNameIdent::new(&tenant, "db_hint", "t"),
+                table_meta: TableMeta {
+                    schema: Arc::new(TableSchema::new(vec![TableField::new(
+                        "number",
+                        TableDataType::Number(NumberDataType::UInt64),
+                    )])),
+                    engine: "MEMORY".to_string(),
+                    created_on: Utc::now(),
+                    ..TableMeta::default()
+                },
+                source_table_option: None,
+                as_dropped: false,
+                clone: None,
+                materialized_view: None,
+                table_properties: None,
+                table_partition: None,
+            })
+            .await
+            .map(|reply| reply.table_id)
+    };
+    let table_id = async |db_name: &str| {
+        catalog
+            .get_table(&tenant, db_name, "t")
+            .await
+            .map(|table| table.get_id())
+    };
+
+    let first = create_table().await?;
+    assert_eq!(table_id("db_hint").await?, first);
+    assert_eq!(table_id("db_hint").await?, first);
+
+    let (table, db_id) = catalog
+        .get_table_with_db_id(&tenant, "db_hint", "t")
+        .await?;
+    catalog
+        .drop_table_by_id(DropTableByIdReq {
+            if_exists: false,
+            tenant: tenant.clone(),
+            table_name: "t".to_string(),
+            tb_id: first,
+            db_id: db_id.unwrap(),
+            db_name: "db_hint".to_string(),
+            engine: table.engine().to_string(),
+            temp_prefix: "".to_string(),
+        })
+        .await?;
+    let err = table_id("db_hint").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_TABLE);
+
+    let second = create_table().await?;
+    assert_ne!(second, first);
+    assert_eq!(table_id("db_hint").await?, second);
+
+    catalog
+        .rename_database(RenameDatabaseReq {
+            if_exists: false,
+            name_ident: DatabaseNameIdent::new(&tenant, "db_hint"),
+            new_db_name: "db_hint_renamed".to_string(),
+        })
+        .await?;
+    let err = table_id("db_hint").await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_DATABASE);
+    assert_eq!(table_id("db_hint_renamed").await?, second);
     Ok(())
 }

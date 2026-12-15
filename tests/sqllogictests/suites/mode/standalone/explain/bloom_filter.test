@@ -492,3 +492,106 @@ TableScan
 
 statement ok
 drop table bloom_test_nullable_or_t
+
+# Default TEMP tables skip Bloom index creation unless bloom_index_columns is explicitly set,
+# while TRANSIENT tables keep the default Bloom index on all indexable columns.
+statement ok
+create temp table bloom_temp_default(c1 int, c2 int)
+
+statement ok
+insert into bloom_temp_default values(1,1), (5,6), (10,10)
+
+statement ok
+insert into bloom_temp_default values(1,1), (7,8), (10,10)
+
+query T
+explain select 1 from bloom_temp_default where c1 = 5
+----
+EvalScalar
+├── output columns: [1 (#2)]
+├── expressions: [1]
+├── estimated rows: <slt:ignore>
+└── TableScan
+    ├── table: default.default.bloom_temp_default
+    ├── scan id: 0
+    ├── output columns: []
+    ├── read rows: 6
+    ├── read size: < 1 KiB
+    ├── partitions total: 2
+    ├── partitions scanned: 2
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+    ├── push downs: [filters: [is_true(bloom_temp_default.c1 (#0) = 5)], limit: NONE]
+    └── estimated rows: <slt:ignore>
+
+statement ok
+create temp table bloom_temp_explicit(c1 int, c2 int) bloom_index_columns = 'c1'
+
+statement ok
+insert into bloom_temp_explicit values(1,1), (5,6), (10,10)
+
+statement ok
+insert into bloom_temp_explicit values(1,1), (7,8), (10,10)
+
+query T
+explain select 1 from bloom_temp_explicit where c1 = 5
+----
+EvalScalar
+├── output columns: [1 (#2)]
+├── expressions: [1]
+├── estimated rows: <slt:ignore>
+└── TableScan
+    ├── table: default.default.bloom_temp_explicit
+    ├── scan id: 0
+    ├── output columns: []
+    ├── read rows: 3
+    ├── read size: < 1 KiB
+    ├── partitions total: 2
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, bloom pruning: 2 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [is_true(bloom_temp_explicit.c1 (#0) = 5)], limit: NONE]
+    └── estimated rows: <slt:ignore>
+
+statement ok
+drop table if exists bloom_transient_default
+
+statement ok
+create transient table bloom_transient_default(c1 int, c2 int)
+
+statement ok
+insert into bloom_transient_default values(1,1), (5,6), (10,10)
+
+statement ok
+insert into bloom_transient_default values(1,1), (7,8), (10,10)
+
+query T
+explain select 1 from bloom_transient_default where c1 = 5
+----
+EvalScalar
+├── output columns: [1 (#2)]
+├── expressions: [1]
+├── estimated rows: <slt:ignore>
+└── TableScan
+    ├── table: default.default.bloom_transient_default
+    ├── scan id: 0
+    ├── output columns: []
+    ├── read rows: 3
+    ├── read size: < 1 KiB
+    ├── partitions total: 2
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, bloom pruning: 2 to 1 cost: <slt:ignore>>]
+    ├── push downs: [filters: [is_true(bloom_transient_default.c1 (#0) = 5)], limit: NONE]
+    └── estimated rows: <slt:ignore>
+
+query I
+select count(*) from fuse_block('default', 'bloom_transient_default') where bloom_filter_size > 0
+----
+2
+
+statement ok
+drop table bloom_temp_default
+
+statement ok
+drop table bloom_temp_explicit
+
+statement ok
+drop table bloom_transient_default

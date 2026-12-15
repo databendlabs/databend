@@ -1,5 +1,9 @@
 # Cover Databend Cloud tutorial: webapi/tutorial/data/*/005-vector.sql
 
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 CREATE OR REPLACE DATABASE citydrive_demo
 
@@ -40,9 +44,9 @@ FROM frame_embeddings
 ORDER BY distance
     LIMIT 3
 ----
-FRAME-0401 VID-20250103-001 rear_cam 0.09757733
-FRAME-0101 VID-20250101-001 roof_cam 0.098127365
-FRAME-0102 VID-20250101-001 roof_cam 0.098986864
+FRAME-0101 VID-20250101-001 roof_cam 0.00053215027
+FRAME-0401 VID-20250103-001 rear_cam 0.00095415115
+FRAME-0102 VID-20250101-001 roof_cam 0.0009892583
 
 query TTTR
 SELECT frame_id,
@@ -57,7 +61,7 @@ WHERE sensor_view = 'rear_cam'
 ORDER BY distance
     LIMIT 5
 ----
-FRAME-0401 VID-20250103-001 rear_cam 0.09757733
+FRAME-0401 VID-20250103-001 rear_cam 0.00095415115
 
 statement ok
 DROP DATABASE IF EXISTS citydrive_demo

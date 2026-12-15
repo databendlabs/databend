@@ -281,8 +281,18 @@ impl PhysicalPlanBuilder {
             };
 
         // 2. Build physical plan.
-        let mut left_plan = self.build(s_expr.child(0)?, left_required.clone()).await?;
-        let mut right_plan = self.build(s_expr.child(1)?, right_required.clone()).await?;
+        let prev_recursive = self.in_recursive_cte;
+        if !union_all.cte_scan_names.is_empty() {
+            self.in_recursive_cte = true;
+        }
+        let left_res = self.build(s_expr.child(0)?, left_required.clone()).await;
+        let right_res = match left_res {
+            Ok(_) => Some(self.build(s_expr.child(1)?, right_required.clone()).await),
+            Err(_) => None,
+        };
+        self.in_recursive_cte = prev_recursive;
+        let mut left_plan = left_res?;
+        let mut right_plan = right_res.unwrap()?;
 
         if !union_all.cte_scan_names.is_empty() {
             left_plan = remove_exchange_for_recursive_cte(&left_plan);

@@ -208,7 +208,7 @@ group by a, b, c
 ----
 <slt:ignore>table: default.test_materialized_view_rewrite.source<slt:ignore>
 
-query IIII rowsort
+query IITI rowsort
 select a, b, c, sum(t) + 1
 from source
 group by a, b, c
@@ -226,7 +226,7 @@ group by a
 ----
 <slt:ignore>table: default.test_materialized_view_rewrite.source<slt:ignore>
 
-query II rowsort
+query IR rowsort
 select a, avg(t)
 from source
 where c in ('xxxxxxx', 'other')

@@ -14,6 +14,7 @@
 
 use databend_common_meta_app::storage::S3StorageClass;
 
+use crate::ResolvedTempTables;
 use crate::TempTblMgr;
 use crate::TempTblMgrRef;
 use crate::TxnManager;
@@ -29,6 +30,9 @@ pub struct SessionState {
     /// This setting applies to all table operations within this session that use S3 storage.
     /// Note: Only effective for AWS S3 and compatible storage that supports S3 storage classes.
     pub s3_storage_class: S3StorageClass,
+    /// The names the current query resolved to a temporary table. The catalogs of one query
+    /// share it; outside a query each state has its own.
+    pub resolved_temp_tables: ResolvedTempTables,
 }
 
 impl Default for SessionState {
@@ -37,6 +41,7 @@ impl Default for SessionState {
             txn_mgr: TxnManager::init(),
             temp_tbl_mgr: TempTblMgr::init(),
             s3_storage_class: S3StorageClass::default(),
+            resolved_temp_tables: ResolvedTempTables::default(),
         }
     }
 }

@@ -26,7 +26,6 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -630,29 +629,6 @@ impl TableContextCte for CtxDelegation {
     }
 
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
-        todo!()
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        todo!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        todo!()
-    }
-}
-
-impl TableContextMergeInto for CtxDelegation {
-    fn set_merge_into_join(&self, _join: MergeIntoJoin) {
-        todo!()
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
         todo!()
     }
 }

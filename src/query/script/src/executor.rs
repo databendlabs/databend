@@ -38,6 +38,8 @@ pub trait Client {
     fn num_rows(&self, block: &Self::Set) -> usize;
     fn is_true(&self, scalar: &Self::Var) -> Result<bool>;
     fn format_error(&self, value: &Self::Var) -> Result<String>;
+    /// Whether the statements of the script bind unquoted identifiers case sensitively.
+    fn unquoted_ident_case_sensitive(&self) -> Result<bool>;
 }
 
 #[derive(Debug, Clone)]
@@ -119,7 +121,9 @@ impl<C: Client> Executor<C> {
         match &line {
             ScriptIR::Query { stmt, to_set } => {
                 let sql = stmt
-                    .subst(|var| self.client.var_to_ast(self.get_var(&var)?))?
+                    .subst(self.client.unquoted_ident_case_sensitive()?, |var| {
+                        self.client.var_to_ast(self.get_var(&var)?)
+                    })?
                     .to_string();
                 let block = self
                     .client

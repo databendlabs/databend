@@ -35,7 +35,7 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── HashJoin
-            ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.employee_id (#3), salaries2.salary (#4), salaries2._row_id (#5)]
+            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2.salary (#4), salaries2._row_id (#5)]
             ├── join type: LEFT OUTER
             ├── build keys: [salaries2.employee_id (#3)]
             ├── probe keys: [employees2.employee_id (#0)]
@@ -56,7 +56,7 @@ CommitSink
             └── TableScan(Probe)
                 ├── table: default.default.employees2
                 ├── scan id: 0
-                ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                ├── output columns: [employee_id (#0), department (#2)]
                 ├── read rows: 4
                 ├── read size: < 1 KiB
                 ├── partitions total: 1
@@ -79,10 +79,10 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
+            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
+                ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
                 ├── join type: LEFT OUTER
                 ├── build keys: [salaries2.employee_id (#3)]
                 ├── probe keys: [employees2.employee_id (#0)]
@@ -103,7 +103,7 @@ CommitSink
                 └── TableScan(Probe)
                     ├── table: default.default.employees2
                     ├── scan id: 0
-                    ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                    ├── output columns: [employee_id (#0), department (#2)]
                     ├── read rows: 4
                     ├── read size: < 1 KiB
                     ├── partitions total: 1
@@ -123,7 +123,7 @@ CommitSink
         ├── matched delete: [condition: None]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── HashJoin
-            ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2._row_id (#5)]
+            ├── output columns: [employees2.employee_id (#0), salaries2._row_id (#5)]
             ├── join type: LEFT OUTER
             ├── build keys: []
             ├── probe keys: []
@@ -134,7 +134,7 @@ CommitSink
             └── TableScan(Probe)
                 ├── table: default.default.employees2
                 ├── scan id: 0
-                ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                ├── output columns: [employee_id (#0)]
                 ├── read rows: 4
                 ├── read size: < 1 KiB
                 ├── partitions total: 1
@@ -159,10 +159,10 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
+            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
+                ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
                 ├── join type: LEFT OUTER
                 ├── build keys: [salaries2.employee_id (#3)]
                 ├── probe keys: [employees2.employee_id (#0)]
@@ -183,7 +183,7 @@ CommitSink
                 └── TableScan(Probe)
                     ├── table: default.default.employees2
                     ├── scan id: 0
-                    ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                    ├── output columns: [employee_id (#0), department (#2)]
                     ├── read rows: 4
                     ├── read size: < 1 KiB
                     ├── partitions total: 1
@@ -206,10 +206,10 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.salary (#4)]
+            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2)]
+                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
                 ├── join type: RIGHT OUTER
                 ├── build keys: [employees2.employee_id (#0)]
                 ├── probe keys: [salaries2.employee_id (#3)]
@@ -221,7 +221,7 @@ CommitSink
                 ├── TableScan(Build)
                 │   ├── table: default.default.employees2
                 │   ├── scan id: 0
-                │   ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                │   ├── output columns: [employee_id (#0), department (#2)]
                 │   ├── read rows: 4
                 │   ├── read size: < 1 KiB
                 │   ├── partitions total: 1
@@ -253,10 +253,10 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2), salaries2.salary (#4)]
+            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.employee_name (#1), employees2.department (#2)]
+                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
                 ├── join type: RIGHT OUTER
                 ├── build keys: [employees2.employee_id (#0)]
                 ├── probe keys: [salaries2.employee_id (#3)]
@@ -268,7 +268,7 @@ CommitSink
                 ├── TableScan(Build)
                 │   ├── table: default.default.employees2
                 │   ├── scan id: 0
-                │   ├── output columns: [employee_id (#0), employee_name (#1), department (#2)]
+                │   ├── output columns: [employee_id (#0), department (#2)]
                 │   ├── read rows: 4
                 │   ├── read size: < 1 KiB
                 │   ├── partitions total: 1
@@ -313,39 +313,36 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.column_only_optimization_target
     └── MutationManipulate
-        ├── matched update: [condition: None, update set b = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), t2.b (#1), t1.b (#3))]
+        ├── matched update: [condition: None, update set b = t2.b (#1)]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
-        └── RowFetch
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4), t1.b (#3)]
-            ├── columns to fetch: [b]
-            └── HashJoin
-                ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [t1.a (#2)]
-                ├── probe keys: [t2.a (#0)]
-                ├── keys is null equal: [false]
-                ├── filters: []
-                ├── estimated rows: 0.00
-                ├── TableScan(Build)
-                │   ├── table: default.default.column_only_optimization_target
-                │   ├── scan id: 1
-                │   ├── output columns: [a (#2), _row_id (#4)]
-                │   ├── read rows: 0
-                │   ├── read size: 0
-                │   ├── partitions total: 0
-                │   ├── partitions scanned: 0
-                │   ├── push downs: [filters: [], limit: NONE]
-                │   └── estimated rows: 0.00
-                └── TableScan(Probe)
-                    ├── table: default.default.column_only_optimization_source
-                    ├── scan id: 0
-                    ├── output columns: [a (#0), b (#1)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 0
-                    ├── partitions scanned: 0
-                    ├── push downs: [filters: [], limit: NONE]
-                    └── estimated rows: 0.00
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
+            ├── join type: LEFT OUTER
+            ├── build keys: [t1.a (#2)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_source
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
 
 query T
 explain MERGE INTO column_only_optimization_target as t1 using column_only_optimization_source as t2
@@ -355,39 +352,36 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.column_only_optimization_target
     └── MutationManipulate
-        ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), a (#0), t1.a (#2)),b = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), b (#1), t1.b (#3))]
+        ├── matched update: [condition: None, update set a = a (#0),b = b (#1)]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
-        └── RowFetch
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4), t1.b (#3)]
-            ├── columns to fetch: [b]
-            └── HashJoin
-                ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [t1.a (#2)]
-                ├── probe keys: [t2.a (#0)]
-                ├── keys is null equal: [false]
-                ├── filters: []
-                ├── estimated rows: 0.00
-                ├── TableScan(Build)
-                │   ├── table: default.default.column_only_optimization_target
-                │   ├── scan id: 1
-                │   ├── output columns: [a (#2), _row_id (#4)]
-                │   ├── read rows: 0
-                │   ├── read size: 0
-                │   ├── partitions total: 0
-                │   ├── partitions scanned: 0
-                │   ├── push downs: [filters: [], limit: NONE]
-                │   └── estimated rows: 0.00
-                └── TableScan(Probe)
-                    ├── table: default.default.column_only_optimization_source
-                    ├── scan id: 0
-                    ├── output columns: [a (#0), b (#1)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 0
-                    ├── partitions scanned: 0
-                    ├── push downs: [filters: [], limit: NONE]
-                    └── estimated rows: 0.00
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
+            ├── join type: LEFT OUTER
+            ├── build keys: [t1.a (#2)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_source
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
 
 statement ok
 set join_spilling_memory_ratio = 60;
@@ -400,39 +394,36 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.column_only_optimization_target
     └── MutationManipulate
-        ├── matched update: [condition: None, update set b = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), 'test', t1.b (#3))]
+        ├── matched update: [condition: None, update set b = 'test']
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
-        └── RowFetch
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4), t1.b (#3)]
-            ├── columns to fetch: [b]
-            └── HashJoin
-                ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [t1.a (#2)]
-                ├── probe keys: [t2.a (#0)]
-                ├── keys is null equal: [false]
-                ├── filters: []
-                ├── estimated rows: 0.00
-                ├── TableScan(Build)
-                │   ├── table: default.default.column_only_optimization_target
-                │   ├── scan id: 1
-                │   ├── output columns: [a (#2), _row_id (#4)]
-                │   ├── read rows: 0
-                │   ├── read size: 0
-                │   ├── partitions total: 0
-                │   ├── partitions scanned: 0
-                │   ├── push downs: [filters: [], limit: NONE]
-                │   └── estimated rows: 0.00
-                └── TableScan(Probe)
-                    ├── table: default.default.column_only_optimization_source
-                    ├── scan id: 0
-                    ├── output columns: [a (#0), b (#1)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 0
-                    ├── partitions scanned: 0
-                    ├── push downs: [filters: [], limit: NONE]
-                    └── estimated rows: 0.00
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
+            ├── join type: LEFT OUTER
+            ├── build keys: [t1.a (#2)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_source
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
 
 query T
 explain MERGE INTO column_only_optimization_target as t1 using column_only_optimization_source as t2
@@ -442,39 +433,253 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.column_only_optimization_target
     └── MutationManipulate
-        ├── matched update: [condition: None, update set b = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), concat(t2.b (#1), 'test'), t1.b (#3))]
+        ├── matched update: [condition: None, update set b = concat(t2.b (#1), 'test')]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
-        └── RowFetch
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4), t1.b (#3)]
-            ├── columns to fetch: [b]
-            └── HashJoin
-                ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [t1.a (#2)]
-                ├── probe keys: [t2.a (#0)]
-                ├── keys is null equal: [false]
-                ├── filters: []
-                ├── estimated rows: 0.00
-                ├── TableScan(Build)
-                │   ├── table: default.default.column_only_optimization_target
-                │   ├── scan id: 1
-                │   ├── output columns: [a (#2), _row_id (#4)]
-                │   ├── read rows: 0
-                │   ├── read size: 0
-                │   ├── partitions total: 0
-                │   ├── partitions scanned: 0
-                │   ├── push downs: [filters: [], limit: NONE]
-                │   └── estimated rows: 0.00
-                └── TableScan(Probe)
-                    ├── table: default.default.column_only_optimization_source
-                    ├── scan id: 0
-                    ├── output columns: [a (#0), b (#1)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 0
-                    ├── partitions scanned: 0
-                    ├── push downs: [filters: [], limit: NONE]
-                    └── estimated rows: 0.00
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
+            ├── join type: LEFT OUTER
+            ├── build keys: [t1.a (#2)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_source
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
+
+## test pruning unused source columns in MERGE INTO
+statement ok
+drop table if exists prune_source_cols;
+
+statement ok
+create table prune_source_cols(a int, b string, cond int, unused string);
+
+query T
+explain MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when not matched then insert (a, b) values (t2.a, t2.b);
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.column_only_optimization_target
+    └── MutationManipulate
+        ├── unmatched insert: [condition: None, insert into (a,b) values(t2.a (#0),t2.b (#1))]
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1)]
+            ├── join type: LEFT ANTI
+            ├── build keys: [t1.a (#4)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.prune_source_cols
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
+
+query T
+explain MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when not matched then insert (a, b) values (1, 'x');
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.column_only_optimization_target
+    └── MutationManipulate
+        ├── unmatched insert: [condition: None, insert into (a,b) values(1,'x')]
+        └── HashJoin
+            ├── output columns: []
+            ├── join type: LEFT ANTI
+            ├── build keys: [t1.a (#4)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.prune_source_cols
+                ├── scan id: 0
+                ├── output columns: [a (#0)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
+
+query T
+explain MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when matched then delete;
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.column_only_optimization_target
+    └── MutationManipulate
+        ├── matched delete: [condition: None]
+        └── HashJoin
+            ├── output columns: [t1.a (#4), t1._row_id (#6)]
+            ├── join type: INNER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#4)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#4)@scan1], filter type:bloom,inlist,min_max
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.prune_source_cols
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#4), _row_id (#6)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
+                └── estimated rows: 0.00
+
+query T
+explain MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when matched then update * when not matched then insert *;
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.column_only_optimization_target
+    └── MutationManipulate
+        ├── matched update: [condition: None, update set a = a (#0),b = b (#1)]
+        ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
+        └── HashJoin
+            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#4), t1._row_id (#6)]
+            ├── join type: LEFT OUTER
+            ├── build keys: [t1.a (#4)]
+            ├── probe keys: [t2.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.prune_source_cols
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 0.00
+
+statement ok
+set enable_merge_into_row_fetch = 0;
+
+query T
+explain MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when matched then delete;
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.column_only_optimization_target
+    └── MutationManipulate
+        ├── matched delete: [condition: None]
+        └── HashJoin
+            ├── output columns: [t1.a (#4), t1.b (#5), t1._row_id (#6)]
+            ├── join type: INNER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#4)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#4)@scan1], filter type:bloom,inlist,min_max
+            ├── estimated rows: 0.00
+            ├── TableScan(Build)
+            │   ├── table: default.default.prune_source_cols
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0)]
+            │   ├── read rows: 0
+            │   ├── read size: 0
+            │   ├── partitions total: 0
+            │   ├── partitions scanned: 0
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 0.00
+            └── TableScan(Probe)
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#4), b (#5), _row_id (#6)]
+                ├── read rows: 0
+                ├── read size: 0
+                ├── partitions total: 0
+                ├── partitions scanned: 0
+                ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
+                └── estimated rows: 0.00
+
+statement ok
+set enable_merge_into_row_fetch = 1;
+
+statement ok
+EXPLAIN ANALYZE MERGE INTO column_only_optimization_target as t1 using prune_source_cols as t2
+on t1.a = t2.a when matched then update set t1.b = t2.b;
+
+statement ok
+drop table prune_source_cols;
 
 statement ok
 drop table employees2;

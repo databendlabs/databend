@@ -51,6 +51,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ColumnRef;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
@@ -84,6 +85,7 @@ use databend_common_meta_app::storage::set_s3_storage_class;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
+use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::bind_partition_keys_for_pruning;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
@@ -94,6 +96,7 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
 use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_index::BloomIndexType;
@@ -263,11 +266,7 @@ impl FuseTable {
             .cloned()
             .unwrap_or_default();
 
-        let bloom_index_cols = table_info
-            .options()
-            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
-            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
-            .unwrap_or(BloomIndexColumns::All);
+        let bloom_index_cols = Self::resolve_bloom_index_cols(&table_info);
         let bloom_index_type = table_info
             .options()
             .get(OPT_KEY_BLOOM_INDEX_TYPE)
@@ -321,18 +320,18 @@ impl FuseTable {
                 match storage_params {
                     // External or attached table.
                     Some(sp) => {
+                        // Special handling for history tables. Since history
+                        // table storage params are fully generated from server
+                        // config, we both allow the credential chain and treat
+                        // the operator as trusted (skipping the request-time
+                        // endpoint egress policy).
+                        let is_system_history = is_system_history_table(table_info, &sp);
                         let sp = apply_storage_class(
                             table_info,
                             sp,
                             storage_class_specs,
                             TableStorageKind::External,
                         )?;
-                        // Special handling for history tables. Since history
-                        // table storage params are fully generated from server
-                        // config, we both allow the credential chain and treat
-                        // the operator as trusted (skipping the request-time
-                        // endpoint egress policy).
-                        let is_system_history = is_system_history_table(table_info);
                         let sp = if is_system_history {
                             allow_credential_chain_for_s3(sp)
                         } else {
@@ -674,6 +673,20 @@ impl FuseTable {
         self.table_info.meta.options.contains_key("TRANSIENT")
     }
 
+    pub(crate) fn resolve_bloom_index_cols(table_info: &TableInfo) -> BloomIndexColumns {
+        table_info
+            .options()
+            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
+            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
+            .unwrap_or_else(|| {
+                if is_temp_table_by_table_info(table_info) {
+                    BloomIndexColumns::None
+                } else {
+                    BloomIndexColumns::All
+                }
+            })
+    }
+
     /// This table, as named in the error of a missing file of it.
     pub fn file_owner(&self) -> Arc<TableFileOwner> {
         Arc::new(TableFileOwner::new(
@@ -821,6 +834,22 @@ impl FuseTable {
         table_meta_options
             .get(OPT_KEY_TABLE_ATTACHED_DATA_URI)
             .is_some()
+    }
+
+    /// The vector column of `CLUSTER BY (v)`, if any, with the cluster key id: blocks
+    /// written under it hold one region of the vector layout each.
+    pub fn vector_cluster_column_id(&self, ctx: Arc<dyn TableContext>) -> Option<(ColumnId, u32)> {
+        let cluster_key_id = self.cluster_key_id()?;
+        let key_exprs = self.resolve_cluster_keys()?;
+        let ClusterKeys::Vector { keys, vector_index } =
+            parse_cluster_keys(ctx, Arc::new(self.clone()), key_exprs).ok()?
+        else {
+            return None;
+        };
+        let Expr::ColumnRef(ColumnRef { id, .. }) = keys.get(vector_index)? else {
+            return None;
+        };
+        Some((self.schema().field(*id).column_id(), cluster_key_id))
     }
 
     pub fn cluster_key_types(&self, ctx: Arc<dyn TableContext>) -> Vec<DataType> {
@@ -1213,7 +1242,9 @@ impl Table for FuseTable {
     }
 
     fn supported_lazy_materialize(&self) -> bool {
-        !self.table_info.is_shared()
+        // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
+        // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
+        !self.table_info.is_shared() && self.changes_desc.is_none()
     }
 
     fn support_column_projection(&self) -> bool {
@@ -1859,15 +1890,28 @@ pub enum RetentionPolicy {
     ByNumOfSnapshotsToKeep(usize),
 }
 
-/// Returns true if `table_info` belongs to the `system_history` database.
+/// Returns true if `table_info` is a history log table in `system_history`
+/// whose `storage` still matches the configured `log.history.storage`.
 ///
-/// `system_history` storage params are fully generated from server config, so
-/// callers can treat them as trusted (e.g. allow the AWS credential chain and
-/// skip the user-SQL endpoint egress policy).
-fn is_system_history_table(table_info: &TableInfo) -> bool {
+/// Such storage params are fully generated from server config, so callers can
+/// treat them as trusted (e.g. allow the AWS credential chain and skip the
+/// user-SQL endpoint egress policy).
+fn is_system_history_table(table_info: &TableInfo, storage: &StorageParams) -> bool {
+    database_name_of(table_info)
+        .is_some_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
+}
+
+/// The database name of a table loaded by name, whose `desc` is
+/// `'<db_name>'.'<table_name>'`.
+///
+/// The known table name is stripped from the end rather than splitting on
+/// `.`, as the database name may itself contain `'.'`.
+fn database_name_of(table_info: &TableInfo) -> Option<&str> {
     table_info
-        .database_name()
-        .is_ok_and(|db_name| db_name.eq_ignore_ascii_case("system_history"))
+        .desc
+        .strip_suffix(&format!(".'{}'", table_info.name))?
+        .strip_prefix('\'')?
+        .strip_suffix('\'')
 }
 
 /// Force-enable the AWS credential chain on S3 storage params when it has not
@@ -1903,15 +1947,18 @@ mod tests {
     use databend_common_meta_app::storage::S3StorageClass;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::storage::StorageS3Config;
+    use databend_storages_common_table_meta::table::OPT_KEY_BLOOM_INDEX_COLUMNS;
     use databend_storages_common_table_meta::table::OPT_KEY_S3_STORAGE_CLASS;
     use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
     use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::ApproxDistinctColumns;
+    use super::BloomIndexColumns;
     use super::FuseTable;
     use super::TableStorageKind;
     use super::allow_credential_chain_for_s3;
     use super::apply_storage_class;
+    use super::database_name_of;
     use super::is_system_history_table;
 
     fn table_info_with_db(db_name: &str) -> TableInfo {
@@ -1932,23 +1979,34 @@ mod tests {
     }
 
     #[test]
-    fn test_is_system_history_table_matches_case_insensitively() {
-        for db in &["system_history", "SYSTEM_HISTORY", "System_History"] {
+    fn test_database_name_of_keeps_quotes_and_dots() {
+        for db in [
+            "system_history",
+            "system_history'.'x",
+            "a.b",
+            "'system_history'",
+            "",
+        ] {
             let info = table_info_with_db(db);
-            assert!(
-                is_system_history_table(&info),
-                "'{db}' should be treated as system_history"
-            );
+            assert_eq!(database_name_of(&info), Some(db), "{}", info.desc);
+        }
+
+        // Not a `'<db_name>'.'<table_name>'` desc of this table.
+        for desc in ["", "'system_history'.'other'", "system_history.t", "'t'"] {
+            let mut info = table_info_with_db("system_history");
+            info.desc = desc.to_string();
+            assert_eq!(database_name_of(&info), None, "{desc}");
         }
     }
 
     #[test]
-    fn test_is_system_history_table_rejects_other_dbs() {
-        // These database names must NOT be treated as system_history.
-        for db in &["user_db", "system_history_backup", "SYSTEM", "default"] {
+    fn test_is_system_history_table_requires_configured_history_storage() {
+        // Without `log.history.storage` on this node, no table is trusted by
+        // its database name alone.
+        for db in &["system_history", "SYSTEM_HISTORY", "user_db"] {
             let info = table_info_with_db(db);
             assert!(
-                !is_system_history_table(&info),
+                !is_system_history_table(&info, &StorageParams::Memory),
                 "db '{db}' must not be treated as system_history"
             );
         }
@@ -2170,5 +2228,52 @@ mod tests {
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields.values().next().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn test_resolve_bloom_index_cols_defaults() {
+        let regular = table_info_with_db("default");
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&regular),
+            BloomIndexColumns::All
+        ));
+
+        // TRANSIENT tables without explicit `bloom_index_columns` keep BloomIndexColumns::All.
+        let mut transient = table_info_with_db("default");
+        transient
+            .meta
+            .options
+            .insert("TRANSIENT".to_owned(), "T".to_owned());
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&transient),
+            BloomIndexColumns::All
+        ));
+
+        let mut transient_explicit = transient.clone();
+        transient_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "a,b".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&transient_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["a", "b"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TRANSIENT table"),
+        }
+
+        // TEMP tables (including materialized CTEs) default to BloomIndexColumns::None.
+        let temp = temp_table_info();
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&temp),
+            BloomIndexColumns::None
+        ));
+
+        let mut temp_explicit = temp_table_info();
+        temp_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "id".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&temp_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["id"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TEMP table"),
+        }
     }
 }

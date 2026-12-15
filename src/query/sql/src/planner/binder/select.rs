@@ -737,8 +737,11 @@ impl Binder {
         let mut lazy_table_indexes = BTreeSet::new();
         let mut supported_lazy_cols = ColumnSet::new();
         for index in lazy_cols.iter() {
-            let table_index = match metadata.column(*index) {
-                ColumnEntry::BaseTableColumn(c) => c.table_index,
+            let column = metadata.column(*index);
+            let table_index = match column {
+                // The row fetcher reads the columns of the table schema, and stream columns are
+                // not part of it.
+                ColumnEntry::BaseTableColumn(c) if !column.is_stream_column() => c.table_index,
                 _ => continue,
             };
             let table = metadata.table(table_index).table();

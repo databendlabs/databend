@@ -109,4 +109,45 @@ select number as c from numbers(3) order by c;
 ----
 0
 1
-2 
+2
+
+# Test case 9: Chained auto-materialized CTEs whose middle CTE is eliminated by a false join
+query I
+SETTINGS (enable_auto_materialize_cte = 1)
+WITH
+    empty_t AS (SELECT 1 AS k WHERE 1 = 0),
+    a AS (SELECT number AS k FROM numbers(5)),
+    b AS (SELECT k FROM a UNION ALL SELECT k FROM a),
+    c AS (
+        SELECT t.k
+        FROM (SELECT k FROM b UNION ALL SELECT k FROM b) t
+        INNER JOIN empty_t e ON t.k = e.k
+    )
+SELECT k FROM c
+UNION ALL
+SELECT k FROM c
+ORDER BY k;
+----
+
+# Test case 10: Upstream auto-materialized CTE referenced by both an eliminated CTE and a live branch
+query I
+SETTINGS (enable_auto_materialize_cte = 1)
+WITH
+    empty_t AS (SELECT 1 AS k WHERE 1 = 0),
+    a AS (SELECT number AS k FROM numbers(3)),
+    b AS (SELECT k FROM a UNION ALL SELECT k FROM a),
+    c AS (
+        SELECT t.k
+        FROM (SELECT k FROM b UNION ALL SELECT k FROM b) t
+        INNER JOIN empty_t e ON t.k = e.k
+    )
+SELECT k FROM c
+UNION ALL
+SELECT k FROM c
+UNION ALL
+SELECT k FROM a
+ORDER BY k;
+----
+0
+1
+2

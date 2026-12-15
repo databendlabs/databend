@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_base::vec_ext::VecExt;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
 use crate::DataBlock;
@@ -29,7 +30,7 @@ impl DataBlock {
             return Ok(result);
         }
 
-        let scatter_indices = Self::divide_indices_by_scatter_size(indices, scatter_size);
+        let scatter_indices = Self::divide_indices_by_scatter_size(indices, scatter_size)?;
 
         let mut results = Vec::with_capacity(scatter_size);
         for indices in scatter_indices.iter().take(scatter_size) {
@@ -40,22 +41,41 @@ impl DataBlock {
         Ok(results)
     }
 
-    pub fn divide_indices_by_scatter_size<I>(indices: &[I], scatter_size: usize) -> Vec<Vec<u32>>
-    where I: databend_common_column::types::Index {
-        let mut scatter_indices: Vec<Vec<u32>> = Vec::with_capacity(scatter_size);
-        unsafe {
-            let mut scatter_num_rows = vec![0usize; scatter_size];
-            for index in indices.iter() {
-                *scatter_num_rows.get_unchecked_mut(index.to_usize()) += 1;
-            }
-            for num_rows in scatter_num_rows.iter().take(scatter_size) {
-                scatter_indices.push(Vec::with_capacity(*num_rows));
-            }
-
-            for (i, index) in indices.iter().enumerate() {
-                scatter_indices[index.to_usize()].push_unchecked(i as u32);
-            }
+    /// Groups row positions by their scatter index.
+    ///
+    /// Returns an error if any index is not below `scatter_size`.
+    pub fn divide_indices_by_scatter_size<I>(
+        indices: &[I],
+        scatter_size: usize,
+    ) -> Result<Vec<Vec<u32>>>
+    where
+        I: databend_common_column::types::Index,
+    {
+        let mut scatter_num_rows = vec![0usize; scatter_size];
+        for index in indices.iter() {
+            let index = index.to_usize();
+            let Some(num_rows) = scatter_num_rows.get_mut(index) else {
+                return Err(ErrorCode::Internal(format!(
+                    "Scatter index {index} is not less than scatter size {scatter_size}"
+                )));
+            };
+            *num_rows += 1;
         }
-        scatter_indices
+
+        let mut scatter_indices: Vec<Vec<u32>> = scatter_num_rows
+            .iter()
+            .map(|num_rows| Vec::with_capacity(*num_rows))
+            .collect();
+
+        for (i, index) in indices.iter().enumerate() {
+            // SAFETY: every index was checked above, and each vector was
+            // allocated with the number of rows counted for it.
+            unsafe {
+                scatter_indices
+                    .get_unchecked_mut(index.to_usize())
+                    .push_unchecked(i as u32)
+            };
+        }
+        Ok(scatter_indices)
     }
 }

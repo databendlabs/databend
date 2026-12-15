@@ -23,6 +23,7 @@ use databend_common_expression::FromData;
 use databend_common_expression::HashMethod;
 use databend_common_expression::HashMethodSerializer;
 use databend_common_expression::KeysState;
+use databend_common_expression::RepeatIndex;
 use databend_common_expression::Scalar;
 use databend_common_expression::SelectOp;
 use databend_common_expression::Value;
@@ -699,6 +700,25 @@ fn test_nullable_encoded_consumers() {
             assert_eq!(
                 BlockEntry::Column(filtered).decoded_value(),
                 BlockEntry::Column(plain_filtered).decoded_value()
+            );
+
+            let indices = [
+                RepeatIndex { row: 7, count: 3 },
+                RepeatIndex { row: 0, count: 1 },
+                RepeatIndex { row: 4, count: 70 },
+            ];
+            let compacted = block.take_compacted_indices(&indices, 74).unwrap();
+            let plain_compacted = expected.take_compacted_indices(&indices, 74).unwrap();
+            assert!(
+                compacted
+                    .get_by_offset(0)
+                    .to_column()
+                    .remove_nullable()
+                    .is_encoded()
+            );
+            assert_eq!(
+                compacted.get_by_offset(0).decoded_value(),
+                plain_compacted.get_by_offset(0).value()
             );
 
             let taken = block.take_ranges(&[0..3, 4..8], 7).unwrap();

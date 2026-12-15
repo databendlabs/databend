@@ -409,6 +409,7 @@ impl SessionContext {
             txn_mgr: self.txn_mgr(),
             temp_tbl_mgr: self.temp_tbl_mgr(),
             s3_storage_class: self.get_settings().get_s3_storage_class()?,
+            resolved_temp_tables: Default::default(),
         })
     }
 

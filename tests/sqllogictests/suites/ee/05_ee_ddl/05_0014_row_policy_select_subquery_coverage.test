@@ -87,7 +87,7 @@ order by id;
 ----
 
 ## EXISTS over a protected subquery should not observe policy-invisible rows.
-query T
+query B
 select exists(
     select 1
     from rap_select_subquery_test
@@ -97,13 +97,13 @@ select exists(
 0
 
 ## IN over a protected subquery should not observe policy-invisible rows.
-query T
+query B
 select 2 in (select id from rap_select_subquery_test);
 ----
 0
 
 ## Correlated EXISTS over the protected table should still see policy-visible rows.
-query T
+query B
 select exists(
     select 1
     from rap_select_subquery_test t

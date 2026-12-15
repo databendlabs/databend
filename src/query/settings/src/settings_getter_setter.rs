@@ -390,6 +390,10 @@ impl Settings {
         Ok(self.try_get_u64("quoted_ident_case_sensitive")? != 0)
     }
 
+    pub fn get_allow_unsupported_ident_case_settings(&self) -> Result<bool> {
+        Ok(self.try_get_u64("allow_unsupported_ident_case_settings")? != 0)
+    }
+
     pub fn get_max_result_rows(&self) -> Result<u64> {
         self.try_get_u64("max_result_rows")
     }
@@ -442,6 +446,10 @@ impl Settings {
     /// Whether the heavy hitter aggregation skips its cost heuristics.
     pub fn get_force_heavy_hitter_aggregate(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? == 2)
+    }
+
+    pub fn get_enable_partitioned_count_distinct(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partitioned_count_distinct")? != 0)
     }
 
     pub fn get_join_spilling_memory_ratio(&self) -> Result<usize> {
@@ -514,6 +522,10 @@ impl Settings {
 
     pub fn get_enable_mutation_block_id_repartition(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_mutation_block_id_repartition")? != 0)
+    }
+
+    pub fn get_enable_mutation_in_place_update(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_mutation_in_place_update")? != 0)
     }
 
     pub fn get_max_cte_recursive_depth(&self) -> Result<usize> {
@@ -823,6 +835,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
     }
 
+    pub fn get_enable_range_recluster(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_range_recluster")? != 0)
+    }
+
     pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
         self.try_get_u64("recluster_depth_reduction")
     }
@@ -1102,6 +1118,14 @@ impl Settings {
 
     pub fn get_vector_search_ef(&self) -> Result<u64> {
         self.try_get_u64("vector_search_ef")
+    }
+
+    pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
+        self.try_get_u64("vector_index_build_threshold")
+    }
+
+    pub fn set_vector_index_build_threshold(&self, val: u64) -> Result<()> {
+        self.try_set_u64("vector_index_build_threshold", val)
     }
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {

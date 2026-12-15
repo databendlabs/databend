@@ -70,6 +70,18 @@ NULL 1 2
 NULL 2 2
 NULL 3 1
 
+# A nullable [] or {} key stores only its validity. A constant one must hash like a column
+# of it, and comparing it must not read the keys after it as its value.
+query I
+SELECT count(*) FROM (SELECT [] AS k, id, id::UINT64 AS b FROM singleton_keys_src UNION SELECT NULL, 1, 1)
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT {} AS k, id, id::UINT64 AS b FROM singleton_keys_src UNION SELECT NULL, 1, 1)
+----
+4
+
 statement ok
 SET max_threads = 4
 

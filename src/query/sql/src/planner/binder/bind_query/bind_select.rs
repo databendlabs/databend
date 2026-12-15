@@ -50,6 +50,7 @@ use databend_common_functions::GENERAL_LAMBDA_FUNCTIONS;
 use unicase::Ascii;
 
 use crate::AsyncFunctionRewriter;
+use crate::DefinitionScope;
 use crate::NameResolutionContext;
 use crate::optimizer::ir::SExpr;
 use crate::planner::QueryExecutor;
@@ -57,12 +58,10 @@ use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
 use crate::planner::binder::GroupedSelectItems;
 use crate::planner::binder::GroupingScopeState;
-use crate::planner::binder::ScalarFoldingPolicy;
 use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::SelectClauses;
 use crate::planner::binder::SelectItemForms;
 use crate::planner::binder::SelectItems;
-use crate::planner::binder::aggregate::ExpandedGroup;
 use crate::planner::binder::project::SelectInfo;
 use crate::planner::binder::select::SelectAliasCatalog;
 use crate::planner::binder::select::SelectList;
@@ -229,12 +228,7 @@ impl Binder {
         udaf_names: &HashSet<String>,
     ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
         let group_by = self.expand_group_by(clauses, udaf_names, from_context);
-        // The keys, and every pre-aggregate form matched against them, are
-        // bound with the policy of the scope.
-        let folding_policy = group_by
-            .as_ref()
-            .map_or(ScalarFoldingPolicy::Normal, ExpandedGroup::folding_policy);
-        Self::open_grouping_scope(from_context, folding_policy);
+        Self::open_grouping_scope(from_context);
         let mut items = GroupedSelectItems::new(clauses);
         if let Some(group_by) = &group_by {
             self.analyze_group_items(
@@ -390,7 +384,10 @@ impl Binder {
 
         let mut rewriter =
             SelectRewriter::new(self.name_resolution_ctx.unquoted_ident_case_sensitive)
-                .with_subquery_executor(self.subquery_executor.clone());
+                .with_subquery_executor(
+                    self.subquery_executor.clone(),
+                    self.definition_scope.clone(),
+                );
         let new_stmt = rewriter.rewrite(stmt)?;
         let stmt = new_stmt.as_ref().unwrap_or(stmt);
 
@@ -485,6 +482,9 @@ impl Binder {
 struct SelectRewriter {
     new_stmt: Option<SelectStmt>,
     subquery_executor: Option<Arc<dyn QueryExecutor>>,
+    /// Where the rewritten statement was written. Subqueries run by the
+    /// rewriter are separate statements and must bind in this scope.
+    definition_scope: DefinitionScope,
 }
 
 // helper functions to SelectRewriter
@@ -557,6 +557,7 @@ impl SelectRewriter {
         SelectRewriter {
             new_stmt: None,
             subquery_executor: None,
+            definition_scope: DefinitionScope::session(),
         }
     }
 
@@ -574,8 +575,10 @@ impl SelectRewriter {
     pub fn with_subquery_executor(
         mut self,
         subquery_executor: Option<Arc<dyn QueryExecutor>>,
+        definition_scope: DefinitionScope,
     ) -> Self {
         self.subquery_executor = subquery_executor;
+        self.definition_scope = definition_scope;
         self
     }
 
@@ -648,9 +651,10 @@ impl SelectRewriter {
             PivotValues::Subquery(subquery) => {
                 let query_sql = subquery.to_string();
                 if let Some(subquery_executor) = &self.subquery_executor {
+                    let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
                         subquery_executor
-                            .execute_query_with_sql_string(&query_sql)
+                            .execute_query_in_scope(&query_sql, scope)
                             .await
                     })?;
                     let mut values =
@@ -690,9 +694,10 @@ impl SelectRewriter {
                         }
                     }
 
+                    let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
                         subquery_executor
-                            .execute_query_with_sql_string(&query_sql)
+                            .execute_query_in_scope(&query_sql, scope)
                             .await
                     })?;
                     let values =

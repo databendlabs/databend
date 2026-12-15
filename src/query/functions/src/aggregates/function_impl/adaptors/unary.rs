@@ -70,11 +70,37 @@ where
         function_info: &Self::FunctionInfo,
     ) -> Result<()>;
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        states.try_for_each_state::<Self>(None, |state| state.serialize(builder, function_info))
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
         function_info: &Self::FunctionInfo,
     ) -> Result<()>;
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        function_info: &Self::FunctionInfo,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        input.try_for_each_state::<Self>(|state, row| {
+            state.merge_serialized(
+                super::serialized_scalar_at(input.state, row, 0),
+                function_info,
+            )
+        })
+    }
 
     /// # Safety
     /// The caller must ensure the state is initialized and owned by this
@@ -358,18 +384,11 @@ where
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        input.states.try_for_each_state::<S>(None, |state| {
-            state.serialize(&mut input.builders[0], &self.function_info)
-        })
+        S::serialize_batch(input.states, &mut input.builders[0], &self.function_info)
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<S>(|state, row| {
-            state.merge_serialized(
-                super::serialized_scalar_at(input.state, row, 0),
-                &self.function_info,
-            )
-        })
+        S::merge_serialized_batch(input, &self.function_info)
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {

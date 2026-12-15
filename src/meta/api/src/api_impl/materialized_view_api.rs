@@ -26,7 +26,15 @@
 //!     -> MVDefinition { query, logical_schema }
 //! __fd_materialized_view_by_source/<tenant>/<source_id>/<mv_id>
 //!     -> MVSourceBinding (no state)
+//! __fd_table_by_id/<source_id>
+//!     -> TableMeta
+//!        options["materialized_view_count"] = <number of bindings of the source>
 //! ```
+//!
+//! CREATE and DROP of an MV rewrite the count of its source in the same transaction as the
+//! binding, so a query can skip listing the bindings of a source whose count is 0. A table that
+//! has no count, created by an older version, gets one at its first metadata commit; until then
+//! readers list its bindings.
 //!
 //! Whether an MV is valid is recorded in its `TableMeta` options, on a best-effort
 //! basis. Source DDL does not touch MV metadata in its own transaction: a source
@@ -46,9 +54,13 @@
 //! records all the source columns, from the schema before the DDL, at the first
 //! column change of its source.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
+use databend_common_meta_app::app_error::AppError;
+use databend_common_meta_app::app_error::TableVersionMismatched;
+use databend_common_meta_app::app_error::UnknownTableId;
 use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DatabaseIdToName;
@@ -63,6 +75,7 @@ use databend_common_meta_app::schema::SourceTableMVIdent;
 use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::tenant::Tenant;
@@ -71,16 +84,22 @@ use databend_meta_client::kvapi::DirName;
 use databend_meta_client::kvapi::KvApiExt;
 use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::kvapi::StructKey;
+use databend_meta_client::types::ConditionResult::Eq;
+use databend_meta_client::types::MatchSeqExt;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::TxnGetResponse;
+use databend_meta_client::types::TxnRequest;
 use databend_meta_client::types::protobuf as pb;
 use log::warn;
 
 use crate::DEFAULT_MGET_SIZE;
 use crate::deserialize_struct_get_response;
 use crate::error_util::invalid_reply;
+use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
+use crate::txn_condition_util::txn_cond_seq;
+use crate::txn_put_pb;
 
 /// APIs for metadata that belongs exclusively to materialized views.
 #[async_trait::async_trait]
@@ -175,7 +194,7 @@ type RawMVTarget = (
     Option<SeqV<DBIdTableName>>,
 );
 
-async fn mget_responses<KV>(
+pub(crate) async fn mget_responses<KV>(
     kv_api: &KV,
     keys: &[String],
 ) -> Result<Vec<TxnGetResponse>, MetaError>
@@ -621,6 +640,167 @@ where
     }
 
     Ok(mvs)
+}
+
+/// The materialized views a transaction adds to and removes from their source tables. The
+/// transaction rewrites the [`OPT_KEY_MATERIALIZED_VIEW_COUNT`] of each of these sources, see
+/// [`put_source_table_metas`].
+#[derive(Debug, Default)]
+pub(crate) struct MVSourceChanges {
+    /// Source table id -> (added MV ids, removed MV ids).
+    changes: BTreeMap<u64, (BTreeSet<u64>, BTreeSet<u64>)>,
+}
+
+impl MVSourceChanges {
+    pub(crate) fn add(&mut self, source_table_id: u64, mv_id: u64) {
+        self.changes
+            .entry(source_table_id)
+            .or_default()
+            .0
+            .insert(mv_id);
+    }
+
+    pub(crate) fn remove(&mut self, source_table_id: u64, mv_id: u64) {
+        self.changes
+            .entry(source_table_id)
+            .or_default()
+            .1
+            .insert(mv_id);
+    }
+
+    /// The number of MVs of `source_table_id` once the transaction commits.
+    async fn count_after<KV>(
+        &self,
+        kv_api: &KV,
+        tenant: &Tenant,
+        source_table_id: u64,
+    ) -> Result<u64, MetaError>
+    where
+        KV: kvapi::KVApi<Error = MetaError> + ?Sized,
+    {
+        let mut mv_ids = mv_ids_of_source(kv_api, tenant, source_table_id)
+            .await?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if let Some((added, removed)) = self.changes.get(&source_table_id) {
+            mv_ids.extend(added);
+            mv_ids.retain(|mv_id| !removed.contains(mv_id));
+        }
+        Ok(mv_ids.len() as u64)
+    }
+}
+
+/// Whether a table records [`OPT_KEY_MATERIALIZED_VIEW_COUNT`]: only a FUSE table can be the
+/// source of a materialized view.
+pub(crate) fn records_materialized_view_count(table_meta: &TableMeta) -> bool {
+    table_meta.engine.eq_ignore_ascii_case("FUSE")
+}
+
+/// The materialized-view count of a table whose metadata is replaced by `new_table_meta`.
+///
+/// The count is owned by the meta API: it is carried over from `old_table_meta`, whatever the
+/// caller wrote, so that a caller holding a stale copy cannot lose it. A table that has no count
+/// yet, created before the count existed, gets the number of its bindings; the caller's
+/// transaction must be guarded by the sequence of `old_table_meta`, which every materialized-view
+/// CREATE and DROP of the table also changes.
+pub(crate) async fn carry_materialized_view_count<KV>(
+    kv_api: &KV,
+    tenant: &Tenant,
+    table_id: u64,
+    old_table_meta: &TableMeta,
+    new_table_meta: &mut TableMeta,
+) -> Result<(), MetaError>
+where
+    KV: kvapi::KVApi<Error = MetaError> + ?Sized,
+{
+    if !records_materialized_view_count(new_table_meta) {
+        return Ok(());
+    }
+    let count = match old_table_meta.materialized_view_count() {
+        Some(count) => count,
+        None => {
+            MVSourceChanges::default()
+                .count_after(kv_api, tenant, table_id)
+                .await?
+        }
+    };
+    new_table_meta.set_materialized_view_count(count);
+    Ok(())
+}
+
+/// Puts in `txn` the metadata of each source table whose options `option_update` changes or
+/// whose materialized views `mv_changes` changes, guarded by the sequence it is read at, with
+/// its [`OPT_KEY_MATERIALIZED_VIEW_COUNT`] set to the number of its MVs after `txn`.
+///
+/// Returns the source metadata as read. A source of `mv_changes` that does not exist is left out,
+/// for the caller to report; the target of `option_update` must exist.
+pub(crate) async fn put_source_table_metas<KV>(
+    kv_api: &KV,
+    tenant: &Tenant,
+    option_update: Option<&UpsertTableOptionReq>,
+    mv_changes: &MVSourceChanges,
+    txn: &mut TxnRequest,
+) -> Result<BTreeMap<u64, SeqV<TableMeta>>, KVAppError>
+where
+    KV: kvapi::KVApi<Error = MetaError> + ?Sized,
+{
+    let mut source_metas = BTreeMap::new();
+    let mut new_metas = BTreeMap::new();
+    if let Some(option_update) = option_update {
+        let source_id = TableId::new(option_update.table_id);
+        let source_meta = kv_api.get_pb(&source_id).await?.ok_or_else(|| {
+            KVAppError::AppError(AppError::UnknownTableId(UnknownTableId::new(
+                option_update.table_id,
+                "create_table source option update",
+            )))
+        })?;
+        if option_update.seq.match_seq(&source_meta).is_err() {
+            return Err(KVAppError::AppError(AppError::from(
+                TableVersionMismatched::new(
+                    option_update.table_id,
+                    option_update.seq,
+                    source_meta.seq,
+                    "create_table source option update",
+                ),
+            )));
+        }
+        let mut new_meta = source_meta.data.clone();
+        for (key, value) in &option_update.options {
+            match value {
+                Some(value) => new_meta.options.insert(key.clone(), value.clone()),
+                None => new_meta.options.remove(key),
+            };
+        }
+        new_metas.insert(option_update.table_id, new_meta);
+        source_metas.insert(option_update.table_id, source_meta);
+    }
+
+    for source_table_id in mv_changes.changes.keys().copied() {
+        if !source_metas.contains_key(&source_table_id) {
+            let Some(source_meta) = kv_api.get_pb(&TableId::new(source_table_id)).await? else {
+                continue;
+            };
+            new_metas.insert(source_table_id, source_meta.data.clone());
+            source_metas.insert(source_table_id, source_meta);
+        }
+        let count = mv_changes
+            .count_after(kv_api, tenant, source_table_id)
+            .await?;
+        if let Some(new_meta) = new_metas.get_mut(&source_table_id) {
+            new_meta.set_materialized_view_count(count);
+        }
+    }
+
+    for (source_table_id, new_meta) in &new_metas {
+        let source_id = TableId::new(*source_table_id);
+        txn.condition.push(txn_cond_seq(
+            &source_id,
+            Eq,
+            source_metas[source_table_id].seq,
+        ));
+        txn.if_then.push(txn_put_pb(&source_id, new_meta));
+    }
+    Ok(source_metas)
 }
 
 impl<KV> MaterializedViewApi for KV

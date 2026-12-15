@@ -181,8 +181,7 @@ fn test_if_with_opaque_result() {
     use databend_common_expression::type_check::check_function;
     use databend_common_functions::BUILTIN_FUNCTIONS;
 
-    // `Scalar::default_value` has no `Opaque` value: a branch that no enabled
-    // row reaches, and the inner value of a NULL branch, must not need one.
+    // Exercise both column branches and a typed NULL branch with Opaque results.
     let column_ref = |id: usize, data_type: &DataType| {
         Expr::ColumnRef(ColumnRef {
             span: None,

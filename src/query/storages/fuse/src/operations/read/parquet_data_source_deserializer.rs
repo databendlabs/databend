@@ -42,6 +42,7 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use roaring::RoaringTreemap;
 
+use super::condition_cache;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
 use super::read_state::BlockBatches;
@@ -77,6 +78,9 @@ pub struct DeserializeDataTransform {
     block_meta_options: BlockMetaOptions,
 
     prewhere_info: Option<PrewhereInfo>,
+    /// Whether the read state records and uses the rows of the prewhere filter, see
+    /// [`condition_cache::enabled`].
+    condition_cache: bool,
     read_state: Option<ReadState>,
     /// The reader of the output columns, for the blocks where the statistics show the prewhere
     /// filter true for every row (`BlockMetaIndex::prewhere_all_true`), and their read state
@@ -137,6 +141,7 @@ impl DeserializeDataTransform {
             }
             _ => None,
         };
+        let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
 
         Ok(ProcessorPtr::create(Box::new(DeserializeDataTransform {
             ctx: ctx.clone(),
@@ -154,6 +159,7 @@ impl DeserializeDataTransform {
             base_block_ids: plan.base_block_ids.clone(),
             block_meta_options: plan.block_meta_options.clone(),
             prewhere_info,
+            condition_cache,
             read_state: None,
             all_true_reader,
             all_true_state: None,
@@ -269,7 +275,10 @@ impl DeserializeDataTransform {
 
         // Fill `BlockMetaIndex` as `DataBlock.meta` if query internal columns,
         // `TransformAddInternalColumns` will generate internal columns using `BlockMetaIndex` in next pipeline.
-        let offsets = if self.block_meta_options.query_internal_columns {
+        // Stream columns number the rows by these offsets too.
+        let offsets = if self.block_meta_options.query_internal_columns
+            || self.block_meta_options.update_stream_columns
+        {
             bitmap_selection.as_ref().map(selected_row_offsets)
         } else {
             None
@@ -287,12 +296,11 @@ impl DeserializeDataTransform {
 
     /// Whether the rows of `part` may be output as several blocks: virtual columns are
     /// decoded for the whole block, `_origin_block_row_num` numbers the rows of each
-    /// output block from zero, MERGE INTO target builds track whole blocks, and
-    /// `add_data_block_meta` remaps whole-block inverted/vector index scores per output block.
+    /// output block from zero, and `add_data_block_meta` remaps whole-block
+    /// inverted/vector index scores per output block.
     fn can_split_block(&self, part: &FuseBlockPartInfo) -> bool {
         self.virtual_reader.is_none()
             && !self.block_meta_options.update_stream_columns
-            && !self.block_meta_options.reserve_block_index
             && !(self.block_meta_options.query_internal_columns
                 && part.block_meta_index().is_some_and(|meta| {
                     meta.inverted_index_matches.is_some() || meta.vector_index_matches.is_some()
@@ -366,6 +374,7 @@ impl DeserializeDataTransform {
                 self.ctx.clone(),
                 self.scan_id,
                 self.prewhere_info.as_ref(),
+                self.condition_cache,
                 self.block_reader.clone(),
             )?;
             // The read state leaves out the columns only its early stage reads.

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_api::DatabaseApi;
 use databend_common_meta_api::SecurityApi;
@@ -51,6 +52,7 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpdateDatabaseOptionsReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
+use databend_common_meta_app::schema::table_niv::TableNIV;
 use log::warn;
 
 use crate::databases::Database;
@@ -66,6 +68,35 @@ pub struct DefaultDatabase {
 
 impl DefaultDatabase {
     pub const NAME: &'static str = "DEFAULT";
+
+    /// Whether a database of `engine` is a default database.
+    pub fn is_default_engine(engine: &str) -> bool {
+        engine.is_empty() || engine.eq_ignore_ascii_case(Self::NAME)
+    }
+
+    /// The table `table_niv` that `table_name` in database `db_name` resolved to.
+    pub fn table_info(db_name: &str, table_name: &str, table_niv: TableNIV) -> TableInfo {
+        let (_name, id, seq_meta) = table_niv.unpack();
+        TableInfo {
+            ident: TableIdent {
+                table_id: id.table_id,
+                seq: seq_meta.seq,
+            },
+            desc: format!("'{}'.'{}'", db_name, table_name),
+            name: table_name.to_string(),
+            meta: seq_meta.data,
+            db_type: DatabaseType::NormalDB,
+            catalog_info: Default::default(),
+        }
+    }
+
+    pub fn unknown_table_error(db_name: &str, table_name: &str) -> ErrorCode {
+        AppError::from(UnknownTable::new(
+            table_name,
+            format!("get_table: '{}'.'{}'", db_name, table_name),
+        ))
+        .into()
+    }
 
     pub fn try_create(ctx: DatabaseContext, db_info: DatabaseInfo) -> Result<Box<dyn Database>> {
         Ok(Box::new(Self { ctx, db_info }))
@@ -147,30 +178,11 @@ impl Database for DefaultDatabase {
             .map_err(meta_service_error)?;
 
         let Some(table_niv) = table_niv else {
-            return Err(AppError::from(UnknownTable::new(
-                table_name,
-                format!("get_table: '{}'.'{}'", self.get_db_name(), table_name),
-            ))
-            .into());
+            return Err(Self::unknown_table_error(self.get_db_name(), table_name));
         };
 
-        let (_name, id, seq_meta) = table_niv.unpack();
-
-        let table_info = TableInfo {
-            ident: TableIdent {
-                table_id: id.table_id,
-                seq: seq_meta.seq,
-            },
-            desc: format!("'{}'.'{}'", self.get_db_name(), table_name),
-            name: table_name.to_string(),
-            meta: seq_meta.data,
-            db_type: DatabaseType::NormalDB,
-            catalog_info: Default::default(),
-        };
-
-        let table_info = Arc::new(table_info);
-
-        self.get_table_by_info(table_info.as_ref())
+        let table_info = Self::table_info(self.get_db_name(), table_name, table_niv);
+        self.get_table_by_info(&table_info)
     }
 
     #[async_backtrace::framed]

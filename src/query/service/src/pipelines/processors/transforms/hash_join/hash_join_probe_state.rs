@@ -36,7 +36,6 @@ use databend_common_expression::Scalar;
 use databend_common_expression::arrow::and_validities;
 use databend_common_expression::with_join_hash_method;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_hashtable::Interval;
 use databend_common_pipeline::core::check_interrupt;
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -57,11 +56,6 @@ use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtable
 use crate::sessions::QueryContext;
 use crate::sql::planner::plans::JoinType;
 
-// ({(Interval,prefix),(Interval,repfix),...},chunk_idx)
-// 1.The Interval is the partial unmodified interval offset in chunks.
-// 2.Prefix is segment_idx_block_id
-// 3.chunk_idx: the index of correlated chunk in chunks.
-pub type MergeIntoChunkPartialUnmodified = (Vec<(Interval, u64)>, u64);
 /// Define some shared states for all hash join probe threads.
 pub struct HashJoinProbeState {
     pub(crate) ctx: Arc<QueryContext>,
@@ -91,9 +85,6 @@ pub struct HashJoinProbeState {
     /// Todo(xudong): add more detailed comments for the following fields.
     /// Final scan tasks
     pub(crate) final_scan_tasks: RwLock<VecDeque<usize>>,
-    /// for merge into target as build side.
-    pub(crate) merge_into_final_partial_unmodified_scan_tasks:
-        RwLock<VecDeque<MergeIntoChunkPartialUnmodified>>,
     pub(crate) mark_scan_map_lock: Mutex<()>,
     /// Hash method
     pub(crate) hash_method: HashMethodKind,
@@ -144,7 +135,6 @@ impl HashJoinProbeState {
             probe_schema,
             probe_projections: probe_projections.clone(),
             final_scan_tasks: RwLock::new(VecDeque::new()),
-            merge_into_final_partial_unmodified_scan_tasks: RwLock::new(VecDeque::new()),
             mark_scan_map_lock: Mutex::new(()),
             hash_method: method,
             build_projections: build_projections.clone(),

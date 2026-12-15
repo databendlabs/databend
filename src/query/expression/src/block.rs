@@ -559,6 +559,28 @@ impl DataBlock {
         Self::check_columns_valid(&self.entries, self.num_rows)
     }
 
+    /// Checks that the block has the columns and the column types of `schema`.
+    pub fn check_schema(&self, schema: &DataSchema) -> Result<()> {
+        if self.num_columns() != schema.num_fields() {
+            return Err(ErrorCode::BadDataValueType(format!(
+                "block has {} columns, schema has {} fields",
+                self.num_columns(),
+                schema.num_fields()
+            )));
+        }
+        for (i, (entry, field)) in self.entries.iter().zip(schema.fields()).enumerate() {
+            let data_type = entry.data_type();
+            if data_type != *field.data_type() {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "block column {i} has type {data_type}, schema field {} has type {}",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn new_from_columns(columns: Vec<Column>) -> Self {
         assert!(!columns.is_empty());

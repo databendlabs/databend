@@ -23,8 +23,6 @@ use futures_util::stream;
 use rand::Rng;
 use rand::distributions::Alphanumeric;
 use sqllogictest::DBOutput;
-use sqllogictest::Location;
-use sqllogictest::QueryExpect;
 use sqllogictest::Record;
 use sqllogictest::Runner;
 use sqllogictest::default_validator;
@@ -45,6 +43,8 @@ use crate::settings_matrix::SettingsGroup;
 use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
 use crate::util::collect_test_files;
+use crate::util::column_type_validator;
+use crate::util::set_lenient_column_types;
 
 mod arg;
 mod client;
@@ -96,6 +96,7 @@ pub async fn main() -> Result<()> {
         std::env::args().skip(1).collect::<Vec<String>>().join(" ")
     );
     let args = SqlLogicTestArgs::parse();
+    set_lenient_column_types(args.skip_column_type_check);
     let handlers = match &args.handlers {
         Some(handlers) => handlers
             .iter()
@@ -265,7 +266,7 @@ async fn run_suits(
                     col_separator,
                     validator,
                     sqllogictest::default_normalizer,
-                    |actual, expected| actual == expected,
+                    column_type_validator,
                 )
                 .await
                 .map_err(|error| {
@@ -322,33 +323,6 @@ async fn run_suits(
     Ok(())
 }
 
-fn column_validator(loc: Location, actual: Vec<ColumnType>, expected: Vec<ColumnType>) {
-    if actual.is_empty() {
-        return;
-    }
-    let equals = if actual.len() != expected.len() {
-        false
-    } else {
-        actual.iter().zip(expected.iter()).all(|x| {
-            use ColumnType::*;
-            matches!(
-                x,
-                (Bool, Bool)
-                    | (Text, Text)
-                    | (Integer, Integer)
-                    | (FloatingPoint, FloatingPoint)
-                    | (Any, _)
-                    | (_, Any)
-            )
-        })
-    };
-    if !equals {
-        println!(
-            "warn: column type not match, actual: {actual:?}, expected: {expected:?}, loc: {loc}"
-        );
-    }
-}
-
 async fn run_parallel_async(
     tasks: Vec<impl Future<Output = std::result::Result<Vec<ErrorRecord>, ErrorRecord>>>,
 ) -> Vec<ErrorRecord> {
@@ -393,53 +367,38 @@ async fn run_file_async(
     let mut runner = Runner::new(|| async {
         create_databend(client_type, filename, sandbox_name.as_deref(), settings).await
     });
+    if !args.skip_column_type_check {
+        runner.with_column_validator(column_type_validator);
+    }
     for record in records.into_iter() {
         if let Record::Halt { .. } = record {
             break;
         }
         // Capture error record and continue to run next records
-        let expected_types = if let Record::Query {
-            loc,
-            expected: QueryExpect::Results { types, .. },
-            ..
-        } = &record
-        {
-            Some((loc.clone(), types.clone()))
-        } else {
-            None
-        };
-
-        match (runner.run_async(record).await, expected_types) {
-            (
-                Ok(sqllogictest::RecordOutput::Query { types: actual, .. }),
-                Some((loc, expected)),
-            ) => column_validator(loc, actual, expected),
-            (Err(e), _) => {
-                // Skip query result error in bench
-                if bench
-                    && matches!(
-                        e.kind(),
-                        sqllogictest::TestErrorKind::QueryResultMismatch { .. }
-                    )
-                {
-                    continue;
-                }
-
-                let diagnostics = capture_failure_diagnostics(&mut runner).await;
-                let error_record = ErrorRecord::new(
-                    pass_name.clone(),
-                    e,
-                    diagnostics.query_id,
-                    diagnostics.non_default_settings,
-                );
-
-                if no_fail_fast {
-                    error_records.push(error_record);
-                } else {
-                    return Err(error_record);
-                }
+        if let Err(e) = runner.run_async(record).await {
+            // Skip query result error in bench
+            if bench
+                && matches!(
+                    e.kind(),
+                    sqllogictest::TestErrorKind::QueryResultMismatch { .. }
+                )
+            {
+                continue;
             }
-            _ => {}
+
+            let diagnostics = capture_failure_diagnostics(&mut runner).await;
+            let error_record = ErrorRecord::new(
+                pass_name.clone(),
+                e,
+                diagnostics.query_id,
+                diagnostics.non_default_settings,
+            );
+
+            if no_fail_fast {
+                error_records.push(error_record);
+            } else {
+                return Err(error_record);
+            }
         }
     }
     let run_file_status = match error_records.is_empty() {

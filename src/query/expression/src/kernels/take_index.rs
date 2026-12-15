@@ -14,13 +14,14 @@
 
 use std::iter::Map;
 use std::iter::RepeatN;
+use std::iter::TrustedLen;
 use std::ops::Range;
 use std::slice::Iter;
 
 use databend_common_base::vec_ext::VecExt;
 
 pub trait TakeIndex {
-    type Iter<'a>: Iterator<Item = usize>
+    type Iter<'a>: TrustedLen<Item = usize>
     where Self: 'a;
 
     fn iter(&self) -> Self::Iter<'_>;
@@ -39,11 +40,34 @@ pub trait TakeIndex {
     }
 }
 
+#[derive(Clone)]
+pub struct SliceIndexIter<'a, T>(Iter<'a, T>);
+
+impl<T: Copy + Into<u64>> Iterator for SliceIndexIter<'_, T> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        self.0.next().map(|index| (*index).into() as usize)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<T: Copy + Into<u64>> ExactSizeIterator for SliceIndexIter<'_, T> {}
+
+// SAFETY: the iterator yields one item per item of the slice iterator, which
+// is `TrustedLen`.
+unsafe impl<T: Copy + Into<u64>> TrustedLen for SliceIndexIter<'_, T> {}
+
 impl TakeIndex for [u32] {
-    type Iter<'a> = Map<Iter<'a, u32>, fn(&u32) -> usize>;
+    type Iter<'a> = SliceIndexIter<'a, u32>;
 
     fn iter(&self) -> Self::Iter<'_> {
-        self.iter().map(|v| *v as usize)
+        SliceIndexIter(<[u32]>::iter(self))
     }
 
     fn len(&self) -> usize {
@@ -52,10 +76,10 @@ impl TakeIndex for [u32] {
 }
 
 impl TakeIndex for [u8] {
-    type Iter<'a> = Map<Iter<'a, u8>, fn(&u8) -> usize>;
+    type Iter<'a> = SliceIndexIter<'a, u8>;
 
     fn iter(&self) -> Self::Iter<'_> {
-        self.iter().map(|v| *v as usize)
+        SliceIndexIter(<[u8]>::iter(self))
     }
 
     fn len(&self) -> usize {
@@ -64,10 +88,10 @@ impl TakeIndex for [u8] {
 }
 
 impl TakeIndex for [u16] {
-    type Iter<'a> = Map<Iter<'a, u16>, fn(&u16) -> usize>;
+    type Iter<'a> = SliceIndexIter<'a, u16>;
 
     fn iter(&self) -> Self::Iter<'_> {
-        self.iter().map(|v| *v as usize)
+        SliceIndexIter(<[u16]>::iter(self))
     }
 
     fn len(&self) -> usize {
@@ -76,10 +100,10 @@ impl TakeIndex for [u16] {
 }
 
 impl TakeIndex for [u64] {
-    type Iter<'a> = Map<Iter<'a, u64>, fn(&u64) -> usize>;
+    type Iter<'a> = SliceIndexIter<'a, u64>;
 
     fn iter(&self) -> Self::Iter<'_> {
-        self.iter().map(|v| *v as usize)
+        SliceIndexIter(<[u64]>::iter(self))
     }
 
     fn len(&self) -> usize {
@@ -98,6 +122,7 @@ impl TakeIndex for Range<u32> {
         std::iter::ExactSizeIterator::len(self)
     }
 
+    #[inline]
     fn take_primitive_types<T: Copy>(&self, slice: &[T], builder: &mut Vec<T>) {
         unsafe {
             builder.extend_from_slice_unchecked(&slice[self.start as usize..self.end as usize])

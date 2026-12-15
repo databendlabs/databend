@@ -258,20 +258,6 @@ impl Runtime {
         let mut handles = AbortOnDrop(handles.into_iter().collect());
         future::try_join_all(handles.0.iter_mut()).await
     }
-
-    // TODO(Winter): remove
-    // Please do not use this method(it's temporary)
-    #[async_backtrace::framed]
-    pub async fn spawn_blocking<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce() -> Result<R> + Send + 'static,
-        R: Send + 'static,
-    {
-        #[allow(clippy::disallowed_methods)]
-        self.handle
-            .spawn_blocking(ThreadTracker::tracking_function(f))
-            .await?
-    }
 }
 
 impl Runtime {

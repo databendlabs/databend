@@ -39,7 +39,7 @@ STAGE (empty) lineage_history_txn_mixed_stage
 STAGE (empty) lineage_history_txn_rollback_stage
 TABLE lineage_history_txn_catalog txn_dst
 
-query I rowsort
+query B rowsort
 SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_rollback_stage')
 UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_fail_stage')
 UNION ALL SELECT count(*) > 0 FROM list_stage(location => '@lineage_history_txn_mixed_stage')

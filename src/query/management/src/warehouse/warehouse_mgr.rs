@@ -492,9 +492,13 @@ impl WarehouseMgr {
             }
         }
 
+        // The trailing `/` excludes the warehouses of tenants whose name starts with this tenant's name.
         let list_reply = self
             .metastore
-            .list_kv_collect(ListOptions::unlimited(&self.warehouse_info_key_prefix))
+            .list_kv_collect(ListOptions::unlimited(&format!(
+                "{}/",
+                self.warehouse_info_key_prefix
+            )))
             .await
             .map_err(meta_service_error)?;
 
@@ -1576,9 +1580,13 @@ impl WarehouseApi for WarehouseMgr {
     }
 
     async fn list_warehouses(&self) -> Result<Vec<WarehouseInfo>> {
+        // The trailing `/` excludes the warehouses of tenants whose name starts with this tenant's name.
         let values = self
             .metastore
-            .list_kv_collect(ListOptions::unlimited(&self.warehouse_info_key_prefix))
+            .list_kv_collect(ListOptions::unlimited(&format!(
+                "{}/",
+                self.warehouse_info_key_prefix
+            )))
             .await
             .map_err(meta_service_error)?;
 

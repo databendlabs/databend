@@ -6,7 +6,7 @@ FROM get_lineage('lineage_history_statements.self_insert_dst', 'TABLE', 'UPSTREA
 ----
 1 lineage_history_statements src lineage_history_statements self_insert_dst
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.self_insert_dst.a', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -26,14 +26,14 @@ FROM get_lineage('lineage_history_statements.insert_dst', 'TABLE', 'UPSTREAM', 1
 ----
 1 lineage_history_statements src lineage_history_statements insert_dst
 
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.mcte_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 a x
 1 b x
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.mcte_tuple_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -113,14 +113,14 @@ FROM get_lineage('lineage_history_statements.folded_agg_dst', 'TABLE', 'UPSTREAM
 ----
 1 lineage_history_statements src lineage_history_statements folded_agg_dst
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.folded_agg_dst.m', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 a m
 
 # The projected IN subquery contributes both the probe column and the subquery column.
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.in_projection_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -160,20 +160,20 @@ DML
 
 # Both MERGE clauses contribute column lineage: merge_dst.m comes from src.c (matched UPDATE) and
 # src.b (unmatched INSERT), while merge_dst.k and merge_dst.n come only from the unmatched INSERT.
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.merge_dst.m', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 b m
 1 c m
 
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.merge_dst.k', 'COLUMN', 'UPSTREAM', 1)
 ----
 1 a k
 
-query ISS rowsort
+query ITT rowsort
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.merge_dst.n', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -186,7 +186,7 @@ FROM get_lineage('lineage_history_statements.stream_dst', 'TABLE', 'UPSTREAM', 1
 ----
 1 lineage_history_statements stream_src lineage_history_statements stream_dst
 
-query ISS
+query ITT
 SELECT distance, source_column_name, target_column_name
 FROM get_lineage('lineage_history_statements.stream_dst.x', 'COLUMN', 'UPSTREAM', 1)
 ----
@@ -203,7 +203,7 @@ WHERE source_database = 'lineage_history_statements'
 ----
 0
 
-query ITSTTT
+query ITTTTT
 SELECT distance, source_object_catalog, source_object_database, source_object_name,
        target_object_database, target_object_name
 FROM get_lineage('lineage_history_statements.copy_dst', 'TABLE', 'UPSTREAM', 2)
@@ -212,7 +212,7 @@ ORDER BY distance, source_object_name, target_object_name
 1 NULL NULL lineage_history_statements_stage lineage_history_statements copy_dst
 2 default lineage_history_statements src NULL lineage_history_statements_stage
 
-query ITTSTTT rowsort
+query ITTTTTT rowsort
 SELECT distance, source_object_catalog, source_object_database, source_object_name,
        target_object_catalog, target_object_database, target_object_name
 FROM get_lineage('lineage_history_statements_stage', 'STAGE', 'DOWNSTREAM', 1)
@@ -237,14 +237,14 @@ FROM get_lineage_neighbors('lineage_history_statements.copy_dst', 'TABLE')
 ----
 UPSTREAM STAGE NULL NULL lineage_history_statements_stage {}
 
-query ITSTTT
+query ITTTTT
 SELECT distance, source_object_catalog, source_object_database, source_object_name,
        target_object_database, target_object_name
 FROM get_lineage('lineage_history_statements.insert_select_stage_dst', 'TABLE', 'UPSTREAM', 1)
 ----
 1 NULL NULL lineage_history_statements_stage lineage_history_statements insert_select_stage_dst
 
-query ITSTTT
+query ITTTTT
 SELECT distance, source_object_catalog, source_object_database, source_object_name,
        target_object_database, target_object_name
 FROM get_lineage('lineage_history_statements.insert_stage_dst', 'TABLE', 'UPSTREAM', 1)

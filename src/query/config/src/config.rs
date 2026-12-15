@@ -1670,6 +1670,42 @@ impl serde::de::Visitor<'_> for SettingVisitor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignUploadConfig {
+    /// Allow SQL PRESIGN UPLOAD on all stages subject to stage privileges.
+    #[clap(long = "presign-upload-enabled", id = "presign_upload_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-upload-max-expire-secs",
+        id = "presign_upload_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignDownloadConfig {
+    /// Allow SQL PRESIGN DOWNLOAD, including PRESIGN without an action.
+    #[clap(long = "presign-download-enabled", id = "presign_download_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-download-max-expire-secs",
+        id = "presign_download_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
 /// Query config group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
@@ -1943,6 +1979,12 @@ pub struct QueryConfig {
     /// Disable some system load(For example system.configs) for cloud security.
     #[clap(long, value_name = "VALUE")]
     pub disable_system_table_load: bool,
+
+    #[clap(flatten)]
+    pub presign_upload: PresignUploadConfig,
+
+    #[clap(flatten)]
+    pub presign_download: PresignDownloadConfig,
 
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_python_script: bool,
@@ -3168,19 +3210,22 @@ pub struct CacheConfig {
 
     /// The meta-service data that this node watches, to read it from a local copy: names of
     /// [`MetaServiceCache`], such as `["user", "setting"]` in a config file or
-    /// `--cache-meta-service-caches user,setting`. Empty by default.
+    /// `--cache-meta-service-caches user,setting`. Defaults to `["user", "setting",
+    /// "cluster_node"]`, the data that every login, new session and cluster discovery reads; set
+    /// it to `[]` in a config file to read them all from meta-service.
     ///
     /// A watched copy may lag a change by the watch delay, a change made through this node
     /// included. Only the meta-service leader serves the watches: a copy can miss changes for up
-    /// to 5 s after the leader steps down. A leader cut off from the other meta nodes still leads
-    /// in its own view, and its copies stay stale with no time limit, until the cut heals
-    /// (databend-meta#193). What a stale copy can keep from taking effect is listed with each
-    /// [`MetaServiceCache`].
+    /// to 5 s after the leader steps down. A leader cut off from the other meta nodes ends its
+    /// watches once its quorum lease expires (databend-meta#193, fixed in v260629.8.0); with an
+    /// older meta-service its copies stay stale until the cut heals. What a stale copy can keep
+    /// from taking effect is listed with each [`MetaServiceCache`].
     #[clap(
         long = "cache-meta-service-caches",
         value_name = "VALUE",
         value_enum,
-        value_delimiter = ','
+        value_delimiter = ',',
+        default_values_t = default_meta_service_caches()
     )]
     pub meta_service_caches: Vec<MetaServiceCache>,
 
@@ -3615,7 +3660,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             meta_service_ownership_cache: false,
-            meta_service_caches: vec![],
+            meta_service_caches: default_meta_service_caches(),
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
@@ -3668,6 +3713,15 @@ impl Default for CacheConfig {
             table_meta_segment_count: None,
         }
     }
+}
+
+/// The default of `cache.meta_service_caches`: the meta-service data that every query reads.
+fn default_meta_service_caches() -> Vec<MetaServiceCache> {
+    vec![
+        MetaServiceCache::User,
+        MetaServiceCache::Setting,
+        MetaServiceCache::ClusterNode,
+    ]
 }
 
 impl CacheConfig {
@@ -4131,6 +4185,47 @@ mod test {
             setting_default, config_default,
             "default setting is different from default config, please check again"
         )
+    }
+
+    #[test]
+    fn test_presign_config() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[query.presign_upload]\nmax_expire_secs = 60\n[query.presign_download]\nenabled = false",
+        )
+        .unwrap();
+        with_vars(
+            [
+                ("QUERY_PRESIGN_UPLOAD_ENABLED", None::<&str>),
+                ("QUERY_PRESIGN_UPLOAD_MAX_EXPIRE_SECS", None),
+                ("QUERY_PRESIGN_DOWNLOAD_ENABLED", None),
+                ("QUERY_PRESIGN_DOWNLOAD_MAX_EXPIRE_SECS", None),
+            ],
+            || {
+                let config = Config::default()
+                    .merge(file.path().to_str().unwrap())
+                    .unwrap();
+                let inner: InnerConfig = config.try_into().unwrap();
+                let query = inner.query.common;
+                assert!(query.presign_upload.enabled);
+                assert_eq!(query.presign_upload.max_expire_secs, 60);
+                assert!(!query.presign_download.enabled);
+                assert_eq!(query.presign_download.max_expire_secs, 0);
+            },
+        );
+        let query = Cmd::parse_from([
+            "databend-query",
+            "--presign-upload-enabled=false",
+            "--presign-download-max-expire-secs=7200",
+        ])
+        .config
+        .query;
+        assert!(!query.presign_upload.enabled);
+        assert_eq!(query.presign_upload.max_expire_secs, 0);
+        assert!(query.presign_download.enabled);
+        assert_eq!(query.presign_download.max_expire_secs, 7200);
+        assert!(toml::from_str::<Config>("[query.presign_upload]\nmax_expire_secs = -1").is_err());
     }
 
     #[test]

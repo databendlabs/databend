@@ -16,6 +16,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::RemoteExpr;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Pipe;
 use databend_common_sql::IndexType;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
@@ -36,6 +38,9 @@ pub struct MutationSplit {
     /// When true, a block_id repartition is inserted before the split to reduce
     /// duplicate block reads in the downstream RowFetch stage.
     pub has_row_fetch: bool,
+    /// Optional matched-row guard predicate evaluated before RowFetch to drop stale matched rows.
+    #[serde(default)]
+    pub matched_guard: Option<RemoteExpr>,
 }
 
 #[typetag::serde]
@@ -71,6 +76,7 @@ impl IPhysicalPlan for MutationSplit {
             input,
             split_index: self.split_index,
             has_row_fetch: self.has_row_fetch,
+            matched_guard: self.matched_guard.clone(),
         })
     }
 
@@ -96,9 +102,17 @@ impl IPhysicalPlan for MutationSplit {
         // The MutationStrategy is FullOperation, use row_id_idx to split
         let mut items = Vec::with_capacity(builder.main_pipeline.output_len());
         let output_len = builder.main_pipeline.output_len();
+        let matched_guard_expr = self
+            .matched_guard
+            .as_ref()
+            .map(|guard| guard.as_expr(&BUILTIN_FUNCTIONS));
         for _ in 0..output_len {
-            let merge_into_split_processor =
+            let mut merge_into_split_processor =
                 MutationSplitProcessor::create(self.split_index as u32)?;
+            if let Some(guard) = matched_guard_expr.clone() {
+                merge_into_split_processor = merge_into_split_processor
+                    .with_matched_guard(guard, builder.func_ctx.clone())?;
+            }
             items.push(merge_into_split_processor.into_pipe_item());
         }
 

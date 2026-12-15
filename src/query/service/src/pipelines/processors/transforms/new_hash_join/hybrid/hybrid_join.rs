@@ -100,10 +100,15 @@ impl HybridHashJoin {
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
         // Clear other BasicHashJoinState fields
+        self.basic_state
+            .columns_finalized
+            .store(false, Ordering::Release);
         *self.basic_state.build_rows.as_mut() = 0;
+        *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
+        self.basic_state.broadcast_row_ids.as_mut().clear();
 
         // Move chunks to transition_queue
         for memory_block in std::mem::take(self.basic_state.chunks.as_mut()) {
@@ -196,6 +201,7 @@ impl Join for HybridHashJoin {
                 // partition, so spilling cannot shrink the working set and would only round-trip
                 // both sides (possibly blocks without any columns) through storage.
                 if self.state.can_next_layer_join()
+                    && self.desc.broadcast_right_sync_id.is_none()
                     && !self.desc.build_keys.is_empty()
                     && (self.memory_settings.check_spill() || self.state.check_spilled())
                 {
@@ -269,17 +275,7 @@ impl GraceMemoryJoin for HybridHashJoin {
             }
             HybridJoinMode::Grace(_) => {
                 // Grace mode: need to reset back to Memory mode on the same basic_state
-
-                // Ensure basic_state is clean
-                {
-                    let locked = self.basic_state.mutex.lock();
-                    let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-                    self.basic_state.chunks.as_mut().clear();
-                    *self.basic_state.build_rows.as_mut() = 0;
-                    self.basic_state.build_queue.as_mut().clear();
-                    self.basic_state.scan_map.as_mut().clear();
-                    self.basic_state.scan_queue.as_mut().clear();
-                }
+                self.basic_state.reset();
 
                 // Create new memory join
                 let new_memory_join = self

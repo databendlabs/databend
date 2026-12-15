@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -24,11 +25,16 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 
+use super::exact_filter::*;
+use super::hybrid::HybridHashJoinState;
+use super::hybrid::HybridLevelStates;
+use super::memory::BasicHashJoinState;
 use crate::physical_plans::HashJoin;
+use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::JoinRuntimeFilterPacket;
 use crate::pipelines::processors::transforms::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::RuntimeFilterLocalBuilder;
-use crate::pipelines::processors::transforms::build_runtime_filter_infos;
+use crate::pipelines::processors::transforms::build_runtime_filter_infos_with_exact;
 use crate::pipelines::processors::transforms::get_global_runtime_filter_packet;
 use crate::pipelines::processors::transforms::merge_join_runtime_filter_packets;
 use crate::sessions::QueryContext;
@@ -58,10 +64,18 @@ pub struct RuntimeFiltersDesc {
     packets: Mutex<Vec<JoinRuntimeFilterPacket>>,
     pub filters_desc: Vec<RuntimeFilterDesc>,
     runtime_filters_ready: Vec<Arc<RuntimeFilterReady>>,
+    join_desc: Arc<HashJoinDesc>,
+    basic_state: Weak<BasicHashJoinState>,
+    hybrid_state: Weak<HybridHashJoinState>,
 }
 
 impl RuntimeFiltersDesc {
-    pub fn create(ctx: &Arc<QueryContext>, join: &HashJoin) -> Result<Arc<RuntimeFiltersDesc>> {
+    pub fn create(
+        ctx: &Arc<QueryContext>,
+        join: &HashJoin,
+        join_desc: Arc<HashJoinDesc>,
+        level_states: HybridLevelStates,
+    ) -> Result<Arc<RuntimeFiltersDesc>> {
         let settings = ctx.get_settings();
         let bloom_threshold = settings.get_bloom_runtime_filter_threshold()? as usize;
         let inlist_threshold = settings.get_inlist_runtime_filter_threshold()? as usize;
@@ -103,6 +117,9 @@ impl RuntimeFiltersDesc {
             global_build_side_empty: AtomicBool::new(false),
             build_rows: AtomicUsize::new(0),
             packets: Mutex::new(Vec::new()),
+            join_desc,
+            basic_state: Arc::downgrade(&level_states.basic),
+            hybrid_state: Arc::downgrade(&level_states.hybrid),
         }))
     }
 
@@ -164,7 +181,25 @@ impl RuntimeFiltersDesc {
         }
     }
 
-    pub async fn globalization(&self) -> Result<()> {
+    pub fn should_defer_globalization_for_exact(&self) -> bool {
+        let jd = &self.join_desc;
+        let build_rows = self.build_rows.load(Ordering::Acquire);
+        self.bloom_threshold > 0
+            && self.broadcast_id.is_none()
+            && self
+                .hybrid_state
+                .upgrade()
+                .is_some_and(|h| !h.check_spilled())
+            && can_have_exact_filter_targets(
+                &self.filters_desc,
+                &jd.build_keys,
+                &jd.is_null_equal,
+                build_rows,
+                self.selectivity_threshold,
+            )
+    }
+
+    pub async fn globalization(&self, hash_table_ready: bool) -> Result<()> {
         let mut packet = self.merge_local_packets()?;
         log::info!(
             "RUNTIME-FILTER: globalize runtime filter: build rows {}, total {}, disable_all_due_to_spill: {}",
@@ -180,12 +215,34 @@ impl RuntimeFiltersDesc {
         self.global_build_side_empty
             .store(packet.build_rows == 0, Ordering::Release);
 
+        let jd = &self.join_desc;
+        let exacts = if hash_table_ready
+            && self.bloom_threshold > 0
+            && self.broadcast_id.is_none()
+            && self
+                .hybrid_state
+                .upgrade()
+                .is_some_and(|h| !h.check_spilled())
+            && let Some(basic) = self.basic_state.upgrade()
+        {
+            collect_exact_filter_targets(
+                &self.filters_desc,
+                &jd.build_keys,
+                &jd.is_null_equal,
+                packet.build_rows,
+                self.selectivity_threshold,
+                &basic,
+            )
+        } else {
+            Default::default()
+        };
         let runtime_filter_descs = self.filters_desc.iter().map(|r| (r.id, r)).collect();
-        let runtime_filter_infos = build_runtime_filter_infos(
+        let runtime_filter_infos = build_runtime_filter_infos_with_exact(
             packet,
             runtime_filter_descs,
             self.selectivity_threshold,
             self.ctx.get_settings().get_max_threads()? as usize,
+            exacts,
         )
         .await?;
 

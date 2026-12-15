@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
@@ -32,6 +33,7 @@ use parquet::schema::types::SchemaDescriptor;
 use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
+use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
 use crate::parquet_reader::predicate::ParquetPredicate;
@@ -235,6 +237,7 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
         if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter.as_mut()) {
             if let Some(block) = evaluate_topk(prefetched, topk, &mut selection, sorter)? {
                 prefetched = block;
+                num_rows = prefetched.num_rows();
             } else {
                 // All rows are filtered out.
                 return Ok(None);
@@ -302,18 +305,26 @@ impl ReadPolicy for PredicateAndTopkPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
         let batch = self.reader.next().transpose()?;
         if let Some(batch) = batch {
-            debug_assert!(!self.prefetched.is_empty());
-            let prefetched = self.prefetched.pop_front().unwrap();
+            let prefetched = self.prefetched.pop_front().ok_or_else(|| {
+                ErrorCode::ParquetFileInvalid(
+                    "parquet column chunks decoded to more rows than the prefetched columns",
+                )
+            })?;
             let mut block = transform_record_batch(
                 self.remain_schema.as_ref(),
                 &batch,
                 &self.remain_read_plan,
             )?;
+            check_num_rows(block.num_rows(), prefetched.num_rows())?;
             block.merge_block(prefetched);
             let block = block.resort(&self.src_schema, &self.dst_schema)?;
             Ok(Some(block))
         } else {
-            debug_assert!(self.prefetched.is_empty());
+            if !self.prefetched.is_empty() {
+                return Err(ErrorCode::ParquetFileInvalid(
+                    "parquet column chunks decoded to fewer rows than the prefetched columns",
+                ));
+            }
             Ok(None)
         }
     }

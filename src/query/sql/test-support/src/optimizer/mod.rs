@@ -551,6 +551,20 @@ impl SExprVisitor for StatsApplier<'_> {
                     number_of_segments: stats.number_of_segments,
                 };
 
+                let column_data_types: HashMap<
+                    Symbol,
+                    databend_common_expression::types::DataType,
+                > = metadata
+                    .columns_by_table_index(scan.table_index)
+                    .filter_map(|column| match column {
+                        ColumnEntry::BaseTableColumn(BaseTableColumn {
+                            column_index,
+                            data_type,
+                            ..
+                        }) => Some((*column_index, data_type.into())),
+                        _ => None,
+                    })
+                    .collect();
                 let mut new_scan = scan.clone();
                 new_scan.statistics = Arc::new(Statistics {
                     table_stats: Some(table_stats),
@@ -559,6 +573,8 @@ impl SExprVisitor for StatsApplier<'_> {
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                     approx_top_n: Default::default(),
+                    total_table_columns: column_data_types.len(),
+                    column_data_types,
                 });
 
                 return Ok(VisitAction::Replace(

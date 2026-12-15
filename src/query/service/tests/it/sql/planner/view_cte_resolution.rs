@@ -358,6 +358,133 @@ async fn test_view_scope_reaches_scalar_subqueries() -> Result<()> {
     Ok(())
 }
 
+// Subqueries evaluated while binding (table function arguments, AT SNAPSHOT and
+// PIVOT IN) run as separate statements through the query executor. Inside a view
+// they must bind in the view's namespace; otherwise a reader can substitute its
+// own same-named tables and steer what the view returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_view_scope_reaches_executed_subqueries() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for db in ["scope_ns", "scope_reader"] {
+        for sql in [
+            format!("CREATE DATABASE {db}"),
+            format!("CREATE TABLE {db}.c(n INT)"),
+            format!("CREATE TABLE {db}.t(n INT)"),
+            format!("INSERT INTO {db}.t VALUES (5)"),
+            format!("CREATE TABLE {db}.snap(id STRING)"),
+        ] {
+            execute_command(ctx.clone(), &sql).await?;
+        }
+    }
+    for sql in [
+        "INSERT INTO scope_ns.c VALUES (7)",
+        "INSERT INTO scope_reader.c VALUES (9)",
+        // The view reads the snapshot taken before the second insert; the
+        // reader's snap points at the latest one.
+        "INSERT INTO scope_ns.snap SELECT snapshot_id FROM fuse_snapshot('scope_ns', 't')",
+        "INSERT INTO scope_ns.t VALUES (6)",
+        "INSERT INTO scope_reader.snap SELECT snapshot_id FROM fuse_snapshot('scope_ns', 't') ORDER BY timestamp DESC LIMIT 1",
+    ] {
+        execute_command(ctx.clone(), sql).await?;
+    }
+
+    let views: &[(&str, &str, &[&[i32]])] = &[
+        (
+            "v_table_arg",
+            "SELECT count(*)::INT AS n FROM numbers((SELECT max(n) FROM c))",
+            &[&[7]],
+        ),
+        (
+            "v_at_snapshot",
+            "SELECT n FROM t AT (SNAPSHOT => (SELECT id FROM snap)) ORDER BY n",
+            &[&[5]],
+        ),
+        (
+            "v_pivot_in",
+            "SELECT * FROM (SELECT 1::INT AS g, n AS k, n AS v FROM c) PIVOT(MAX(v) FOR k IN (SELECT n FROM c))",
+            &[&[1, 7]],
+        ),
+        (
+            "v_pivot_any",
+            "SELECT * FROM (SELECT 1::INT AS g, n AS k, n AS v FROM c) PIVOT(MAX(v) FOR k IN (ANY))",
+            &[&[1, 7]],
+        ),
+    ];
+    for (view, query, expected) in views {
+        // CREATE VIEW plans its body without a query executor, so write the
+        // stored definition directly, as CREATE VIEW would store it.
+        ctx.get_catalog("default")
+            .await?
+            .create_table(CreateTableReq {
+                create_option: CreateOption::Create,
+                catalog_name: None,
+                name_ident: TableNameIdent {
+                    tenant: ctx.get_tenant(),
+                    db_name: "scope_ns".to_string(),
+                    table_name: view.to_string(),
+                },
+                table_meta: TableMeta {
+                    engine: VIEW_ENGINE.to_string(),
+                    options: [
+                        (QUERY.to_string(), query.to_string()),
+                        (OPT_KEY_QUERY_CATALOG.to_string(), "default".to_string()),
+                        (OPT_KEY_QUERY_DATABASE.to_string(), "scope_ns".to_string()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+                source_table_option: None,
+                as_dropped: false,
+                materialized_view: None,
+                clone: None,
+                table_properties: None,
+                table_partition: None,
+            })
+            .await?;
+
+        let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+        session.set_current_database("scope_reader".to_string());
+        let query_ctx = session
+            .create_query_context(&databend_common_version::BUILD_INFO)
+            .await?;
+        assert_eq!(query_ctx.get_current_database(), "scope_reader");
+        let mut planner = Planner::new_with_query_executor(
+            query_ctx.clone(),
+            Arc::new(ServiceQueryExecutor::new(query_ctx.clone())),
+        );
+        let (plan, _) = planner
+            .plan_sql(&format!("SELECT * FROM scope_ns.{view}"))
+            .await?;
+        let interpreter = InterpreterFactory::get(query_ctx.clone(), &plan).await?;
+        let blocks = interpreter
+            .execute(query_ctx)
+            .await?
+            .try_collect::<Vec<DataBlock>>()
+            .await?;
+        let block = DataBlock::concat(&blocks)?;
+        let actual = (0..block.num_rows())
+            .map(|row| {
+                block
+                    .columns()
+                    .iter()
+                    .map(|column| column.index(row).unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let expected = expected
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|n| Scalar::Number(NumberScalar::Int32(*n)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{view}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_legacy_view_schema_readers() -> Result<()> {
     let fixture = TestFixture::setup().await?;

@@ -27,6 +27,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
+use databend_common_sql::plans::RuntimeFilterOp;
 
 use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
@@ -40,6 +41,7 @@ struct SingleFilterBuilder {
     hash_method: HashMethodKind,
 
     min_max_domain: Option<Domain>,
+    min_max_overflowed: bool,
     min_max_threshold: usize,
 
     inlist_builder: Option<ColumnBuilder>,
@@ -65,6 +67,7 @@ impl SingleFilterBuilder {
             inlist_data_type: bloom_data_type,
             hash_method,
             min_max_domain: None,
+            min_max_overflowed: !desc.enable_min_max_runtime_filter || min_max_threshold == 0,
             min_max_threshold: if desc.enable_min_max_runtime_filter {
                 min_max_threshold
             } else {
@@ -94,15 +97,17 @@ impl SingleFilterBuilder {
     }
 
     fn add_min_max(&mut self, column: &Column, new_total: usize) {
-        if new_total > self.min_max_threshold {
+        if self.min_max_overflowed || new_total > self.min_max_threshold {
+            self.min_max_overflowed = true;
             self.min_max_domain = None;
             return;
         }
-        let col_domain = column.remove_nullable().domain();
-        self.min_max_domain = Some(match self.min_max_domain.take() {
-            Some(d) => d.merge(&col_domain),
-            None => col_domain,
-        });
+        if let Some(col_domain) = non_null_domain(column) {
+            self.min_max_domain = Some(match self.min_max_domain.take() {
+                Some(d) => d.merge(&col_domain),
+                None => col_domain,
+            });
+        }
     }
 
     fn add_inlist(&mut self, column: &Column, new_total: usize) {
@@ -141,6 +146,7 @@ impl SingleFilterBuilder {
     }
 
     fn finish(mut self, func_ctx: &FunctionContext) -> Result<RuntimeFilterPacket> {
+        let min_max_all_null = !self.min_max_overflowed && self.min_max_domain.is_none();
         let min_max = self.min_max_domain.take().map(|domain| {
             let (min, max) = domain.to_minmax();
             SerializableDomain { min, max }
@@ -162,6 +168,7 @@ impl SingleFilterBuilder {
         Ok(RuntimeFilterPacket {
             id: self.id,
             min_max,
+            min_max_all_null,
             inlist,
             bloom,
         })
@@ -173,6 +180,8 @@ pub struct RuntimeFilterLocalBuilder {
     builders: Vec<SingleFilterBuilder>,
     total_rows: usize,
     runtime_filters: Vec<RuntimeFilterDesc>,
+    /// Set when a range bound fails to evaluate; the join then builds no runtime filter.
+    disabled: bool,
 }
 
 impl RuntimeFilterLocalBuilder {
@@ -202,6 +211,7 @@ impl RuntimeFilterLocalBuilder {
             builders,
             total_rows: 0,
             runtime_filters: descs,
+            disabled: false,
         }))
     }
 
@@ -210,13 +220,24 @@ impl RuntimeFilterLocalBuilder {
             return Ok(());
         }
 
-        let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
-
-        for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
-            let column = evaluator
-                .run(&desc.build_key)?
-                .convert_to_full_column(desc.build_key.data_type(), block.num_rows());
-            builder.add_column(&column, self.total_rows)?;
+        if !self.disabled {
+            let evaluator = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS);
+            for (builder, desc) in self.builders.iter_mut().zip(self.runtime_filters.iter()) {
+                let value = match evaluator.run(&desc.build_key) {
+                    Ok(value) => value,
+                    // A range bound comes from a non-equi predicate, which the join only
+                    // evaluates on matched pairs: a build row it fails on must not fail the
+                    // query. An equality key is evaluated by the hash table build anyway.
+                    Err(_) if desc.op != RuntimeFilterOp::Eq => {
+                        self.disabled = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let column =
+                    value.convert_to_full_column(desc.build_key.data_type(), block.num_rows());
+                builder.add_column(&column, self.total_rows)?;
+            }
         }
 
         self.total_rows += block.num_rows();
@@ -226,7 +247,7 @@ impl RuntimeFilterLocalBuilder {
     pub fn finish(self, spill_happened: bool) -> Result<JoinRuntimeFilterPacket> {
         let total_rows = self.total_rows;
 
-        if spill_happened {
+        if spill_happened || self.disabled {
             return Ok(JoinRuntimeFilterPacket::disable_all(total_rows));
         }
 
@@ -247,6 +268,26 @@ impl RuntimeFilterLocalBuilder {
             packets.into_iter().collect(),
             total_rows,
         ))
+    }
+}
+
+fn non_null_domain(column: &Column) -> Option<Domain> {
+    if column.len() == 0 {
+        return None;
+    }
+    match column {
+        Column::Null { .. } => None,
+        Column::Nullable(col) => {
+            let null_count = col.validity().null_count();
+            if null_count == col.len() {
+                None
+            } else if null_count > 0 {
+                Some(col.column().clone().filter(col.validity()).domain())
+            } else {
+                Some(col.column().domain())
+            }
+        }
+        col => Some(col.domain()),
     }
 }
 
@@ -272,6 +313,9 @@ mod tests {
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::StringType;
 
     use super::*;
@@ -280,6 +324,9 @@ mod tests {
     fn test_inlist_runtime_filter_removes_nullable_build_key() -> Result<()> {
         let desc = RuntimeFilterDesc {
             id: 0,
+            op: databend_common_sql::plans::RuntimeFilterOp::Eq,
+            build_key_index: None,
+            single_row_build: false,
             build_key: Expr::ColumnRef(ColumnRef {
                 span: None,
                 id: 0,
@@ -302,6 +349,51 @@ mod tests {
         let inlist = packet.inlist.unwrap();
         assert_eq!(inlist.data_type(), DataType::String);
         assert_eq!(inlist.len(), 2);
+        assert!(!packet.min_max_all_null);
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_builder_nullable_all_null_and_overflow() -> Result<()> {
+        let ty = DataType::Number(NumberDataType::Int64).wrap_nullable();
+        let desc = RuntimeFilterDesc {
+            id: 0,
+            op: RuntimeFilterOp::Gte,
+            build_key_index: None,
+            single_row_build: false,
+            build_key: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: ty,
+                display_name: "b".to_string(),
+            }),
+            probe_targets: vec![],
+            build_table_rows: Some(2),
+            probe_table_rows: None,
+            enable_bloom_runtime_filter: false,
+            enable_inlist_runtime_filter: false,
+            enable_min_max_runtime_filter: true,
+        };
+        let run = |vals: Vec<Option<i64>>, threshold| -> Result<RuntimeFilterPacket> {
+            let mut b = SingleFilterBuilder::new(&desc, 0, 0, threshold)?;
+            b.add_column(&Int64Type::from_opt_data(vals), 0)?;
+            b.finish(&FunctionContext::default())
+        };
+        // NULL slot backing value (0) must not pull min down from 50.
+        let p = run(vec![None, Some(50), Some(80)], 10)?;
+        assert!(!p.min_max_all_null);
+        assert_eq!(
+            p.min_max,
+            Some(SerializableDomain {
+                min: Scalar::Number(NumberScalar::Int64(50)),
+                max: Scalar::Number(NumberScalar::Int64(80))
+            })
+        );
+        // All-NULL within threshold marks min_max_all_null; exceeding threshold clears both.
+        let p = run(vec![None, None], 10)?;
+        assert!(p.min_max.is_none() && p.min_max_all_null);
+        let p = run(vec![None, None, None], 2)?;
+        assert!(p.min_max.is_none() && !p.min_max_all_null);
         Ok(())
     }
 }

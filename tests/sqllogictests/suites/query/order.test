@@ -100,20 +100,20 @@ statement ok
 insert into order_null_ts select
     '2024-02-01 00:00:00', 'warn', 'second', null from numbers(2);
 
-query IIII
+query TTTT
 select ts, level, message, extra from order_null_ts order by ts desc limit 1;
 ----
 2024-02-01 00:00:00.000000 warn second NULL
 
 
-query IIII
+query TTTT
 select ts, level, message, extra from order_null_ts order by ts desc limit 2;
 ----
 2024-02-01 00:00:00.000000 warn second NULL
 2024-02-01 00:00:00.000000 warn second NULL
 
 
-query IIII
+query TTTT
 select ts, level, message, extra from order_null_ts order by ts desc limit 3;
 ----
 2024-02-01 00:00:00.000000 warn second NULL

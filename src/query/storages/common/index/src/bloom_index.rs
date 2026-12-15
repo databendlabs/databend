@@ -1217,13 +1217,16 @@ impl BloomIndexBuilder {
     }
 }
 
+/// Upper bound on constant array length for `contains(const_array, col)` Bloom probing.
+const MAX_BLOOM_CONTAINS_LEN: usize = 256;
+
 fn eq_bloom_scalar_for_column(
     scalar: &Scalar,
     scalar_type: &DataType,
     column_type: &DataType,
 ) -> Option<Scalar> {
-    if scalar_type == column_type {
-        return Some(scalar.clone());
+    if scalar_type.remove_nullable() == column_type.remove_nullable() {
+        return (!scalar.is_null()).then(|| scalar.clone());
     }
     if scalar.is_null() || !Xor8Filter::supported_type(column_type) {
         return None;
@@ -1276,12 +1279,41 @@ where T: EqVisitor
             ..
         } = expr;
 
-        if id.name() != "eq" && id.name() != "like" {
+        if id.name() != "eq" && id.name() != "like" && id.name() != "contains" {
             return Self::visit_function_call(expr, self);
         }
         let mut result = ControlFlow::Continue(None);
 
-        if id.name() == "like" {
+        if id.name() == "contains" {
+            if let [
+                Expr::Constant(Constant {
+                    scalar: Scalar::Array(arr_col),
+                    data_type: arr_ty,
+                    ..
+                }),
+                Expr::ColumnRef(ColumnRef {
+                    id,
+                    data_type: col_ty,
+                    ..
+                }),
+            ] = args.as_slice()
+                && arr_col.len() > 0
+                && arr_col.len() <= MAX_BLOOM_CONTAINS_LEN
+                && !matches!(col_ty.remove_nullable(), DataType::Map(_))
+                && let DataType::Array(elem_ty) = arr_ty.remove_nullable()
+            {
+                let elem_ty = elem_ty.remove_nullable();
+                if let Some(scalars) = arr_col
+                    .iter()
+                    .map(|item| eq_bloom_scalar_for_column(&item.to_owned(), &elem_ty, col_ty))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    result = self
+                        .0
+                        .enter_contains(*span, id, &scalars, col_ty, return_type)?;
+                }
+            }
+        } else if id.name() == "like" {
             // patterns like `Column like <constant>`
             if let [
                 Expr::ColumnRef(ColumnRef {
@@ -1557,6 +1589,17 @@ trait EqVisitor {
     fn enter_cast(&mut self, _cast: &Expr<String>, _constant: &Constant, _: bool) -> ResultRewrite {
         Ok(ControlFlow::Continue(None))
     }
+
+    fn enter_contains(
+        &mut self,
+        _span: Span,
+        _col_name: &str,
+        _scalars: &[Scalar],
+        _ty: &DataType,
+        _return_type: &DataType,
+    ) -> ResultRewrite {
+        Ok(ControlFlow::Continue(None))
+    }
 }
 
 struct RewriteVisitor<'a> {
@@ -1602,8 +1645,13 @@ impl EqVisitor for RewriteVisitor<'_> {
         if result != FilterEvalResult::MustFalse {
             return Ok(ControlFlow::Continue(None));
         }
-        let new_col_name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
-        self.new_col_id += 1;
+        let new_col_name = loop {
+            let name = format!("__bloom_column_{}_{}", col_name, self.new_col_id);
+            self.new_col_id += 1;
+            if !self.domains.contains_key(&name) {
+                break name;
+            }
+        };
 
         let bool_domain = Domain::Boolean(BooleanDomain {
             has_false: true,
@@ -1642,6 +1690,36 @@ impl EqVisitor for RewriteVisitor<'_> {
             }
             .into(),
         )))
+    }
+
+    fn enter_contains(
+        &mut self,
+        span: Span,
+        col_name: &str,
+        scalars: &[Scalar],
+        ty: &DataType,
+        return_type: &DataType,
+    ) -> ResultRewrite {
+        let field = self.data_schema.field_with_name(col_name)?;
+        for s in &scalars[1..] {
+            let pruned = self.indexes.iter().try_fold(false, |ok, idx| {
+                Ok::<_, ErrorCode>(
+                    ok || idx.find(
+                        field,
+                        s,
+                        ty,
+                        self.eq_scalar_map,
+                        self.like_scalar_map,
+                        self.ngram_args,
+                        false,
+                    )? == FilterEvalResult::MustFalse,
+                )
+            })?;
+            if !pruned {
+                return Ok(ControlFlow::Continue(None));
+            }
+        }
+        self.enter_target(span, col_name, &scalars[0], ty, return_type, false)
     }
 
     fn enter_cast(
@@ -1825,6 +1903,26 @@ impl EqVisitor for ShortListVisitor {
             }
         }
 
+        Ok(ControlFlow::Break(None))
+    }
+
+    fn enter_contains(
+        &mut self,
+        _: Span,
+        col_name: &str,
+        scalars: &[Scalar],
+        ty: &DataType,
+        _: &DataType,
+    ) -> ResultRewrite {
+        if let Some((i, field)) = Self::found_field(&self.bloom_fields, col_name)
+            && !matches!(ty.remove_nullable(), DataType::Map(_))
+            && Xor8Filter::supported_type(ty)
+            && !scalars.is_empty()
+        {
+            self.bloom_founds.push(field.clone());
+            self.bloom_scalars
+                .extend(scalars.iter().map(|s| (i, s.clone(), ty.clone())));
+        }
         Ok(ControlFlow::Break(None))
     }
 }
@@ -2048,5 +2146,189 @@ mod tests {
     fn test_ngram_filter_folds_across_blocks() {
         assert_folded_ngram_filter(NgramHashAlgorithm::City64V0);
         assert_folded_ngram_filter(NgramHashAlgorithm::RollingV1);
+    }
+    #[test]
+    fn test_bloom_contains_and_str_cast_fold() {
+        use databend_common_expression::type_check::check_function;
+        use databend_common_expression::types::number::Int64Type;
+        use databend_common_expression::types::number::NumberDomain;
+        use databend_common_expression::types::number::SimpleDomain;
+
+        let mut f = TableField::new("id", TableDataType::Number(NumberDataType::Int64));
+        f.column_id = 0;
+        let schema = Arc::new(TableSchema::new(vec![f.clone()]));
+        let ctx = FunctionContext::default();
+        let mut b = BloomIndexBuilder::create(
+            ctx.clone(),
+            BloomIndexType::Xor8,
+            BTreeMap::from([(0, f)]),
+            &[],
+        )
+        .unwrap();
+        b.add_block(&DataBlock::new_from_columns(vec![Int64Type::from_data(
+            vec![10, 20, 30, 40, 50],
+        )]))
+        .unwrap();
+        let index = b.finalize().unwrap().unwrap();
+        let i64_ty = DataType::Number(NumberDataType::Int64);
+        let col_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "id".into(),
+            data_type: i64_ty.clone(),
+            display_name: "id".into(),
+        });
+        let arr_c = |col, ty| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Array(col),
+                data_type: DataType::Array(Box::new(ty)),
+            })
+        };
+        let contains =
+            |a, b| check_function(None, "contains", &[], vec![a, b], &BUILTIN_FUNCTIONS).unwrap();
+
+        let eval = |ids: Vec<i64>| {
+            let e = contains(
+                arr_c(Int64Type::from_data(ids), i64_ty.clone()),
+                col_ref.clone(),
+            );
+            let found =
+                BloomIndex::filter_index_field(&e, schema.fields().clone(), vec![]).unwrap();
+            let eq: HashMap<_, _> = found
+                .bloom_scalars
+                .iter()
+                .map(|(_, s, ty)| {
+                    (
+                        s.clone(),
+                        BloomIndex::calculate_scalar_digest(&ctx, s, ty).unwrap(),
+                    )
+                })
+                .collect();
+            index
+                .apply(
+                    e,
+                    &eq,
+                    &HashMap::new(),
+                    &[],
+                    &HashMap::new(),
+                    schema.clone(),
+                )
+                .unwrap()
+        };
+        assert_eq!(eval(vec![11, 22, 33, 44]), FilterEvalResult::MustFalse);
+        assert_eq!(eval(vec![11, 30, 33]), FilterEvalResult::Uncertain);
+
+        // Synthetic Bloom column name (starting at _1) must not overwrite an existing user column.
+        let mut flag_field = TableField::new("__bloom_column_id_1", TableDataType::Boolean);
+        flag_field.column_id = 1;
+        let schema_or = Arc::new(TableSchema::new(vec![schema.field(0).clone(), flag_field]));
+        let miss = contains(
+            arr_c(Int64Type::from_data(vec![11, 22]), i64_ty.clone()),
+            col_ref.clone(),
+        );
+        let flag_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "__bloom_column_id_1".into(),
+            data_type: DataType::Boolean,
+            display_name: "__bloom_column_id_1".into(),
+        });
+        let or_expr =
+            check_function(None, "or", &[], vec![miss, flag_ref], &BUILTIN_FUNCTIONS).unwrap();
+        let found_or =
+            BloomIndex::filter_index_field(&or_expr, schema_or.fields().clone(), vec![]).unwrap();
+        let eq_or: HashMap<_, _> = found_or
+            .bloom_scalars
+            .iter()
+            .map(|(_, s, ty)| {
+                (
+                    s.clone(),
+                    BloomIndex::calculate_scalar_digest(&ctx, s, ty).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            index
+                .apply(
+                    or_expr,
+                    &eq_or,
+                    &HashMap::new(),
+                    &[],
+                    &HashMap::new(),
+                    schema_or
+                )
+                .unwrap(),
+            FilterEvalResult::Uncertain
+        );
+
+        // Whole-map needles must not probe value-only Map Bloom filters.
+        let map_ty = DataType::Map(Box::new(DataType::Tuple(vec![
+            DataType::String,
+            i64_ty.clone(),
+        ])));
+        let map_field = TableField::new(
+            "m",
+            TableDataType::Map(Box::new(TableDataType::Tuple {
+                fields_name: vec!["k".into(), "v".into()],
+                fields_type: vec![
+                    TableDataType::String,
+                    TableDataType::Number(NumberDataType::Int64),
+                ],
+            })),
+        );
+        let mut map_arr = ColumnBuilder::with_capacity(&map_ty, 1);
+        map_arr.push_default();
+        let map_expr = contains(
+            arr_c(map_arr.build(), map_ty.clone()),
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: "m".into(),
+                data_type: map_ty,
+                display_name: "m".into(),
+            }),
+        );
+        let map_found = BloomIndex::filter_index_field(&map_expr, vec![map_field], vec![]).unwrap();
+        assert!(map_found.bloom_fields.is_empty() && map_found.bloom_scalars.is_empty());
+
+        let cast = Expr::Cast(Cast {
+            span: None,
+            is_try: false,
+            expr: Box::new(col_ref),
+            dest_type: DataType::String,
+        });
+        let str_e = contains(
+            arr_c(
+                StringType::from_data(vec!["100", "01", "+2", "abc", "200", "-5"]),
+                DataType::String,
+            ),
+            cast,
+        );
+        let fold = |min, max| {
+            let d = HashMap::from([(
+                "id".into(),
+                Domain::Number(NumberDomain::Int64(SimpleDomain { min, max })),
+            )]);
+            ConstantFolder::fold_with_domain(Cow::Borrowed(&str_e), &d, &ctx, &BUILTIN_FUNCTIONS)
+                .0
+                .into_owned()
+        };
+        assert_eq!(
+            fold(500, 600),
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Boolean(false),
+                data_type: DataType::Boolean
+            })
+        );
+        let Expr::FunctionCall(call) = fold(0, 300) else {
+            panic!("expected contains")
+        };
+        let Expr::Constant(Constant {
+            scalar: Scalar::Array(Column::Number(n)),
+            ..
+        }) = &call.args[0]
+        else {
+            panic!("expected Int64 array")
+        };
+        assert_eq!(n.as_int64().unwrap().as_ref(), &[100i64, 200, -5]);
     }
 }

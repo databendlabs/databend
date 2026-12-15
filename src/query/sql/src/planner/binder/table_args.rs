@@ -31,6 +31,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
 
+use crate::DefinitionScope;
 use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::planner::QueryExecutor;
@@ -52,16 +53,20 @@ pub(crate) fn contains_subquery(expr: &Expr) -> bool {
     )
 }
 
-/// Execute a subquery and extract a single scalar value from the result
+/// Execute a subquery and extract a single scalar value from the result.
+///
+/// The subquery runs as a separate statement, so it must be planned in the
+/// `definition_scope` of the SQL it was written in: inside a view, unqualified
+/// tables resolve in the view's database, not in the reader's session.
 pub(crate) fn execute_subquery_for_scalar(
     subquery_executor: &Arc<dyn QueryExecutor>,
     expr: &Expr,
+    definition_scope: &DefinitionScope,
 ) -> Result<Scalar> {
-    let sql = expr.to_string();
+    let sql = format!("SELECT {}", expr);
+    let scope = definition_scope.clone();
     let data_blocks = databend_common_base::runtime::block_on(async {
-        subquery_executor
-            .execute_query_with_sql_string(&format!("SELECT {}", sql))
-            .await
+        subquery_executor.execute_query_in_scope(&sql, scope).await
     })?;
 
     if data_blocks.is_empty() {
@@ -99,13 +104,14 @@ fn try_fold_to_scalar(
     ast_expr: &Expr,
     scalar_binder: &ScalarBinder<'_>,
     subquery_executor: &Option<Arc<dyn QueryExecutor>>,
+    definition_scope: &DefinitionScope,
 ) -> Result<Scalar> {
     match scalar.constant_value(&scalar_binder.get_func_ctx()?) {
         Some((scalar, _)) => Ok(scalar),
         None => {
             if contains_subquery(ast_expr) {
                 if let Some(executor) = subquery_executor {
-                    return execute_subquery_for_scalar(executor, ast_expr);
+                    return execute_subquery_for_scalar(executor, ast_expr, definition_scope);
                 }
                 return Err(ErrorCode::Internal(
                     "Subquery executor is not available for evaluating table function arguments"
@@ -157,6 +163,7 @@ pub fn bind_table_args(
     params: &[Expr],
     named_params: &[(Identifier, Expr)],
     subquery_executor: &Option<Arc<dyn QueryExecutor>>,
+    definition_scope: &DefinitionScope,
 ) -> Result<TableArgs> {
     let mut args = Vec::with_capacity(params.len());
     for arg in params.iter() {
@@ -176,7 +183,13 @@ pub fn bind_table_args(
     let positioned_args = args
         .into_iter()
         .map(|(scalar, ast_expr)| {
-            try_fold_to_scalar(scalar, ast_expr, scalar_binder, subquery_executor)
+            try_fold_to_scalar(
+                scalar,
+                ast_expr,
+                scalar_binder,
+                subquery_executor,
+                definition_scope,
+            )
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -185,7 +198,13 @@ pub fn bind_table_args(
         .map(|(name, scalar, ast_expr)| match scalar {
             ScalarExpr::ConstantExpr(ConstantExpr { value, .. }) => Ok((name.name, value)),
             _ => {
-                let value = try_fold_to_scalar(scalar, ast_expr, scalar_binder, subquery_executor)?;
+                let value = try_fold_to_scalar(
+                    scalar,
+                    ast_expr,
+                    scalar_binder,
+                    subquery_executor,
+                    definition_scope,
+                )?;
                 Ok((name.name, value))
             }
         })

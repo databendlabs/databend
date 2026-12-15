@@ -114,10 +114,6 @@ impl AdminService {
                 get(super::v1::procedures::get_procedure_by_name_local),
             )
             .at(
-                "/v1/cluster/list",
-                get(super::v1::cluster::cluster_list_handler),
-            )
-            .at(
                 "v1/queries/:query_id/graph_dump",
                 get(super::v1::query_dump::running_query_dump),
             )

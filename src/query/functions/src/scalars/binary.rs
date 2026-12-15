@@ -69,6 +69,23 @@ pub fn register(registry: &mut FunctionRegistry) {
         );
     });
 
+    for name in [
+        "to_string",
+        "try_to_string",
+        "convert_from",
+        "try_convert_from",
+        "to_binary",
+        "try_to_binary",
+        "convert_to",
+        "try_convert_to",
+    ] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(1);
+    }
+
     registry.register_passthrough_nullable_2_arg::<BinaryType, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,
@@ -219,7 +236,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             .function()
             .typed_1_arg::<StringType, BinaryType>()
             .passthrough_nullable()
-            .calc_domain(|_, _| FunctionDomain::Full)
+            .calc_domain(|_, _| FunctionDomain::MayThrow)
             .vectorized(|val, ctx| match ctx.func_ctx.binary_input_format {
                 BinaryDisplayFormat::Hex => eval_unhex(val, ctx),
                 BinaryDisplayFormat::Base64 => eval_from_base64(val, ctx),

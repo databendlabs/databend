@@ -205,7 +205,7 @@ drop stream t1
 statement ok
 drop table t1 all
 
-query TTTTAA
+query TTTT??
 show columns from s2
 ----
 a int YES (empty) NULL NULL
@@ -226,7 +226,7 @@ select name, invalid_reason from system.streams where database='test_stream' ord
 ----
 s2 Unknown table 't'
 
-query TTTTAA
+query TTTT??
 show columns from s2
 ----
 
@@ -704,7 +704,7 @@ merge into t9 a using (select 10,'a') b(id,c1) on a.id=b.id when matched then up
 ----
 0 1
 
-query ITTTB
+query ITTBT
 select * from stream_t9;
 ----
 

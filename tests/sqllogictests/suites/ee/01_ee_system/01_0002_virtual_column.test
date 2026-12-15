@@ -105,7 +105,7 @@ select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%
 1
 
 # Data intact
-query II
+query IT
 select id, v['a'] from vacuum_test order by id;
 ----
 1 1

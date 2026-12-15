@@ -152,6 +152,17 @@ impl<const IS_AND: bool> UnaryState<BooleanType, BooleanType> for AggregateBoole
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let mut builder = BooleanType::downcast_builder(builder);
+        states.for_each_state::<Self>(None, |state| {
+            builder.push_item(state.value);
+        })
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -161,6 +172,19 @@ impl<const IS_AND: bool> UnaryState<BooleanType, BooleanType> for AggregateBoole
             unreachable!()
         };
         self.add(value, &())
+    }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        merge_serialized_field::<Self, BooleanType>(input, |state, value| {
+            if IS_AND {
+                state.value &= value;
+            } else {
+                state.value |= value;
+            }
+        })
     }
 }
 

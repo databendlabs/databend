@@ -126,7 +126,14 @@ pub async fn optimize(opt_ctx: Arc<OptimizerContext>, plan: Plan) -> Result<Plan
                 })
             }
             ExplainKind::Memo(_) => {
-                if let deref!( Plan::Query { ref s_expr, .. }) = plan {
+                if let deref!( Plan::Query { ref s_expr, ref bind_context, .. }) = plan {
+                    opt_ctx.set_output_columns(Some(
+                        bind_context
+                            .columns
+                            .iter()
+                            .map(|column| column.index)
+                            .collect(),
+                    ));
                     let memo =
                         get_optimized_memo(opt_ctx.clone(), s_expr.logical()?.clone()).await?;
                     Ok(Plan::Explain {
@@ -299,6 +306,11 @@ async fn optimize_query_inner(
     s_expr: SExpr,
     output_columns: Option<std::collections::HashSet<Symbol>>,
 ) -> Result<PlannedQuery> {
+    opt_ctx.set_output_columns(
+        output_columns
+            .as_ref()
+            .map(|cols| cols.iter().copied().collect()),
+    );
     let mut pipeline = query_logical_pipeline(opt_ctx.clone(), s_expr, output_columns).await?;
     let input = pipeline.execute().await?;
     PhysicalPlanner::new(opt_ctx)

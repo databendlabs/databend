@@ -68,6 +68,7 @@ use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::SelectInterpreter;
 use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::physical_plans::CopyIntoTable;
 use crate::physical_plans::CopyIntoTableSource;
 use crate::physical_plans::Exchange;
@@ -422,6 +423,7 @@ impl CopyIntoTableInterpreter {
                     let new_fields: Vec<_> = new_fields.into_iter().sorted().collect();
                     for (_, f) in new_fields {
                         let mut tf: TableField = (&f).try_into()?;
+                        is_valid_column(tf.name())?;
                         tf.data_type = tf.data_type.wrap_nullable();
                         if let Some(exprs) = &mut stage_table_info.default_exprs {
                             exprs.push(RemoteDefaultExpr::RemoteExpr(RemoteExpr::Constant {
@@ -576,6 +578,7 @@ impl CopyIntoTableInterpreter {
                 let new_fields = new_fields.into_iter().sorted_by(|a, b| a.0.cmp(&b.0));
                 let new_fields_count = new_fields.len();
                 for (_, mut field) in new_fields {
+                    is_valid_column(field.name())?;
                     field.data_type = field.data_type.wrap_nullable();
                     if let Some(exprs) = &mut stage_table_info.default_exprs {
                         exprs.push(RemoteDefaultExpr::RemoteExpr(RemoteExpr::Constant {

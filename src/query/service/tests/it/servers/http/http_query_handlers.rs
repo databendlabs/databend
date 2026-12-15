@@ -711,13 +711,13 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
                 )?;
                 if state["state"] == "Failed" {
                     assert_eq!(state["error"]["code"], ErrorCode::QUERY_KILLED);
+                    assert_eq!(state["error"]["sql_state"], "57000");
                     let error = state["error"].as_object().unwrap();
                     assert!(error["message"].is_string());
-                    assert!(
-                        error
-                            .keys()
-                            .all(|key| matches!(key.as_str(), "code" | "message" | "detail"))
-                    );
+                    assert!(error.keys().all(|key| matches!(
+                        key.as_str(),
+                        "code" | "sql_state" | "message" | "detail"
+                    )));
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -1925,6 +1925,7 @@ async fn test_stream_error_returns_json_error() -> anyhow::Result<()> {
     assert_eq!(reply.state(), ExecuteStateKind::Failed);
     let error = reply.error().expect("query should return a JSON error");
     assert_eq!(error.code, 1006);
+    assert_eq!(error.sql_state.as_deref(), Some("22000"));
 
     Ok(())
 }
@@ -2057,10 +2058,11 @@ async fn test_affect() -> anyhow::Result<()> {
                 database: Some("default".to_string()),
                 role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
                 secondary_roles: None,
-                settings: Some(BTreeMap::from([(
-                    "timezone".to_string(),
-                    "Asia/Shanghai".to_string(),
-                )])),
+                // The session value has a higher priority than the global value.
+                settings: Some(BTreeMap::from([
+                    ("max_threads".to_string(), "4".to_string()),
+                    ("timezone".to_string(), "Asia/Shanghai".to_string()),
+                ])),
                 txn_state: Some(TxnState::AutoCommit),
                 need_sticky: false,
                 need_keep_alive: false,

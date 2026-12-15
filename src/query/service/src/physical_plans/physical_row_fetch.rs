@@ -18,15 +18,19 @@ use std::sync::Arc;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Projection;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::TableSchema;
+use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline_transforms::create_dummy_item;
+use databend_common_settings::Settings;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::row_fetch_processor;
 use itertools::Itertools;
@@ -63,6 +67,48 @@ pub struct RowFetch {
 
     /// Only used for explain
     pub stat_info: Option<PlanStatsInfo>,
+}
+
+impl RowFetch {
+    /// Checks that the columns of `cols_to_fetch` match `fetched_fields` in number and types.
+    ///
+    /// The row fetcher reads `cols_to_fetch` from `table_schema` and appends them to the input
+    /// block, while the output schema of [`RowFetch`] appends `fetched_fields`, whose types
+    /// come from the bound columns.
+    pub fn check_fetched_fields(
+        table_schema: &TableSchema,
+        cols_to_fetch: &Projection,
+        fetched_fields: &[DataField],
+        need_wrap_nullable: bool,
+    ) -> Result<()> {
+        let projected_schema = cols_to_fetch.project_schema(table_schema);
+        let fetched_types = projected_schema.fields().iter().map(|field| {
+            let data_type = DataType::from(field.data_type());
+            match need_wrap_nullable {
+                true => data_type.wrap_nullable(),
+                false => data_type,
+            }
+        });
+        if projected_schema.num_fields() != fetched_fields.len()
+            || fetched_types
+                .zip(fetched_fields)
+                .any(|(data_type, field)| &data_type != field.data_type())
+        {
+            return Err(ErrorCode::TableSchemaMismatch(format!(
+                "columns to fetch [{}] do not match the bound columns [{}]",
+                projected_schema
+                    .fields()
+                    .iter()
+                    .map(|field| format!("{} {}", field.name(), field.data_type()))
+                    .join(", "),
+                fetched_fields
+                    .iter()
+                    .map(|field| format!("{} {}", field.name(), field.data_type()))
+                    .join(", "),
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[typetag::serde]
@@ -129,7 +175,10 @@ impl IPhysicalPlan for RowFetch {
         self.input.build_pipeline(builder)?;
 
         let max_threads = builder.settings.get_max_threads()? as usize;
-        let io_semaphore = builder.ctx.get_row_fetch_io_semaphore(max_threads);
+        let max_io_requests = row_fetch_io_concurrency(&builder.settings)?;
+        let semaphores = builder
+            .ctx
+            .get_row_fetch_semaphores(max_io_requests, max_threads);
         let processor = row_fetch_processor(
             builder.ctx.clone(),
             self.row_id_col_offset,
@@ -137,7 +186,7 @@ impl IPhysicalPlan for RowFetch {
             self.cols_to_fetch.clone(),
             self.need_wrap_nullable,
             self.cache_policy,
-            io_semaphore,
+            semaphores,
         )?;
 
         if !MutationSplit::check_physical_plan(&self.input) {
@@ -178,6 +227,27 @@ impl IPhysicalPlan for RowFetch {
                 .add_pipe(Pipe::create(output_len, output_len, pipe_items));
         }
 
+        Ok(())
+    }
+}
+
+pub(crate) fn row_fetch_io_concurrency(settings: &Settings) -> Result<usize> {
+    Ok((settings.get_max_storage_io_requests()? as usize).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_row_fetch_io_concurrency_uses_storage_io_requests() -> Result<()> {
+        let s = Settings::create(databend_common_meta_app::tenant::Tenant::new_literal("t"));
+        s.set_max_threads(16)?;
+        s.set_max_storage_io_requests(64)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 64);
+        s.set_max_threads(32)?;
+        s.set_max_storage_io_requests(8)?;
+        assert_eq!(row_fetch_io_concurrency(&s)?, 8);
         Ok(())
     }
 }

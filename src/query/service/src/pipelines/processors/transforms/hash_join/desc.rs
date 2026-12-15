@@ -68,11 +68,16 @@ pub struct HashJoinDesc {
     pub(crate) probe_to_build: Vec<(usize, (bool, bool))>,
     pub(crate) build_schema: DataSchemaRef,
     pub(crate) probe_schema: DataSchemaRef,
+    pub(crate) broadcast_row_id_offset: Option<usize>,
+    pub(crate) broadcast_right_sync_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RuntimeFilterDesc {
     pub id: usize,
+    pub op: databend_common_sql::plans::RuntimeFilterOp,
+    pub build_key_index: Option<usize>,
+    pub single_row_build: bool,
     pub build_key: Expr,
     pub probe_targets: Vec<(Expr<String>, usize)>,
     pub build_table_rows: Option<u64>,
@@ -99,6 +104,9 @@ impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
     fn from(runtime_filter: &PhysicalRuntimeFilter) -> Self {
         Self {
             id: runtime_filter.id,
+            op: runtime_filter.op,
+            build_key_index: runtime_filter.build_key_index,
+            single_row_build: runtime_filter.single_row_build,
             build_key: runtime_filter.build_key.as_expr(&BUILTIN_FUNCTIONS),
             probe_targets: runtime_filter
                 .probe_targets
@@ -171,6 +179,8 @@ impl HashJoinDesc {
             probe_projection: join.probe_projections.clone(),
             build_schema: join.build.output_schema()?,
             probe_schema: join.probe.output_schema()?,
+            broadcast_row_id_offset: join.broadcast_row_id_offset,
+            broadcast_right_sync_id: join.broadcast_right_sync_id,
         })
     }
 
