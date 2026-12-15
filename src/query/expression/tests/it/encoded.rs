@@ -503,6 +503,34 @@ fn test_dict_column_like() {
         }
     }
 
+    // One matching or excluded key, repeated dictionary values, unused values
+    // and a partial final bitmap word. Exercise the eager full-scan path.
+    let keys = (0..4099).map(|i| (i % 4) as u16).collect::<Vec<_>>();
+    let dict = DictColumn::new(
+        NarrowBuffer::U16(keys.into()),
+        StringType::from_data(vec!["", "google", "other", "google", "unused"]),
+    );
+    let Column::String(decoded) = dict.decode() else {
+        unreachable!()
+    };
+    for text in ["", "google", "unused", "other"] {
+        let pattern = generate_like_pattern(text.as_bytes());
+        for not in [false, true] {
+            let expected: Bitmap = decoded.iter().map(|v| (v == text) ^ not).collect();
+            let op = if not {
+                SelectOp::NotEqual
+            } else {
+                SelectOp::Equal
+            };
+            assert_eq!(dict.like(&pattern, not, None).unwrap(), expected);
+            assert_eq!(
+                dict.compare_scalar(&op, &Scalar::String(text.into()), None)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
     let pattern = generate_like_pattern(b"%".as_slice());
     let empty = DictColumn::new(
         NarrowBuffer::U8(Vec::<u8>::new().into()),

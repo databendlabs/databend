@@ -51,6 +51,17 @@ impl Binder {
             ));
         }
 
+        // `SequenceMeta` stores the increment as an `i64`, cast with `as i64`: an increment
+        // above `i64::MAX` would be stored negative. For example, 9223372036854775808 would
+        // become `i64::MIN`, and `nextval` would then fail or hand out values it already
+        // handed out.
+        if increment > i64::MAX as u64 {
+            return Err(ErrorCode::InvalidArgument(format!(
+                "Increment is an invalid value '{increment}': it must not exceed {}",
+                i64::MAX
+            )));
+        }
+
         let tenant = self.ctx.get_tenant();
         let sequence = self.normalize_object_identifier(sequence);
 

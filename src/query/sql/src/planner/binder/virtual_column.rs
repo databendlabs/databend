@@ -534,6 +534,9 @@ struct MaterializedCteAliasCollector<'a> {
 }
 
 impl Visitor for MaterializedCteAliasCollector<'_> {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -592,6 +595,9 @@ struct MaterializedCteSourceChecker {
 }
 
 impl Visitor for MaterializedCteSourceChecker {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -627,6 +633,9 @@ struct MaterializedCteVirtualColumnRewriter {
 }
 
 impl VisitorMut for MaterializedCteVirtualColumnRewriter {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
         if is_nested_query_expr(expr) {
             return Ok(VisitControl::SkipChildren);

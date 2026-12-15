@@ -1,0 +1,283 @@
+# run-with-settings: enable_mutation_in_place_update=1
+
+## MERGE INTO and UPDATE ... FROM shapes whose clauses read target columns, whose source is a
+## VALUES list, that write boundary timestamps, that match a target row twice, or that run
+## next to a compaction. The file also runs with enable_mutation_in_place_update = 1, with the
+## same results.
+
+statement ok
+CREATE OR REPLACE DATABASE test_mutation_target_reference
+
+statement ok
+USE test_mutation_target_reference
+
+statement ok
+SET enable_compact_after_write = 0
+
+## UPDATE ... FROM a deduplicated change log; the WHERE reads a target column, so a row whose
+## value does not change is not updated.
+statement ok
+CREATE TABLE c1_t(id INT, k STRING NULL, ts TIMESTAMP)
+
+statement ok
+INSERT INTO c1_t VALUES (1, NULL, '2024-01-01 00:00:00'), (2, 'a', '2024-01-01 00:00:00'), (3, 'b', '2024-01-01 00:00:00'), (4, 'c', '2024-01-01 00:00:00')
+
+statement ok
+CREATE TABLE c1_log(id INT, k STRING, ts TIMESTAMP)
+
+statement ok
+INSERT INTO c1_log VALUES (1, 'x', '2024-01-02 00:00:00'), (1, 'y', '2024-01-03 00:00:00'), (2, 'a', '2024-01-05 00:00:00'), (3, 'z', '2024-01-02 00:00:00'), (3, 'b2', '2024-01-01 12:00:00'), (5, 'n', '2024-01-02 00:00:00')
+
+query I
+UPDATE c1_t SET k = s.k, ts = s.ts FROM (SELECT id, k, ts FROM c1_log QUALIFY row_number() OVER (PARTITION BY id ORDER BY ts DESC) = 1) s WHERE c1_t.id = s.id AND (c1_t.k IS NULL OR c1_t.k != s.k)
+----
+2
+
+query ITT
+SELECT id, k, ts FROM c1_t ORDER BY id
+----
+1 y 2024-01-03 00:00:00.000000
+2 a 2024-01-01 00:00:00.000000
+3 z 2024-01-02 00:00:00.000000
+4 c 2024-01-01 00:00:00.000000
+
+## The WHEN and the SET read target columns: ifnull keeps the target value where the source
+## value is NULL. Row 2 is older than the constant, row 4 older than its target row.
+statement ok
+CREATE TABLE c2_t(id INT, a INT NULL, b STRING NULL, c DECIMAL(10, 2) NULL, d DATE NULL, update_time TIMESTAMP)
+
+statement ok
+INSERT INTO c2_t VALUES (1, 10, 'b1', 1.50, '2024-01-01', '2024-02-01 00:00:00'), (2, 20, 'b2', 2.50, '2024-01-02', '2024-02-01 00:00:00'), (3, 30, NULL, 3.50, NULL, '2024-02-01 00:00:00'), (4, 40, 'b4', 4.50, '2024-01-04', '2024-03-01 00:00:00')
+
+statement ok
+CREATE TABLE c2_s(id INT, a INT NULL, b STRING NULL, c DECIMAL(10, 2) NULL, d DATE NULL, ts TIMESTAMP)
+
+statement ok
+INSERT INTO c2_s VALUES (1, NULL, 'n1', NULL, '2025-01-01', '2024-02-02 00:00:00'), (2, 21, NULL, 2.75, NULL, '2023-12-31 00:00:00'), (3, NULL, 'n3', NULL, '2025-01-03', '2024-02-05 00:00:00'), (4, 41, 'n4', 4.75, '2025-01-04', '2024-02-10 00:00:00'), (5, 50, 'n5', 5.50, '2025-01-05', '2024-02-10 00:00:00')
+
+query II
+MERGE INTO c2_t AS t USING c2_s AS s ON t.id = s.id WHEN MATCHED AND s.ts > '2024-01-01 00:00:00' AND s.ts > t.update_time THEN UPDATE SET t.a = ifnull(s.a, t.a), t.b = ifnull(s.b, t.b), t.c = ifnull(s.c, t.c), t.d = ifnull(s.d, t.d), t.update_time = s.ts WHEN NOT MATCHED THEN INSERT (id, a, b, c, d, update_time) VALUES (s.id, s.a, s.b, s.c, s.d, s.ts)
+----
+1 2
+
+query IITRTT
+SELECT id, a, b, c, d, update_time FROM c2_t ORDER BY id
+----
+1 10 n1 1.50 2025-01-01 2024-02-02 00:00:00.000000
+2 20 b2 2.50 2024-01-02 2024-02-01 00:00:00.000000
+3 30 n3 3.50 2025-01-03 2024-02-05 00:00:00.000000
+4 40 b4 4.50 2024-01-04 2024-03-01 00:00:00.000000
+5 50 n5 5.50 2025-01-05 2024-02-10 00:00:00.000000
+
+## A WHEN over a target column and source columns, a SET of 29 columns with CASE expressions
+## and constants. c_k starts at 100 * id + k. Rows 2 and 4 are updated: odd c_k becomes -k
+## (y is NULL) or 3k (y = 3), even c_k becomes 10k.
+statement ok
+CREATE TABLE c3_t(id INT, x STRING, c01 INT, c02 INT, c03 INT, c04 INT, c05 INT, c06 INT, c07 INT, c08 INT, c09 INT, c10 INT, c11 INT, c12 INT, c13 INT, c14 INT, c15 INT, c16 INT, c17 INT, c18 INT, c19 INT, c20 INT, c21 INT, c22 INT, c23 INT, c24 INT, c25 INT, c26 INT, c27 INT, c28 INT)
+
+statement ok
+INSERT INTO c3_t VALUES (1, 'v', 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128), (2, 'w', 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228), (3, 'w', 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 324, 325, 326, 327, 328), (4, 'w', 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428)
+
+statement ok
+CREATE TABLE c3_s(id INT, y INT NULL, z STRING)
+
+statement ok
+INSERT INTO c3_s VALUES (1, NULL, '5'), (2, NULL, '5'), (3, 7, '5'), (4, 3, '3')
+
+query I
+MERGE INTO c3_t AS t USING c3_s AS s ON t.id = s.id WHEN MATCHED AND t.x <> 'v' AND coalesce(s.y, 0) <= s.z::INT THEN UPDATE SET t.x = 'done', t.c01 = CASE WHEN s.y IS NULL THEN -1 ELSE s.y * 1 END, t.c02 = 2 * 10, t.c03 = CASE WHEN s.y IS NULL THEN -3 ELSE s.y * 3 END, t.c04 = 4 * 10, t.c05 = CASE WHEN s.y IS NULL THEN -5 ELSE s.y * 5 END, t.c06 = 6 * 10, t.c07 = CASE WHEN s.y IS NULL THEN -7 ELSE s.y * 7 END, t.c08 = 8 * 10, t.c09 = CASE WHEN s.y IS NULL THEN -9 ELSE s.y * 9 END, t.c10 = 10 * 10, t.c11 = CASE WHEN s.y IS NULL THEN -11 ELSE s.y * 11 END, t.c12 = 12 * 10, t.c13 = CASE WHEN s.y IS NULL THEN -13 ELSE s.y * 13 END, t.c14 = 14 * 10, t.c15 = CASE WHEN s.y IS NULL THEN -15 ELSE s.y * 15 END, t.c16 = 16 * 10, t.c17 = CASE WHEN s.y IS NULL THEN -17 ELSE s.y * 17 END, t.c18 = 18 * 10, t.c19 = CASE WHEN s.y IS NULL THEN -19 ELSE s.y * 19 END, t.c20 = 20 * 10, t.c21 = CASE WHEN s.y IS NULL THEN -21 ELSE s.y * 21 END, t.c22 = 22 * 10, t.c23 = CASE WHEN s.y IS NULL THEN -23 ELSE s.y * 23 END, t.c24 = 24 * 10, t.c25 = CASE WHEN s.y IS NULL THEN -25 ELSE s.y * 25 END, t.c26 = 26 * 10, t.c27 = CASE WHEN s.y IS NULL THEN -27 ELSE s.y * 27 END, t.c28 = 28 * 10
+----
+2
+
+query ITIIIII
+SELECT id, x, c01, c02, c27, c28, c01 + c02 + c03 + c04 + c05 + c06 + c07 + c08 + c09 + c10 + c11 + c12 + c13 + c14 + c15 + c16 + c17 + c18 + c19 + c20 + c21 + c22 + c23 + c24 + c25 + c26 + c27 + c28 FROM c3_t ORDER BY id
+----
+1 v 101 102 127 128 3206
+2 done -1 20 -27 280 1904
+3 w 301 302 327 328 8806
+4 done 3 20 81 280 2688
+
+## A VALUES list as the source, and a SET of the ON column itself: the matched row is updated,
+## not lost.
+statement ok
+CREATE TABLE c4_t(col1 STRING, col2 STRING, col3 STRING)
+
+statement ok
+INSERT INTO c4_t VALUES ('1', 'a', 'x'), ('2', 'b', 'y'), ('3', 'c', 'z')
+
+query II
+MERGE INTO c4_t AS t USING (SELECT * FROM (VALUES ('1', 'add', '11'), ('4', 'add', '44'))) AS s(col1, col2, col3) ON t.col1 = s.col1 WHEN MATCHED THEN UPDATE SET t.col1 = s.col1, t.col2 = 'update', t.col3 = s.col3 WHEN NOT MATCHED THEN INSERT VALUES (s.col1, s.col2, s.col3)
+----
+1 1
+
+query I
+MERGE INTO c4_t AS t USING (SELECT * FROM (VALUES ('2', 'again', '22'))) AS s(col1, col2, col3) ON t.col1 = s.col1 WHEN MATCHED THEN UPDATE SET t.col1 = s.col1, t.col2 = s.col2, t.col3 = s.col3
+----
+1
+
+query TTT
+SELECT col1, col2, col3 FROM c4_t ORDER BY col1
+----
+1 update 11
+2 again 22
+3 c z
+4 add 44
+
+## Boundary timestamps and dates written by MERGE and UPDATE ... FROM in a session whose time
+## zone is not UTC equal the same values written by INSERT.
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+CREATE TABLE c5_t(id INT, ts TIMESTAMP, d DATE)
+
+statement ok
+INSERT INTO c5_t VALUES (1, '2024-01-01 00:00:00', '2024-01-01'), (2, '2024-01-01 00:00:00', '2024-01-01')
+
+statement ok
+CREATE TABLE c5_ref(id INT, ts TIMESTAMP, d DATE)
+
+statement ok
+INSERT INTO c5_ref VALUES (1, '0001-01-01 00:00:00', '0001-01-01'), (2, '9999-12-31 23:59:59', '9999-12-31'), (3, '9999-12-31 23:59:59', '9999-12-31')
+
+query II
+MERGE INTO c5_t AS t USING (SELECT 1 AS id, '0001-01-01 00:00:00'::TIMESTAMP AS ts, '0001-01-01'::DATE AS d UNION ALL SELECT 3, '9999-12-31 23:59:59'::TIMESTAMP, '9999-12-31'::DATE) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.ts = s.ts, t.d = s.d WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.ts, s.d)
+----
+1 1
+
+query I
+UPDATE c5_t SET ts = s.ts, d = s.d FROM (SELECT 2 AS id, '9999-12-31 23:59:59'::TIMESTAMP AS ts, '9999-12-31'::DATE AS d) AS s WHERE c5_t.id = s.id
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT * FROM c5_t EXCEPT SELECT * FROM c5_ref)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM c5_ref EXCEPT SELECT * FROM c5_t)
+----
+0
+
+statement ok
+UNSET timezone
+
+## A target row that two source rows match fails with 1135 every time, at any parallelism,
+## and changes nothing.
+statement ok
+CREATE TABLE c6_t(id INT, v INT)
+
+statement ok
+INSERT INTO c6_t SELECT number, 0 FROM numbers(1000)
+
+statement ok
+INSERT INTO c6_t SELECT number + 1000, 0 FROM numbers(1000)
+
+statement ok
+CREATE TABLE c6_s AS SELECT number * 2 AS id, 1 AS v FROM numbers(1000) UNION ALL SELECT 1500 AS id, 2 AS v
+
+statement ok
+SET max_threads = 1
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED AND s.v = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+statement error 1135
+UPDATE c6_t SET v = s.v FROM c6_s AS s WHERE c6_t.id = s.id
+
+statement ok
+SET max_threads = 4
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED AND s.v = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+statement error 1135
+UPDATE c6_t SET v = s.v FROM c6_s AS s WHERE c6_t.id = s.id
+
+statement ok
+SET max_threads = 8
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+
+statement error 1135
+MERGE INTO c6_t AS t USING c6_s AS s ON t.id = s.id WHEN MATCHED AND s.v = 2 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+statement error 1135
+UPDATE c6_t SET v = s.v FROM c6_s AS s WHERE c6_t.id = s.id
+
+statement ok
+UNSET max_threads
+
+query II
+SELECT count(*), sum(v) FROM c6_t
+----
+2000 0
+
+## A MERGE in a transaction and a compaction of the same table from another session: the
+## compaction rewrites the blocks the MERGE replaces, so the commit of the MERGE fails with
+## 4027 and the table keeps the compacted rows.
+statement ok
+CREATE TABLE c7_t(id INT, v INT)
+
+statement ok
+INSERT INTO c7_t VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO c7_t VALUES (3, 3), (4, 4)
+
+connection compactor
+statement ok
+USE test_mutation_target_reference
+
+statement ok
+BEGIN
+
+query I
+MERGE INTO c7_t AS t USING (SELECT 1 AS id, 10 AS v) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+----
+1
+
+connection compactor
+statement ok
+OPTIMIZE TABLE c7_t COMPACT
+
+statement error 4027
+COMMIT
+
+query II
+SELECT id, v FROM c7_t ORDER BY id
+----
+1 1
+2 2
+3 3
+4 4
+
+query I
+SELECT block_count FROM fuse_snapshot('test_mutation_target_reference', 'c7_t') LIMIT 1
+----
+1
+
+## After the compaction a MERGE outside a transaction commits.
+query I
+MERGE INTO c7_t AS t USING (SELECT 1 AS id, 10 AS v) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.v
+----
+1
+
+query II
+SELECT id, v FROM c7_t ORDER BY id
+----
+1 10
+2 2
+3 3
+4 4
+
+statement ok
+DROP DATABASE test_mutation_target_reference

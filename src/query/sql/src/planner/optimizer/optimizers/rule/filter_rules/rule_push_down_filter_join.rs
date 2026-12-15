@@ -355,13 +355,21 @@ fn try_push_down_filter_join(
             JoinPredicate::Right(_) => {
                 right_push_down.push(predicate);
             }
-            JoinPredicate::Both { left, right, .. } => {
+            JoinPredicate::Both {
+                left,
+                right,
+                is_equal_op: true,
+            } => {
                 join.equi_conditions.push(JoinEquiCondition::new(
                     left.into_owned(),
                     right.into_owned(),
                     false,
                 ));
             }
+            // A comparison other than `=` is not a hash key; keep it as a join condition.
+            JoinPredicate::Both {
+                is_equal_op: false, ..
+            } => non_equi_predicates.push(predicate),
             _ => original_predicates.push(predicate),
         }
     }

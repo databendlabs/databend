@@ -54,6 +54,9 @@ impl PreparedMutation {
         let mut mutation: Mutation = s_expr.plan().clone().try_into()?;
         // Logical simplification must not change the statement's result columns.
         let schema = mutation.schema();
+        // Seed required columns before logical passes so DPhyp and RuleCommuteJoin
+        // compute accurate projected row widths (especially with lazy MERGE columns).
+        opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
         let mut pipeline =
             query_logical_pipeline(opt_ctx.clone(), s_expr.child(0)?.clone(), None).await?;
         let input = pipeline.execute().await?;
@@ -171,7 +174,22 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update => {
+            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
+            // target row kept on the node that scanned it, all the matched rows of a target
+            // block are on that node.
+            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
+                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
+                if broadcast_to_shuffle.matcher.matches(&planned_input)
+                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
+                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
+                {
+                    mutation.row_id_shuffle = false;
+                }
+            }
+            planned_input
+        }
+        MutationType::Delete => planned_input,
     };
 
     Ok(Plan::DataMutation {

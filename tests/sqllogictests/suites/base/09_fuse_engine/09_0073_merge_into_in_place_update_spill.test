@@ -1,0 +1,120 @@
+## MERGE INTO and UPDATE ... FROM with enable_mutation_in_place_update = 1 while the matched rows
+## are forced to spill: force_sort_data_spill makes every spill check true, and the smallest
+## sort_spilling_batch_bytes (1 MiB) keeps the spill units small. The same statements run with
+## the setting off on a copy of the table; both copies must end up with the same rows.
+
+statement ok
+CREATE OR REPLACE DATABASE test_in_place_update_spill
+
+statement ok
+USE test_in_place_update_spill
+
+statement ok
+SET force_sort_data_spill = 1
+
+statement ok
+SET sort_spilling_batch_bytes = 1048576
+
+statement ok
+SET max_threads = 2
+
+statement ok
+CREATE TABLE t_on(id INT, k INT, v STRING) row_per_block = 20000
+
+statement ok
+INSERT INTO t_on SELECT number, number % 10, 'init' FROM numbers(200000)
+
+statement ok
+CREATE TABLE t_off(id INT, k INT, v STRING) row_per_block = 20000
+
+statement ok
+INSERT INTO t_off SELECT number, number % 10, 'init' FROM numbers(200000)
+
+## 100000 even ids that match, 1000 ids that do not.
+statement ok
+CREATE TABLE src AS SELECT number * 2 AS id, repeat('x', 100) AS pad FROM numbers(100000) UNION ALL SELECT 200000 + number AS id, repeat('y', 100) AS pad FROM numbers(1000)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query III
+MERGE INTO t_on AS t USING src AS s ON t.id = s.id WHEN MATCHED AND s.id % 10 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.pad, t.k = t.k + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.id, -1, s.pad)
+----
+1000 80000 20000
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query III
+MERGE INTO t_off AS t USING src AS s ON t.id = s.id WHEN MATCHED AND s.id % 10 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = s.pad, t.k = t.k + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.id, -1, s.pad)
+----
+1000 80000 20000
+
+query I
+SELECT count(*) FROM (SELECT * FROM t_on EXCEPT SELECT * FROM t_off)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM t_off EXCEPT SELECT * FROM t_on)
+----
+0
+
+query III
+SELECT count(*), sum(k), sum(length(v)) FROM t_on
+----
+181000 8899000 8500000
+
+## UPDATE ... FROM: ids divisible by 3 among the matched ids.
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+UPDATE t_on SET v = concat(t_on.v, '!') FROM src WHERE t_on.id = src.id AND src.id % 3 = 0
+----
+27000
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+UPDATE t_off SET v = concat(t_off.v, '!') FROM src WHERE t_off.id = src.id AND src.id % 3 = 0
+----
+27000
+
+query I
+SELECT count(*) FROM (SELECT * FROM t_on EXCEPT SELECT * FROM t_off)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM t_off EXCEPT SELECT * FROM t_on)
+----
+0
+
+## A duplicate match still fails with 1135 when the rows spill.
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement error 1135
+MERGE INTO t_on AS t USING (SELECT id, pad FROM src UNION ALL SELECT 4, 'dup') AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.v = s.pad
+
+query I
+SELECT count(*) FROM (SELECT * FROM t_on EXCEPT SELECT * FROM t_off)
+----
+0
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+UNSET force_sort_data_spill
+
+statement ok
+UNSET sort_spilling_batch_bytes
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE test_in_place_update_spill
