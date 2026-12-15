@@ -1,0 +1,88 @@
+# A DELETE that goes through a table scan (internal columns or a subquery in the filter) on a
+# change tracking table. The scan does not fill in the stream columns: the blocks the DELETE
+# rewrites are read again, and the stream columns of the rows it keeps are computed then.
+
+statement ok
+CREATE OR REPLACE DATABASE change_tracking_delete_scan
+
+statement ok
+USE change_tracking_delete_scan
+
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE t(a INT, b STRING) change_tracking = true
+
+# One block per INSERT.
+statement ok
+INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')
+
+statement ok
+INSERT INTO t VALUES (5, 'e'), (6, 'f')
+
+statement ok
+INSERT INTO t VALUES (7, 'g'), (8, 'h')
+
+statement ok
+CREATE TABLE ids AS SELECT a, change$row_id AS rid FROM t
+
+statement ok
+SET VARIABLE start = (SELECT snapshot_id FROM fuse_snapshot('change_tracking_delete_scan', 't') ORDER BY timestamp DESC LIMIT 1)
+
+# Some rows of a block.
+statement ok
+DELETE FROM t WHERE _block_name != '' AND a IN (1, 3)
+
+# Every row of a block.
+statement ok
+DELETE FROM t WHERE _block_name != '' AND a IN (5, 6)
+
+# A subquery: the target scan is joined.
+statement ok
+DELETE FROM t WHERE a IN (SELECT a FROM ids WHERE a = 7)
+
+# Only DELETE records: the rows left in the rewritten blocks are not changes.
+query ITTB
+SELECT a, b, change$action, change$is_update FROM t CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $start) ORDER BY a
+----
+1 a DELETE 0
+3 c DELETE 0
+5 e DELETE 0
+6 f DELETE 0
+7 g DELETE 0
+
+# The rows left keep their change$row_id: their origin is the row they were inserted as.
+query IBI
+SELECT t.a, t.change$row_id = ids.rid, t._origin_block_row_num FROM t JOIN ids ON t.a = ids.a ORDER BY t.a
+----
+2 1 1
+4 1 3
+8 1 1
+
+# A filter on a stream column sees the stored value, as in a SELECT. The rows 2, 4 and 8 got
+# their origin when their blocks were rewritten; the rows of a new block have none yet.
+statement ok
+INSERT INTO t VALUES (9, 'i'), (10, 'j')
+
+query I
+SELECT a FROM t WHERE _origin_block_id IS NULL ORDER BY a
+----
+9
+10
+
+statement ok
+DELETE FROM t WHERE _block_name != '' AND _origin_block_id IS NULL
+
+# change$row_id is computed from the stored stream columns.
+statement ok
+DELETE FROM t WHERE change$row_id = (SELECT rid FROM ids WHERE a = 2)
+
+query I
+SELECT a FROM t ORDER BY a
+----
+4
+8
+
+statement ok
+DROP DATABASE change_tracking_delete_scan

@@ -211,8 +211,10 @@ impl Binder {
                 }
             }
 
+            // A DELETE computes the stream columns of the rows it keeps, see `finalize_input`.
             if table.change_tracking_enabled()
                 && bind_result.mutation_strategy != MutationStrategy::NotMatchedOnly
+                && bind_result.mutation_type != MutationType::Delete
             {
                 for stream_column in table.stream_columns() {
                     let column_index = Self::find_column_index(
