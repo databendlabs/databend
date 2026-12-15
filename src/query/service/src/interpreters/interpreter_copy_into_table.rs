@@ -71,6 +71,7 @@ use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::SelectInterpreter;
 use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::common::requires_local_write;
 use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::physical_plans::CopyIntoTable;
 use crate::physical_plans::CopyIntoTableSource;
@@ -246,13 +247,14 @@ impl CopyIntoTableInterpreter {
     )> {
         let mut new_schema = None;
         let mut update_stream_meta_reqs = vec![];
+        let enable_distributed = plan.enable_distributed && !requires_local_write(&table_info);
         // Partition planning of the source reads it to keep each file in one part for
         // SORTED_BY_CLUSTER_KEY.
         self.ctx
             .copy_state()
             .set_file_sort_keys(plan.stage_table_info.file_sort_keys.clone());
         let (source, project_columns) = if let Some(ref query) = plan.query {
-            let query = if plan.enable_distributed {
+            let query = if enable_distributed {
                 query.remove_exchange_for_select()
             } else {
                 *query.clone()
@@ -328,7 +330,7 @@ impl CopyIntoTableInterpreter {
             meta: PhysicalPlanMeta::new("CopyIntoTable"),
         });
 
-        if plan.enable_distributed {
+        if enable_distributed {
             root = PhysicalPlan::new(Exchange {
                 input: root,
                 kind: FragmentKind::Merge,

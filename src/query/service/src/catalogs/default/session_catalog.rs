@@ -914,6 +914,20 @@ impl Catalog for SessionCatalog {
         &self,
         req: GetAutoIncrementNextValueReq,
     ) -> Result<GetAutoIncrementNextValueReply> {
+        if is_temp_table_id(req.key.table_id) {
+            let (start, end) = self.temp_tbl_mgr.lock().next_auto_increment(
+                req.key.table_id,
+                req.key.column_id,
+                req.expr.start,
+                req.expr.step,
+                req.count,
+            )?;
+            return Ok(GetAutoIncrementNextValueReply {
+                start,
+                step: req.expr.step,
+                end,
+            });
+        }
         self.inner.get_autoincrement_next_value(req).await
     }
 

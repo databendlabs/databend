@@ -14,10 +14,12 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::table::is_temp_table_by_table_info;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataSchemaRef;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::parse_computed_expr;
 
 use crate::sessions::TableContext;
@@ -33,6 +35,17 @@ pub(crate) fn check_expected_table_id(actual_id: u64, expected_id: Option<u64>) 
         }
     }
     Ok(())
+}
+
+/// AUTOINCREMENT counters of a temporary table exist only on the node that owns the session.
+pub(crate) fn requires_local_write(table_info: &TableInfo) -> bool {
+    is_temp_table_by_table_info(table_info)
+        && table_info
+            .meta
+            .schema
+            .fields()
+            .iter()
+            .any(|field| field.auto_increment_expr().is_some())
 }
 
 pub fn check_referenced_computed_columns(
