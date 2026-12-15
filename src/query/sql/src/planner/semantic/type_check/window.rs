@@ -33,7 +33,6 @@ use databend_common_functions::RANK_WINDOW_FUNCTIONS;
 use smallvec::SmallVec;
 use unicase::Ascii;
 
-use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprArgs;
@@ -44,7 +43,6 @@ use super::CoreOrderByExprs;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::binder::ExprContext;
-use crate::planner::semantic::normalize_identifier;
 use crate::plans::CastExpr;
 use crate::plans::LagLeadFunction;
 use crate::plans::NthValueFunction;
@@ -63,8 +61,12 @@ pub(super) struct CoreWindowDesc<'a> {
 }
 
 pub(super) enum CoreWindow<'a> {
+    /// A named window, which resolving names replaces with its definition.
     WindowReference(&'a Identifier),
     WindowSpec(CoreWindowSpec<'a>),
+    /// A named window whose definition is not found or does not lower, with
+    /// the error, reported where the window function is bound.
+    Unresolved(ErrorCode),
 }
 
 pub(super) struct CoreWindowSpec<'a> {
@@ -179,11 +181,11 @@ impl<'a> CoreExprArena<'a> {
         })
     }
 
-    /// Lower `spec`, the definition of the named window `name` of the query
-    /// block, whose expressions are moved into the pool of the arena. A
-    /// definition never names another window: the binder resolves it, see
+    /// Lower `spec`, the definition of a named window where it is referred
+    /// to, with its expressions moved into the pool of the arena. A definition
+    /// never names another window: the binder resolves it, see
     /// `Binder::analyze_window_definition`.
-    pub(crate) fn lower_named_window(&mut self, name: String, spec: WindowSpec) -> Result<()> {
+    pub(super) fn lower_named_window(&mut self, spec: WindowSpec) -> Result<CoreWindowSpec<'a>> {
         let WindowSpec {
             existing_window_name,
             partition_by,
@@ -192,7 +194,7 @@ impl<'a> CoreExprArena<'a> {
         } = spec;
         debug_assert!(
             existing_window_name.is_none(),
-            "named window {name} still names another window"
+            "a named window still names another window"
         );
         let pool = self.ast_pool;
         let partition_by = partition_by
@@ -224,13 +226,12 @@ impl<'a> CoreExprArena<'a> {
                 })
             })
             .transpose()?;
-        self.named_windows.insert(name, CoreWindowSpec {
+        Ok(CoreWindowSpec {
             existing_window_name: None,
             partition_by,
             order_by,
             window_frame,
-        });
-        Ok(())
+        })
     }
 
     fn lower_owned_window_frame_bound(
@@ -247,11 +248,6 @@ impl<'a> CoreExprArena<'a> {
             WindowFrameBound::Preceding(expr) => CoreWindowFrameBound::Preceding(lower(expr)?),
             WindowFrameBound::Following(expr) => CoreWindowFrameBound::Following(lower(expr)?),
         })
-    }
-
-    /// The named window `name` of the query block, see `lower_named_window`.
-    pub(super) fn named_window(&self, name: &str) -> Option<&CoreWindowSpec<'a>> {
-        self.named_windows.get(name)
     }
 
     pub(super) fn lower_window_spec(&mut self, spec: &'a WindowSpec) -> Result<CoreWindowSpec<'a>> {
@@ -438,7 +434,7 @@ where A: TypeCheckAdapter
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         if matches!(
             self.bind_context.expr_context,
-            ExprContext::InSetReturningFunction { .. }
+            ExprContext::InSetReturningFunction
         ) {
             return Err(ErrorCode::SemanticError(
                 "window functions cannot be used as set-returning function arguments".to_string(),
@@ -465,47 +461,12 @@ where A: TypeCheckAdapter
         let spec = match window {
             CoreWindow::WindowSpec(spec) => spec,
             CoreWindow::WindowReference(window_name) => {
-                let normalized_window_name =
-                    normalize_identifier(window_name, self.name_resolution_ctx).name;
-                // The named windows of a SELECT are lowered with its clauses,
-                // into the arena of the call.
-                let defined = self
-                    .bind_context
-                    .window_definitions
-                    .contains_key(&normalized_window_name);
-                if let Some(named_spec) = arena
-                    .named_window(&normalized_window_name)
-                    .filter(|_| defined)
-                {
-                    return self.resolve_window_spec(arena, span, display_name, named_spec, func);
-                }
-                let spec = self
-                    .bind_context
-                    .window_definitions
-                    .get(&normalized_window_name)
-                    .ok_or_else(|| {
-                        ErrorCode::SyntaxException(format!(
-                            "Window definition {} not found",
-                            window_name.name
-                        ))
-                    })?
-                    .value()
-                    .clone();
-                // An arena lowered without the named windows of the query has
-                // its definition lowered into an arena of its own.
-                let ast_pool = AstPool::new();
-                let mut named_arena = self.core_expr_arena(&ast_pool);
-                let named_spec = named_arena.lower_window_spec(&spec)?;
-                return self.with_own_grouping_key_memo(|type_checker| {
-                    type_checker.resolve_window_spec(
-                        &named_arena,
-                        span,
-                        display_name,
-                        &named_spec,
-                        func,
-                    )
-                });
+                return Err(ErrorCode::Internal(format!(
+                    "named window {window_name} is not resolved before binding"
+                ))
+                .set_span(span));
             }
+            CoreWindow::Unresolved(err) => return Err(err.clone()),
         };
         self.resolve_window_spec(arena, span, display_name, spec, func)
     }

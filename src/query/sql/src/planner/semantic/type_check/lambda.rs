@@ -52,7 +52,7 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::ColumnBindingBuilder;
 use crate::Visibility;
-use crate::binder::AliasLookup;
+use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
@@ -816,18 +816,16 @@ where A: super::TypeCheckAdapter
 /// to must not have the policy applied again, which would bind the policy
 /// without end.
 struct LambdaBodyState<'a> {
-    aliases: AliasLookup<'a>,
     select_items: Option<SelectItems<'a>>,
     in_aggregate_function: bool,
     in_window_function: bool,
-    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(String, CoreExprId)])>,
-    resolving_masking_where_aliases: Vec<String>,
+    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(SelectItemId, CoreExprId)])>,
+    resolving_masking_where_aliases: Vec<SelectItemId>,
 }
 
 impl<'a> LambdaBodyState<'a> {
     fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
         Self {
-            aliases: std::mem::replace(&mut checker.aliases, AliasLookup::all(&[])),
             select_items: checker.select_items.take(),
             in_aggregate_function: std::mem::take(&mut checker.in_aggregate_function),
             in_window_function: std::mem::take(&mut checker.in_window_function),
@@ -839,7 +837,6 @@ impl<'a> LambdaBodyState<'a> {
     }
 
     fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
-        checker.aliases = self.aliases;
         checker.select_items = self.select_items;
         checker.in_aggregate_function = self.in_aggregate_function;
         checker.in_window_function = self.in_window_function;

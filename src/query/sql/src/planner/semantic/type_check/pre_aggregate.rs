@@ -30,7 +30,7 @@ use crate::NameResolutionContext;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
 use crate::binder::ItemForm;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::SelectItemSource;
 use crate::binder::SelectItems;
 use crate::binder::SetReturningAnalyzer;
@@ -204,12 +204,10 @@ where A: TypeCheckAdapter
         if !self.is_grouping_key_eligible(arena, root) {
             return Ok(false);
         }
-        for column_ref in arena.grouping_key_column_refs(root) {
-            if let NameResolutionResult::SelectItems { positions, .. } =
-                self.resolve_column_name(column_ref)?
-            {
-                for position in positions {
-                    if self.pre_aggregate_form(position)?.is_none() {
+        for reference in arena.grouping_key_references(root) {
+            if let ResolvedRef::Items(items) = reference? {
+                for item in items {
+                    if self.pre_aggregate_form(item.position())?.is_none() {
                         return Ok(false);
                     }
                 }

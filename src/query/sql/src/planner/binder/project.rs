@@ -353,10 +353,11 @@ impl Binder {
         input_context: &mut BindContext,
         select_list: &'a [SelectTarget],
     ) -> Result<SelectList<'a>> {
-        let clauses = self.lower_select_clauses(ast_pool, input_context, SelectClauses {
+        let mut clauses = self.lower_select_clauses(ast_pool, input_context, SelectClauses {
             select_list,
             ..Default::default()
         })?;
+        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false);
         let mut forms = SelectItemForms::new(&clauses);
         self.bind_select_list(input_context, &clauses, &mut forms)
     }
@@ -380,11 +381,10 @@ impl Binder {
         let mut pre_group = SelectItems::new(clauses, forms);
         let select_item_keys = input_context.aggregate_info.select_item_keys().to_vec();
         let mut output = SelectList::default();
-        // The bound items before the current one by position, and the
-        // positions of those whose aliases later items see, so that an alias
-        // resolves to the pre-aggregate form of its item where needed.
+        // The bound items before the current one by position, whose aliases
+        // later expression items see, so that an alias resolves to the
+        // pre-aggregate form of its item where needed.
         let mut prev_items = Vec::with_capacity(clauses.len());
-        let mut prev_expr_positions = Vec::new();
 
         for position in 0..clauses.len() {
             let item = clauses.item(position);
@@ -418,7 +418,7 @@ impl Binder {
                             self.metadata.clone(),
                             AliasLookup::new(
                                 AliasTable::Bound(&prev_items),
-                                Some(&prev_expr_positions),
+                                Some(clauses.expr_items_before(position)),
                             ),
                             false,
                         )?;
@@ -429,9 +429,6 @@ impl Binder {
             };
 
             prev_items.push((item.alias.clone(), scalar.clone()));
-            if matches!(item.source, SelectItemSource::Expr { .. }) {
-                prev_expr_positions.push(position);
-            }
             output.items.push(SelectItem {
                 select_target: clauses.target(position),
                 scalar,

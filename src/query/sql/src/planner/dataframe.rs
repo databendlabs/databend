@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::clone::Share;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
@@ -198,12 +199,14 @@ impl Dataframe {
         }];
 
         let ast_pool = self.binder.ast_pool.share();
-        let clauses =
+        let mut clauses =
             self.binder
                 .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
                     select_list: &select_list,
                     ..Default::default()
                 })?;
+        self.binder
+            .resolve_select_names(&self.bind_context, &mut clauses, &HashSet::new(), true);
         let (select_list, _) = self.binder.bind_grouped_select_list(
             &mut self.bind_context,
             &clauses,
@@ -236,7 +239,7 @@ impl Dataframe {
             .collect();
 
         let ast_pool = self.binder.ast_pool.share();
-        let clauses =
+        let mut clauses =
             self.binder
                 .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
                     select_list: &select_list,
@@ -248,6 +251,8 @@ impl Dataframe {
             .binder
             .analyze_select_aggregates(&self.bind_context, &clauses)?
             .udaf_names;
+        self.binder
+            .resolve_select_names(&self.bind_context, &mut clauses, &udafs, true);
         let (mut select_list, mut grouped) =
             self.binder
                 .bind_grouped_select_list(&mut self.bind_context, &clauses, &udafs)?;
@@ -372,13 +377,15 @@ impl Dataframe {
             });
         }
         let ast_pool = self.binder.ast_pool.share();
-        let clauses =
+        let mut clauses =
             self.binder
                 .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
                     select_list: &select_list,
                     order_by: &order,
                     ..Default::default()
                 })?;
+        self.binder
+            .resolve_select_names(&self.bind_context, &mut clauses, &HashSet::new(), false);
         let mut forms = SelectItemForms::new(&clauses);
         let select_list =
             self.binder

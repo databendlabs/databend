@@ -43,7 +43,7 @@ use super::TypeChecker;
 use crate::BaseTableColumn;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::VirtualColumnName;
 use crate::binder::wrap_cast;
 use crate::plans::BoundColumnRef;
@@ -895,16 +895,15 @@ where A: super::TypeCheckAdapter
         }
 
         let inner_column_ident = Identifier::from_name(span, names.join(":"));
-        match self.bind_context.resolve_name(
+        match self.bind_context.find_column(
             column.database_name.as_deref(),
             column.table_name.as_deref(),
             &inner_column_ident,
-            self.aliases,
             self.name_resolution_ctx,
         ) {
             Ok(result) => {
                 let (scalar, data_type) = match result {
-                    NameResolutionResult::Column(column) => {
+                    ResolvedRef::Column(column) => {
                         let data_type = *column.data_type.clone();
                         (BoundColumnRef { span, column }.into(), data_type)
                     }

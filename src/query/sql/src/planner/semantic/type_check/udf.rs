@@ -90,7 +90,6 @@ use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::Visibility;
-use crate::binder::ExprContext;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::wrap_cast;
@@ -798,13 +797,6 @@ where A: super::TypeCheckAdapter
             return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
         }
 
-        let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
-        let original_context = self.bind_context.expr_context;
-        let disallow_alias_resolution =
-            is_udaf && self.bind_context.expr_context.prefer_resolve_alias();
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = ExprContext::InAggregateFunction;
-        }
         let suspended = udf.definition.is_aggregate() && self.suspend_grouping_key_scope();
         let arguments = args
             .iter()
@@ -818,9 +810,6 @@ where A: super::TypeCheckAdapter
             })
             .collect::<Result<Vec<_>>>();
         self.resume_grouping_key_scope(suspended);
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = original_context;
-        }
         let arguments = arguments?;
         let udf = {
             let mut udf_resolver = UdfCallResolver {
@@ -964,6 +953,7 @@ where A: super::TypeCheckAdapter
         if !self.lambda_params.is_empty() {
             arena.reject_lambda_body_nodes(0)?;
         }
+        self.resolve_names_here(&mut arena, root);
         let deref!((scalar, data_type)) = self.resolve_checked_core(&arena, root)?;
         let scalar = UDFLambdaCall {
             span,
@@ -974,7 +964,10 @@ where A: super::TypeCheckAdapter
         Ok(Box::new((scalar, data_type)))
     }
 
-    fn resolve_udf_from_cache(&mut self, udf_name: &str) -> Result<Option<UserDefinedFunction>> {
+    pub(super) fn resolve_udf_from_cache(
+        &mut self,
+        udf_name: &str,
+    ) -> Result<Option<UserDefinedFunction>> {
         // A shared binding cache must not grant a capability the adapter lacks.
         let adapter = self.adapter.udf_adapter()?;
         if let Some(udf) = self.bind_context.udf_cache.read().get(udf_name).cloned() {
@@ -1057,6 +1050,7 @@ where A: super::TypeCheckAdapter
             arena.reject_lambda_body_nodes(0)?;
             type_checker.lambda_params.push(Vec::new());
         }
+        type_checker.resolve_names_here(&mut arena, root);
         let deref!((scalar, data_type)) = type_checker.resolve_checked_core(&arena, root)?;
 
         // The definition body is resolved with its own `BindContext`, so any runtime

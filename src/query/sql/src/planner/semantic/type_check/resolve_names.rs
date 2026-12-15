@@ -1,0 +1,461 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Resolving names, before an expression is bound.
+//!
+//! A name is resolved where it is written: in the input columns, in the
+//! order its clause gives columns and aliases, see `NameOrder`, with the
+//! SELECT items it sees by alias, and inside the lambdas around it. What a
+//! column reference refers to, or the error resolving it, is recorded on its
+//! node and reported where the node is bound. The binder of a SELECT
+//! resolves its clauses, see [`CoreExprArena::resolve_names`]; the type
+//! checker resolves an expression bound on its own, and one it builds while
+//! binding a node, where the node is written, see [`NameEnv`].
+//!
+//! The arguments of aggregate, set-returning and async functions and of
+//! `grouping()` see the aliases that the type checker bound them with before
+//! names were resolved first. A node is in one scope: an expression of a
+//! query block is in one clause, except for a named window, whose definition
+//! is lowered where it is referred to and resolved there.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use smallvec::SmallVec;
+
+use super::CoreExpr;
+use super::CoreExprArena;
+use super::CoreExprId;
+use super::window::CoreWindow;
+use crate::BindContext;
+use crate::NameResolutionContext;
+use crate::binder::AliasLookup;
+use crate::binder::ExprContext;
+use crate::binder::NameOrder;
+use crate::binder::ResolvedRef;
+use crate::binder::VisibleAliases;
+use crate::planner::semantic::normalize_identifier;
+
+impl CoreExprArena<'_> {
+    /// What the column reference at `id` refers to, or the error resolving
+    /// it, or `None` if the node is no column reference. A name is resolved
+    /// before its expression is bound, see the module documentation.
+    pub(crate) fn resolved_ref(&self, id: CoreExprId) -> Option<Result<&ResolvedRef>> {
+        let CoreExpr::ColumnRef {
+            column, resolved, ..
+        } = self.get(id)
+        else {
+            return None;
+        };
+        Some(match resolved.as_deref() {
+            Some(Ok(reference)) => Ok(reference),
+            Some(Err(err)) => Err(err.clone()),
+            None => Err(ErrorCode::Internal(format!(
+                "the name {column} is not resolved before it is bound"
+            ))),
+        })
+    }
+}
+
+/// Whether the column reference at `id` is a parameter of a lambda around it.
+pub(super) fn is_lambda_param(arena: &CoreExprArena<'_>, id: CoreExprId) -> bool {
+    matches!(
+        arena.resolved_ref(id),
+        Some(Ok(ResolvedRef::LambdaParam(_)))
+    )
+}
+
+/// Where the names of a clause of a query block are resolved before it is
+/// bound.
+pub(crate) struct ClauseScope<'s> {
+    pub(crate) input: &'s BindContext,
+    pub(crate) name_resolution_ctx: &'s NameResolutionContext,
+    /// Whether a name of the clause is a column or an alias first, see
+    /// `ExprContext::name_order`.
+    pub(crate) order: NameOrder,
+    /// The SELECT items that the clause sees by alias.
+    pub(crate) aliases: AliasLookup<'s>,
+    /// The SELECT items that the arguments of `grouping()` see by alias, see
+    /// `TypeChecker::with_grouping_argument_values`.
+    pub(crate) grouping_aliases: AliasLookup<'s>,
+    /// The normalized names of the UDAF scripts that the query block calls,
+    /// whose arguments are aggregate arguments.
+    pub(crate) udaf_scripts: &'s HashSet<String>,
+    /// The parameters of the lambdas around the clause, the innermost last,
+    /// for an expression bound in a lambda body.
+    pub(crate) lambda_params: Vec<Vec<String>>,
+}
+
+struct Resolver<'s> {
+    scope: &'s ClauseScope<'s>,
+    order: NameOrder,
+    aliases: AliasLookup<'s>,
+    lambda_params: Vec<Vec<String>>,
+}
+
+/// Where a node that binds an expression built while binding it was
+/// written, so that the names of the expression resolve there: a column
+/// reference, which may stand for the expression of a virtual computed column
+/// or a masking policy, a UDF call, which may expand to the body of a SQL UDF
+/// that aggregates, and a search function, which names columns in a string.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NameEnv {
+    pub(crate) order: NameOrder,
+    pub(crate) aliases: VisibleAliases,
+    pub(crate) lambda_params: Vec<Vec<String>>,
+}
+
+/// How the children of a node are resolved.
+#[derive(Clone, Copy)]
+enum Children {
+    /// As the node.
+    Same,
+    /// As the arguments of `grouping()`.
+    Grouping,
+    /// As the arguments of an aggregate function.
+    Aggregate,
+    /// As the arguments of a set-returning or async function.
+    Function,
+}
+
+impl<'a> CoreExprArena<'a> {
+    /// Resolve the names under `root`, an expression of a clause of a query
+    /// block, in `scope`, see the module documentation.
+    pub(crate) fn resolve_names(&mut self, root: CoreExprId, scope: &ClauseScope<'_>) {
+        let mut resolver = Resolver {
+            scope,
+            order: scope.order,
+            aliases: scope.aliases,
+            lambda_params: scope.lambda_params.clone(),
+        };
+        self.resolve_node(&mut resolver, root);
+    }
+
+    #[recursive::recursive]
+    fn resolve_node(&mut self, resolver: &mut Resolver<'_>, id: CoreExprId) {
+        let mut children: SmallVec<[(Children, CoreExprId); 8]> = SmallVec::new();
+        let mut add = |how: Children, ids: &mut dyn Iterator<Item = CoreExprId>| {
+            children.extend(ids.map(|id| (how, id)));
+        };
+        match self.get(id) {
+            CoreExpr::ColumnRef {
+                column, resolved, ..
+            } => {
+                let column = *column;
+                let result = resolver.resolve_reference(column);
+                // A node may be a child of several nodes of one expression; it
+                // is in one scope, so it resolves once.
+                if let Some(first) = resolved {
+                    debug_assert!(
+                        match (first.as_ref(), &result) {
+                            (Ok(first), Ok(result)) => first == result,
+                            (first, result) => first.is_err() == result.is_err(),
+                        },
+                        "the name {column} resolves to different references in one expression"
+                    );
+                    return;
+                }
+                self.record_name_env(resolver, id);
+                if let CoreExpr::ColumnRef { resolved, .. } = self.get_mut(id) {
+                    *resolved = Some(Box::new(result));
+                }
+                return;
+            }
+            CoreExpr::Literal { .. } | CoreExpr::StageLocation { .. } => return,
+            CoreExpr::Array { exprs, .. } | CoreExpr::Tuple { exprs, .. } => {
+                add(Children::Same, &mut exprs.iter().copied())
+            }
+            CoreExpr::Map { kvs, .. } => add(Children::Same, &mut kvs.iter().map(|(_, v)| *v)),
+            CoreExpr::MapAccess { expr, .. } | CoreExpr::Cast { expr, .. } => {
+                add(Children::Same, &mut std::iter::once(*expr))
+            }
+            CoreExpr::Call {
+                func_name, args, ..
+            } => {
+                let how = if func_name.eq_ignore_ascii_case("grouping") {
+                    Children::Grouping
+                } else {
+                    Children::Same
+                };
+                add(how, &mut args.iter().copied())
+            }
+            CoreExpr::UdfCall { name, args, .. } => {
+                let (name, args) = (*name, args.clone());
+                self.record_name_env(resolver, id);
+                let name = normalize_identifier(name, resolver.scope.name_resolution_ctx).name;
+                let how = if resolver.scope.udaf_scripts.contains(&name) {
+                    Children::Aggregate
+                } else {
+                    Children::Same
+                };
+                add(how, &mut args.iter().map(|(_, arg)| *arg))
+            }
+            CoreExpr::LambdaFunction {
+                args,
+                lambda_params,
+                lambda_expr,
+                ..
+            } => {
+                let (args, params, body) = (args.clone(), lambda_params.clone(), *lambda_expr);
+                for arg in args {
+                    self.resolve_node(resolver, arg);
+                }
+                // See `LambdaBodyState`: the body sees no SELECT alias.
+                resolver.lambda_params.push(params);
+                let aliases = std::mem::replace(&mut resolver.aliases, AliasLookup::all(&[]));
+                self.resolve_node(resolver, body);
+                resolver.aliases = aliases;
+                resolver.lambda_params.pop();
+                return;
+            }
+            CoreExpr::SearchFunction { function, .. } => {
+                let args = function.args().collect::<SmallVec<[_; 4]>>();
+                self.record_name_env(resolver, id);
+                add(Children::Same, &mut args.into_iter())
+            }
+            CoreExpr::SpecialFunction { function, .. } => {
+                add(Children::Same, &mut function.args().into_iter())
+            }
+            CoreExpr::AsyncFunction { function, .. } => {
+                add(Children::Function, &mut function.args().into_iter())
+            }
+            CoreExpr::SetReturningFunction { args, .. } => {
+                add(Children::Function, &mut args.iter().copied())
+            }
+            CoreExpr::ScalarFunction { params, args, .. } => add(
+                Children::Same,
+                &mut params.iter().map(|(_, p)| *p).chain(args.iter().copied()),
+            ),
+            CoreExpr::InList { expr, list, .. } => add(
+                Children::Same,
+                &mut std::iter::once(*expr).chain(list.iter().copied()),
+            ),
+            CoreExpr::Subquery { child_expr, .. } => {
+                add(Children::Same, &mut child_expr.iter().copied())
+            }
+            CoreExpr::AggregateFunction {
+                params,
+                args,
+                order_by,
+                ..
+            }
+            | CoreExpr::AggregateWindowFunction {
+                params,
+                args,
+                order_by,
+                ..
+            } => {
+                // See `TypeChecker::resolve_aggregate_call`.
+                add(Children::Same, &mut params.iter().map(|(_, p)| *p));
+                add(
+                    Children::Aggregate,
+                    &mut args
+                        .iter()
+                        .copied()
+                        .chain(order_by.iter().map(|order| order.expr)),
+                );
+            }
+            CoreExpr::GeneralWindowFunction { args, order_by, .. } => add(
+                Children::Same,
+                &mut args
+                    .iter()
+                    .copied()
+                    .chain(order_by.iter().map(|order| order.expr)),
+            ),
+            CoreExpr::CountAllWindowFunction { .. } => {}
+        }
+        for (how, child) in children {
+            match how {
+                Children::Same => self.resolve_node(resolver, child),
+                Children::Grouping => {
+                    // The arguments of `grouping()` resolve as GROUP BY.
+                    let aliases = resolver.scope.grouping_aliases;
+                    resolver.with(ExprContext::GroupClaue.name_order(), aliases, |resolver| {
+                        self.resolve_node(resolver, child)
+                    })
+                }
+                Children::Aggregate => {
+                    resolver.in_aggregate_arguments(|resolver| self.resolve_node(resolver, child))
+                }
+                Children::Function => {
+                    let order = resolver.order.in_function_arguments();
+                    let aliases = resolver.aliases;
+                    resolver.with(order, aliases, |resolver| {
+                        self.resolve_node(resolver, child)
+                    })
+                }
+            }
+        }
+        self.resolve_window(resolver, id);
+    }
+
+    /// Record where the node at `id` is written, see `NameEnv`.
+    fn record_name_env(&mut self, resolver: &Resolver<'_>, id: CoreExprId) {
+        let env = resolver.name_env();
+        let index = match self.name_envs.last() {
+            Some(last) if **last == env => self.name_envs.len() - 1,
+            _ => {
+                self.name_envs.push(Arc::new(env));
+                self.name_envs.len() - 1
+            }
+        };
+        self.node_envs.insert(id, index);
+    }
+
+    /// Where the node at `id` is written, if it may bind an expression built
+    /// while binding it, see `NameEnv`.
+    pub(super) fn name_env(&self, id: CoreExprId) -> Option<&Arc<NameEnv>> {
+        self.node_envs.get(&id).map(|index| &self.name_envs[*index])
+    }
+
+    /// Resolve the window of the node at `id` if it is a window function. A
+    /// reference to a named window becomes the definition of the window,
+    /// lowered here, so that its names are resolved where it is referred to,
+    /// or the error finding or lowering it, reported where it is bound.
+    fn resolve_window(&mut self, resolver: &mut Resolver<'_>, id: CoreExprId) {
+        let window = match self.get(id) {
+            CoreExpr::AggregateWindowFunction { window, .. }
+            | CoreExpr::GeneralWindowFunction { window, .. } => &window.window,
+            CoreExpr::CountAllWindowFunction { window, .. } => window,
+            _ => return,
+        };
+        if let CoreWindow::WindowReference(written) = window {
+            let written = *written;
+            let name = normalize_identifier(written, resolver.scope.name_resolution_ctx).name;
+            let spec = match resolver.scope.input.window_definitions.get(&name) {
+                Some(spec) => self.lower_named_window(spec.value().clone()),
+                None => Err(ErrorCode::SyntaxException(format!(
+                    "Window definition {} not found",
+                    written.name
+                ))),
+            };
+            let resolved = match spec {
+                Ok(spec) => CoreWindow::WindowSpec(spec),
+                Err(err) => CoreWindow::Unresolved(err),
+            };
+            match self.get_mut(id) {
+                CoreExpr::AggregateWindowFunction { window, .. }
+                | CoreExpr::GeneralWindowFunction { window, .. } => window.window = resolved,
+                CoreExpr::CountAllWindowFunction { window, .. } => *window = resolved,
+                _ => unreachable!("the node is a window function"),
+            }
+        }
+        let exprs = match self.get(id) {
+            CoreExpr::AggregateWindowFunction { window, .. }
+            | CoreExpr::GeneralWindowFunction { window, .. } => window_exprs(&window.window),
+            CoreExpr::CountAllWindowFunction { window, .. } => window_exprs(window),
+            _ => return,
+        };
+        for expr in exprs {
+            self.resolve_node(resolver, expr);
+        }
+    }
+}
+
+/// The expressions of a window specification written in place.
+fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
+    match window {
+        CoreWindow::WindowSpec(spec) => spec
+            .partition_by
+            .iter()
+            .copied()
+            .chain(spec.order_by.iter().map(|order| order.expr))
+            .chain(spec.window_frame.iter().flat_map(|frame| frame.exprs()))
+            .collect(),
+        CoreWindow::WindowReference(_) | CoreWindow::Unresolved(_) => SmallVec::new(),
+    }
+}
+
+impl<'s> Resolver<'s> {
+    /// What `column` refers to where the resolver is. An unqualified name
+    /// is a lambda parameter before it is anything else.
+    fn resolve_reference(&self, column: &ColumnRef) -> Result<ResolvedRef> {
+        let names = self.scope.name_resolution_ctx;
+        let input = self.scope.input;
+        let ColumnRef {
+            database,
+            table,
+            column: ident,
+        } = column;
+        let database = database
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, names).name);
+        let table = table
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, names).name);
+        match ident {
+            ColumnID::Name(ident) => {
+                let column = normalize_identifier(ident, names);
+                if database.is_none()
+                    && table.is_none()
+                    && self
+                        .lambda_params
+                        .iter()
+                        .flatten()
+                        .any(|p| *p == column.name)
+                {
+                    return Ok(ResolvedRef::LambdaParam(column.name));
+                }
+                input.resolve_name_in(
+                    self.order,
+                    database.as_deref(),
+                    table.as_deref(),
+                    &column,
+                    self.aliases,
+                    names,
+                )
+            }
+            ColumnID::Position(pos) => input.search_column_position(
+                pos.span,
+                database.as_deref(),
+                table.as_deref(),
+                pos.pos,
+            ),
+        }
+    }
+
+    fn name_env(&self) -> NameEnv {
+        NameEnv {
+            order: self.order,
+            aliases: self.aliases.visible(),
+            lambda_params: self.lambda_params.clone(),
+        }
+    }
+
+    fn with<T>(
+        &mut self,
+        order: NameOrder,
+        aliases: AliasLookup<'s>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let order = std::mem::replace(&mut self.order, order);
+        let aliases = std::mem::replace(&mut self.aliases, aliases);
+        let result = f(self);
+        self.aliases = aliases;
+        self.order = order;
+        result
+    }
+
+    /// Resolve the arguments of an aggregate function, see
+    /// `NameOrder::in_aggregate_arguments`.
+    fn in_aggregate_arguments<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let order = self.order.in_aggregate_arguments();
+        let aliases = self.aliases;
+        self.with(order, aliases, f)
+    }
+}

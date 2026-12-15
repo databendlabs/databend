@@ -39,7 +39,6 @@ use super::CoreFunctionParams;
 use super::CoreOrderByExprs;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
-use crate::binder::ExprContext;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
 use crate::plans::CastExpr;
@@ -319,21 +318,10 @@ where A: TypeCheckAdapter
             }
         }
 
-        // Only force aggregate arguments to skip alias resolution in contexts
-        // that would otherwise prefer aliases over input columns, such as
-        // HAVING or ORDER BY. In the SELECT list we still want the existing
-        // column-first fallback so `sum(c1)` can bind a same-select alias when
-        // there is no real `c1` column.
+        // Which aliases the arguments see is decided where their names are
+        // resolved, see `NameOrder::in_aggregate_arguments`.
         self.in_aggregate_function = true;
-        let original_context = self.bind_context.expr_context;
-        let disallow_alias_resolution = original_context.prefer_resolve_alias();
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = ExprContext::InAggregateFunction;
-        }
         let arguments_result = self.resolve_expr_args(arena, args);
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = original_context;
-        }
         self.in_aggregate_function = false;
         let (mut arguments, mut arg_types) = arguments_result?;
 
@@ -342,14 +330,7 @@ where A: TypeCheckAdapter
         let sort_descs = order_by
             .iter()
             .map(|order_by| {
-                if disallow_alias_resolution {
-                    self.bind_context.expr_context = ExprContext::InAggregateFunction;
-                }
-                let result = self.resolve_core(arena, order_by.expr);
-                if disallow_alias_resolution {
-                    self.bind_context.expr_context = original_context;
-                }
-                let deref!((scalar_expr, _)) = result?;
+                let deref!((scalar_expr, _)) = self.resolve_core(arena, order_by.expr)?;
 
                 Ok(AggregateFunctionScalarSortDesc {
                     expr: scalar_expr,

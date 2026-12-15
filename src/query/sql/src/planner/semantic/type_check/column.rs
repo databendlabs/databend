@@ -27,10 +27,15 @@ use databend_common_expression::types::DataType;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
 
+use super::CoreExprArena;
+use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
 use crate::ColumnEntry;
-use crate::binder::NameResolutionResult;
+use crate::binder::InternalColumnBinding;
+use crate::binder::ItemValues;
+use crate::binder::ResolvedRef;
+use crate::binder::SelectItemId;
 use crate::binder::missing_masking_policy_hint;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
@@ -39,52 +44,89 @@ use crate::plans::ScalarExpr;
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    /// Resolve the name of a column reference.
-    pub(super) fn resolve_column_name(
-        &self,
+    /// Bind the column reference `column_ref` at `id` of `arena`, to what its
+    /// name is resolved to, see `CoreExprArena::resolved_ref`. The SELECT
+    /// items it refers to have the values of `item_values`.
+    pub(super) fn resolve_column_ref(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        span: Span,
         column_ref: &ColumnRef,
-    ) -> Result<NameResolutionResult> {
-        let ColumnRef {
-            database,
-            table,
-            column: ident,
-        } = column_ref;
-        let database = database
-            .as_ref()
-            .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
-        let table = table
-            .as_ref()
-            .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
-        Ok(match ident {
-            ColumnID::Name(ident) => {
-                let column = normalize_identifier(ident, self.name_resolution_ctx);
-                if database.is_none()
-                    && table.is_none()
-                    && let Some(param) = self.lambda_param(&column.name)
-                {
-                    return Ok(NameResolutionResult::Column(param.clone()));
-                }
-                self.bind_context.resolve_name(
-                    database.as_deref(),
-                    table.as_deref(),
-                    &column,
-                    self.aliases,
-                    self.name_resolution_ctx,
-                )?
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let reference = match arena.resolved_ref(id) {
+            Some(reference) => reference?.clone(),
+            None => {
+                return Err(ErrorCode::Internal(format!(
+                    "{column_ref} is bound as a column reference but is none"
+                )));
             }
-            ColumnID::Position(pos) => self.bind_context.search_column_position(
-                pos.span,
-                database.as_deref(),
-                table.as_deref(),
-                pos.pos,
-            )?,
-        })
+        };
+        let values = self.item_values;
+        self.bind_reference(span, column_ref, reference, values)
     }
 
-    pub(super) fn resolve_column_ref(
+    /// Bind `column_ref`, which refers to the SELECT items `items`: to the
+    /// value of the item, taken by its position from `values`. Several items
+    /// are one if their values are equal, and ambiguous otherwise.
+    fn bind_select_items(
         &mut self,
         span: Span,
         column_ref: &ColumnRef,
+        items: &[SelectItemId],
+        values: ItemValues<'_>,
+    ) -> Result<ScalarExpr> {
+        let (name, name_span) = match &column_ref.column {
+            ColumnID::Name(ident) => (
+                normalize_identifier(ident, self.name_resolution_ctx).name,
+                ident.span,
+            ),
+            ColumnID::Position(_) => (column_ref.to_string(), span),
+        };
+        match values {
+            ItemValues::Bound(values) => {
+                let mut first: Option<(SelectItemId, &ScalarExpr)> = None;
+                for item in items {
+                    let Some((_, value)) = values.get(item.position()) else {
+                        return Err(ErrorCode::Internal(format!(
+                            "SELECT item {} that {name} refers to has no value where it is bound",
+                            item.position() + 1
+                        ))
+                        .set_span(span));
+                    };
+                    match first {
+                        Some((_, first)) if first != value => {
+                            return Err(ErrorCode::SemanticError(format!(
+                                "column {name} reference or alias is ambiguous, please use another alias name",
+                            ))
+                            .set_span(name_span));
+                        }
+                        Some(_) => {}
+                        None => first = Some((*item, value)),
+                    }
+                }
+                let Some((item, value)) = first else {
+                    return Err(ErrorCode::Internal(format!(
+                        "{name} refers to no SELECT item"
+                    )));
+                };
+                self.resolve_grouped_alias(item.position(), value.clone())
+            }
+            ItemValues::PreAggregate => {
+                let positions = items.iter().map(|item| item.position()).collect::<Vec<_>>();
+                self.resolve_pre_aggregate_alias(span, &name, &positions)
+            }
+        }
+    }
+
+    /// Bind `column_ref`, which refers to `reference`, whose SELECT items have
+    /// the values `values`.
+    fn bind_reference(
+        &mut self,
+        span: Span,
+        column_ref: &ColumnRef,
+        reference: ResolvedRef,
+        values: ItemValues<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let database = column_ref
             .database
@@ -94,10 +136,21 @@ where A: TypeCheckAdapter
             .table
             .as_ref()
             .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
-        let result = self.resolve_column_name(column_ref)?;
 
-        let (scalar, data_type) = match result {
-            NameResolutionResult::Column(column) => {
+        let column = match reference {
+            ResolvedRef::LambdaParam(name) => match self.lambda_param(&name) {
+                Some(param) => ResolvedRef::Column(param.clone()),
+                None => {
+                    return Err(ErrorCode::Internal(format!(
+                        "{column_ref} is a parameter of a lambda whose body is not being bound"
+                    )));
+                }
+            },
+            reference => reference,
+        };
+        let (scalar, data_type) = match column {
+            ResolvedRef::LambdaParam(_) => unreachable!("lambda parameters are columns here"),
+            ResolvedRef::Column(column) => {
                 // A path expression constructs virtual bindings internally. An SQL identifier
                 // must not expose those raw bindings after a policy or WHERE created them.
                 let raw_masked_virtual = {
@@ -229,12 +282,20 @@ where A: TypeCheckAdapter
                     (BoundColumnRef { span, column }.into(), data_type)
                 }
             }
-            NameResolutionResult::InternalColumn(column) => {
-                // add internal column binding into `BindContext`
+            ResolvedRef::InternalColumn {
+                table_index,
+                column,
+            } => {
+                // Add the column to the table where it is first bound; later
+                // references to it are the column added.
                 let column = self.bind_context.add_internal_column_binding(
-                    &column,
+                    &InternalColumnBinding {
+                        database_name: None,
+                        table_name: None,
+                        internal_column: column,
+                    },
                     self.metadata.clone(),
-                    None,
+                    Some(table_index),
                     true,
                 )?;
                 if let Some(scope) = &mut self.bind_context.grouping_key_scope {
@@ -244,23 +305,11 @@ where A: TypeCheckAdapter
                 let data_type = *column.data_type.clone();
                 (BoundColumnRef { span, column }.into(), data_type)
             }
-            NameResolutionResult::Alias {
-                alias,
-                scalar,
-                index,
-            } => {
-                if let Some(result) = self.resolve_masking_where_alias(span, &alias) {
+            ResolvedRef::Items(items) => {
+                if let Some(result) = self.resolve_masking_where_item(span, &items) {
                     return result;
                 }
-                let scalar = self.resolve_grouped_alias(index, scalar)?;
-                let data_type = scalar.data_type().into_owned();
-                (scalar, data_type)
-            }
-            NameResolutionResult::SelectItems { alias, positions } => {
-                if let Some(result) = self.resolve_masking_where_alias(span, &alias) {
-                    return result;
-                }
-                let scalar = self.resolve_pre_aggregate_alias(span, &alias, &positions)?;
+                let scalar = self.bind_select_items(span, column_ref, &items, values)?;
                 let data_type = scalar.data_type().into_owned();
                 (scalar, data_type)
             }
@@ -269,31 +318,27 @@ where A: TypeCheckAdapter
         Ok(Box::new((scalar, data_type)))
     }
 
-    /// In a SELECT WHERE that uses unmasked values, an alias stands for its
-    /// expression bound in place, see `Binder::bind_select_where`.
-    fn resolve_masking_where_alias(
+    /// In a SELECT WHERE that uses unmasked values, a reference to SELECT
+    /// items stands for the expression of the first of them, bound in place,
+    /// see `Binder::bind_select_where`.
+    fn resolve_masking_where_item(
         &mut self,
         span: Span,
-        alias: &str,
+        items: &[SelectItemId],
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         if self.in_masking_policy {
             return None;
         }
-        let (arena, aliases) = self.masking_where_aliases?;
-        let root = aliases
+        let (arena, roots) = self.masking_where_aliases?;
+        let (item, root) = items
             .iter()
-            .find(|(name, _)| name == alias)
-            .map(|(_, root)| *root)?;
-        if self
-            .resolving_masking_where_aliases
-            .iter()
-            .any(|name| name == alias)
-        {
+            .find_map(|item| roots.iter().find(|(id, _)| id == item).copied())?;
+        if self.resolving_masking_where_aliases.contains(&item) {
             return Some(Err(
                 ErrorCode::SemanticError("Recursive WHERE alias").set_span(span)
             ));
         }
-        self.resolving_masking_where_aliases.push(alias.to_string());
+        self.resolving_masking_where_aliases.push(item);
         let result = self.resolve_checked_core(arena, root);
         self.resolving_masking_where_aliases.pop();
         Some(result)

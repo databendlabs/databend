@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -36,6 +37,7 @@ use databend_common_users::security_policy_cache::CachedSecurityPolicy;
 use parking_lot::RwLock;
 
 use super::AstPool;
+use super::ClauseScope;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
@@ -43,9 +45,12 @@ use super::persisted::NoUdfAdapter;
 use crate::BaseTableColumn;
 use crate::ColumnEntry;
 use crate::Metadata;
+use crate::binder::AliasLookup;
 use crate::binder::BindContext;
 use crate::binder::ColumnBindingBuilder;
+use crate::binder::ExprContext;
 use crate::binder::ScalarBinder;
+use crate::binder::SelectItemId;
 use crate::binder::Visibility;
 use crate::format_scalar;
 use crate::planner::semantic::NameResolutionContext;
@@ -161,12 +166,21 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
     let mut arena =
         CoreExprArena::for_adapter(&ast_pool, &adapter, &NameResolutionContext::default())?;
     let email_root = arena.lower_ast_expr(&email_expr)?;
-    let email_original = [("email_alias".to_string(), email_root)];
+    arena.resolve_names(email_root, &ClauseScope {
+        input: &context,
+        name_resolution_ctx: &names,
+        order: ExprContext::SelectClause.name_order(),
+        aliases: AliasLookup::all(&[]),
+        grouping_aliases: AliasLookup::all(&[]),
+        udaf_scripts: &HashSet::new(),
+        lambda_params: Vec::new(),
+    });
+    let email_original = [(SelectItemId::new(0), email_root)];
     let resolve = |context: &mut BindContext,
                    sql: &str,
                    is_where: bool,
                    aliases: &[(String, ScalarExpr)],
-                   originals: &[(String, CoreExprId)]|
+                   originals: &[(SelectItemId, CoreExprId)]|
      -> Result<ScalarExpr> {
         let mut binder =
             ScalarBinder::with_adapter(context, adapter.clone(), &names, metadata.clone(), aliases);

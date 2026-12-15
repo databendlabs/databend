@@ -34,6 +34,8 @@ use super::CoreExprId;
 use super::window::CoreWindow;
 use super::window::CoreWindowDesc;
 use crate::NameResolutionContext;
+use crate::binder::ResolvedRef;
+use crate::binder::SelectItemId;
 use crate::planner::semantic::normalize_identifier;
 
 /// Where a node is, relative to the constructs that change what an aggregate
@@ -106,19 +108,21 @@ impl<'a> CoreExprArena<'a> {
         found
     }
 
-    /// The column references that can name a SELECT alias: those outside
-    /// subqueries and lambda bodies. A lambda body resolves no SELECT alias, a
-    /// name in it is a parameter or a column, see `LambdaBodyState`.
-    pub(crate) fn select_alias_candidates(&self, root: CoreExprId) -> Vec<&'a ColumnRef> {
-        let mut column_refs = Vec::new();
-        self.visit_outside_subqueries(root, &mut |expr, region| {
-            if let CoreExpr::ColumnRef { column, .. } = expr
-                && !region.in_lambda_body
+    /// The SELECT items that the column references outside subqueries refer
+    /// to, as their names are resolved, see `resolve_names.rs`.
+    pub(crate) fn item_references(&self, root: CoreExprId) -> Vec<&SmallVec<[SelectItemId; 2]>> {
+        let mut references = Vec::new();
+        self.visit_outside_subqueries(root, &mut |expr, _| {
+            if let CoreExpr::ColumnRef {
+                resolved: Some(resolved),
+                ..
+            } = expr
+                && let Ok(ResolvedRef::Items(items)) = resolved.as_ref()
             {
-                column_refs.push(*column);
+                references.push(items);
             }
         });
-        column_refs
+        references
     }
 
     /// The name of the node if it is a bare name: an unqualified column
@@ -158,10 +162,10 @@ impl<'a> CoreExprArena<'a> {
         names
     }
 
-    fn visit_outside_subqueries(
-        &self,
+    fn visit_outside_subqueries<'s>(
+        &'s self,
         root: CoreExprId,
-        visit: &mut impl FnMut(&CoreExpr<'a>, Region),
+        visit: &mut impl FnMut(&'s CoreExpr<'a>, Region),
     ) {
         let mut pending = vec![(root, Region::default())];
         while let Some((id, region)) = pending.pop() {
@@ -288,7 +292,7 @@ fn window_exprs<'b>(desc: &'b CoreWindowDesc<'_>) -> impl Iterator<Item = CoreEx
 fn window_spec_exprs<'b>(window: &'b CoreWindow<'_>) -> impl Iterator<Item = CoreExprId> + 'b {
     let spec = match window {
         CoreWindow::WindowSpec(spec) => Some(spec),
-        CoreWindow::WindowReference(_) => None,
+        CoreWindow::WindowReference(_) | CoreWindow::Unresolved(_) => None,
     };
     spec.into_iter().flat_map(|spec| {
         spec.partition_by
@@ -375,14 +379,6 @@ mod tests {
         let ast_pool = AstPool::new();
         let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
-        let mut columns = arena
-            .select_alias_candidates(root)
-            .iter()
-            .map(|column| column.to_string())
-            .collect::<Vec<_>>();
-        columns.sort();
-        // The names in the lambda body, `x` and `y`, cannot name aliases.
-        assert_eq!(columns, ["a", "d", "e", "t.b"]);
         let mut udfs = arena
             .udf_call_names(root)
             .iter()

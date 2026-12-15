@@ -52,6 +52,9 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
+use crate::binder::ItemValues;
+use crate::binder::ResolvedRef;
+use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
@@ -84,6 +87,9 @@ mod pre_aggregate;
 pub use grouping_key::GroupingKeyIdentities;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
+mod resolve_names;
+pub(crate) use resolve_names::ClauseScope;
+use resolve_names::NameEnv;
 mod rewrite_function;
 mod scalar_constant;
 mod scalar_fold;
@@ -121,9 +127,10 @@ pub struct CoreExprArena<'a> {
     /// nodes move the ASTs they build into.
     ast_pool: &'a AstPool,
     nodes: Vec<CoreExpr<'a>>,
-    /// The named windows of the query block, by normalized name, lowered with
-    /// its clauses, see `lower_named_window`.
-    named_windows: HashMap<String, window::CoreWindowSpec<'a>>,
+    /// Where the nodes that bind expressions built while binding them are
+    /// written, see `resolve_names::NameEnv`, by node.
+    name_envs: Vec<Arc<NameEnv>>,
+    node_envs: HashMap<CoreExprId, usize>,
     week_start: u64,
     /// Whether lowering read the session, such as `week_start` for `date_trunc(week, ...)`.
     reads_session_context: bool,
@@ -138,6 +145,9 @@ enum CoreExpr<'a> {
     ColumnRef {
         span: Span,
         column: &'a ColumnRef,
+        /// What the name refers to, once the names of the arena are resolved
+        /// before it is bound, see `resolve_names.rs`.
+        resolved: Option<Box<Result<ResolvedRef>>>,
     },
     Literal {
         span: Span,
@@ -593,7 +603,12 @@ pub struct TypeChecker<'a, A> {
     name_resolution_ctx: &'a NameResolutionContext,
     metadata: MetadataRef,
 
+    /// The SELECT aliases that a name not resolved before binding may resolve
+    /// to, with their values, see `column_target`.
     aliases: AliasLookup<'a>,
+    /// The values of the SELECT items that a name resolved before binding
+    /// refers to, by item, see `resolve_names.rs`. Never looked up by name.
+    item_values: ItemValues<'a>,
     // The SELECT items of a grouped query whose pre-aggregate forms the
     // aliases may resolve to, see `type_check/pre_aggregate.rs`.
     select_items: Option<SelectItems<'a>>,
@@ -612,8 +627,8 @@ pub struct TypeChecker<'a, A> {
     apply_masking_policy: bool,
     /// Only the ScalarBinder for a SELECT WHERE enables this. New binders used by
     /// subqueries, JOIN, HAVING, and policy expressions do not inherit it.
-    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(String, CoreExprId)])>,
-    resolving_masking_where_aliases: Vec<String>,
+    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(SelectItemId, CoreExprId)])>,
+    resolving_masking_where_aliases: Vec<SelectItemId>,
     forbid_virtual_computed_column: bool,
 
     // Grouping-key matching state, see `grouping_key.rs`.
@@ -629,6 +644,9 @@ pub struct TypeChecker<'a, A> {
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
     binding_udf_body: bool,
+    /// Where the node being bound is written, for the names of the
+    /// expressions built while binding it, see `with_name_env`.
+    name_env: Option<Arc<NameEnv>>,
 }
 
 #[cfg(test)]
