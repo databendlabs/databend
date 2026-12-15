@@ -23,7 +23,7 @@ Init ==
              aborting |-> FALSE, abortNotified |-> FALSE,
              killedInStarting |-> FALSE]
     /\ txn = [srv |-> InitTxn, lastConf |-> "none", sentPage |-> NoPage,
-              replied |-> NoPage, superseded |-> FALSE, unneeded |-> 0, firstOnly |-> FALSE,
+              replied |-> NoPage, superseded |-> FALSE, unneeded |-> 0, firstOnly |-> FALSE, lastReplayable |-> FALSE,
               saved |-> FALSE, savedBy |-> "none"]
     /\ ch = [produced |-> 0, taken |-> 0, sendStopped |-> FALSE,
              recvClosed |-> FALSE]
@@ -230,7 +230,7 @@ HandlerSession(i) ==
                       ELSE h.st = "Failed" \/ h.next # h.page
         retried == h.kind = "postRetry" /\ P \notin {"v2", "noRetriedPost"}
         replay == retried \/ (txn.sentPage # NoPage /\ h.page <= txn.sentPage)
-        first == txn.replied = NoPage
+        first == txn.lastConf = "none"
         answered == txn.replied # NoPage /\ h.page <= txn.replied
         superseded == txn.superseded /\ P # "noSupersede"
         send == CASE P = "dedupe" -> changed
@@ -242,7 +242,8 @@ HandlerSession(i) ==
         unneeded == /\ send /\ ~changed /\ conf = cli.view /\ i = cli.cur
                     /\ ~h.retry
         t1 == [txn EXCEPT !.lastConf = conf,
-                          !.replied = Max(@, h.page),
+                          !.replied = IF replayable \/ P \in {"v2", "v3", "v4", "sticky"}
+                                      THEN Max(@, h.page) ELSE @,
                           !.sentPage = IF send /\ replayable THEN Max(@, h.page) ELSE @,
                           !.superseded = IF send
                                          THEN \/ answered /\ (changed \/ (sticky /\ @))
@@ -254,8 +255,10 @@ HandlerSession(i) ==
                                          [] unneeded -> Min(@ + 1, 3)
                                          [] OTHER -> @,
                           !.firstOnly = IF first THEN send /\ changed
-                                        ELSE @ /\ ~send /\ ~h.retry]
-        stale == unneeded /\ (txn.unneeded >= 2 \/ txn.firstOnly)
+                                        ELSE @ /\ ~send /\ ~h.retry,
+                          !.lastReplayable = h.st = "Failed" \/ h.next # h.page]
+        stale == unneeded /\ (txn.unneeded >= 2 \/ txn.firstOnly
+                              \/ (cli.losses = 0 /\ txn.lastReplayable))
     IN
     /\ h.pc = "sess"
     /\ txn' = IF PageSavesTxn THEN SaveTxn(t1, ex.st, "page") ELSE t1
@@ -333,7 +336,7 @@ TypeOK ==
     /\ txn \in [srv : TxnStates, lastConf : TxnStates \cup {"none"},
                 sentPage : {NoPage} \cup 0..Rows + 1,
                 replied : {NoPage} \cup 0..Rows + 1, superseded : BOOLEAN,
-                unneeded : 0..3, firstOnly : BOOLEAN,
+                unneeded : 0..3, firstOnly : BOOLEAN, lastReplayable : BOOLEAN,
                 saved : BOOLEAN, savedBy : {"none", "stop", "page"}]
     /\ ch \in [produced : 0..Rows, taken : 0..Rows, sendStopped : BOOLEAN,
                recvClosed : BOOLEAN]
