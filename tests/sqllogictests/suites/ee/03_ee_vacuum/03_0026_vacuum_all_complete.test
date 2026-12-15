@@ -266,7 +266,16 @@ statement ok
 ANALYZE TABLE t_stats
 
 statement ok
+ALTER TABLE t_stats CREATE TAG stats_tag_v1
+
+statement ok
 INSERT INTO t_stats VALUES (3, 30), (4, 40)
+
+statement ok
+ANALYZE TABLE t_stats
+
+statement ok
+INSERT INTO t_stats VALUES (5, 50), (6, 60)
 
 statement ok
 ANALYZE TABLE t_stats
@@ -274,7 +283,7 @@ ANALYZE TABLE t_stats
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
 ----
-2
+3
 
 # ----------------------------------------------------------------------
 # Case 6: CLONE + TAG protection across ANALYZE `_ts/` + all 3 index types
@@ -303,6 +312,9 @@ ALTER TABLE t_clone_src CREATE TAG tag_v1
 
 statement ok
 CREATE TABLE t_clone CLONE t_clone_src
+
+statement ok
+ALTER TABLE t_clone CREATE TAG clone_tag_v1
 
 statement ok
 INSERT INTO t_clone_src VALUES (3, 'gamma new row', [0.0, 0.0, 1.0, 0.0], TO_GEOMETRY('POINT(90 90)'))
@@ -551,7 +563,7 @@ SELECT id FROM t_replace_idx WHERE ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 
 ----
 1
 
-# Verify Case 5: active spatial `_i_s/` (2 -> 1) and table stats `_ts/` (2 -> 1).
+# Verify Case 5: active spatial `_i_s/` (2 -> 1) and table stats `_ts/` (3 -> 2 while `stats_tag_v1` pins #1).
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_spatial_active/%/_i_s/%'
 ----
@@ -565,12 +577,12 @@ SELECT count() FROM t_spatial_active WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLY
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
 ----
-1
+2
 
 query II
 SELECT count(), sum(k) FROM t_stats
 ----
-4 100
+6 210
 
 # Verify Case 6: clone inverted/vector/spatial indexes and tagged snapshot survived VACUUM ALL.
 query I
@@ -641,6 +653,15 @@ statement ok
 DROP SPATIAL INDEX idx_clone_spa ON t_clone
 
 statement ok
+ALTER TABLE t_stats DROP TAG stats_tag_v1
+
+statement ok
+ALTER TABLE t_clone_src DROP TAG tag_v1
+
+statement ok
+ANALYZE TABLE t_clone
+
+statement ok
 ALTER TABLE t_ret SET OPTIONS (data_retention_period_in_hours = 0)
 
 statement ok
@@ -695,6 +716,20 @@ query I
 SELECT count() FROM t_clone
 ----
 2
+
+# Dropping `stats_tag_v1` allows the second VACUUM ALL to reclaim the tagged `_ts/` file (2 -> 1).
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_stats/%/_ts/%'
+----
+1
+
+# Only `clone_tag_v1` on `t_clone` still points to `t_clone_src`'s first `_ts/` file (never cached);
+# planning a filtered query at that tag invokes `column_statistics_provider` -> `read_table_snapshot_statistics`,
+# proving `extend_clone_descendant_tag_references` physically kept the `_ts/` file.
+query I
+SELECT id FROM t_clone AT (TAG => clone_tag_v1) WHERE id = 1
+----
+1
 
 # Cross-clone spatial replace + drop: when source drops its only spatial index while a clone
 # replaces its spatial index on a different column (generating a distinct version `V2 != V1`),

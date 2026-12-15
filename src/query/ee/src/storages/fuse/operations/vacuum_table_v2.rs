@@ -108,10 +108,7 @@ struct GcRootSnapshotCtx {
     /// Segment zone map files referenced by the gc root or by tagged snapshots.
     protected_segment_zone_maps: HashSet<String>,
     /// Table snapshot statistics files referenced by protected snapshots, clones, or tags.
-    /// `None` when the owner's intermediate snapshot walk was incomplete, deferring `_ts/` GC.
-    protected_table_statistics: Option<HashSet<String>>,
-    /// Candidate `_ts/` files before `gc_root_timestamp` already listed during root selection.
-    table_statistics_candidates: Vec<String>,
+    protected_table_statistics: HashSet<String>,
     snapshots_to_gc: Vec<String>,
 }
 
@@ -143,7 +140,6 @@ pub async fn do_vacuum2(
         protected_segments,
         protected_segment_zone_maps,
         protected_table_statistics,
-        table_statistics_candidates,
         snapshots_to_gc,
     }) = vacuum_base_snapshot_phase(fuse_table, &ctx, respect_flash_back).await?
     else {
@@ -160,7 +156,10 @@ pub async fn do_vacuum2(
     let segment_zone_map_prefix = fuse_table
         .meta_location_generator()
         .segment_zone_map_location_prefix();
-    let (segment_entries, segment_zone_map_entries) = futures_util::try_join!(
+    let table_statistics_prefix = fuse_table
+        .meta_location_generator()
+        .snapshot_statistics_location_prefix();
+    let (segment_entries, segment_zone_map_entries, table_statistics_entries) = futures_util::try_join!(
         fuse_table.list_files_until_timestamp(
             target_segment_prefix,
             gc_root_timestamp,
@@ -169,6 +168,12 @@ pub async fn do_vacuum2(
         ),
         fuse_table.list_files_until_timestamp(
             segment_zone_map_prefix,
+            gc_root_timestamp,
+            false,
+            Some(gc_root_meta_ts),
+        ),
+        fuse_table.list_files_until_timestamp(
+            table_statistics_prefix,
             gc_root_timestamp,
             false,
             Some(gc_root_meta_ts),
@@ -229,24 +234,17 @@ pub async fn do_vacuum2(
 
     let start = std::time::Instant::now();
     let mut table_statistics_to_gc = Vec::new();
-    if let Some(protected_table_statistics) = protected_table_statistics {
-        for path in table_statistics_candidates {
-            if !protected_table_statistics.contains(&path) {
-                table_statistics_to_gc.push(path);
-            }
+    for entry in table_statistics_entries {
+        if !protected_table_statistics.contains(entry.path()) {
+            table_statistics_to_gc.push(entry.path().to_owned());
         }
-        ctx.set_status_info(&format!(
-            "Filtered table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
-            table_info.desc,
-            start.elapsed(),
-            slice_summary(&table_statistics_to_gc)
-        ));
-    } else {
-        info!(
-            "Deferring table statistics vacuum for table {}: snapshot chain between head and gc_root is incomplete",
-            table_info.desc
-        );
     }
+    ctx.set_status_info(&format!(
+        "Listed table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
+        table_info.desc,
+        start.elapsed(),
+        slice_summary(&table_statistics_to_gc)
+    ));
 
     let start = std::time::Instant::now();
     let segments_io =
@@ -1231,10 +1229,7 @@ async fn vacuum_base_snapshot_phase(
             .segment_zone_map_path()
             .map(str::to_string),
     );
-    let mut protected_table_statistics = selection.protected_table_statistics.take();
-    if let Some(stats) = protected_table_statistics.as_mut() {
-        stats.extend(mark.protected_table_statistics.iter().cloned());
-    }
+    let mut protected_table_statistics = selection.protected_table_statistics;
     let mut updates = std::mem::take(&mut mark.lvt_updates);
     // Validate the owner's original fence too: FLASHBACK can change its head while descendants
     // are being marked. Existing clone bindings always use this one LVT publication protocol.
@@ -1266,16 +1261,14 @@ async fn vacuum_base_snapshot_phase(
     {
         return Ok(None);
     }
-    if let Some(stats) = protected_table_statistics.as_mut() {
-        stats.extend(mark.protected_table_statistics.iter().cloned());
-    }
+    protected_table_statistics.extend(mark.protected_table_statistics);
     fuse_table
         .extend_clone_descendant_tag_references(
             &catalog,
             &mark.descendant_ids,
             concurrency,
             &mut protected_segments,
-            protected_table_statistics.as_mut(),
+            &mut protected_table_statistics,
             ctx.cache_policy(),
         )
         .await?;
@@ -1286,7 +1279,7 @@ async fn vacuum_base_snapshot_phase(
             &mut selection.snapshots_to_gc,
             &mut protected_segments,
             &mut protected_segment_zone_maps,
-            protected_table_statistics.as_mut(),
+            &mut protected_table_statistics,
             ctx.cache_policy(),
         )
         .await?;
@@ -1302,7 +1295,6 @@ async fn vacuum_base_snapshot_phase(
         protected_segments,
         protected_segment_zone_maps,
         protected_table_statistics,
-        table_statistics_candidates: selection.table_statistics_candidates,
         snapshots_to_gc: selection.snapshots_to_gc,
     }))
 }
