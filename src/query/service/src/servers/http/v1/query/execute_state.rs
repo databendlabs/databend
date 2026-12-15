@@ -180,11 +180,10 @@ pub(super) struct SentSession {
     /// The highest page number whose reply carried `conf`, among replies that a later request
     /// for the same page can only retry.
     page: Option<usize>,
-    /// The highest page number with a reply.
+    /// The highest page number with a replayable reply, even if it omitted the session.
     replied: Option<usize>,
-    /// A reply carried a new session that a retry of it may not get: the page had another reply,
-    /// or a reply after the first one points to its own page again. The client may hold another
-    /// one.
+    /// Resend once if the page already had a replayable reply or a later poll carried
+    /// a changed session without advancing the page.
     superseded: bool,
 }
 
@@ -210,7 +209,7 @@ impl SentSession {
     ///   such as a retried last page. Polls of a page whose reply pointed to it again are not
     ///   retries.
     /// - The next request after a reply carried a new session that a retry of it may not get:
-    ///   the page had another reply (a retried request and its original, or two polls), or a
+    ///   the page already had a replayable reply (a retried request and its original), or a
     ///   reply after the first one points to its own page again. Only once, so that polls do not
     ///   repeat it. The first reply is the one to the POST, which the client retries as a POST.
     pub(super) fn reply(
@@ -220,10 +219,12 @@ impl SentSession {
     ) -> Option<HttpSessionConf> {
         let page_no = reply.page_no;
         let replay = reply.retried || self.page.is_some_and(|sent| page_no <= sent);
-        let first = self.replied.is_none();
+        let first = self.conf.is_none();
         let answered = self.replied.is_some_and(|replied| page_no <= replied);
         let changed = self.conf.as_ref() != Some(&session);
-        self.replied = self.replied.max(Some(page_no));
+        if reply.replayable {
+            self.replied = self.replied.max(Some(page_no));
+        }
         if !replay && !changed && !self.superseded {
             return None;
         }
@@ -863,6 +864,17 @@ mod tests {
         };
         assert_eq!(sent.reply(retried, auto.clone()), Some(auto.clone()));
         assert_eq!(sent.reply(poll(0), auto.clone()), None);
+    }
+
+    #[test]
+    fn test_sent_session_changed_on_first_page_after_poll() {
+        let mut sent = SentSession::default();
+        let old = session(TxnState::AutoCommit);
+        let new = session(TxnState::Active);
+        assert_eq!(sent.reply(poll(0), old.clone()), Some(old));
+        assert_eq!(sent.reply(page(0), new.clone()), Some(new.clone()));
+        assert_eq!(sent.reply(page(1), new.clone()), None);
+        assert_eq!(sent.reply(page(0), new.clone()), Some(new));
     }
 
     #[test]

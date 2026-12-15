@@ -2246,8 +2246,7 @@ async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
 
     let ep = create_endpoint()?;
     let script = "EXECUTE IMMEDIATE $$ BEGIN \
-        SELECT sleep(1); USE db_polled_use; SELECT sleep(1); SELECT sleep(1); \
-        SELECT sleep(1); SELECT sleep(1); RETURN 1; END; $$";
+        SELECT sleep(2.5); USE db_polled_use; SELECT sleep(3.5); RETURN 1; END; $$";
     let json = serde_json::json!({"sql": script, "pagination": {"wait_time_secs": 1}});
     let (status, mut reply) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
     assert_eq!(status, StatusCode::OK, "{reply:?}");
@@ -2281,6 +2280,7 @@ async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
         .iter()
         .position(Option::is_some)
         .expect("a poll after the USE carries the new database");
+    assert!(first >= 1, "expected a poll before USE: {polls:?}");
     assert_eq!(polls[first].as_deref(), Some("db_polled_use"), "{polls:?}");
     // The first reply after the change carries it, and the next one once more, as the client
     // may have lost the first. Later polls carry none.
@@ -2291,6 +2291,43 @@ async fn test_polls_resend_a_changed_session_once() -> anyhow::Result<()> {
         "{polls:?}"
     );
     assert!(polls[first + 2..].iter().all(Option::is_none), "{polls:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_page_after_poll_does_not_undo_a_later_session_change() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("CREATE DATABASE db_page_use")
+        .await?;
+    let ep = create_endpoint()?;
+    let script = "EXECUTE IMMEDIATE $$ BEGIN SELECT sleep(1.5); USE db_page_use; \
+        LET rows_out RESULTSET := SELECT * FROM numbers(2); RETURN TABLE(rows_out); END; $$";
+    let json = serde_json::json!({"sql": script, "pagination": {"wait_time_secs": 1, "max_rows_per_page": 1}});
+    let (_, mut reply) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert!(reply.data.is_empty(), "{reply:?}");
+    assert_eq!(
+        reply.session.as_ref().unwrap().database.as_deref(),
+        Some("default")
+    );
+    while reply.data.is_empty() {
+        let uri = reply.next_uri.as_deref().unwrap();
+        assert!(uri.ends_with("/page/0"), "{reply:?}");
+        reply = get_uri_checked(&ep, uri).await?.1;
+    }
+    assert_eq!(
+        reply.session.as_ref().unwrap().database.as_deref(),
+        Some("db_page_use")
+    );
+    let uri = reply.next_uri.as_deref().unwrap();
+    assert!(uri.ends_with("/page/1"), "{reply:?}");
+    let json = serde_json::json!({"sql": "USE default", "session": reply.session});
+    let (_, other) = post_json_to_endpoint(&ep, &json, HeaderMap::new()).await?;
+    assert_eq!(other.state, ExecuteStateKind::Succeeded, "{other:?}");
+    let (status, page) = get_uri_checked(&ep, uri).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page.data.len(), 1);
+    assert!(page.session.is_none(), "{page:?}");
     Ok(())
 }
 
