@@ -183,7 +183,22 @@ impl Rule for RulePushDownFilterScan {
             return Ok(());
         }
 
-        let add_filters = self.find_push_down_predicates(&filter.predicates, &scan)?;
+        let add_filters = if scan.removes_rows() {
+            // A predicate that may reveal rows hidden by a view would also be evaluated on the
+            // rows that the scan removes.
+            let predicates = {
+                let metadata = self.metadata.read();
+                filter
+                    .predicates
+                    .iter()
+                    .filter(|predicate| !predicate.may_reveal_view_hidden_rows(&metadata))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            self.find_push_down_predicates(&predicates, &scan)?
+        } else {
+            self.find_push_down_predicates(&filter.predicates, &scan)?
+        };
         match scan.push_down_predicates.as_mut() {
             Some(existing_filters) => {
                 // Add `add_filters` to existing_filters if it's not already there.

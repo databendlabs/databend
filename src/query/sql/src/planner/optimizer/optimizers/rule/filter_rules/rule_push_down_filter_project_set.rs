@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use crate::MetadataRef;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
@@ -50,10 +51,11 @@ use crate::plans::RelOp;
 pub struct RulePushDownFilterProjectSet {
     id: RuleID,
     matchers: Vec<Matcher>,
+    metadata: MetadataRef,
 }
 
 impl RulePushDownFilterProjectSet {
-    pub fn new() -> Self {
+    pub fn new(metadata: MetadataRef) -> Self {
         Self {
             id: RuleID::PushDownFilterProjectSet,
             matchers: vec![Matcher::MatchOp {
@@ -63,6 +65,7 @@ impl RulePushDownFilterProjectSet {
                     children: vec![Matcher::Leaf],
                 }],
             }],
+            metadata,
         }
     }
 }
@@ -89,16 +92,21 @@ impl Rule for RulePushDownFilterProjectSet {
             RelExpr::with_s_expr(project_set_expr).derive_relational_prop_child(0)?;
         let mut pushed_down_predicates = vec![];
         let mut remaining_predicates = vec![];
+        let metadata = self.metadata.read();
         for pred in filter.predicates.into_iter() {
             let pred_used_columns = pred.used_columns();
+            // A set-returning function removes the rows for which it returns no values, so a
+            // predicate that may reveal rows hidden by a view stays above it.
             if pred_used_columns.is_subset(&project_set_child_prop.output_columns)
                 && !pred.has_set_returning_function()
+                && !pred.may_reveal_view_hidden_rows(&metadata)
             {
                 pushed_down_predicates.push(pred);
             } else {
                 remaining_predicates.push(pred)
             }
         }
+        drop(metadata);
         if !pushed_down_predicates.is_empty() {
             let pushed_down_filter = Filter {
                 predicates: pushed_down_predicates,
@@ -134,11 +142,5 @@ impl Rule for RulePushDownFilterProjectSet {
 
     fn matchers(&self) -> &[Matcher] {
         &self.matchers
-    }
-}
-
-impl Default for RulePushDownFilterProjectSet {
-    fn default() -> Self {
-        Self::new()
     }
 }

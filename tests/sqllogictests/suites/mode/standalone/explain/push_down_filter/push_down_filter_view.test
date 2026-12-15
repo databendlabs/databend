@@ -1,0 +1,303 @@
+# A view can hide rows of the tables it reads. A predicate over the view that may fail, such as a
+# cast, must not be evaluated on the hidden rows: the error would show them.
+
+statement ok
+create or replace database push_down_filter_view;
+
+statement ok
+use push_down_filter_view;
+
+statement ok
+create table secrets(id int, secret string, tags array(int));
+
+statement ok
+insert into secrets values (1, '100', [1]), (2, 'top-secret-password', []);
+
+statement ok
+create table allowed(id int, k int);
+
+statement ok
+insert into allowed values (1, 100);
+
+statement ok
+create table codes(code string, id int);
+
+statement ok
+insert into codes values ('1', 10), ('2', 20);
+
+statement ok
+create view v_join as select s.id, s.secret, a.k from secrets s join allowed a on s.id = a.id;
+
+statement ok
+create view v_semi as select id, secret from secrets where id in (select id from allowed);
+
+statement ok
+create view v_where as select id, secret from secrets where id = 1;
+
+statement ok
+create view v_left as select a.id, s.secret from allowed a left join secrets s on a.id = s.id;
+
+statement ok
+create view v_srf as select id, secret, unnest(tags) as tag from secrets;
+
+query ITI
+select * from v_join where secret::int = 100;
+----
+1 100 100
+
+query ITI
+select * from v_join where 1 / (id - 2) < 0;
+----
+1 100 100
+
+query ITI
+select * from v_join where secret::int = k;
+----
+1 100 100
+
+query IT
+select * from v_semi where secret::int = 100;
+----
+1 100
+
+query IT
+select * from v_where where secret::int = 100;
+----
+1 100
+
+query IT
+select * from v_left where secret::int = 100;
+----
+1 100
+
+query ITI
+select * from v_srf where secret::int = 100;
+----
+1 100 1
+
+query ITII
+select v.id, v.secret, v.k, a.k from v_join v join allowed a on v.id = a.id where v.secret::int = 100;
+----
+1 100 100 100
+
+# The predicate stays above the join of the view.
+query T
+explain select * from v_join where secret::int = 100;
+----
+Filter
+├── output columns: [s.id (#0), s.secret (#1), a.k (#4)]
+├── filters: [is_true(CAST(s.secret (#1) AS Int32 NULL) = 100)]
+├── estimated rows: 0.20
+└── HashJoin
+    ├── output columns: [s.id (#0), s.secret (#1), a.k (#4)]
+    ├── join type: INNER
+    ├── build keys: [a.id (#3)]
+    ├── probe keys: [s.id (#0)]
+    ├── keys is null equal: [false]
+    ├── filters: []
+    ├── build join filters:
+    │   └── filter id:0, build key:a.id (#3), probe targets:[s.id (#0)@scan0], filter type:bloom,inlist,min_max
+    ├── estimated rows: 1.00
+    ├── TableScan(Build)
+    │   ├── table: default.push_down_filter_view.allowed
+    │   ├── scan id: 1
+    │   ├── output columns: [id (#3), k (#4)]
+    │   ├── read rows: 1
+    │   ├── read size: < 1 KiB
+    │   ├── partitions total: 1
+    │   ├── partitions scanned: 1
+    │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+    │   ├── push downs: [filters: [], limit: NONE]
+    │   └── estimated rows: 1.00
+    └── TableScan(Probe)
+        ├── table: default.push_down_filter_view.secrets
+        ├── scan id: 0
+        ├── output columns: [id (#0), secret (#1)]
+        ├── read rows: 2
+        ├── read size: < 1 KiB
+        ├── partitions total: 1
+        ├── partitions scanned: 1
+        ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        ├── push downs: [filters: [], limit: NONE]
+        ├── apply join filters: [#0]
+        └── estimated rows: 2.00
+
+# A predicate that cannot fail is still pushed down.
+query T
+explain select * from v_join where secret = '100';
+----
+HashJoin
+├── output columns: [s.id (#0), s.secret (#1), a.k (#4)]
+├── join type: INNER
+├── build keys: [a.id (#3)]
+├── probe keys: [s.id (#0)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:a.id (#3), probe targets:[s.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 1.00
+├── TableScan(Build)
+│   ├── table: default.push_down_filter_view.allowed
+│   ├── scan id: 1
+│   ├── output columns: [id (#3), k (#4)]
+│   ├── read rows: 1
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 1.00
+└── TableScan(Probe)
+    ├── table: default.push_down_filter_view.secrets
+    ├── scan id: 0
+    ├── output columns: [id (#0), secret (#1)]
+    ├── read rows: 2
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms, bloom index read cost: 1 ms, bloom pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [is_true(secrets.secret (#1) = '100')], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 1.00
+
+# Without a view, the cast is pushed down.
+query T
+explain select s.id from secrets s join allowed a on s.id = a.id where s.secret::int = 100;
+----
+HashJoin
+├── output columns: [s.id (#0)]
+├── join type: INNER
+├── build keys: [s.id (#0)]
+├── probe keys: [a.id (#3)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:s.id (#0), probe targets:[a.id (#3)@scan1], filter type:bloom,inlist,min_max
+├── estimated rows: 0.40
+├── TableScan(Build)
+│   ├── table: default.push_down_filter_view.secrets
+│   ├── scan id: 0
+│   ├── output columns: [id (#0)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [is_true(CAST(secrets.secret (#1) AS Int32 NULL) = 100)], limit: NONE]
+│   └── estimated rows: 0.40
+└── TableScan(Probe)
+    ├── table: default.push_down_filter_view.allowed
+    ├── scan id: 1
+    ├── output columns: [id (#3)]
+    ├── read rows: 1
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 1.00
+
+# The predicate is not evaluated with the filter of the view.
+query T
+explain select * from v_where where secret::int = 100;
+----
+Filter
+├── output columns: [secrets.id (#0), secrets.secret (#1)]
+├── filters: [is_true(CAST(secrets.secret (#1) AS Int32 NULL) = 100)]
+├── estimated rows: 0.20
+└── TableScan
+    ├── table: default.push_down_filter_view.secrets
+    ├── scan id: 0
+    ├── output columns: [id (#0), secret (#1)]
+    ├── read rows: 2
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms, bloom index read cost: 1 ms, bloom pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [is_true(secrets.id (#0) = 1)], limit: NONE]
+    └── estimated rows: 1.00
+
+# The conditions of a view that may fail still join the tables by key.
+statement ok
+create view v_cast_on as select s.id, c.code from secrets s join codes c on s.id = c.code::int;
+
+statement ok
+create view v_cast_where as select s.id, c.code from secrets s, codes c where s.id = c.code::int;
+
+query T
+explain select * from v_cast_on where id = 1;
+----
+HashJoin
+├── output columns: [s.id (#0), c.code (#3)]
+├── join type: INNER
+├── build keys: [CAST(c.code (#3) AS Int32 NULL)]
+├── probe keys: [s.id (#0)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:CAST(c.code (#3) AS Int32 NULL), probe targets:[s.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 0.40
+├── TableScan(Build)
+│   ├── table: default.push_down_filter_view.codes
+│   ├── scan id: 1
+│   ├── output columns: [code (#3)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [is_true(CAST(codes.code (#3) AS Int32 NULL) = 1)], limit: NONE]
+│   └── estimated rows: 0.40
+└── TableScan(Probe)
+    ├── table: default.push_down_filter_view.secrets
+    ├── scan id: 0
+    ├── output columns: [id (#0)]
+    ├── read rows: 2
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms, bloom index read cost: 1 ms, bloom pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [is_true(secrets.id (#0) = 1)], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 1.00
+
+query T
+explain select * from v_cast_where where id = 1;
+----
+HashJoin
+├── output columns: [s.id (#0), c.code (#3)]
+├── join type: INNER
+├── build keys: [CAST(c.code (#3) AS Int32 NULL)]
+├── probe keys: [s.id (#0)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:CAST(c.code (#3) AS Int32 NULL), probe targets:[s.id (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 0.40
+├── TableScan(Build)
+│   ├── table: default.push_down_filter_view.codes
+│   ├── scan id: 1
+│   ├── output columns: [code (#3)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [is_true(CAST(codes.code (#3) AS Int32 NULL) = 1)], limit: NONE]
+│   └── estimated rows: 0.40
+└── TableScan(Probe)
+    ├── table: default.push_down_filter_view.secrets
+    ├── scan id: 0
+    ├── output columns: [id (#0)]
+    ├── read rows: 2
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms, bloom index read cost: 1 ms, bloom pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [is_true(secrets.id (#0) = 1)], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 1.00
+
+statement ok
+drop database push_down_filter_view;

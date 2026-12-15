@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use databend_common_exception::Result;
 
+use crate::MetadataRef;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
@@ -25,10 +28,11 @@ use crate::plans::RelOp;
 // Merge two adjacent `Filter`s into one
 pub struct RuleMergeFilter {
     matchers: Vec<Matcher>,
+    metadata: MetadataRef,
 }
 
 impl RuleMergeFilter {
-    pub fn new() -> Self {
+    pub fn new(metadata: MetadataRef) -> Self {
         Self {
             // Filter
             // \
@@ -42,6 +46,7 @@ impl RuleMergeFilter {
                     children: vec![Matcher::Leaf],
                 }],
             }],
+            metadata,
         }
     }
 }
@@ -59,29 +64,45 @@ impl Rule for RuleMergeFilter {
             return Ok(());
         }
 
-        let predicates = up_filter
-            .predicates
-            .iter()
-            .chain(down_filter.predicates.iter())
-            .cloned()
+        // A predicate that may reveal rows hidden by a view stays above the lower predicates:
+        // evaluated together with them, it would also see the rows that they remove.
+        let (kept_predicates, merged_predicates): (Vec<_>, Vec<_>) = {
+            let metadata = self.metadata.read();
+            up_filter
+                .predicates
+                .iter()
+                .cloned()
+                .partition(|predicate| predicate.may_reveal_view_hidden_rows(&metadata))
+        };
+        if merged_predicates.is_empty() {
+            return Ok(());
+        }
+
+        let predicates = merged_predicates
+            .into_iter()
+            .chain(down_filter.predicates.iter().cloned())
             .collect();
 
-        state.add_result(
-            s_expr
-                .unary_child()
-                .unary_child_arc()
-                .ref_build_unary(Filter { predicates }),
-        );
+        let mut result = s_expr
+            .unary_child()
+            .unary_child_arc()
+            .ref_build_unary(Filter { predicates });
+        if !kept_predicates.is_empty() {
+            result = SExpr::create_unary(
+                Arc::new(
+                    Filter {
+                        predicates: kept_predicates,
+                    }
+                    .into(),
+                ),
+                Arc::new(result),
+            );
+        }
+        state.add_result(result);
         Ok(())
     }
 
     fn matchers(&self) -> &[Matcher] {
         &self.matchers
-    }
-}
-
-impl Default for RuleMergeFilter {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -260,9 +260,16 @@ impl RulePushDownPrewhere {
         let mut prewhere_columns = ColumnSet::new();
         let mut prewhere_pred = Vec::new();
         let mut remaining_pred = Vec::new();
+        let scan_removes_rows = scan.removes_rows();
 
         // filter.predicates are already split by AND
         for pred in filter.predicates.iter() {
+            // A predicate that may reveal rows hidden by a view would also be evaluated on the
+            // rows that the scan removes.
+            if scan_removes_rows && pred.may_reveal_view_hidden_rows(&metadata) {
+                remaining_pred.push(pred.clone());
+                continue;
+            }
             match Self::collect_prewhere_columns(&metadata, scan.table_index, &table.schema(), pred)
             {
                 PrewherePredicateColumns::Supported(columns) => {

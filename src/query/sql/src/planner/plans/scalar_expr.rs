@@ -39,6 +39,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::VECTOR_SCORE_COL_NAME;
 use databend_common_expression::aggregate_function::AggregateBoundOrderByItem;
 use databend_common_expression::aggregate_function::AggregateBoundOrderBySource;
+use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::type_check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
@@ -54,14 +55,42 @@ use educe::Educe;
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 
+use super::RUNTIME_FILTER_FUNC_NAME;
 use super::WindowFuncFrame;
 use super::WindowFuncType;
 use crate::ColumnSet;
 use crate::IndexType;
+use crate::Metadata;
 use crate::MetadataRef;
 use crate::Symbol;
 use crate::binder::ColumnBinding;
 use crate::optimizer::ir::SExpr;
+
+/// Functions that never report an error. Their arguments can still fail.
+const INFALLIBLE_FUNCTIONS: &[&str] = &[
+    "and",
+    "or",
+    "not",
+    "xor",
+    "and_filters",
+    "or_filters",
+    "eq",
+    "noteq",
+    "lt",
+    "lte",
+    "gt",
+    "gte",
+    "is_null",
+    "is_not_null",
+    "is_true",
+    "assume_not_null",
+    "if",
+    "like",
+    "ilike",
+    "contains",
+    // A join runtime filter only tests its probe key against the build side.
+    RUNTIME_FILTER_FUNC_NAME,
+];
 
 #[derive(Debug)]
 pub enum ScalarExpr {
@@ -575,6 +604,56 @@ impl ScalarExpr {
         };
         visitor.visit(self).unwrap();
         visitor.has_set_returning_function
+    }
+
+    /// Whether evaluating the expression may report an error for some row, e.g. a failed
+    /// cast, a division by zero or a UDF error. `false` only for expressions built from
+    /// columns, constants, lossless casts and functions that never fail.
+    #[recursive::recursive]
+    pub fn may_error(&self) -> bool {
+        match self {
+            ScalarExpr::BoundColumnRef(_)
+            | ScalarExpr::ConstantExpr(_)
+            | ScalarExpr::TypedConstantExpr(_, _) => false,
+            ScalarExpr::FunctionCall(func) => {
+                !INFALLIBLE_FUNCTIONS.contains(&func.func_name.as_str())
+                    || func.arguments.iter().any(ScalarExpr::may_error)
+            }
+            ScalarExpr::CastExpr(cast) => {
+                cast.argument.may_error()
+                    || (!cast.is_try
+                        && !classify_conversion(&cast.argument.data_type(), &cast.target_type)
+                            .is_lossless_injective())
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether evaluating the predicate on a row that a view hides may reveal that row.
+    ///
+    /// A view can hide rows of the tables it reads, with a filter or a join, from users who may
+    /// read the view but not the tables. An error raised for a hidden row shows its values, as
+    /// in `invalid digit found in string while evaluating function to_int32('secret')`, so such
+    /// a predicate must not be moved below an operator that removes rows, or be evaluated
+    /// together with the predicates below it.
+    ///
+    /// Rows of columns without a table, such as derived columns, count as possibly hidden when
+    /// the query reads a view.
+    pub fn may_reveal_view_hidden_rows(&self, metadata: &Metadata) -> bool {
+        if !metadata
+            .tables()
+            .iter()
+            .any(|table| table.is_source_of_view())
+            || !self.may_error()
+        {
+            return false;
+        }
+        self.used_columns()
+            .iter()
+            .any(|column| match metadata.column(*column).table_index() {
+                Some(table_index) => metadata.table(table_index).is_source_of_view(),
+                None => true,
+            })
     }
 
     /// Whether the result for a row may depend on the other input rows, e.g. through

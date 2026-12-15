@@ -198,13 +198,50 @@ fn try_push_down_filter_join(
         Some(JoinType::RightSingle) => (true, false),
         _ => (false, false),
     };
+    // A predicate that may reveal rows hidden by a view is only moved into an input whose
+    // rows all reach the join output, or into the conditions of a join without conditions,
+    // which already evaluates it on every pair. Below an inner join or into its conditions,
+    // it would also see the rows that the join removes.
+    let left_is_preserved = matches!(
+        join.join_type,
+        JoinType::Left
+            | JoinType::LeftAny
+            | JoinType::LeftSingle
+            | JoinType::LeftAsof
+            | JoinType::Full
+            | JoinType::FullAsof
+    );
+    let right_is_preserved = matches!(
+        join.join_type,
+        JoinType::Right
+            | JoinType::RightAny
+            | JoinType::RightSingle
+            | JoinType::RightAsof
+            | JoinType::Full
+            | JoinType::FullAsof
+    );
+    let join_has_no_conditions = matches!(join.join_type, JoinType::Cross | JoinType::Inner)
+        && join.equi_conditions.is_empty()
+        && join.non_equi_conditions.is_empty();
+    let may_reveal_view_hidden_rows = {
+        let metadata = metadata.read();
+        predicates
+            .iter()
+            .map(|predicate| predicate.may_reveal_view_hidden_rows(&metadata))
+            .collect::<Vec<_>>()
+    };
     let original_predicates_count = predicates.len();
     let mut original_predicates = vec![];
     let mut left_push_down = vec![];
     let mut right_push_down = vec![];
+    // Predicates that may reveal rows hidden by a view are not used to infer others.
+    let mut left_view_guarded_push_down = vec![];
+    let mut right_view_guarded_push_down = vec![];
     let mut push_down_predicates = vec![];
     let mut non_equi_predicates = vec![];
-    for predicate in predicates.into_iter() {
+    for (predicate, may_reveal_view_hidden_rows) in
+        predicates.into_iter().zip(may_reveal_view_hidden_rows)
+    {
         if is_falsy(&predicate) {
             push_down_predicates = vec![false_constant()];
             break;
@@ -213,6 +250,17 @@ fn try_push_down_filter_join(
         match pred {
             JoinPredicate::ALL(_) => {
                 push_down_predicates.push(predicate);
+            }
+            JoinPredicate::Left(_) if may_reveal_view_hidden_rows && !left_is_preserved => {
+                original_predicates.push(predicate)
+            }
+            JoinPredicate::Right(_) if may_reveal_view_hidden_rows && !right_is_preserved => {
+                original_predicates.push(predicate)
+            }
+            JoinPredicate::Both { .. }
+                if may_reveal_view_hidden_rows && !join_has_no_conditions =>
+            {
+                original_predicates.push(predicate)
             }
             JoinPredicate::Left(_) if single_side_is_left => original_predicates.push(predicate),
             JoinPredicate::Right(_) if single_side_is_right => original_predicates.push(predicate),
@@ -243,12 +291,20 @@ fn try_push_down_filter_join(
                         metadata.clone(),
                         func_ctx,
                     )? {
-                        left_push_down.push(predicate);
+                        if may_reveal_view_hidden_rows {
+                            left_view_guarded_push_down.push(predicate);
+                        } else {
+                            left_push_down.push(predicate);
+                        }
                     } else {
                         original_predicates.push(predicate);
                     }
                 } else {
-                    left_push_down.push(predicate);
+                    if may_reveal_view_hidden_rows {
+                        left_view_guarded_push_down.push(predicate);
+                    } else {
+                        left_push_down.push(predicate);
+                    }
                 }
             }
             JoinPredicate::Right(_) => {
@@ -269,12 +325,20 @@ fn try_push_down_filter_join(
                         metadata.clone(),
                         func_ctx,
                     )? {
-                        right_push_down.push(predicate);
+                        if may_reveal_view_hidden_rows {
+                            right_view_guarded_push_down.push(predicate);
+                        } else {
+                            right_push_down.push(predicate);
+                        }
                     } else {
                         original_predicates.push(predicate);
                     }
                 } else {
-                    right_push_down.push(predicate);
+                    if may_reveal_view_hidden_rows {
+                        right_view_guarded_push_down.push(predicate);
+                    } else {
+                        right_push_down.push(predicate);
+                    }
                 }
             }
             JoinPredicate::Other(_) => original_predicates.push(predicate),
@@ -374,6 +438,8 @@ fn try_push_down_filter_join(
         }
     }
     join.non_equi_conditions.extend(non_equi_predicates);
+    left_push_down.extend(left_view_guarded_push_down);
+    right_push_down.extend(right_view_guarded_push_down);
     if !all_push_down.is_empty() {
         left_push_down.extend(all_push_down.clone());
         right_push_down.extend(all_push_down);

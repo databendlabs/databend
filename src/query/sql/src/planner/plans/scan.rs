@@ -278,6 +278,19 @@ impl Scan {
             .any(ScalarExpr::depends_on_other_rows)
     }
 
+    /// Whether the scan already removes rows, with predicates, a row access policy or a
+    /// sample. A predicate added to the scan is evaluated on the rows that it removes.
+    pub fn removes_rows(&self) -> bool {
+        self.prewhere
+            .as_ref()
+            .is_some_and(|prewhere| !prewhere.predicates.is_empty())
+            || self
+                .secure_predicates
+                .as_ref()
+                .is_some_and(|predicates| !predicates.is_empty())
+            || self.sample.is_some()
+    }
+
     pub fn has_secure_predicates_not_applied_by_prewhere(&self) -> bool {
         let Some(secure_predicates) = &self.secure_predicates else {
             return false;

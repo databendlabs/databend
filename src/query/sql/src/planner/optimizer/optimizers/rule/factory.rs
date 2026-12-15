@@ -89,7 +89,9 @@ impl RuleFactory {
             ))),
             RuleID::PushDownFilterScan => Ok(Box::new(RulePushDownFilterScan::new(metadata))),
             RuleID::PushDownFilterSort => Ok(Box::new(RulePushDownFilterSort::new())),
-            RuleID::PushDownFilterProjectSet => Ok(Box::new(RulePushDownFilterProjectSet::new())),
+            RuleID::PushDownFilterProjectSet => {
+                Ok(Box::new(RulePushDownFilterProjectSet::new(metadata)))
+            }
             RuleID::PushDownFilterAsyncFunction => {
                 Ok(Box::new(RulePushDownFilterAsyncFunction::new()))
             }
@@ -126,7 +128,7 @@ impl RuleFactory {
             }
             RuleID::EliminateFilter => Ok(Box::new(RuleEliminateFilter::new(metadata))),
             RuleID::MergeEvalScalar => Ok(Box::new(RuleMergeEvalScalar::new())),
-            RuleID::MergeFilter => Ok(Box::new(RuleMergeFilter::new())),
+            RuleID::MergeFilter => Ok(Box::new(RuleMergeFilter::new(metadata))),
             RuleID::NormalizeScalarFilter => Ok(Box::new(RuleNormalizeScalarFilter::new())),
             RuleID::GroupingSetsToUnion => Ok(Box::new(RuleGroupingSetsToUnion::new(ctx))),
             RuleID::HierarchicalGroupingSetsToUnion => {

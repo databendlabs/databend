@@ -81,6 +81,23 @@ impl PullUpFilterOptimizer {
             RelOperator::EvalScalar(eval_scalar) if eval_scalar.depends_on_other_rows() => {
                 self.pull_up_others(s_expr)
             }
+            RelOperator::Filter(filter)
+                if self.may_reveal_view_hidden_rows(filter.predicates.iter()) =>
+            {
+                self.pull_up_view_guarded_filter(s_expr)
+            }
+            // Pulling up the conditions of this join would leave a cross join below the
+            // conditions that must stay on it.
+            RelOperator::Join(join)
+                if self.may_reveal_view_hidden_rows(
+                    join.equi_conditions
+                        .iter()
+                        .flat_map(|condition| [&condition.left, &condition.right])
+                        .chain(join.non_equi_conditions.iter()),
+                ) =>
+            {
+                self.pull_up_others(s_expr)
+            }
             RelOperator::Filter(_) => self.pull_up_filter(s_expr),
             RelOperator::Join(join) if !join.is_lateral && !join.has_null_equi_condition() => {
                 self.pull_up_join(s_expr)
@@ -101,6 +118,38 @@ impl PullUpFilterOptimizer {
             self.predicates.extend(into_conjunctions(predicate));
         }
         Ok(child)
+    }
+
+    fn may_reveal_view_hidden_rows<'a>(
+        &self,
+        mut predicates: impl Iterator<Item = &'a ScalarExpr>,
+    ) -> bool {
+        let metadata = self.metadata.read();
+        predicates.any(|predicate| predicate.may_reveal_view_hidden_rows(&metadata))
+    }
+
+    /// A predicate that may reveal rows hidden by a view stays in place, and so do the
+    /// predicates below it: pulled above it, they would no longer remove rows before it is
+    /// evaluated. The other predicates of the filter are pulled up.
+    fn pull_up_view_guarded_filter(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
+        let RelOperator::Filter(filter) = Arc::make_mut(&mut s_expr.plan) else {
+            unreachable!()
+        };
+        let predicates = std::mem::take(&mut filter.predicates);
+        {
+            let metadata = self.metadata.read();
+            for predicate in predicates.into_iter().flat_map(into_conjunctions) {
+                if predicate.may_reveal_view_hidden_rows(&metadata) {
+                    filter.predicates.push(predicate);
+                } else {
+                    self.predicates.push(predicate);
+                }
+            }
+        }
+        assert_eq!(s_expr.children.len(), 1);
+        let child = PullUpFilterOptimizer::new(self.opt_ctx.clone())
+            .optimize_sync(Arc::unwrap_or_clone(s_expr.children.pop().unwrap()))?;
+        Ok(s_expr.replace_children(vec![Arc::new(child)]))
     }
 
     fn pull_up_join(&mut self, mut s_expr: SExpr) -> Result<SExpr> {

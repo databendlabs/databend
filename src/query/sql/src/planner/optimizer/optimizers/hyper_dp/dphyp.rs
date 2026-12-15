@@ -53,8 +53,8 @@ pub struct DPhpyOptimizer {
     join_relations: Vec<JoinRelation>,
     // base table index -> index of join_relations
     table_index_map: HashMap<IndexType, RelationId>,
-    // non-equi conditions
-    filters: HashSet<Filter>,
+    // Filters and non-equi conditions removed from the join tree, from top to bottom.
+    filters: Vec<Filter>,
 }
 
 struct DPhypJoinOrderModel<'a> {
@@ -154,7 +154,7 @@ impl DPhpyOptimizer {
             opt_ctx,
             join_relations: vec![],
             table_index_map: Default::default(),
-            filters: HashSet::new(),
+            filters: vec![],
         }
     }
 
@@ -306,7 +306,7 @@ impl DPhpyOptimizer {
             let filter = Filter {
                 predicates: op.non_equi_conditions.clone(),
             };
-            self.filters.insert(filter);
+            self.add_filter(filter);
         }
 
         if !is_inner_join {
@@ -598,7 +598,7 @@ impl DPhpyOptimizer {
         // If plan is filter, save it
         if let RelOperator::Filter(op) = s_expr.plan.as_ref() {
             if join_child {
-                self.filters.insert(op.clone());
+                self.add_filter(op.clone());
             }
         }
 
@@ -761,6 +761,12 @@ impl DPhpyOptimizer {
         Ok(true)
     }
 
+    fn add_filter(&mut self, filter: Filter) {
+        if !self.filters.contains(&filter) {
+            self.filters.push(filter);
+        }
+    }
+
     /// Apply filters to the optimized plan
     fn apply_filters(&self, s_expr: &SExpr) -> Result<SExpr> {
         if self.filters.is_empty() {
@@ -769,8 +775,26 @@ impl DPhpyOptimizer {
 
         // Add filters to `s_expr`, then push down filters if possible
         let mut predicates = vec![];
-        for filter in self.filters.iter() {
-            predicates.extend(filter.clone().predicates.iter().cloned())
+        // A predicate that may reveal rows hidden by a view must not see the rows that the
+        // filters below it remove. Such predicates are applied after the others, each filter
+        // in its original order.
+        let mut view_guarded_filters = vec![];
+        {
+            let metadata = self.opt_ctx.get_metadata();
+            let metadata = metadata.read();
+            for filter in self.filters.iter() {
+                let (guarded, others): (Vec<_>, Vec<_>) = filter
+                    .predicates
+                    .iter()
+                    .cloned()
+                    .partition(|predicate| predicate.may_reveal_view_hidden_rows(&metadata));
+                predicates.extend(others);
+                if !guarded.is_empty() {
+                    view_guarded_filters.push(Filter {
+                        predicates: guarded,
+                    });
+                }
+            }
         }
 
         let mut new_s_expr = SExpr::create_unary(
@@ -786,6 +810,11 @@ impl DPhpyOptimizer {
             if filter.predicates.is_empty() {
                 new_s_expr = new_s_expr.child(0)?.clone();
             }
+        }
+
+        for filter in view_guarded_filters.into_iter().rev() {
+            new_s_expr =
+                SExpr::create_unary(Arc::new(RelOperator::Filter(filter)), Arc::new(new_s_expr));
         }
 
         Ok(new_s_expr)
@@ -827,13 +856,13 @@ impl DPhpyOptimizer {
     /// Check if a filter exists in the expression and remove it from filters set
     fn check_filter(&mut self, expr: &SExpr) -> Result<()> {
         struct FilterChecker<'a> {
-            filters: &'a mut HashSet<Filter>,
+            filters: &'a mut Vec<Filter>,
         }
 
         impl SExprVisitor for FilterChecker<'_> {
             fn visit(&mut self, expr: &SExpr) -> Result<VisitAction> {
                 if let RelOperator::Filter(filter) = expr.plan.as_ref() {
-                    self.filters.remove(filter);
+                    self.filters.retain(|f| f != filter);
                 }
 
                 Ok(VisitAction::Continue)
