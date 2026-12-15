@@ -115,7 +115,8 @@ impl IPhysicalPlan for ReplaceInto {
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
         let table = FuseTable::try_from_table(table.as_ref())?;
-        let schema = DataSchema::from(table.schema()).into();
+        // The inserted and the rewritten blocks carry no virtual computed columns.
+        let schema = DataSchema::from(&table.schema().remove_virtual_computed_fields()).into();
         let cluster_stats_gen =
             table.get_cluster_stats_gen(builder.ctx.clone(), 0, self.block_thresholds, schema)?;
 
