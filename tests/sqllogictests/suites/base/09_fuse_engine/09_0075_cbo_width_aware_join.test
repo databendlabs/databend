@@ -1,0 +1,136 @@
+## Width-aware CBO join build/probe selection: wide VARIANT/schema tables stay on Probe
+## even when narrower tables have more rows, while narrow tables keep standard row-count order.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0075_cbo
+
+statement ok
+CREATE DATABASE db_09_0075_cbo
+
+statement ok
+USE db_09_0075_cbo
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE wide_feed (
+    id BIGINT NOT NULL,
+    ts BIGINT NOT NULL,
+    payload VARIANT
+)
+
+statement ok
+CREATE TABLE narrow_keys (
+    id BIGINT NOT NULL,
+    tag INT NOT NULL
+)
+
+# wide_feed has 1000 rows (~4 KiB JSON payload each -> ~4 MiB total).
+# narrow_keys has 3000 rows (~16 B each -> ~48 KiB total).
+statement ok
+INSERT INTO wide_feed
+SELECT
+    number,
+    number % 100,
+    parse_json(concat('{"k":', number::VARCHAR, ',"blob":"', repeat('x', 3500), '"}'))
+FROM numbers(1000)
+
+statement ok
+INSERT INTO narrow_keys
+SELECT number, (number % 17)::INT
+FROM numbers(3000)
+
+# When the wide VARIANT payload is projected, CBO must build on narrow_keys (3000 narrow rows)
+# rather than wide_feed (1000 wide rows).
+query T
+EXPLAIN
+SELECT w.id, n.tag, w.payload
+FROM wide_feed w
+JOIN narrow_keys n ON w.id = n.id
+----
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>
+
+query II
+SELECT count(*), sum(w.id + n.tag)
+FROM wide_feed w
+JOIN narrow_keys n ON w.id = n.id
+WHERE length(w.payload::VARCHAR) > 3000
+----
+1000 507479
+
+# When the wide VARIANT column is NOT projected, projected width of wide_feed is narrow (<= 512 B),
+# so smaller row count (wide_feed: 1000 rows) is chosen as Build.
+query T
+EXPLAIN
+SELECT w.id, n.tag
+FROM wide_feed w
+JOIN narrow_keys n ON w.id = n.id
+----
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
+
+# Narrow-table deadband: two narrow tables keep pure row-count build selection.
+statement ok
+CREATE TABLE narrow_small (id BIGINT NOT NULL, code VARCHAR NOT NULL)
+
+statement ok
+INSERT INTO narrow_small
+SELECT number, concat('c', number::VARCHAR)
+FROM numbers(500)
+
+query T
+EXPLAIN
+SELECT a.id, a.code, b.tag
+FROM narrow_small a
+JOIN narrow_keys b ON a.id = b.id
+----
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_small<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
+
+# Synthesized VARIANT columns (OBJECT_CONSTRUCT / array_transform inside a streaming view) must
+# use realistic constructor widths rather than 4 KiB per column, so a small view (500 rows) still
+# stays on Build against a much larger narrow table (15000 rows).
+statement ok
+CREATE TABLE narrow_large (id BIGINT NOT NULL, val BIGINT NOT NULL)
+
+statement ok
+INSERT INTO narrow_large
+SELECT number, number * 3
+FROM numbers(15000)
+
+statement ok
+CREATE OR REPLACE VIEW v_constructed_variants AS
+SELECT
+    id,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v01,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v02,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v03,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v04,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v05,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v06,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v07,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v08,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v09,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v10,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v11,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v12,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v13,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v14,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v15,
+    TRY_CAST(OBJECT_CONSTRUCT('a', id, 'b', code) AS VARIANT) AS v16,
+    TRY_CAST(array_transform([code], x -> x) AS VARIANT) AS v17
+FROM narrow_small
+
+query T
+EXPLAIN
+SELECT l.id, l.val, v.v01, v.v02, v.v03, v.v04, v.v05, v.v06, v.v07, v.v08,
+       v.v09, v.v10, v.v11, v.v12, v.v13, v.v14, v.v15, v.v16, v.v17
+FROM narrow_large l
+JOIN v_constructed_variants v ON l.id = v.id
+----
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_small<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_large<slt:ignore>
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_09_0075_cbo

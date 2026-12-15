@@ -197,9 +197,10 @@ impl CollectStatisticsOptimizer {
     async fn collect(&mut self, s_expr: &SExpr, collector: &mut TraceCollector) -> Result<SExpr> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns, column_data_types) = {
+                let (table_entry, columns, column_data_types, total_table_columns) = {
                     let metadata = self.metadata.read();
                     let mut column_data_types = HashMap::new();
+                    let mut total_table_columns = 0usize;
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
                         .filter_map(|column| match column {
@@ -212,6 +213,7 @@ impl CollectStatisticsOptimizer {
                                 path_indices,
                                 ..
                             }) => {
+                                total_table_columns += 1;
                                 let logical_type = DataType::from(data_type);
                                 column_data_types.insert(*column_index, logical_type.clone());
                                 if virtual_expr.is_none() && has_field_level_statistics(data_type) {
@@ -228,6 +230,20 @@ impl CollectStatisticsOptimizer {
                                     None
                                 }
                             }
+                            ColumnEntry::InternalColumn(internal) => {
+                                column_data_types.insert(
+                                    internal.column_index,
+                                    internal.internal_column.data_type(),
+                                );
+                                None
+                            }
+                            ColumnEntry::VirtualColumn(virtual_col) => {
+                                column_data_types.insert(
+                                    virtual_col.column_index,
+                                    DataType::from(&virtual_col.data_type),
+                                );
+                                None
+                            }
                             _ => None,
                         })
                         .collect::<Vec<_>>();
@@ -235,6 +251,7 @@ impl CollectStatisticsOptimizer {
                         metadata.table(scan.table_index).clone(),
                         columns,
                         column_data_types,
+                        total_table_columns,
                     )
                 };
                 let table = table_entry.table();
@@ -316,7 +333,6 @@ impl CollectStatisticsOptimizer {
                 }
 
                 let mut scan = scan.clone();
-                let total_table_columns = column_data_types.len();
                 scan.statistics = Arc::new(Statistics {
                     table_stats,
                     column_stats,

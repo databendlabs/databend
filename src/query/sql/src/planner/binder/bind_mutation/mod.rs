@@ -17,6 +17,7 @@ mod delete;
 mod in_place_update;
 mod merge;
 mod mutation_expression;
+mod source_lazy;
 mod update;
 
 pub use bind::MutationStrategy;

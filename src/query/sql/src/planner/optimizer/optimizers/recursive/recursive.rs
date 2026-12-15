@@ -20,11 +20,13 @@ use std::time::Instant;
 
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::Symbol;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
+use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleFactory;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::RulePtr;
@@ -33,9 +35,15 @@ use crate::optimizer::optimizers::rule::TransformResult;
 use crate::optimizer::pipeline::OptimizerTraceCollector;
 use crate::plans::RelOperator;
 
-/// Rules created once per run, in order, without the disabled ones. `None` stands for
-/// `TryApplyMaterializedView`, which depends on the output columns at each node.
-type PreparedRules = Vec<Option<RulePtr>>;
+/// Rules prepared once per run, in order, without the disabled ones.
+/// `MaterializedView` and `CommuteJoin` carry per-node column context.
+enum PreparedRule {
+    Static(RulePtr),
+    MaterializedView,
+    CommuteJoin,
+}
+
+type PreparedRules = Vec<PreparedRule>;
 
 /// Counters of one run, logged with the duration of the pass.
 #[derive(Clone, Copy, Default)]
@@ -150,8 +158,17 @@ impl RecursiveRuleOptimizer {
             mv_rules: self.prepare_rules(&[RuleID::TryApplyMaterializedView])?,
             stats: Cell::default(),
         };
-        let (s_expr, _) =
-            self.optimize_expression(s_expr, &run, self.materialized_view_output_columns.as_ref())?;
+        let required_columns = if self.rules.contains(&RuleID::CommuteJoin) {
+            self.ctx.get_output_columns()
+        } else {
+            None
+        };
+        let (s_expr, _) = self.optimize_expression(
+            s_expr,
+            &run,
+            self.materialized_view_output_columns.as_ref(),
+            required_columns.as_ref(),
+        )?;
         Ok((s_expr, run.stats.get()))
     }
 
@@ -160,8 +177,12 @@ impl RecursiveRuleOptimizer {
             .iter()
             .filter(|rule_id| !self.ctx.is_rule_disabled(**rule_id))
             .map(|rule_id| match rule_id {
-                RuleID::TryApplyMaterializedView => Ok(None),
-                _ => Ok(Some(RuleFactory::create_rule(*rule_id, self.ctx.clone())?)),
+                RuleID::TryApplyMaterializedView => Ok(PreparedRule::MaterializedView),
+                RuleID::CommuteJoin => Ok(PreparedRule::CommuteJoin),
+                _ => Ok(PreparedRule::Static(RuleFactory::create_rule(
+                    *rule_id,
+                    self.ctx.clone(),
+                )?)),
             })
             .collect()
     }
@@ -174,6 +195,7 @@ impl RecursiveRuleOptimizer {
         s_expr: SExpr,
         run: &Run,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
+        required_columns: Option<&ColumnSet>,
     ) -> Result<(SExpr, bool)> {
         let mut current = s_expr;
         let mut changed = false;
@@ -190,6 +212,7 @@ impl RecursiveRuleOptimizer {
                     run,
                     &run.mv_rules,
                     materialized_view_output_columns,
+                    required_columns,
                 )?
             {
                 current = new_expr;
@@ -202,13 +225,23 @@ impl RecursiveRuleOptimizer {
                     &current,
                     materialized_view_output_columns,
                 )?;
+            let child_required_columns = required_columns.map(|req| {
+                current
+                    .plan()
+                    .derive_children_required_columns(current.children.len(), req)
+            });
             let mut optimized_children = Vec::with_capacity(current.children.len());
             let mut children_changed = false;
-            for expr in std::mem::take(&mut current.children) {
+            for (idx, expr) in std::mem::take(&mut current.children)
+                .into_iter()
+                .enumerate()
+            {
+                let child_req = child_required_columns.as_ref().and_then(|v| v.get(idx));
                 let (optimized_child, child_changed) = self.optimize_expression(
                     Arc::unwrap_or_clone(expr),
                     run,
                     child_materialized_view_output_columns.as_ref(),
+                    child_req,
                 )?;
                 children_changed |= child_changed;
                 optimized_children.push(Arc::new(optimized_child));
@@ -226,6 +259,7 @@ impl RecursiveRuleOptimizer {
                 run,
                 &run.rules,
                 materialized_view_output_columns,
+                required_columns,
             )? {
                 Some(new_expr) => {
                     current = new_expr;
@@ -274,6 +308,7 @@ impl RecursiveRuleOptimizer {
         run: &Run,
         rules: &PreparedRules,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
+        required_columns: Option<&ColumnSet>,
     ) -> Result<Option<SExpr>> {
         let mut s_expr = s_expr.clone();
         // Evaluate once per call instead of once per rule.
@@ -281,10 +316,10 @@ impl RecursiveRuleOptimizer {
 
         for prepared in rules {
             let mv_rule;
+            let commute_rule;
             let rule: &dyn Rule = match prepared {
-                Some(rule) => rule.as_ref(),
-                None => {
-                    // `None` is `TryApplyMaterializedView`; it needs the node's output columns.
+                PreparedRule::Static(rule) => rule.as_ref(),
+                PreparedRule::MaterializedView => {
                     if materialized_view_output_columns.is_none() {
                         continue;
                     }
@@ -293,6 +328,13 @@ impl RecursiveRuleOptimizer {
                         materialized_view_output_columns.cloned(),
                     );
                     &mv_rule
+                }
+                PreparedRule::CommuteJoin => {
+                    commute_rule = RuleCommuteJoin::new_with_required_columns(
+                        self.ctx.get_stat_context().clone(),
+                        required_columns.cloned(),
+                    );
+                    &commute_rule
                 }
             };
             // For tracing only

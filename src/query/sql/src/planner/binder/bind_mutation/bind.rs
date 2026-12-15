@@ -355,6 +355,7 @@ impl Binder {
             distributed: false,
             row_id_shuffle: true,
             row_id_index: target_table_row_id_index,
+            source_lazy_tables: vec![],
             can_try_update_column_only: self.can_try_update_column_only(&matched_clauses),
             lock_guard,
             no_effect: false,
@@ -377,10 +378,36 @@ impl Binder {
 
         // rewrite async function and udf
         s_expr = self.rewrite_udf(&mut bind_context, s_expr)?;
-        if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan)
-            && mutation.mutation_type == MutationType::Merge
-        {
-            mutation.refresh_merge_required_columns();
+        if matches!(
+            s_expr.plan(),
+            RelOperator::Mutation(m) if m.mutation_type == MutationType::Merge
+        ) {
+            if self.ctx.get_settings().get_enable_merge_into_row_fetch()?
+                && let Some(child_arc) = s_expr.children.first().cloned()
+            {
+                let mut child = Arc::unwrap_or_clone(child_arc);
+                let source_lazy_tables = if let RelOperator::Mutation(m) = s_expr.plan() {
+                    super::source_lazy::prepare_merge_source_lazy_tables(
+                        &self.metadata,
+                        &mut child,
+                        m.target_table_index,
+                        &m.strategy,
+                        &m.matched_evaluators,
+                        &m.unmatched_evaluators,
+                    )?
+                } else {
+                    vec![]
+                };
+                if !source_lazy_tables.is_empty() {
+                    s_expr = s_expr.replace_children([Arc::new(child)]);
+                    if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan) {
+                        mutation.source_lazy_tables = source_lazy_tables;
+                    }
+                }
+            }
+            if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan) {
+                mutation.refresh_merge_required_columns();
+            }
         }
 
         Ok(Plan::DataMutation {

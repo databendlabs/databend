@@ -54,6 +54,9 @@ impl PreparedMutation {
         let mut mutation: Mutation = s_expr.plan().clone().try_into()?;
         // Logical simplification must not change the statement's result columns.
         let schema = mutation.schema();
+        // Seed required columns before logical passes so DPhyp and RuleCommuteJoin
+        // compute accurate projected row widths (especially with lazy MERGE columns).
+        opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
         let mut pipeline =
             query_logical_pipeline(opt_ctx.clone(), s_expr.child(0)?.clone(), None).await?;
         let input = pipeline.execute().await?;

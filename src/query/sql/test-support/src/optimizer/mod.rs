@@ -551,20 +551,34 @@ impl SExprVisitor for StatsApplier<'_> {
                     number_of_segments: stats.number_of_segments,
                 };
 
-                let column_data_types: HashMap<
+                let mut column_data_types: HashMap<
                     Symbol,
                     databend_common_expression::types::DataType,
-                > = metadata
-                    .columns_by_table_index(scan.table_index)
-                    .filter_map(|column| match column {
+                > = HashMap::new();
+                let mut total_table_columns = 0usize;
+                for column in metadata.columns_by_table_index(scan.table_index) {
+                    match column {
                         ColumnEntry::BaseTableColumn(BaseTableColumn {
                             column_index,
                             data_type,
                             ..
-                        }) => Some((*column_index, data_type.into())),
-                        _ => None,
-                    })
-                    .collect();
+                        }) => {
+                            total_table_columns += 1;
+                            column_data_types.insert(*column_index, data_type.into());
+                        }
+                        ColumnEntry::InternalColumn(internal) => {
+                            column_data_types.insert(
+                                internal.column_index,
+                                internal.internal_column.data_type(),
+                            );
+                        }
+                        ColumnEntry::VirtualColumn(virtual_col) => {
+                            column_data_types
+                                .insert(virtual_col.column_index, (&virtual_col.data_type).into());
+                        }
+                        _ => {}
+                    }
+                }
                 let mut new_scan = scan.clone();
                 new_scan.statistics = Arc::new(Statistics {
                     table_stats: Some(table_stats),
@@ -573,7 +587,7 @@ impl SExprVisitor for StatsApplier<'_> {
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                     approx_top_n: Default::default(),
-                    total_table_columns: column_data_types.len(),
+                    total_table_columns,
                     column_data_types,
                 });
 

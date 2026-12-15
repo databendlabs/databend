@@ -52,7 +52,9 @@ use rayon::prelude::*;
 use tokio::sync::Semaphore;
 
 use super::parquet_rows_fetcher::ParquetRowsFetcher;
+use super::parquet_rows_fetcher::RowFetchDecodedBlockCache;
 use super::parquet_rows_fetcher::RowFetchSegmentCache;
+use super::parquet_rows_fetcher::decoded_block_cache_bytes_for_memory_limit;
 use super::parquet_rows_fetcher::segment_cache_bytes_for_memory_limit;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
@@ -200,10 +202,13 @@ pub fn row_fetch_processor(
                 cur_rows: 0,
                 cur_bytes: 0,
             };
-            let segment_cache_bytes = segment_cache_bytes_for_memory_limit(
-                ctx.get_settings().get_max_memory_usage()? as usize,
-            );
+            let max_memory_usage = ctx.get_settings().get_max_memory_usage()? as usize;
+            let segment_cache_bytes = segment_cache_bytes_for_memory_limit(max_memory_usage);
             let fetched_segments = Arc::new(RowFetchSegmentCache::new(segment_cache_bytes));
+            let decoded_block_cache_bytes =
+                decoded_block_cache_bytes_for_memory_limit(max_memory_usage);
+            let decoded_blocks =
+                Arc::new(RowFetchDecodedBlockCache::new(decoded_block_cache_bytes));
 
             Ok(Box::new(move |input, output| {
                 Ok(TransformRowsFetcher::create(
@@ -218,6 +223,7 @@ pub fn row_fetch_processor(
                         max_io_requests,
                         semaphores.clone(),
                         fetched_segments.clone(),
+                        decoded_blocks.clone(),
                     ),
                     need_wrap_nullable,
                     fetched_data_types.clone(),

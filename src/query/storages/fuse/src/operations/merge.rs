@@ -85,6 +85,7 @@ impl FuseTable {
         ctx: Arc<dyn TableContext>,
         cluster_stats_gen: ClusterStatsGenerator,
         table_meta_timestamps: TableMetaTimestamps,
+        serialize_hll: bool,
     ) -> Result<BlockBuilder> {
         let new_schema: TableSchemaRef = self
             .schema_with_stream()
@@ -125,7 +126,7 @@ impl FuseTable {
             virtual_column_builder: None,
             json_path_statistics_builder,
             table_meta_timestamps,
-            serialize_hll: true,
+            serialize_hll,
             column_group_file: false,
         })
     }
@@ -139,7 +140,7 @@ impl FuseTable {
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<PipeItem> {
         let block_builder =
-            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps)?;
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps, true)?;
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
         let aggregator =
             MatchedAggregator::create(config, segment_locations, target_build_optimization);
@@ -155,7 +156,7 @@ impl FuseTable {
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<Arc<InPlacePatchShared>> {
         let block_builder =
-            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps)?;
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps, false)?;
         InPlacePatchShared::try_create(self, block_builder, segment_locations)
     }
 }
