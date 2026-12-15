@@ -19,10 +19,12 @@ use std::time::Instant;
 
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::Symbol;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleFactory;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -104,8 +106,16 @@ impl RecursiveRuleOptimizer {
     /// Run the optimizer on the given expression.
     #[recursive::recursive]
     pub fn optimize_sync(&self, s_expr: SExpr) -> Result<SExpr> {
-        let (s_expr, _) =
-            self.optimize_expression(s_expr, self.materialized_view_output_columns.as_ref())?;
+        let required_columns = if self.rules.contains(&RuleID::CommuteJoin) {
+            self.ctx.get_output_columns()
+        } else {
+            None
+        };
+        let (s_expr, _) = self.optimize_expression(
+            s_expr,
+            self.materialized_view_output_columns.as_ref(),
+            required_columns.as_ref(),
+        )?;
         Ok(s_expr)
     }
 
@@ -116,6 +126,7 @@ impl RecursiveRuleOptimizer {
         &self,
         s_expr: SExpr,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
+        required_columns: Option<&ColumnSet>,
     ) -> Result<(SExpr, bool)> {
         let mut current = s_expr;
         let mut changed = false;
@@ -130,6 +141,7 @@ impl RecursiveRuleOptimizer {
                     &current,
                     &[RuleID::TryApplyMaterializedView],
                     materialized_view_output_columns,
+                    required_columns,
                 )?
             {
                 current = new_expr;
@@ -142,12 +154,22 @@ impl RecursiveRuleOptimizer {
                     &current,
                     materialized_view_output_columns,
                 )?;
+            let child_required_columns = required_columns.map(|req| {
+                current
+                    .plan()
+                    .derive_children_required_columns(current.children.len(), req)
+            });
             let mut optimized_children = Vec::with_capacity(current.children.len());
             let mut children_changed = false;
-            for expr in std::mem::take(&mut current.children) {
+            for (idx, expr) in std::mem::take(&mut current.children)
+                .into_iter()
+                .enumerate()
+            {
+                let child_req = child_required_columns.as_ref().and_then(|v| v.get(idx));
                 let (optimized_child, child_changed) = self.optimize_expression(
                     Arc::unwrap_or_clone(expr),
                     child_materialized_view_output_columns.as_ref(),
+                    child_req,
                 )?;
                 children_changed |= child_changed;
                 optimized_children.push(Arc::new(optimized_child));
@@ -164,6 +186,7 @@ impl RecursiveRuleOptimizer {
                 &current,
                 self.rules,
                 materialized_view_output_columns,
+                required_columns,
             )? {
                 Some(new_expr) => {
                     current = new_expr;
@@ -211,6 +234,7 @@ impl RecursiveRuleOptimizer {
         s_expr: &SExpr,
         rules: &[RuleID],
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
+        required_columns: Option<&ColumnSet>,
     ) -> Result<Option<SExpr>> {
         let mut s_expr = s_expr.clone();
         // Evaluate once per call instead of once per rule.
@@ -235,6 +259,11 @@ impl RecursiveRuleOptimizer {
                         materialized_view_output_columns.cloned(),
                     ),
                 ) as crate::optimizer::optimizers::rule::RulePtr
+            } else if *rule_id == RuleID::CommuteJoin {
+                Box::new(RuleCommuteJoin::new_with_required_columns(
+                    self.ctx.get_stat_context().clone(),
+                    required_columns.cloned(),
+                )) as crate::optimizer::optimizers::rule::RulePtr
             } else {
                 RuleFactory::create_rule(*rule_id, self.ctx.clone())?
             };

@@ -130,6 +130,7 @@ pub use physical_replace_async_source::ReplaceAsyncSourcer;
 pub use physical_replace_deduplicate::*;
 pub use physical_replace_into::ReplaceInto;
 pub use physical_row_fetch::RowFetch;
+pub use physical_row_fetch::RowFetchBranch;
 pub use physical_sequence::*;
 pub use physical_sort::Sort;
 pub use physical_sort::SortStep;

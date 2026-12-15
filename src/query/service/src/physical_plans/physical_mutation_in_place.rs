@@ -562,7 +562,6 @@ impl PhysicalPlanBuilder {
         all_matched_guarded: bool,
     ) -> Result<PhysicalPlan> {
         let Mutation {
-            bind_context,
             matched_evaluators,
             unmatched_evaluators,
             target_table_index,
@@ -570,8 +569,6 @@ impl PhysicalPlanBuilder {
             distributed,
             row_id_index,
             row_id_shuffle,
-            database_name,
-            table_name,
             ..
         } = mutation;
         let target = InPlaceTarget::try_create(table, mutation)?;
@@ -611,14 +608,9 @@ impl PhysicalPlanBuilder {
             _ => matched_guard,
         };
         let input_schema = plan.output_schema()?;
+        let row_id_offset = input_schema.index_of(&row_id_index.to_string())?;
         if *distributed && *row_id_shuffle {
-            plan = build_block_id_shuffle_exchange(
-                plan,
-                bind_context,
-                input_schema.clone(),
-                database_name,
-                table_name,
-            )?;
+            plan = build_block_id_shuffle_exchange(plan, input_schema.clone(), row_id_offset)?;
         }
 
         let payload = payload_columns
@@ -653,7 +645,7 @@ impl PhysicalPlanBuilder {
             table_info: table_info.clone(),
             target_table_index: *target_table_index,
             strategy: strategy.clone(),
-            row_id_offset: input_schema.index_of(&row_id_index.to_string())?,
+            row_id_offset,
             payload,
             matched_guard,
             spec,

@@ -54,7 +54,6 @@ use super::cow_pipeline::BatchCompletion;
 use super::cow_pipeline::ByteBudget;
 use super::cow_pipeline::ByteBudgetPermit;
 use super::cow_pipeline::MatchedBlockUploadTask;
-use super::cow_pipeline::coalesce_cow_full_block_read_settings;
 use super::cow_pipeline::compute_matched_prefetch_width;
 use super::cow_pipeline::compute_matched_upload_width;
 use super::cow_pipeline::impl_stage_meta;
@@ -155,7 +154,7 @@ impl InPlacePatchShared {
             segment_locations: AHashMap::from_iter(segment_locations),
             segments: Mutex::new(AHashMap::new()),
             started_prefixes: Mutex::new(HashSet::new()),
-            read_settings: coalesce_cow_full_block_read_settings(ReadSettings::from_ctx(&ctx)?),
+            read_settings: ReadSettings::from_ctx(&ctx)?,
             ctx,
             file_owner,
             block_builder,

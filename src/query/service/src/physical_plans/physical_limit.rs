@@ -315,6 +315,8 @@ impl PhysicalPlanBuilder {
                 need_wrap_nullable: false,
                 cache_policy: CachePolicy::DEFAULT,
                 enable_block_id_repartition: false,
+                branch: crate::physical_plans::RowFetchBranch::All,
+                base_input_schema: None,
                 stat_info: Some(stat_info.clone()),
             });
         }

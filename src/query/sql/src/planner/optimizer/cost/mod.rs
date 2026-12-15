@@ -15,6 +15,7 @@
 mod broadcast_budget;
 #[allow(clippy::module_inception)]
 mod cost;
+pub(crate) mod row_width;
 
 pub(crate) use broadcast_budget::eval_bcast;
 pub use cost::Cost;

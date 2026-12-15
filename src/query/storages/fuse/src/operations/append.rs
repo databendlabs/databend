@@ -47,6 +47,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
 use crate::io::StreamBlockProperties;
+use crate::operations::ClusterPrefixCompactBuilder;
 use crate::operations::SharedVectorLayout;
 use crate::operations::TransformBlockBuilder;
 use crate::operations::TransformBlockWriter;
@@ -95,6 +96,9 @@ impl FuseTable {
             });
         } else {
             let block_thresholds = self.get_block_thresholds();
+            let schema: Arc<DataSchema> =
+                DataSchema::from(&self.schema().remove_virtual_computed_fields()).into();
+            let mut eval_already_applied = false;
             if self.use_hash_write_distribution() {
                 pipeline
                     .add_accumulating_transformer(|| BlockCompactBuilder::new(block_thresholds));
@@ -105,12 +109,46 @@ impl FuseTable {
                 let max_threads = ctx.get_settings().get_max_threads()? as usize;
                 build_split_only_block_pipeline(pipeline, block_thresholds, max_threads)?;
             } else {
-                build_compact_block_pipeline(pipeline, block_thresholds)?;
+                let cluster_stats_gen =
+                    self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, schema.clone())?;
+                if let Some(prefix_key_offset) = cluster_stats_gen.linear_prefix_key_offset() {
+                    let num_input_columns = schema.num_fields();
+                    if !cluster_stats_gen.eval_operators.is_empty() {
+                        let eval_operators = cluster_stats_gen.eval_operators.clone();
+                        let func_ctx2 = cluster_stats_gen.func_ctx.clone();
+                        pipeline.add_transformer(move || {
+                            CompoundBlockOperator::new(
+                                eval_operators.clone(),
+                                func_ctx2.clone(),
+                                num_input_columns,
+                            )
+                        });
+                    }
+                    eval_already_applied = true;
+                    let output_len = pipeline.output_len();
+                    pipeline.try_resize(1)?;
+                    pipeline.add_accumulating_transformer(move || {
+                        ClusterPrefixCompactBuilder::new(
+                            block_thresholds,
+                            prefix_key_offset,
+                            num_input_columns,
+                        )
+                    });
+                    pipeline.try_resize(output_len)?;
+                    pipeline.add_block_meta_transformer(|| TransformCompactBlock);
+                } else {
+                    build_compact_block_pipeline(pipeline, block_thresholds)?;
+                }
             }
 
-            let schema = DataSchema::from(self.schema()).into();
-            let cluster_stats_gen =
-                self.cluster_gen_for_append(ctx.clone(), pipeline, block_thresholds, Some(schema))?;
+            let cluster_stats_gen = self.cluster_gen_for_append_impl(
+                ctx.clone(),
+                pipeline,
+                block_thresholds,
+                Some(schema),
+                false,
+                eval_already_applied,
+            )?;
 
             if !self.use_hash_write_distribution() {
                 // Resize after compaction and layout preparation: whole blocks
@@ -147,13 +185,51 @@ impl FuseTable {
         transform_len: usize,
         need_match: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema = DataSchema::from(self.schema_with_stream()).into();
+        self.cluster_gen_for_append_with_specified_len_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            transform_len,
+            need_match,
+            false,
+        )
+    }
+
+    pub fn cluster_gen_for_append_with_specified_len_pre_evaluated(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        block_thresholds: BlockThresholds,
+        transform_len: usize,
+        need_match: bool,
+    ) -> Result<ClusterStatsGenerator> {
+        self.cluster_gen_for_append_with_specified_len_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            transform_len,
+            need_match,
+            true,
+        )
+    }
+
+    fn cluster_gen_for_append_with_specified_len_impl(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        block_thresholds: BlockThresholds,
+        transform_len: usize,
+        need_match: bool,
+        eval_already_applied: bool,
+    ) -> Result<ClusterStatsGenerator> {
+        let input_schema: Arc<DataSchema> =
+            DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into();
+        let num_input_columns = input_schema.num_fields();
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
-        if !cluster_stats_gen.eval_operators.is_empty() {
+        if !eval_already_applied && !cluster_stats_gen.eval_operators.is_empty() {
             let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
             let func_ctx2 = cluster_stats_gen.func_ctx.clone();
             let mut builder = pipeline.try_create_transform_pipeline_builder_with_len(
                 move || {
@@ -238,7 +314,14 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, false)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            false,
+            false,
+        )
     }
 
     pub fn cluster_gen_for_update(
@@ -248,7 +331,14 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, true)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            true,
+            false,
+        )
     }
 
     fn cluster_gen_for_append_impl(
@@ -258,15 +348,31 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
         rewrite_replaced_block: bool,
+        eval_already_applied: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema =
-            modified_schema.unwrap_or(DataSchema::from(self.schema_with_stream()).into());
+        let (input_schema, num_input_columns): (Arc<DataSchema>, usize) = match modified_schema {
+            Some(schema) => {
+                let num_cols = schema.num_fields().max(
+                    self.schema()
+                        .remove_virtual_computed_fields()
+                        .fields()
+                        .len(),
+                );
+                (schema, num_cols)
+            }
+            None => {
+                let schema: Arc<DataSchema> =
+                    DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields())
+                        .into();
+                let num_cols = schema.num_fields();
+                (schema, num_cols)
+            }
+        };
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
-        if !cluster_stats_gen.eval_operators.is_empty() {
+        if !eval_already_applied && !cluster_stats_gen.eval_operators.is_empty() {
             let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
             let func_ctx2 = cluster_stats_gen.func_ctx.clone();
 
             pipeline.add_transformer(move || {

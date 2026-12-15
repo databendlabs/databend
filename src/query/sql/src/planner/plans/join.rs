@@ -569,7 +569,46 @@ impl Join {
         }
 
         let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
-        let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
+        let left_stat = rel_expr.derive_cardinality_child(0, &stat_ctx)?;
+        let left_prop = rel_expr.derive_relational_prop_child(0)?;
+        let right_stat = rel_expr.derive_cardinality_child(1, &stat_ctx)?;
+        let right_prop = rel_expr.derive_relational_prop_child(1)?;
+        let summarize_child =
+            |child_idx: usize| -> crate::optimizer::cost::row_width::SubtreeSummary {
+                match rel_expr {
+                    RelExpr::PExpr { expr } => expr
+                        .child(child_idx)
+                        .ok()
+                        .map(crate::optimizer::cost::row_width::summarize_p_expr)
+                        .unwrap_or_default(),
+                    RelExpr::SExpr { expr } => expr
+                        .child(child_idx)
+                        .ok()
+                        .map(crate::optimizer::cost::row_width::summarize_s_expr)
+                        .unwrap_or_default(),
+                    RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
+                        .children
+                        .get(child_idx)
+                        .map(|&g| crate::optimizer::cost::row_width::summarize_memo_group(memo, g))
+                        .unwrap_or_default(),
+                }
+            };
+        let left_sum = summarize_child(0);
+        let right_sum = summarize_child(1);
+        let left_width = crate::optimizer::cost::row_width::estimate_row_width(
+            &left_prop.output_columns,
+            Some(&left_stat),
+            &left_sum,
+        );
+        let right_width = crate::optimizer::cost::row_width::estimate_row_width(
+            &right_prop.output_columns,
+            Some(&right_stat),
+            &right_sum,
+        );
+        let left_factor = crate::optimizer::cost::row_width::row_width_factor(left_width.row_bytes);
+        let right_factor =
+            crate::optimizer::cost::row_width::row_width_factor(right_width.row_bytes);
+        let left_cardinality = left_stat.cardinality;
         let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
             ctx.get_cluster().nodes.len().saturating_sub(1) as f64
         } else {
@@ -577,7 +616,7 @@ impl Join {
             1000.0
         };
 
-        Ok(eff_rows * broadcast_join_threshold < left_cardinality)
+        Ok(eff_rows * right_factor * broadcast_join_threshold < left_cardinality * left_factor)
     }
 }
 

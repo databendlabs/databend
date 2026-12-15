@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::NUM_ROW_ID_PREFIX_BITS;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -30,7 +31,6 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::PREDICATE_COLUMN_NAME;
-use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
@@ -66,6 +66,9 @@ use databend_common_sql::parse_computed_field_index_expr;
 use databend_common_sql::plans::BoundColumnRef;
 use databend_common_sql::plans::ConstantExpr;
 use databend_common_sql::plans::FunctionCall;
+use databend_common_sql::plans::JoinType;
+use databend_common_sql::plans::PhysicalRelOperator;
+use databend_common_sql::plans::SourceLazyTable;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformMatchedBlockMutation;
@@ -92,6 +95,7 @@ use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PartialUpdateWrite;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::RowFetch;
+use crate::physical_plans::RowFetchBranch;
 use crate::physical_plans::format::MutationFormatter;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -270,7 +274,8 @@ impl IPhysicalPlan for Mutation {
         let table = FuseTable::try_from_table(tbl.as_ref())?;
         let block_thresholds = table.get_block_thresholds();
 
-        let input_schema = DataSchema::from(table.schema_with_stream()).into();
+        let input_schema =
+            DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()).into();
         let cluster_stats_gen =
             table.get_cluster_stats_gen(builder.ctx.clone(), 0, block_thresholds, input_schema)?;
 
@@ -425,6 +430,7 @@ impl PhysicalPlanBuilder {
             distributed,
             predicate_column_index,
             row_id_index,
+            source_lazy_tables,
             row_id_shuffle,
             no_effect,
             truncate_table,
@@ -483,8 +489,27 @@ impl PhysicalPlanBuilder {
                 }
             }
         }
+        // Re-verify candidate source lazy tables against the finalized physical PExpr
+        // (e.g. an optimizer pass may fold a source scan to ConstantTableScan or rewrite to an MV).
+        let (active_source_lazy_tables, active_source_lazy_cols) = if mutation.in_place.is_none() {
+            verify_pexpr_source_lazy_tables(s_expr.child(0)?, source_lazy_tables)
+        } else {
+            (vec![], ColumnSet::new())
+        };
+        for src in source_lazy_tables {
+            if !active_source_lazy_tables
+                .iter()
+                .any(|active| active.table_index == src.table_index)
+            {
+                required.extend(src.lazy_columns.iter().copied());
+            }
+        }
+        for src in &active_source_lazy_tables {
+            required.insert(src.row_id_index);
+        }
+
         // Not-matched expressions are evaluated on the not-matched branch directly.
-        // That branch may bypass RowFetch, so these columns must be in the mutation input.
+        // Columns not covered by active source-side RowFetch must be in the mutation input.
         let mut unmatched_required = BTreeSet::new();
         for unmatched_evaluator in unmatched_evaluators {
             if let Some(condition) = &unmatched_evaluator.condition {
@@ -496,7 +521,11 @@ impl PhysicalPlanBuilder {
                 value.collect_used_columns(&mut unmatched_required);
             }
         }
-        required.extend(unmatched_required);
+        required.extend(
+            unmatched_required
+                .into_iter()
+                .filter(|col| !active_source_lazy_cols.contains(col)),
+        );
         for filter_value in direct_filter {
             filter_value.collect_used_columns(&mut maybe_udfs);
         }
@@ -702,10 +731,8 @@ impl PhysicalPlanBuilder {
         if *distributed && *row_id_shuffle && !is_not_matched_only {
             plan = build_block_id_shuffle_exchange(
                 plan,
-                bind_context,
                 mutation_input_schema.clone(),
-                database_name,
-                &table_name,
+                row_id_offset,
             )?;
         }
 
@@ -743,20 +770,211 @@ impl PhysicalPlanBuilder {
             });
         }
 
-        // Construct row fetch plan for remaining needed lazy columns.
-        if let Some(lazy_columns) = lazy_columns {
-            plan = build_mutation_row_fetch(
-                plan,
-                metadata.clone(),
-                mutation_input_schema.clone(),
-                strategy.clone(),
-                lazy_columns,
-                *target_table_index,
-                row_id_offset,
-            )?;
+        // Collect columns needed by matched vs unmatched clauses after pre-RowFetch guard.
+        let mut matched_needed_cols = ColumnSet::new();
+        for ev in matched_evaluators {
+            if !single_matched_pre_filtered && let Some(cond) = &ev.condition {
+                cond.collect_used_columns(&mut matched_needed_cols);
+            }
+            if let Some(update) = &ev.update {
+                for rhs in update.values() {
+                    rhs.collect_used_columns(&mut matched_needed_cols);
+                }
+            }
+        }
+        let mut unmatched_needed_cols = ColumnSet::new();
+        for ev in unmatched_evaluators {
+            if let Some(cond) = &ev.condition {
+                cond.collect_used_columns(&mut unmatched_needed_cols);
+            }
+            for val in &ev.values {
+                val.collect_used_columns(&mut unmatched_needed_cols);
+            }
         }
 
-        let output_schema = plan.output_schema()?;
+        let mut matched_schema = mutation_input_schema.clone();
+        let mut unmatched_schema = mutation_input_schema.clone();
+
+        // Construct RowFetch plans for source and target lazy columns.
+        match strategy {
+            MutationStrategy::NotMatchedOnly => {
+                let mut repartition = true;
+                for src in &active_source_lazy_tables {
+                    let cols: ColumnSet = src
+                        .lazy_columns
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            unmatched_needed_cols.contains(c)
+                                && !unmatched_schema.has_field(&c.to_string())
+                        })
+                        .collect();
+                    if cols.is_empty() {
+                        continue;
+                    }
+                    let src_row_id_offset =
+                        mutation_input_schema.index_of(&src.row_id_index.to_string())?;
+                    let (new_plan, new_schema) = build_mutation_row_fetch(
+                        plan,
+                        metadata.clone(),
+                        unmatched_schema.clone(),
+                        cols,
+                        src.table_index,
+                        src_row_id_offset,
+                        false,
+                        RowFetchBranch::All,
+                        repartition,
+                    )?;
+                    plan = new_plan;
+                    unmatched_schema = new_schema;
+                    repartition = false;
+                }
+            }
+            MutationStrategy::MatchedOnly => {
+                let mut repartition = true;
+                if let Some(target_lazy) = lazy_columns {
+                    let (new_plan, new_schema) = build_mutation_row_fetch(
+                        plan,
+                        metadata.clone(),
+                        matched_schema.clone(),
+                        target_lazy,
+                        *target_table_index,
+                        row_id_offset,
+                        false,
+                        RowFetchBranch::All,
+                        repartition,
+                    )?;
+                    plan = new_plan;
+                    matched_schema = new_schema;
+                    repartition = false;
+                }
+                for src in &active_source_lazy_tables {
+                    let cols: ColumnSet = src
+                        .lazy_columns
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            matched_needed_cols.contains(c)
+                                && !matched_schema.has_field(&c.to_string())
+                        })
+                        .collect();
+                    if cols.is_empty() {
+                        continue;
+                    }
+                    let src_row_id_offset =
+                        mutation_input_schema.index_of(&src.row_id_index.to_string())?;
+                    let (new_plan, new_schema) = build_mutation_row_fetch(
+                        plan,
+                        metadata.clone(),
+                        matched_schema.clone(),
+                        cols,
+                        src.table_index,
+                        src_row_id_offset,
+                        false,
+                        RowFetchBranch::All,
+                        repartition,
+                    )?;
+                    plan = new_plan;
+                    matched_schema = new_schema;
+                    repartition = false;
+                }
+            }
+            MutationStrategy::MixedMatched => {
+                // Source lazy tables first: share a single MatchedAndUnmatched RowFetch when both
+                // branches need the same source columns, otherwise split cleanly per branch.
+                for src in &active_source_lazy_tables {
+                    let m_cols: ColumnSet = src
+                        .lazy_columns
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            matched_needed_cols.contains(c)
+                                && !matched_schema.has_field(&c.to_string())
+                        })
+                        .collect();
+                    let u_cols: ColumnSet = src
+                        .lazy_columns
+                        .iter()
+                        .copied()
+                        .filter(|c| {
+                            unmatched_needed_cols.contains(c)
+                                && !unmatched_schema.has_field(&c.to_string())
+                        })
+                        .collect();
+                    if m_cols.is_empty() && u_cols.is_empty() {
+                        continue;
+                    }
+                    let src_row_id_offset =
+                        mutation_input_schema.index_of(&src.row_id_index.to_string())?;
+                    if !m_cols.is_empty() && m_cols == u_cols && matched_schema == unmatched_schema
+                    {
+                        let (new_plan, new_schema) = build_mutation_row_fetch(
+                            plan,
+                            metadata.clone(),
+                            matched_schema.clone(),
+                            m_cols,
+                            src.table_index,
+                            src_row_id_offset,
+                            false,
+                            RowFetchBranch::MatchedAndUnmatched,
+                            false,
+                        )?;
+                        plan = new_plan;
+                        matched_schema = new_schema.clone();
+                        unmatched_schema = new_schema;
+                    } else {
+                        if !m_cols.is_empty() {
+                            let (new_plan, new_schema) = build_mutation_row_fetch(
+                                plan,
+                                metadata.clone(),
+                                matched_schema.clone(),
+                                m_cols,
+                                src.table_index,
+                                src_row_id_offset,
+                                false,
+                                RowFetchBranch::MatchedOnly,
+                                false,
+                            )?;
+                            plan = new_plan;
+                            matched_schema = new_schema;
+                        }
+                        if !u_cols.is_empty() {
+                            let (new_plan, new_schema) = build_mutation_row_fetch(
+                                plan,
+                                metadata.clone(),
+                                unmatched_schema.clone(),
+                                u_cols,
+                                src.table_index,
+                                src_row_id_offset,
+                                false,
+                                RowFetchBranch::UnmatchedOnly,
+                                false,
+                            )?;
+                            plan = new_plan;
+                            unmatched_schema = new_schema;
+                        }
+                    }
+                }
+                if let Some(target_lazy) = lazy_columns {
+                    let (new_plan, new_schema) = build_mutation_row_fetch(
+                        plan,
+                        metadata.clone(),
+                        matched_schema.clone(),
+                        target_lazy,
+                        *target_table_index,
+                        row_id_offset,
+                        true,
+                        RowFetchBranch::MatchedOnly,
+                        false,
+                    )?;
+                    plan = new_plan;
+                    matched_schema = new_schema;
+                }
+            }
+            MutationStrategy::Direct => {}
+        }
+
+        let output_schema = matched_schema.clone();
 
         // transform unmatched for insert
         // reference to func `build_eval_scalar`
@@ -767,10 +985,8 @@ impl PhysicalPlanBuilder {
             );
 
         for item in unmatched_evaluators {
-            // The not-matched branch may bypass RowFetch (see RowFetch on MutationSplit),
-            // so expressions must be bound against the original mutation input schema.
             let filter = if let Some(filter_expr) = &item.condition {
-                Some(self.scalar_expr_to_remote_expr(filter_expr, mutation_input_schema.clone())?)
+                Some(self.scalar_expr_to_remote_expr(filter_expr, unmatched_schema.clone())?)
             } else {
                 None
             };
@@ -778,9 +994,8 @@ impl PhysicalPlanBuilder {
             let mut values_exprs = Vec::<RemoteExpr>::with_capacity(item.values.len());
 
             for scalar_expr in &item.values {
-                values_exprs.push(
-                    self.scalar_expr_to_remote_expr(scalar_expr, mutation_input_schema.clone())?,
-                )
+                values_exprs
+                    .push(self.scalar_expr_to_remote_expr(scalar_expr, unmatched_schema.clone())?)
             }
 
             unmatched.push((item.source_schema.clone(), filter, values_exprs))
@@ -879,7 +1094,8 @@ impl PhysicalPlanBuilder {
             field_index_of_input_schema: field_index_of_input_schema.clone(),
             strategy: strategy.clone(),
             row_id_idx: row_id_offset,
-            unmatched_schema: mutation_input_schema,
+            unmatched_schema,
+            matched_schema: Some(matched_schema),
             meta: PhysicalPlanMeta::new("MutationManipulate"),
             target_table_index: *target_table_index,
             direct_update_without_predicate,
@@ -965,31 +1181,112 @@ impl PhysicalPlanBuilder {
     }
 }
 
-pub fn build_block_id_shuffle_exchange(
-    plan: PhysicalPlan,
-    bind_context: &BindContext,
-    mutation_input_schema: Arc<DataSchema>,
-    database_name: &str,
-    table_name: &str,
-) -> Result<PhysicalPlan> {
-    let mut row_id_column = None;
-    for column_binding in bind_context.columns.iter() {
-        if BindContext::match_column_binding(
-            Some(database_name),
-            Some(table_name),
-            ROW_ID_COL_NAME,
-            column_binding,
-        ) {
-            row_id_column = Some(ScalarExpr::BoundColumnRef(BoundColumnRef {
-                span: None,
-                column: column_binding.clone(),
-            }));
-            break;
+fn count_pexpr_scans(expr: &PExpr, counts: &mut HashMap<usize, usize>) {
+    if let PhysicalRelOperator::Scan(scan) = expr.plan() {
+        *counts.entry(scan.table_index).or_default() += 1;
+    }
+    for child in expr.children() {
+        count_pexpr_scans(child, counts);
+    }
+}
+
+fn collect_preserved_pexpr_scans(expr: &PExpr, out: &mut BTreeSet<usize>) {
+    match expr.plan() {
+        PhysicalRelOperator::Scan(scan) if scan.change_type.is_none() => {
+            out.insert(scan.table_index);
+        }
+        PhysicalRelOperator::Filter(_)
+        | PhysicalRelOperator::EvalScalar(_)
+        | PhysicalRelOperator::Window(_)
+        | PhysicalRelOperator::WindowGroup(_)
+        | PhysicalRelOperator::Sort(_)
+        | PhysicalRelOperator::Udf(_)
+        | PhysicalRelOperator::AsyncFunction(_)
+        | PhysicalRelOperator::Exchange(_) => {
+            if let Ok(child) = expr.child(0) {
+                collect_preserved_pexpr_scans(child, out);
+            }
+        }
+        PhysicalRelOperator::Limit(limit) if limit.lazy_columns.is_empty() => {
+            if let Ok(child) = expr.child(0) {
+                collect_preserved_pexpr_scans(child, out);
+            }
+        }
+        PhysicalRelOperator::TopN(top_n) if top_n.lazy_columns.is_empty() => {
+            if let Ok(child) = expr.child(0) {
+                collect_preserved_pexpr_scans(child, out);
+            }
+        }
+        PhysicalRelOperator::Join(join) => match join.join_type {
+            JoinType::Inner | JoinType::Cross => {
+                if let Ok(c) = expr.child(0) {
+                    collect_preserved_pexpr_scans(c, out);
+                }
+                if let Ok(c) = expr.child(1) {
+                    collect_preserved_pexpr_scans(c, out);
+                }
+            }
+            JoinType::Left
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::LeftMark
+            | JoinType::LeftSingle => {
+                if let Ok(c) = expr.child(0) {
+                    collect_preserved_pexpr_scans(c, out);
+                }
+            }
+            JoinType::Right
+            | JoinType::RightSemi
+            | JoinType::RightAnti
+            | JoinType::RightMark
+            | JoinType::RightSingle => {
+                if let Ok(c) = expr.child(1) {
+                    collect_preserved_pexpr_scans(c, out);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn verify_pexpr_source_lazy_tables(
+    input: &PExpr,
+    candidates: &[SourceLazyTable],
+) -> (Vec<SourceLazyTable>, ColumnSet) {
+    if candidates.is_empty() {
+        return (vec![], ColumnSet::new());
+    }
+    let mut scan_counts = HashMap::new();
+    count_pexpr_scans(input, &mut scan_counts);
+    let mut preserved = BTreeSet::new();
+    collect_preserved_pexpr_scans(input, &mut preserved);
+
+    let mut active = Vec::new();
+    let mut lazy_cols = ColumnSet::new();
+    for src in candidates {
+        if preserved.contains(&src.table_index)
+            && scan_counts.get(&src.table_index).copied().unwrap_or(0) == 1
+        {
+            lazy_cols.extend(src.lazy_columns.iter().copied());
+            active.push(src.clone());
         }
     }
-    let row_id_column = row_id_column.ok_or_else(|| ErrorCode::Internal("It's a bug"))?;
+    (active, lazy_cols)
+}
 
-    let row_id_expr = row_id_column.type_check_in(mutation_input_schema.as_ref())?;
+pub fn build_block_id_shuffle_exchange(
+    plan: PhysicalPlan,
+    mutation_input_schema: Arc<DataSchema>,
+    row_id_offset: usize,
+) -> Result<PhysicalPlan> {
+    let field = mutation_input_schema.field(row_id_offset);
+    let row_id_expr = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: row_id_offset,
+        data_type: field.data_type().clone(),
+        display_name: field.name().clone(),
+    });
 
     let block_id_shuffle_key = local_fn!("bit_and").call(vec![
         local_fn!("bit_shift_right").call(vec![
@@ -1017,24 +1314,26 @@ pub fn build_block_id_shuffle_exchange(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mutation_row_fetch(
     plan: PhysicalPlan,
     metadata: MetadataRef,
-    mutation_input_schema: Arc<DataSchema>,
-    strategy: MutationStrategy,
+    branch_input_schema: Arc<DataSchema>,
     lazy_columns: ColumnSet,
-    target_table_index: usize,
+    table_index: usize,
     row_id_offset: usize,
-) -> Result<PhysicalPlan> {
+    need_wrap_nullable: bool,
+    branch: RowFetchBranch,
+    enable_block_id_repartition: bool,
+) -> Result<(PhysicalPlan, Arc<DataSchema>)> {
     let metadata = metadata.read();
 
     let lazy_columns = lazy_columns
         .iter()
-        .filter(|index| !mutation_input_schema.has_field(&index.to_string())) // If the column is already in the input schema, we don't need to fetch it.
+        .filter(|index| !branch_input_schema.has_field(&index.to_string()))
         .cloned()
         .collect::<Vec<_>>();
     let mut has_inner_column = false;
-    let need_wrap_nullable = matches!(strategy, MutationStrategy::MixedMatched);
     let fetched_fields: Vec<DataField> = lazy_columns
         .iter()
         .map(|index| {
@@ -1052,10 +1351,17 @@ fn build_mutation_row_fetch(
         })
         .collect();
 
-    let source = metadata
-        .get_table_source(&target_table_index)
-        .unwrap()
+    let mut source = metadata
+        .get_table_source(&table_index)
+        .ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "Table source not found for lazy RowFetch table index {}",
+                table_index
+            ))
+        })?
         .clone();
+    // RowFetch reads blocks via TableInfo's pinned snapshot and never uses scan partitions.
+    source.parts = Partitions::default();
     let table_schema = source.source_info.schema();
     let cols_to_fetch = PhysicalPlanBuilder::build_projection(
         &metadata,
@@ -1072,7 +1378,11 @@ fn build_mutation_row_fetch(
         need_wrap_nullable,
     )?;
 
-    Ok(PhysicalPlan::new(RowFetch {
+    let mut next_fields = branch_input_schema.fields().clone();
+    next_fields.extend_from_slice(&fetched_fields);
+    let next_schema = Arc::new(DataSchema::new(next_fields));
+
+    let row_fetch = PhysicalPlan::new(RowFetch {
         input: plan,
         source: Box::new(source),
         row_id_col_offset: row_id_offset,
@@ -1081,10 +1391,13 @@ fn build_mutation_row_fetch(
         need_wrap_nullable,
         // Populate caches so repeated flushes and CoW block rewrites avoid cold S3 re-reads.
         cache_policy: CachePolicy::DEFAULT,
-        enable_block_id_repartition: true,
+        enable_block_id_repartition,
+        branch,
+        base_input_schema: Some(branch_input_schema),
         stat_info: None,
         meta: PhysicalPlanMeta::new("RowFetch"),
-    }))
+    });
+    Ok((row_fetch, next_schema))
 }
 
 #[allow(clippy::too_many_arguments)]
