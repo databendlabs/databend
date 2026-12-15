@@ -83,6 +83,9 @@ use crate::plans::VisitorMut as _;
 struct RemoveIdentifierQuote;
 
 impl VisitorMut for RemoveIdentifierQuote {
+    type Error = !;
+    type Break = ();
+
     fn visit_identifier(&mut self, ident: &mut Identifier) -> std::result::Result<VisitControl, !> {
         if !ident.is_hole() && !ident.is_variable() {
             ident.quote = None;
