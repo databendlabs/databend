@@ -71,22 +71,31 @@ fn eval_budget(
 }
 
 pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, join: &Join) -> Result<(bool, f64)> {
+    eval_bcast_with_required(c, r, join, None)
+}
+
+pub(crate) fn eval_bcast_with_required(
+    c: &dyn TableContext,
+    r: &RelExpr,
+    join: &Join,
+    explicit_required: Option<&ColumnSet>,
+) -> Result<(bool, f64)> {
     let s = c.get_settings();
     let sc = StatContext::new(c.get_function_context()?, &s);
     let bstat = r.derive_cardinality_child(1, &sc)?;
     let bprop = r.derive_relational_prop_child(1)?;
-    let required_build_cols = match r {
+    let parent_req = explicit_required.or_else(|| match r {
         RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => memo
             .group(expr.group_index)
             .ok()
-            .and_then(|g| g.required_columns.as_subset())
-            .map(|parent_req| {
-                let mut required = join.build_required_columns(parent_req);
-                required.retain(|col| bprop.output_columns.contains(col));
-                required
-            }),
+            .and_then(|g| g.required_columns.as_subset()),
         RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
-    };
+    });
+    let required_build_cols = parent_req.map(|req| {
+        let mut required = join.build_required_columns(req);
+        required.retain(|col| bprop.output_columns.contains(col));
+        required
+    });
     let sum = match r {
         RelExpr::PExpr { expr } => {
             Cow::Owned(expr.child(1).ok().map(summarize_p_expr).unwrap_or_default())

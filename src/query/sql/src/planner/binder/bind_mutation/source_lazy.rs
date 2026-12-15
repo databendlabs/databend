@@ -97,7 +97,7 @@ fn collect_preserved_source_scans(
             JoinType::Left
             | JoinType::LeftSemi
             | JoinType::LeftAnti
-            | JoinType::LeftMark
+            | JoinType::RightMark
             | JoinType::LeftSingle => {
                 if let Ok(c) = expr.child(0) {
                     collect_preserved_source_scans(c, target_table_index, out);
@@ -106,7 +106,7 @@ fn collect_preserved_source_scans(
             JoinType::Right
             | JoinType::RightSemi
             | JoinType::RightAnti
-            | JoinType::RightMark
+            | JoinType::LeftMark
             | JoinType::RightSingle => {
                 if let Ok(c) = expr.child(1) {
                     collect_preserved_source_scans(c, target_table_index, out);

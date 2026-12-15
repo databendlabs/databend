@@ -18,6 +18,7 @@ mod cost;
 pub(crate) mod row_width;
 
 pub(crate) use broadcast_budget::eval_bcast;
+pub(crate) use broadcast_budget::eval_bcast_with_required;
 pub use cost::Cost;
 pub use cost::CostContext;
 pub use cost::CostModel;
