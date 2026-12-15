@@ -179,8 +179,10 @@ pub(super) async fn optimize_mutation(
             // each block to exactly one node. Every node then already holds all matched rows
             // of the blocks it rewrites, so the post-scan block_id shuffle can be skipped.
             // A `Direct` mutation needs no check: its input ends at `MutationSource`, not
-            // `Scan`, and it has no such shuffle.
+            // `Scan`, and it has no such shuffle. An in-place UPDATE ... FROM whose join was
+            // folded away keeps the shuffle; only the join case below lifts it.
             if mutation.distributed
+                && mutation.in_place.is_none()
                 && target_is_local_input(&planned_input, mutation.target_table_index)?
             {
                 mutation.row_id_shuffle = false;

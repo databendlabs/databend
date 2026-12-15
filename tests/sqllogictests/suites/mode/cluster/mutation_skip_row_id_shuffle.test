@@ -184,6 +184,41 @@ CommitSink
                             ├── apply join filters: [#0]
                             └── estimated rows: 4.00
 
+# An in-place UPDATE ... FROM keeps the Hash exchange on `_row_id` when its join is folded away.
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query T
+EXPLAIN UPDATE t_explain SET s = src.x FROM (SELECT 'x' AS x) AS src WHERE t_explain.a > 2
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── MutationInPlace
+        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
+        └── Exchange
+            ├── output columns: [t_explain._row_id (#3), x (#2)]
+            ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#3), 31), 2047))
+            └── EvalScalar
+                ├── output columns: [t_explain._row_id (#3), x (#2)]
+                ├── expressions: ['x']
+                ├── estimated rows: 2.00
+                └── TableScan
+                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                    ├── scan id: 0
+                    ├── output columns: [_row_id (#3)]
+                    ├── read rows: 2
+                    ├── read size: < 1 KiB
+                    ├── partitions total: 2
+                    ├── partitions scanned: 1
+                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                    ├── push downs: [filters: [t_explain.a (#0) > 2], limit: NONE]
+                    └── estimated rows: 2.00
+
+statement ok
+UNSET enable_mutation_in_place_update
+
 statement ok
 DROP TABLE t_explain
 
