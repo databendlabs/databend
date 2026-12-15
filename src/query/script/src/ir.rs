@@ -214,6 +214,7 @@ impl StatementTemplate {
 
         impl VisitorMut for SubstVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_expr(
                 &mut self,

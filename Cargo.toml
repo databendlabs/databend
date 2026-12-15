@@ -64,7 +64,7 @@ default-members = [
 
 # Workspace dependencies
 [workspace.dependencies]
-databend-common-ast = { path = "src/query/ast", features = ["nightly"] }
+databend-common-ast = { path = "src/query/ast" }
 databend-common-ast-visit-derive = { path = "src/query/ast/visit_derive", version = "0.1.0" }
 databend-common-base = { path = "src/common/base" }
 databend-common-building = { path = "src/common/building" }
