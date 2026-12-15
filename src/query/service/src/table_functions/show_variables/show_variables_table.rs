@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -113,7 +114,7 @@ impl Table for ShowVariables {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(|output| ShowVariablesSource::create(ctx.clone(), output), 1)?;
 
@@ -160,7 +161,7 @@ async fn show_variables(ctx: Arc<dyn TableContext>) -> Result<Option<DataBlock>>
     let mut vars = vec![];
     let mut types = vec![];
     for (name, var) in var {
-        names.push(name.to_string());
+        names.push(name);
         vars.push(var.to_string());
         types.push(var.as_ref().infer_data_type().to_string());
     }

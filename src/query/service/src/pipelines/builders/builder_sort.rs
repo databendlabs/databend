@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::LimitType;
@@ -28,18 +27,13 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::add_k_way_merge_sort;
+use databend_common_pipeline_transforms::sorts::add_k_way_merge_sort_without_combiner;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::try_add_multi_sort_merge;
-use databend_common_storage::DataOperator;
-use databend_storages_common_cache::TempDirManager;
 
 use crate::sessions::QueryContext;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 use crate::spillers::SortSpillerImpl;
-use crate::spillers::SpillerConfig;
-use crate::spillers::SpillerDiskConfig;
-use crate::spillers::SpillerType;
 
 type TransformSortBuilder =
     crate::pipelines::processors::transforms::TransformSortBuilder<SortSpillerImpl>;
@@ -54,6 +48,7 @@ pub struct SortPipelineBuilder {
     enable_fixed_rows: bool,
     enable_sort_spill_prefetch: bool,
     enable_sort_spill_stream_regroup: bool,
+    max_threads: Option<usize>,
 }
 
 impl SortPipelineBuilder {
@@ -79,6 +74,7 @@ impl SortPipelineBuilder {
             enable_fixed_rows,
             enable_sort_spill_prefetch,
             enable_sort_spill_stream_regroup,
+            max_threads: None,
         })
     }
 
@@ -90,6 +86,12 @@ impl SortPipelineBuilder {
     // The expected output block size, the actual output block size will be equal to or less than the given value.
     pub fn with_block_size_hit(mut self, block_size: usize) -> Self {
         self.block_size = self.block_size.min(block_size);
+        self
+    }
+
+    /// Limit one branch without overriding the query's settings or executor budget.
+    pub fn with_max_threads(mut self, max_threads: usize) -> Self {
+        self.max_threads = Some(max_threads.max(1));
         self
     }
 
@@ -113,6 +115,21 @@ impl SortPipelineBuilder {
         self.build_merge_sort_pipeline(pipeline, false, keep_order_col)
     }
 
+    pub fn build_local_full_sort_pipeline(
+        self,
+        pipeline: &mut Pipeline,
+        keep_order_col: bool,
+    ) -> Result<()> {
+        pipeline.add_transformer(|| {
+            TransformSortPartial::new(
+                LimitType::from_limit_rows(self.limit),
+                self.sort_column_desc(),
+            )
+        });
+
+        self.build_merge_sort(pipeline, false, keep_order_col)
+    }
+
     fn build_merge_sort(
         &self,
         pipeline: &mut Pipeline,
@@ -128,28 +145,7 @@ impl SortPipelineBuilder {
         let settings = self.ctx.get_settings();
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 
-        let spiller = {
-            let temp_dir_manager = TempDirManager::instance();
-            let disk_bytes_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
-            let enable_dio = settings.get_enable_dio()?;
-            let disk_spill = temp_dir_manager
-                .get_disk_spill_dir(disk_bytes_limit, &self.ctx.get_id())
-                .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
-                .transpose()?;
-
-            let location_prefix = self.ctx.query_id_spill_prefix();
-            let config = SpillerConfig {
-                spiller_type: SpillerType::OrderBy,
-                location_prefix,
-                disk_spill,
-                use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-                writer_pool_bytes: settings
-                    .get_spill_writer_memory_pool_size_mb()?
-                    .saturating_mul(1024 * 1024),
-            };
-            let op = DataOperator::instance().spill_operator();
-            SortSpillerImpl::new(self.ctx.clone(), op, config)?
-        };
+        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
 
         pipeline.add_transform(|input, output| {
             let builder = TransformSortBuilder::new(
@@ -185,11 +181,40 @@ impl SortPipelineBuilder {
         self.build_multi_merge(pipeline, !keep_order_col)
     }
 
+    /// Merge already sorted input streams into at most `outputs` sorted outputs, each
+    /// non-decreasing on its own, without the combiner that restores one global order
+    /// across them. A single input stream stays one output. Mergers also emit a batch
+    /// once it reaches about `batch_bytes`.
+    pub fn build_merge_sort_without_combiner_pipeline(
+        self,
+        pipeline: &mut Pipeline,
+        outputs: usize,
+        batch_bytes: Option<usize>,
+    ) -> Result<()> {
+        let need_multi_merge = pipeline.output_len() > 1;
+        self.build_merge_sort(pipeline, false, need_multi_merge)?;
+        if !need_multi_merge {
+            return Ok(());
+        }
+        add_k_way_merge_sort_without_combiner(
+            pipeline,
+            self.key_desc.clone(),
+            outputs.max(1),
+            self.block_size,
+            batch_bytes,
+            true,
+            self.enable_loser_tree,
+            self.enable_fixed_rows,
+        )
+    }
+
     pub fn build_multi_merge(self, pipeline: &mut Pipeline, remove_order_col: bool) -> Result<()> {
         // Multi-pipelines merge sort
         let settings = self.ctx.get_settings();
         if settings.get_enable_parallel_multi_merge_sort()? {
-            let max_threads = settings.get_max_threads()? as usize;
+            let max_threads = self
+                .max_threads
+                .unwrap_or(settings.get_max_threads()? as usize);
             add_k_way_merge_sort(
                 pipeline,
                 self.key_desc.clone(),
@@ -225,20 +250,7 @@ impl SortPipelineBuilder {
             )
         });
 
-        let spiller = {
-            let location_prefix = self.ctx.query_id_spill_prefix();
-            let config = SpillerConfig {
-                spiller_type: SpillerType::OrderBy,
-                location_prefix,
-                disk_spill: None,
-                use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-                writer_pool_bytes: settings
-                    .get_spill_writer_memory_pool_size_mb()?
-                    .saturating_mul(1024 * 1024),
-            };
-            let op = DataOperator::instance().spill_operator();
-            SortSpillerImpl::new(self.ctx.clone(), op, config)?
-        };
+        let spiller = SortSpillerImpl::new(self.ctx.clone())?;
 
         let enable_loser_tree = settings.get_enable_loser_tree_merge_sort()?;
 

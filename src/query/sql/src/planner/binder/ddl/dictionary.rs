@@ -217,8 +217,7 @@ fn validate_mysql_fields(schema: &TableSchema) -> Result<()> {
 }
 
 fn validate_redis_fields(schema: &TableSchema) -> Result<()> {
-    let fields_names: Vec<String> = schema.fields().iter().map(|f| f.name.clone()).collect();
-    if fields_names.len() != 2 {
+    if schema.fields().len() != 2 {
         return Err(ErrorCode::BadArguments(
             "The number of Redis fields must be two",
         ));

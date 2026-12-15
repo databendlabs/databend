@@ -28,10 +28,11 @@ use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::StringType;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::io::MetaReaders;
+use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
-use databend_common_storages_fuse::io::read::SnapshotHistoryReader;
+use databend_common_storages_fuse::io::read::snapshot_history;
 use databend_common_storages_fuse::table_functions::SimpleTableFunc;
+use databend_common_storages_fuse::table_functions::check_shared_table_select;
 use databend_common_storages_fuse::table_functions::string_literal;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures::stream::StreamExt;
@@ -95,6 +96,13 @@ impl SimpleTableFunc for TableStatisticsFunc {
                 .get_table(&tenant_id, &self.args.database_name, table_name)
                 .await
             {
+                check_shared_table_select(
+                    ctx.as_ref(),
+                    CATALOG_DEFAULT,
+                    &self.args.database_name,
+                    tbl.as_ref(),
+                )
+                .await?;
                 let engine = tbl.get_table_info().engine().to_string();
                 match engine.to_lowercase().as_str() {
                     "fuse" => {
@@ -132,6 +140,19 @@ impl SimpleTableFunc for TableStatisticsFunc {
                         .get_table(&tenant_id, &self.args.database_name, &table_name)
                         .await
                     {
+                        if let Err(err) = check_shared_table_select(
+                            ctx.as_ref(),
+                            CATALOG_DEFAULT,
+                            &self.args.database_name,
+                            tbl.as_ref(),
+                        )
+                        .await
+                        {
+                            if err.code() == ErrorCode::PERMISSION_DENIED {
+                                continue;
+                            }
+                            return Err(err);
+                        }
                         let engine = tbl.get_table_info().engine().to_string();
                         match engine.to_lowercase().as_str() {
                             "fuse" => {
@@ -210,12 +231,13 @@ pub async fn get_fuse_table_snapshot(
         let snapshot_location = fuse_table.snapshot_loc();
 
         if let Some(snapshot_location) = snapshot_location {
-            let table_snapshot_reader =
-                MetaReaders::table_snapshot_reader(fuse_table.get_operator());
+            let caches = FuseCaches::instance();
             let format_version =
                 TableMetaLocationGenerator::snapshot_version(snapshot_location.as_str());
 
-            let lite_snapshot_stream = table_snapshot_reader.snapshot_history(
+            let lite_snapshot_stream = snapshot_history(
+                &caches.snapshots,
+                fuse_table.get_operator(),
                 snapshot_location,
                 format_version,
                 meta_location_generator.clone(),

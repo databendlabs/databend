@@ -25,50 +25,59 @@ use crate::Histogram;
 use crate::NdvEstimate;
 use crate::estimate_distinct_count_after_row_scale;
 
+/// Reference spacing in normalized domain units for uniform synthesis. The
+/// caller supplies the size of one unit in the histogram's value representation.
+const SYNTHETIC_REFERENCE_SPACING: f64 = 64.0;
+
 #[derive(Clone, PartialEq)]
 pub struct TypedHistogram<T> {
-    /// Whether bucket `num_distinct` values still come directly from ANALYZE
-    /// and may be used as exact NDV facts for the remaining bucket set.
-    ///
-    /// Histograms synthesized from NDV/min-max bounds mark this flag `false`.
-    /// Row scaling by an independent selectivity also marks it `false`: scaling
-    /// is a row-mass alignment after a filter whose surviving values are
-    /// unknown, so bucket distinct counts can no longer be exact. Range clipping
-    /// and join overlap keep the input accuracy because they do not by
-    /// themselves perform that unknown-value alignment.
-    pub accuracy: bool,
-    /// A histogram-level row multiplier used to align row mass with the current
-    /// cardinality without rewriting bucket distinct estimates.
+    /// A pending histogram-level row multiplier that aligns row mass with the
+    /// current cardinality. `scale_counts` only updates this multiplier and
+    /// leaves bucket counts untouched; `restrict_*` and
+    /// `collapse_counts_to_distinct` fold it into both `num_values` and
+    /// `num_distinct` and reset it to 1.
     pub row_scale: f64,
+    /// Dimensionless range-support retention. Uniform synthesis folds the
+    /// initial spacing into this score once; sampled histograms start at 1.
+    /// Pending `row_scale` contributes distinct-value survival through
+    /// [`Self::distinct_retention`]. Restriction and aggregation carry the score
+    /// when materializing counts. Planning-only metadata; it is not persisted.
+    pub distinct_retention: f64,
     /// Buckets are ordered ranges. `num_values` is the row count in the bucket
     /// and `num_distinct` is the distinct-value count represented by it.
     pub buckets: Vec<TypedHistogramBucket<T>>,
-    /// Numeric synthetic histograms store the average bucket spacing used to
-    /// detect min/max distortion from sparse or outlier-heavy ranges.
-    pub avg_spacing: Option<f64>,
 }
 
 impl<T: fmt::Debug> fmt::Debug for TypedHistogram<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("TypedHistogram");
-        debug.field("accuracy", &self.accuracy);
         if self.row_scale != 1.0 {
             debug.field("row_scale", &self.row_scale);
         }
-        debug
-            .field("buckets", &self.buckets)
-            .field("avg_spacing", &self.avg_spacing)
-            .finish()
+        if self.distinct_retention != 1.0 {
+            debug.field("distinct_retention", &self.distinct_retention);
+        }
+        debug.field("buckets", &self.buckets).finish()
     }
 }
 
 impl<T> TypedHistogram<T> {
-    pub fn new(buckets: Vec<TypedHistogramBucket<T>>, accuracy: bool) -> Self {
+    /// Heap and inline bytes, with `bound_heap` giving the heap bytes owned by one bound.
+    pub fn memory_size(&self, bound_heap: impl Fn(&T) -> usize) -> usize {
+        std::mem::size_of::<Self>()
+            + self.buckets.capacity() * std::mem::size_of::<TypedHistogramBucket<T>>()
+            + self
+                .buckets
+                .iter()
+                .map(|b| bound_heap(&b.lower_bound) + bound_heap(&b.upper_bound))
+                .sum::<usize>()
+    }
+
+    pub fn new(buckets: Vec<TypedHistogramBucket<T>>) -> Self {
         Self {
-            accuracy,
             row_scale: 1.0,
+            distinct_retention: 1.0,
             buckets,
-            avg_spacing: None,
         }
     }
 
@@ -90,10 +99,6 @@ impl<T> TypedHistogram<T> {
             .iter()
             .map(|bucket| bucket.num_distinct)
             .sum::<f64>();
-        if self.accuracy {
-            return NdvEstimate::exact(possible_distinct);
-        }
-
         let expected_distinct = self
             .buckets
             .iter()
@@ -106,21 +111,181 @@ impl<T> TypedHistogram<T> {
         )
     }
 
+    /// Initial range support multiplied by cumulative distinct-value survival.
+    /// Restricting the column's own range is not independent thinning. Row
+    /// retention alone is not enough: heavily duplicated values can survive
+    /// even a large reduction in rows.
+    pub fn distinct_retention(&self) -> f64 {
+        if self.row_scale == 1.0 {
+            return self.distinct_retention;
+        }
+        let (original, surviving) =
+            self.buckets
+                .iter()
+                .fold((0.0, 0.0), |(original, surviving), bucket| {
+                    (
+                        original + bucket.num_distinct,
+                        surviving + bucket.expected_distinct_after_row_scale(self.row_scale),
+                    )
+                });
+        if original <= 0.0 {
+            return self.distinct_retention;
+        }
+        self.distinct_retention * (surviving / original).min(1.0)
+    }
+
     pub fn scale_counts(&mut self, selectivity: f64) {
-        self.accuracy = false;
         self.row_scale *= selectivity;
     }
 
+    /// Turn every distinct value into a single row (the shape of a group-by
+    /// output). The pending `row_scale` is folded into the distinct counts
+    /// first, so `ndv()` is the same before and after the call.
     pub fn collapse_counts_to_distinct(&mut self) {
-        self.row_scale = 1.0;
+        self.distinct_retention = self.distinct_retention();
         for bucket in &mut self.buckets {
-            bucket.num_values = bucket.num_distinct;
+            let num_distinct = bucket.expected_distinct_after_row_scale(self.row_scale);
+            bucket.num_distinct = num_distinct;
+            bucket.num_values = num_distinct;
         }
+        self.row_scale = 1.0;
     }
+}
 
-    pub fn is_range_distorted(&self) -> bool {
-        self.avg_spacing
-            .is_some_and(|bucket_width| bucket_width > 1e12)
+impl<T: Value> TypedHistogram<T> {
+    /// Whether bucket positions have stopped carrying information, so callers
+    /// should not use them for positional arithmetic (bucket overlap in joins,
+    /// bounds in range predicates). Sampled bounds describe the original data,
+    /// not necessarily the survivors of filters on other columns, so sampled
+    /// histograms are subject to the same distinct-retention threshold.
+    ///
+    /// The threshold applies to the combined score, not just NDV survival:
+    /// initially sparse uniform models can become unusable sooner after scaling.
+    pub fn is_range_sparse(&self, min_retention: f64) -> bool {
+        self.distinct_retention() < min_retention
+    }
+}
+
+impl<T> TypedHistogram<T>
+where T: Copy + Ord + Into<i128>
+{
+    /// Restrict to `[min, max]`, folding the pending `row_scale` into the
+    /// buckets and resetting it to 1. Both `num_values` and `num_distinct`
+    /// are folded: a bucket must not end up claiming more distinct values
+    /// than rows, and `ndv()` on the result must equal `ndv()` on the input
+    /// restricted to the same range. The same contract applies to
+    /// `restrict_float_buckets` and `restrict_bytes_buckets`.
+    pub fn restrict_discrete_buckets(&self, min: T, max: T) -> Option<Self> {
+        let mut buckets = Vec::new();
+        for bucket in &self.buckets {
+            let bucket_min = *bucket.lower_bound();
+            let bucket_max = *bucket.upper_bound();
+            if bucket_min > max || bucket_max < min {
+                continue;
+            }
+            let new_min = bucket_min.max(min);
+            let new_max = bucket_max.min(max);
+            if new_min > new_max {
+                continue;
+            }
+            let (num_values, num_distinct) = discrete_overlap_counts(
+                bucket_min.into(),
+                bucket_max.into(),
+                new_min.into(),
+                new_max.into(),
+                bucket.num_values() * self.row_scale,
+                bucket.expected_distinct_after_row_scale(self.row_scale),
+            );
+            buckets.push(TypedHistogramBucket::new(
+                new_min,
+                new_max,
+                num_values,
+                num_distinct,
+            ));
+        }
+        (!buckets.is_empty()).then_some(Self {
+            row_scale: 1.0,
+            buckets,
+            distinct_retention: self.distinct_retention(),
+        })
+    }
+}
+
+impl TypedHistogram<OrderedFloat<f64>> {
+    pub fn restrict_float_buckets(
+        &self,
+        min: OrderedFloat<f64>,
+        max: OrderedFloat<f64>,
+    ) -> Option<Self> {
+        let mut buckets = Vec::new();
+        for bucket in &self.buckets {
+            let bucket_min = *bucket.lower_bound();
+            let bucket_max = *bucket.upper_bound();
+            if bucket_min > max || bucket_max < min {
+                continue;
+            }
+            let new_min = bucket_min.max(min);
+            let new_max = bucket_max.min(max);
+            if new_min > new_max {
+                continue;
+            }
+            let (num_values, num_distinct) = float_overlap_counts(
+                bucket_min,
+                bucket_max,
+                new_min,
+                new_max,
+                bucket.num_values() * self.row_scale,
+                bucket.expected_distinct_after_row_scale(self.row_scale),
+            );
+            buckets.push(TypedHistogramBucket::new(
+                new_min,
+                new_max,
+                num_values,
+                num_distinct,
+            ));
+        }
+        (!buckets.is_empty()).then_some(Self {
+            row_scale: 1.0,
+            buckets,
+            distinct_retention: self.distinct_retention(),
+        })
+    }
+}
+
+impl TypedHistogram<Vec<u8>> {
+    pub fn restrict_bytes_buckets(&self, min: &[u8], max: &[u8]) -> Option<Self> {
+        let mut buckets = Vec::new();
+        for bucket in &self.buckets {
+            let bucket_min = bucket.lower_bound();
+            let bucket_max = bucket.upper_bound();
+            if bucket_min.as_slice() > max || bucket_max.as_slice() < min {
+                continue;
+            }
+            let new_min = if bucket_min.as_slice() > min {
+                bucket_min.clone()
+            } else {
+                min.to_vec()
+            };
+            let new_max = if bucket_max.as_slice() < max {
+                bucket_max.clone()
+            } else {
+                max.to_vec()
+            };
+            if new_min > new_max {
+                continue;
+            }
+            buckets.push(TypedHistogramBucket::new(
+                new_min,
+                new_max,
+                bucket.num_values() * self.row_scale,
+                bucket.expected_distinct_after_row_scale(self.row_scale),
+            ));
+        }
+        (!buckets.is_empty()).then_some(Self {
+            row_scale: 1.0,
+            buckets,
+            distinct_retention: self.distinct_retention(),
+        })
     }
 }
 
@@ -215,6 +380,57 @@ impl<T: Value> TypedHistogramBucket<T> {
     }
 }
 
+fn float_overlap_counts(
+    bucket_min: OrderedFloat<f64>,
+    bucket_max: OrderedFloat<f64>,
+    new_min: OrderedFloat<f64>,
+    new_max: OrderedFloat<f64>,
+    num_values: f64,
+    num_distinct: f64,
+) -> (f64, f64) {
+    // Buckets touching NaN or infinity have no usable width; keep the whole
+    // bucket rather than scaling by an undefined selectivity.
+    let (Some(bucket_width), Some(overlap_width)) = (
+        NumericValue::distance(&bucket_min, &bucket_max),
+        NumericValue::distance(&new_min, &new_max),
+    ) else {
+        return (num_values, num_distinct);
+    };
+    if bucket_width <= 0.0 {
+        return (num_values, num_distinct);
+    }
+    let selectivity = overlap_width / bucket_width;
+    debug_assert!(
+        (0.0..=1.0).contains(&selectivity),
+        "invalid float bucket overlap selectivity: {selectivity:?}"
+    );
+    (num_values * selectivity, num_distinct * selectivity)
+}
+
+fn discrete_overlap_counts(
+    bucket_min: i128,
+    bucket_max: i128,
+    new_min: i128,
+    new_max: i128,
+    num_values: f64,
+    num_distinct: f64,
+) -> (f64, f64) {
+    let bucket_count = bucket_max - bucket_min + 1;
+    if bucket_count <= 0 {
+        return (num_values, num_distinct);
+    }
+    let overlap_count = new_max - new_min + 1;
+    let bucket_count = bucket_count as f64;
+    let overlap_count = overlap_count as f64;
+    let selectivity = overlap_count / bucket_count;
+    debug_assert!(
+        (0.0..=1.0).contains(&selectivity),
+        "invalid discrete bucket overlap selectivity: {selectivity:?}"
+    );
+    let scale_count = |count| overlap_count * (count / bucket_count);
+    (scale_count(num_values), scale_count(num_distinct))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedHistogramBounds<T> {
     lower_bound: T,
@@ -239,46 +455,39 @@ impl<T> TypedHistogramBounds<T> {
 }
 
 impl<T: Value> TypedHistogramBounds<T> {
-    pub fn has_intersection(&self, other: &Self) -> bool {
+    fn has_intersection(&self, other: &Self) -> bool {
         !matches!(
             (
-                T::compare(self.lower_bound(), other.upper_bound()),
-                T::compare(self.upper_bound(), other.lower_bound()),
+                T::compare(&self.lower_bound, &other.upper_bound),
+                T::compare(&self.upper_bound, &other.lower_bound),
             ),
             (Ordering::Greater, _) | (_, Ordering::Less)
         )
     }
 
-    pub fn intersection(&self, other: &Self) -> (Option<T>, Option<T>) {
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
         if !self.has_intersection(other) {
-            return (None, None);
+            return None;
         }
 
-        let lower_bound = if matches!(
-            T::compare(self.lower_bound(), other.lower_bound()),
-            Ordering::Less
-        ) {
-            other.lower_bound().clone()
-        } else {
-            self.lower_bound().clone()
-        };
-
-        let upper_bound = if matches!(
-            T::compare(self.upper_bound(), other.upper_bound()),
-            Ordering::Greater
-        ) {
-            other.upper_bound().clone()
-        } else {
-            self.upper_bound().clone()
-        };
-
-        (Some(lower_bound), Some(upper_bound))
+        Some(Self {
+            lower_bound: if T::compare(&self.lower_bound, &other.lower_bound) == Ordering::Less {
+                other.lower_bound.clone()
+            } else {
+                self.lower_bound.clone()
+            },
+            upper_bound: if T::compare(&self.upper_bound, &other.upper_bound) == Ordering::Greater {
+                other.upper_bound.clone()
+            } else {
+                self.upper_bound.clone()
+            },
+        })
     }
 
-    pub fn get_upper_bound(&self, num_buckets: usize, bucket_index: usize) -> Result<T, String> {
+    fn get_upper_bound(&self, num_buckets: usize, bucket_index: usize) -> Result<T, String> {
         T::bucket_upper_bound(
-            self.lower_bound(),
-            self.upper_bound(),
+            &self.lower_bound,
+            &self.upper_bound,
             num_buckets,
             bucket_index,
         )
@@ -293,7 +502,11 @@ impl TypedHistogramBuilder {
         num_rows: u64,
         bounds: Option<(T, T)>,
         num_buckets: usize,
+        spacing_unit: f64,
     ) -> Result<TypedHistogram<T>, String> {
+        if !spacing_unit.is_finite() || spacing_unit <= 0.0 {
+            return Err("Histogram spacing unit must be positive and finite".to_string());
+        }
         if ndv == 0 {
             return if num_rows != 0 {
                 Err(format!(
@@ -301,10 +514,9 @@ impl TypedHistogramBuilder {
                 ))
             } else {
                 Ok(TypedHistogram {
-                    accuracy: false,
                     row_scale: 1.0,
+                    distinct_retention: 1.0,
                     buckets: vec![],
-                    avg_spacing: None,
                 })
             };
         }
@@ -331,7 +543,13 @@ impl TypedHistogramBuilder {
             return Err("histogram min bound must not be greater than max bound".to_string());
         }
 
-        let avg_spacing = T::avg_spacing(&min, &max, num_buckets);
+        // Consume spacing once, before any filtering or materialization. Using
+        // a domain unit makes an equivalent change of value representation leave
+        // the score unchanged. Very wide/outlier bounds naturally get low support
+        // without a second, bucket-count-dependent distortion threshold.
+        let distinct_retention = T::avg_spacing(&min, &max, ndv as usize)
+            .map(|spacing| (SYNTHETIC_REFERENCE_SPACING / (spacing / spacing_unit)).min(1.0))
+            .unwrap_or(1.0);
         let adjusted_num_buckets = T::synthetic_bucket_count_limit(&min, &max)
             .map(|bucket_count_limit| num_buckets.min(ndv as usize).min(bucket_count_limit))
             .unwrap_or_else(|| num_buckets.min(ndv as usize));
@@ -367,10 +585,9 @@ impl TypedHistogramBuilder {
             .collect();
 
         Ok(TypedHistogram {
-            accuracy: false,
             row_scale: 1.0,
+            distinct_retention,
             buckets,
-            avg_spacing,
         })
     }
 }
@@ -385,8 +602,11 @@ pub trait Value: Clone + PartialEq {
         bucket_index: usize,
     ) -> Result<Self, String>;
 
-    fn avg_spacing(min: &Self, max: &Self, num_buckets: usize) -> Option<f64> {
-        let _ = (min, max, num_buckets);
+    /// Average spacing when `n` slots are spread evenly over `[min, max]`,
+    /// that is `(max - min) / n`. `None` when `max <= min`, `n == 0`, or the
+    /// domain has no distance (bytes).
+    fn avg_spacing(min: &Self, max: &Self, n: usize) -> Option<f64> {
+        let _ = (min, max, n);
         None
     }
 
@@ -429,8 +649,12 @@ pub trait Value: Clone + PartialEq {
     where Self: Sized;
 }
 
-trait NumericValue: Value {
+pub(crate) trait NumericValue: Value {
     fn distance(start: &Self, end: &Self) -> Option<f64>;
+
+    fn as_wide_integer(&self) -> i128;
+
+    fn as_f64(&self) -> f64;
 
     fn estimate_numeric_overlap_coverages(
         left: &TypedHistogramBucket<Self>,
@@ -442,13 +666,9 @@ trait NumericValue: Value {
             Intersection::Range => {
                 let left_bounds = left.bounds();
                 let right_bounds = right.bounds();
-                let (Some(lower_bound), Some(upper_bound)) =
-                    left_bounds.intersection(&right_bounds)
-                else {
-                    return None;
-                };
+                let bounds = left_bounds.intersection(&right_bounds)?;
 
-                let overlap_width = Self::distance(&lower_bound, &upper_bound)?;
+                let overlap_width = Self::distance(bounds.lower_bound(), bounds.upper_bound())?;
                 let left_width = Self::distance(&left.lower_bound, left.upper_bound())?;
                 let right_width = Self::distance(&right.lower_bound, right.upper_bound())?;
                 if overlap_width <= 0.0 || left_width <= 0.0 || right_width <= 0.0 {
@@ -563,6 +783,14 @@ impl NumericValue for u64 {
     fn distance(start: &Self, end: &Self) -> Option<f64> {
         end.checked_sub(*start).map(|distance| distance as f64)
     }
+
+    fn as_wide_integer(&self) -> i128 {
+        *self as i128
+    }
+
+    fn as_f64(&self) -> f64 {
+        *self as f64
+    }
 }
 
 impl Value for i64 {
@@ -586,11 +814,7 @@ impl Value for i64 {
 
     fn avg_spacing(min: &Self, max: &Self, num_buckets: usize) -> Option<f64> {
         (max > min && num_buckets > 0)
-            .then(|| {
-                max.checked_sub(*min)
-                    .map(|range| range as f64 / num_buckets as f64)
-            })
-            .flatten()
+            .then(|| (*max as i128 - *min as i128) as f64 / num_buckets as f64)
     }
 
     fn synthetic_bucket_count_limit(min: &Self, max: &Self) -> Option<usize> {
@@ -642,6 +866,14 @@ impl NumericValue for i64 {
     fn distance(start: &Self, end: &Self) -> Option<f64> {
         end.checked_sub(*start).map(|distance| distance as f64)
     }
+
+    fn as_wide_integer(&self) -> i128 {
+        *self as i128
+    }
+
+    fn as_f64(&self) -> f64 {
+        *self as f64
+    }
 }
 
 impl Value for OrderedFloat<f64> {
@@ -662,8 +894,14 @@ impl Value for OrderedFloat<f64> {
     }
 
     fn avg_spacing(min: &Self, max: &Self, num_buckets: usize) -> Option<f64> {
-        (max > min && num_buckets > 0)
-            .then(|| (max.into_inner() - min.into_inner()) / num_buckets as f64)
+        (max > min && num_buckets > 0).then(|| {
+            let width = max.into_inner() - min.into_inner();
+            if width.is_finite() {
+                width / num_buckets as f64
+            } else {
+                f64::INFINITY
+            }
+        })
     }
 
     fn estimate_overlap_coverages(
@@ -679,8 +917,54 @@ impl Value for OrderedFloat<f64> {
 }
 
 impl NumericValue for OrderedFloat<f64> {
+    /// Ranges touching NaN or infinity have no usable width: NaN sorts above
+    /// every finite value, so `[1.0, NaN]` is a valid bucket whose distance is
+    /// undefined rather than infinite.
     fn distance(start: &Self, end: &Self) -> Option<f64> {
-        Some(end.into_inner() - start.into_inner())
+        let width = end.into_inner() - start.into_inner();
+        width.is_finite().then_some(width)
+    }
+
+    fn as_wide_integer(&self) -> i128 {
+        self.into_inner() as i128
+    }
+
+    fn as_f64(&self) -> f64 {
+        self.into_inner()
+    }
+}
+
+fn ordered_value_bucket_upper_bound<T: Clone + Ord>(
+    min: &T,
+    max: &T,
+    num_buckets: usize,
+    bucket_index: usize,
+) -> Result<T, String> {
+    if min == max || bucket_index == 0 {
+        return Ok(min.clone());
+    }
+    if bucket_index >= num_buckets {
+        return Ok(max.clone());
+    }
+
+    if bucket_index <= num_buckets / 2 {
+        Ok(min.clone())
+    } else {
+        Ok(max.clone())
+    }
+}
+
+fn estimate_ordered_value_overlap_coverages<T: Value>(
+    left: &TypedHistogramBucket<T>,
+    right: &TypedHistogramBucket<T>,
+) -> Option<OverlapCoverage> {
+    match left.intersection_kind(right) {
+        Intersection::None => None,
+        Intersection::Point => OverlapCoverage::point(left.num_distinct, right.num_distinct),
+        Intersection::Range => Some(OverlapCoverage {
+            left: 1.0,
+            right: 1.0,
+        }),
     }
 }
 
@@ -695,42 +979,20 @@ impl Value for String {
         num_buckets: usize,
         bucket_index: usize,
     ) -> Result<Self, String> {
-        if min == max {
-            return Ok(min.clone());
-        }
-
-        if bucket_index == 0 {
-            Ok(min.clone())
-        } else if bucket_index >= num_buckets {
-            Ok(max.clone())
-        } else {
-            let mid_bucket = num_buckets / 2;
-            if bucket_index <= mid_bucket {
-                Ok(min.clone())
-            } else {
-                Ok(max.clone())
-            }
-        }
+        ordered_value_bucket_upper_bound(min, max, num_buckets, bucket_index)
     }
 
     fn estimate_overlap_coverages(
         left: &TypedHistogramBucket<Self>,
         right: &TypedHistogramBucket<Self>,
     ) -> Option<OverlapCoverage> {
-        match left.intersection_kind(right) {
-            Intersection::None => None,
-            Intersection::Point => OverlapCoverage::point(left.num_distinct, right.num_distinct),
-            Intersection::Range => Some(OverlapCoverage {
-                left: 1.0,
-                right: 1.0,
-            }),
-        }
+        estimate_ordered_value_overlap_coverages(left, right)
     }
 
     fn into_histogram(histogram: TypedHistogram<Self>) -> Histogram {
         Histogram::Bytes(TypedHistogram {
-            accuracy: histogram.accuracy,
             row_scale: histogram.row_scale,
+            distinct_retention: histogram.distinct_retention,
             buckets: histogram
                 .buckets
                 .into_iter()
@@ -743,7 +1005,6 @@ impl Value for String {
                     )
                 })
                 .collect(),
-            avg_spacing: histogram.avg_spacing,
         })
     }
 }
@@ -759,36 +1020,14 @@ impl Value for Vec<u8> {
         num_buckets: usize,
         bucket_index: usize,
     ) -> Result<Self, String> {
-        if min == max {
-            return Ok(min.clone());
-        }
-
-        if bucket_index == 0 {
-            Ok(min.clone())
-        } else if bucket_index >= num_buckets {
-            Ok(max.clone())
-        } else {
-            let mid_bucket = num_buckets / 2;
-            if bucket_index <= mid_bucket {
-                Ok(min.clone())
-            } else {
-                Ok(max.clone())
-            }
-        }
+        ordered_value_bucket_upper_bound(min, max, num_buckets, bucket_index)
     }
 
     fn estimate_overlap_coverages(
         left: &TypedHistogramBucket<Self>,
         right: &TypedHistogramBucket<Self>,
     ) -> Option<OverlapCoverage> {
-        match left.intersection_kind(right) {
-            Intersection::None => None,
-            Intersection::Point => OverlapCoverage::point(left.num_distinct, right.num_distinct),
-            Intersection::Range => Some(OverlapCoverage {
-                left: 1.0,
-                right: 1.0,
-            }),
-        }
+        estimate_ordered_value_overlap_coverages(left, right)
     }
 
     fn into_histogram(histogram: TypedHistogram<Self>) -> Histogram {
@@ -840,13 +1079,10 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_bounds_use_bucket_type() {
-        let histogram = TypedHistogram::new(
-            vec![
-                TypedHistogramBucket::new("a".to_string(), "m".to_string(), 3.0, 2.0),
-                TypedHistogramBucket::new("m".to_string(), "z".to_string(), 4.0, 3.0),
-            ],
-            true,
-        );
+        let histogram = TypedHistogram::new(vec![
+            TypedHistogramBucket::new("a".to_string(), "m".to_string(), 3.0, 2.0),
+            TypedHistogramBucket::new("m".to_string(), "z".to_string(), 4.0, 3.0),
+        ]);
 
         assert_eq!(
             histogram.bounds(),
@@ -855,15 +1091,12 @@ mod tests {
     }
 
     #[test]
-    fn test_typed_histogram_scaling_marks_inaccurate() {
-        let mut histogram = TypedHistogram::new(
-            vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)],
-            true,
-        );
+    fn test_typed_histogram_scaling_defers_to_row_scale() {
+        let mut histogram =
+            TypedHistogram::new(vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)]);
 
         histogram.scale_counts(0.25);
 
-        assert!(!histogram.accuracy);
         assert_eq!(histogram.num_values(), 25.0);
         assert_eq!(histogram.buckets[0].num_distinct, 10.0);
         assert_eq!(histogram.ndv(), NdvEstimate::new(9.436864852905273, 10.0));
@@ -871,17 +1104,13 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_scaling_keeps_original_bucket_basis() {
-        let mut sequential = TypedHistogram::new(
-            vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)],
-            true,
-        );
+        let mut sequential =
+            TypedHistogram::new(vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)]);
         sequential.scale_counts(0.5);
         sequential.scale_counts(0.5);
 
-        let mut combined = TypedHistogram::new(
-            vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)],
-            true,
-        );
+        let mut combined =
+            TypedHistogram::new(vec![TypedHistogramBucket::new(0_u64, 10_u64, 100.0, 10.0)]);
         combined.scale_counts(0.25);
 
         assert_eq!(sequential.num_values(), combined.num_values());
@@ -891,23 +1120,27 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_builder_and_intersection() {
-        let histogram = TypedHistogramBuilder::from_ndv(8, 16, Some((0_u64, 80_u64)), 4).unwrap();
+        let histogram =
+            TypedHistogramBuilder::from_ndv(8, 16, Some((0_u64, 80_u64)), 4, 1.0).unwrap();
         let left = TypedHistogramBounds::new(0_u64, 10_u64);
         let right = TypedHistogramBounds::new(5_u64, 15_u64);
 
-        assert!(!histogram.accuracy);
         assert_eq!(histogram.num_buckets(), 4);
         assert_eq!(histogram.num_values(), 16.0);
         assert_eq!(histogram.ndv().expected, Some(8.0));
-        assert_eq!(histogram.avg_spacing, Some(20.0));
+        // Spacing 10 is below the reference, so the initial support is full.
+        assert_eq!(histogram.distinct_retention(), 1.0);
         assert!(left.has_intersection(&right));
-        assert_eq!(left.intersection(&right), (Some(5_u64), Some(10_u64)));
+        assert_eq!(
+            left.intersection(&right),
+            Some(TypedHistogramBounds::new(5_u64, 10_u64))
+        );
     }
 
     #[test]
     fn test_typed_histogram_builder_preserves_max_bound_when_range_not_divisible() {
         let histogram =
-            TypedHistogramBuilder::from_ndv(738, 738, Some((0_u64, 737_u64)), 100).unwrap();
+            TypedHistogramBuilder::from_ndv(738, 738, Some((0_u64, 737_u64)), 100, 1.0).unwrap();
         let buckets = histogram.buckets.iter().collect::<Vec<_>>();
 
         assert_eq!(buckets.last().unwrap().upper_bound(), &737);
@@ -915,7 +1148,8 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_builder_partitions_discrete_synthetic_bounds() {
-        let histogram = TypedHistogramBuilder::from_ndv(10, 10, Some((0_u64, 9_u64)), 10).unwrap();
+        let histogram =
+            TypedHistogramBuilder::from_ndv(10, 10, Some((0_u64, 9_u64)), 10, 1.0).unwrap();
         let bounds = histogram
             .buckets
             .iter()
@@ -938,7 +1172,7 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_builder_limits_discrete_synthetic_bucket_count() {
-        let histogram = TypedHistogramBuilder::from_ndv(100, 100, Some((0_i64, 9_i64)), 100)
+        let histogram = TypedHistogramBuilder::from_ndv(100, 100, Some((0_i64, 9_i64)), 100, 1.0)
             .expect("bucket count should be capped to the discrete value count");
 
         assert_eq!(histogram.num_buckets(), 10);
@@ -949,7 +1183,8 @@ mod tests {
 
     #[test]
     fn test_typed_histogram_synthetic_integer_self_join_does_not_overlap_bucket_edges() {
-        let histogram = TypedHistogramBuilder::from_ndv(10, 10, Some((0_u64, 9_u64)), 10).unwrap();
+        let histogram =
+            TypedHistogramBuilder::from_ndv(10, 10, Some((0_u64, 9_u64)), 10, 1.0).unwrap();
 
         let estimation = histogram.estimate_join(&histogram);
         assert_eq!(estimation.cardinality, StatEstimate::exact(10.0));
@@ -967,6 +1202,6 @@ mod tests {
         let right = TypedHistogramBounds::new(b"x".to_vec(), b"z".to_vec());
 
         assert!(!left.has_intersection(&right));
-        assert_eq!(left.intersection(&right), (None, None));
+        assert_eq!(left.intersection(&right), None);
     }
 }

@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfo;
@@ -189,13 +190,9 @@ impl Table for StageTable {
             | FileFormatParams::Arrow(_)
             | FileFormatParams::ArrowStream(_)
             | FileFormatParams::Avro(_) => self.read_partitions_simple(ctx, stage_table_info).await,
-            FileFormatParams::Lance(_) => Err(ErrorCode::Unimplemented(
-                "LANCE stage table read is not supported".to_string(),
-            )),
-            _ => unreachable!(
-                "unexpected format {} in StageTable::read_partition",
-                stage_table_info.stage_info.file_format_params
-            ),
+            format => Err(ErrorCode::Unimplemented(format!(
+                "Unsupported file format in stage table read: {format}"
+            ))),
         }
     }
 
@@ -208,7 +205,7 @@ impl Table for StageTable {
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        cache_policy: CachePolicy,
     ) -> Result<()> {
         let internal_columns = plan
             .internal_columns
@@ -224,13 +221,13 @@ impl Table for StageTable {
         match &stage_table_info.stage_info.file_format_params {
             FileFormatParams::Parquet(_) => {
                 if stage_table_info.is_variant {
-                    ParquetVariantTable::do_read_data(ctx, plan, pipeline, _put_cache)
+                    ParquetVariantTable::do_read_data(ctx, plan, pipeline, cache_policy)
                 } else {
-                    ParquetTableForCopy::do_read_data(ctx, plan, pipeline, _put_cache)
+                    ParquetTableForCopy::do_read_data(ctx, plan, pipeline, cache_policy)
                 }
             }
             FileFormatParams::Orc(_) => {
-                OrcTableForCopy::do_read_data(ctx, plan, pipeline, _put_cache)
+                OrcTableForCopy::do_read_data(ctx, plan, pipeline, cache_policy)
             }
             FileFormatParams::Csv(_) | FileFormatParams::NdJson(_) | FileFormatParams::Text(_) => {
                 let compact_threshold = ctx.read_block_thresholds().get();
@@ -268,13 +265,9 @@ impl Table for StageTable {
                 }
                 .read_data(ctx, plan, pipeline, internal_columns)
             }
-            FileFormatParams::Lance(_) => Err(ErrorCode::Unimplemented(
-                "LANCE stage table read is not supported".to_string(),
-            )),
-            _ => unreachable!(
-                "unexpected format {} in StageTable::read_partition",
-                stage_table_info.stage_info.file_format_params
-            ),
+            format => Err(ErrorCode::Unimplemented(format!(
+                "Unsupported file format in stage table read: {format}"
+            ))),
         }
     }
     // Truncate the stage file.

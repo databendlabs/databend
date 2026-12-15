@@ -37,9 +37,11 @@ pub use databend_common_catalog::cluster_info::Cluster;
 use databend_common_config::CacheStorageTypeInnerConfig;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
+use databend_common_config::MetaServiceCache;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_grpc::ConnectionFactory;
+use databend_common_grpc::RpcClientTlsConfig;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_management::WarehouseApi;
@@ -57,7 +59,7 @@ use databend_common_version::DATABEND_TELEMETRY_SOURCE;
 use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
-use databend_meta_runtime::DatabendRuntime;
+use databend_storages_common_cache::CacheManager;
 use futures::Future;
 use futures::StreamExt;
 use futures::future::Either;
@@ -75,6 +77,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep as tokio_async_sleep;
 use tokio::time::sleep;
 
+use super::control_channel::ControlChannel;
 use crate::servers::flight::FlightClient;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::add_flight_error_context;
@@ -101,6 +104,7 @@ pub trait ClusterHelper {
     fn is_local(&self, node: &NodeInfo) -> bool;
     fn local_id(&self) -> String;
     fn ordered_index(&self) -> usize;
+    fn ordered_rank_and_count(&self) -> (usize, usize);
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize>;
 
     fn get_nodes(&self) -> Vec<Arc<NodeInfo>>;
@@ -143,12 +147,18 @@ impl ClusterHelper for Cluster {
     }
 
     fn ordered_index(&self) -> usize {
+        self.ordered_rank_and_count().0
+    }
+
+    fn ordered_rank_and_count(&self) -> (usize, usize) {
         let mut nodes = self.get_nodes();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        nodes
+        nodes.dedup_by(|a, b| a.id == b.id);
+        let rank = nodes
             .iter()
             .position(|x| x.id == self.local_id)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (rank, nodes.len().max(1))
     }
 
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize> {
@@ -194,22 +204,45 @@ impl ClusterHelper for Cluster {
                     let mut attempt = 0;
 
                     loop {
-                        let mut conn = create_client(
-                            &config,
-                            &node_id,
-                            &flight_address,
-                            flight_params.keep_alive,
-                        )
-                        .await?;
-                        match conn
-                            .do_action::<_, Res>(
+                        let result = if flight_params.reuse_control_channel {
+                            let channel = ControlChannel::acquire(
+                                &config,
+                                &node_id,
+                                &flight_address,
+                                &node_secret,
+                                flight_params.keep_alive,
+                                Duration::from_secs(flight_params.timeout),
+                            )
+                            .await?;
+                            let result = channel
+                                .client(&config.query.node_id, &node_id)
+                                .do_action::<_, Res>(
+                                    path,
+                                    node_secret.clone(),
+                                    message.clone(),
+                                    flight_params.timeout,
+                                )
+                                .await;
+                            channel.finish(&result);
+                            result
+                        } else {
+                            let mut conn = create_client(
+                                &config,
+                                &node_id,
+                                &flight_address,
+                                flight_params.keep_alive,
+                            )
+                            .await?;
+                            conn.do_action::<_, Res>(
                                 path,
                                 node_secret.clone(),
                                 message.clone(),
                                 flight_params.timeout,
                             )
                             .await
-                        {
+                        };
+
+                        match result {
                             Ok(result) => return Ok(result),
                             Err(e)
                                 if e.code() == ErrorCode::CANNOT_CONNECT_NODE
@@ -240,10 +273,7 @@ impl ClusterDiscovery {
         _version: BuildInfoRef,
     ) -> Result<MetaStore> {
         let meta_api_provider = MetaStoreProvider::new(cfg.meta.to_meta_grpc_client_conf());
-        match meta_api_provider
-            .create_meta_store::<DatabendRuntime>()
-            .await
-        {
+        match meta_api_provider.create_default_meta_store().await {
             Ok(meta_store) => Ok(meta_store),
             Err(cause) => Err(ErrorCode::MetaServiceError(format!(
                 "Failed to create meta store: {}",
@@ -266,7 +296,7 @@ impl ClusterDiscovery {
         version: BuildInfoRef,
         metastore: MetaStore,
     ) -> Result<Arc<ClusterDiscovery>> {
-        let (lift_time, provider) = Self::create_provider(cfg, version, metastore)?;
+        let (lift_time, provider) = Self::create_provider(cfg, version, metastore).await?;
 
         Ok(Arc::new(ClusterDiscovery {
             local_id: cfg.query.node_id.clone(),
@@ -290,7 +320,7 @@ impl ClusterDiscovery {
         GlobalInstance::get()
     }
 
-    fn create_provider(
+    async fn create_provider(
         cfg: &InnerConfig,
         version: BuildInfoRef,
         metastore: MetaStore,
@@ -298,8 +328,31 @@ impl ClusterDiscovery {
         // TODO: generate if tenant or cluster id is empty
         let tenant_id = &cfg.query.tenant_id;
         let lift_time = Duration::from_secs(60);
-        let cluster_manager =
+        let client = metastore.inner().clone();
+        let mut cluster_manager =
             WarehouseMgr::create(metastore, tenant_id.tenant_name(), lift_time, version)?;
+        let common = &cfg.query.common;
+        if cfg
+            .cache
+            .is_meta_service_cache_enabled(MetaServiceCache::ClusterNode)
+        {
+            if common.cluster_id.is_empty() {
+                // A system-managed node: the warehouse management assigns its cluster at runtime
+                // and can move it, so there is no fixed cluster to watch.
+                info!(
+                    "cluster_node in cache.meta_service_caches needs a configured cluster_id: this node reads its cluster from meta-service"
+                );
+            } else {
+                cluster_manager = cluster_manager
+                    .watch_cluster_nodes(
+                        client,
+                        &common.warehouse_id,
+                        &common.cluster_id,
+                        &cfg.query.node_id,
+                    )
+                    .await?;
+            }
+        }
 
         Ok((lift_time, Arc::new(cluster_manager)))
     }
@@ -762,7 +815,7 @@ impl ClusterDiscovery {
 
         let license_info = match license_result {
             Some(claims) => {
-                let expires_at = claims.expires_at.map(|d| d.as_secs()).unwrap_or(0);
+                let expires_at = claims.expires_at.unwrap_or(0);
                 serde_json::json!({
                     "has_license": true,
                     "expires_at": expires_at,
@@ -825,13 +878,15 @@ impl ClusterDiscovery {
                 "table_bloom_index_filter_size": cfg.cache.table_bloom_index_filter_size,
                 "table_prune_partitions_count": cfg.cache.table_prune_partitions_count,
                 "inverted_index_meta_count": cfg.cache.inverted_index_meta_count,
-                "inverted_index_filter_size": cfg.cache.inverted_index_filter_size,
+                "inverted_index_lookup_size": cfg.cache.inverted_index_lookup_size,
+                "inverted_index_payload_size": cfg.cache.inverted_index_payload_size,
                 "vector_index_meta_count": cfg.cache.vector_index_meta_count,
                 "vector_index_filter_size": cfg.cache.vector_index_filter_size,
+                "vector_index_refine_size": cfg.cache.vector_index_refine_size,
                 "data_cache_in_memory_bytes": cfg.cache.data_cache_in_memory_bytes,
                 "table_data_cache_population_queue_size": cfg.cache.table_data_cache_population_queue_size,
                 "table_data_deserialized_data_bytes": cfg.cache.table_data_deserialized_data_bytes,
-                "disk_cache_max_bytes": cfg.cache.disk_cache_config.max_bytes,
+                "disk_cache_max_bytes": CacheManager::instance().disk().map_or(0, |disk| disk.max_bytes()),
                 "disk_cache_sync_data": cfg.cache.disk_cache_config.sync_data
             },
             "memory_management": {
@@ -991,13 +1046,9 @@ impl ClusterHeartbeat {
     }
 }
 
-#[async_backtrace::framed]
-pub async fn create_client(
+pub(super) fn rpc_client_options(
     config: &InnerConfig,
-    remote_node_id: &str,
-    address: &str,
-    keep_alive: FlightKeepAliveParams,
-) -> Result<FlightClient> {
+) -> (Option<Duration>, Option<RpcClientTlsConfig>) {
     let timeout = if config.query.common.rpc_client_timeout_secs > 0 {
         Some(Duration::from_secs(
             config.query.common.rpc_client_timeout_secs,
@@ -1011,6 +1062,17 @@ pub async fn create_client(
     } else {
         None
     };
+    (timeout, rpc_tls_config)
+}
+
+#[async_backtrace::framed]
+pub async fn create_client(
+    config: &InnerConfig,
+    remote_node_id: &str,
+    address: &str,
+    keep_alive: FlightKeepAliveParams,
+) -> Result<FlightClient> {
+    let (timeout, rpc_tls_config) = rpc_client_options(config);
     let keep_alive_config = build_keep_alive_config(keep_alive);
 
     let channel = ConnectionFactory::create_rpc_channel(
@@ -1038,10 +1100,12 @@ pub async fn create_client(
 
 #[derive(Clone, Copy, Debug)]
 pub struct FlightParams {
-    pub(crate) timeout: u64,
-    pub(crate) retry_times: u64,
-    pub(crate) retry_interval: u64,
-    pub(crate) keep_alive: FlightKeepAliveParams,
+    pub timeout: u64,
+    pub retry_times: u64,
+    pub retry_interval: u64,
+    pub keep_alive: FlightKeepAliveParams,
+    /// Send the requests over a cached channel per node instead of a new connection.
+    pub reuse_control_channel: bool,
 }
 
 #[derive(Clone)]

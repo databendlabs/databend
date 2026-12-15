@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use databend_common_column::binview::ViewProbe;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
 use databend_common_expression::Column;
@@ -29,6 +30,7 @@ use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
 use databend_common_expression::LikePattern;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::SimpleDomainCmp;
@@ -43,10 +45,12 @@ use databend_common_expression::comparison::estimate_ndv_true_count;
 use databend_common_expression::comparison::null_comparison_stat;
 use databend_common_expression::function_stat::ReturnStat;
 use databend_common_expression::generate_like_pattern;
+use databend_common_expression::runs_row;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::StatBinaryArg;
 use databend_common_expression::stat_distribution::StatEstimate;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
 use databend_common_expression::type_check;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
@@ -72,6 +76,7 @@ use databend_common_expression::types::NumberType;
 use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::VariantType;
@@ -84,7 +89,7 @@ use databend_common_expression::with_float_mapped_type;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_io::deserialize_bitmap;
-use databend_common_statistics::Histogram;
+use databend_common_statistics::BorrowedHistogram;
 use databend_common_statistics::TypedHistogram;
 use databend_common_statistics::TypedHistogramBucket;
 use databend_functions_scalar_decimal::register_decimal_compare;
@@ -100,6 +105,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_date_cmp(registry);
     register_timestamp_cmp(registry);
     register_timestamp_tz_cmp(registry);
+    register_timestamp_ntz_cmp(registry);
     register_number_cmp(registry);
     register_string_number_cmp(registry);
     register_boolean_cmp(registry);
@@ -283,7 +289,7 @@ where
         not_eq,
     );
 
-    Ok(Some(input.boolean_stat(true_count)))
+    Ok(true_count.map(|true_count| input.boolean_stat(true_count)))
 }
 
 fn derive_comparison_stat<T, Op: StatComparisonOp>(
@@ -331,7 +337,7 @@ where
 
     if T::USE_INTEGER_RANGE_COMPARISON {
         let range = IntegerRangeComparison::from_input(input)?;
-        return Ok(Some(range.true_count::<Op>()));
+        return Ok(range.true_count::<Op>());
     }
 
     let Some((cmp_min, cmp_max)) =
@@ -435,11 +441,12 @@ impl_simple_domain_stat_type!(
     DateType => true,
     TimestampType => true,
     TimestampTzType => false,
+    TimestampNtzType => true,
     IntervalType => false,
 );
 
 struct HistogramComparison<'a, T, Op> {
-    histogram: &'a Histogram,
+    histogram: BorrowedHistogram<'a>,
     constant: &'a T,
     non_null_cardinality: f64,
     _op: PhantomData<fn(Op)>,
@@ -459,7 +466,7 @@ impl<T: HistogramConstant, Op: StatComparisonOp> HistogramComparison<'_, T, Op> 
 
     fn selected_count(&self) -> Result<StatEstimate, String> {
         match self.histogram {
-            Histogram::Int(histogram) => {
+            BorrowedHistogram::Int(histogram) => {
                 let constant = self
                     .constant
                     .histogram_i64()
@@ -473,7 +480,7 @@ impl<T: HistogramConstant, Op: StatComparisonOp> HistogramComparison<'_, T, Op> 
                 }
                 .selected_count(HistogramBucketComparison::number_selected_count))
             }
-            Histogram::UInt(histogram) => {
+            BorrowedHistogram::UInt(histogram) => {
                 let constant = self
                     .constant
                     .histogram_u64()
@@ -487,7 +494,7 @@ impl<T: HistogramConstant, Op: StatComparisonOp> HistogramComparison<'_, T, Op> 
                 }
                 .selected_count(HistogramBucketComparison::number_selected_count))
             }
-            Histogram::Float(histogram) => {
+            BorrowedHistogram::Float(histogram) => {
                 let constant = self
                     .constant
                     .histogram_f64()
@@ -501,7 +508,7 @@ impl<T: HistogramConstant, Op: StatComparisonOp> HistogramComparison<'_, T, Op> 
                 }
                 .selected_count(HistogramBucketComparison::number_selected_count))
             }
-            Histogram::Bytes(histogram) => {
+            BorrowedHistogram::Bytes(histogram) => {
                 let Some(constant) = self.constant.histogram_bytes() else {
                     return Err(unexpected_histogram_constant("Bytes", self.constant));
                 };
@@ -687,11 +694,20 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
             return (0.0, equality);
         }
 
-        let strict_less = if const_value == lower_bound {
+        // The constant is compared with the bounds by `Ord`, as in `overlap`: NaN sorts last and
+        // equals NaN, which `f64` comparison does not.
+        let strict_less = if self.constant == self.bucket.lower_bound() {
             0.0
-        } else if const_value == upper_bound {
+        } else if self.constant == self.bucket.upper_bound() {
             1.0 - equality
+        } else if !bucket_range.is_finite() {
+            // A bucket touching NaN or infinity, or whose width overflows, has no usable width
+            // (see `NumericValue::distance` for floats): the constant has no position between
+            // the bounds, and half of the bucket is taken to be below it.
+            0.5 * (1.0 - equality)
         } else {
+            // The constant is strictly between the bounds and the width is finite, so
+            // `const_value - lower_bound` is finite and at most `bucket_range`.
             let range_selectivity = (const_value - lower_bound) / bucket_range;
             debug_assert!(
                 (0.0..=1.0).contains(&range_selectivity),
@@ -763,7 +779,7 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
         })
     }
 
-    fn true_count<Op: StatComparisonOp>(&self) -> StatEstimate {
+    fn true_count<Op: StatComparisonOp>(&self) -> Option<StatEstimate> {
         use std::cmp::Ordering::*;
 
         let Self::Bounded {
@@ -774,7 +790,7 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             non_null_cardinality,
         } = self
         else {
-            return StatEstimate::exact(0.0);
+            return Some(StatEstimate::exact(0.0));
         };
 
         let min_value = min.0;
@@ -783,15 +799,25 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
         let cmp_min = literal.total_cmp(min);
         let cmp_max = literal.total_cmp(max);
 
+        // TODO: the range estimates below spread the rows uniformly over the
+        // integer domain and ignore the NDV. A range is expected to overlap
+        // `ndv * width / domain` distinct values, but it either hits none of
+        // them or holds about `rows / ndv` rows per value it hits, so the
+        // smaller the overlap, the less reliable the uniform share and the
+        // more it undercounts the rows when the range does hit a value. Low
+        // confidence should be compensated. Meanwhile the bound cases defer to
+        // the NDV, so with an upper-only NDV `k <= min` takes the default
+        // selectivity while `k <= min + 1` takes the domain share, and the two
+        // disagree.
         if Op::SELECT_LESS {
             if cmp_min == Less || !Op::INCLUDE_EQUAL && cmp_min == Equal {
-                return StatEstimate::exact(0.0);
+                return Some(StatEstimate::exact(0.0));
             }
             if cmp_min == Equal {
                 return estimate_ndv_true_count(stat.ndv, false, *non_null_cardinality);
             }
             if cmp_max == Greater {
-                return StatEstimate::exact(*non_null_cardinality);
+                return Some(StatEstimate::exact(*non_null_cardinality));
             }
             if !Op::INCLUDE_EQUAL && cmp_max == Equal {
                 return estimate_ndv_true_count(stat.ndv, true, *non_null_cardinality);
@@ -801,35 +827,35 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             } else {
                 numeric_literal - min_value
             };
-            return StatEstimate::exact(
+            return Some(StatEstimate::exact(
                 (selected_values / (max_value - min_value + 1.0)) * *non_null_cardinality,
-            );
+            ));
         }
 
         if Op::INCLUDE_EQUAL {
             if cmp_max == Greater {
-                return StatEstimate::exact(0.0);
+                return Some(StatEstimate::exact(0.0));
             }
             if cmp_min == Less || cmp_min == Equal {
-                return StatEstimate::exact(*non_null_cardinality);
+                return Some(StatEstimate::exact(*non_null_cardinality));
             }
             if cmp_max == Equal {
                 return estimate_ndv_true_count(stat.ndv, false, *non_null_cardinality);
             }
-            return StatEstimate::exact(
+            return Some(StatEstimate::exact(
                 ((max_value - numeric_literal + 1.0) / (max_value - min_value + 1.0))
                     * *non_null_cardinality,
-            );
+            ));
         }
 
         match (cmp_min, cmp_max) {
-            (_, Greater | Equal) => StatEstimate::exact(0.0),
-            (Less, _) => StatEstimate::exact(*non_null_cardinality),
+            (_, Greater | Equal) => Some(StatEstimate::exact(0.0)),
+            (Less, _) => Some(StatEstimate::exact(*non_null_cardinality)),
             (Equal, _) => estimate_ndv_true_count(stat.ndv, true, *non_null_cardinality),
-            _ => StatEstimate::exact(
+            _ => Some(StatEstimate::exact(
                 ((max_value - numeric_literal) / (max_value - min_value + 1.0))
                     * *non_null_cardinality,
-            ),
+            )),
         }
     }
 }
@@ -1058,14 +1084,14 @@ fn register_string_cmp(registry: &mut FunctionRegistry) {
         "eq",
         |stat, _| derive_equality_stat::<StringType>(false, stat),
         |_, d1, d2| d1.domain_eq(d2),
-        vectorize_string_cmp(|cmp| cmp == Ordering::Equal),
+        vectorize_string_eq(false),
     );
     register_stat_string_comparison_2_arg(
         registry,
         "noteq",
         |stat, _| derive_equality_stat::<StringType>(true, stat),
         |_, d1, d2| d1.domain_noteq(d2),
-        vectorize_string_cmp(|cmp| cmp != Ordering::Equal),
+        vectorize_string_eq(true),
     );
     register_stat_string_comparison_2_arg(
         registry,
@@ -1131,15 +1157,22 @@ fn vectorize_string_cmp(
 ) -> impl Fn(Value<StringType>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy {
     move |arg1, arg2, ctx| match (arg1, arg2) {
         (Value::Scalar(arg1), Value::Scalar(arg2)) => Value::Scalar(func(arg1.cmp(&arg2))),
+        // Against the empty string only the length matters: `col <> ''` is a common filter.
+        (Value::Column(arg1), Value::Scalar(arg2)) if arg2.is_empty() => {
+            Value::Column(compare_lengths_to_empty(&arg1, func, false))
+        }
+        (Value::Scalar(arg1), Value::Column(arg2)) if arg1.is_empty() => {
+            Value::Column(compare_lengths_to_empty(&arg2, func, true))
+        }
         (Value::Column(arg1), Value::Scalar(arg2)) => {
-            let col = Bitmap::collect_bool(ctx.num_rows, |i| {
-                func(StringColumn::compare_str(&arg1, i, &arg2))
-            });
+            let probe = ViewProbe::new(arg2.as_bytes());
+            let col = Bitmap::collect_bool(ctx.num_rows, |i| func(arg1.compare_probe(i, &probe)));
             Value::Column(col)
         }
         (Value::Scalar(arg1), Value::Column(arg2)) => {
+            let probe = ViewProbe::new(arg1.as_bytes());
             let col = Bitmap::collect_bool(ctx.num_rows, |i| {
-                func(StringColumn::compare_str(&arg2, i, &arg1).reverse())
+                func(arg2.compare_probe(i, &probe).reverse())
             });
             Value::Column(col)
         }
@@ -1152,6 +1185,50 @@ fn vectorize_string_cmp(
     }
 }
 
+/// `=` and `<>` on strings. Unlike the ordering comparisons, equality can reject a row by its
+/// length as well as its prefix, and settle an inlined value without reading the data buffers.
+fn vectorize_string_eq(
+    negated: bool,
+) -> impl Fn(Value<StringType>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy {
+    move |arg1, arg2, ctx| match (arg1, arg2) {
+        (Value::Scalar(arg1), Value::Scalar(arg2)) => Value::Scalar((arg1 == arg2) != negated),
+        (Value::Column(col), Value::Scalar(scalar))
+        | (Value::Scalar(scalar), Value::Column(col)) => {
+            let probe = ViewProbe::new(scalar.as_bytes());
+            let col = Bitmap::collect_bool(ctx.num_rows, |i| col.equal_probe(i, &probe) != negated);
+            Value::Column(col)
+        }
+        (Value::Column(arg1), Value::Column(arg2)) => {
+            let col = Bitmap::collect_bool(ctx.num_rows, |i| {
+                StringColumn::equal(&arg1, i, &arg2, i) != negated
+            });
+            Value::Column(col)
+        }
+    }
+}
+
+/// Compares each string of `column` with the empty string: a non-empty string is greater, so
+/// only the view's length is read. `reversed` compares the empty string with the column instead.
+fn compare_lengths_to_empty(
+    column: &StringColumn,
+    func: impl Fn(Ordering) -> bool,
+    reversed: bool,
+) -> Bitmap {
+    let (empty, non_empty) = if reversed {
+        (func(Ordering::Equal), func(Ordering::Less))
+    } else {
+        (func(Ordering::Equal), func(Ordering::Greater))
+    };
+    let views = column.views().as_slice();
+    Bitmap::collect_bool(views.len(), |i| {
+        if views[i].length == 0 {
+            empty
+        } else {
+            non_empty
+        }
+    })
+}
+
 fn register_date_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, DateType);
 }
@@ -1162,6 +1239,10 @@ fn register_timestamp_cmp(registry: &mut FunctionRegistry) {
 
 fn register_timestamp_tz_cmp(registry: &mut FunctionRegistry) {
     register_simple_domain_type_cmp!(registry, TimestampTzType);
+}
+
+fn register_timestamp_ntz_cmp(registry: &mut FunctionRegistry) {
+    register_simple_domain_type_cmp!(registry, TimestampNtzType);
 }
 
 fn register_interval_cmp(registry: &mut FunctionRegistry) {
@@ -1465,7 +1546,10 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                     }
                     Err(_) => {
-                        ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                        ctx.set_all_error(format_args!(
+                            "Could not convert string '{}' to number",
+                            arg1
+                        ));
                         for _ in 0..process_rows {
                             builder.push(false);
                         }
@@ -1474,7 +1558,12 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
             }
         }
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 if let Ok(val1) = val1.parse::<T>() {
@@ -1489,8 +1578,8 @@ fn string_integer_cmp<T: Number + std::str::FromStr + num_traits::AsPrimitive<F6
                         }
                         Err(_) => {
                             ctx.set_error(
-                                builder.len(),
-                                format!("Could not convert string '{}' to number", val1),
+                                index,
+                                format_args!("Could not convert string '{}' to number", val1),
                             );
                             builder.push(false);
                         }
@@ -1539,14 +1628,22 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                 }
             }
             Err(_) => {
-                ctx.set_error(0, format!("Could not convert string '{}' to number", arg1));
+                ctx.set_all_error(format_args!(
+                    "Could not convert string '{}' to number",
+                    arg1
+                ));
                 for _ in 0..process_rows {
                     builder.push(false);
                 }
             }
         },
         Value::Column(arg1) => {
+            let active_rows = PartialEvalPolicy::SkipInactiveRows.active_rows(ctx);
             for index in 0..process_rows {
+                if !runs_row(active_rows.as_ref(), false, index) {
+                    builder.push(false);
+                    continue;
+                }
                 let val1 = unsafe { arg1.index_unchecked(index) };
                 let val2 = unsafe { arg2.index_unchecked(index) };
                 match val1.parse::<T>() {
@@ -1556,8 +1653,8 @@ fn string_float_cmp<T: Number + std::str::FromStr>(
                     }
                     Err(_) => {
                         ctx.set_error(
-                            builder.len(),
-                            format!("Could not convert string '{}' to number", val1),
+                            index,
+                            format_args!("Could not convert string '{}' to number", val1),
                         );
                         builder.push(false);
                     }
@@ -1765,6 +1862,18 @@ fn register_tuple_cmp(registry: &mut FunctionRegistry) {
 }
 
 fn register_like(registry: &mut FunctionRegistry) {
+    registry
+        .properties
+        .entry("like".to_string())
+        .or_default()
+        .dictionary_eval = true;
+    for (name, start) in [("like", 2), ("ilike", 2), ("like_any", 1), ("ilike_any", 1)] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(start);
+    }
     registry.register_aliases("regexp", &["rlike"]);
 
     registry.register_passthrough_nullable_2_arg::<VariantType, StringType, BooleanType, _, _>(
@@ -1846,7 +1955,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 like_any_fn,
                 None,
                 is_nullable,
@@ -1889,7 +1998,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 ilike_any_fn,
                 None,
                 is_nullable,
@@ -1908,12 +2017,9 @@ fn register_like(registry: &mut FunctionRegistry) {
             FunctionDomain::Full
         },
         |arg1, arg2, ctx| {
-            vectorize_like(|str, pattern_type| pattern_type.compare(str))(
-                arg1,
-                arg2,
-                Value::Scalar("".to_string()),
-                ctx,
-            )
+            vectorize_like(PartialEvalPolicy::SkipInactiveRows, |str, pattern_type| {
+                pattern_type.compare(str)
+            })(arg1, arg2, Value::Scalar("".to_string()), ctx)
         },
     );
 
@@ -1934,7 +2040,10 @@ fn register_like(registry: &mut FunctionRegistry) {
             FunctionDomain::Full
         },
         |arg1, arg2, arg3, ctx| {
-            vectorize_like(|str, pattern_type| pattern_type.compare(str))(
+            vectorize_like(
+                PartialEvalPolicy::SkipInactiveRows,
+                |str, pattern_type| pattern_type.compare(str),
+            )(
                 arg1,
                 arg2,
                 arg3,
@@ -1945,24 +2054,27 @@ fn register_like(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<StringType, StringType, BooleanType, _, _>(
         "regexp",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_regexp(|str, pat, builder, ctx, map, _| {
-            if let Some(re) = map.get(pat) {
-                builder.push(re.is_match(str));
-            } else {
-                // TODO error
+        |_, _, _| FunctionDomain::MayThrow,
+        vectorize_regexp(
+            PartialEvalPolicy::SkipInactiveRows,
+            |str, pat, builder, _, map, _| {
+                if let Some(re) = map.get(pat) {
+                    builder.push(re.is_match(str));
+                    return Ok(());
+                }
                 match regexp::build_regexp_from_pattern("regexp", pat, None) {
                     Ok(re) => {
                         builder.push(re.is_match(str));
                         map.insert(pat.to_string(), re);
+                        Ok(())
                     }
                     Err(e) => {
-                        ctx.set_error(builder.len(), e);
                         builder.push(false);
+                        Err(e)
                     }
                 }
-            }
-        }),
+            },
+        ),
     );
 
     registry.register_passthrough_nullable_2_arg::<StringType, StringType, BooleanType, _, _>(
@@ -1986,7 +2098,7 @@ fn register_like(registry: &mut FunctionRegistry) {
 
 fn calc_like_domain(lhs: &StringDomain, pattern: String) -> Option<FunctionDomain<BooleanType>> {
     let is_all_percent_pattern = !pattern.is_empty() && pattern.bytes().all(|c| c == b'%');
-    match generate_like_pattern(pattern.as_bytes(), 1) {
+    match generate_like_pattern(pattern.as_bytes()) {
         LikePattern::StartOfPercent(v) if v.is_empty() => {
             Some(FunctionDomain::Domain(ALL_TRUE_DOMAIN))
         }
@@ -2073,6 +2185,7 @@ fn variant_like_requires_traversal(pattern: &[u8], pattern_type: &LikePattern) -
 }
 
 fn vectorize_like(
+    policy: PartialEvalPolicy,
     func: impl Fn(&[u8], &LikePattern) -> bool + Copy,
 ) -> impl Fn(
     Value<StringType>,
@@ -2081,25 +2194,42 @@ fn vectorize_like(
     &mut EvalContext,
 ) -> Value<BooleanType>
 + Copy {
-    move |arg1, arg2, arg3, _ctx| {
+    move |arg1, arg2, arg3, ctx| {
         let Value::Scalar(escape) = arg3 else {
             unreachable!()
         };
+        let active_rows = policy.active_rows(ctx);
         match (arg1, arg2) {
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
+                if !runs_row(active_rows.as_ref(), true, 0) {
+                    return Value::Scalar(false);
+                }
                 let pattern = convert_escape_pattern(&escape, arg2);
-                let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
                 Value::Scalar(func(arg1.as_bytes(), &pattern_type))
             }
             (Value::Column(arg1), Value::Scalar(arg2)) => {
                 let arg1_iter = StringType::iter_column(&arg1);
                 let mut builder = MutableBitmap::with_capacity(arg1.len());
                 let pattern = convert_escape_pattern(&escape, arg2);
-                let pattern_type =
-                    generate_like_pattern(pattern.as_bytes(), arg1.total_bytes_len());
-                if let LikePattern::SurroundByPercent(searcher) = pattern_type {
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
+                if let Some(validity) = active_rows.as_ref() {
+                    if let LikePattern::SurroundByPercent(searcher) = pattern_type {
+                        for (index, arg1) in arg1_iter.enumerate() {
+                            builder.push(
+                                validity.get_bit(index) && searcher.find(arg1.as_bytes()).is_some(),
+                            );
+                        }
+                    } else {
+                        for (index, arg1) in arg1_iter.enumerate() {
+                            builder.push(
+                                validity.get_bit(index) && func(arg1.as_bytes(), &pattern_type),
+                            );
+                        }
+                    }
+                } else if let LikePattern::SurroundByPercent(searcher) = pattern_type {
                     for arg1 in arg1_iter {
-                        builder.push(searcher.search(arg1.as_bytes()).is_some());
+                        builder.push(searcher.find(arg1.as_bytes()).is_some());
                     }
                 } else {
                     for arg1 in arg1_iter {
@@ -2112,9 +2242,17 @@ fn vectorize_like(
             (Value::Scalar(arg1), Value::Column(arg2)) => {
                 let arg2_iter = StringType::iter_column(&arg2);
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
-                for arg2 in arg2_iter {
+                for (index, arg2) in arg2_iter.enumerate() {
+                    if active_rows
+                        .as_ref()
+                        .map(|validity| !validity.get_bit(index))
+                        .unwrap_or(false)
+                    {
+                        builder.push(false);
+                        continue;
+                    }
                     let pattern = convert_escape_pattern(&escape, arg2.to_string());
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     builder.push(func(arg1.as_bytes(), &pattern_type));
                 }
                 Value::Column(builder.into())
@@ -2123,9 +2261,17 @@ fn vectorize_like(
                 let arg1_iter = StringType::iter_column(&arg1);
                 let arg2_iter = StringType::iter_column(&arg2);
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
-                for (arg1, arg2) in arg1_iter.zip(arg2_iter) {
+                for (index, (arg1, arg2)) in arg1_iter.zip(arg2_iter).enumerate() {
+                    if active_rows
+                        .as_ref()
+                        .map(|validity| !validity.get_bit(index))
+                        .unwrap_or(false)
+                    {
+                        builder.push(false);
+                        continue;
+                    }
                     let pattern = convert_escape_pattern(&escape, arg2.to_string());
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     builder.push(func(arg1.as_bytes(), &pattern_type));
                 }
                 Value::Column(builder.into())
@@ -2151,19 +2297,18 @@ fn vectorize_ilike(
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
                 let arg1 = arg1.to_lowercase();
                 let pattern = convert_escape_pattern(&escape, arg2).to_lowercase();
-                let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
                 Value::Scalar(func(arg1.as_bytes(), &pattern_type))
             }
             (Value::Column(arg1), Value::Scalar(arg2)) => {
                 let arg1_iter = StringType::iter_column(&arg1);
                 let mut builder = MutableBitmap::with_capacity(arg1.len());
                 let pattern = convert_escape_pattern(&escape, arg2).to_lowercase();
-                let pattern_type =
-                    generate_like_pattern(pattern.as_bytes(), arg1.total_bytes_len());
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
                 if let LikePattern::SurroundByPercent(searcher) = pattern_type {
                     for arg1 in arg1_iter {
                         let arg1 = arg1.to_lowercase();
-                        builder.push(searcher.search(arg1.as_bytes()).is_some());
+                        builder.push(searcher.find(arg1.as_bytes()).is_some());
                     }
                 } else {
                     for arg1 in arg1_iter {
@@ -2179,7 +2324,7 @@ fn vectorize_ilike(
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
                 for arg2 in arg2_iter {
                     let pattern = convert_escape_pattern(&escape, arg2.to_string()).to_lowercase();
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     builder.push(func(arg1.as_bytes(), &pattern_type));
                 }
                 Value::Column(builder.into())
@@ -2191,7 +2336,7 @@ fn vectorize_ilike(
                 for (arg1, arg2) in arg1_iter.zip(arg2_iter) {
                     let arg1 = arg1.to_lowercase();
                     let pattern = convert_escape_pattern(&escape, arg2.to_string()).to_lowercase();
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     builder.push(func(arg1.as_bytes(), &pattern_type));
                 }
                 Value::Column(builder.into())
@@ -2209,10 +2354,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
-                "The second parameter of `like_any` must be of Tuple or String type",
-            );
+            ctx.set_all_error("The second parameter of `like_any` must be of Tuple or String type");
             return Value::Scalar(Scalar::Boolean(Default::default()));
         }
     };
@@ -2224,7 +2366,9 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
         .unwrap_or(Value::Scalar("".to_string()));
 
     let result = if let Ok(value) = arg.try_downcast::<StringType>() {
-        let like = vectorize_like(|str, pattern_type| pattern_type.compare(str));
+        let like = vectorize_like(PartialEvalPolicy::SkipInactiveRows, |str, pattern_type| {
+            pattern_type.compare(str)
+        });
         patterns
             .iter()
             .map(|pattern| {
@@ -2250,8 +2394,7 @@ fn like_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType>
             })
             .collect::<Vec<_>>()
     } else {
-        ctx.set_error(
-            1,
+        ctx.set_all_error(
             "The first parameter of 'like_any' can only be of type String or Variant",
         );
         return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2280,8 +2423,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         Some(Scalar::Tuple(patterns)) => patterns.clone(),
         Some(Scalar::String(pattern)) => vec![Scalar::String(pattern.clone())],
         _ => {
-            ctx.set_error(
-                1,
+            ctx.set_all_error(
                 "The second parameter of `ilike_any` must be of Tuple or String type",
             );
             return Value::Scalar(Scalar::Boolean(Default::default()));
@@ -2295,10 +2437,7 @@ fn ilike_any_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType
         .unwrap_or(Value::Scalar("".to_string()));
 
     let Ok(value) = arg.try_downcast::<StringType>() else {
-        ctx.set_error(
-            1,
-            "The first parameter of 'ilike_any' can only be of type String",
-        );
+        ctx.set_all_error("The first parameter of 'ilike_any' can only be of type String");
         return Value::Scalar(Scalar::Boolean(Default::default()));
     };
 
@@ -2345,7 +2484,7 @@ fn variant_vectorize_like(
         match (arg1, arg2) {
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
                 let pattern = convert_escape_pattern(&escape, arg2);
-                let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
                 let requires_traversal =
                     variant_like_requires_traversal(pattern.as_bytes(), &pattern_type);
                 Value::Scalar(func(&arg1, &pattern_type, requires_traversal))
@@ -2354,8 +2493,7 @@ fn variant_vectorize_like(
                 let arg1_iter = VariantType::iter_column(&arg1);
 
                 let pattern = convert_escape_pattern(&escape, arg2);
-                let pattern_type =
-                    generate_like_pattern(pattern.as_bytes(), arg1.total_bytes_len());
+                let pattern_type = generate_like_pattern(pattern.as_bytes());
                 let requires_traversal =
                     variant_like_requires_traversal(pattern.as_bytes(), &pattern_type);
                 let mut builder = MutableBitmap::with_capacity(arg1.len());
@@ -2369,7 +2507,7 @@ fn variant_vectorize_like(
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
                 for arg2 in arg2_iter {
                     let pattern = convert_escape_pattern(&escape, arg2.to_string());
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     let requires_traversal =
                         variant_like_requires_traversal(pattern.as_bytes(), &pattern_type);
                     builder.push(func(&arg1, &pattern_type, requires_traversal));
@@ -2382,7 +2520,7 @@ fn variant_vectorize_like(
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
                 for (arg1, arg2) in arg1_iter.zip(arg2_iter) {
                     let pattern = convert_escape_pattern(&escape, arg2.to_string());
-                    let pattern_type = generate_like_pattern(pattern.as_bytes(), 1);
+                    let pattern_type = generate_like_pattern(pattern.as_bytes());
                     let requires_traversal =
                         variant_like_requires_traversal(pattern.as_bytes(), &pattern_type);
                     builder.push(func(arg1, &pattern_type, requires_traversal));
@@ -2401,7 +2539,8 @@ fn convert_escape_pattern(escape: &str, arg2: String) -> String {
         .unwrap_or(arg2)
 }
 
-fn vectorize_regexp(
+fn vectorize_regexp<E: std::fmt::Display>(
+    policy: PartialEvalPolicy,
     func: impl Fn(
         &str,
         &str,
@@ -2409,30 +2548,46 @@ fn vectorize_regexp(
         &mut EvalContext,
         &mut HashMap<String, Regex>,
         &mut HashMap<Vec<u8>, String>,
-    ) + Copy,
+    ) -> Result<(), E>
+    + Copy,
 ) -> impl Fn(Value<StringType>, Value<StringType>, &mut EvalContext) -> Value<BooleanType> + Copy {
     move |arg1, arg2, ctx| {
         let mut map = HashMap::new();
         let mut string_map = HashMap::new();
+        let active_rows = policy.active_rows(ctx);
+        let mut eval_row =
+            |arg1: &str, arg2: &str, builder: &mut MutableBitmap, row: Option<usize>| {
+                if !runs_row(active_rows.as_ref(), row.is_none(), row.unwrap_or(0)) {
+                    builder.push(false);
+                    return;
+                }
+                if let Err(err) = func(arg1, arg2, builder, ctx, &mut map, &mut string_map) {
+                    match row {
+                        Some(row) => ctx.set_error(row, err),
+                        // The scalar arguments are those of every row of the call.
+                        None => ctx.set_all_error(err),
+                    }
+                }
+            };
         match (arg1, arg2) {
             (Value::Scalar(arg1), Value::Scalar(arg2)) => {
                 let mut builder = MutableBitmap::with_capacity(1);
-                func(&arg1, &arg2, &mut builder, ctx, &mut map, &mut string_map);
+                eval_row(&arg1, &arg2, &mut builder, None);
                 Value::Scalar(BooleanType::build_scalar(builder))
             }
             (Value::Column(arg1), Value::Scalar(arg2)) => {
                 let arg1_iter = StringType::iter_column(&arg1);
                 let mut builder = MutableBitmap::with_capacity(arg1.len());
-                for arg1 in arg1_iter {
-                    func(arg1, &arg2, &mut builder, ctx, &mut map, &mut string_map);
+                for (index, arg1) in arg1_iter.enumerate() {
+                    eval_row(arg1, &arg2, &mut builder, Some(index));
                 }
                 Value::Column(builder.into())
             }
             (Value::Scalar(arg1), Value::Column(arg2)) => {
                 let arg2_iter = StringType::iter_column(&arg2);
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
-                for arg2 in arg2_iter {
-                    func(&arg1, arg2, &mut builder, ctx, &mut map, &mut string_map);
+                for (index, arg2) in arg2_iter.enumerate() {
+                    eval_row(&arg1, arg2, &mut builder, Some(index));
                 }
                 Value::Column(builder.into())
             }
@@ -2440,8 +2595,8 @@ fn vectorize_regexp(
                 let arg1_iter = StringType::iter_column(&arg1);
                 let arg2_iter = StringType::iter_column(&arg2);
                 let mut builder = MutableBitmap::with_capacity(arg2.len());
-                for (arg1, arg2) in arg1_iter.zip(arg2_iter) {
-                    func(arg1, arg2, &mut builder, ctx, &mut map, &mut string_map);
+                for (index, (arg1, arg2)) in arg1_iter.zip(arg2_iter).enumerate() {
+                    eval_row(arg1, arg2, &mut builder, Some(index));
                 }
                 Value::Column(builder.into())
             }
@@ -2452,52 +2607,44 @@ fn vectorize_regexp(
 fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "eq",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                builder.push(compare_bitmap_bytes(lhs, rhs, ctx, row));
+        |_, _, _| FunctionDomain::MayThrow,
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                builder.push(*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "noteq",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType>(
-            |lhs, rhs, builder, ctx| {
-                let row = builder.len();
-                let equals = compare_bitmap_bytes(lhs, rhs, ctx, row);
-                builder.push(!equals);
+        |_, _, _| FunctionDomain::MayThrow,
+        try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
+            |lhs, rhs, builder, _| {
+                let equals = compare_bitmap_bytes(lhs, rhs);
+                // A failed comparison pushes `true`, as it did when the error was reported.
+                builder.push(!*equals.as_ref().unwrap_or(&false));
+                equals.map(|_| ())
             },
         ),
     );
 }
 
-fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8], ctx: &mut EvalContext, row: usize) -> bool {
+fn compare_bitmap_bytes(lhs: &[u8], rhs: &[u8]) -> std::result::Result<bool, String> {
     if lhs == rhs {
-        return true;
+        return Ok(true);
     }
 
-    let left = match deserialize_bitmap(lhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-    let right = match deserialize_bitmap(rhs) {
-        Ok(v) => v,
-        Err(e) => {
-            ctx.set_error(row, e.to_string());
-            return false;
-        }
-    };
-
-    left.iter().eq(right.iter())
+    let left = deserialize_bitmap(lhs).map_err(|e| e.to_string())?;
+    let right = deserialize_bitmap(rhs).map_err(|e| e.to_string())?;
+    Ok(left.iter().eq(right.iter()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
     use databend_common_expression::FromData;
     use databend_common_expression::FunctionContext;
     use databend_common_expression::stat_distribution::BorrowedDistribution;
@@ -2511,6 +2658,7 @@ mod tests {
     use databend_common_expression::types::nullable::NullableDomain;
     use databend_common_expression::types::string::StringDomain;
     use jsonb::OwnedJsonb;
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -2545,6 +2693,221 @@ mod tests {
     }
 
     #[test]
+    fn test_vectorized_regexp_skips_inactive_rows() {
+        let calls = AtomicUsize::new(0);
+        let regexp = vectorize_regexp(
+            PartialEvalPolicy::SkipInactiveRows,
+            |_, _, builder, _, _, _| {
+                calls.fetch_add(1, AtomicOrdering::Relaxed);
+                builder.push(true);
+                Ok::<(), String>(())
+            },
+        );
+        let func_ctx = FunctionContext::default();
+        for num_rows in [0, 4] {
+            for validity in [
+                None,
+                Some(Bitmap::new_constant(true, num_rows)),
+                Some(Bitmap::new_constant(false, num_rows)),
+                Some(Bitmap::from_iter((0..num_rows).map(|row| row % 2 == 1))),
+            ] {
+                for source_scalar in [false, true] {
+                    for pattern_scalar in [false, true] {
+                        let mut ctx = EvalContext {
+                            generics: &[],
+                            num_rows,
+                            func_ctx: &func_ctx,
+                            validity: validity.clone(),
+                            errors: None,
+                            suppress_error: false,
+                            strict_eval: false,
+                        };
+                        let source = if source_scalar {
+                            Value::Scalar("dog".to_string())
+                        } else {
+                            Value::Column(string_column(&vec!["dog"; num_rows]))
+                        };
+                        let pattern = if pattern_scalar {
+                            Value::Scalar("dog".to_string())
+                        } else {
+                            Value::Column(string_column(&vec!["dog"; num_rows]))
+                        };
+                        let all_scalar = source_scalar && pattern_scalar;
+                        let expected = if all_scalar {
+                            vec![
+                                num_rows > 0
+                                    && validity
+                                        .as_ref()
+                                        .is_none_or(|rows| rows.null_count() < rows.len()),
+                            ]
+                        } else {
+                            (0..num_rows)
+                                .map(|row| validity.as_ref().is_none_or(|rows| rows.get_bit(row)))
+                                .collect::<Vec<_>>()
+                        };
+                        calls.store(0, AtomicOrdering::Relaxed);
+                        let result = regexp(source, pattern, &mut ctx);
+                        assert_eq!(result.as_scalar().is_some(), all_scalar);
+                        assert_boolean_value(result, &expected);
+                        assert_eq!(
+                            calls.load(AtomicOrdering::Relaxed),
+                            expected.iter().filter(|active| **active).count()
+                        );
+                        assert!(ctx.errors.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_vectorized_like_skips_rows_excluded_by_validity() {
+        let calls = AtomicUsize::new(0);
+        let like = vectorize_like(PartialEvalPolicy::SkipInactiveRows, |value, pattern| {
+            calls.fetch_add(1, AtomicOrdering::Relaxed);
+            pattern.compare(value)
+        });
+        let func_ctx = FunctionContext::default();
+        let mut ctx = EvalContext {
+            generics: &[],
+            num_rows: 4,
+            func_ctx: &func_ctx,
+            validity: Some(Bitmap::from_iter([true, false, true, false])),
+            errors: None,
+            suppress_error: false,
+            strict_eval: false,
+        };
+        let escape = Value::<StringType>::Scalar("".to_string());
+
+        let result = like(
+            Value::<StringType>::Column(string_column(&[
+                "prefix-abc-suffix",
+                "prefix-abc-suffix",
+                "prefix-axc-suffix",
+                "prefix-axc-suffix",
+            ])),
+            Value::<StringType>::Scalar("%a_c%".to_string()),
+            escape.clone(),
+            &mut ctx,
+        );
+        assert_boolean_value(result, &[true, false, true, false]);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+
+        calls.store(0, AtomicOrdering::Relaxed);
+        let result = like(
+            Value::<StringType>::Scalar("prefix-abc-suffix".to_string()),
+            Value::<StringType>::Column(string_column(&["%a_c%", "%a_c%", "%z_z%", "%a_c%"])),
+            escape.clone(),
+            &mut ctx,
+        );
+        assert_boolean_value(result, &[true, false, false, false]);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+
+        calls.store(0, AtomicOrdering::Relaxed);
+        let result = like(
+            Value::<StringType>::Column(string_column(&[
+                "prefix-abc-suffix",
+                "prefix-abc-suffix",
+                "prefix-zzz-suffix",
+                "prefix-abc-suffix",
+            ])),
+            Value::<StringType>::Column(string_column(&["%a_c%", "%a_c%", "%z_z%", "%a_c%"])),
+            escape,
+            &mut ctx,
+        );
+        assert_boolean_value(result, &[true, false, true, false]);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_vectorized_like_keeps_dense_and_surround_paths() {
+        let calls = AtomicUsize::new(0);
+        let like = vectorize_like(PartialEvalPolicy::SkipInactiveRows, |value, pattern| {
+            calls.fetch_add(1, AtomicOrdering::Relaxed);
+            pattern.compare(value)
+        });
+        let func_ctx = FunctionContext::default();
+        let mut ctx = EvalContext {
+            generics: &[],
+            num_rows: 4,
+            func_ctx: &func_ctx,
+            validity: Some(Bitmap::new_constant(true, 4)),
+            errors: None,
+            suppress_error: false,
+            strict_eval: false,
+        };
+        let values = ["prefix-abc-suffix", "zzzz", "abc", "yyyy"];
+
+        let result = like(
+            Value::<StringType>::Column(string_column(&values)),
+            Value::<StringType>::Scalar("%a_c%".to_string()),
+            Value::<StringType>::Scalar("".to_string()),
+            &mut ctx,
+        );
+        assert_boolean_value(result, &[true, false, true, false]);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 4);
+
+        calls.store(0, AtomicOrdering::Relaxed);
+        ctx.validity = Some(Bitmap::from_iter([true, false, true, false]));
+        let result = like(
+            Value::<StringType>::Column(string_column(&values)),
+            Value::<StringType>::Scalar("%abc%".to_string()),
+            Value::<StringType>::Scalar("".to_string()),
+            &mut ctx,
+        );
+        assert_boolean_value(result, &[true, false, true, false]);
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn vectorized_like_validity_preserves_active_row_results(
+            rows in prop::collection::vec(("[a-z]{0,48}", any::<bool>()), 1..64),
+            pattern in "[a-z_%\\\\]{0,24}",
+        ) {
+            let values = rows.iter().map(|(value, _)| value.as_str()).collect::<Vec<_>>();
+            let validity = rows.iter().map(|(_, valid)| *valid).collect::<Vec<_>>();
+            let like = vectorize_like(PartialEvalPolicy::SkipInactiveRows, |value, pattern| pattern.compare(value));
+            let func_ctx = FunctionContext::default();
+            let mut dense_ctx = EvalContext {
+                generics: &[],
+                num_rows: rows.len(),
+                func_ctx: &func_ctx,
+                validity: None,
+                errors: None,
+                suppress_error: false,
+                strict_eval: false,
+            };
+            let mut sparse_ctx = EvalContext {
+                validity: Some(Bitmap::from_iter(validity.iter().copied())),
+                ..dense_ctx.clone()
+            };
+
+            let dense = like(
+                Value::<StringType>::Column(string_column(&values)),
+                Value::<StringType>::Scalar(pattern.clone()),
+                Value::<StringType>::Scalar("".to_string()),
+                &mut dense_ctx,
+            );
+            let sparse = like(
+                Value::<StringType>::Column(string_column(&values)),
+                Value::<StringType>::Scalar(pattern),
+                Value::<StringType>::Scalar("".to_string()),
+                &mut sparse_ctx,
+            );
+            let (Value::Column(dense), Value::Column(sparse)) = (dense, sparse) else {
+                unreachable!()
+            };
+
+            for (index, dense_result) in dense.iter().enumerate() {
+                prop_assert_eq!(sparse.get_bit(index), validity[index] && dense_result);
+            }
+        }
+    }
+
+    #[test]
     fn test_numeric_histogram_partial_bucket_reserves_equality_mass() {
         let bucket = TypedHistogramBucket::new(F64::from(0.0), F64::from(10.0), 10.0, 2.0);
         let constant = F64::from(9.0);
@@ -2559,6 +2922,83 @@ mod tests {
         assert_eq!(selected_count.lower, 0.0);
         assert!((selected_count.expected - 0.5).abs() < 1e-12);
         assert_eq!(selected_count.upper, 10.0);
+    }
+
+    /// The rows of a float bucket of 10 rows and 5 distinct values that `x <op> constant` selects.
+    fn float_bucket_selected_count<Op: StatComparisonOp>(
+        lower: f64,
+        upper: f64,
+        constant: f64,
+    ) -> f64 {
+        let bucket = TypedHistogramBucket::new(F64::from(lower), F64::from(upper), 10.0, 5.0);
+        let constant = F64::from(constant);
+        let comparison = HistogramBucketComparison::<_, Op> {
+            bucket: &bucket,
+            constant: &constant,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!(
+            matches!(comparison.overlap(), HistogramBucketOverlap::Partial),
+            "[{lower}, {upper}] is not partially selected by {constant:?}"
+        );
+        comparison.number_selected_count().expected
+    }
+
+    #[test]
+    fn test_float_histogram_partial_bucket_without_usable_width() {
+        let assert_rows = |selected: f64, expected: f64, case: &str| {
+            assert!(
+                (selected - expected).abs() < 1e-9,
+                "{case}: selected {selected}, expected {expected}"
+            );
+        };
+        // One value of the 5 is the equality mass (2 rows); the other 8 rows are split by the
+        // position of the constant between the bounds.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(0.0, 10.0, 2.5),
+            2.0,
+            "[0, 10] < 2.5",
+        );
+
+        // A bound that is infinite or NaN, or a width that overflows, leaves the constant without
+        // a position: half of the other rows are taken to be below it, whichever operand made the
+        // width unusable and whether or not the subtraction from the lower bound overflows too.
+        for (lower, upper, constant) in [
+            (f64::NEG_INFINITY, 1.0, 0.0),
+            (f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            (-1.0, f64::INFINITY, 0.0),
+            (-1e308, f64::INFINITY, 1.0),
+            (-1e308, f64::INFINITY, 1e308),
+            (-1e308, 1e308, 0.0),
+            (-1e308, 1e308, 9e307),
+            (1.0, f64::NAN, 2.0),
+            (1.0, f64::NAN, f64::INFINITY),
+        ] {
+            assert_rows(
+                float_bucket_selected_count::<LtOp>(lower, upper, constant),
+                4.0,
+                &format!("[{lower}, {upper}] < {constant}"),
+            );
+            assert_rows(
+                float_bucket_selected_count::<GteOp>(lower, upper, constant),
+                6.0,
+                &format!("[{lower}, {upper}] >= {constant}"),
+            );
+        }
+
+        // NaN equals the NaN upper bound under the order of the histogram, so every value but
+        // the equality mass is below it.
+        assert_rows(
+            float_bucket_selected_count::<LtOp>(1.0, f64::NAN, f64::NAN),
+            8.0,
+            "[1, NaN] < NaN",
+        );
+        assert_rows(
+            float_bucket_selected_count::<GteOp>(1.0, f64::NAN, f64::NAN),
+            2.0,
+            "[1, NaN] >= NaN",
+        );
     }
 
     #[test]
@@ -2724,16 +3164,20 @@ mod tests {
     }
 
     #[test]
-    fn test_calc_like_domain_empty_pattern_does_not_fold_to_all_true() {
+    fn test_calc_like_domain_empty_pattern_matches_empty_string() {
         let domain = StringDomain {
             min: "".to_string(),
             max: Some("zzz".to_string()),
         };
+        let empty = StringDomain {
+            min: "".to_string(),
+            max: Some("".to_string()),
+        };
 
         assert_eq!(
             calc_like_domain(&domain, "".to_string()),
-            None,
-            "empty patterns should not reuse repeated all-% folding"
+            Some(domain.domain_eq(&empty)),
+            "empty patterns should use empty-string equality semantics"
         );
     }
 

@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::fmt::Display;
 use std::fmt::Write;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -25,7 +24,9 @@ use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::FunctionKind;
 use crate::Symbol;
+use crate::cast_plan::resolve_cast_plan;
 use crate::function::Function;
 use crate::function::FunctionID;
 use crate::function::FunctionRegistry;
@@ -196,7 +197,7 @@ pub struct LambdaFunctionCall<Index: ColumnIndex = usize> {
     pub span: Span,
     pub name: String,
     pub args: Vec<Expr<Index>>,
-    pub lambda_expr: Box<RemoteExpr>,
+    pub lambda_expr: Box<Expr>,
     pub lambda_display: String,
     pub return_type: DataType,
 }
@@ -384,7 +385,7 @@ pub trait ExprVisitor<I: ColumnIndex>: Sized {
             Ok(Some(Expr::Cast(Cast {
                 span: *span,
                 is_try: *is_try,
-                expr: Box::new(inner.clone()),
+                expr: Box::new(inner),
                 dest_type: dest_type.clone(),
             })))
         } else {
@@ -414,25 +415,18 @@ pub trait ExprVisitor<I: ColumnIndex>: Sized {
             args,
             return_type,
         } = call;
-        let new_args = args
-            .iter()
-            .map(|arg| Ok((visit_expr(arg, visitor)?, arg)))
-            .collect::<Result<Vec<_>, _>>()?;
-        if new_args.iter().all(|(v, _)| v.is_none()) {
-            Ok(None)
-        } else {
-            Ok(Some(Expr::FunctionCall(FunctionCall {
-                span: *span,
-                id: id.clone(),
-                function: function.clone(),
-                generics: generics.clone(),
-                args: new_args
-                    .into_iter()
-                    .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
-                    .collect(),
-                return_type: return_type.clone(),
-            })))
-        }
+        let Some(args) = visit_expr_args(args, visitor)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(Expr::FunctionCall(FunctionCall {
+            span: *span,
+            id: id.clone(),
+            function: function.clone(),
+            generics: generics.clone(),
+            args,
+            return_type: return_type.clone(),
+        })))
     }
 
     fn enter_lambda_function_call(
@@ -457,26 +451,46 @@ pub trait ExprVisitor<I: ColumnIndex>: Sized {
             lambda_display,
             return_type,
         } = call;
-        let new_args = args
-            .iter()
-            .map(|arg| Ok((visit_expr(arg, visitor)?, arg)))
-            .collect::<Result<Vec<_>, _>>()?;
-        if new_args.iter().all(|(v, _)| v.is_none()) {
-            Ok(None)
-        } else {
-            Ok(Some(Expr::LambdaFunctionCall(LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args: new_args
-                    .into_iter()
-                    .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
-                    .collect(),
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
-            })))
+        let Some(args) = visit_expr_args(args, visitor)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(Expr::LambdaFunctionCall(LambdaFunctionCall {
+            span: *span,
+            name: name.clone(),
+            args,
+            lambda_expr: lambda_expr.clone(),
+            lambda_display: lambda_display.clone(),
+            return_type: return_type.clone(),
+        })))
+    }
+}
+
+fn visit_expr_args<Index: ColumnIndex, V: ExprVisitor<Index>>(
+    args: &[Expr<Index>],
+    visitor: &mut V,
+) -> Result<Option<Vec<Expr<Index>>>, V::Error> {
+    let mut new_args = None;
+
+    for (index, arg) in args.iter().enumerate() {
+        match visit_expr(arg, visitor)? {
+            Some(new_arg) => {
+                let new_args = new_args.get_or_insert_with(|| {
+                    let mut new_args = Vec::with_capacity(args.len());
+                    new_args.extend(args[..index].iter().cloned());
+                    new_args
+                });
+                new_args.push(new_arg);
+            }
+            None => {
+                if let Some(new_args) = &mut new_args {
+                    new_args.push(arg.clone());
+                }
+            }
         }
     }
+
+    Ok(new_args)
 }
 
 #[recursive::recursive]
@@ -564,7 +578,7 @@ impl<Index: ColumnIndex> RawExpr<Index> {
     }
 
     pub fn project_column_ref<ToIndex: ColumnIndex>(
-        &self,
+        self,
         f: impl Fn(&Index) -> ToIndex + Copy,
     ) -> RawExpr<ToIndex> {
         match self {
@@ -573,9 +587,9 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 scalar,
                 data_type,
             } => RawExpr::Constant {
-                span: *span,
-                scalar: scalar.clone(),
-                data_type: data_type.clone(),
+                span,
+                scalar,
+                data_type,
             },
             RawExpr::ColumnRef {
                 span,
@@ -583,10 +597,10 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 data_type,
                 display_name,
             } => RawExpr::ColumnRef {
-                span: *span,
-                id: f(id),
-                data_type: data_type.clone(),
-                display_name: display_name.clone(),
+                span,
+                id: f(&id),
+                data_type,
+                display_name,
             },
             RawExpr::Cast {
                 span,
@@ -594,10 +608,10 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 expr,
                 dest_type,
             } => RawExpr::Cast {
-                span: *span,
-                is_try: *is_try,
+                span,
+                is_try,
                 expr: Box::new(expr.project_column_ref(f)),
-                dest_type: dest_type.clone(),
+                dest_type,
             },
             RawExpr::FunctionCall {
                 span,
@@ -605,10 +619,13 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 params,
                 args,
             } => RawExpr::FunctionCall {
-                span: *span,
-                name: name.clone(),
-                params: params.clone(),
-                args: args.iter().map(|expr| expr.project_column_ref(f)).collect(),
+                span,
+                name,
+                params,
+                args: args
+                    .into_iter()
+                    .map(|expr| expr.project_column_ref(f))
+                    .collect(),
             },
             RawExpr::LambdaFunctionCall {
                 span,
@@ -618,12 +635,15 @@ impl<Index: ColumnIndex> RawExpr<Index> {
                 lambda_display,
                 return_type,
             } => RawExpr::LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args: args.iter().map(|expr| expr.project_column_ref(f)).collect(),
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
+                span,
+                name,
+                args: args
+                    .into_iter()
+                    .map(|expr| expr.project_column_ref(f))
+                    .collect(),
+                lambda_expr,
+                lambda_display,
+                return_type,
             },
         }
     }
@@ -640,13 +660,17 @@ impl<Index: ColumnIndex> Expr<Index> {
         }
     }
 
-    pub fn runtime_filter_supported_types(&self) -> bool {
-        self.data_type().remove_nullable().is_number()
-            || self.data_type().remove_nullable().is_string()
-            || self.data_type().remove_nullable().is_date()
+    pub fn data_type(&self) -> &DataType {
+        match self {
+            Expr::Constant(Constant { data_type, .. }) => data_type,
+            Expr::ColumnRef(ColumnRef { data_type, .. }) => data_type,
+            Expr::Cast(Cast { dest_type, .. }) => dest_type,
+            Expr::FunctionCall(FunctionCall { return_type, .. }) => return_type,
+            Expr::LambdaFunctionCall(LambdaFunctionCall { return_type, .. }) => return_type,
+        }
     }
 
-    pub fn data_type(&self) -> &DataType {
+    pub fn into_data_type(self) -> DataType {
         match self {
             Expr::Constant(Constant { data_type, .. }) => data_type,
             Expr::ColumnRef(ColumnRef { data_type, .. }) => data_type,
@@ -690,41 +714,38 @@ impl<Index: ColumnIndex> Expr<Index> {
 
     #[recursive::recursive]
     pub fn project_column_ref<ToIndex: ColumnIndex>(
-        &self,
+        self,
         col_index_mapper: impl Fn(&Index) -> databend_common_exception::Result<ToIndex> + Copy,
     ) -> databend_common_exception::Result<Expr<ToIndex>> {
-        match self {
-            Expr::Constant(Constant {
-                span,
-                scalar,
-                data_type,
-            }) => Ok(Expr::Constant(Constant {
-                span: *span,
-                scalar: scalar.clone(),
-                data_type: data_type.clone(),
-            })),
+        let project_args = |args: Vec<Expr<Index>>| {
+            args.into_iter()
+                .map(|expr| expr.project_column_ref(col_index_mapper))
+                .collect::<Result<_, _>>()
+        };
+        Ok(match self {
+            Expr::Constant(constant) => Expr::Constant(constant),
             Expr::ColumnRef(ColumnRef {
                 span,
                 id,
                 data_type,
                 display_name,
-            }) => Ok(Expr::ColumnRef(ColumnRef {
-                span: *span,
-                id: col_index_mapper(id)?,
-                data_type: data_type.clone(),
-                display_name: display_name.clone(),
-            })),
+            }) => Expr::ColumnRef(ColumnRef {
+                span,
+                id: col_index_mapper(&id)?,
+                data_type,
+                display_name,
+            }),
             Expr::Cast(Cast {
                 span,
                 is_try,
                 expr,
                 dest_type,
-            }) => Ok(Expr::Cast(Cast {
-                span: *span,
-                is_try: *is_try,
+            }) => Expr::Cast(Cast {
+                span,
+                is_try,
                 expr: Box::new(expr.project_column_ref(col_index_mapper)?),
-                dest_type: dest_type.clone(),
-            })),
+                dest_type,
+            }),
             Expr::FunctionCall(FunctionCall {
                 span,
                 id,
@@ -732,17 +753,14 @@ impl<Index: ColumnIndex> Expr<Index> {
                 generics,
                 args,
                 return_type,
-            }) => Ok(Expr::FunctionCall(FunctionCall {
-                span: *span,
-                id: id.clone(),
-                function: function.clone(),
-                generics: generics.clone(),
-                args: args
-                    .iter()
-                    .map(|expr| expr.project_column_ref(col_index_mapper))
-                    .collect::<Result<_, _>>()?,
-                return_type: return_type.clone(),
-            })),
+            }) => Expr::FunctionCall(FunctionCall {
+                span,
+                id,
+                function,
+                generics,
+                args: project_args(args)?,
+                return_type,
+            }),
             Expr::LambdaFunctionCall(LambdaFunctionCall {
                 span,
                 name,
@@ -750,47 +768,15 @@ impl<Index: ColumnIndex> Expr<Index> {
                 lambda_expr,
                 lambda_display,
                 return_type,
-            }) => Ok(Expr::LambdaFunctionCall(LambdaFunctionCall {
-                span: *span,
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|expr| expr.project_column_ref(col_index_mapper))
-                    .collect::<Result<_, _>>()?,
-                lambda_expr: lambda_expr.clone(),
-                lambda_display: lambda_display.clone(),
-                return_type: return_type.clone(),
-            })),
-        }
-    }
-
-    pub fn fill_const_column(&self, consts: &HashMap<Index, Scalar>) -> Expr<Index> {
-        struct FillConst<'a, Index>(&'a HashMap<Index, Scalar>);
-        impl<Index: ColumnIndex> ExprVisitor<Index> for FillConst<'_, Index> {
-            fn enter_column_ref(
-                &mut self,
-                expr: &ColumnRef<Index>,
-            ) -> Result<Option<Expr<Index>>, Self::Error> {
-                let ColumnRef {
-                    span,
-                    id,
-                    data_type,
-                    ..
-                } = expr;
-                Ok(self.0.get(id).map(|v| {
-                    Expr::Constant(Constant {
-                        span: *span,
-                        scalar: v.clone(),
-                        data_type: data_type.clone(),
-                    })
-                }))
-            }
-        }
-
-        match visit_expr(self, &mut FillConst(consts)).unwrap() {
-            Some(expr) => expr,
-            None => self.clone(),
-        }
+            }) => Expr::LambdaFunctionCall(LambdaFunctionCall {
+                span,
+                name,
+                args: project_args(args)?,
+                lambda_expr,
+                lambda_display,
+                return_type,
+            }),
+        })
     }
 
     pub fn visit_func(&self, func_names: &[&str], visitor: &mut impl FnMut(&FunctionCall<Index>)) {
@@ -982,10 +968,37 @@ impl<Index: ColumnIndex> Expr<Index> {
                 span: *span,
                 name: name.clone(),
                 args: args.iter().map(Expr::as_remote_expr).collect(),
-                lambda_expr: lambda_expr.clone(),
+                lambda_expr: Box::new(lambda_expr.as_remote_expr()),
                 lambda_display: lambda_display.clone(),
                 return_type: return_type.clone(),
             },
+        }
+    }
+
+    /// Whether this expression can be compared across function contexts.
+    /// Unknown dispatch (such as composite casts) is conservatively not trusted.
+    #[recursive::recursive]
+    pub fn is_context_independent(&self, registry: &FunctionRegistry) -> bool {
+        match self {
+            Expr::ColumnRef(_) | Expr::Constant(_) => true,
+            Expr::Cast(cast) => {
+                resolve_cast_plan(cast.expr.data_type(), &cast.dest_type, registry)
+                    .is_some_and(|plan| plan.is_context_independent(registry))
+                    && cast.expr.is_context_independent(registry)
+            }
+            Expr::FunctionCall(call) => {
+                registry
+                    .get_property(&call.function.signature.name)
+                    .is_some_and(|property| {
+                        property.kind == FunctionKind::Scalar && !property.non_deterministic
+                    })
+                    && !registry.is_context_dependent(&call.id)
+                    && call
+                        .args
+                        .iter()
+                        .all(|arg| arg.is_context_independent(registry))
+            }
+            Expr::LambdaFunctionCall(_) => false,
         }
     }
 
@@ -1080,6 +1093,29 @@ impl<Index: ColumnIndex> Expr<Index> {
 }
 
 impl<Index: ColumnIndex> RemoteExpr<Index> {
+    pub fn column_refs(&self) -> HashMap<Index, DataType> {
+        #[recursive::recursive]
+        fn walk<Index: ColumnIndex>(expr: &RemoteExpr<Index>, refs: &mut HashMap<Index, DataType>) {
+            match expr {
+                RemoteExpr::ColumnRef { id, data_type, .. } => {
+                    refs.insert(id.clone(), data_type.clone());
+                }
+                RemoteExpr::Cast { expr, .. } => walk(expr, refs),
+                RemoteExpr::FunctionCall { args, .. }
+                | RemoteExpr::LambdaFunctionCall { args, .. } => {
+                    for arg in args {
+                        walk(arg, refs);
+                    }
+                }
+                RemoteExpr::Constant { .. } => {}
+            }
+        }
+
+        let mut refs = HashMap::new();
+        walk(self, &mut refs);
+        refs
+    }
+
     pub fn as_expr(&self, fn_registry: &FunctionRegistry) -> Expr<Index> {
         match self {
             RemoteExpr::Constant {
@@ -1141,7 +1177,7 @@ impl<Index: ColumnIndex> RemoteExpr<Index> {
                 span: *span,
                 name: name.clone(),
                 args: args.iter().map(|arg| arg.as_expr(fn_registry)).collect(),
-                lambda_expr: lambda_expr.clone(),
+                lambda_expr: Box::new(lambda_expr.as_expr(fn_registry)),
                 lambda_display: lambda_display.clone(),
                 return_type: return_type.clone(),
             }),

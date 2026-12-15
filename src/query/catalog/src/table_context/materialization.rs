@@ -23,18 +23,15 @@ pub trait TableContextCte: Send + Sync {
     fn add_m_cte_temp_table(&self, database_name: &str, table_name: &str);
 
     async fn drop_m_cte_temp_table(&self) -> Result<()>;
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        catalog_name: &str,
-        database_name: &str,
-        table_name: &str,
-    );
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()>;
 }
 
 pub trait TableContextStream: Send + Sync {
+    /// The stream instance already bound in this query, if any. This must not
+    /// resolve metadata: fresh workers still need to validate shared sources.
+    fn get_cached_stream(&self, _table_id: u64) -> Option<Arc<dyn Table>> {
+        None
+    }
+
     fn add_streams_ref(&self, _catalog: &str, _database: &str, _stream: &str, _consume: bool) {
         unimplemented!()
     }

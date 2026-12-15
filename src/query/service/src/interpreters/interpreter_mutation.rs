@@ -31,7 +31,7 @@ use databend_common_pipeline::sinks::EmptySink;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
 use databend_common_sql::executor::physical_plans::MutationKind;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::planner::MetadataRef;
 use databend_common_sql::plans;
 use databend_common_sql::plans::Mutation;
@@ -42,8 +42,7 @@ use log::info;
 
 use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::check_deduplicate_label;
-use crate::interpreters::common::dml_build_update_stream_req;
+use crate::interpreters::common::build_update_stream_reqs;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -60,15 +59,16 @@ use crate::stream::DataBlockStream;
 
 pub struct MutationInterpreter {
     ctx: Arc<QueryContext>,
-    s_expr: SExpr,
+    s_expr: PExpr,
     schema: DataSchemaRef,
     metadata: MetadataRef,
+    materialized_view_refresh_target: Option<u64>,
 }
 
 impl MutationInterpreter {
     pub fn try_create(
         ctx: Arc<QueryContext>,
-        s_expr: SExpr,
+        s_expr: PExpr,
         schema: DataSchemaRef,
         metadata: MetadataRef,
     ) -> Result<MutationInterpreter> {
@@ -77,6 +77,23 @@ impl MutationInterpreter {
             s_expr,
             schema,
             metadata,
+            materialized_view_refresh_target: None,
+        })
+    }
+
+    pub fn try_create_materialized_view_refresh(
+        ctx: Arc<QueryContext>,
+        s_expr: PExpr,
+        schema: DataSchemaRef,
+        metadata: MetadataRef,
+        target_table_id: u64,
+    ) -> Result<MutationInterpreter> {
+        Ok(MutationInterpreter {
+            ctx,
+            s_expr,
+            schema,
+            metadata,
+            materialized_view_refresh_target: Some(target_table_id),
         })
     }
 }
@@ -92,44 +109,34 @@ impl Interpreter for MutationInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        if check_deduplicate_label(self.ctx.clone()).await? {
-            return Ok(PipelineBuildResult::create());
-        }
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let mutation: Mutation = self.s_expr.plan().clone().try_into()?;
+            let physical_plan = self.build_physical_plan(&mutation, false).await?;
 
-        let mutation: Mutation = self.s_expr.plan().clone().try_into()?;
+            let query_plan = {
+                let metadata = self.metadata.read();
+                physical_plan.format_for_log(&metadata)?
+            };
 
-        // Build physical plan.
-        let physical_plan = self.build_physical_plan(&mutation, false).await?;
+            info!("Query physical plan: \n{}", query_plan);
 
-        let query_plan = {
-            let metadata = self.metadata.read();
-            physical_plan
-                .format(&metadata, Default::default())?
-                .format_pretty()?
-        };
+            // Build pipeline.
+            let mut build_res =
+                build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
+            if mutation.no_effect {
+                build_res
+                    .main_pipeline
+                    .add_sink(|input| Ok(ProcessorPtr::create(EmptySink::create(input))))?;
+            }
 
-        info!("Query physical plan: \n{}", query_plan);
+            // Execute hook. The table lock acquired by the binder is handed over to the hook
+            // chain, which keeps it for the main pipeline and the compact hook and releases it
+            // before analyze.
+            self.execute_hook(&mutation, &mut build_res).await;
 
-        // Build pipeline.
-        let mut build_res =
-            build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
-        if mutation.no_effect {
-            build_res
-                .main_pipeline
-                .add_sink(|input| Ok(ProcessorPtr::create(EmptySink::create(input))))?;
-        }
-
-        // Execute hook.
-        self.execute_hook(&mutation, &mut build_res).await;
-
-        let lock_guard = mutation
-            .lock_guard
-            .as_ref()
-            .and_then(|holder| holder.try_take());
-        build_res.main_pipeline.add_lock_guard(lock_guard);
-
-        Ok(build_res)
+            Ok(build_res)
+        })
     }
 
     fn inject_result(&self) -> Result<SendableDataBlockStream> {
@@ -144,11 +151,14 @@ impl MutationInterpreter {
         mutation: &databend_common_sql::plans::Mutation,
         build_res: &mut PipelineBuildResult,
     ) {
-        let hook_lock_opt = if mutation.lock_guard.is_some() {
-            LockTableOption::NoLock
-        } else {
-            LockTableOption::LockNoRetry
-        };
+        let hook_lock_opt =
+            if self.materialized_view_refresh_target.is_some() || mutation.lock_guard.is_some() {
+                // Materialized-view refresh already owns its lifecycle lock. Mutations with an
+                // attached lock guard likewise keep that guard for the complete pipeline.
+                LockTableOption::NoLock
+            } else {
+                LockTableOption::LockNoRetry
+            };
 
         let mutation_kind = match mutation.mutation_type {
             MutationType::Update => MutationKind::Update,
@@ -163,7 +173,8 @@ impl MutationInterpreter {
             mutation.table_name.clone(),
             mutation_kind,
             hook_lock_opt,
-        );
+        )
+        .with_lock_guard(mutation.lock_guard.clone());
         hook_operator.execute(&mut build_res.main_pipeline).await;
     }
 
@@ -173,7 +184,13 @@ impl MutationInterpreter {
         dry_run: bool,
     ) -> Result<PhysicalPlan> {
         // Prepare MutationBuildInfo for PhysicalPlanBuilder to build DataMutation physical plan.
-        let mutation_build_info = build_mutation_info(self.ctx.clone(), mutation, dry_run).await?;
+        let mutation_build_info = build_mutation_info(
+            self.ctx.clone(),
+            mutation,
+            dry_run,
+            self.materialized_view_refresh_target,
+        )
+        .await?;
         // Build physical plan.
         let mut builder =
             PhysicalPlanBuilder::new(mutation.metadata.clone(), self.ctx.clone(), dry_run);
@@ -205,6 +222,7 @@ pub async fn build_mutation_info(
     ctx: Arc<QueryContext>,
     mutation: &Mutation,
     dry_run: bool,
+    materialized_view_refresh_target: Option<u64>,
 ) -> Result<MutationBuildInfo> {
     let table = ctx
         .get_table(
@@ -214,7 +232,9 @@ pub async fn build_mutation_info(
         )
         .await?;
     // Check if the table supports mutation.
-    table.check_mutable()?;
+    if materialized_view_refresh_target != Some(table.get_id()) {
+        table.check_mutable()?;
+    }
     let fuse_table = table.as_any().downcast_ref::<FuseTable>().ok_or_else(|| {
         ErrorCode::Unimplemented(format!(
             "table {}, engine type {}, does not support {}",
@@ -226,7 +246,7 @@ pub async fn build_mutation_info(
 
     let table_snapshot = fuse_table.read_table_snapshot().await?;
     let table_info = fuse_table.get_table_info().clone();
-    let update_stream_meta = dml_build_update_stream_req(ctx.clone()).await?;
+    let update_stream_meta = build_update_stream_reqs(&ctx, false).await?;
     let (statistics, partitions) = mutation_source_partitions(
         ctx.clone(),
         mutation,
@@ -246,6 +266,7 @@ pub async fn build_mutation_info(
         partitions,
         statistics,
         table_meta_timestamps,
+        partial_update: false,
     })
 }
 

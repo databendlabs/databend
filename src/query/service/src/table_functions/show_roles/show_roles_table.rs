@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -122,7 +123,7 @@ impl Table for ShowRoles {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(|output| ShowRolesSource::create(ctx.clone(), output), 1)?;
 
@@ -184,7 +185,7 @@ async fn show_roles(ctx: Arc<dyn TableContext>) -> Result<Option<DataBlock>> {
         .collect();
     let inherited_roles_names: Vec<String> = roles
         .iter()
-        .map(|x| x.grants.roles().iter().sorted().join(", ").to_string())
+        .map(|x| x.grants.roles().iter().sorted().join(", "))
         .collect();
     let is_currents: Vec<bool> = roles.iter().map(|r| r.name == current_role_name).collect();
     let is_defaults: Vec<bool> = roles.iter().map(|r| r.name == default_role_name).collect();

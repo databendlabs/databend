@@ -22,7 +22,6 @@ use reqwest::Client;
 use reqwest::ClientBuilder;
 use reqwest::header::HeaderMap;
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
 use sqllogictest::DBOutput;
 
 use crate::client::global_cookie_store::GlobalCookieStore;
@@ -33,7 +32,6 @@ use crate::util::parser_rows;
 
 pub struct HttpClient {
     pub client: Client,
-    pub session_token: String,
     pub debug: bool,
     pub session: Option<HttpSessionConf>,
     pub port: u16,
@@ -96,16 +94,6 @@ fn format_error(value: serde_json::Value) -> String {
     }
 }
 
-#[derive(Deserialize)]
-struct TokenInfo {
-    session_token: String,
-}
-
-#[derive(Deserialize)]
-struct LoginResponse {
-    tokens: Option<TokenInfo>,
-}
-
 impl HttpClient {
     pub async fn create(port: u16) -> Result<Self> {
         let mut header = HeaderMap::new();
@@ -129,7 +117,7 @@ impl HttpClient {
 
         let url = format!("http://127.0.0.1:{}/v1/session/login", port);
 
-        let session_token = client
+        client
             .post(&url)
             .body("{}")
             .basic_auth("root", Some(""))
@@ -138,18 +126,10 @@ impl HttpClient {
             .inspect_err(|e| {
                 println!("fail to send to {}: {:?}", url, e);
             })?
-            .json::<LoginResponse>()
-            .await
-            .inspect_err(|e| {
-                println!("fail to decode json when call {}: {:?}", url, e);
-            })?
-            .tokens
-            .unwrap()
-            .session_token;
+            .error_for_status()?;
 
         Ok(Self {
             client,
-            session_token,
             session: None,
             debug: false,
             port,
@@ -228,7 +208,7 @@ impl HttpClient {
             .client
             .post(url)
             .json(&query)
-            .bearer_auth(&self.session_token)
+            .basic_auth("root", Some(""))
             .send()
             .await
             .inspect_err(|e| {
@@ -245,7 +225,7 @@ impl HttpClient {
         Ok(self
             .client
             .get(url)
-            .bearer_auth(&self.session_token)
+            .basic_auth("root", Some(""))
             .send()
             .await
             .inspect_err(|e| {

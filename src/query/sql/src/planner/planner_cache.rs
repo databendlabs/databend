@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -26,26 +27,43 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ContextDeps;
+use databend_common_expression::FunctionKind;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::is_cacheable_function;
+use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
+use databend_common_meta_app::schema::MVInfo;
 use databend_common_meta_app::schema::SecurityPolicyColumnMap;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_settings::ChangeValue;
 use databend_storages_common_cache::CacheAccessor;
 use databend_storages_common_cache::CacheValue;
 use databend_storages_common_cache::InMemoryLruCache;
+use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_SNAPSHOT_LOCATION;
+use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use derive_visitor::Drive;
 use derive_visitor::Visitor;
 use itertools::Itertools;
+use parking_lot::RwLock;
 use sha2::Digest;
 use sha2::Sha256;
 
 use crate::NameResolutionContext;
 use crate::Planner;
 use crate::TableEntry;
+use crate::is_context_function;
 use crate::normalize_identifier;
+use crate::optimizer::ir::PlannedQuery;
+use crate::optimizer::ir::QueryPlan;
+use crate::planner::binder::MVSourceBindings;
+use crate::planner::context_values::resolve_context_values;
+use crate::planner::plan_cache_params::LiteralParams;
+use crate::planner::plan_cache_params::Param;
+use crate::planner::plan_cache_params::replace_params;
+use crate::planner::plan_cache_params::replaceable_in;
 use crate::plans::Plan;
 
 #[derive(Clone)]
@@ -53,6 +71,24 @@ pub struct PlanCacheItem {
     pub(crate) plan: Plan,
     pub(crate) setting_changes: Vec<(String, ChangeValue)>,
     pub(crate) variables: HashMap<String, Scalar>,
+    /// Binding marked the query result cache unusable, for example because the statement calls
+    /// `now()`. A plan cache hit skips binding, so the flag is kept here and applied on hit.
+    pub(crate) result_cache_uncacheable: bool,
+    /// The context planning took values from, such as the date of `today()` or the user of
+    /// `current_user()`, and their values, see `resolve_context_values`. The plan is reused
+    /// only by a query with the same values.
+    pub(crate) context_deps: ContextDeps,
+    pub(crate) context_values: Vec<String>,
+    /// Values binding and planning added to the result cache key, such as the value of
+    /// `current_role()` in a masking policy, the context of `context_deps`, or a materialized
+    /// view the plan reads. A plan cache hit skips binding and planning, so they are kept here
+    /// and added on hit: without them, a result would be cached under a key that other users
+    /// and roles share.
+    pub(crate) result_cache_key_extras: Vec<String>,
+    /// The literals the plan was built with, when it is cached under the key that holds them as
+    /// parameters, see `plan_cache_params`: the plan of other values is this plan with them
+    /// replaced. `None` when it is cached under the whole statement.
+    pub(crate) params: Option<Vec<Param>>,
 }
 
 static PLAN_CACHE: LazyLock<InMemoryLruCache<PlanCacheItem>> =
@@ -70,10 +106,11 @@ impl Planner {
         format!("{:x}", Sha256::digest(format_sql))
     }
 
-    pub(crate) fn build_plan_cache_context(
+    pub(crate) async fn build_plan_cache_context(
         &self,
         name_resolution_ctx: NameResolutionContext,
         stmt: &Statement,
+        distributed: bool,
     ) -> Result<Option<PlanCacheContext>> {
         if !matches!(stmt, Statement::Query(_))
             || !self.ctx.get_settings().get_enable_planner_cache()?
@@ -84,37 +121,109 @@ impl Planner {
         let mut visitor = TableRefVisitor {
             ctx: self.ctx.clone(),
             table_snapshots: vec![],
-            name_resolution_ctx,
+            name_resolution_ctx: name_resolution_ctx.clone(),
             cache_miss: false,
             has_security_policy: false,
+            mv_sources: vec![],
         };
         stmt.drive(&mut visitor);
 
         if visitor.cache_miss || visitor.table_snapshots.is_empty() {
             return Ok(None);
         }
+        let Some(mv_source_bindings) = self.read_mv_source_bindings(&visitor.mv_sources).await
+        else {
+            return Ok(None);
+        };
+        let mv_fingerprints = visitor
+            .mv_sources
+            .iter()
+            .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
+            .collect::<Vec<_>>();
 
-        let cache_key = self.planner_cache_key_for_stmt(stmt, visitor.has_security_policy)?;
+        let func_ctx = self.ctx.get_function_context()?;
+        let params =
+            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
+        let key_of = |stmt: &dyn Display| {
+            self.planner_cache_key_for_stmt(
+                stmt,
+                visitor.has_security_policy,
+                &mv_fingerprints,
+                distributed,
+            )
+        };
+        let (cache_key, params) = match params {
+            Some(params) => {
+                // The statement is formatted once, for its key and for the plans of its values.
+                let formatted_stmt = stmt.to_string();
+                (
+                    key_of(&formatted_stmt)?,
+                    Some(BoundParams {
+                        cache_key: key_of(&params.key)?,
+                        params: params.params,
+                        formatted_stmt,
+                    }),
+                )
+            }
+            None => (key_of(stmt)?, None),
+        };
         Ok(Some(PlanCacheContext {
             cache_key,
             table_snapshots: visitor.table_snapshots,
+            mv_source_bindings,
+            params,
         }))
     }
 
+    /// The valid materialized views of each source table, once per table. `None` if one cannot
+    /// be read; the statement is then not cached. Read only once the statement is known to be
+    /// cacheable, as keying a plan that is not cached would read them for nothing.
+    async fn read_mv_source_bindings(&self, sources: &[(String, u64)]) -> Option<MVSourceBindings> {
+        let tenant = self.ctx.get_tenant();
+        let mut bindings = MVSourceBindings::with_capacity(sources.len());
+        for source @ (catalog, source_table_id) in sources {
+            if bindings.contains_key(source) {
+                continue;
+            }
+            let materialized_views = self
+                .ctx
+                .get_catalog(catalog)
+                .await
+                .ok()?
+                .list_valid_mvs_by_source_table_id(&tenant, *source_table_id)
+                .await
+                .ok()?;
+            bindings.insert(source.clone(), Arc::new(materialized_views));
+        }
+        Some(bindings)
+    }
+
+    /// `distributed` tells whether the statement is optimized for distributed execution. A
+    /// distributed plan fails where the same statement is planned locally, such as in the
+    /// single-node context of the task service, and a local plan leaves a cluster unused.
     fn planner_cache_key_for_stmt(
         &self,
-        stmt: &Statement,
+        stmt: &dyn Display,
         has_security_policy: bool,
+        mv_fingerprints: &[String],
+        distributed: bool,
     ) -> Result<String> {
+        let mv_fingerprint = mv_fingerprints.join("\0");
+        let distribution = if distributed { "distributed" } else { "local" };
         if has_security_policy {
             return Ok(Self::planner_cache_key(&format!(
-                "{}\0{}",
+                "{}\0{}\0{}\0{}",
                 self.security_policy_cache_key_prefix()?,
+                distribution,
+                mv_fingerprint,
                 stmt
             )));
         }
 
-        Ok(Self::planner_cache_key(&stmt.to_string()))
+        Ok(Self::planner_cache_key(&format!(
+            "{}\0{}\0{}",
+            distribution, mv_fingerprint, stmt
+        )))
     }
 
     fn security_policy_cache_key_prefix(&self) -> Result<String> {
@@ -151,11 +260,30 @@ impl Planner {
         }
     }
 
-    pub(crate) fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<PlanCacheItem> {
+    /// The cached plan of the statement: the one cached for its parameters, with the values of
+    /// the statement, else the one cached under the whole statement.
+    pub(crate) async fn get_cache(&self, cache_ctx: &PlanCacheContext) -> Option<Plan> {
         debug_assert!(!cache_ctx.table_snapshots.is_empty());
 
+        if let Some(params) = &cache_ctx.params
+            && let Some(plan) = self
+                .get_cache_of_key(&params.cache_key, cache_ctx, Some(params))
+                .await
+        {
+            return Some(plan);
+        }
+        self.get_cache_of_key(&cache_ctx.cache_key, cache_ctx, None)
+            .await
+    }
+
+    async fn get_cache_of_key(
+        &self,
+        cache_key: &str,
+        cache_ctx: &PlanCacheContext,
+        params: Option<&BoundParams>,
+    ) -> Option<Plan> {
         let cache = LazyLock::force(&PLAN_CACHE);
-        let plan_item = cache.get(&cache_ctx.cache_key)?;
+        let plan_item = cache.get(cache_key)?;
 
         let settings = self.ctx.get_settings();
         if settings.changes().len() != plan_item.setting_changes.len()
@@ -169,20 +297,134 @@ impl Planner {
             return None;
         };
 
-        let metadata = metadata.read();
-        cache_ctx
-            .matches_metadata_tables(metadata.tables())
-            .then(|| plan_item.as_ref().clone())
+        if !cache_ctx.matches_metadata_tables(metadata.read().tables()) {
+            return None;
+        }
+
+        let plan = self.plan_of_params(&plan_item, params)?;
+
+        if !plan_item.context_deps.is_empty() {
+            let values = resolve_context_values(self.ctx.as_ref(), plan_item.context_deps)
+                .await
+                .ok()?;
+            if values != plan_item.context_values {
+                return None;
+            }
+            // The query depends on the context as if it were planned.
+            self.ctx
+                .get_function_context()
+                .ok()?
+                .query_specific_values
+                .record_deps(plan_item.context_deps);
+        }
+
+        if plan_item.result_cache_uncacheable {
+            self.ctx.result_cache_state().set_cacheable(false);
+        }
+        for extra in &plan_item.result_cache_key_extras {
+            self.ctx
+                .result_cache_state()
+                .add_cache_key_extra(extra.clone());
+        }
+        Some(plan)
     }
 
-    pub(crate) fn set_cache(&self, cache_ctx: PlanCacheContext, plan: Plan) {
+    /// The cached plan for the literals `current`: the plan itself for the values it was built
+    /// with, else the plan with them replaced; `None` if they cannot be.
+    fn plan_of_params(
+        &self,
+        plan_item: &PlanCacheItem,
+        current: Option<&BoundParams>,
+    ) -> Option<Plan> {
+        let (cached, current) = match (&plan_item.params, current) {
+            (None, None) => return Some(plan_item.plan.clone()),
+            (Some(cached), Some(current)) => (cached, current),
+            _ => return None,
+        };
+        let Plan::Query {
+            s_expr,
+            metadata,
+            bind_context,
+            rewrite_kind,
+            formatted_ast,
+            ignore_result,
+        } = &plan_item.plan
+        else {
+            return None;
+        };
+        let (s_expr, metadata) = if *cached == current.params {
+            (s_expr.clone(), metadata.clone())
+        } else {
+            let func_ctx = self.ctx.get_function_context().ok()?;
+            let expr = replace_params(
+                s_expr.planned().ok()?.expr(),
+                cached,
+                &current.params,
+                &func_ctx,
+            )?;
+            (
+                Box::new(QueryPlan::Planned(PlannedQuery::new(expr))),
+                // Building the pipeline writes the source plan of a lazily read table, with the
+                // values pushed down to it, to the metadata: queries of other values must not
+                // share it.
+                Arc::new(RwLock::new(metadata.read().clone())),
+            )
+        };
+        Some(Plan::Query {
+            s_expr,
+            metadata,
+            bind_context: bind_context.clone(),
+            rewrite_kind: rewrite_kind.clone(),
+            // The query result cache is keyed by the statement, which holds the values.
+            formatted_ast: formatted_ast
+                .as_ref()
+                .map(|_| current.formatted_stmt.clone()),
+            ignore_result: *ignore_result,
+        })
+    }
+
+    /// Caches `plan`, which took `context_values` from `context_deps`.
+    pub(crate) fn set_cache(
+        &self,
+        cache_ctx: PlanCacheContext,
+        plan: Plan,
+        context_deps: ContextDeps,
+        context_values: Vec<String>,
+    ) -> Result<()> {
+        if self
+            .ctx
+            .get_function_context()?
+            .query_specific_values
+            .recorded()
+        {
+            // Planning computed a value valid only for this query, such as the value of
+            // `VALUES (now())`, and the plan may hold it.
+            return Ok(());
+        }
+
+        // A plan that is not the plan of other values is cached under the whole statement, so
+        // that it does not replace the plan another statement of the same form cached.
+        let (cache_key, params) = match cache_ctx.params {
+            Some(params)
+                if replaceable_in(&plan, &params.params, &self.ctx.get_function_context()?) =>
+            {
+                (params.cache_key, Some(params.params))
+            }
+            _ => (cache_ctx.cache_key, None),
+        };
         let plan_item = PlanCacheItem {
             plan,
+            params,
             setting_changes: self.setting_changes(),
             variables: self.ctx.get_all_variables(),
+            result_cache_uncacheable: !self.ctx.result_cache_state().cacheable(),
+            context_deps,
+            context_values,
+            result_cache_key_extras: self.ctx.result_cache_state().cache_key_extras(),
         };
         let cache = LazyLock::force(&PLAN_CACHE);
-        cache.insert(cache_ctx.cache_key, plan_item);
+        cache.insert(cache_key, plan_item);
+        Ok(())
     }
 
     fn setting_changes(&self) -> Vec<(String, ChangeValue)> {
@@ -201,17 +443,38 @@ impl Planner {
 struct TableRefVisitor {
     ctx: Arc<dyn TableContext>,
     table_snapshots: Vec<TableSnapshot>,
+    // The catalog and id of each table read, a possible source of materialized views.
+    mv_sources: Vec<(String, u64)>,
     name_resolution_ctx: NameResolutionContext,
     cache_miss: bool,
     has_security_policy: bool,
 }
 
 pub(crate) struct PlanCacheContext {
+    /// The key of the whole statement.
     cache_key: String,
     table_snapshots: Vec<TableSnapshot>,
+    /// The bindings the key was built from. Binding the statement on a cache miss reuses them,
+    /// so the plan cached under the key is built from the same bindings.
+    mv_source_bindings: MVSourceBindings,
+    params: Option<BoundParams>,
+}
+
+/// The parameters of a statement.
+struct BoundParams {
+    /// The key of the statement without its parameters.
+    cache_key: String,
+    params: Vec<Param>,
+    /// The statement, which keys the query result cache.
+    formatted_stmt: String,
 }
 
 impl PlanCacheContext {
+    /// Hands the bindings to the binder of the statement; the cache needs only the key.
+    pub(crate) fn take_mv_source_bindings(&mut self) -> MVSourceBindings {
+        std::mem::take(&mut self.mv_source_bindings)
+    }
+
     fn matches_metadata_tables(&self, tables: &[TableEntry]) -> bool {
         self.table_snapshots.iter().all(|snapshot| {
             tables
@@ -221,22 +484,48 @@ impl PlanCacheContext {
     }
 }
 
+/// What of the valid materialized views of a source table a cached plan depends on: a plan
+/// rewritten to read one is stale once it changes. Marking an MV invalid after source DDL drops
+/// it from the list, a refresh advances its table sequence.
+fn mv_fingerprint(source_table_id: u64, materialized_views: &[MVInfo]) -> String {
+    let mut fingerprint = format!("source:{}", source_table_id);
+    for mv in materialized_views.iter().sorted_by_key(|mv| mv.mv_id) {
+        let mv_options = &mv.table_meta.data.options;
+        fingerprint.push_str(&format!(
+            ":mv:{}:definition:{}:table_seq:{}:snapshot:{:?}:checkpoint_seq:{:?}:checkpoint_snapshot:{:?}",
+            mv.mv_id,
+            mv.definition.seq,
+            mv.table_meta.seq,
+            mv_options.get(OPT_KEY_SNAPSHOT_LOCATION),
+            mv_options.get(OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ),
+            mv_options.get(OPT_KEY_MATERIALIZED_VIEW_SOURCE_SNAPSHOT_LOCATION),
+        ));
+    }
+    fingerprint
+}
+
 #[derive(Clone)]
 struct TableSnapshot {
     schema: TableSchemaRef,
+    table_seq: u64,
     snapshot_location: String,
     security_policy: SecurityPolicySnapshot,
 }
 
 impl TableSnapshot {
     fn from_resolved_table(table: &dyn Table) -> Option<Self> {
-        if table.is_temp() || table.is_stage_table() || table.is_stream() {
+        if !table.plan_can_be_cached()
+            || table.is_temp()
+            || table.is_stage_table()
+            || table.is_stream()
+        {
             return None;
         }
 
         let snapshot_location = table.options().get(OPT_KEY_SNAPSHOT_LOCATION)?.clone();
         Some(Self {
             schema: table.schema(),
+            table_seq: table.get_table_info().ident.seq,
             snapshot_location,
             security_policy: SecurityPolicySnapshot::from(&table.get_table_info().meta),
         })
@@ -256,7 +545,8 @@ impl TableSnapshot {
             return false;
         }
 
-        table.options().get(OPT_KEY_SNAPSHOT_LOCATION) == Some(&self.snapshot_location)
+        table.get_table_info().ident.seq == self.table_seq
+            && table.options().get(OPT_KEY_SNAPSHOT_LOCATION) == Some(&self.snapshot_location)
             && SecurityPolicySnapshot::from(&table.get_table_info().meta) == self.security_policy
     }
 }
@@ -265,6 +555,7 @@ impl TableSnapshot {
 struct SecurityPolicySnapshot {
     column_mask_policy_columns_ids: BTreeMap<ColumnId, SecurityPolicyColumnMap>,
     row_access_policy_columns_ids: Option<SecurityPolicyColumnMap>,
+    masking_where_use_unmasked_value: std::collections::BTreeSet<ColumnId>,
 }
 
 impl SecurityPolicySnapshot {
@@ -279,6 +570,7 @@ impl From<&TableMeta> for SecurityPolicySnapshot {
         Self {
             column_mask_policy_columns_ids: meta.column_mask_policy_columns_ids.clone(),
             row_access_policy_columns_ids: meta.row_access_policy_columns_ids.clone(),
+            masking_where_use_unmasked_value: meta.masking_where_use_unmasked_value.clone(),
         }
     }
 }
@@ -290,8 +582,9 @@ impl TableRefVisitor {
         }
 
         let func_name = func.name.name.to_lowercase();
-        // If the function is not suitable for caching, we should not cache the plan
-        if !is_cacheable_function(&func_name) {
+        // If the function is not suitable for caching, we should not cache the plan. A context
+        // function takes its value from the query context, which keys the cached plan.
+        if !is_cacheable_function(&func_name) && !is_context_function(&func_name) {
             self.cache_miss = true;
         }
     }
@@ -299,6 +592,31 @@ impl TableRefVisitor {
     fn enter_table_reference(&mut self, table_ref: &TableReference) {
         if self.cache_miss {
             return;
+        }
+        match table_ref {
+            // Described by a `TableSnapshot` below.
+            TableReference::Table { .. } => {}
+            // The table references inside are visited on their own.
+            TableReference::Subquery { .. } | TableReference::Join { .. } => {}
+            // A stage or URI is resolved for the user who binds it: `@~` is that user's stage,
+            // and a named connection is checked against that user's privileges.
+            TableReference::Location { .. } => {
+                self.cache_miss = true;
+                return;
+            }
+            // Only a set-returning function is bound from the statement alone. A UDTF is bound
+            // from its definition in meta, and other table functions are resolved from their
+            // arguments and the session.
+            TableReference::TableFunction { name, .. } => {
+                let func_name = normalize_identifier(name, &self.name_resolution_ctx).name;
+                if !BUILTIN_FUNCTIONS
+                    .get_property(&func_name)
+                    .is_some_and(|p| p.kind == FunctionKind::SRF)
+                {
+                    self.cache_miss = true;
+                }
+                return;
+            }
         }
         if let TableReference::Table {
             table,
@@ -311,14 +629,13 @@ impl TableRefVisitor {
                 self.cache_miss = true;
                 return;
             }
-
-            let catalog = table.catalog.to_owned().unwrap_or(Identifier {
+            let catalog = table.catalog.clone().unwrap_or(Identifier {
                 span: None,
                 name: self.ctx.get_current_catalog(),
                 quote: None,
                 ident_type: IdentifierType::None,
             });
-            let database = table.database.to_owned().unwrap_or(Identifier {
+            let database = table.database.clone().unwrap_or(Identifier {
                 span: None,
                 name: self.ctx.get_current_database(),
                 quote: None,
@@ -328,23 +645,26 @@ impl TableRefVisitor {
             let catalog_name = normalize_identifier(&catalog, &self.name_resolution_ctx).name;
             let database_name = normalize_identifier(&database, &self.name_resolution_ctx).name;
             let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
-            let branch = table
-                .branch
-                .as_ref()
-                .map(|v| normalize_identifier(v, &self.name_resolution_ctx).name);
 
             databend_common_base::runtime::block_on(async move {
                 if let Ok(table) = self
                     .ctx
-                    .resolve_data_source(
-                        &catalog_name,
-                        &database_name,
-                        &table_name,
-                        branch.as_deref(),
-                        None,
-                    )
+                    .resolve_data_source(&catalog_name, &database_name, &table_name, None)
                     .await
                 {
+                    if table.engine() == MATERIALIZED_VIEW_ENGINE {
+                        // A direct MV read may fall back to its live source endpoint, which is not
+                        // represented by the ordinary table snapshot.
+                        self.cache_miss = true;
+                        return;
+                    }
+                    // Its materialized views are read once the whole statement is known to be
+                    // cacheable: see `read_mv_source_bindings`. A table that records no MV has
+                    // none to read; one created later rewrites its metadata, which changes the
+                    // table snapshot of the cached plan.
+                    if table.get_table_info().meta.may_have_materialized_views() {
+                        self.mv_sources.push((catalog_name, table.get_id()));
+                    }
                     if let Some(snapshot) = TableSnapshot::from_resolved_table(table.as_ref()) {
                         self.has_security_policy |= snapshot.has_security_policy();
                         self.table_snapshots.push(snapshot);
@@ -353,6 +673,58 @@ impl TableRefVisitor {
                 }
                 self.cache_miss = true;
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::TableSchema;
+    use databend_common_meta_app::schema::MVDefinition;
+    use databend_common_meta_app::schema::MVInfo;
+    use databend_common_meta_app::schema::TableMeta;
+    use databend_meta_client::types::SeqV;
+    use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
+
+    use super::mv_fingerprint;
+
+    fn mv(mv_id: u64, table_seq: u64, snapshot_location: &str) -> MVInfo {
+        let mut table_meta = TableMeta::default();
+        table_meta.options.insert(
+            OPT_KEY_SNAPSHOT_LOCATION.to_string(),
+            snapshot_location.to_string(),
+        );
+        MVInfo {
+            mv_id,
+            definition: SeqV::new(1, MVDefinition {
+                original_query: "SELECT a FROM t".to_string(),
+                query: "SELECT a FROM t".to_string(),
+                logical_schema: TableSchema::empty(),
+                sync_creation: false,
+            }),
+            table_meta: SeqV::new(table_seq, table_meta),
+        }
+    }
+
+    #[test]
+    fn test_mv_fingerprint_ignores_listing_order() {
+        let listed = [mv(7, 1, "s7"), mv(5, 1, "s5")];
+        let sorted = [mv(5, 1, "s5"), mv(7, 1, "s7")];
+        assert_eq!(mv_fingerprint(10, &listed), mv_fingerprint(10, &sorted));
+    }
+
+    #[test]
+    fn test_mv_fingerprint_changes_with_bindings() {
+        let base = mv_fingerprint(10, &[mv(5, 1, "s5")]);
+        // Another source table, a refreshed MV, an MV added, an MV marked invalid.
+        for changed in [
+            mv_fingerprint(11, &[mv(5, 1, "s5")]),
+            mv_fingerprint(10, &[mv(5, 2, "s5")]),
+            mv_fingerprint(10, &[mv(5, 1, "s5b")]),
+            mv_fingerprint(10, &[mv(5, 1, "s5"), mv(6, 1, "s6")]),
+            mv_fingerprint(10, &[]),
+        ] {
+            assert_ne!(base, changed);
         }
     }
 }

@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::io::Write;
 
+use databend_common_expression::ConstantFolder;
+use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::filter::FilterExecutor;
+use databend_common_expression::type_check;
 use databend_common_expression::types::*;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use goldenfile::Mint;
 
 use super::run_ast;
@@ -27,6 +34,7 @@ fn test_comparison() {
 
     test_eq(file);
     test_noteq(file);
+    test_singleton_domain_equality(file);
     test_lt(file);
     test_lte(file);
     test_gt(file);
@@ -34,6 +42,51 @@ fn test_comparison() {
     test_like(file);
     test_regexp(file);
     test_decimal(file);
+    test_compare_empty_string(file);
+}
+
+fn test_compare_empty_string(file: &mut impl Write) {
+    let columns = &[
+        (
+            "a",
+            StringType::from_data(vec!["", "x", "a value longer than twelve bytes", " ", ""]),
+        ),
+        (
+            "b",
+            StringType::from_data_with_validity(vec!["", "", "y", "z", ""], vec![
+                true, false, true, true, false,
+            ]),
+        ),
+    ];
+    for expr in [
+        "a = ''", "a <> ''", "a > ''", "a >= ''", "a < ''", "a <= ''", "'' = a", "'' < a",
+        "'' >= a", "b = ''", "b <> ''",
+    ] {
+        run_ast(file, expr, columns);
+    }
+}
+
+fn test_singleton_domain_equality(file: &mut impl Write) {
+    let numeric = [
+        ("lhs", UInt8Type::from_data(vec![7u8, 7])),
+        ("rhs", UInt8Type::from_data(vec![7u8, 7])),
+    ];
+    run_ast(file, "lhs = rhs", &numeric);
+    run_ast(file, "lhs != rhs", &numeric);
+
+    let strings = [
+        ("lhs", StringType::from_data(vec!["databend", "databend"])),
+        ("rhs", StringType::from_data(vec!["databend", "databend"])),
+    ];
+    run_ast(file, "lhs = rhs", &strings);
+    run_ast(file, "lhs != rhs", &strings);
+
+    let nullable = [
+        ("lhs", Int64Type::from_opt_data(vec![Some(7), None])),
+        ("rhs", Int64Type::from_opt_data(vec![Some(7), None])),
+    ];
+    run_ast(file, "lhs = rhs", &nullable);
+    run_ast(file, "lhs != rhs", &nullable);
 }
 
 fn test_eq(file: &mut impl Write) {
@@ -49,6 +102,13 @@ fn test_eq(file: &mut impl Write) {
     run_ast(file, "10='10'", &[]);
     run_ast(file, "'3.1'=3", &[]);
     run_ast(file, "'3.a'=5", &[]);
+    // Strings that are not numbers in the rows that `if` does not evaluate are not parsed.
+    let columns = &[
+        ("s", StringType::from_data(vec!["3", "x", "5", "y"])),
+        ("a", Int64Type::from_data(vec![1i64, 0, 1, 0])),
+    ];
+    run_ast(file, "if(a = 1, s = 3, false)", columns);
+    run_ast(file, "if(a = 1, s = 3::Float64, false)", columns);
     run_ast(file, "[]=[]", &[]);
     run_ast(file, "[1, 2]=[1, 2]", &[]);
     run_ast(file, "[true]=[]", &[]);
@@ -480,6 +540,138 @@ fn test_gte(file: &mut impl Write) {
     run_ast(file, "lhs >= rhs", &table);
 }
 
+#[test]
+fn test_like_filter_operand_order() -> databend_common_exception::Result<()> {
+    let values = vec![
+        Some(""),
+        Some("%"),
+        Some("_"),
+        Some("abc"),
+        None,
+        Some("a%"),
+    ];
+    let column = StringType::from_opt_data(values.clone());
+    let block = DataBlock::new_from_columns(vec![column.clone()]);
+    let cases: &[(&str, &[usize])] = &[
+        ("'' LIKE s", &[0, 1]),
+        ("is_true('' LIKE s)", &[0, 1]),
+        ("NOT ('' LIKE s)", &[2, 3, 5]),
+        ("'a' LIKE s", &[1, 2, 5]),
+        ("NOT ('a' LIKE s)", &[0, 3]),
+        ("s LIKE ''", &[0]),
+        ("NOT (s LIKE '')", &[1, 2, 3, 5]),
+        ("s LIKE '%'", &[0, 1, 2, 3, 5]),
+        ("NOT (s LIKE '%')", &[]),
+        ("'' LIKE s OR s IS NULL", &[0, 1, 4]),
+        ("NOT ('' LIKE s OR s IS NULL)", &[2, 3, 5]),
+        ("'' LIKE s AND s LIKE '%'", &[0, 1]),
+        ("NOT ('' LIKE s AND s LIKE '%')", &[2, 3, 5]),
+    ];
+
+    for (sql, expected_indices) in cases {
+        let raw_expr = super::parser::parse_raw_expr(
+            &format!("is_true({sql})"),
+            &[("s", column.data_type())],
+            &BUILTIN_FUNCTIONS,
+        );
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
+        let (expr, _) = ConstantFolder::fold(
+            Cow::Owned(expr),
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+        );
+        // Exercise both selector and evaluator paths against hand-computed results.
+        for enable_selector in [true, false] {
+            let mut executor = FilterExecutor::new(
+                expr.clone().into_owned(),
+                FunctionContext {
+                    enable_selector_executor: enable_selector,
+                    ..Default::default()
+                },
+                block.num_rows(),
+                None,
+                &BUILTIN_FUNCTIONS,
+                true,
+            );
+            let actual = executor.filter(block.clone())?;
+            let expected =
+                StringType::from_opt_data(expected_indices.iter().map(|&idx| values[idx]));
+            assert_eq!(actual.num_rows(), expected_indices.len(), "{sql}");
+            assert_eq!(
+                actual.get_by_offset(0).as_column().unwrap(),
+                &expected,
+                "{sql}, enable_selector={enable_selector}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_empty_string_filter() -> databend_common_exception::Result<()> {
+    let values = vec![
+        Some(""),
+        Some("a"),
+        None,
+        Some("a value longer than twelve bytes"),
+        Some("\0"),
+        Some(""),
+    ];
+    let column = StringType::from_opt_data(values.clone());
+    let block = DataBlock::new_from_columns(vec![column.clone()]);
+    let cases: &[(&str, &[usize])] = &[
+        ("s = ''", &[0, 5]),
+        ("s <> ''", &[1, 3, 4]),
+        ("s > ''", &[1, 3, 4]),
+        ("s <= ''", &[0, 5]),
+        ("s >= ''", &[0, 1, 3, 4, 5]),
+        ("s < ''", &[]),
+        ("'' = s", &[0, 5]),
+        ("'' < s", &[1, 3, 4]),
+        ("'' >= s", &[0, 5]),
+        ("NOT (s <> '')", &[0, 5]),
+        ("s <> '' AND s <> 'a'", &[3, 4]),
+        ("s = 'a' OR s = ''", &[0, 1, 5]),
+        ("s <> 'a' AND s <> ''", &[3, 4]),
+    ];
+
+    for (sql, expected_indices) in cases {
+        let raw_expr = super::parser::parse_raw_expr(
+            &format!("is_true({sql})"),
+            &[("s", column.data_type())],
+            &BUILTIN_FUNCTIONS,
+        );
+        let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
+        let (expr, _) = ConstantFolder::fold(
+            Cow::Owned(expr),
+            &FunctionContext::default(),
+            &BUILTIN_FUNCTIONS,
+        );
+        for enable_selector in [true, false] {
+            let mut executor = FilterExecutor::new(
+                expr.clone().into_owned(),
+                FunctionContext {
+                    enable_selector_executor: enable_selector,
+                    ..Default::default()
+                },
+                block.num_rows(),
+                None,
+                &BUILTIN_FUNCTIONS,
+                true,
+            );
+            let actual = executor.filter(block.clone())?;
+            let expected =
+                StringType::from_opt_data(expected_indices.iter().map(|&idx| values[idx]));
+            assert_eq!(
+                actual.get_by_offset(0).as_column().unwrap(),
+                &expected,
+                "{sql}, enable_selector={enable_selector}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // typos:off
 fn test_like(file: &mut impl Write) {
     run_ast(file, "'1' like '2'", &[]);
@@ -505,6 +697,12 @@ fn test_like(file: &mut impl Write) {
             StringType::from_data(vec!["abc", "abd", "abe", "abf"]),
         ),
         ("rhs", StringType::from_data(vec!["a%", "_b_", "abe", "a"])),
+    ];
+    run_ast(file, "lhs like rhs", &columns);
+
+    let columns = [
+        ("lhs", StringType::from_data(vec!["x", "", "x"])),
+        ("rhs", StringType::from_data(vec!["", "", "%"])),
     ];
     run_ast(file, "lhs like rhs", &columns);
 
@@ -557,6 +755,44 @@ fn test_like(file: &mut impl Write) {
         ("rhs", StringType::from_data(vec!["aA%", "aA%"])),
     ];
     run_ast(file, r#""ilike"(lhs, rhs, 'A')"#, &columns);
+
+    let columns = [
+        (
+            "cond",
+            BooleanType::from_data(vec![true, false, true, false, true, false]),
+        ),
+        (
+            "lhs",
+            StringType::from_data_with_validity(
+                vec!["alpha", "", "beta", "zeta", "", "omega"],
+                vec![true, false, true, true, false, true],
+            ),
+        ),
+    ];
+    run_ast(file, "if(cond, lhs like '%', not(lhs like '%'))", &columns);
+    run_ast(
+        file,
+        "not(if(cond, lhs like '%', not(lhs like '%')))",
+        &columns,
+    );
+    run_ast(
+        file,
+        "is_true(if(cond, lhs like '%', not(lhs like '%')))",
+        &columns,
+    );
+    run_ast(
+        file,
+        // The SQL binder lowers COALESCE(nullable, fallback) to this guarded form.
+        "if(is_not_null(if(cond, lhs like '%', not(lhs like '%'))), \
+         assume_not_null(if(cond, lhs like '%', not(lhs like '%'))), false)",
+        &columns,
+    );
+    run_ast(
+        file,
+        "if(cond, if(is_not_null(lhs like '%'), assume_not_null(lhs like '%'), false), \
+         is_true(not(lhs like '%')))",
+        &columns,
+    );
 }
 
 fn test_regexp(file: &mut impl Write) {

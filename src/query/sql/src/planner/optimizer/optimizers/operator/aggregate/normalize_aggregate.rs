@@ -22,7 +22,6 @@ use crate::Visibility;
 use crate::optimizer::Optimizer;
 use crate::optimizer::ir::SExpr;
 use crate::plans::Aggregate;
-use crate::plans::AggregateMode;
 use crate::plans::BoundColumnRef;
 use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
@@ -39,23 +38,23 @@ impl RuleNormalizeAggregateOptimizer {
     }
 
     #[recursive::recursive]
-    pub fn optimize_sync(&self, s_expr: &SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.arity());
-        for child in s_expr.children() {
-            let child = self.optimize_sync(child)?;
+    pub fn optimize_sync(&self, mut s_expr: SExpr) -> Result<SExpr> {
+        let mut children = Vec::with_capacity(s_expr.children.len());
+        for child in std::mem::take(&mut s_expr.children) {
+            let child = self.optimize_sync(Arc::unwrap_or_clone(child))?;
             children.push(Arc::new(child));
         }
         let s_expr = s_expr.replace_children(children);
         if let RelOperator::Aggregate(_) = s_expr.plan.as_ref() {
-            self.normalize_aggregate(&s_expr)
+            self.normalize_aggregate(s_expr)
         } else {
             Ok(s_expr)
         }
     }
 
-    fn normalize_aggregate(&self, s_expr: &SExpr) -> Result<SExpr> {
+    fn normalize_aggregate(&self, mut s_expr: SExpr) -> Result<SExpr> {
         let aggregate: Aggregate = s_expr.plan().clone().try_into()?;
-        if let Some(rewritten) = self.rewrite_distinct_count(&aggregate, s_expr)? {
+        if let Some(rewritten) = self.rewrite_distinct_count(&aggregate, &s_expr)? {
             return Ok(rewritten);
         }
         let mut work_expr = None;
@@ -70,7 +69,7 @@ impl RuleNormalizeAggregateOptimizer {
                 if !function.distinct
                     && function.func_name == "count"
                     && (function.args.is_empty()
-                        || !function.args[0].data_type()?.is_nullable_or_null())
+                        || !function.args[0].data_type().is_nullable_or_null())
                 {
                     rewritten = true;
                     if work_expr.is_none() {
@@ -104,12 +103,10 @@ impl RuleNormalizeAggregateOptimizer {
                             false
                         }
                     })
-                    && function.args.iter().all(|expr| {
-                        !expr
-                            .data_type()
-                            .map(|t| t.is_nullable_or_null())
-                            .unwrap_or(true)
-                    });
+                    && function
+                        .args
+                        .iter()
+                        .all(|expr| !expr.data_type().is_nullable_or_null());
 
                 if distinct_on_group_key {
                     rewritten = true;
@@ -117,7 +114,7 @@ impl RuleNormalizeAggregateOptimizer {
                     // Grouping sets rewrite will wrap grouping keys into nullable and inject NULLs
                     // for sets where the key is absent, so treat them as nullable even if the
                     // original column type is non-nullable.
-                    let mut nullable = function.args[0].data_type()?.is_nullable_or_null();
+                    let mut nullable = function.args[0].data_type().is_nullable_or_null();
                     if !nullable {
                         if let Some(grouping_sets) = &aggregate.grouping_sets {
                             if !grouping_sets.sets.is_empty() {
@@ -127,18 +124,18 @@ impl RuleNormalizeAggregateOptimizer {
                     }
 
                     let scalar = if nullable {
-                        let not_null_check = ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "is_not_null".to_string(),
-                            params: vec![],
-                            arguments: vec![function.args[0].clone()],
-                        });
+                        let not_null_check = ScalarExpr::FunctionCall(FunctionCall::new(
+                            None,
+                            "is_not_null".to_string(),
+                            vec![],
+                            vec![function.args[0].clone()],
+                        )?);
 
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "if".to_string(),
-                            params: vec![],
-                            arguments: vec![
+                        ScalarExpr::FunctionCall(FunctionCall::new(
+                            None,
+                            "if".to_string(),
+                            vec![],
+                            vec![
                                 not_null_check,
                                 ScalarExpr::ConstantExpr(ConstantExpr {
                                     span: None,
@@ -149,7 +146,7 @@ impl RuleNormalizeAggregateOptimizer {
                                     value: 0u64.into(),
                                 }),
                             ],
-                        })
+                        )?)
                     } else {
                         ScalarExpr::ConstantExpr(ConstantExpr {
                             span: None,
@@ -169,23 +166,39 @@ impl RuleNormalizeAggregateOptimizer {
             new_aggregate_functions.push(aggregate_function.clone());
         }
 
+        let mut group_items = aggregate.group_items;
+        // Recreate literal keys above the aggregate with their original symbols.
+        // Keep all-constant groups intact: removing the last key would produce
+        // a global aggregate, which returns a row even on empty input.
+        if aggregate.grouping_sets.is_none()
+            && aggregate.rank_limit.is_none()
+            && group_items.len() > 1
+            && group_items
+                .iter()
+                .any(|item| !matches!(item.scalar, ScalarExpr::ConstantExpr(_)))
+        {
+            let before = group_items.len();
+            post_aggregate_scalars.extend(group_items.extract_if(.., |item| {
+                matches!(item.scalar, ScalarExpr::ConstantExpr(_))
+            }));
+            rewritten |= group_items.len() != before;
+        }
+
         if !rewritten {
-            return Ok(s_expr.clone());
+            return Ok(s_expr);
         }
 
         let new_aggregate = Aggregate {
-            mode: aggregate.mode,
-            group_items: aggregate.group_items,
+            adaptive_topk_count: None,
+            group_items,
             aggregate_functions: new_aggregate_functions,
             from_distinct: aggregate.from_distinct,
             rank_limit: aggregate.rank_limit,
             grouping_sets: aggregate.grouping_sets,
         };
 
-        let mut new_aggregate = SExpr::create_unary(
-            Arc::new(new_aggregate.into()),
-            Arc::new(s_expr.child(0)?.clone()),
-        );
+        assert_eq!(s_expr.children.len(), 1);
+        let mut new_aggregate = SExpr::create_unary(new_aggregate, s_expr.children.pop().unwrap());
 
         let mut scalar_items = Vec::new();
 
@@ -239,8 +252,7 @@ impl RuleNormalizeAggregateOptimizer {
         aggregate: &Aggregate,
         s_expr: &SExpr,
     ) -> Result<Option<SExpr>> {
-        if aggregate.mode != AggregateMode::Initial
-            || aggregate.grouping_sets.is_some()
+        if aggregate.grouping_sets.is_some()
             || aggregate.aggregate_functions.len() != 1
             || s_expr.arity() != 1
             || !aggregate.group_items.is_empty()
@@ -260,11 +272,11 @@ impl RuleNormalizeAggregateOptimizer {
         }
 
         // Skip rewrite when any argument is nullable or Null, to preserve NULL-skipping semantics.
-        if function.args.iter().any(|expr| {
-            expr.data_type()
-                .map(|t| t.is_nullable_or_null())
-                .unwrap_or(true)
-        }) {
+        if function
+            .args
+            .iter()
+            .any(|expr| expr.data_type().is_nullable_or_null())
+        {
             return Ok(None);
         }
 
@@ -287,7 +299,7 @@ impl RuleNormalizeAggregateOptimizer {
         }
 
         let inner_aggregate = Aggregate {
-            mode: AggregateMode::Initial,
+            adaptive_topk_count: None,
             group_items: new_group_items,
             aggregate_functions: vec![],
             from_distinct: aggregate.from_distinct,
@@ -302,7 +314,7 @@ impl RuleNormalizeAggregateOptimizer {
         new_function.sort_descs = vec![];
 
         let outer_aggregate = Aggregate {
-            mode: aggregate.mode,
+            adaptive_topk_count: None,
             group_items: aggregate.group_items.clone(),
             aggregate_functions: vec![ScalarItem {
                 index: agg_item.index,
@@ -335,7 +347,7 @@ impl Optimizer for RuleNormalizeAggregateOptimizer {
         "RuleNormalizeAggregateOptimizer".to_string()
     }
 
-    async fn optimize(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
         self.optimize_sync(s_expr)
     }
 }

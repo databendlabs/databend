@@ -15,7 +15,6 @@
 mod global_cookie_store;
 mod http_client;
 mod mysql_client;
-mod ttc_client;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -23,32 +22,16 @@ use std::fmt;
 pub use http_client::HttpClient;
 pub use mysql_client::MySQLClient;
 use rand::Rng;
-use rand::distributions::Alphanumeric;
 use regex::Regex;
 use sqllogictest::DBOutput;
-pub use ttc_client::TTCClient;
 
 use crate::error::Result;
 use crate::util::ColumnType;
-
-#[derive(Debug, Clone, Copy)]
-pub enum QueryResultFormat {
-    Json,
-    #[allow(dead_code)]
-    Arrow,
-}
 
 #[derive(Debug, Clone)]
 pub enum ClientType {
     MySQL,
     Http,
-    // Tcp Testing Container
-    Ttc {
-        image: String,
-        port: u16,
-        query_result_format: QueryResultFormat,
-    },
-    Hybird,
 }
 
 impl fmt::Display for ClientType {
@@ -61,7 +44,6 @@ impl fmt::Display for ClientType {
 pub enum Client {
     MySQL(MySQLClient),
     Http(HttpClient),
-    Ttc(TTCClient),
 }
 
 impl Client {
@@ -70,7 +52,6 @@ impl Client {
         match self {
             Client::MySQL(client) => client.query(&sql).await,
             Client::Http(client) => client.query(&sql).await,
-            Client::Ttc(client) => client.query(&sql).await,
         }
     }
 
@@ -78,17 +59,12 @@ impl Client {
         match self {
             Client::MySQL(client) => client.debug = true,
             Client::Http(client) => client.debug = true,
-            Client::Ttc(client) => client.debug = true,
         }
     }
 
-    // Create sandbox tenant and create default database for the tenant
-    pub async fn create_sandbox(&mut self) -> Result<()> {
-        let sandbox_name: String = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(7)
-            .map(char::from)
-            .collect();
+    // Join the runner-selected sandbox and initialize its default database.
+    // Connections in one file share a tenant, not session or transaction state.
+    pub async fn init_sandbox(&mut self, sandbox_name: &str) -> Result<()> {
         self.query(format!("set sandbox_tenant = \'{sandbox_name}\'").as_str())
             .await?;
         self.query("create database if not exists default").await?;
@@ -99,7 +75,6 @@ impl Client {
         match self {
             Client::MySQL(_) => "mysql",
             Client::Http(_) => "http",
-            Client::Ttc(ttcclient) => ttcclient.image.as_str(),
         }
     }
 }

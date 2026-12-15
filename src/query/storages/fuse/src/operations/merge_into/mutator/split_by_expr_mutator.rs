@@ -14,14 +14,13 @@
 
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::eval_function;
-use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
+
+use super::utils::eval_predicate;
 
 pub struct SplitByExprMutator {
     expr: Option<Expr>,
@@ -42,20 +41,11 @@ impl SplitByExprMutator {
             let filter: Expr = cast_expr_to_non_null_boolean(self.expr.as_ref().unwrap().clone())?;
             assert_eq!(filter.data_type(), &DataType::Boolean);
 
-            let evaluator = Evaluator::new(&data_block, &self.func_ctx, &BUILTIN_FUNCTIONS);
-
-            let predicates = evaluator
-                .run(&filter)
-                .map_err(|e| e.add_message("eval filter failed:"))?
-                .try_downcast::<BooleanType>()
-                .unwrap();
-            let (predicates_not, _) = eval_function(
-                None,
-                "not",
+            let predicates = eval_predicate(&data_block, &filter, &self.func_ctx)?;
+            let (predicates_not, _) = local_fn!("not").eval(
                 [(predicates.clone().upcast(), DataType::Boolean)],
                 &self.func_ctx,
                 data_block.num_rows(),
-                &BUILTIN_FUNCTIONS,
             )?;
             Ok((
                 data_block.clone().filter_boolean_value(&predicates)?,

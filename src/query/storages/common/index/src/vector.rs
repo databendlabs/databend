@@ -12,12 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_column::bitmap::TrueIdxIter;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Column;
+use databend_common_expression::types::Bitmap;
+use databend_common_expression::types::F32;
+use databend_common_expression::types::VectorColumn;
 use databend_common_vector::angular_distance;
 use databend_common_vector::l1_distance;
 use databend_common_vector::l2_distance;
 use databend_common_vector::vector_norm;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
+use half::f16;
+use half::slice::HalfFloatSliceExt;
+
+use crate::DistanceType;
+use crate::ScoredPointOffset;
 
 pub fn vector_stat_distance(
     left: &[f32],
@@ -379,4 +390,258 @@ unsafe fn impl_f32_l1_neon(left: &[f32], right: &[f32]) -> f32 {
             .zip(right[m..].iter())
             .map(|(left, right)| (*left - *right).abs())
             .sum::<f32>()
+}
+
+/// `values` as plain `f32`s, without copying them.
+pub(crate) fn as_f32_slice(values: &[F32]) -> &[f32] {
+    // SAFETY: `F32` is `OrderedFloat<f32>`, which is `#[repr(transparent)]` over
+    // `f32` and permits every value, so both slices have the same layout.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len()) }
+}
+
+/// Scores vectors against an FP32 query with [`VectorDistanceKernel`]: FP16 data
+/// rows (little-endian, one slot per block row, NULLs never scored) and vector
+/// columns, exactly or rounded to FP16, which then score as their FP16 data.
+pub struct Fp16QueryScorer {
+    query: Vec<f32>,
+    distance: DistanceType,
+    query_norm: f32,
+    kernel: VectorDistanceKernel,
+}
+
+impl Fp16QueryScorer {
+    pub fn new(query: Vec<f32>, distance: DistanceType) -> Self {
+        let kernel = VectorDistanceKernel::new(query.len());
+        let query_norm = kernel.dot(&query, &query).sqrt();
+        Self {
+            query,
+            distance,
+            query_norm,
+            kernel,
+        }
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.query.len()
+    }
+
+    /// Scores `rows` (valid block rows) of one FP16 page holding rows
+    /// `page_start..` as fixed-width little-endian vectors.
+    pub fn score_page(
+        &self,
+        page: &[u8],
+        page_start: usize,
+        rows: &[u32],
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let row_bytes = self.query.len() * 2;
+        if row_bytes == 0 || !page.len().is_multiple_of(row_bytes) {
+            return Err(ErrorCode::StorageOther("Invalid FP16 page"));
+        }
+        let mut vector = vec![0.0; self.dimension()];
+        rows.iter()
+            .map(|&row| {
+                let bytes = (row as usize)
+                    .checked_sub(page_start)
+                    .and_then(|local| page.get(local * row_bytes..(local + 1) * row_bytes))
+                    .ok_or_else(|| ErrorCode::StorageOther("FP16 row outside page"))?;
+                for (value, bytes) in vector.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *value = f16::from_bits(u16::from_le_bytes(*bytes)).to_f32();
+                }
+                Ok(ScoredPointOffset {
+                    idx: row,
+                    score: self.score(&vector),
+                })
+            })
+            .collect()
+    }
+
+    /// Scores the valid rows of `rows` (all valid rows without it) of a vector column:
+    /// with `as_fp16` as [`Self::score_page`] would, exactly otherwise.
+    pub fn score_column(
+        &self,
+        column: &Column,
+        rows: Option<&Bitmap>,
+        as_fp16: bool,
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let (column, validity) = match column {
+            Column::Nullable(nullable) => (nullable.column(), Some(nullable.validity())),
+            column => (column, None),
+        };
+        let row_count = column.len();
+        if rows.is_some_and(|rows| rows.len() != row_count) {
+            return Err(ErrorCode::Internal("Row filter does not match the column"));
+        }
+        let valid = match (validity, rows) {
+            (Some(validity), Some(rows)) => Some(validity & rows),
+            (validity, rows) => validity.or(rows).cloned(),
+        };
+        let rows = TrueIdxIter::new(row_count, valid.as_ref());
+        let dimension = self.dimension();
+        let mut scores = Vec::with_capacity(valid.as_ref().map_or(row_count, Bitmap::true_count));
+        match column {
+            Column::Vector(VectorColumn::Float32((values, dim))) if *dim == dimension => {
+                let values = as_f32_slice(values);
+                // The FP16 values of a row, and their FP32 conversion.
+                let mut rounded =
+                    as_fp16.then(|| (vec![f16::ZERO; dimension], vec![0.0; dimension]));
+                for row in rows {
+                    let vector = &values[row * dimension..(row + 1) * dimension];
+                    let score = match &mut rounded {
+                        Some((fp16, fp32)) => {
+                            fp16.convert_from_f32_slice(vector);
+                            fp16.convert_to_f32_slice(fp32);
+                            self.score(fp32)
+                        }
+                        None => self.score(vector),
+                    };
+                    scores.push(ScoredPointOffset {
+                        idx: row as u32,
+                        score,
+                    });
+                }
+            }
+            // Int8 values are exact in FP16.
+            Column::Vector(VectorColumn::Int8((values, dim))) if *dim == dimension => {
+                let mut vector = vec![0.0; dimension];
+                for row in rows {
+                    let int8 = &values[row * dimension..(row + 1) * dimension];
+                    for (value, &int8) in vector.iter_mut().zip(int8) {
+                        *value = int8 as f32;
+                    }
+                    scores.push(ScoredPointOffset {
+                        idx: row as u32,
+                        score: self.score(&vector),
+                    });
+                }
+            }
+            _ => {
+                return Err(ErrorCode::StorageOther(
+                    "Vector column does not match the query",
+                ));
+            }
+        }
+        Ok(scores)
+    }
+
+    /// The distance of `vector` (`dimension` values) to the query.
+    fn score(&self, vector: &[f32]) -> f32 {
+        let score = match self.distance {
+            DistanceType::Dot => {
+                let dot = self.kernel.dot(vector, &self.query);
+                let norm = self.kernel.dot(vector, vector).sqrt();
+                1.0 - dot / (norm * self.query_norm)
+            }
+            DistanceType::L1 => self.kernel.l1(vector, &self.query),
+            DistanceType::L2 => self.kernel.l2_squared(vector, &self.query).sqrt(),
+        };
+        // Undefined cosine, non-finite query and +-Inf/NaN stored values all map
+        // to the sentinel (ranked last) instead of failing the query.
+        if score.is_finite() { score } else { f32::MAX }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_vector::cosine_distance;
+
+    use super::*;
+
+    fn column(values: &[f32], dimension: usize) -> Column {
+        let values = values.iter().copied().map(F32::from).collect::<Vec<_>>();
+        Column::Vector(VectorColumn::Float32((values.into(), dimension)))
+    }
+
+    fn fp16_page(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| f16::from_f32(*value).to_le_bytes())
+            .collect()
+    }
+
+    /// The scores of a column, with the rows.
+    fn scores(
+        scorer: &Fp16QueryScorer,
+        column: &Column,
+        rows: Option<&Bitmap>,
+        as_fp16: bool,
+    ) -> Result<Vec<(u32, f32)>> {
+        Ok(scorer
+            .score_column(column, rows, as_fp16)?
+            .into_iter()
+            .map(|score| (score.idx, score.score))
+            .collect())
+    }
+
+    /// Exactly, a column scores as the distance functions; as FP16, as its FP16 page.
+    #[test]
+    fn test_score_column_and_page() -> Result<()> {
+        // Over the SIMD width with a remainder, and FP16 rounding the values.
+        let dimension = 19;
+        let query = (0..dimension)
+            .map(|i| (i as f32 * 0.7).cos())
+            .collect::<Vec<_>>();
+        let values = (0..dimension * 3)
+            .map(|i| (i as f32 * 0.37).sin() * 3.1)
+            .collect::<Vec<_>>();
+        let rows = values.chunks_exact(dimension).collect::<Vec<_>>();
+        for distance in [DistanceType::Dot, DistanceType::L1, DistanceType::L2] {
+            let scorer = Fp16QueryScorer::new(query.clone(), distance);
+            let exact = scores(&scorer, &column(&values, dimension), None, false)?;
+            for ((row, score), vector) in exact.iter().zip(&rows) {
+                let expected = match distance {
+                    DistanceType::Dot => cosine_distance(vector, &query)?,
+                    DistanceType::L1 => l1_distance(vector, &query)?,
+                    DistanceType::L2 => l2_distance(vector, &query)?,
+                };
+                assert!(
+                    (score - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "{distance:?} row {row}: {score} != {expected}"
+                );
+            }
+            let rounded = scores(&scorer, &column(&values, dimension), None, true)?;
+            let paged = scorer.score_page(&fp16_page(&values), 0, &[0, 1, 2])?;
+            assert_eq!(
+                rounded,
+                paged
+                    .iter()
+                    .map(|score| (score.idx, score.score))
+                    .collect::<Vec<_>>()
+            );
+            assert_ne!(rounded, exact);
+        }
+        Ok(())
+    }
+
+    /// A column scores its valid rows that pass the filter.
+    #[test]
+    fn test_score_column_rows() -> Result<()> {
+        let scorer = Fp16QueryScorer::new(vec![0.0, 0.0], DistanceType::L2);
+        let column = column(&[0.1, 0.0, 1.3, 0.0, 2.7, 0.0, 3.1, 0.0], 2);
+        let all = scores(&scorer, &column, None, true)?;
+        assert_eq!(all.iter().map(|(row, _)| *row).collect::<Vec<_>>(), [
+            0, 1, 2, 3
+        ]);
+        let only = |rows: &[u32]| {
+            all.iter()
+                .filter(|(row, _)| rows.contains(row))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        // Row 1 is NULL, and the filter rejects row 2.
+        let nullable = column
+            .clone()
+            .wrap_nullable(Some([true, false, true, true].into_iter().collect()));
+        let filter: Bitmap = [true, true, false, true].into_iter().collect();
+        assert_eq!(
+            scores(&scorer, &nullable, Some(&filter), true)?,
+            only(&[0, 3])
+        );
+        assert_eq!(scores(&scorer, &nullable, None, true)?, only(&[0, 2, 3]));
+        // A query of another dimension, or a filter of another length, fails.
+        let other = Fp16QueryScorer::new(vec![0.0; 3], DistanceType::L2);
+        assert!(other.score_column(&column, None, false).is_err());
+        let short: Bitmap = [true].into_iter().collect();
+        assert!(scorer.score_column(&column, Some(&short), false).is_err());
+        Ok(())
+    }
 }

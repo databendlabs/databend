@@ -19,6 +19,8 @@ use std::time::Instant;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
@@ -26,9 +28,11 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
 use crate::operations::BlockMetaIndex;
 use crate::operations::merge_into::mutator::MutationSplitMutator;
+use crate::operations::merge_into::mutator::eval_predicate;
 
 // There are two kinds of usage for this processor:
 // 1. we will receive a probed datablock from join, and split it by rowid into matched block and unmatched block
@@ -44,6 +48,7 @@ pub struct MutationSplitProcessor {
     output_data_matched_data: Option<DataBlock>,
     output_data_not_matched_data: Option<DataBlock>,
     merge_into_split_mutator: MutationSplitMutator,
+    matched_guard: Option<(Expr, FunctionContext)>,
 }
 
 impl MutationSplitProcessor {
@@ -60,7 +65,13 @@ impl MutationSplitProcessor {
             output_data_matched_data: None,
             output_data_not_matched_data: None,
             merge_into_split_mutator,
+            matched_guard: None,
         })
+    }
+
+    pub fn with_matched_guard(mut self, guard: Expr, func_ctx: FunctionContext) -> Result<Self> {
+        self.matched_guard = Some((cast_expr_to_non_null_boolean(guard)?, func_ctx));
+        Ok(self)
     }
 
     pub fn into_pipe_item(self) -> PipeItem {
@@ -159,9 +170,15 @@ impl Processor for MutationSplitProcessor {
             }
 
             let start = Instant::now();
-            let (matched_block, not_matched_block) = self
+            let (mut matched_block, not_matched_block) = self
                 .merge_into_split_mutator
                 .split_data_block(&data_block)?;
+            if !matched_block.is_empty()
+                && let Some((guard, fctx)) = &self.matched_guard
+            {
+                let pred = eval_predicate(&matched_block, guard, fctx)?;
+                matched_block = matched_block.filter_boolean_value(&pred)?;
+            }
             let elapsed_time = start.elapsed().as_millis() as u64;
             metrics_inc_merge_into_split_milliseconds(elapsed_time);
 
@@ -174,6 +191,42 @@ impl Processor for MutationSplitProcessor {
                 metrics_inc_merge_into_unmatched_rows(not_matched_block.num_rows() as u32);
                 self.output_data_not_matched_data = Some(not_matched_block);
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::*;
+    use databend_common_expression::*;
+
+    use super::*;
+    #[test]
+    fn test_mutation_split_matched_guard() -> Result<()> {
+        let g = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 1,
+            data_type: DataType::Nullable(Box::new(DataType::Boolean)),
+            display_name: "g".into(),
+        });
+        let (s, t, f) = (Some, Some(true), Some(false));
+        let mut p = MutationSplitProcessor::create(0)?.with_matched_guard(g, Default::default())?;
+        let exp = UInt64Type::from_opt_data(vec![s(10)]);
+        for (ru, rb, hit) in [
+            (vec![s(10), s(11), s(12), None], vec![t, f, None, f], true),
+            (vec![s(10), s(11), None], vec![f, None, t], false),
+        ] {
+            let cs = vec![
+                UInt64Type::from_opt_data(ru),
+                BooleanType::from_opt_data(rb),
+            ];
+            p.input_data = Some(DataBlock::new_from_columns(cs));
+            p.process()?;
+            let m = p.output_data_matched_data.take();
+            let col = m.and_then(|x| x.get_by_offset(0).as_column().cloned());
+            assert_eq!(col, hit.then(|| exp.clone()));
+            assert_eq!(p.output_data_not_matched_data.take().unwrap().num_rows(), 1);
         }
         Ok(())
     }

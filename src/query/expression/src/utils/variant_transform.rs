@@ -39,6 +39,7 @@ pub fn contains_variant(data_type: &DataType) -> bool {
         | DataType::Decimal(_)
         | DataType::Timestamp
         | DataType::TimestampTz
+        | DataType::TimestampNtz
         | DataType::Date
         | DataType::Bitmap
         | DataType::Geometry
@@ -51,6 +52,7 @@ pub fn contains_variant(data_type: &DataType) -> bool {
         DataType::Tuple(types) => types.iter().any(contains_variant),
         DataType::Opaque(_) => false,
         DataType::StageLocation => false,
+        DataType::AggregateState(state) => contains_variant(state.physical_type()),
     }
 }
 
@@ -82,6 +84,7 @@ fn transform_scalar(scalar: ScalarRef<'_>, decode: bool) -> Result<Scalar> {
         | ScalarRef::Decimal(_)
         | ScalarRef::Timestamp(_)
         | ScalarRef::TimestampTz(_)
+        | ScalarRef::TimestampNtz(_)
         | ScalarRef::Date(_)
         | ScalarRef::Interval(_)
         | ScalarRef::Boolean(_)

@@ -19,6 +19,8 @@ use async_channel::Sender;
 use chrono::DateTime;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::block_id_in_segment;
+use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
+use databend_common_catalog::runtime_filter_info::RuntimeScanStatistics;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
@@ -32,17 +34,18 @@ use databend_common_pipeline::sinks::AsyncSink;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::RangeIndexInput;
+use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::column_oriented_segment::*;
-use futures_util::future;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::PrunedColumnOrientedSegmentMeta;
 use crate::FuseBlockPartInfo;
 use crate::pruning::BlockPruner;
+use crate::pruning::BloomIndexFile;
 use crate::pruning_pipeline::RuntimeFilterPruneContext;
 
 pub struct ColumnOrientedBlockPruneSink {
@@ -50,6 +53,11 @@ pub struct ColumnOrientedBlockPruneSink {
     column_ids: Vec<ColumnId>,
     sender: Option<Sender<Result<PartInfoPtr>>>,
     runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+    runtime_scan_filters: RuntimeScanFilters,
+    /// An EXPLAIN-style dry run prunes without any part consumer: the pruning
+    /// statistics are the product, so pruning must run to completion instead
+    /// of stopping when the receiver disconnects.
+    dry_run: bool,
 }
 
 impl ColumnOrientedBlockPruneSink {
@@ -59,6 +67,8 @@ impl ColumnOrientedBlockPruneSink {
         sender: Sender<Result<PartInfoPtr>>,
         column_ids: Vec<ColumnId>,
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
+        runtime_scan_filters: RuntimeScanFilters,
+        dry_run: bool,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncSinker::create(
             input,
@@ -67,6 +77,8 @@ impl ColumnOrientedBlockPruneSink {
                 column_ids,
                 sender: Some(sender),
                 runtime_filter_prune_context,
+                runtime_scan_filters,
+                dry_run,
             },
         )))
     }
@@ -82,17 +94,31 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
     }
 
     async fn consume(&mut self, mut data: DataBlock) -> Result<bool> {
-        let ptr = data.take_meta().ok_or_else(|| {
-            ErrorCode::Internal("Cannot downcast meta to PrunedColumnOrientedSegmentMeta")
-        })?;
-        let (segment_location, segment) = PrunedColumnOrientedSegmentMeta::downcast_from(ptr)
-            .ok_or_else(|| {
-                ErrorCode::Internal("Cannot downcast meta to PrunedColumnOrientedSegmentMeta")
-            })?
-            .segments;
+        if self.runtime_scan_filters.is_finished() {
+            return Ok(true);
+        }
+
+        if !self.dry_run && self.sender.as_ref().is_none_or(Sender::is_closed) {
+            return Ok(true);
+        }
+
+        let Some(ptr) = data.take_meta() else {
+            return Err(ErrorCode::Internal(
+                "Cannot downcast meta to PrunedColumnOrientedSegmentMeta",
+            ));
+        };
+
+        let Some(meta) = PrunedColumnOrientedSegmentMeta::downcast_from(ptr) else {
+            return Err(ErrorCode::Internal(
+                "Cannot downcast meta to PrunedColumnOrientedSegmentMeta",
+            ));
+        };
+
+        let (segment_location, segment) = meta.segments;
 
         let range_pruner = &self.block_pruner.pruning_ctx.range_pruner;
         let bloom_pruner = &self.block_pruner.pruning_ctx.bloom_pruner;
+        let inverted_index_pruner = &self.block_pruner.pruning_ctx.inverted_index_pruner;
         let runtime_stats_pruner = match self.runtime_filter_prune_context.as_ref() {
             Some(context) => context.runtime_stats_pruner().await?,
             None => None,
@@ -107,33 +133,29 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
         let block_size_col = segment.block_size_col();
         let row_count_col = segment.row_count_col();
 
-        let pruning_runtime = &self.block_pruner.pruning_ctx.pruning_runtime;
         let pruning_semaphore = &self.block_pruner.pruning_ctx.pruning_semaphore;
 
         let mut pruning_tasks = Vec::with_capacity(block_num);
 
         for block_idx in 0..block_num {
+            self.block_pruner.pruning_ctx.check_aborting()?;
             let location_path = location_path_col.index(block_idx).unwrap().to_string();
 
-            // Skip blocks that don't pass internal column pruning
-            if self
-                .block_pruner
-                .pruning_ctx
-                .internal_column_pruner
-                .as_ref()
-                .is_some_and(|pruner| !pruner.should_keep(BLOCK_NAME_COL_NAME, &location_path))
-            {
-                continue;
+            let internal_pruner = &self.block_pruner.pruning_ctx.internal_column_pruner;
+            if let Some(pruner) = internal_pruner {
+                if !pruner.should_keep(BLOCK_NAME_COL_NAME, &location_path) {
+                    continue;
+                }
             }
 
-            // Clone necessary data for the async task
             let column_ids = self.column_ids.clone();
             let segment = segment.clone();
             let segment_location = segment_location.clone();
             let range_pruner = range_pruner.clone();
             let bloom_pruner = bloom_pruner.clone();
+            let inverted_index_pruner = inverted_index_pruner.clone();
+            let inverted_index_metas = segment.inverted_index_metas(block_idx)?;
             let sender = self.sender.as_ref().unwrap().clone();
-            let location_path = location_path.clone();
             let compression_col = compression_col.clone();
             let block_size_col = block_size_col.clone();
             let row_count_col = row_count_col.clone();
@@ -141,10 +163,13 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
             let bloom_index_location_col = bloom_index_location_col.clone();
             let bloom_index_size_col = bloom_index_size_col.clone();
             let runtime_stats_pruner = runtime_stats_pruner.clone();
+            let runtime_scan_filters = self.runtime_scan_filters.clone();
 
+            let pruning_ctx = self.block_pruner.pruning_ctx.clone();
             pruning_tasks.push(move |permit: OwnedSemaphorePermit| {
                 Box::pin(async move {
                     let _permit = permit;
+                    pruning_ctx.check_aborting()?;
                     // 2. prune columns by range index
                     let mut columns_stat = HashMap::with_capacity(column_ids.len());
                     let mut columns_meta = HashMap::with_capacity(column_ids.len());
@@ -178,15 +203,26 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                     }
 
                     let row_count = row_count_col[block_idx];
-                    let range_input = RangeIndexInput::from_columns(&columns_stat);
-                    if !range_pruner.should_keep(&range_input, None) {
-                        return Ok::<_, ()>(());
+                    let range_input = RangeIndexInput::from_columns(&columns_stat)
+                        .with_row_count(Some(row_count));
+                    let range = range_pruner.evaluate(&range_input, None);
+                    let prewhere_all_true = pruning_ctx
+                        .prewhere_all_true
+                        .as_ref()
+                        .is_some_and(|prewhere| prewhere.evaluate(range, &range_input, None));
+                    if range == RangeResult::Drop
+                        || runtime_scan_filters.should_prune(
+                            RuntimeScanStatistics::from_columns(Some(&columns_stat))
+                                .with_row_count(Some(row_count)),
+                        )
+                    {
+                        return Ok::<_, ErrorCode>(());
                     }
 
-                    if runtime_stats_pruner.as_ref().is_some_and(|pruner| {
-                        pruner.should_prune(Some(&columns_stat), row_count as usize)
-                    }) {
-                        return Ok(());
+                    if let Some(pruner) = runtime_stats_pruner.as_ref() {
+                        if pruner.should_prune(Some(&columns_stat), row_count as usize) {
+                            return Ok(());
+                        }
                     }
 
                     let compression = Compression::from_u8(compression_col[block_idx]);
@@ -207,8 +243,11 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                     };
                     let bloom_filter_index_size = bloom_index_size_col[block_idx];
 
-                    // Bloom filter pruning
-                    if let Some(bloom_pruner) = bloom_pruner {
+                    // Bloom filter pruning, which keeps a block where the filters are true for
+                    // every row.
+                    if let Some(bloom_pruner) =
+                        bloom_pruner.filter(|_| range != RangeResult::KeepAll)
+                    {
                         // used to rebuild bloom index
                         let block_read_info = BlockReadInfo {
                             location: location_path.clone(),
@@ -218,19 +257,39 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                             block_size,
                         };
 
+                        let index_files = bloom_filter_index_location
+                            .as_ref()
+                            .map(|location| BloomIndexFile {
+                                location,
+                                size: bloom_filter_index_size,
+                                column_ids: column_ids.clone(),
+                            })
+                            .into_iter()
+                            .collect::<Vec<_>>();
                         if !bloom_pruner
-                            .should_keep(
-                                &bloom_filter_index_location,
-                                bloom_filter_index_size,
-                                &columns_stat,
-                                column_ids.clone(),
-                                &block_read_info,
-                            )
+                            .should_keep(&index_files, &columns_stat, Some(&block_read_info))
                             .await
                         {
                             return Ok(());
                         }
                     }
+
+                    let inverted_index_matches = match inverted_index_pruner {
+                        Some(inverted_index_pruner) => {
+                            let matches = inverted_index_pruner
+                                .should_keep(
+                                    &location_path,
+                                    inverted_index_metas.as_deref(),
+                                    row_count,
+                                )
+                                .await?;
+                            if matches.is_none() {
+                                return Ok(());
+                            }
+                            matches
+                        }
+                        None => None,
+                    };
 
                     // Get create_on value
                     let create_on = create_on_col.index(block_idx).unwrap();
@@ -251,10 +310,10 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         block_location: location_path.clone(),
                         segment_location: segment_location.location.0.clone(),
                         snapshot_location: segment_location.snapshot_loc.clone(),
-                        matched_rows: None,
-                        matched_scores: None,
-                        vector_scores: None,
+                        inverted_index_matches,
+                        vector_index_matches: None,
                         virtual_block_meta: None,
+                        prewhere_all_true,
                     };
 
                     // Collect column metadata
@@ -287,6 +346,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         None, // TODO(Sky): sort_min_max
                         Some(block_meta_index),
                         create_on,
+                        vec![],
                     );
 
                     let _ = sender.send(Ok(part_info)).await;
@@ -297,15 +357,11 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
 
         // Execute all pruning tasks in parallel
         if !pruning_tasks.is_empty() {
-            let join_handlers = pruning_runtime
-                .try_spawn_batch_with_owned_semaphore(pruning_semaphore.clone(), pruning_tasks)
-                .await
-                .map_err(|e| ErrorCode::StorageOther(format!("block pruning failure, {}", e)))?;
-
-            // Wait for all tasks to complete
-            let _ = future::try_join_all(join_handlers)
-                .await
-                .map_err(|e| ErrorCode::StorageOther(format!("block pruning failure, {}", e)))?;
+            // Wait for all tasks to complete and propagate both join errors and pruning errors.
+            self.block_pruner
+                .pruning_ctx
+                .run_tasks(pruning_semaphore.clone(), pruning_tasks)
+                .await?;
         }
         Ok(false)
     }

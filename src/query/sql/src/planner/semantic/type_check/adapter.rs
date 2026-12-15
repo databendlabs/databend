@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_ast::Span;
 use databend_common_ast::ast::Query;
+use databend_common_ast::parser::Dialect;
 use databend_common_base::runtime::block_on_with_handle;
 use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::table_context::TableContext;
@@ -27,8 +28,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
+use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
-use databend_common_functions::aggregates::AggregateFunctionFactory;
+use databend_common_functions::aggregates::AGGR_REGISTRY;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
@@ -37,7 +39,6 @@ use databend_common_meta_app::schema::DictionaryIdentity;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::SequenceIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
-use databend_common_settings::Settings;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
 use databend_common_users::security_policy_cache::CachedSecurityPolicy;
@@ -48,6 +49,8 @@ use databend_enterprise_data_mask_feature::get_datamask_handler;
 use itertools::Itertools;
 use serde_json::json;
 use serde_json::to_string;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::AuthFunction;
 use super::FullTypeCheckAdapter;
@@ -62,6 +65,7 @@ use crate::BindContext;
 use crate::DefaultExprBinder;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
+use crate::binder::AliasLookup;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::plans::DictGetFunctionArgument;
@@ -69,6 +73,22 @@ use crate::plans::DictionarySource;
 use crate::plans::RedisSource;
 use crate::plans::ScalarExpr;
 use crate::plans::SqlSource;
+
+/// Labels a value added to the result cache key by the function that produced it.
+#[derive(Clone, Copy)]
+enum AuthCacheKey {
+    Auth(AuthFunction),
+    IsRoleInSession,
+}
+
+impl AuthCacheKey {
+    fn as_str(self) -> &'static str {
+        match self {
+            AuthCacheKey::Auth(function) => function.name(),
+            AuthCacheKey::IsRoleInSession => "is_role_in_session()",
+        }
+    }
+}
 
 impl FullTypeCheckAdapter {
     pub fn new(ctx: Arc<dyn TableContext>) -> Result<Self> {
@@ -96,6 +116,31 @@ impl FullTypeCheckAdapter {
         let handle = (self.dependencies.async_runtime_handle)()?;
         block_on_with_handle(&handle, future)
     }
+
+    /// Adds the value of an authorization function to the result cache key. The value is bound
+    /// into the plan, including inside policy and view bodies, but the statement text does not
+    /// show it, so without the key a cached result would be served to another user or role.
+    /// Only a digest is added: the key extras are listed in `system.query_cache`.
+    fn add_authorization_value_to_result_cache_key(&self, key: AuthCacheKey, value: &str) {
+        self.ctx.result_cache_state().add_cache_key_extra(format!(
+            "{}:{:x}",
+            key.as_str(),
+            Sha256::digest(value)
+        ));
+    }
+
+    /// Records that a value depends on the roles enabled for the session. Granting or revoking
+    /// a role changes them without changing the statement or the tables it reads, and the plan
+    /// cache key does not hold them, so the plan is not cached. The result cache key holds the
+    /// value, so a cached result is only served to sessions that resolve the same value.
+    fn record_role_dependent_value(&self, key: AuthCacheKey, value: &str) -> Result<()> {
+        self.ctx
+            .get_function_context()?
+            .query_specific_values
+            .record();
+        self.add_authorization_value_to_result_cache_key(key, value);
+        Ok(())
+    }
 }
 
 impl FullTypeCheckAdapterDependencies {
@@ -119,7 +164,7 @@ impl FullTypeCheckAdapterDependencies {
 
         Self {
             async_runtime_handle: current_async_runtime_handle,
-            aggregate_function_factory: AggregateFunctionFactory::instance(),
+            aggregate_function_registry: &AGGR_REGISTRY,
             license_manager: LicenseManagerSwitch::instance(),
             catalog_manager: CatalogManager::instance(),
             user_api_provider: UserApiProvider::instance(),
@@ -137,12 +182,36 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         self.ctx.get_function_context()
     }
 
-    fn settings(&self) -> Arc<Settings> {
-        self.ctx.get_settings()
+    fn sql_dialect(&self) -> Result<Dialect> {
+        self.ctx.get_settings().get_sql_dialect()
     }
 
-    fn aggregate_function_factory(&self) -> &'static AggregateFunctionFactory {
-        self.dependencies.aggregate_function_factory
+    fn inlist_to_join_threshold(&self) -> Result<usize> {
+        self.ctx.get_settings().get_inlist_to_join_threshold()
+    }
+
+    fn max_inlist_to_or(&self) -> Result<u64> {
+        self.ctx.get_settings().get_max_inlist_to_or()
+    }
+
+    fn enable_decimal_sum_widening(&self) -> Result<bool> {
+        self.ctx.get_settings().get_enable_decimal_sum_widening()
+    }
+
+    fn enable_timestamp_ntz(&self) -> Result<bool> {
+        self.ctx.get_settings().get_enable_timestamp_ntz()
+    }
+
+    fn timezone(&self) -> Result<String> {
+        self.ctx.get_settings().get_timezone()
+    }
+
+    fn default_nulls_first(&self, asc: bool) -> Result<bool> {
+        Ok(self.ctx.get_settings().get_nulls_first()(asc))
+    }
+
+    fn aggregate_function_registry(&self) -> &'static AggregateRegistry {
+        self.dependencies.aggregate_function_registry
     }
 
     fn udf_adapter(&self) -> Result<Self::UdfAdapter> {
@@ -163,18 +232,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
             ident: SequenceIdent::new(self.ctx.get_tenant(), sequence_name.to_string()),
         };
 
-        let visibility_checker = if self
-            .ctx
-            .get_settings()
-            .get_enable_experimental_sequence_privilege_check()?
-        {
-            let ctx = self.ctx.clone();
-            Some(self.block_on(async move {
-                ctx.get_visibility_checker(false, Object::Sequence).await
-            })?)
-        } else {
-            None
-        };
+        let visibility_checker = self.block_on(self.ctx.sequence_usage_checker())?;
         self.block_on(catalog.get_sequence(req, &visibility_checker))?;
         Ok(())
     }
@@ -284,8 +342,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
             .await?;
             if self
                 .ctx
-                .get_settings()
-                .get_enable_experimental_rbac_check()?
+                .should_check_stage_privilege(&stage_info.stage_name)?
             {
                 let visibility_checker = self
                     .ctx
@@ -299,7 +356,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                     return Err(ErrorCode::PermissionDenied(format!(
                         "Permission denied: privilege READ is required on stage {} for user {}",
                         stage_info.stage_name.clone(),
-                        &self.ctx.get_current_user()?.identity().display(),
+                        self.ctx.get_current_user()?.identity().display(),
                     ))
                     .set_span(span));
                 }
@@ -337,11 +394,17 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
             SessionFunction::ClientSessionId => Ok(Scalar::String(
                 self.ctx.get_current_client_session_id().unwrap_or_default(),
             )),
-            SessionFunction::LastQueryId(index) => Ok(self
-                .ctx
-                .get_last_query_id(index)
-                .map(Scalar::String)
-                .unwrap_or(Scalar::Null)),
+            SessionFunction::LastQueryId(index) => {
+                // The id changes with every query of the session, so a result that holds it is
+                // keyed by it. `RESULT_SCAN(last_query_id())` finds its cached result by the id
+                // itself, whatever the key.
+                let last_query_id = self.ctx.get_last_query_id(index);
+                self.ctx.result_cache_state().add_cache_key_extra(format!(
+                    "last_query_id({index}):{:x}",
+                    Sha256::digest(last_query_id.as_deref().unwrap_or_default())
+                ));
+                Ok(last_query_id.map(Scalar::String).unwrap_or(Scalar::Null))
+            }
             SessionFunction::Variable(key) => {
                 Ok(self.ctx.get_variable(key).unwrap_or(Scalar::Null))
             }
@@ -351,19 +414,30 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
     fn resolve_authorization_function(&self, function: AuthFunction) -> Result<Scalar> {
         let authorization: &dyn TableContextAuthorization = self.ctx.as_ref();
         match function {
-            AuthFunction::CurrentUser => Ok(Scalar::String(
-                authorization
+            // The secure plan cache key holds the user and the role, so the plan stays cacheable.
+            AuthFunction::CurrentUser => {
+                let user = authorization
                     .get_current_user()?
                     .identity()
                     .display()
-                    .to_string(),
-            )),
-            AuthFunction::CurrentRole => Ok(Scalar::String(
-                authorization
+                    .to_string();
+                self.add_authorization_value_to_result_cache_key(
+                    AuthCacheKey::Auth(function),
+                    &user,
+                );
+                Ok(Scalar::String(user))
+            }
+            AuthFunction::CurrentRole => {
+                let role = authorization
                     .get_current_role()
                     .map(|role| role.name)
-                    .unwrap_or_default(),
-            )),
+                    .unwrap_or_default();
+                self.add_authorization_value_to_result_cache_key(
+                    AuthCacheKey::Auth(function),
+                    &role,
+                );
+                Ok(Scalar::String(role))
+            }
             AuthFunction::CurrentSecondaryRoles => {
                 let mut roles = self
                     .block_on(authorization.get_all_effective_roles())?
@@ -377,7 +451,9 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                 } else {
                     json!({ "roles": roles_comma_separated_string, "value": "None" })
                 };
-                Ok(Scalar::String(to_string(&value)?))
+                let value = to_string(&value)?;
+                self.record_role_dependent_value(AuthCacheKey::Auth(function), &value)?;
+                Ok(Scalar::String(value))
             }
             AuthFunction::CurrentAvailableRoles => {
                 let mut roles = self
@@ -386,18 +462,35 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                     .map(|role| role.name)
                     .collect::<Vec<_>>();
                 roles.sort();
-                Ok(Scalar::String(to_string(&roles)?))
+                let value = to_string(&roles)?;
+                self.record_role_dependent_value(AuthCacheKey::Auth(function), &value)?;
+                Ok(Scalar::String(value))
+            }
+            AuthFunction::CurrentTenantId => {
+                // Resolved from the server-side session tenant (see
+                // `SessionContext::get_current_tenant`), which is fixed at
+                // authentication time and is not affected by switching roles,
+                // databases, or warehouses.
+                let table_access: &dyn TableContextTableAccess = self.ctx.as_ref();
+                Ok(Scalar::String(
+                    table_access.get_tenant().tenant_name().to_string(),
+                ))
             }
         }
     }
 
     fn resolve_effective_role_names(&self) -> Result<Vec<String>> {
         let authorization: &dyn TableContextAuthorization = self.ctx.as_ref();
-        Ok(self
+        let mut roles = self
             .block_on(authorization.get_all_effective_roles())?
             .into_iter()
             .map(|role| role.name)
-            .collect())
+            .collect::<Vec<_>>();
+        // The roles come in search order, which depends on how they were granted and listed:
+        // sort them so that the same roles give the same result cache key.
+        roles.sort();
+        self.record_role_dependent_value(AuthCacheKey::IsRoleInSession, &to_string(&roles)?)?;
+        Ok(roles)
     }
 
     fn set_result_cache_uncacheable(&self) {
@@ -458,22 +551,20 @@ impl<'a> TypeChecker<'a, FullTypeCheckAdapter> {
         )
     }
 
-    pub fn try_create_with_alias_fallback(
+    pub fn try_create_with_aliases(
         bind_context: &'a mut BindContext,
         ctx: Arc<dyn TableContext>,
         name_resolution_ctx: &'a NameResolutionContext,
         metadata: MetadataRef,
-        aliases: &'a [(String, ScalarExpr)],
-        fallback_aliases: Option<&'a [(String, ScalarExpr)]>,
+        aliases: AliasLookup<'a>,
         forbid_udf: bool,
     ) -> Result<Self> {
-        Self::try_create_with_adapter_and_alias_fallback(
+        Self::try_create_with_adapter_and_aliases(
             bind_context,
             FullTypeCheckAdapter::new(ctx)?.with_forbid_udf(forbid_udf),
             name_resolution_ctx,
             metadata,
             aliases,
-            fallback_aliases,
         )
     }
 }

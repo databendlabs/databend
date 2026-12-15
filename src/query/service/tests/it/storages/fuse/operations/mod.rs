@@ -15,19 +15,28 @@
 #![allow(clippy::too_many_arguments)]
 mod alter_table;
 mod analyze;
+mod clone;
 mod clustering;
+mod column_groups;
 mod commit;
+mod condition_cache;
+mod fault_injection;
+mod logical_change_retry;
 
 mod create_or_replace_ownership_object;
-mod gc;
+mod data_metrics;
 mod internal_column;
 mod mutation;
 mod navigate;
 mod optimize;
+mod partial_update;
 mod prewhere;
+mod pruning_differential;
 mod purge_drop;
 mod read_plan;
 mod replace_into;
+mod scan_progress;
+mod snapshot_hint;
 mod table_analyze;
 mod truncate;
 mod virtual_column_pruner_reader;

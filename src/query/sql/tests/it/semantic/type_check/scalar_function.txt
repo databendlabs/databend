@@ -1,3 +1,38 @@
+=== conversion_through_implicit_cast_binds_one_cast ===
+description: `to_int8(date)` checks as `to_int8(CAST(date AS Int64))`; the plan of `CAST(date AS Int8)` converts through Int64, so the two casts bind as one.
+sql: to_int8(date)
+status: ok
+scalar: CAST(date (#6) AS Int8 NULL)
+type: Int8 NULL
+
+=== decimal_division_error_keeps_checked_argument_types ===
+description: Failed parent folding must not shrink its checked Decimal arguments into integers and select another overload.
+sql: 1::DECIMAL(38,0) / 0::DECIMAL(38,0)
+status: ok
+scalar: divide(1, 0)
+type: Decimal(38, 6)
+
+=== decimal_round_overflow_keeps_checked_argument_types ===
+description: A rounding overflow remains a Decimal call rather than a stale Decimal return type on a Float64 overload.
+sql: round(99::DECIMAL(2,0), -2)
+status: ok
+scalar: round(-2)(99, -2)
+type: Decimal(2, 0)
+
+=== decimal_constant_argument_keeps_precision ===
+description: Folding a constant Decimal argument must not change the precision used to resolve a nonconstant division.
+sql: 1::DECIMAL(38,0) / number::DECIMAL(38,0)
+status: ok
+scalar: divide(1, CAST(number (#0) AS Decimal(38, 0) NULL))
+type: Decimal(38, 6) NULL
+
+=== mixed_numeric_decimal_error_keeps_checked_argument_types ===
+description: The integer argument of a Decimal-valued call also contributes to its inferred precision.
+sql: 1::UInt64 / 0::DECIMAL(38,0)
+status: ok
+scalar: divide(1, 0)
+type: Decimal(26, 6)
+
 === unknown_function_keeps_suggestion ===
 description: Unknown scalar functions should keep the suggestion-oriented error.
 sql: abss(number)
@@ -11,3 +46,114 @@ sql: to_decimal(number, number)
 status: error
 code: 1065
 message: Invalid arguments for `to_decimal`, precision is only allowed to be a constant
+
+=== identity_cast_preserves_complete_argument ===
+description: An eliminated identity cast must not remap an inner function argument onto the original call.
+sql: to_int64(100000000 + ((854435761::UInt64 * number + 123456789) % 900000000))
+status: ok
+scalar: plus(100000000, modulo(plus(multiply(854435761, number (#0)), 123456789), 900000000))
+type: Int64 NULL
+
+=== direct_cast_function ===
+description: A function is rewritten when Expr::Cast directly resolves to the same checked FunctionCall.
+sql: to_int64(assume_not_null(text))
+status: ok
+scalar: CAST(assume_not_null(text (#1)) AS Int64)
+type: Int64
+
+=== direct_try_cast_function ===
+description: TRY_CAST equivalence comes from its resolved function instead of the function-name prefix.
+sql: try_to_int64(assume_not_null(text))
+status: ok
+scalar: try_to_int64(assume_not_null(text (#1)))
+type: Int64 NULL
+
+=== decimal_cast_factory_params ===
+description: Literal decimal params match the params that Expr::Cast reconstructs, so the call is a cast.
+sql: to_decimal(10, 2)(assume_not_null(number))
+status: ok
+scalar: CAST(assume_not_null(number (#0)) AS Decimal(10, 2))
+type: Decimal(10, 2)
+
+=== variant_function_differs_from_string_cast ===
+description: to_variant(String) must stay a call because CAST(String AS Variant) executes parse_json.
+sql: to_variant(assume_not_null(text))
+status: ok
+scalar: to_variant(assume_not_null(text (#1)))
+type: Variant
+
+=== parse_json_matches_string_cast ===
+description: parse_json(String) is rewritten because it is the function selected by Expr::Cast.
+sql: parse_json(assume_not_null(text))
+status: ok
+scalar: CAST(assume_not_null(text (#1)) AS Variant)
+type: Variant
+
+=== nullable_cast_function ===
+description: A nullable function is rewritten when Expr::Cast resolves the same complete nullable call.
+sql: to_int64(text)
+status: ok
+scalar: CAST(text (#1) AS Int64 NULL)
+type: Int64 NULL
+
+=== nullable_number_to_variant ===
+description: CAST of a nullable number resolves the same nullable to_variant call.
+sql: to_variant(number)
+status: ok
+scalar: CAST(number (#0) AS Variant NULL)
+type: Variant NULL
+
+=== partially_folded_if_keeps_argument_alignment ===
+description: Removing constant IF branches must preserve alignment with planner arguments.
+sql: if(false, 1, number > 0, 2, 3)
+status: ok
+scalar: if(gt(number (#0), 0), 2, 3)
+type: UInt8
+
+=== partially_folded_if_with_nested_cast ===
+description: A nested cast selected by constant folding must not be treated as a top-level cast rewrite.
+sql: if(true, CAST(number AS BIGINT), 0)
+status: ok
+scalar: CAST(number (#0) AS Int64 NULL)
+type: Int64 NULL
+
+=== conversion_to_own_type_keeps_value ===
+description: `to_x(a)` of a value of type X has no overload; the binder keeps `a`, nullable or not.
+sql: to_int64(number)
+status: ok
+scalar: number (#0)
+type: Int64 NULL
+
+=== conversion_alias_to_own_type_keeps_value ===
+description: An alias of a conversion function, here of `to_string`, keeps a value of its own type too.
+sql: to_varchar(assume_not_null(text))
+status: ok
+scalar: assume_not_null(text (#1))
+type: String
+
+=== try_conversion_to_own_type_is_nullable ===
+description: For compatibility, `try_to_x(a)` of a value of type X keeps `a` as `X NULL`.
+sql: try_to_int64(assume_not_null(number))
+status: ok
+scalar: CAST(assume_not_null(number (#0)) AS Int64 NULL)
+type: Int64 NULL
+
+=== try_conversion_to_own_nullable_type_keeps_value ===
+description: `try_to_x(a)` of a value of type `X NULL` keeps `a`.
+sql: try_to_string(text)
+status: ok
+scalar: text (#1)
+type: String NULL
+
+=== try_conversion_to_own_type_rejected ===
+description: The try functions that earlier versions rejected for their own type still reject it.
+sql: try_to_boolean(flag)
+status: error
+code: 1065
+message: no function matches signature `try_to_boolean(Boolean NULL)`, you might need to add explicit type casts.
+
+candidate functions:
+  try_to_boolean(Variant) :: Boolean NULL       : unable to unify `Boolean NULL` with `Variant`
+  try_to_boolean(Variant NULL) :: Boolean NULL  : unable to unify `Boolean` with `Variant`
+  try_to_boolean(String) :: Boolean NULL        : unable to unify `Boolean NULL` with `String`
+... and 21 more

@@ -20,12 +20,14 @@ databend-common-config = { workspace = true }
 databend-common-exception = { workspace = true }
 databend-common-expression = { workspace = true }
 databend-common-functions = { workspace = true }
+databend-common-io = { workspace = true }
 databend-common-license = { workspace = true }
 databend-common-management = { workspace = true }
 databend-common-meta-api = { workspace = true }
 databend-common-meta-app = { workspace = true }
 databend-common-metrics = { workspace = true }
 databend-common-pipeline = { workspace = true }
+databend-common-script = { workspace = true }
 databend-common-settings = { workspace = true }
 databend-common-statistics = { workspace = true }
 databend-common-storage = { workspace = true }
@@ -33,6 +35,7 @@ databend-common-storages-basic = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
 databend-enterprise-data-mask-feature = { workspace = true }
+databend-enterprise-materialized-view = { workspace = true }
 databend-enterprise-row-access-policy-feature = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-storages-common-cache = { workspace = true }
@@ -44,6 +47,7 @@ anyhow = { workspace = true }
 async-backtrace = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
+borsh = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 cidr = { workspace = true }
@@ -82,21 +86,18 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 databend-common-expression-test-support = { workspace = true }
-databend-common-grpc = { workspace = true }
-databend-common-io = { workspace = true }
-databend-common-meta-store = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
-databend-meta-client = { workspace = true }
-databend-meta-runtime = { workspace = true }
-databend-storages-common-session = { workspace = true }
 divan = { workspace = true }
 goldenfile = { workspace = true }
-jwt-simple = { workspace = true }
 proptest = { workspace = true }
 serde_yaml = { workspace = true }
 
 [[bench]]
 name = "type_check"
+harness = false
+
+[[bench]]
+name = "cse"
 harness = false
 
 [lints]

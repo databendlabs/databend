@@ -24,10 +24,6 @@ mysql_handler_port = mysql_port
 http_handler_host = "0.0.0.0"
 http_handler_port = http_port
 
-# Databend Query FlightSQL Handler.
-flight_sql_handler_host = "0.0.0.0"
-flight_sql_handler_port = flight_sql_port
-
 tenant_id = "test_tenant"
 
 table_engine_memory_enabled = true

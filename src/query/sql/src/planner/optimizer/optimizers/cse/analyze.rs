@@ -81,10 +81,7 @@ fn process_candidate_expressions(
     let cte_name = format!("cte_cse_{}", materialized_ctes.len());
 
     let cte_plan = MaterializedCTE::new(cte_name.clone(), None);
-    let cte_expr = SExpr::create_unary(
-        Arc::new(RelOperator::MaterializedCTE(cte_plan)),
-        cte_def.clone(),
-    );
+    let cte_expr = SExpr::create_unary(Arc::new(RelOperator::MaterializedCTE(cte_plan)), cte_def);
     materialized_ctes.push(cte_expr);
 
     for (path, expr) in candidates {
@@ -97,7 +94,7 @@ fn process_candidate_expressions(
         let cte_ref = MaterializedCTERef {
             cte_name: cte_name.clone(),
             output_columns: cte_ref_columns.iter().copied().collect(),
-            def: expr.clone(),
+            def: expr,
             column_mapping,
             stat_info: None,
         };
@@ -106,7 +103,7 @@ fn process_candidate_expressions(
         )));
         replacements.push(SExprReplacement {
             path: path.clone(),
-            new_expr: cte_ref_expr.clone(),
+            new_expr: cte_ref_expr,
         });
         selected_paths.push(path);
     }
@@ -219,8 +216,6 @@ mod tests {
             "default".to_string(),
             table,
             None,
-            None,
-            false,
             false,
             false,
             None,
@@ -230,7 +225,6 @@ mod tests {
     fn scan_expr(metadata: &Metadata, table_index: usize) -> SExpr {
         let columns = metadata
             .columns_by_table_index(table_index)
-            .into_iter()
             .map(|column| column.index())
             .collect();
         SExpr::create_leaf(Arc::new(RelOperator::Scan(Scan {

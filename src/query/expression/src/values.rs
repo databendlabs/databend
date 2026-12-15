@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::io::Read;
@@ -43,6 +42,9 @@ use geo::Geometry;
 use geo::Point;
 use geozero::CoordDimensions;
 use geozero::ToWkb;
+use geozero::wkb::FromWkb;
+use geozero::wkb::WkbDialect;
+use geozero::wkt::Ewkt;
 use itertools::Itertools;
 use jsonb::RawJsonb;
 use serde::Deserialize;
@@ -52,10 +54,11 @@ use serde::Serializer;
 use serde::de::Visitor;
 use string::StringColumnBuilder;
 
-use crate::BlockEntry;
-use crate::ColumnView;
+use crate::bitmap::hash_bitmap;
 use crate::bitmap::is_hybrid_encoding;
 use crate::property::Domain;
+use crate::types::EncodedColumn;
+use crate::types::NarrowBuffer;
 use crate::types::array::ArrayColumn;
 use crate::types::array::ArrayColumnBuilder;
 use crate::types::binary::BinaryColumn;
@@ -63,6 +66,7 @@ use crate::types::bitmap::BitmapType;
 use crate::types::boolean::BooleanDomain;
 use crate::types::date::DATE_MAX;
 use crate::types::date::DATE_MIN;
+use crate::types::date::check_date;
 use crate::types::decimal::Decimal;
 use crate::types::decimal::DecimalColumn;
 use crate::types::decimal::DecimalColumnBuilder;
@@ -94,7 +98,12 @@ use crate::types::string::StringColumn;
 use crate::types::string::StringDomain;
 use crate::types::timestamp::TIMESTAMP_MAX;
 use crate::types::timestamp::TIMESTAMP_MIN;
+use crate::types::timestamp::check_timestamp;
 use crate::types::timestamp::clamp_timestamp;
+use crate::types::timestamp_ntz::TIMESTAMP_NTZ_MAX;
+use crate::types::timestamp_ntz::TIMESTAMP_NTZ_MIN;
+use crate::types::timestamp_ntz::TimestampNtzType;
+use crate::types::timestamp_ntz::check_timestamp_ntz;
 use crate::types::timestamp_tz::TimestampTzType;
 use crate::types::variant::JSONB_NULL;
 use crate::types::vector::VectorColumn;
@@ -126,7 +135,7 @@ pub enum Value<T: AccessType> {
 
 /// Note:
 /// We must modify IndexScalar if we modify Scalar
-#[frozen_api("6d4a04cd")]
+#[frozen_api("dd62dd70")]
 #[derive(
     Debug,
     Clone,
@@ -160,6 +169,8 @@ pub enum Scalar {
     Geography(Geography),
     Vector(VectorScalar),
     Opaque(OpaqueScalar),
+    // Appended so the variant indices of the borsh encoding stay unchanged.
+    TimestampNtz(i64),
 }
 
 #[derive(Clone, Default, Eq, EnumAsInner)]
@@ -175,6 +186,7 @@ pub enum ScalarRef<'a> {
     String(&'a str),
     Timestamp(i64),
     TimestampTz(timestamp_tz),
+    TimestampNtz(i64),
     Date(i32),
     Interval(months_days_micros),
     Array(Column),
@@ -200,6 +212,7 @@ pub enum Column {
     String(StringColumn),
     Timestamp(Buffer<i64>),
     TimestampTz(Buffer<timestamp_tz>),
+    TimestampNtz(Buffer<i64>),
     Date(Buffer<i32>),
     Interval(Buffer<months_days_micros>),
     Array(Box<ArrayColumn<AnyType>>),
@@ -212,6 +225,7 @@ pub enum Column {
     Geography(GeographyColumn),
     Vector(VectorColumn),
     Opaque(OpaqueColumn),
+    Encoded(Box<EncodedColumn>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,6 +259,7 @@ pub enum ColumnVec {
     String(Vec<StringColumn>),
     Timestamp(Vec<Buffer<i64>>),
     TimestampTz(Vec<Buffer<timestamp_tz>>),
+    TimestampNtz(Vec<Buffer<i64>>),
     Date(Vec<Buffer<i32>>),
     Interval(Vec<Buffer<months_days_micros>>),
     Array(Vec<ArrayColumn<AnyType>>),
@@ -257,6 +272,11 @@ pub enum ColumnVec {
     Geography(Vec<GeographyColumn>),
     Vector(VectorColumnVec),
     Opaque(OpaqueColumnVec),
+    /// Dictionary encoded chunks whose keys index one shared dictionary.
+    Dict {
+        keys: Vec<NarrowBuffer>,
+        values: Column,
+    },
 }
 
 #[derive(Debug, Clone, EnumAsInner)]
@@ -271,6 +291,7 @@ pub enum ColumnBuilder {
     String(StringColumnBuilder),
     Timestamp(Vec<i64>),
     TimestampTz(Vec<timestamp_tz>),
+    TimestampNtz(Vec<i64>),
     Date(Vec<i32>),
     Interval(Vec<months_days_micros>),
     Array(Box<ArrayColumnBuilder<AnyType>>),
@@ -355,7 +376,7 @@ impl<T: AccessType> Value<NullableType<T>> {
         match self {
             Value::Scalar(None) => Bitmap::new_zeroed(num_rows),
             Value::Scalar(Some(_)) => Bitmap::new_trued(num_rows),
-            Value::Column(col) => col.validity.clone(),
+            Value::Column(col) => col.validity().clone(),
         }
     }
 
@@ -363,7 +384,7 @@ impl<T: AccessType> Value<NullableType<T>> {
         match self {
             Value::Scalar(None) => None,
             Value::Scalar(Some(s)) => Some(Value::Scalar(s.clone())),
-            Value::Column(col) => Some(Value::Column(col.column.clone())),
+            Value::Column(col) => Some(Value::Column(col.column().clone())),
         }
     }
 }
@@ -398,10 +419,26 @@ impl Value<AnyType> {
         }
     }
 
+    /// Applies validity, expanding a scalar only when row validity is mixed.
     pub fn wrap_nullable(self, validity: Option<Bitmap>) -> Self {
         match self {
             Value::Column(c) => Value::Column(c.wrap_nullable(validity)),
-            scalar => scalar,
+            Value::Scalar(scalar) => match validity {
+                None => Value::Scalar(scalar),
+                Some(validity) if scalar.is_null() || validity.null_count() == 0 => {
+                    Value::Scalar(scalar)
+                }
+                Some(validity) if validity.true_count() == 0 => Value::Scalar(Scalar::Null),
+                Some(validity) => {
+                    let column = ColumnBuilder::repeat(
+                        &scalar.as_ref(),
+                        validity.len(),
+                        &scalar.as_ref().infer_data_type(),
+                    )
+                    .build();
+                    Value::Column(column.wrap_nullable(Some(validity)))
+                }
+            },
         }
     }
 
@@ -409,10 +446,10 @@ impl Value<AnyType> {
     pub fn remove_nullable(self) -> (Self, bool) {
         match self {
             Value::Scalar(Scalar::Null) => (Value::Scalar(Scalar::Null), true),
-            Value::Column(Column::Nullable(box nullable_column)) => (
-                Value::Column(nullable_column.column),
-                nullable_column.validity.null_count() > 0,
-            ),
+            Value::Column(Column::Nullable(nullable_column)) => {
+                let (column, validity) = nullable_column.destructure();
+                (Value::Column(column), validity.null_count() > 0)
+            }
             other => (other, false),
         }
     }
@@ -449,6 +486,7 @@ impl Scalar {
             Scalar::String(s) => ScalarRef::String(s.as_str()),
             Scalar::Timestamp(t) => ScalarRef::Timestamp(*t),
             Scalar::TimestampTz(t) => ScalarRef::TimestampTz(*t),
+            Scalar::TimestampNtz(t) => ScalarRef::TimestampNtz(*t),
             Scalar::Date(d) => ScalarRef::Date(*d),
             Scalar::Interval(d) => ScalarRef::Interval(*d),
             Scalar::Array(col) => ScalarRef::Array(col.clone()),
@@ -494,6 +532,7 @@ impl Scalar {
             }
             DataType::Timestamp => Scalar::Timestamp(0),
             DataType::TimestampTz => Scalar::TimestampTz(timestamp_tz::new(0, 0)),
+            DataType::TimestampNtz => Scalar::TimestampNtz(0),
             DataType::Date => Scalar::Date(0),
             DataType::Interval => Scalar::Interval(months_days_micros(0)),
             DataType::Nullable(_) => Scalar::Null,
@@ -513,6 +552,11 @@ impl Scalar {
             DataType::Geometry => Scalar::Geometry(vec![]),
             DataType::Geography => Scalar::Geography(Geography::default()),
             DataType::Vector(ty) => Scalar::Vector(ty.default_value()),
+            DataType::Opaque(size) => with_opaque_size!(|N| match *size {
+                N => OpaqueType::<N>::upcast_scalar_with_type([0; N], ty),
+                _ => unreachable!("Unsupported Opaque size: {size}"),
+            }),
+            DataType::AggregateState(state) => Scalar::default_value(state.physical_type()),
             _ => unimplemented!(),
         }
     }
@@ -526,6 +570,7 @@ impl Scalar {
             | Scalar::Decimal(_)
             | Scalar::Timestamp(_)
             | Scalar::TimestampTz(_)
+            | Scalar::TimestampNtz(_)
             | Scalar::Date(_)
             | Scalar::Interval(_)
             | Scalar::Boolean(_)
@@ -638,6 +683,7 @@ impl ScalarRef<'_> {
             ScalarRef::String(s) => Scalar::String(s.to_string()),
             ScalarRef::Timestamp(t) => Scalar::Timestamp(*t),
             ScalarRef::TimestampTz(t) => Scalar::TimestampTz(*t),
+            ScalarRef::TimestampNtz(t) => Scalar::TimestampNtz(*t),
             ScalarRef::Date(d) => Scalar::Date(*d),
             ScalarRef::Interval(i) => Scalar::Interval(*i),
             ScalarRef::Array(col) => Scalar::Array(col.clone()),
@@ -688,6 +734,7 @@ impl ScalarRef<'_> {
             }),
             ScalarRef::Timestamp(t) => Domain::Timestamp(SimpleDomain { min: *t, max: *t }),
             ScalarRef::TimestampTz(t) => Domain::TimestampTz(SimpleDomain { min: *t, max: *t }),
+            ScalarRef::TimestampNtz(t) => Domain::TimestampNtz(SimpleDomain { min: *t, max: *t }),
             ScalarRef::Date(d) => Domain::Date(SimpleDomain { min: *d, max: *d }),
             ScalarRef::Interval(i) => Domain::Interval(SimpleDomain { min: *i, max: *i }),
             ScalarRef::Array(array) => {
@@ -762,6 +809,7 @@ impl ScalarRef<'_> {
             ScalarRef::String(s) => s.len(),
             ScalarRef::Timestamp(_) => 8,
             ScalarRef::TimestampTz(_) => 16,
+            ScalarRef::TimestampNtz(_) => 8,
             ScalarRef::Date(_) => 4,
             ScalarRef::Interval(_) => 16,
             ScalarRef::Array(col) => col.memory_size(false),
@@ -793,6 +841,7 @@ impl ScalarRef<'_> {
             ScalarRef::String(_) => DataType::String,
             ScalarRef::Timestamp(_) => DataType::Timestamp,
             ScalarRef::TimestampTz(_) => DataType::TimestampTz,
+            ScalarRef::TimestampNtz(_) => DataType::TimestampNtz,
             ScalarRef::Date(_) => DataType::Date,
             ScalarRef::Interval(_) => DataType::Interval,
             ScalarRef::Array(array) => DataType::Array(Box::new(array.data_type())),
@@ -858,6 +907,9 @@ impl ScalarRef<'_> {
             (ScalarRef::String(_), ScalarRef::String(_)) => Some(DataType::String),
             (ScalarRef::Timestamp(_), ScalarRef::Timestamp(_)) => Some(DataType::Timestamp),
             (ScalarRef::TimestampTz(_), ScalarRef::TimestampTz(_)) => Some(DataType::TimestampTz),
+            (ScalarRef::TimestampNtz(_), ScalarRef::TimestampNtz(_)) => {
+                Some(DataType::TimestampNtz)
+            }
             (ScalarRef::Date(_), ScalarRef::Date(_)) => Some(DataType::Date),
             (ScalarRef::Array(s1), ScalarRef::Array(s2)) if s1.data_type() == s2.data_type() => {
                 Some(DataType::Array(Box::new(s1.data_type())))
@@ -891,6 +943,9 @@ impl ScalarRef<'_> {
             (ScalarRef::Null, DataType::Null) => true,
             (ScalarRef::Null, DataType::Nullable(_)) => true,
             _ => match (self, data_type.remove_nullable()) {
+                (_, DataType::AggregateState(state)) => {
+                    self.is_value_of_type(state.physical_type())
+                }
                 (ScalarRef::EmptyArray, DataType::EmptyArray) => true,
                 (ScalarRef::EmptyMap, DataType::EmptyMap) => true,
                 (ScalarRef::Number(_), DataType::Number(_)) => true,
@@ -900,6 +955,7 @@ impl ScalarRef<'_> {
                 (ScalarRef::String(_), DataType::String) => true,
                 (ScalarRef::Timestamp(_), DataType::Timestamp) => true,
                 (ScalarRef::TimestampTz(_), DataType::TimestampTz) => true,
+                (ScalarRef::TimestampNtz(_), DataType::TimestampNtz) => true,
                 (ScalarRef::Interval(_), DataType::Interval) => true,
                 (ScalarRef::Date(_), DataType::Date) => true,
                 (ScalarRef::Bitmap(_), DataType::Bitmap) => true,
@@ -953,6 +1009,7 @@ impl ScalarRef<'_> {
             ScalarRef::String(s) => n * 16 + s.len() * n,
             ScalarRef::Timestamp(_) => n * 8,
             ScalarRef::TimestampTz(_) => n * 16,
+            ScalarRef::TimestampNtz(_) => n * 8,
             ScalarRef::Date(_) => n * 4,
             ScalarRef::Interval(_) => n * 16,
             ScalarRef::Array(col) => col.memory_size(true) * n + (n + 1) * 8,
@@ -990,6 +1047,7 @@ impl PartialOrd for Scalar {
             (Scalar::String(s1), Scalar::String(s2)) => s1.partial_cmp(s2),
             (Scalar::Timestamp(t1), Scalar::Timestamp(t2)) => t1.partial_cmp(t2),
             (Scalar::TimestampTz(t1), Scalar::TimestampTz(t2)) => t1.partial_cmp(t2),
+            (Scalar::TimestampNtz(t1), Scalar::TimestampNtz(t2)) => t1.partial_cmp(t2),
             (Scalar::Date(d1), Scalar::Date(d2)) => d1.partial_cmp(d2),
             (Scalar::Interval(i1), Scalar::Interval(i2)) => i1.partial_cmp(i2),
             (Scalar::Array(a1), Scalar::Array(a2)) => a1.partial_cmp(a2),
@@ -1005,7 +1063,11 @@ impl PartialOrd for Scalar {
                 let Ok(map_2) = deserialize_bitmap(b2) else {
                     return None;
                 };
-                map_1.eq(&map_2).then_some(Ordering::Equal)
+                // Roaring's equality distinguishes array and bitset stores.
+                // Decoding a run can leave an oversized array at the threshold,
+                // so compare members through compressed intersection instead.
+                (map_1.len() == map_2.len() && map_1.intersection_len(&map_2) == map_1.len())
+                    .then_some(Ordering::Equal)
             }
             (Scalar::Tuple(t1), Scalar::Tuple(t2)) => t1.partial_cmp(t2),
             (Scalar::Variant(v1), Scalar::Variant(v2)) => {
@@ -1052,6 +1114,7 @@ impl<'b> PartialOrd<ScalarRef<'b>> for ScalarRef<'_> {
             (ScalarRef::String(s1), ScalarRef::String(s2)) => s1.partial_cmp(s2),
             (ScalarRef::Timestamp(t1), ScalarRef::Timestamp(t2)) => t1.partial_cmp(t2),
             (ScalarRef::TimestampTz(t1), ScalarRef::TimestampTz(t2)) => t1.partial_cmp(t2),
+            (ScalarRef::TimestampNtz(t1), ScalarRef::TimestampNtz(t2)) => t1.partial_cmp(t2),
             (ScalarRef::Date(d1), ScalarRef::Date(d2)) => d1.partial_cmp(d2),
             (ScalarRef::Array(a1), ScalarRef::Array(a2)) => a1.partial_cmp(a2),
             (ScalarRef::Map(m1), ScalarRef::Map(m2)) => m1.partial_cmp(m2),
@@ -1093,10 +1156,24 @@ impl<'b> PartialEq<ScalarRef<'b>> for ScalarRef<'_> {
     }
 }
 
+const NULL_HASH_MARKER: [u8; 9] = *b"\xffNULL\x00\x00\x00\x00";
+const EMPTY_ARRAY_HASH_MARKER: [u8; 9] = *b"\xffEARR\x00\x00\x00\x00";
+const EMPTY_MAP_HASH_MARKER: [u8; 9] = *b"\xffEMAP\x00\x00\x00\x00";
+
+/// Hashing must agree with [`PartialEq`] on both `Scalar` and `ScalarRef`:
+/// values that compare equal produce the same hash. Containers hash their
+/// length and every element (including NULLs) so that different NULL
+/// positions stay distinguishable.
 impl Hash for ScalarRef<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
-            ScalarRef::Null | ScalarRef::EmptyArray | ScalarRef::EmptyMap => {}
+            // Payload-less variants write a marker so that a NULL element
+            // inside a container cannot be confused with a neighbouring value.
+            // The marker is nine bytes long, which no fixed-width value and
+            // no string (bytes followed by 0xff) can produce.
+            ScalarRef::Null => state.write(&NULL_HASH_MARKER),
+            ScalarRef::EmptyArray => state.write(&EMPTY_ARRAY_HASH_MARKER),
+            ScalarRef::EmptyMap => state.write(&EMPTY_MAP_HASH_MARKER),
             ScalarRef::Number(t) => with_number_type!(|NUM_TYPE| match t {
                 NumberScalar::NUM_TYPE(v) => {
                     v.hash(state);
@@ -1112,22 +1189,31 @@ impl Hash for ScalarRef<'_> {
             ScalarRef::String(v) => v.hash(state),
             ScalarRef::Timestamp(v) => v.hash(state),
             ScalarRef::TimestampTz(v) => v.hash(state),
+            ScalarRef::TimestampNtz(v) => v.hash(state),
             ScalarRef::Date(v) => v.hash(state),
-            ScalarRef::Interval(v) => v.0.hash(state),
-            ScalarRef::Array(v) => {
-                let str = serialize_column(v);
-                str.hash(state);
+            ScalarRef::Interval(v) => v.hash(state),
+            ScalarRef::Array(v) | ScalarRef::Map(v) => {
+                v.len().hash(state);
+                for value in v.iter() {
+                    value.hash(state);
+                }
             }
-            ScalarRef::Map(v) => {
-                let str = serialize_column(v);
-                str.hash(state);
-            }
-            ScalarRef::Bitmap(v) => v.hash(state),
+            // `Scalar::eq` compares bitmaps by their decoded members, so the
+            // hash must not depend on the encoding. Undecodable payloads only
+            // compare equal bytewise and fall back to hashing the bytes.
+            ScalarRef::Bitmap(v) => hash_bitmap(v, state),
             ScalarRef::Tuple(v) => {
                 v.hash(state);
             }
             ScalarRef::Variant(v) => v.hash(state),
-            ScalarRef::Geometry(v) => v.hash(state),
+            // Mirrors `compare_geometry`: decodable geometries compare by their
+            // EWKT text, undecodable ones bytewise.
+            ScalarRef::Geometry(v) => {
+                match Ewkt::from_wkb(&mut std::io::Cursor::new(*v), WkbDialect::Ewkb) {
+                    Ok(ewkt) => ewkt.0.hash(state),
+                    Err(_) => v.hash(state),
+                }
+            }
             ScalarRef::Geography(v) => v.hash(state),
             ScalarRef::Vector(v) => v.hash(state),
             ScalarRef::Opaque(v) => v.hash(state),
@@ -1160,6 +1246,9 @@ impl PartialOrd for Column {
                 col1.iter().partial_cmp(col2.iter())
             }
             (Column::TimestampTz(col1), Column::TimestampTz(col2)) => {
+                col1.iter().partial_cmp(col2.iter())
+            }
+            (Column::TimestampNtz(col1), Column::TimestampNtz(col2)) => {
                 col1.iter().partial_cmp(col2.iter())
             }
             (Column::Date(col1), Column::Date(col2)) => col1.iter().partial_cmp(col2.iter()),
@@ -1229,6 +1318,7 @@ impl Column {
             Column::String(col) => col.len(),
             Column::Timestamp(col) => col.len(),
             Column::TimestampTz(col) => col.len(),
+            Column::TimestampNtz(col) => col.len(),
             Column::Date(col) => col.len(),
             Column::Interval(col) => col.len(),
             Column::Array(col) => col.len(),
@@ -1238,6 +1328,7 @@ impl Column {
             Column::Tuple(fields) => fields[0].len(),
             Column::Variant(col) => col.len(),
             Column::Opaque(col) => col.len(),
+            Column::Encoded(col) => col.len(),
             Column::Geometry(col) => col.len(),
             Column::Geography(col) => col.len(),
             Column::Vector(col) => col.len(),
@@ -1256,6 +1347,7 @@ impl Column {
             Column::String(col) => Some(ScalarRef::String(col.value(index))),
             Column::Timestamp(col) => Some(ScalarRef::Timestamp(col.get(index).cloned()?)),
             Column::TimestampTz(col) => Some(ScalarRef::TimestampTz(col.get(index).cloned()?)),
+            Column::TimestampNtz(col) => Some(ScalarRef::TimestampNtz(col.get(index).cloned()?)),
             Column::Date(col) => Some(ScalarRef::Date(col.get(index).cloned()?)),
             Column::Interval(col) => Some(ScalarRef::Interval(col.get(index).cloned()?)),
             Column::Array(col) => Some(ScalarRef::Array(col.index(index)?)),
@@ -1273,6 +1365,7 @@ impl Column {
             Column::Geography(col) => Some(ScalarRef::Geography(col.index(index)?)),
             Column::Vector(col) => Some(ScalarRef::Vector(col.index(index)?)),
             Column::Opaque(col) => col.index(index).map(ScalarRef::Opaque),
+            Column::Encoded(col) => col.index(index),
         }
     }
 
@@ -1292,6 +1385,7 @@ impl Column {
                 Column::String(col) => ScalarRef::String(col.index_unchecked(index)),
                 Column::Timestamp(col) => ScalarRef::Timestamp(*col.get_unchecked(index)),
                 Column::TimestampTz(col) => ScalarRef::TimestampTz(*col.get_unchecked(index)),
+                Column::TimestampNtz(col) => ScalarRef::TimestampNtz(*col.get_unchecked(index)),
                 Column::Date(col) => ScalarRef::Date(*col.get_unchecked(index)),
                 Column::Interval(col) => ScalarRef::Interval(*col.get_unchecked(index)),
                 Column::Array(col) => ScalarRef::Array(col.index_unchecked(index)),
@@ -1309,6 +1403,7 @@ impl Column {
                 Column::Geography(col) => ScalarRef::Geography(col.index_unchecked(index)),
                 Column::Vector(col) => ScalarRef::Vector(col.index_unchecked(index)),
                 Column::Opaque(col) => ScalarRef::Opaque(col.index_unchecked(index)),
+                Column::Encoded(col) => col.index_unchecked(index),
             }
         }
     }
@@ -1351,6 +1446,9 @@ impl Column {
             Column::TimestampTz(col) => {
                 Column::TimestampTz(col.clone().sliced(range.start, range.end - range.start))
             }
+            Column::TimestampNtz(col) => {
+                Column::TimestampNtz(col.clone().sliced(range.start, range.end - range.start))
+            }
             Column::Date(col) => {
                 Column::Date(col.clone().sliced(range.start, range.end - range.start))
             }
@@ -1372,6 +1470,7 @@ impl Column {
             Column::Geography(col) => Column::Geography(col.slice(range)),
             Column::Vector(col) => Column::Vector(col.slice(range)),
             Column::Opaque(col) => Column::Opaque(col.slice(range)),
+            Column::Encoded(col) => Column::Encoded(Box::new(col.slice(range))),
         }
     }
 
@@ -1429,6 +1528,13 @@ impl Column {
                     max: *max,
                 })
             }
+            Column::TimestampNtz(col) => {
+                let (min, max) = col.iter().minmax().into_option().unwrap();
+                Domain::TimestampNtz(SimpleDomain {
+                    min: *min,
+                    max: *max,
+                })
+            }
             Column::Date(col) => {
                 let (min, max) = col.iter().minmax().into_option().unwrap();
                 Domain::Date(SimpleDomain {
@@ -1460,15 +1566,15 @@ impl Column {
                 }
             }
             Column::Nullable(col) => {
-                let inner_domain = if col.validity.null_count() > 0 {
+                let inner_domain = if col.validity().null_count() > 0 {
                     // goes into the slower path, we will create a new column without nulls
-                    let inner = col.column.clone().filter(&col.validity);
+                    let inner = col.column().clone().filter(col.validity());
                     inner.domain()
                 } else {
-                    col.column.domain()
+                    col.column().domain()
                 };
                 Domain::Nullable(NullableDomain {
-                    has_null: col.validity.null_count() > 0,
+                    has_null: col.validity().null_count() > 0,
                     value: Some(Box::new(inner_domain)),
                 })
             }
@@ -1483,6 +1589,7 @@ impl Column {
             | Column::Geography(_)
             | Column::Vector(_)
             | Column::Opaque(_) => Domain::Undefined,
+            Column::Encoded(col) => col.domain(),
         }
     }
 
@@ -1502,6 +1609,7 @@ impl Column {
             Column::String(_) => DataType::String,
             Column::Timestamp(_) => DataType::Timestamp,
             Column::TimestampTz(_) => DataType::TimestampTz,
+            Column::TimestampNtz(_) => DataType::TimestampNtz,
             Column::Date(_) => DataType::Date,
             Column::Interval(_) => DataType::Interval,
             Column::Array(array) => {
@@ -1514,7 +1622,7 @@ impl Column {
             }
             Column::Bitmap(_) => DataType::Bitmap,
             Column::Nullable(inner) => {
-                let inner = inner.column.data_type();
+                let inner = inner.column().data_type();
                 inner.wrap_nullable()
             }
             Column::Tuple(fields) => {
@@ -1526,6 +1634,7 @@ impl Column {
             Column::Geography(_) => DataType::Geography,
             Column::Vector(col) => DataType::Vector(col.data_type()),
             Column::Opaque(col) => col.data_type(),
+            Column::Encoded(col) => col.data_type(),
         }
     }
 
@@ -1544,12 +1653,12 @@ impl Column {
             }
             Column::Array(x) => x.check_valid(),
             Column::Nullable(x) => {
-                if x.column.len() != x.validity.len() {
+                if x.column().len() != x.validity().len() {
                     return Err(ErrorCode::Internal(
                         "column and validity length mismatch".to_string(),
                     ));
                 }
-                x.column.check_valid()
+                x.column().check_valid()
             }
             Column::Tuple(x) => {
                 for y in x.iter() {
@@ -1651,6 +1760,11 @@ impl Column {
                     })
                     .collect::<Vec<timestamp_tz>>(),
             ),
+            DataType::TimestampNtz => TimestampNtzType::from_data(
+                (0..len)
+                    .map(|_| rng.gen_range(TIMESTAMP_NTZ_MIN..=TIMESTAMP_NTZ_MAX))
+                    .collect::<Vec<i64>>(),
+            ),
             DataType::Date => DateType::from_data(
                 (0..len)
                     .map(|_| rng.gen_range(DATE_MIN..=DATE_MAX))
@@ -1685,7 +1799,7 @@ impl Column {
                     }
                 }
                 let new_column = builder.build();
-                NullableColumn::new_column(new_column, bitmap)
+                new_column.wrap_nullable(Some(bitmap))
             }
             DataType::Array(inner_ty) => {
                 let mut inner_len = 0;
@@ -1732,7 +1846,7 @@ impl Column {
                 let mut data = Vec::with_capacity(len);
                 for _ in 0..len {
                     let val = jsonb::Value::rand_value();
-                    data.push(val.to_vec());
+                    data.push(val.to_vec().expect("random jsonb values are small"));
                 }
                 VariantType::from_data(data)
             }
@@ -1799,29 +1913,34 @@ impl Column {
                     _ => unreachable!("Unsupported Opaque size: {}", size),
                 })
             }
+            DataType::AggregateState(state) => Self::random(state.physical_type(), len, options),
         }
     }
 
     pub fn remove_nullable(&self) -> Self {
         match self {
-            Column::Nullable(inner) => inner.column.clone(),
+            Column::Nullable(inner) => inner.column().clone(),
             _ => self.clone(),
         }
     }
 
+    /// Wraps a column in a single nullable layer, intersecting any existing validity.
+    /// Null columns remain unchanged; without a bitmap, non-nullable columns are all valid.
     pub fn wrap_nullable(self, validity: Option<Bitmap>) -> Self {
+        if let Some(validity) = &validity {
+            assert_eq!(self.len(), validity.len());
+        }
         match self {
             c @ Column::Null { .. } => c,
-            Column::Nullable(null_column) => {
-                let validity = match validity {
-                    Some(v) => &v & (&null_column.validity),
-                    None => null_column.validity.clone(),
-                };
-                NullableColumn::new_column(null_column.column, validity)
+            Column::Nullable(mut column) => {
+                if let Some(validity) = validity {
+                    column.merge_validity(&validity);
+                }
+                Column::Nullable(column)
             }
-            _ => {
-                let validity = validity.unwrap_or_else(|| Bitmap::new_constant(true, self.len()));
-                NullableColumn::new_column(self, validity)
+            column => {
+                let validity = validity.unwrap_or_else(|| Bitmap::new_constant(true, column.len()));
+                Column::Nullable(Box::new(NullableColumn::new(column, validity)))
             }
         }
     }
@@ -1849,18 +1968,20 @@ impl Column {
             Column::String(col) => col.memory_size(gc),
             Column::Timestamp(col) => col.len() * 8,
             Column::TimestampTz(col) => col.len() * 16,
+            Column::TimestampNtz(col) => col.len() * 8,
             Column::Date(col) => col.len() * 4,
             Column::Interval(col) => col.len() * 16,
             Column::Array(col) => col.memory_size(gc),
             Column::Map(col) => col.memory_size(gc),
             Column::Bitmap(col) => col.memory_size(),
-            Column::Nullable(c) => c.column.memory_size(gc) + c.validity.as_slice().0.len(),
+            Column::Nullable(c) => c.memory_size(gc),
             Column::Tuple(fields) => fields.iter().map(|f| f.memory_size(gc)).sum(),
             Column::Variant(col) => col.memory_size(),
             Column::Geometry(col) => col.memory_size(),
             Column::Geography(col) => GeographyType::column_memory_size(col, gc),
             Column::Vector(col) => col.memory_size(),
             Column::Opaque(col) => col.memory_size(),
+            Column::Encoded(col) => col.memory_size(gc),
         }
     }
 
@@ -1876,7 +1997,9 @@ impl Column {
             Column::Number(NumberColumn::Int8(col)) => col.len(),
             Column::Number(NumberColumn::Int16(col)) => col.len() * 2,
             Column::Number(NumberColumn::Int32(col)) | Column::Date(col) => col.len() * 4,
-            Column::Number(NumberColumn::Int64(col)) | Column::Timestamp(col) => col.len() * 8,
+            Column::Number(NumberColumn::Int64(col))
+            | Column::Timestamp(col)
+            | Column::TimestampNtz(col) => col.len() * 8,
             Column::TimestampTz(col) => col.len() * 16,
             Column::Decimal(DecimalColumn::Decimal64(col, _)) => col.len() * 8,
             Column::Decimal(DecimalColumn::Decimal128(col, _)) => col.len() * 16,
@@ -1893,10 +2016,26 @@ impl Column {
             Column::Array(col) | Column::Map(col) => {
                 col.underlying_column().serialize_size() + col.len() * 8
             }
-            Column::Nullable(c) => c.column.serialize_size() + c.len(),
+            Column::Nullable(c) => c.column().serialize_size() + c.len(),
             Column::Tuple(fields) => fields.iter().map(|f| f.serialize_size()).sum(),
             Column::Vector(col) => col.memory_size(),
             Column::Opaque(col) => col.memory_size(), // Same as memory size for opaque types
+            // Encoded columns are decoded before serialization.
+            Column::Encoded(col) => match col.as_ref() {
+                EncodedColumn::For(c) => c.len() * c.decoded_width(),
+                // Rows can select some values more often than others: the size of variable
+                // size values is summed over the rows.
+                EncodedColumn::Dict(c) => match &c.values {
+                    Column::String(values) => {
+                        c.len() * 8
+                            + c.keys
+                                .iter()
+                                .map(|key| values.index(key as usize).unwrap().len())
+                                .sum::<usize>()
+                    }
+                    values => values.serialize_size() / values.len().max(1) * c.len(),
+                },
+            },
         }
     }
 
@@ -1904,13 +2043,7 @@ impl Column {
     pub fn validity(&self) -> (bool, Option<&Bitmap>) {
         match self {
             Column::Null { .. } => (true, None),
-            Column::Nullable(c) => {
-                if c.validity.null_count() == c.validity.len() {
-                    (true, Some(&c.validity))
-                } else {
-                    (false, Some(&c.validity))
-                }
-            }
+            Column::Nullable(c) => (c.validity().null_count() == c.len(), Some(c.validity())),
             _ => (false, None),
         }
     }
@@ -1919,7 +2052,7 @@ impl Column {
     /// If it does, the bloom index for the column will not be established.
     pub fn check_large_string(&self) -> bool {
         let (inner, len) = if let Column::Nullable(c) = self {
-            (&c.column, c.validity.true_count())
+            (c.column(), c.validity().true_count())
         } else {
             (self, self.len())
         };
@@ -2000,16 +2133,17 @@ impl ColumnBuilder {
             Column::String(col) => ColumnBuilder::String(StringColumnBuilder::from_column(col)),
             Column::Timestamp(col) => ColumnBuilder::Timestamp(buffer_into_mut(col)),
             Column::TimestampTz(col) => ColumnBuilder::TimestampTz(buffer_into_mut(col)),
+            Column::TimestampNtz(col) => ColumnBuilder::TimestampNtz(buffer_into_mut(col)),
             Column::Date(col) => ColumnBuilder::Date(buffer_into_mut(col)),
             Column::Interval(col) => ColumnBuilder::Interval(buffer_into_mut(col)),
-            Column::Array(box col) => {
+            Column::Array(deref!(col)) => {
                 ColumnBuilder::Array(Box::new(ArrayColumnBuilder::from_column(col)))
             }
-            Column::Map(box col) => {
+            Column::Map(deref!(col)) => {
                 ColumnBuilder::Map(Box::new(ArrayColumnBuilder::from_column(col)))
             }
             Column::Bitmap(col) => ColumnBuilder::Bitmap(BinaryColumnBuilder::from_column(col)),
-            Column::Nullable(box col) => {
+            Column::Nullable(deref!(col)) => {
                 ColumnBuilder::Nullable(Box::new(NullableColumnBuilder::from_column(col)))
             }
             Column::Tuple(fields) => ColumnBuilder::Tuple(
@@ -2027,10 +2161,17 @@ impl ColumnBuilder {
             Column::Opaque(col) => {
                 ColumnBuilder::Opaque(crate::types::opaque::OpaqueColumnBuilder::from_column(col))
             }
+            Column::Encoded(col) => ColumnBuilder::from_column(col.decode()),
         }
     }
 
     pub fn repeat(scalar: &ScalarRef, n: usize, data_type: &DataType) -> ColumnBuilder {
+        if let DataType::Nullable(inner) = data_type {
+            assert!(!inner.is_nullable_or_null(), "invalid nullable inner type");
+        }
+        if let DataType::AggregateState(state) = data_type {
+            return Self::repeat(scalar, n, state.physical_type());
+        }
         if !scalar.is_null() {
             if let DataType::Nullable(ty) = data_type {
                 let mut builder = ColumnBuilder::with_capacity(ty, 1);
@@ -2064,6 +2205,7 @@ impl ColumnBuilder {
             ScalarRef::String(s) => ColumnBuilder::String(StringColumnBuilder::repeat(s, n)),
             ScalarRef::Timestamp(d) => ColumnBuilder::Timestamp(vec![*d; n]),
             ScalarRef::TimestampTz(d) => ColumnBuilder::TimestampTz(vec![*d; n]),
+            ScalarRef::TimestampNtz(d) => ColumnBuilder::TimestampNtz(vec![*d; n]),
             ScalarRef::Date(d) => ColumnBuilder::Date(vec![*d; n]),
             ScalarRef::Interval(i) => ColumnBuilder::Interval(vec![*i; n]),
             ScalarRef::Array(col) => {
@@ -2111,6 +2253,7 @@ impl ColumnBuilder {
             ColumnBuilder::String(builder) => builder.len(),
             ColumnBuilder::Timestamp(builder) => builder.len(),
             ColumnBuilder::TimestampTz(builder) => builder.len(),
+            ColumnBuilder::TimestampNtz(builder) => builder.len(),
             ColumnBuilder::Date(builder) => builder.len(),
             ColumnBuilder::Interval(builder) => builder.len(),
             ColumnBuilder::Array(builder) => builder.len(),
@@ -2155,6 +2298,7 @@ impl ColumnBuilder {
             ColumnBuilder::String(col) => col.memory_size(),
             ColumnBuilder::Timestamp(col) => col.len() * 8,
             ColumnBuilder::TimestampTz(col) => col.len() * 16,
+            ColumnBuilder::TimestampNtz(col) => col.len() * 8,
             ColumnBuilder::Date(col) => col.len() * 4,
             ColumnBuilder::Interval(col) => col.len() * 16,
             ColumnBuilder::Array(b) => b.builder.memory_size() + b.offsets.len() * 8,
@@ -2186,6 +2330,7 @@ impl ColumnBuilder {
             ColumnBuilder::String(_) => DataType::String,
             ColumnBuilder::Timestamp(_) => DataType::Timestamp,
             ColumnBuilder::TimestampTz(_) => DataType::TimestampTz,
+            ColumnBuilder::TimestampNtz(_) => DataType::TimestampNtz,
             ColumnBuilder::Date(_) => DataType::Date,
             ColumnBuilder::Interval(_) => DataType::Interval,
             ColumnBuilder::Array(col) => {
@@ -2239,12 +2384,16 @@ impl ColumnBuilder {
             DataType::String => ColumnBuilder::String(StringColumnBuilder::with_capacity(capacity)),
             DataType::Timestamp => ColumnBuilder::Timestamp(Vec::with_capacity(capacity)),
             DataType::TimestampTz => ColumnBuilder::TimestampTz(Vec::with_capacity(capacity)),
+            DataType::TimestampNtz => ColumnBuilder::TimestampNtz(Vec::with_capacity(capacity)),
             DataType::Date => ColumnBuilder::Date(Vec::with_capacity(capacity)),
             DataType::Interval => ColumnBuilder::Interval(Vec::with_capacity(capacity)),
-            DataType::Nullable(ty) => ColumnBuilder::Nullable(Box::new(NullableColumnBuilder {
-                builder: Self::with_capacity_hint(ty, capacity, enable_datasize_hint),
-                validity: MutableBitmap::with_capacity(capacity),
-            })),
+            DataType::Nullable(ty) => {
+                assert!(!ty.is_nullable_or_null(), "invalid nullable inner type");
+                ColumnBuilder::Nullable(Box::new(NullableColumnBuilder {
+                    builder: Self::with_capacity_hint(ty, capacity, enable_datasize_hint),
+                    validity: MutableBitmap::with_capacity(capacity),
+                }))
+            }
             DataType::Array(ty) => {
                 let mut offsets = Vec::with_capacity(capacity + 1);
                 offsets.push(0);
@@ -2307,6 +2456,9 @@ impl ColumnBuilder {
             DataType::StageLocation => {
                 unreachable!("unable to initialize column builder for stage location type")
             }
+            DataType::AggregateState(state) => {
+                Self::with_capacity_hint(state.physical_type(), capacity, enable_datasize_hint)
+            }
         }
     }
 
@@ -2317,10 +2469,13 @@ impl ColumnBuilder {
             DataType::EmptyMap => ColumnBuilder::EmptyMap { len },
 
             // bitmap
-            DataType::Nullable(inner) => ColumnBuilder::Nullable(Box::new(NullableColumnBuilder {
-                builder: Self::repeat_default(inner, len),
-                validity: MutableBitmap::from_len_zeroed(len),
-            })),
+            DataType::Nullable(inner) => {
+                assert!(!inner.is_nullable_or_null(), "invalid nullable inner type");
+                ColumnBuilder::Nullable(Box::new(NullableColumnBuilder {
+                    builder: Self::repeat_default(inner, len),
+                    validity: MutableBitmap::from_len_zeroed(len),
+                }))
+            }
             DataType::Boolean => ColumnBuilder::Boolean(MutableBitmap::from_len_zeroed(len)),
 
             // number based
@@ -2332,6 +2487,7 @@ impl ColumnBuilder {
             }
             DataType::Timestamp => ColumnBuilder::Timestamp(vec![0; len]),
             DataType::TimestampTz => ColumnBuilder::TimestampTz(vec![timestamp_tz::new(0, 0); len]),
+            DataType::TimestampNtz => ColumnBuilder::TimestampNtz(vec![0; len]),
             DataType::Date => ColumnBuilder::Date(vec![0; len]),
             DataType::Interval => {
                 ColumnBuilder::Interval(vec![months_days_micros::new(0, 0, 0); len])
@@ -2385,6 +2541,7 @@ impl ColumnBuilder {
             DataType::StageLocation => {
                 unreachable!("unable to initialize column builder for stage location type")
             }
+            DataType::AggregateState(state) => Self::repeat_default(state.physical_type(), len),
         }
     }
 
@@ -2410,6 +2567,9 @@ impl ColumnBuilder {
             (ColumnBuilder::TimestampTz(builder), ScalarRef::TimestampTz(value)) => {
                 TimestampTzType::push_item(builder, value)
             }
+            (ColumnBuilder::TimestampNtz(builder), ScalarRef::TimestampNtz(value)) => {
+                TimestampNtzType::push_item(builder, value)
+            }
             (ColumnBuilder::Date(builder), ScalarRef::Date(value)) => {
                 DateType::push_item(builder, value)
             }
@@ -2433,7 +2593,7 @@ impl ColumnBuilder {
             }
             (ColumnBuilder::Tuple(fields), ScalarRef::Tuple(value)) => {
                 assert_eq!(fields.len(), value.len());
-                for (field, scalar) in fields.iter_mut().zip(value.into_iter()) {
+                for (field, scalar) in fields.iter_mut().zip(value) {
                     field.push(scalar);
                 }
             }
@@ -2482,6 +2642,9 @@ impl ColumnBuilder {
             (ColumnBuilder::TimestampTz(builder), ScalarRef::TimestampTz(value)) => {
                 TimestampTzType::push_item_repeat(builder, *value, n);
             }
+            (ColumnBuilder::TimestampNtz(builder), ScalarRef::TimestampNtz(value)) => {
+                TimestampNtzType::push_item_repeat(builder, *value, n);
+            }
             (ColumnBuilder::Interval(builder), ScalarRef::Interval(value)) => {
                 IntervalType::push_item_repeat(builder, *value, n);
             }
@@ -2525,6 +2688,14 @@ impl ColumnBuilder {
             (ColumnBuilder::Vector(builder), ScalarRef::Vector(value)) => {
                 builder.push_repeat(value, n);
             }
+            (ColumnBuilder::Opaque(builder), ScalarRef::Opaque(value)) => {
+                with_opaque_type!(|T| match (builder, value) {
+                    (OpaqueColumnBuilder::T(builder), OpaqueScalarRef::T(value)) => {
+                        builder.extend(std::iter::repeat_n(*value, n));
+                    }
+                    _ => unreachable!("Mismatched Opaque types"),
+                })
+            }
             (builder, scalar) => unreachable!("unable to push {scalar:?} to {builder:?}"),
         };
     }
@@ -2541,6 +2712,7 @@ impl ColumnBuilder {
             ColumnBuilder::String(builder) => builder.commit_row(),
             ColumnBuilder::Timestamp(builder) => builder.push(0),
             ColumnBuilder::TimestampTz(builder) => builder.push(timestamp_tz::new(0, 0)),
+            ColumnBuilder::TimestampNtz(builder) => builder.push(0),
             ColumnBuilder::Date(builder) => builder.push(0),
             ColumnBuilder::Interval(builder) => builder.push(months_days_micros::new(0, 0, 0)),
             ColumnBuilder::Array(builder) => builder.push_default(),
@@ -2619,11 +2791,16 @@ impl ColumnBuilder {
             }
             ColumnBuilder::TimestampTz(builder) => {
                 let value = timestamp_tz(i128::de_binary(reader));
+                check_timestamp(value.timestamp()).map_err(ErrorCode::BadArguments)?;
                 builder.push(value);
+            }
+            ColumnBuilder::TimestampNtz(builder) => {
+                let value: i64 = reader.read_scalar()?;
+                builder.push(check_timestamp_ntz(value).map_err(ErrorCode::BadArguments)?);
             }
             ColumnBuilder::Date(builder) => {
                 let value: i32 = reader.read_scalar()?;
-                builder.push(value);
+                builder.push(check_date(i64::from(value)).map_err(ErrorCode::BadArguments)?);
             }
             ColumnBuilder::Interval(builder) => {
                 let value = months_days_micros(i128::de_binary(reader));
@@ -2749,14 +2926,23 @@ impl ColumnBuilder {
             ColumnBuilder::TimestampTz(builder) => {
                 for row in 0..rows {
                     let mut reader = &reader[step * row..];
-                    builder.push(timestamp_tz(i128::de_binary(&mut reader)));
+                    let value = timestamp_tz(i128::de_binary(&mut reader));
+                    check_timestamp(value.timestamp()).map_err(ErrorCode::BadArguments)?;
+                    builder.push(value);
+                }
+            }
+            ColumnBuilder::TimestampNtz(builder) => {
+                for row in 0..rows {
+                    let mut reader = &reader[step * row..];
+                    let value: i64 = reader.read_scalar()?;
+                    builder.push(check_timestamp_ntz(value).map_err(ErrorCode::BadArguments)?);
                 }
             }
             ColumnBuilder::Date(builder) => {
                 for row in 0..rows {
                     let mut reader = &reader[step * row..];
                     let value: i32 = reader.read_scalar()?;
-                    builder.push(value);
+                    builder.push(check_date(i64::from(value)).map_err(ErrorCode::BadArguments)?);
                 }
             }
             ColumnBuilder::Interval(builder) => {
@@ -2863,6 +3049,7 @@ impl ColumnBuilder {
             ColumnBuilder::String(builder) => builder.pop().map(Scalar::String),
             ColumnBuilder::Timestamp(builder) => builder.pop().map(Scalar::Timestamp),
             ColumnBuilder::TimestampTz(builder) => builder.pop().map(Scalar::TimestampTz),
+            ColumnBuilder::TimestampNtz(builder) => builder.pop().map(Scalar::TimestampNtz),
             ColumnBuilder::Date(builder) => builder.pop().map(Scalar::Date),
             ColumnBuilder::Interval(builder) => builder.pop().map(Scalar::Interval),
             ColumnBuilder::Array(builder) => builder.pop().map(Scalar::Array),
@@ -2932,6 +3119,9 @@ impl ColumnBuilder {
             (ColumnBuilder::TimestampTz(builder), Column::TimestampTz(other)) => {
                 builder.extend_from_slice(other);
             }
+            (ColumnBuilder::TimestampNtz(builder), Column::TimestampNtz(other)) => {
+                builder.extend_from_slice(other);
+            }
             (ColumnBuilder::Date(builder), Column::Date(other)) => {
                 builder.extend_from_slice(other);
             }
@@ -2967,6 +3157,7 @@ impl ColumnBuilder {
                     _ => unreachable!("Mismatched Opaque types"),
                 })
             }
+            (this, Column::Encoded(other)) => this.append_column(&other.decode()),
             (this, other) => unreachable!(
                 "unable append column(data type: {:?}) into builder(data type: {:?})",
                 other.data_type(),
@@ -2981,6 +3172,7 @@ impl ColumnBuilder {
                 Date => DateType,
                 Timestamp => TimestampType,
                 TimestampTz => TimestampTzType,
+                TimestampNtz => TimestampNtzType,
                 Interval => IntervalType,
                 Boolean => BooleanType,
                 Binary => BinaryType,
@@ -3036,6 +3228,9 @@ impl ColumnBuilder {
             ColumnBuilder::String(b) => Scalar::String(StringType::build_scalar(b)),
             ColumnBuilder::Timestamp(b) => Scalar::Timestamp(TimestampType::build_scalar(b)),
             ColumnBuilder::TimestampTz(b) => Scalar::TimestampTz(TimestampTzType::build_scalar(b)),
+            ColumnBuilder::TimestampNtz(b) => {
+                Scalar::TimestampNtz(TimestampNtzType::build_scalar(b))
+            }
             ColumnBuilder::Date(b) => Scalar::Date(DateType::build_scalar(b)),
             ColumnBuilder::Interval(b) => Scalar::Interval(IntervalType::build_scalar(b)),
             ColumnBuilder::Bitmap(b) => Scalar::Bitmap(BitmapType::build_scalar(b)),

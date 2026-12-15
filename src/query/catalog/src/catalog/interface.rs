@@ -29,8 +29,6 @@ use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
 use databend_common_meta_app::schema::CreateDictionaryReply;
 use databend_common_meta_app::schema::CreateDictionaryReq;
-use databend_common_meta_app::schema::CreateIndexReply;
-use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -44,7 +42,6 @@ use databend_common_meta_app::schema::DictionaryIdentity;
 use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
-use databend_common_meta_app::schema::DropIndexReq;
 use databend_common_meta_app::schema::DropSequenceReply;
 use databend_common_meta_app::schema::DropSequenceReq;
 use databend_common_meta_app::schema::DropTableByIdReq;
@@ -57,9 +54,6 @@ use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDictionaryReply;
-use databend_common_meta_app::schema::GetIndexReply;
-use databend_common_meta_app::schema::GetIndexReq;
-use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -67,20 +61,22 @@ use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
-use databend_common_meta_app::schema::ListIndexesByIdReq;
-use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
 use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::ListTableTagsReq;
+use databend_common_meta_app::schema::ListedMaterializedView;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::LvtUpdate;
+use databend_common_meta_app::schema::MVDefinition;
+use databend_common_meta_app::schema::MVInfo;
+use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -101,8 +97,6 @@ use databend_common_meta_app::schema::UndropDatabaseReply;
 use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableByIdReq;
 use databend_common_meta_app::schema::UndropTableReq;
-use databend_common_meta_app::schema::UpdateIndexReply;
-use databend_common_meta_app::schema::UpdateIndexReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
@@ -179,23 +173,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
 
     async fn undrop_database(&self, req: UndropDatabaseReq) -> Result<UndropDatabaseReply>;
 
-    async fn create_index(&self, req: CreateIndexReq) -> Result<CreateIndexReply>;
-
-    async fn drop_index(&self, req: DropIndexReq) -> Result<()>;
-
-    async fn get_index(&self, req: GetIndexReq) -> Result<GetIndexReply>;
-
-    async fn list_marked_deleted_indexes(
-        &self,
-        _tenant: &Tenant,
-        _table_id: Option<u64>,
-    ) -> Result<GetMarkedDeletedIndexesReply> {
-        Err(ErrorCode::Unimplemented(format!(
-            "'list_marked_deleted_indexes' not implemented for catalog {}",
-            self.name()
-        )))
-    }
-
     async fn list_marked_deleted_table_indexes(
         &self,
         _tenant: &Tenant,
@@ -203,18 +180,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     ) -> Result<GetMarkedDeletedTableIndexesReply> {
         Err(ErrorCode::Unimplemented(format!(
             "'list_marked_deleted_table_indexes' not implemented for catalog {}",
-            self.name()
-        )))
-    }
-
-    async fn remove_marked_deleted_index_ids(
-        &self,
-        _tenant: &Tenant,
-        _table_id: u64,
-        _index_ids: &[u64],
-    ) -> Result<()> {
-        Err(ErrorCode::Unimplemented(format!(
-            "'remove_marked_deleted_index_ids' not implemented for catalog {}",
             self.name()
         )))
     }
@@ -229,23 +194,6 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
             "'remove_marked_deleted_table_indexes' not implemented for catalog {}",
             self.name()
         )))
-    }
-
-    async fn update_index(&self, req: UpdateIndexReq) -> Result<UpdateIndexReply>;
-
-    async fn list_indexes(&self, _req: ListIndexesReq) -> Result<Vec<(u64, String, IndexMeta)>> {
-        Ok(vec![])
-    }
-
-    async fn list_index_ids_by_table_id(&self, _req: ListIndexesByIdReq) -> Result<Vec<u64>> {
-        Ok(vec![])
-    }
-
-    async fn list_indexes_by_table_id(
-        &self,
-        _req: ListIndexesByIdReq,
-    ) -> Result<Vec<(u64, String, IndexMeta)>> {
-        Ok(vec![])
     }
 
     #[async_backtrace::framed]
@@ -264,6 +212,48 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
 
     /// Get the table meta by table id.
     async fn get_table_meta_by_id(&self, table_id: u64) -> Result<Option<SeqV<TableMeta>>>;
+
+    /// Batch get table metadata by table IDs. Missing tables remain `None` in the result.
+    async fn mget_table_metas_by_ids(
+        &self,
+        _table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<TableMeta>>)>> {
+        Err(ErrorCode::Unimplemented(
+            "'mget_table_metas_by_ids' not implemented",
+        ))
+    }
+
+    /// List lightweight direct-source bindings in a zero-copy clone group.
+    async fn list_clone_group_bindings(&self, _clone_group_id: u64) -> Result<Vec<(u64, u64)>> {
+        Err(ErrorCode::Unimplemented(
+            "'list_clone_group_bindings' not implemented",
+        ))
+    }
+
+    /// Get a materialized-view definition by its table ID.
+    async fn get_mv_definition(
+        &self,
+        tenant: &Tenant,
+        mv_table_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>>;
+
+    /// Get the valid MVs of a source table, for query rewrite.
+    async fn list_valid_mvs_by_source_table_id(
+        &self,
+        _tenant: &Tenant,
+        _source_table_id: u64,
+    ) -> Result<Vec<MVInfo>> {
+        Ok(vec![])
+    }
+
+    /// List materialized views for management and system-table consumers.
+    async fn list_materialized_views(
+        &self,
+        _tenant: &Tenant,
+        _filter: &MaterializedViewListFilter,
+    ) -> Result<Vec<ListedMaterializedView>> {
+        Ok(vec![])
+    }
 
     /// List the tables name by meta ids. This function should not be used to list temporary tables.
     async fn mget_table_names_by_ids(
@@ -301,45 +291,15 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         table_name: &str,
     ) -> Result<Arc<dyn Table>>;
 
-    async fn get_table_with_branch(
+    /// `get_table`, plus the id of the database the table was read from, if the catalog read
+    /// that database on the way. Saves callers such as the privilege checks a `get_database`.
+    async fn get_table_with_db_id(
         &self,
         tenant: &Tenant,
         db_name: &str,
         table_name: &str,
-        branch: Option<&str>,
-    ) -> Result<Arc<dyn Table>> {
-        match branch {
-            Some(branch_name) => {
-                self.get_table_branch(tenant, db_name, table_name, branch_name)
-                    .await
-            }
-            None => self.get_table(tenant, db_name, table_name).await,
-        }
-    }
-
-    async fn get_table_branch(
-        &self,
-        tenant: &Tenant,
-        db_name: &str,
-        table_name: &str,
-        branch_name: &str,
-    ) -> Result<Arc<dyn Table>> {
-        self.get_table_branch_with_expire_ctl(tenant, db_name, table_name, branch_name, false)
-            .await
-    }
-
-    async fn get_table_branch_with_expire_ctl(
-        &self,
-        _tenant: &Tenant,
-        _db_name: &str,
-        _table_name: &str,
-        _branch_name: &str,
-        _include_expired: bool,
-    ) -> Result<Arc<dyn Table>> {
-        Err(ErrorCode::Unimplemented(format!(
-            "'get_table_branch_no_expire' not implemented for catalog {}",
-            self.name()
-        )))
+    ) -> Result<(Arc<dyn Table>, Option<u64>)> {
+        Ok((self.get_table(tenant, db_name, table_name).await?, None))
     }
 
     async fn create_table_tag(&self, _req: CreateTableTagReq) -> Result<()> {
@@ -422,7 +382,7 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     async fn get_drop_table_infos(
         &self,
         _req: ListDroppedTableReq,
-    ) -> Result<(Vec<Arc<dyn Table>>, Vec<DroppedId>)> {
+    ) -> Result<(Vec<TableInfo>, Vec<DroppedId>)> {
         Err(ErrorCode::Unimplemented(
             "'get_drop_table_infos' not implemented",
         ))
@@ -498,6 +458,7 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
 
     async fn retryable_update_multi_table_meta(
         &self,
+        _tenant: &Tenant,
         _req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
         Err(ErrorCode::Unimplemented(
@@ -507,9 +468,10 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
 
     async fn update_multi_table_meta(
         &self,
+        tenant: &Tenant,
         req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateTableMetaReply> {
-        let result = self.retryable_update_multi_table_meta(req).await?;
+        let result = self.retryable_update_multi_table_meta(tenant, req).await?;
         match result {
             Ok(reply) => Ok(reply),
             Err(failed_tables) => {
@@ -532,9 +494,10 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
     // update stream metas, currently used by "copy into location form stream"
     async fn update_stream_metas(
         &self,
+        tenant: &Tenant,
         update_stream_metas: Vec<UpdateStreamMetaReq>,
     ) -> Result<()> {
-        self.update_multi_table_meta(UpdateMultiTableMetaReq {
+        self.update_multi_table_meta(tenant, UpdateMultiTableMetaReq {
             update_stream_metas,
             ..Default::default()
         })
@@ -544,6 +507,7 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
 
     async fn update_single_table_meta(
         &self,
+        tenant: &Tenant,
         req: UpdateTableMetaReq,
         table_info: &TableInfo,
     ) -> Result<UpdateTableMetaReply> {
@@ -560,7 +524,7 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         } else {
             update_table_metas.push((req, table_info.clone()));
         }
-        self.update_multi_table_meta(UpdateMultiTableMetaReq {
+        self.update_multi_table_meta(tenant, UpdateMultiTableMetaReq {
             update_table_metas,
             update_temp_tables,
             ..Default::default()
@@ -732,10 +696,28 @@ pub trait Catalog: DynClone + Send + Sync + Debug {
         unimplemented!()
     }
 
+    /// Batch get per-table LVT values and their sequences.
+    async fn mget_table_lvts(
+        &self,
+        _tenant: &Tenant,
+        _table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<LeastVisibleTime>>)>> {
+        Err(ErrorCode::Unimplemented(
+            "'mget_table_lvts' not implemented",
+        ))
+    }
+
+    /// Atomically advance `(table_id, observed_lvt_seq, candidate_lvt)` entries.
+    /// True confirms the entire batch committed; false means a conflict with no batch writes.
+    /// Errors can have an unknown commit outcome. GC must not sweep on false or error.
+    async fn set_table_lvts(&self, _tenant: &Tenant, _updates: &[LvtUpdate]) -> Result<bool> {
+        unimplemented!()
+    }
+
     async fn get_table_lvt(
         &self,
         _name_ident: &LeastVisibleTimeIdent,
-    ) -> Result<Option<LeastVisibleTime>> {
+    ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         unimplemented!()
     }
 

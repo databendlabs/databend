@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_meta_app::schema::LockKey;
+
 use super::*;
 
 impl TableContextTableFactory for QueryContext {
@@ -66,28 +68,21 @@ impl TableContextTableAccess for QueryContext {
         Ok(self.shared.data_operator.clone())
     }
 
-    async fn get_table_with_branch(
+    async fn get_table(
         &self,
         catalog: &str,
         database: &str,
         table: &str,
-        branch: Option<&str>,
     ) -> Result<Arc<dyn Table>> {
         if database.eq_ignore_ascii_case("system_history")
             && ThreadTracker::capture_log_settings().is_none()
         {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.get_license_key(), Feature::SystemHistory)?;
-
-            if GlobalConfig::instance().log.history.is_invisible(table) {
-                return Err(ErrorCode::InvalidArgument(format!(
-                    "history table `{}` is configured as invisible",
-                    table
-                )));
-            }
         }
+        self.check_history_table_visible(catalog, database, table)?;
 
-        self.get_table_from_shared(catalog, database, table, branch, None)
+        self.get_table_from_shared(catalog, database, table, None)
             .await
     }
 
@@ -97,7 +92,6 @@ impl TableContextTableAccess for QueryContext {
         catalog: &str,
         database: &str,
         table: &str,
-        branch: Option<&str>,
         max_batch_size: Option<u64>,
     ) -> Result<Arc<dyn Table>> {
         let final_batch_size = match max_batch_size {
@@ -112,8 +106,10 @@ impl TableContextTableAccess for QueryContext {
             }
         };
 
+        // The binder resolves query tables here rather than through `get_table`.
+        self.check_history_table_visible(catalog, database, table)?;
         let table = self
-            .get_table_from_shared(catalog, database, table, branch, final_batch_size)
+            .get_table_from_shared(catalog, database, table, final_batch_size)
             .await?;
 
         if table.is_stream() {
@@ -140,8 +136,7 @@ impl TableContextTableAccess for QueryContext {
         tbl_name: &str,
         lock_opt: &LockTableOption,
     ) -> Result<Option<Arc<LockGuard>>> {
-        let enabled_table_lock = self.get_settings().get_enable_table_lock().unwrap_or(false);
-        if !enabled_table_lock {
+        if !self.get_settings().get_enable_table_lock().unwrap_or(false) {
             return Ok(None);
         }
 
@@ -153,16 +148,40 @@ impl TableContextTableAccess for QueryContext {
             return Ok(None);
         }
 
-        let table_lock = LockManager::create_table_lock(tbl.get_table_info().clone())?;
-        let lock_guard = match lock_opt {
-            LockTableOption::LockNoRetry => table_lock.try_lock(self.clone(), false).await?,
-            LockTableOption::LockWithRetry => table_lock.try_lock(self.clone(), true).await?,
-            LockTableOption::NoLock => None,
-        };
+        let lock_guard = self
+            .clone()
+            .acquire_table_lock_by_id(catalog_name, tbl.get_id(), lock_opt)
+            .await?;
         if lock_guard.is_some() {
             self.evict_table_from_cache(catalog_name, db_name, tbl_name)?;
         }
         Ok(lock_guard)
+    }
+
+    async fn acquire_table_lock_by_id(
+        self: Arc<Self>,
+        catalog_name: &str,
+        table_id: u64,
+        lock_opt: &LockTableOption,
+    ) -> Result<Option<Arc<LockGuard>>> {
+        if !self.get_settings().get_enable_table_lock().unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let should_retry = match lock_opt {
+            LockTableOption::LockWithRetry => true,
+            LockTableOption::LockNoRetry => false,
+            LockTableOption::NoLock => return Ok(None),
+        };
+        let tenant = self.get_tenant();
+        CoordinationManager::instance()
+            .try_table_lock(
+                self,
+                LockKey::Table { tenant, table_id },
+                catalog_name,
+                should_retry,
+            )
+            .await
     }
 
     fn get_temp_table_prefix(&self) -> Result<String> {
@@ -195,31 +214,6 @@ impl TableContextCte for QueryContext {
         let m_cte_temp_table = self.m_cte_temp_table.read().clone();
         self.drop_cte_temp_tables(&m_cte_temp_table).await?;
         self.m_cte_temp_table.write().clear();
-        Ok(())
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        catalog_name: &str,
-        database_name: &str,
-        table_name: &str,
-    ) {
-        let entry = (
-            catalog_name.to_string(),
-            database_name.to_string(),
-            table_name.to_string(),
-        );
-        let mut tables = self.shared.recursive_cte_temp_tables.write();
-        if !tables.contains(&entry) {
-            tables.push(entry);
-        }
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        let recursive_cte_temp_tables = self.shared.recursive_cte_temp_tables.read().clone();
-        self.drop_registered_cte_temp_tables(&recursive_cte_temp_tables)
-            .await?;
-        self.shared.recursive_cte_temp_tables.write().clear();
         Ok(())
     }
 }
@@ -451,23 +445,6 @@ impl TableContextTableManagement for QueryContext {
         self.get_table_meta_timestamps_impl(table, previous_snapshot, true)
     }
 
-    #[async_backtrace::framed]
-    async fn load_datalake_schema(
-        &self,
-        kind: &str,
-        sp: &StorageParams,
-    ) -> Result<(TableSchema, String)> {
-        match kind {
-            "delta" => {
-                let table = DeltaTable::load(sp).await?;
-                DeltaTable::get_meta(&table).await
-            }
-            _ => Err(ErrorCode::Internal(
-                "Unsupported datalake type for schema loading",
-            )),
-        }
-    }
-
     #[cfg(feature = "storage-stage")]
     async fn create_stage_table(
         &self,
@@ -530,6 +507,7 @@ impl TableContextTableManagement for QueryContext {
                         default_exprs: None,
                         copy_into_table_options: copy_options.clone(),
                         is_variant: true,
+                        file_sort_keys: None,
                         parquet_metas: None,
                     };
                     StageTable::try_create(info)

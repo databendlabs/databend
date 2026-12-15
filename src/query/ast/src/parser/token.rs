@@ -217,7 +217,7 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    #[regex(r#"`[^`]*`"#)]
+    #[regex(r#"`([^`]|``)*`"#)]
     #[regex(r#""([^"\\]|\\.|"")*""#)]
     #[regex(r#"'([^'\\]|\\.|'')*'"#)]
     LiteralString,
@@ -392,6 +392,8 @@ pub enum TokenKind {
     //    so, uncomment the keyword in the reserved list.
     #[token("ACCOUNT", ignore(ascii_case))]
     ACCOUNT,
+    #[token("ACCOUNTS", ignore(ascii_case))]
+    ACCOUNTS,
     #[token("ALL", ignore(ascii_case))]
     ALL,
     #[token("ALLOWED_IP_LIST", ignore(ascii_case))]
@@ -404,8 +406,6 @@ pub enum TokenKind {
     ADD,
     #[token("AFTER", ignore(ascii_case))]
     AFTER,
-    #[token("AGGREGATING", ignore(ascii_case))]
-    AGGREGATING,
     #[token("ANY", ignore(ascii_case))]
     ANY,
     #[token("APPEND_ONLY", ignore(ascii_case))]
@@ -482,8 +482,6 @@ pub enum TokenKind {
     BOOLEAN,
     #[token("BOTH", ignore(ascii_case))]
     BOTH,
-    #[token("BRANCH", ignore(ascii_case))]
-    BRANCH,
     #[token("BY", ignore(ascii_case))]
     BY,
     #[token("BROTLI", ignore(ascii_case))]
@@ -510,6 +508,8 @@ pub enum TokenKind {
     CHANGES,
     #[token("CLUSTER", ignore(ascii_case))]
     CLUSTER,
+    #[token("CLONE", ignore(ascii_case))]
+    CLONE,
     #[token("COMMENT", ignore(ascii_case))]
     COMMENT,
     #[token("COMMENTS", ignore(ascii_case))]
@@ -650,8 +650,6 @@ pub enum TokenKind {
     DOW,
     #[token("WEEK", ignore(ascii_case))]
     WEEK,
-    #[token("DELTA", ignore(ascii_case))]
-    DELTA,
     #[token("DOY", ignore(ascii_case))]
     DOY,
     #[token("DOWNLOAD", ignore(ascii_case))]
@@ -968,6 +966,8 @@ pub enum TokenKind {
     MONTH,
     #[token("MODIFY", ignore(ascii_case))]
     MODIFY,
+    #[token("MATERIALIZE", ignore(ascii_case))]
+    MATERIALIZE,
     #[token("MATERIALIZED", ignore(ascii_case))]
     MATERIALIZED,
     #[token("MUST_CHANGE_PASSWORD", ignore(ascii_case))]
@@ -1124,6 +1124,8 @@ pub enum TokenKind {
     RECORD_DELIMITER,
     #[token("REFERENCE_USAGE", ignore(ascii_case))]
     REFERENCE_USAGE,
+    #[token("LINEAGE", ignore(ascii_case))]
+    LINEAGE,
     #[token("REFRESH", ignore(ascii_case))]
     REFRESH,
     #[token("REGEXP", ignore(ascii_case))]
@@ -1264,6 +1266,8 @@ pub enum TokenKind {
     SNAPPY,
     #[token("SNAPSHOT", ignore(ascii_case))]
     SNAPSHOT,
+    #[token("SORTED_BY_CLUSTER_KEY", ignore(ascii_case))]
+    SORTED_BY_CLUSTER_KEY,
     #[token("SPLIT_SIZE", ignore(ascii_case))]
     SPLIT_SIZE,
     #[token("STAGE", ignore(ascii_case))]
@@ -1358,6 +1362,8 @@ pub enum TokenKind {
     TIME,
     #[token("TIMESTAMP", ignore(ascii_case))]
     TIMESTAMP,
+    #[token("TIMESTAMP_NTZ", ignore(ascii_case))]
+    TIMESTAMP_NTZ,
     #[token("TIMESTAMP_TZ", ignore(ascii_case))]
     TIMESTAMP_TZ,
     #[token("TIMEZONE_HOUR", ignore(ascii_case))]
@@ -1388,6 +1394,8 @@ pub enum TokenKind {
     TRY_CAST,
     #[token("TSV", ignore(ascii_case))]
     TSV,
+    #[token("TTL", ignore(ascii_case))]
+    TTL,
     #[token("TUESDAY", ignore(ascii_case))]
     TUESDAY,
     #[token("TUPLE", ignore(ascii_case))]
@@ -1480,8 +1488,6 @@ pub enum TokenKind {
     COALESCE,
     #[token("RANDOM", ignore(ascii_case))]
     RANDOM,
-    #[token("PROXY", ignore(ascii_case))]
-    PROXY,
     #[token("IFNULL", ignore(ascii_case))]
     IFNULL,
     #[token("NULLS", ignore(ascii_case))]
@@ -1550,12 +1556,26 @@ pub enum TokenKind {
     PIPE,
     #[token("NOTIFICATION", ignore(ascii_case))]
     NOTIFICATION,
+    #[token("RULE", ignore(ascii_case))]
+    RULE,
+    #[token("EXTERNAL", ignore(ascii_case))]
+    EXTERNAL,
+    #[token("MODE", ignore(ascii_case))]
+    MODE,
+    #[token("VALUE_LIST", ignore(ascii_case))]
+    VALUE_LIST,
+    #[token("ALLOWED_NETWORK_RULES", ignore(ascii_case))]
+    ALLOWED_NETWORK_RULES,
+    #[token("EXTERNAL_ACCESS_INTEGRATIONS", ignore(ascii_case))]
+    EXTERNAL_ACCESS_INTEGRATIONS,
     #[token("INTEGRATION", ignore(ascii_case))]
     INTEGRATION,
     #[token("ENABLED", ignore(ascii_case))]
     ENABLED,
     #[token("WEBHOOK", ignore(ascii_case))]
     WEBHOOK,
+    #[token("WEBHOOK_BODY_TEMPLATE", ignore(ascii_case))]
+    WEBHOOK_BODY_TEMPLATE,
     #[token("WEDNESDAY", ignore(ascii_case))]
     WEDNESDAY,
     #[token("ERROR_INTEGRATION", ignore(ascii_case))]
@@ -2022,6 +2042,67 @@ impl TokenKind {
             _ => self.is_reserved_ident(after_as),
         }
     }
+
+    /// Whether the keyword is not reserved as an identifier, but is not read as a column
+    /// reference at the start of an expression or of a select list: it is read as an
+    /// operator, as a function without parentheses or as `TOP`.
+    pub(crate) fn is_reserved_in_expr(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::CURRENT_DATE
+                | TokenKind::CURRENT_TIME
+                | TokenKind::DIV
+                | TokenKind::ILIKE
+                | TokenKind::REGEXP
+                | TokenKind::RLIKE
+                | TokenKind::XOR
+                | TokenKind::TOP
+        )
+    }
+}
+
+/// The kind of the token that `name`, written unquoted, is lexed as, if it is lexed as
+/// one token.
+pub(crate) fn single_token_kind(name: &str) -> Option<TokenKind> {
+    let mut lexer = TokenKind::lexer(name);
+    let kind = lexer.next()?;
+    (lexer.span() == (0..name.len())).then_some(kind)
+}
+
+/// The kind of the identifier or keyword token that `name`, written unquoted, is lexed
+/// as, if it is lexed as one such token.
+///
+/// A name of identifier characters can still be more than one token: a keyword is
+/// matched by its ASCII letters only, so a keyword followed by a character that only
+/// continues an identifier past ASCII, such as `select列`, is that keyword and then an
+/// identifier.
+///
+/// `TokenKind::is_keyword` is true for every kind it does not list, such as
+/// `LiteralAtString` (`@stage`) or `ColumnPosition` (`$1`), so a keyword is also checked
+/// by its text: every keyword is spelled with ASCII letters, digits and `_`.
+pub(crate) fn word_token_kind(name: &str) -> Option<TokenKind> {
+    single_token_kind(name).filter(|kind| {
+        *kind == TokenKind::Ident
+            || (kind.is_keyword()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier or keyword token, see
+/// [`word_token_kind`].
+pub fn is_ident_or_keyword_token(name: &str) -> bool {
+    word_token_kind(name).is_some()
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier token, not a keyword.
+///
+/// Wherever an identifier is accepted, an identifier token is read as that identifier.
+/// A keyword is not: even where it is not reserved, it can be read as something else
+/// depending on the tokens after it, such as `interval + 1` read as an interval, or
+/// `current_date` read as a function call.
+pub fn is_ident_token(name: &str) -> bool {
+    single_token_kind(name) == Some(TokenKind::Ident)
 }
 
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
@@ -2034,6 +2115,37 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_is_ident_or_keyword_token() {
+        use super::is_ident_or_keyword_token;
+
+        for name in [
+            "pan",
+            "select",
+            "Current_Date",
+            "列",
+            "列select",
+            "select$1",
+            "a列",
+        ] {
+            assert!(is_ident_or_keyword_token(name), "{name}");
+        }
+        for name in [
+            "select列",
+            "current_date列",
+            "FROMé",
+            "",
+            "a b",
+            "`a`",
+            "@s",
+            "$1",
+            "$abc",
+            "~",
+        ] {
+            assert!(!is_ident_or_keyword_token(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_all_reserved_keywords_only_returns_reserved_keywords() {

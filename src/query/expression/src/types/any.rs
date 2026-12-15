@@ -58,6 +58,10 @@ impl AccessType for AnyType {
         Ok(domain.clone())
     }
 
+    fn column_is_nullable_or_null(col: &Self::Column) -> bool {
+        col.is_nullable() || col.is_null()
+    }
+
     fn column_len(col: &Self::Column) -> usize {
         col.len()
     }
@@ -68,7 +72,7 @@ impl AccessType for AnyType {
 
     #[inline(always)]
     unsafe fn index_column_unchecked(col: &Self::Column, index: usize) -> Self::ScalarRef<'_> {
-        col.index(index).unwrap()
+        unsafe { col.index_unchecked(index) }
     }
 
     fn slice_column(col: &Self::Column, range: Range<usize>) -> Self::Column {

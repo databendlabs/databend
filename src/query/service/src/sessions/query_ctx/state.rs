@@ -14,19 +14,13 @@
 
 use super::*;
 
-impl TableContextMergeInto for QueryContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        let mut merge_into_join = self.shared.merge_into_join.write();
-        *merge_into_join = join;
+impl TableContextCachePolicy for QueryContext {
+    fn cache_policy(&self) -> CachePolicy {
+        *self.shared.cache_policy.read()
     }
 
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let merge_into_join = self.shared.merge_into_join.read();
-        MergeIntoJoin {
-            merge_into_join_type: merge_into_join.merge_into_join_type.clone(),
-            is_distributed: merge_into_join.is_distributed,
-            target_tbl_idx: merge_into_join.target_tbl_idx,
-        }
+    fn set_cache_policy(&self, policy: CachePolicy) {
+        *self.shared.cache_policy.write() = policy;
     }
 }
 
@@ -77,6 +71,14 @@ impl TableContextQueryIdentity for QueryContext {
 
     fn attach_query_str(&self, kind: QueryKind, query: String) {
         self.shared.attach_query_str(kind, query);
+    }
+
+    fn attach_query_kind(&self, kind: QueryKind) {
+        self.shared.attach_query_kind(kind);
+    }
+
+    fn add_query_secrets(&self, secrets: SqlSecrets) {
+        self.shared.query_secrets.write().extend(secrets);
     }
 
     fn attach_query_hash(&self, text_hash: String, parameterized_hash: String) {
@@ -144,16 +146,6 @@ impl TableContextPartitionStats for QueryContext {
         Ok(())
     }
 
-    fn get_can_scan_from_agg_index(&self) -> bool {
-        self.shared.can_scan_from_agg_index.load(Ordering::Acquire)
-    }
-
-    fn set_can_scan_from_agg_index(&self, enable: bool) {
-        self.shared
-            .can_scan_from_agg_index
-            .store(enable, Ordering::Release);
-    }
-
     fn get_enable_sort_spill(&self) -> bool {
         self.shared.enable_sort_spill.load(Ordering::Acquire)
     }
@@ -217,10 +209,14 @@ impl TableContextRuntimeFilter for QueryContext {
         self.shared.runtime_filter_state.clear();
     }
 
-    fn assert_no_runtime_filter_state(&self) -> Result<()> {
-        self.shared
-            .runtime_filter_state
-            .assert_empty(&self.get_id())
+    fn register_runtime_scan_filter(&self, scan_id: usize, filter: Arc<dyn RuntimeScanFilter>) {
+        let state = &self.shared.runtime_filter_state;
+        state.register_runtime_scan_filter(scan_id, filter);
+    }
+
+    fn get_runtime_scan_filters(&self, scan_id: usize) -> RuntimeScanFilters {
+        let state = &self.shared.runtime_filter_state;
+        state.get_runtime_scan_filters(scan_id)
     }
 
     fn set_runtime_filter(&self, filters: HashMap<usize, RuntimeFilterInfo>) {
@@ -243,7 +239,10 @@ impl TableContextRuntimeFilter for QueryContext {
         self.shared.runtime_filter_state.get_runtime_filters(id)
     }
 
-    fn get_bloom_runtime_filter_with_id(&self, id: IndexType) -> Vec<(String, RuntimeBloomFilter)> {
+    fn get_bloom_runtime_filter_with_id(
+        &self,
+        id: IndexType,
+    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
         self.shared
             .runtime_filter_state
             .get_bloom_runtime_filter_with_id(id)
@@ -326,6 +325,15 @@ impl TableContextSpillProgress for QueryContext {
 }
 
 impl TableContextStream for QueryContext {
+    fn get_cached_stream(&self, table_id: u64) -> Option<Arc<dyn Table>> {
+        self.shared
+            .tables_refs
+            .lock()
+            .values()
+            .find(|table| table.is_stream() && table.get_table_info().ident.table_id == table_id)
+            .cloned()
+    }
+
     fn add_streams_ref(&self, catalog: &str, database: &str, stream: &str, consume: bool) {
         let mut streams = self.shared.streams_refs.write();
         let stream_key = (

@@ -19,16 +19,18 @@ use databend_common_ast::Span;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnBuilder;
-use databend_common_expression::ConstantFolder;
-use databend_common_expression::Expr as EExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::conversion::classify_conversion;
 use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::DerivedColumnScope;
+use super::row_value::row_value_equality;
+use super::row_value::row_value_fields;
+use super::scalar_aggregate::ScalarSubqueryRewrite;
 use crate::ColumnSet;
 use crate::binder::ColumnBindingBuilder;
 use crate::binder::JoinPredicate;
@@ -200,11 +202,11 @@ impl SubqueryDecorrelatorOptimizer {
             },
             marker_index: None,
             from_correlated_subquery: true,
-            need_hold_hash_table: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,
             spatial_join: None,
+            runtime_filters: vec![],
         };
 
         // Rewrite plan to semi-join.
@@ -255,6 +257,15 @@ impl SubqueryDecorrelatorOptimizer {
     ) -> Result<(SExpr, UnnestResult, DerivedColumnScope)> {
         match subquery.typ {
             SubqueryType::Scalar => {
+                let generic_plan_is_correct =
+                    match self.try_decorrelate_scalar_aggregate_subquery(outer, subquery)? {
+                        ScalarSubqueryRewrite::Rewritten(rewritten) => {
+                            let (s_expr, derived_columns) = *rewritten;
+                            return Ok((s_expr, UnnestResult::SingleJoin, derived_columns));
+                        }
+                        ScalarSubqueryRewrite::GenericPlan => true,
+                        ScalarSubqueryRewrite::Unsupported => false,
+                    };
                 let correlated_columns = &subquery.outer_columns;
                 let (flatten_plan, derived_columns) = self.flatten_plan(
                     outer,
@@ -263,6 +274,11 @@ impl SubqueryDecorrelatorOptimizer {
                     flatten_info,
                     false,
                 )?;
+                if generic_plan_is_correct {
+                    // The NULL produced for an outer value without aggregate input is already
+                    // the subquery result, e.g. under `HAVING count(*) > 0` or `LIMIT 0`.
+                    flatten_info.from_count_func = false;
+                }
                 // Construct single join
                 let mut left_conditions = Vec::with_capacity(correlated_columns.len());
                 let mut right_conditions = Vec::with_capacity(correlated_columns.len());
@@ -274,10 +290,16 @@ impl SubqueryDecorrelatorOptimizer {
                     &mut left_conditions,
                 )?;
 
+                // These conditions reconnect the flattened subquery result to the outer row.
+                // They are internal correlation keys rather than user-written equality
+                // predicates, so NULL correlation groups must match each other.
+                let is_null_equal =
+                    Self::nullable_condition_indexes(&left_conditions, &right_conditions);
+
                 let join_type = if matches!(subquery.contain_agg, Some(true)) && {
                     let rel_expr = RelExpr::with_s_expr(&subquery.subquery);
                     rel_expr
-                        .derive_cardinality()?
+                        .derive_cardinality(self.ctx.get_stat_context())?
                         .statistics
                         .precise_cardinality
                         .is_some()
@@ -291,17 +313,17 @@ impl SubqueryDecorrelatorOptimizer {
                     equi_conditions: JoinEquiCondition::new_conditions(
                         left_conditions,
                         right_conditions,
-                        vec![],
+                        is_null_equal,
                     ),
                     non_equi_conditions: vec![],
                     join_type,
                     marker_index: None,
                     from_correlated_subquery: true,
-                    need_hold_hash_table: false,
                     is_lateral: false,
                     single_to_inner: None,
                     build_side_cache_info: None,
                     spatial_join: None,
+                    runtime_filters: vec![],
                 };
                 let s_expr = SExpr::create_binary(
                     Arc::new(join_plan.into()),
@@ -338,21 +360,13 @@ impl SubqueryDecorrelatorOptimizer {
                     &mut left_conditions,
                     &mut right_conditions,
                 )?;
-                let mut is_null_equal = Vec::new();
-                for (i, (l, r)) in left_conditions
-                    .iter()
-                    .zip(right_conditions.iter())
-                    .enumerate()
-                {
-                    if l.data_type()?.is_nullable() || r.data_type()?.is_nullable() {
-                        is_null_equal.push(i);
-                    }
-                }
+                let is_null_equal =
+                    Self::nullable_condition_indexes(&left_conditions, &right_conditions);
 
                 let marker_index = if let Some(idx) = subquery.projection_index {
                     idx
                 } else {
-                    self.metadata.write().add_derived_column(
+                    self.ctx.get_metadata().write().add_derived_column(
                         "marker".to_string(),
                         DataType::Nullable(Box::new(DataType::Boolean)),
                     )
@@ -367,11 +381,11 @@ impl SubqueryDecorrelatorOptimizer {
                     join_type: JoinType::RightMark,
                     marker_index: Some(marker_index),
                     from_correlated_subquery: true,
-                    need_hold_hash_table: false,
                     is_lateral: false,
                     single_to_inner: None,
                     build_side_cache_info: None,
                     spatial_join: None,
+                    runtime_filters: vec![],
                 };
                 let s_expr = SExpr::create_binary(
                     Arc::new(join_plan.into()),
@@ -403,16 +417,8 @@ impl SubqueryDecorrelatorOptimizer {
                     &mut right_conditions,
                 )?;
 
-                let mut is_null_equal = Vec::new();
-                for (i, (l, r)) in left_conditions
-                    .iter()
-                    .zip(right_conditions.iter())
-                    .enumerate()
-                {
-                    if l.data_type()?.is_nullable() || r.data_type()?.is_nullable() {
-                        is_null_equal.push(i);
-                    }
-                }
+                let is_null_equal =
+                    Self::nullable_condition_indexes(&left_conditions, &right_conditions);
 
                 let output_column = subquery.output_column.clone();
                 let column_name = format!("subquery_{}", output_column.index);
@@ -430,16 +436,23 @@ impl SubqueryDecorrelatorOptimizer {
                 let op = subquery.compare_op.as_ref().unwrap().clone();
                 // Make <child_expr op right_condition> as non_equi_conditions even if op is equal operator.
                 // Because it's not null-safe.
-                let non_equi_conditions = vec![ScalarExpr::FunctionCall(op.to_func_call(
-                    subquery.span,
-                    child_expr,
-                    right_condition,
-                ))];
+                let non_equi_conditions = if subquery.row_columns.is_empty() {
+                    vec![ScalarExpr::FunctionCall(op.to_func_call(
+                        subquery.span,
+                        child_expr,
+                        right_condition,
+                    )?)]
+                } else {
+                    // Row values are compared field by field so a NULL field
+                    // yields NULL instead of the tuple comparison result.
+                    let (left, right) = row_value_fields(subquery)?;
+                    vec![row_value_equality(subquery, &left, &right)?]
+                };
 
                 let marker_index = if let Some(idx) = subquery.projection_index {
                     idx
                 } else {
-                    self.metadata.write().add_derived_column(
+                    self.ctx.get_metadata().write().add_derived_column(
                         "marker".to_string(),
                         DataType::Nullable(Box::new(DataType::Boolean)),
                     )
@@ -455,11 +468,11 @@ impl SubqueryDecorrelatorOptimizer {
                     join_type: JoinType::RightMark,
                     marker_index: Some(marker_index),
                     from_correlated_subquery: true,
-                    need_hold_hash_table: false,
                     is_lateral: false,
                     single_to_inner: None,
                     build_side_cache_info: None,
                     spatial_join: None,
+                    runtime_filters: vec![],
                 }
                 .into();
                 Ok((
@@ -487,7 +500,7 @@ impl SubqueryDecorrelatorOptimizer {
         let mut correlated_columns = correlated_columns.iter().copied().collect::<Vec<_>>();
         correlated_columns.sort();
         for correlated_column in correlated_columns {
-            let metadata = self.metadata.read();
+            let metadata = self.ctx.metadata_read();
             let column_entry = metadata.column(correlated_column);
             let right_column = ScalarExpr::BoundColumnRef(BoundColumnRef {
                 span,
@@ -521,6 +534,20 @@ impl SubqueryDecorrelatorOptimizer {
         Ok(())
     }
 
+    pub(crate) fn nullable_condition_indexes(
+        left_conditions: &[ScalarExpr],
+        right_conditions: &[ScalarExpr],
+    ) -> Vec<usize> {
+        left_conditions
+            .iter()
+            .zip(right_conditions)
+            .enumerate()
+            .filter_map(|(index, (left, right))| {
+                (left.data_type().is_nullable() || right.data_type().is_nullable()).then_some(index)
+            })
+            .collect()
+    }
+
     // Check if need to join outer and inner table
     // If correlated_columns only occur in equi-conditions, such as `where t1.a = t.a and t1.b = t.b`(t1 is outer table)
     // Then we won't join outer and inner table.
@@ -528,37 +555,56 @@ impl SubqueryDecorrelatorOptimizer {
         &self,
         filter: &Filter,
         correlated_columns: &ColumnSet,
-    ) -> Result<(bool, DerivedColumnScope)> {
+    ) -> Result<(bool, DerivedColumnScope, ColumnSet)> {
         let mut derived_columns = DerivedColumnScope::default();
-        let can_reuse_inner_columns = filter.predicates.iter().all(|predicate| {
-            if predicate
-                .used_columns()
-                .iter()
-                .all(|column| !correlated_columns.contains(column))
-            {
-                return true;
-            }
-            if let ScalarExpr::FunctionCall(func) = predicate
-                && func.func_name == "eq"
-                && let (ScalarExpr::BoundColumnRef(left), ScalarExpr::BoundColumnRef(right)) =
-                    (&func.arguments[0], &func.arguments[1])
-            {
-                if correlated_columns.contains(&left.column.index)
-                    && !correlated_columns.contains(&right.column.index)
+        let mut aliases = ColumnSet::new();
+        // Visit every predicate, even after reuse is ruled out, to retain all
+        // candidate aliases for the caller's materialization safety check.
+        let can_reuse_inner_columns = filter
+            .predicates
+            .iter()
+            .map(|predicate| {
+                if predicate
+                    .used_columns()
+                    .iter()
+                    .all(|column| !correlated_columns.contains(column))
                 {
-                    derived_columns.record(left.column.index, right.column.index);
+                    return true;
                 }
-                if !correlated_columns.contains(&left.column.index)
-                    && correlated_columns.contains(&right.column.index)
+                if let ScalarExpr::FunctionCall(func) = predicate
+                    && func.func_name == "eq"
+                    && let (ScalarExpr::BoundColumnRef(left), ScalarExpr::BoundColumnRef(right)) =
+                        (&func.arguments[0], &func.arguments[1])
                 {
-                    derived_columns.record(right.column.index, left.column.index);
+                    let (outer, inner) = match (
+                        correlated_columns.contains(&left.column.index),
+                        correlated_columns.contains(&right.column.index),
+                    ) {
+                        (true, false) => (left, right),
+                        (false, true) => (right, left),
+                        _ => return true,
+                    };
+                    // The inner column stands for the outer one in the subquery,
+                    // cast to the outer type where they differ; that cast must not
+                    // fail on inner rows that match no outer row.
+                    let (outer_type, inner_type) =
+                        (&*outer.column.data_type, &*inner.column.data_type);
+                    // Alias safety is independent of whether its type permits reuse.
+                    // Keep every candidate, including multiple aliases of one outer
+                    // column, for the caller's materialization safety check.
+                    aliases.insert(inner.column.index);
+                    let reusable = inner_type.remove_nullable() == outer_type.remove_nullable()
+                        || classify_conversion(inner_type, outer_type).is_lossless_injective();
+                    if reusable {
+                        derived_columns.record(outer.column.index, inner.column.index);
+                    }
+                    reusable
+                } else {
+                    false
                 }
-                true
-            } else {
-                false
-            }
-        });
-        Ok((!can_reuse_inner_columns, derived_columns))
+            })
+            .fold(true, |can_reuse, reusable| can_reuse & reusable);
+        Ok((!can_reuse_inner_columns, derived_columns, aliases))
     }
 
     // Try folding the subquery into a constant value expression,
@@ -624,19 +670,14 @@ impl SubqueryDecorrelatorOptimizer {
                 let scalar_expr = &eval.items[0].scalar;
                 let mut constant_scalar = None;
                 if scalar_expr.used_columns().is_empty() && !scalar_expr.has_subquery() {
-                    let func_ctx = self.ctx.get_function_context()?;
-                    let (folded, _) = ConstantFolder::fold(
-                        &scalar_expr.as_expr()?,
-                        &func_ctx,
-                        &BUILTIN_FUNCTIONS,
-                    );
-                    if let EExpr::Constant(constant) = folded {
+                    let func_ctx = self.ctx.get_table_ctx().get_function_context()?;
+                    if let Some((value, data_type)) = scalar_expr.constant_value(&func_ctx) {
                         constant_scalar = Some(ScalarExpr::TypedConstantExpr(
                             ConstantExpr {
                                 span: scalar_expr.span(),
-                                value: constant.scalar,
+                                value,
                             },
-                            constant.data_type.wrap_nullable(),
+                            data_type.wrap_nullable(),
                         ));
                     }
                 }
@@ -647,7 +688,7 @@ impl SubqueryDecorrelatorOptimizer {
                     let Ok(const_scalar) = ConstantExpr::try_from(scalar_expr.clone()) else {
                         return Ok(None);
                     };
-                    let scalar_data_type = scalar_expr.data_type()?.wrap_nullable();
+                    let scalar_data_type = scalar_expr.data_type().wrap_nullable();
                     ScalarExpr::TypedConstantExpr(const_scalar, scalar_data_type)
                 };
                 match (&subquery.child_expr, subquery.compare_op.clone()) {
@@ -656,7 +697,7 @@ impl SubqueryDecorrelatorOptimizer {
                             subquery.span,
                             *child_expr.clone(),
                             scalar,
-                        ))));
+                        )?)));
                     }
                     (None, None) => match subquery.typ {
                         SubqueryType::Scalar => {
@@ -736,7 +777,10 @@ impl SubqueryDecorrelatorOptimizer {
                 if srf.arguments.len() != 1 {
                     return Ok(None);
                 }
-                let Ok(const_scalar) = ConstantExpr::try_from(srf.arguments[0].clone()) else {
+                // Only the array value matters: its elements become constants.
+                let (ScalarExpr::ConstantExpr(const_scalar)
+                | ScalarExpr::TypedConstantExpr(const_scalar, _)) = &srf.arguments[0]
+                else {
                     return Ok(None);
                 };
                 let Some(child_expr) = &subquery.child_expr else {
@@ -767,11 +811,23 @@ impl SubqueryDecorrelatorOptimizer {
                             })));
                         }
                         // If the number of values more than `inlist_to_join_threshold`, need convert to join.
-                        if values.len() >= self.ctx.get_settings().get_inlist_to_join_threshold()? {
+                        if values.len()
+                            >= self
+                                .ctx
+                                .get_table_ctx()
+                                .get_settings()
+                                .get_inlist_to_join_threshold()?
+                        {
                             return Ok(None);
                         }
                         // If the number of values more than `max_inlist_to_or`, use contains function instead of or.
-                        if values.len() > self.ctx.get_settings().get_max_inlist_to_or()? as usize {
+                        if values.len()
+                            > self
+                                .ctx
+                                .get_table_ctx()
+                                .get_settings()
+                                .get_max_inlist_to_or()? as usize
+                        {
                             let value_type = values.first().unwrap().as_ref().infer_data_type();
                             let mut builder =
                                 ColumnBuilder::with_capacity(&value_type, values.len());
@@ -783,83 +839,96 @@ impl SubqueryDecorrelatorOptimizer {
                                 value: Scalar::Array(builder.build()),
                             });
 
-                            let expr_type = child_expr.data_type()?;
+                            let expr_type = child_expr.data_type().into_owned();
                             let common_type = common_super_type(
                                 value_type.clone(),
                                 expr_type.clone(),
-                                &BUILTIN_FUNCTIONS.default_cast_rules,
+                                BUILTIN_FUNCTIONS.default_cast_rules(),
                             )
                             .ok_or_else(|| {
                                 ErrorCode::IllegalDataType(format!(
                                     "Cannot find common type for inlist subquery value {:?} and expr {:?}",
-                                    &array_value, &child_expr
+                                    array_value, child_expr
                                 ))
                             })?;
 
-                            let mut arguments = Vec::with_capacity(2);
-                            if value_type != common_type {
-                                arguments.push(ScalarExpr::CastExpr(CastExpr {
+                            let array_argument = if value_type != common_type {
+                                ScalarExpr::CastExpr(CastExpr {
                                     span: subquery.span,
                                     is_try: false,
                                     argument: Box::new(array_value),
                                     target_type: Box::new(DataType::Array(Box::new(
                                         common_type.clone(),
                                     ))),
-                                }));
+                                })
                             } else {
-                                arguments.push(array_value);
-                            }
-                            if expr_type != common_type {
-                                arguments.push(ScalarExpr::CastExpr(CastExpr {
+                                array_value
+                            };
+                            let value_argument = if expr_type != common_type {
+                                ScalarExpr::CastExpr(CastExpr {
                                     span: subquery.span,
                                     is_try: false,
                                     argument: Box::new(*child_expr.clone()),
-                                    target_type: Box::new(common_type.clone()),
-                                }));
+                                    target_type: Box::new(common_type),
+                                })
                             } else {
-                                arguments.push(*child_expr.clone());
-                            }
-                            let func = ScalarExpr::FunctionCall(FunctionCall {
-                                span: subquery.span,
-                                func_name: "contains".to_string(),
-                                params: vec![],
-                                arguments,
-                            });
-                            return Ok(Some(func));
+                                *child_expr.clone()
+                            };
+                            let nullable_value = value_argument
+                                .data_type()
+                                .is_nullable_or_null()
+                                .then(|| value_argument.clone());
+                            let contains = ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "contains",
+                                vec![],
+                                vec![array_argument, value_argument],
+                            )?);
+                            let Some(value_argument) = nullable_value else {
+                                return Ok(Some(contains));
+                            };
+                            let is_not_null = ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "is_not_null".to_string(),
+                                vec![],
+                                vec![value_argument],
+                            )?);
+                            return Ok(Some(ScalarExpr::FunctionCall(FunctionCall::new(
+                                subquery.span,
+                                "if".to_string(),
+                                vec![],
+                                vec![
+                                    is_not_null,
+                                    contains,
+                                    ScalarExpr::ConstantExpr(ConstantExpr {
+                                        span: subquery.span,
+                                        value: Scalar::Null,
+                                    }),
+                                ],
+                            )?)));
                         }
 
-                        let mut funcs = Vec::with_capacity(values.len());
-                        for value in values.into_iter() {
-                            let scalar_value = ScalarExpr::ConstantExpr(ConstantExpr {
-                                span: subquery.span,
-                                value,
-                            });
-                            let func = ScalarExpr::FunctionCall(FunctionCall {
-                                span: subquery.span,
-                                func_name: "eq".to_string(),
-                                params: vec![],
-                                arguments: vec![*child_expr.clone(), scalar_value],
-                            });
-                            funcs.push(func);
-                        }
-                        let or_func = funcs
-                            .into_iter()
-                            .fold(None, |mut acc, func| {
-                                match acc.as_mut() {
-                                    None => acc = Some(func),
-                                    Some(acc) => {
-                                        *acc = ScalarExpr::FunctionCall(FunctionCall {
-                                            span: subquery.span,
-                                            func_name: "or".to_string(),
-                                            params: vec![],
-                                            arguments: vec![acc.clone(), func],
-                                        });
-                                    }
+                        let mut or_func = None;
+                        for value in values {
+                            let eq: ScalarExpr =
+                                FunctionCall::new(subquery.span, "eq", vec![], vec![
+                                    *child_expr.clone(),
+                                    ScalarExpr::ConstantExpr(ConstantExpr {
+                                        span: subquery.span,
+                                        value,
+                                    }),
+                                ])?
+                                .into();
+                            or_func = Some(match or_func {
+                                None => eq,
+                                Some(acc) => {
+                                    FunctionCall::new(subquery.span, "or", vec![], vec![acc, eq])?
+                                        .into()
                                 }
-                                acc
-                            })
-                            .unwrap();
-                        return Ok(Some(or_func));
+                            });
+                        }
+                        // `values` is not empty, so `or_func` is set.
+                        return Ok(or_func);
                     }
                     _ => {}
                 }

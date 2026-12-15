@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::f64::consts::E;
 use std::f64::consts::PI;
+use std::fmt;
 use std::marker::PhantomData;
 
 use databend_common_base::base::OrderedFloat;
@@ -25,6 +26,7 @@ use databend_common_expression::function_stat::ReturnStat;
 use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::OwnedDistribution;
 use databend_common_expression::stat_distribution::StatCount;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
@@ -37,7 +39,6 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::boolean::BooleanDomain;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::SimpleDomain;
-use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::with_number_mapped_type;
 use databend_functions_scalar_decimal::register_decimal_math;
 use num_traits::AsPrimitive;
@@ -443,32 +444,27 @@ pub fn register(registry: &mut FunctionRegistry) {
         });
     }
 
-    const MAX_FACTORIAL_NUMBER: i64 = 20;
     for ty in ALL_INTEGER_TYPES {
         with_number_mapped_type!(|NUM_TYPE| match ty {
             NumberDataType::NUM_TYPE => {
                 registry.register_passthrough_nullable_1_arg::<NumberType<NUM_TYPE>, NumberType<i64>, _>(
                     "factorial",
                     |_, _| FunctionDomain::MayThrow,
-                    vectorize_with_builder_1_arg::<NumberType<NUM_TYPE>, NumberType<i64>>(
-                        |val, output, ctx| {
+                    try_vectorize_with_builder_1_arg::<NumberType<NUM_TYPE>, NumberType<i64>, _>(
+                        |val, output, _| {
                             let max = AsPrimitive::<NUM_TYPE>::as_(MAX_FACTORIAL_NUMBER);
                             if val > max {
-                                ctx.set_error(output.len(), format!("factorial number is out of range, max is: {}", MAX_FACTORIAL_NUMBER));
                                 output.push(0);
-                                return;
+                                return Err(FactorialError::AboveMax);
                             }
 
                             let n = AsPrimitive::<i64>::as_(val);
                             if n < 0 {
-                                ctx.set_error(
-                                    output.len(),
-                                    "factorial number is out of range, min is: 0".to_string(),
-                                );
                                 output.push(0);
-                            } else {
-                                output.push(factorial(n));
+                                return Err(FactorialError::BelowMin);
                             }
+                            output.push(factorial(n));
+                            Ok(())
                         },
                     ),
                 );
@@ -575,6 +571,26 @@ type LnFunction = GenericLogFunction<EBase>;
 type LogFunction = GenericLogFunction<EBase>;
 type Log10Function = GenericLogFunction<TenBase>;
 type Log2Function = GenericLogFunction<TwoBase>;
+
+const MAX_FACTORIAL_NUMBER: i64 = 20;
+
+/// An argument of `factorial` out of range. The message is only formatted when reported.
+enum FactorialError {
+    AboveMax,
+    BelowMin,
+}
+
+impl fmt::Display for FactorialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FactorialError::AboveMax => write!(
+                f,
+                "factorial number is out of range, max is: {MAX_FACTORIAL_NUMBER}"
+            ),
+            FactorialError::BelowMin => f.write_str("factorial number is out of range, min is: 0"),
+        }
+    }
+}
 
 fn factorial(n: i64) -> i64 {
     if n == 0 { 1 } else { n * factorial(n - 1) }

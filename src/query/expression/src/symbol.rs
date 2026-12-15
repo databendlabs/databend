@@ -13,14 +13,12 @@
 // limitations under the License.
 
 use std::fmt::Debug;
-use std::fmt::Write;
 use std::hash::Hash;
 
-use num_traits::FromPrimitive;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, num_derive::FromPrimitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum DummyColumnType {
     Default = 0,
@@ -39,6 +37,10 @@ impl Symbol {
     const MIN_DUMMY_COLUMN: Self = Self::new_dummy_column(DummyColumnType::Other);
 
     pub const DUMMY_COLUMN: Self = Self::new_dummy_column(DummyColumnType::Default);
+
+    /// The first symbol of lambda parameters, far past the symbols of a query,
+    /// which metadata allocates from zero, and below the dummy columns.
+    pub const MIN_LAMBDA_PARAMETER: Self = Self(usize::MAX / 2);
 
     pub const fn new(index: usize) -> Self {
         Self(index)
@@ -62,14 +64,6 @@ impl Symbol {
 
     pub const fn is_dummy_column(&self) -> bool {
         self.0 >= Self::MIN_DUMMY_COLUMN.0
-    }
-
-    pub fn dummy_column_type(&self) -> Option<DummyColumnType> {
-        if !self.is_dummy_column() {
-            return None;
-        }
-
-        DummyColumnType::from_usize(usize::MAX - self.0)
     }
 }
 

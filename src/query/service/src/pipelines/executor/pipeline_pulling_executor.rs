@@ -17,7 +17,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use async_channel::Receiver;
+use async_channel::SendError;
 use async_channel::Sender;
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::Thread;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayload;
@@ -40,7 +43,7 @@ use tokio::sync::Notify;
 
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 
 struct State {
     is_finished: AtomicBool,
@@ -93,21 +96,30 @@ impl State {
 // Use this executor when the pipeline is pulling pipeline (exists source but not exists sink)
 pub struct PipelinePullingExecutor {
     state: Arc<State>,
-    executor: Arc<PipelineExecutor>,
+    executor: Arc<QueryPipelineExecutor>,
     receiver: Receiver<DataBlock>,
     tracking_payload: TrackingPayload,
 }
 
 impl PipelinePullingExecutor {
-    fn wrap_pipeline(pipeline: &mut Pipeline, tx: Sender<DataBlock>) -> Result<()> {
+    fn wrap_pipeline(
+        pipeline: &mut Pipeline,
+        tx: Sender<DataBlock>,
+        progress: Option<Arc<Progress>>,
+    ) -> Result<()> {
         if !pipeline.is_pulling_pipeline()? {
             return Err(ErrorCode::Internal(
                 "Logical error, PipelinePullingExecutor can only work on pulling pipeline.",
             ));
         }
 
-        pipeline
-            .add_sink(|input| Ok(ProcessorPtr::create(PullingSink::create(tx.clone(), input))))?;
+        pipeline.add_sink(|input| {
+            Ok(ProcessorPtr::create(PullingSink::create(
+                tx.clone(),
+                progress.clone(),
+                input,
+            )))
+        })?;
 
         pipeline.set_on_finished(basic_callback(move |_info: &ExecutionInfo| {
             drop(tx);
@@ -126,12 +138,12 @@ impl PipelinePullingExecutor {
 
         let (sender, receiver) = async_channel::bounded(std::cmp::max(1, pipeline.output_len()));
 
-        Self::wrap_pipeline(&mut pipeline, sender)?;
-        let executor = PipelineExecutor::create(pipeline, settings)?;
+        Self::wrap_pipeline(&mut pipeline, sender, None)?;
+        let executor = QueryPipelineExecutor::create(pipeline, settings)?;
 
         Ok(PipelinePullingExecutor {
             receiver,
-            executor: Arc::new(executor),
+            executor,
             state: State::create(),
             tracking_payload,
         })
@@ -141,6 +153,17 @@ impl PipelinePullingExecutor {
         build_res: PipelineBuildResult,
         settings: ExecutorSettings,
     ) -> Result<PipelinePullingExecutor> {
+        Self::from_pipelines_with_progress(build_res, settings, None)
+    }
+
+    /// Same as [`Self::from_pipelines`], but records the result progress as
+    /// blocks are produced. Used for top-level queries whose `result_rows` is
+    /// reported in the query log.
+    pub fn from_pipelines_with_progress(
+        build_res: PipelineBuildResult,
+        settings: ExecutorSettings,
+        result_progress: Option<Arc<Progress>>,
+    ) -> Result<PipelinePullingExecutor> {
         let tracking_payload = ThreadTracker::new_tracking_payload();
         let _guard = ThreadTracker::tracking(tracking_payload.clone());
 
@@ -148,16 +171,16 @@ impl PipelinePullingExecutor {
         let (sender, receiver) =
             async_channel::bounded(std::cmp::max(1, main_pipeline.output_len()));
 
-        Self::wrap_pipeline(&mut main_pipeline, sender)?;
+        Self::wrap_pipeline(&mut main_pipeline, sender, result_progress)?;
 
         let mut pipelines = build_res.sources_pipelines;
         pipelines.push(main_pipeline);
-        let executor = PipelineExecutor::from_pipelines(pipelines, settings)?;
+        let executor = QueryPipelineExecutor::from_pipelines(pipelines, settings)?;
         Ok(PipelinePullingExecutor {
             receiver,
             state: State::create(),
             tracking_payload,
-            executor: Arc::new(executor),
+            executor,
         })
     }
 
@@ -183,11 +206,11 @@ impl PipelinePullingExecutor {
         Thread::named_spawn(thread_name, thread_function);
     }
 
-    pub fn get_inner(&self) -> Arc<PipelineExecutor> {
+    pub fn get_inner(&self) -> Arc<QueryPipelineExecutor> {
         self.executor.clone()
     }
 
-    fn thread_function(state: Arc<State>, executor: Arc<PipelineExecutor>) -> impl Fn() {
+    fn thread_function(state: Arc<State>, executor: Arc<QueryPipelineExecutor>) -> impl Fn() {
         let span = Span::enter_with_local_parent(func_path!());
         move || {
             let _g = span.set_local_parent();
@@ -253,11 +276,42 @@ impl Drop for PipelinePullingExecutor {
 
 struct PullingSink {
     sender: Option<Sender<DataBlock>>,
+    /// Counts rows when they are produced into the channel, not when the
+    /// consumer pulls them out. The executor considers itself finished once the
+    /// last blocks are pushed into the bounded channel, and the query-finish log
+    /// is emitted from that callback. Counting on the consumer side would leave
+    /// the still-buffered blocks (up to the channel capacity, i.e. the pipeline
+    /// parallelism) permanently unaccounted for.
+    progress: Option<Arc<Progress>>,
 }
 
 impl PullingSink {
-    pub fn create(tx: Sender<DataBlock>, input: Arc<InputPort>) -> Box<dyn Processor> {
-        Sinker::create(input, PullingSink { sender: Some(tx) })
+    pub fn create(
+        tx: Sender<DataBlock>,
+        progress: Option<Arc<Progress>>,
+        input: Arc<InputPort>,
+    ) -> Box<dyn Processor> {
+        let sink = PullingSink {
+            sender: Some(tx),
+            progress,
+        };
+        Sinker::create(input, sink)
+    }
+
+    fn record_progress(&self, data_block: &DataBlock) {
+        if let Some(progress) = &self.progress {
+            progress.incr(&ProgressValues {
+                rows: data_block.num_rows(),
+                bytes: data_block.memory_size(),
+            });
+        }
+    }
+
+    fn send_error(cause: SendError<DataBlock>) -> ErrorCode {
+        ErrorCode::Internal(format!(
+            "Logical error, cannot push data into SyncSender, cause {:?}",
+            cause
+        ))
     }
 }
 
@@ -270,15 +324,10 @@ impl Sink for PullingSink {
     }
 
     fn consume(&mut self, data_block: DataBlock) -> Result<()> {
+        self.record_progress(&data_block);
         if let Some(sender) = &self.sender {
-            if let Err(cause) = sender.send_blocking(data_block) {
-                return Err(ErrorCode::Internal(format!(
-                    "Logical error, cannot push data into SyncSender, cause {:?}",
-                    cause
-                )));
-            }
+            sender.send_blocking(data_block).map_err(Self::send_error)?;
         }
-
         Ok(())
     }
 }

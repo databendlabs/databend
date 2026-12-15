@@ -17,6 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use databend_common_ast::ast::FormatTreeNode;
+use databend_common_ast::ast::GroupBy;
+use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::parse_expr;
+use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_catalog::table_context::TableContextVariables;
 use databend_common_exception::ErrorCode;
@@ -26,8 +30,14 @@ use databend_common_meta_app::schema::CatalogOption;
 use databend_common_sql::FormatOptions;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::Planner;
+use databend_common_sql::dataframe::Dataframe;
+use databend_common_sql::optimizer::OptimizerContext;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::StatContext;
+use databend_common_sql::optimizer::optimizers::rule::RuleID;
 use databend_common_sql::plans::Operator;
+use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RelOperator;
 use databend_common_sql_test_support::TestCase;
@@ -39,6 +49,8 @@ use databend_common_sql_test_support::run_test_case_core;
 use crate::framework::LiteTableContext;
 use crate::framework::golden::open_golden_file;
 use crate::framework::golden::write_case_title;
+
+mod lineage;
 
 struct LiteRunner(Arc<LiteTableContext>);
 
@@ -136,6 +148,12 @@ const LITE_REPLAY_CASE_SPECS: &[LiteReplayCaseSpec] = &[
         default_node_num: 1,
     },
     LiteReplayCaseSpec {
+        name: "20379_non_nullable_reflexive_equality",
+        warehouse_distribution: false,
+        optimizer_skip_list: &[],
+        default_node_num: 1,
+    },
+    LiteReplayCaseSpec {
         name: "q17_histogram_join_order",
         warehouse_distribution: true,
         optimizer_skip_list: &[],
@@ -150,6 +168,10 @@ const LITE_REPLAY_CASE_SPECS: &[LiteReplayCaseSpec] = &[
 ];
 
 impl TestCaseRunner for LiteRunner {
+    fn stat_context(&self) -> Result<StatContext> {
+        self.0.stat_context()
+    }
+
     async fn bind_sql(&self, sql: &str) -> Result<databend_common_sql::plans::Plan> {
         self.0.bind_sql(sql).await
     }
@@ -210,8 +232,8 @@ async fn write_statistics_trace_case(
     file: &mut impl Write,
     case: &StatisticsTraceGoldenCase,
 ) -> Result<()> {
-    let (sql, optimized_plan) = replay_statistics_trace_case(case).await?;
-    let optimized = optimized_plan.format_indent(FormatOptions::default())?;
+    let (sql, optimized_plan, stat_context) = replay_statistics_trace_case(case).await?;
+    let optimized = optimized_plan.format_indent(FormatOptions::default(), &stat_context)?;
 
     write_case_title(file, case.name, case.description)?;
     writeln!(file, "trace: {}", case.trace_file)?;
@@ -228,7 +250,7 @@ async fn write_statistics_trace_summary_case(
     file: &mut impl Write,
     case: &StatisticsTraceGoldenCase,
 ) -> Result<()> {
-    let (sql, optimized_plan) = replay_statistics_trace_case(case).await?;
+    let (sql, optimized_plan, _) = replay_statistics_trace_case(case).await?;
     let summary = format_statistics_trace_summary(&optimized_plan)?;
 
     write_case_title(file, case.name, case.description)?;
@@ -242,7 +264,9 @@ async fn write_statistics_trace_summary_case(
     Ok(())
 }
 
-async fn replay_statistics_trace_case(case: &StatisticsTraceGoldenCase) -> Result<(String, Plan)> {
+async fn replay_statistics_trace_case(
+    case: &StatisticsTraceGoldenCase,
+) -> Result<(String, Plan, StatContext)> {
     let sql = read_statistics_trace_fixture(case, "sql")?;
     let trace_input = read_statistics_trace_fixture(case, "traces")?;
     let input = serde_json::from_str(&trace_input).map_err(|err| {
@@ -257,7 +281,8 @@ async fn replay_statistics_trace_case(case: &StatisticsTraceGoldenCase) -> Resul
 
     let raw_plan = ctx.bind_sql(&sql).await?;
     let optimized_plan = ctx.optimize_plan(raw_plan).await?;
-    Ok((sql, optimized_plan))
+    let stat_context = ctx.stat_context()?;
+    Ok((sql, optimized_plan, stat_context))
 }
 
 fn format_statistics_trace_summary(plan: &Plan) -> Result<String> {
@@ -270,12 +295,12 @@ fn format_statistics_trace_summary(plan: &Plan) -> Result<String> {
         ));
     };
 
-    Ok(statistics_trace_summary_tree(s_expr, metadata)?.format_pretty()?)
+    Ok(statistics_trace_summary_tree(s_expr.planned()?.expr(), metadata)?.format_pretty()?)
 }
 
-fn statistics_trace_summary_tree(s_expr: &SExpr, metadata: &MetadataRef) -> Result<FormatTreeNode> {
+fn statistics_trace_summary_tree(s_expr: &PExpr, metadata: &MetadataRef) -> Result<FormatTreeNode> {
     match s_expr.plan() {
-        RelOperator::MaterializedCTE(cte) => {
+        PhysicalRelOperator::MaterializedCTE(cte) => {
             let children = s_expr
                 .children()
                 .map(|child| statistics_trace_summary_tree(child, metadata))
@@ -285,12 +310,12 @@ fn statistics_trace_summary_tree(s_expr: &SExpr, metadata: &MetadataRef) -> Resu
                 children,
             ))
         }
-        RelOperator::MaterializedCTERef(cte_ref) => Ok(FormatTreeNode::new(format!(
+        PhysicalRelOperator::MaterializedCTERef(cte_ref) => Ok(FormatTreeNode::new(format!(
             "MaterializedCTERef: {} output_columns={}",
             cte_ref.cte_name,
             cte_ref.output_columns.len()
         ))),
-        RelOperator::Scan(scan) => {
+        PhysicalRelOperator::Scan(scan) => {
             let metadata = metadata.read();
             let table = metadata.table(scan.table_index);
             let rows = scan
@@ -313,7 +338,7 @@ fn statistics_trace_summary_tree(s_expr: &SExpr, metadata: &MetadataRef) -> Resu
                 row_access_policy
             )))
         }
-        RelOperator::Join(join) => {
+        PhysicalRelOperator::Join(join) => {
             let children = s_expr
                 .children()
                 .map(|child| statistics_trace_summary_tree(child, metadata))
@@ -323,7 +348,7 @@ fn statistics_trace_summary_tree(s_expr: &SExpr, metadata: &MetadataRef) -> Resu
                 children,
             ))
         }
-        RelOperator::Udf(udf) => {
+        PhysicalRelOperator::Udf(udf) => {
             let children = s_expr
                 .children()
                 .map(|child| statistics_trace_summary_tree(child, metadata))
@@ -410,6 +435,78 @@ async fn test_like_escape_preserves_existing_binding_semantics() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_optimizer_context_rule_settings() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    let opt_ctx = OptimizerContext::new(
+        ctx.clone(),
+        MetadataRef::default(),
+        ctx.get_function_context()?,
+    )
+    .with_settings(&ctx.get_settings())?;
+
+    // Defaults: empty skip list, grouping sets to union enabled.
+    assert!(!opt_ctx.get_enable_trace());
+    assert!(!opt_ctx.is_rule_disabled(RuleID::PushDownLimit));
+    assert!(!opt_ctx.is_rule_disabled(RuleID::GroupingSetsToUnion));
+    assert!(!opt_ctx.is_rule_disabled(RuleID::HierarchicalGroupingSetsToUnion));
+    assert!(!opt_ctx.is_optimizer_disabled(&RuleID::GroupingSetsToUnion.to_string()));
+
+    let settings = ctx.get_settings();
+    settings.set_optimizer_skip_list("pUsHdOwNlImIt, CollectStatisticsOptimizer".to_string())?;
+    settings.set_setting("grouping_sets_to_union".to_string(), "0".to_string())?;
+    settings.set_setting("enable_optimizer_trace".to_string(), "1".to_string())?;
+
+    let opt_ctx = OptimizerContext::new(
+        ctx.clone(),
+        MetadataRef::default(),
+        ctx.get_function_context()?,
+    )
+    .with_settings(&settings)?;
+    assert!(opt_ctx.get_enable_trace());
+    assert!(opt_ctx.is_rule_disabled(RuleID::PushDownLimit));
+    assert!(!opt_ctx.is_rule_disabled(RuleID::MergeLimit));
+    assert!(opt_ctx.is_rule_disabled(RuleID::GroupingSetsToUnion));
+    assert!(opt_ctx.is_rule_disabled(RuleID::HierarchicalGroupingSetsToUnion));
+    assert!(opt_ctx.is_optimizer_disabled(&RuleID::GroupingSetsToUnion.to_string()));
+    assert!(opt_ctx.is_optimizer_disabled("COLLECTSTATISTICSOPTIMIZER"));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_tuple_in_multicolumn_subquery() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql("CREATE TABLE orders(user_id INT NULL, product_id INT NULL)")
+        .await?;
+    ctx.register_setup_sql("CREATE TABLE wide(a INT NULL, b INT NULL, c INT NULL, d INT NULL)")
+        .await?;
+    for sql in [
+        "SELECT * FROM orders WHERE (user_id, product_id) IN (SELECT user_id, product_id FROM orders GROUP BY user_id, product_id)",
+        "SELECT * FROM wide WHERE (a, b, c, d) IN (SELECT a, b, c, d FROM wide)",
+        "SELECT * FROM orders WHERE (user_id, product_id) NOT IN (SELECT user_id, product_id FROM orders)",
+        "SELECT (user_id, product_id) IN (SELECT user_id, product_id FROM orders) FROM orders",
+        "SELECT * FROM orders AS o WHERE (o.user_id, o.product_id) IN (SELECT i.user_id, i.product_id FROM orders AS i WHERE i.user_id = o.user_id)",
+    ] {
+        let plan = ctx.bind_sql(sql).await?;
+        ctx.optimize_plan(plan).await?;
+    }
+    for sql in [
+        "SELECT * FROM orders WHERE user_id IN (SELECT user_id, product_id FROM orders)",
+        "SELECT * FROM orders WHERE (user_id, product_id) IN (SELECT user_id FROM orders)",
+        "SELECT (SELECT user_id, product_id FROM orders) FROM orders",
+    ] {
+        assert!(ctx.bind_sql(sql).await.is_err(), "should reject {sql}");
+    }
+    // Three-valued NOT IN over many nullable fields is bounded at plan time.
+    let plan = ctx
+        .bind_sql("SELECT * FROM wide WHERE (a, b, c, d) NOT IN (SELECT a, b, c, d FROM wide)")
+        .await?;
+    let err = ctx.optimize_plan(plan).await.unwrap_err();
+    assert!(err.message().contains("nullable fields"), "{err}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_subquery_project_set_keeps_lambda_udf_argument_columns() -> Result<()> {
     let ctx = LiteTableContext::create().await?;
     ctx.register_setup_sql(
@@ -433,7 +530,8 @@ async fn test_subquery_project_set_keeps_lambda_udf_argument_columns() -> Result
         )
         .await?;
     let plan = ctx.optimize_plan(plan).await?;
-    let plan = plan.format_indent(Default::default())?;
+    let stat_context = ctx.stat_context()?;
+    let plan = plan.format_indent(Default::default(), &stat_context)?;
     assert!(
         plan.contains("split(documents.s"),
         "ProjectSet should keep the lambda UDF body bound to documents.s:\n{plan}"
@@ -454,6 +552,17 @@ async fn test_execute_immediate_binds_session_variable_script() -> Result<()> {
     );
 
     ctx.bind_sql("EXECUTE IMMEDIATE $exec_script").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_execute_immediate_applies_statement_settings() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+
+    ctx.bind_sql("EXECUTE IMMEDIATE 'SETTINGS (enable_auto_materialize_cte = 1) SELECT 1'")
+        .await?;
+
+    assert!(ctx.get_settings().get_enable_auto_materialize_cte()?);
     Ok(())
 }
 
@@ -511,6 +620,74 @@ async fn test_srf_rejects_window_argument_before_project_set_binding() -> Result
         .await
         .unwrap_err();
     assert_eq!(err.code(), 1065, "unexpected error: {err:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_unpivot_binds_as_table_reference_output() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql(
+        "CREATE TABLE repro(game_id UINT64, level UINT32, game_cnt DECIMAL(18, 2), rtp DECIMAL(18, 2))",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE all_values(jan INT, feb INT)")
+        .await?;
+
+    for sql in [
+        "SELECT game_id, level, metric, value FROM repro UNPIVOT(value FOR metric IN (game_cnt, rtp))",
+        "SELECT game_id, metric, value FROM repro UNPIVOT(value FOR metric IN (game_cnt, rtp)) WHERE metric = 'rtp'",
+        "SELECT src.game_id, src.metric, src.value FROM repro AS src(game_id, level, game_cnt, rtp) UNPIVOT(value FOR metric IN (game_cnt, rtp)) WHERE src.metric = 'rtp'",
+        "SELECT default.repro.* FROM default.repro UNPIVOT(value FOR metric IN (game_cnt, rtp)) WHERE default.repro.metric = 'rtp'",
+        "SELECT repro.game_id FROM (SELECT * FROM repro) UNPIVOT(value FOR metric IN (game_cnt, rtp))",
+        "SELECT _row_id, metric, value FROM all_values UNPIVOT(value FOR metric IN (jan, feb))",
+    ] {
+        ctx.bind_sql(sql).await?;
+    }
+
+    let err = ctx
+        .bind_sql("SELECT game_cnt FROM repro UNPIVOT(value FOR metric IN (game_cnt, rtp))")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), 1065, "unexpected error: {err:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_dataframe_aggregate_computes_having_aggregates() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql("CREATE TABLE t(a UInt64, b UInt64)")
+        .await?;
+    let parse = |sql: &str| parse_expr(&tokenize_sql(sql)?, Dialect::PostgreSQL);
+
+    // `sum(b)` is only in HAVING, so the Aggregate must compute it.
+    let df = Dataframe::scan(ctx.clone(), Some("default"), "t")
+        .await?
+        .aggregate(
+            GroupBy::Normal(vec![parse("a")?]),
+            vec![parse("a")?],
+            Some(parse("sum(b) > 1")?),
+        )
+        .await?;
+
+    fn aggregate_functions(s_expr: &SExpr, names: &mut Vec<String>) {
+        if let RelOperator::Aggregate(aggregate) = s_expr.plan() {
+            names.extend(
+                aggregate
+                    .aggregate_functions
+                    .iter()
+                    .map(|item| format!("{:?}", item.scalar)),
+            );
+        }
+        for child in s_expr.children() {
+            aggregate_functions(child, names);
+        }
+    }
+    let mut names = Vec::new();
+    aggregate_functions(df.get_expr(), &mut names);
+    assert!(
+        names.len() == 1 && names[0].contains("func_name: \"sum\""),
+        "unexpected aggregate functions: {names:?}"
+    );
     Ok(())
 }
 

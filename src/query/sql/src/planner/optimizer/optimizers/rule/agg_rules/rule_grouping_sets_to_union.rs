@@ -21,6 +21,9 @@ use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::NumberScalar;
 
+use super::grouping_sets_common::ensure_group_items_are_projected;
+use super::grouping_sets_common::grouping_id;
+use super::grouping_sets_common::union_output_indexes;
 use crate::ScalarExpr;
 use crate::Symbol;
 use crate::optimizer::OptimizerContext;
@@ -32,10 +35,11 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::planner::binder::is_grouping_id_item;
 use crate::plans::Aggregate;
-use crate::plans::AggregateMode;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
+use crate::plans::FunctionCall;
+use crate::plans::LambdaFunc;
 use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::RelOp;
@@ -87,7 +91,7 @@ impl RuleGroupingSetsToUnion {
     }
 }
 
-// Must go before `RuleSplitAggregate`
+// Must go before `physical lowering`
 impl Rule for RuleGroupingSetsToUnion {
     fn id(&self) -> RuleID {
         self.id
@@ -96,10 +100,6 @@ impl Rule for RuleGroupingSetsToUnion {
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let mut eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
         let agg: Aggregate = s_expr.child(0)?.plan().clone().try_into()?;
-        if agg.mode != AggregateMode::Initial {
-            return Ok(());
-        }
-
         let agg_input = s_expr.child(0)?.child(0)?;
         let agg_input_columns: Vec<Symbol> = RelExpr::with_s_expr(agg_input)
             .derive_relational_prop()?
@@ -128,6 +128,13 @@ impl Rule for RuleGroupingSetsToUnion {
                         }),
                     });
                 }
+                ensure_group_items_are_projected(
+                    &mut eval_scalar,
+                    &agg,
+                    grouping_sets.grouping_id_index,
+                )?;
+                let output_indexes =
+                    union_output_indexes(&eval_scalar, &agg, grouping_sets.grouping_id_index);
 
                 let mut children = Vec::with_capacity(grouping_sets.sets.len());
 
@@ -150,40 +157,15 @@ impl Rule for RuleGroupingSetsToUnion {
 
                 let cte_consumer = SExpr::create_leaf(MaterializedCTERef {
                     cte_name: temp_cte_name,
-                    output_columns: agg_input_columns.clone(),
+                    output_columns: agg_input_columns,
                     def: agg_input.clone(),
                     column_mapping,
                     stat_info: None,
                 });
 
-                let mask = (1 << grouping_sets.dup_group_items.len()) - 1;
-                let group_bys = agg
-                    .group_items
-                    .iter()
-                    .filter(|item| !is_grouping_id_item(item, grouping_sets.grouping_id_index))
-                    .map(|i| {
-                        agg_input_columns
-                            .iter()
-                            .position(|t| *t == i.index)
-                            .unwrap()
-                    })
-                    .collect::<Vec<_>>();
-
                 for set in &grouping_sets.sets {
-                    let mut id = 0;
-
-                    // For element in `group_bys`,
-                    // if it is in current grouping set: set 0, else: set 1. (1 represents it will be NULL in grouping)
-                    // Example: GROUP BY GROUPING SETS ((a, b), (a), (b), ())
-                    // group_bys: [a, b]
-                    // grouping_sets: [[0, 1], [0], [1], []]
-                    // grouping_ids: 00, 01, 10, 11
-
-                    for g in set {
-                        let i = group_bys.iter().position(|t| *t == g.as_usize()).unwrap();
-                        id |= 1 << i;
-                    }
-                    let grouping_id = !id & mask;
+                    let grouping_id =
+                        grouping_id(&agg.group_items, grouping_sets.grouping_id_index, set);
 
                     let mut eval_scalar = eval_scalar.clone();
                     let mut agg = agg.clone();
@@ -209,7 +191,14 @@ impl Rule for RuleGroupingSetsToUnion {
                     };
 
                     for scalar in eval_scalar.items.iter_mut() {
-                        visitor.visit(&mut scalar.scalar)?;
+                        if scalar.index == grouping_sets.grouping_id_index {
+                            scalar.scalar = ScalarExpr::ConstantExpr(ConstantExpr {
+                                value: Scalar::Number(NumberScalar::UInt32(grouping_id)),
+                                span: None,
+                            });
+                        } else {
+                            visitor.visit(&mut scalar.scalar)?;
+                        }
                     }
 
                     let agg_plan = SExpr::create_unary(agg, cte_consumer.clone());
@@ -221,7 +210,7 @@ impl Rule for RuleGroupingSetsToUnion {
                 let mut result = children.first().unwrap().clone();
                 for other in children.into_iter().skip(1) {
                     let left_outputs: Vec<(Symbol, Option<ScalarExpr>)> =
-                        eval_scalar.items.iter().map(|x| (x.index, None)).collect();
+                        output_indexes.iter().map(|index| (*index, None)).collect();
                     let right_outputs = left_outputs.clone();
 
                     let union_plan = UnionAll {
@@ -229,7 +218,7 @@ impl Rule for RuleGroupingSetsToUnion {
                         right_outputs,
                         cte_scan_names: vec![],
                         logical_recursive_cte_id: None,
-                        output_indexes: eval_scalar.items.iter().map(|x| x.index).collect(),
+                        output_indexes: output_indexes.clone(),
                     };
                     result = SExpr::create_binary(Arc::new(union_plan.into()), result, other);
                 }
@@ -255,16 +244,16 @@ struct ReplaceColumnForGroupingSetsVisitor {
 
 impl VisitorMut<'_> for ReplaceColumnForGroupingSetsVisitor {
     fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
-        let old = expr.clone();
-
         if let ScalarExpr::BoundColumnRef(col) = expr {
             if self.group_indexes.contains(&col.column.index) {
-                *expr = ScalarExpr::CastExpr(CastExpr {
-                    argument: Box::new(old),
-                    is_try: true,
-                    target_type: Box::new(col.column.data_type.wrap_nullable()),
-                    span: col.span,
-                });
+                if !col.column.data_type.is_nullable_or_null() {
+                    *expr = ScalarExpr::CastExpr(CastExpr {
+                        argument: Box::new(col.clone().into()),
+                        is_try: true,
+                        target_type: Box::new(col.column.data_type.wrap_nullable()),
+                        span: col.span,
+                    });
+                }
             } else if self.exclude_group_indexes.contains(&col.column.index) {
                 *expr = ScalarExpr::TypedConstantExpr(
                     ConstantExpr {
@@ -282,5 +271,19 @@ impl VisitorMut<'_> for ReplaceColumnForGroupingSetsVisitor {
             return Ok(());
         }
         walk_expr_mut(self, expr)
+    }
+
+    fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+        for argument in &mut function.arguments {
+            self.visit(argument)?;
+        }
+        function.refresh_return_type()
+    }
+
+    fn visit_lambda_function(&mut self, lambda: &mut LambdaFunc) -> Result<()> {
+        for argument in &mut lambda.args {
+            self.visit(argument)?;
+        }
+        lambda.refresh_return_type()
     }
 }

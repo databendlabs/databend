@@ -15,13 +15,11 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::io::Read;
 use std::ops::Deref;
 use std::vec;
 
 use arrow_flight::FlightData;
-use byteorder::BigEndian;
-use byteorder::ReadBytesExt;
-use byteorder::WriteBytesExt;
 use bytes::Bytes;
 use databend_common_base::runtime::IoStatsSnapshot;
 use databend_common_base::runtime::PerfEvent;
@@ -121,7 +119,7 @@ impl TryFrom<DataPacket> for FlightData {
             },
             DataPacket::SerializeProgress(progress) => {
                 let mut data_body = vec![];
-                data_body.write_u64::<BigEndian>(progress.len() as u64)?;
+                data_body.extend_from_slice(&(progress.len() as u64).to_be_bytes());
 
                 // Progress.
                 for progress_info in progress {
@@ -220,7 +218,9 @@ impl TryFrom<FlightData> for DataPacket {
             }
             0x04 => {
                 let mut bytes = flight_data.data_body.deref();
-                let progress_size = bytes.read_u64::<BigEndian>()?;
+                let mut size_buf = [0u8; 8];
+                bytes.read_exact(&mut size_buf)?;
+                let progress_size = u64::from_be_bytes(size_buf);
 
                 // Progress.
                 let mut progress_info = Vec::with_capacity(progress_size as usize);

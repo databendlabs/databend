@@ -67,6 +67,14 @@ select * from t20_0012 order by c;
 
 ## insert overwrite, but no delete privilege - expect error
 echo "insert overwrite t20_0012 values(3),(4)" | $TEST_USER_CONNECT
+## same when the source is a stage, which is planned as copy into table
+echo "insert overwrite t20_0012 from @~/t20_0012_overwrite/ file_format = (type = csv)" | $TEST_USER_CONNECT
+
+## multi-table insert checks every target, including INSERT ALL without WHEN - expect errors
+run_root_sql "create table db01.t20_0012_other(c int not null);"
+echo "insert all into db01.t20_0012_other select 5" | $TEST_USER_CONNECT
+echo "insert all into t20_0012 into db01.t20_0012_other select 5" | $TEST_USER_CONNECT
+echo "insert overwrite all into t20_0012 select 5" | $TEST_USER_CONNECT
 
 ## verify
 echo "select * from t20_0012 order by c" | $TEST_USER_CONNECT
@@ -105,12 +113,17 @@ select * from t20_0012 order by c;
 
 ## optimize table - test permission denied
 echo "select 'test -- optimize table'" | $TEST_USER_CONNECT
-echo "optimize table t20_0012 all" | $TEST_USER_CONNECT
+echo "optimize table t20_0012 compact" | $TEST_USER_CONNECT
+
+## global vacuum drop table - test permission denied
+## This must require global SUPER instead of trying to resolve an empty database name.
+echo "select 'test -- vacuum drop table'" | $TEST_USER_CONNECT
+echo "vacuum drop table" | $TEST_USER_CONNECT
 
 ## grant user privilege and test optimize
 run_root_sql "GRANT Super ON *.* TO 'test-user';"
 run_test_user "
-set data_retention_time_in_days=0; optimize table t20_0012 all;
+optimize table t20_0012 compact;
 select count(*)>=1 from fuse_snapshot('default', 't20_0012');
 "
 

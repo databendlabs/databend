@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::Error;
 use std::sync::Arc;
 use std::vec;
@@ -26,7 +28,7 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::SendableDataBlockStream;
 use databend_common_expression::types::NumberScalar;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::Mutation;
 use databend_common_storages_factory::Table;
 use databend_common_storages_fuse::FUSE_TBL_SEGMENT_PREFIX;
@@ -40,6 +42,7 @@ use databend_common_storages_fuse::statistics::reducers::reduce_block_metas;
 use databend_storages_common_cache::SegmentStatistics;
 use databend_storages_common_table_meta::meta::AdditionalStatsMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
@@ -70,10 +73,9 @@ pub async fn generate_snapshot_with_segments(
     let current_snapshot = fuse_table.read_table_snapshot().await?.unwrap();
     let operator = fuse_table.get_operator();
     let location_gen = fuse_table.meta_location_generator();
-    let current_cluster_key_meta = fuse_table.cluster_key_meta();
     let mut new_snapshot = TableSnapshot::try_from_previous(
         current_snapshot,
-        current_cluster_key_meta,
+        fuse_table.cluster_key_info(),
         Some(fuse_table.get_table_info().ident.seq),
         TestFixture::default_table_meta_timestamps(),
     )?;
@@ -119,11 +121,11 @@ pub async fn generate_segments_v2(
             TestFixture::default_table_meta_timestamps(),
         )
         .await?;
-        let mut summary = reduce_block_metas(&block_metas, BlockThresholds::default(), None);
+        let mut summary = reduce_block_metas(&block_metas, BlockThresholds::default(), None)?;
         let uuid = Uuid::new_v4();
         let location = format!(
             "{}/{}/{}_v{}.json",
-            &fuse_table.meta_location_generator().prefix(),
+            fuse_table.meta_location_generator().prefix(),
             FUSE_TBL_SEGMENT_PREFIX,
             uuid,
             SegmentInfoV2::VERSION,
@@ -162,7 +164,7 @@ pub async fn generate_segments(
             table_meta_timestamps,
         )
         .await?;
-        let mut summary = reduce_block_metas(&block_metas, BlockThresholds::default(), None);
+        let mut summary = reduce_block_metas(&block_metas, BlockThresholds::default(), None)?;
         let location = if is_greater_than_v5 {
             location_generator.gen_segment_info_location(table_meta_timestamps, false)
         } else {
@@ -215,7 +217,7 @@ async fn generate_blocks(
     let blocks: std::vec::Vec<DataBlock> = stream.try_collect().await?;
     for block in blocks {
         let stats =
-            gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())?;
+            gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())?;
         let (block_meta, _index_meta, hll) = block_writer
             .write(FuseStorageFormat::Parquet, &schema, block, stats, None)
             .await?;
@@ -298,7 +300,11 @@ pub async fn generate_snapshots(fixture: &TestFixture) -> Result<()> {
     ];
     let mut snapshot_2 = TableSnapshot::try_from_previous(
         Arc::new(snapshot_1.clone()),
-        snapshot_1.cluster_key_meta.clone(),
+        snapshot_1
+            .cluster_key_meta
+            .clone()
+            .zip(snapshot_1.cluster_type)
+            .map(|(key, cluster_type)| ClusterKeyInfo::new(key, cluster_type)),
         None,
         TestFixture::default_table_meta_timestamps(),
     )?;
@@ -349,7 +355,7 @@ pub async fn append_sample_data(num_blocks: usize, fixture: &TestFixture) -> Res
 
 pub async fn do_mutation(
     ctx: Arc<QueryContext>,
-    s_expr: SExpr,
+    s_expr: PExpr,
     schema: DataSchemaRef,
 ) -> Result<()> {
     let mutation: Mutation = s_expr.plan().clone().try_into()?;

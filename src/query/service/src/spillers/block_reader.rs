@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
+use std::io::Read;
 
-use byteorder::BigEndian;
-use byteorder::ReadBytesExt;
 use bytes::Buf;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -90,9 +89,10 @@ impl<'a> BlocksReader<'a> {
             .await?;
 
         let mut offset_reader = bytes.reader();
+        let mut buf = [0u8; 8];
         for _index in 0..*block_size {
-            let offset = offset_reader.read_u64::<BigEndian>()?;
-            self.offsets.push_back(offset);
+            offset_reader.read_exact(&mut buf)?;
+            self.offsets.push_back(u64::from_be_bytes(buf));
         }
 
         self.read_bytes = 0;

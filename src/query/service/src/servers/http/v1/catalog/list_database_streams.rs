@@ -103,7 +103,7 @@ async fn handle(ctx: &HttpQueryContext, database: String) -> Result<ListDatabase
         streams.push(StreamInfo {
             name: table.name().to_string(),
             database: db.name().to_string(),
-            catalog: catalog.name().clone(),
+            catalog: catalog.name(),
             stream_id: info.ident.table_id,
             created_on: info.meta.created_on,
             updated_on: info.meta.updated_on,

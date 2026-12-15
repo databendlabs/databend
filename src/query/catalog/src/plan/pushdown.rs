@@ -13,25 +13,33 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fmt::Debug;
 
 use databend_common_ast::ast::SampleConfig;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataSchema;
+use databend_common_expression::Expr;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
+use databend_common_expression::SEARCH_SCORE_COL_NAME;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::VECTOR_SCORE_COL_NAME;
 use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
+use databend_common_expression::types::NumberDataType;
+use databend_storages_common_table_meta::meta::supported_stat_type;
 use databend_storages_common_table_meta::table::ChangeType;
 use jsonb::keypath::OwnedKeyPaths;
 
-use super::AggIndexInfo;
+use crate::plan::InternalColumn;
+use crate::plan::InternalColumnType;
 use crate::plan::Projection;
 
 /// Information of Virtual Columns.
@@ -43,6 +51,12 @@ pub struct VirtualColumnInfo {
     /// If the virtual columns are not generated,
     /// we can read data from source column to generate them.
     pub source_column_ids: HashSet<u32>,
+    /// Source column ids that may be skipped when all virtual columns derived
+    /// from them are served by the virtual column file. Source columns that the
+    /// scan outputs or uses in prewhere are excluded, since their own values
+    /// are required.
+    #[serde(default)]
+    pub ignorable_source_column_ids: HashSet<u32>,
     /// The virtual column fields info.
     pub virtual_column_fields: Vec<VirtualColumnField>,
 }
@@ -54,16 +68,34 @@ pub struct VirtualColumnField {
     pub source_column_id: u32,
     /// The source column name.
     pub source_name: String,
-    /// The virtual column id
-    pub column_id: u32,
-    /// The virtual column name.
+    /// Query-time temporary column id. This is not a persisted segment-local
+    /// virtual column id; each segment may assign a different real column id
+    /// for the same path, so readers must map this id through the segment schema.
+    pub query_column_id: u32,
+    /// Full query field name using bracket path notation.
     pub name: String,
     /// Paths to generate virtual column from source column.
     pub key_paths: OwnedKeyPaths,
-    /// optional cast function name, used to cast value to other type.
-    pub cast_func_name: Option<String>,
-    /// Virtual column data type.
+    /// Virtual column data type (the type requested by the user).
+    /// Stored virtual columns may use a different concrete type, the reader casts to this type.
     pub data_type: Box<TableDataType>,
+    /// Whether the cast follows `try_cast` semantics (NULL on failure).
+    pub is_try: bool,
+}
+
+/// Query-time identity of a virtual column referenced by a pushed-down filter
+/// or ordering expression. It bridges the query column id to the persisted
+/// source-column/canonical-path identity used to locate segment-local stats.
+#[derive(Clone, Debug)]
+pub struct VirtualPredicateRef {
+    /// Unique internal query/pipeline field name used by expression column references.
+    pub name: String,
+    /// Id of the authoritative source Variant column.
+    pub source_column_id: u32,
+    /// Query-time temporary column id used by runtime filters and readers.
+    pub query_column_id: u32,
+    /// Compact canonical JSON path relative to the source column.
+    pub encoded_path: String,
 }
 
 /// Information about prewhere optimization.
@@ -183,8 +215,6 @@ pub struct PushDownInfo {
     pub virtual_column: Option<VirtualColumnInfo>,
     /// If lazy materialization is enabled in this query.
     pub lazy_materialization: bool,
-    /// Aggregating index information.
-    pub agg_index: Option<AggIndexInfo>,
     /// Identifies the type of data change we are looking for
     pub change_type: Option<ChangeType>,
     /// Optional inverted index
@@ -194,16 +224,203 @@ pub struct PushDownInfo {
     /// Used by table sample
     pub sample: Option<SampleConfig>,
     /// Controls how much pruning work a storage should do while collecting partitions.
-    /// PROXY uses lightweight mode for route estimation and normal mode for the
-    /// selected target that will actually be scanned.
     #[serde(default)]
     pub read_partitions_pruning_mode: ReadPartitionsPruningMode,
     /// Optional secure filters from Row Access Policy, kept separate for display redaction.
     #[serde(default)]
     pub secure_filters: Option<Filters>,
+    /// The `String` columns of which the scan reads only the byte lengths of the values: what
+    /// reads them above the scan reads nothing but their lengths (`octet_length`, comparisons
+    /// with `''`). The scan outputs them as strings of NUL bytes of those lengths.
+    #[serde(default)]
+    pub length_only_columns: Vec<String>,
 }
 
 impl PushDownInfo {
+    pub fn virtual_predicate_refs(
+        &self,
+        filter_expr: Option<&Expr<String>>,
+    ) -> Vec<VirtualPredicateRef> {
+        let Some(virtual_column) = &self.virtual_column else {
+            return Vec::new();
+        };
+        let mut referenced_columns = filter_expr.map(Expr::column_refs).unwrap_or_default();
+        for (expr, _, _) in &self.order_by {
+            referenced_columns.extend(expr.column_refs());
+        }
+        virtual_column
+            .virtual_column_fields
+            .iter()
+            .filter(|field| referenced_columns.contains_key(&field.name))
+            .map(|field| VirtualPredicateRef {
+                name: field.name.clone(),
+                source_column_id: field.source_column_id,
+                query_column_id: field.query_column_id,
+                encoded_path: field.key_paths.to_canonical_path(),
+            })
+            .collect()
+    }
+
+    /// Return the typed virtual column used by a single-column `ORDER BY ... LIMIT`.
+    /// The ORDER BY column reference name and logical type must exactly match the
+    /// query-time virtual field identity.
+    pub fn order_by_virtual_column(&self) -> Option<&VirtualColumnField> {
+        self.limit?;
+        let [(RemoteExpr::ColumnRef { id, data_type, .. }, _, _)] = self.order_by.as_slice() else {
+            return None;
+        };
+        if !supported_stat_type(data_type) {
+            return None;
+        }
+
+        self.virtual_column
+            .as_ref()?
+            .virtual_column_fields
+            .iter()
+            .find(|field| {
+                field.name.as_str() == id.as_str()
+                    && DataType::from(field.data_type.as_ref()) == *data_type
+            })
+    }
+
+    pub fn add_internal_column_dependencies<'a>(
+        &mut self,
+        schema: &TableSchema,
+        internal_columns: impl Iterator<Item = &'a InternalColumn>,
+    ) -> Result<()> {
+        let dependency_ids = internal_columns
+            .flat_map(InternalColumn::dependencies)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if dependency_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut dependency_indices = Vec::with_capacity(dependency_ids.len());
+        for column_id in dependency_ids {
+            let field = schema.field_of_column_id(column_id)?;
+            dependency_indices.push(schema.index_of(field.name())?);
+        }
+        dependency_indices.sort_unstable();
+        let dependencies = Projection::Columns(dependency_indices);
+
+        if let Some(projection) = &mut self.projection {
+            projection.merge(&dependencies);
+        }
+        if let Some(output_columns) = &mut self.output_columns {
+            output_columns.merge(&dependencies);
+        }
+        if let Some(prewhere) = &mut self.prewhere {
+            prewhere.output_columns.merge(&dependencies);
+            prewhere
+                .remain_columns
+                .merge(&dependencies.difference(&prewhere.prewhere_columns));
+        }
+        Ok(())
+    }
+
+    /// Number of candidates to collect per FTS index for an exact score TopK.
+    ///
+    /// The planner's limit includes OFFSET. Keeping that many documents from every
+    /// block preserves the global TopK, provided no later predicate can remove a
+    /// candidate. Do not use a generic scan limit here: ascending scores, additional
+    /// sort keys, prewhere, security filters and sampling need the full match set.
+    /// The global ORDER BY and LIMIT must still run over the collected candidates.
+    ///
+    /// Eligibility is a subset of the score TopN block pruning in `TopNPruner`, which
+    /// already assumes the best `limit` matched rows are sufficient. Truncated per-block
+    /// score lists only raise its lower bound, so its pruning stays valid. Tied scores
+    /// beyond the K-th candidate of a block are dropped; `ORDER BY score()` alone does
+    /// not define their order, and a secondary sort key disables the pushdown.
+    /// `IndexPredicateChecker` lets the planner push the limit for `score()` predicates
+    /// too, so `filter_only_use_index` is the guard against residual filters here.
+    pub fn inverted_index_top_k(&self) -> Option<usize> {
+        let index = self.inverted_index.as_ref()?;
+        let limit = self.limit.filter(|limit| *limit > 0)?;
+        if !index.has_score
+            || !self.is_deterministic
+            || !self.filter_only_use_index()
+            || self.prewhere.is_some()
+            || self.secure_filters.is_some()
+            || self.sample.is_some()
+            || self.vector_index.is_some()
+            || self.change_type.is_some()
+        {
+            return None;
+        }
+
+        match self.order_by.as_slice() {
+            [(RemoteExpr::ColumnRef { id, data_type, .. }, false, _)]
+                if id == SEARCH_SCORE_COL_NAME
+                    && *data_type == DataType::Number(NumberDataType::Float32) =>
+            {
+                Some(limit)
+            }
+            _ => None,
+        }
+    }
+
+    /// Score column whose index matches may stand in for the scan's output: the
+    /// one index of the scan restricts it to the rows it found, and nothing else
+    /// filters or rewrites them. Each block must still have `rows_only` matches
+    /// with a score per row. Unlike `index_top_k_score`, this does not need the
+    /// index to cut its matches to a Top-K: an FTS search without one (as for
+    /// `ORDER BY score() ASC`) returns every match of the block.
+    pub fn covering_index_score(&self) -> Option<InternalColumnType> {
+        if self.prewhere.is_some()
+            || self.secure_filters.is_some()
+            || self.sample.is_some()
+            || self.change_type.is_some()
+        {
+            return None;
+        }
+        match (&self.inverted_index, &self.vector_index) {
+            (Some(_), None) if self.filter_only_use_index() => {
+                Some(InternalColumnType::SearchScore)
+            }
+            (None, Some(_)) if self.filters.is_none() => Some(InternalColumnType::VectorScore),
+            _ => None,
+        }
+    }
+
+    /// Score column a zero-column scan may read from a pruned block: a covering
+    /// index whose pruning also kept only its Top-K rows. The reader must still
+    /// check that this particular block contains *all* output rows.
+    pub fn index_top_k_score(&self) -> Option<InternalColumnType> {
+        let key = self.covering_index_score()?;
+        let top_k = match key {
+            InternalColumnType::SearchScore => self.inverted_index_top_k(),
+            InternalColumnType::VectorScore => self.vector_index_top_k(),
+            _ => None,
+        };
+        top_k.map(|_| key)
+    }
+
+    /// The vector counterpart of `inverted_index_top_k`: a nearest-neighbour TopN
+    /// ordered by the vector score alone, with nothing else restricting the scan.
+    /// Farthest rows (`DESC`) are not covered: every row is scored, so the pruned
+    /// candidates are not all the rows a block would output.
+    pub fn vector_index_top_k(&self) -> Option<usize> {
+        self.vector_index.as_ref()?;
+        let limit = self.limit.filter(|limit| *limit > 0)?;
+        if self.inverted_index.is_some()
+            || self.filters.is_some()
+            || self.prewhere.is_some()
+            || self.secure_filters.is_some()
+            || self.sample.is_some()
+            || self.change_type.is_some()
+        {
+            return None;
+        }
+
+        match self.order_by.as_slice() {
+            [(RemoteExpr::ColumnRef { id, .. }, true, _)] if id == VECTOR_SCORE_COL_NAME => {
+                Some(limit)
+            }
+            _ => None,
+        }
+    }
+
     pub fn filter_only_use_index(&self) -> bool {
         let allow_search = self.inverted_index.is_some();
         if !allow_search {
@@ -225,12 +442,12 @@ impl PushDownInfo {
             (Some(f), Some(sf)) => {
                 let a = f.filter.as_expr(fn_registry);
                 let b = sf.filter.as_expr(fn_registry);
-                let combined = check_function(None, "and_filters", &[], &[a, b], fn_registry)
+                let combined = check_function(None, "and_filters", &[], vec![a, b], fn_registry)
                     .expect("and_filters must be valid");
 
                 let inv_a = f.inverted_filter.as_expr(fn_registry);
                 let inv_b = sf.inverted_filter.as_expr(fn_registry);
-                let combined_inv = check_function(None, "or", &[], &[inv_a, inv_b], fn_registry)
+                let combined_inv = check_function(None, "or", &[], vec![inv_a, inv_b], fn_registry)
                     .expect("or must be valid");
 
                 Some(Filters {

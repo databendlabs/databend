@@ -12,10 +12,13 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
@@ -48,6 +51,9 @@ use databend_common_storages_fuse::statistics::Trim;
 use databend_common_storages_fuse::statistics::reducers::reduce_block_metas;
 use databend_query::storages::fuse::io::TableMetaLocationGenerator;
 use databend_query::storages::fuse::statistics::ClusterStatsGenerator;
+use databend_query::storages::fuse::statistics::ClusterStatsKey;
+use databend_query::storages::fuse::statistics::ClusterStatsLayout;
+use databend_query::storages::fuse::statistics::ColumnDefaults;
 use databend_query::storages::fuse::statistics::RowOrientedSegmentBuilder;
 use databend_query::storages::fuse::statistics::VectorClusterInfo;
 use databend_query::storages::fuse::statistics::VectorClusterOperator;
@@ -56,15 +62,20 @@ use databend_query::storages::fuse::statistics::reducers;
 use databend_query::test_kits::*;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
+use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::SegmentBuilder;
+use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
 use databend_storages_common_table_meta::meta::decode_column_hll;
 use databend_storages_common_table_meta::meta::encode_column_hll;
+use databend_storages_common_table_meta::table::ClusterType;
 use opendal::Operator;
 use rand::Rng;
 
@@ -79,7 +90,7 @@ fn test_ft_stats_block_stats() -> anyhow::Result<()> {
         StringType::from_data(vec!["aa", "aa", "bb"]),
     ]);
 
-    let r = gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())?;
+    let r = gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())?;
     assert_eq!(2, r.len());
     let col_stats = r.get(&0).unwrap();
     assert_eq!(col_stats.min(), &Scalar::Number(NumberScalar::Int32(1)));
@@ -110,7 +121,8 @@ fn test_ft_stats_block_stats_with_column_distinct_count() -> anyhow::Result<()> 
         &block,
         Some(column_distinct_count),
         &schema,
-        &std::collections::BTreeMap::new(),
+        &BTreeMap::new(),
+        HashMap::new(),
     )?;
     assert_eq!(2, r.len());
     let col_stats = r.get(&0).unwrap();
@@ -145,7 +157,7 @@ fn test_ft_tuple_stats_block_stats() -> anyhow::Result<()> {
 
     let block = DataBlock::new_from_columns(vec![column]);
 
-    let r = gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())?;
+    let r = gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())?;
     assert_eq!(2, r.len());
     let col0_stats = r.get(&0).unwrap();
     assert_eq!(col0_stats.min(), &Scalar::Number(NumberScalar::Int32(1)));
@@ -172,7 +184,8 @@ fn test_ft_stats_col_stats_reduce() -> anyhow::Result<()> {
                 &b.clone().unwrap(),
                 None,
                 &schema,
-                &std::collections::BTreeMap::new(),
+                &BTreeMap::new(),
+                HashMap::new(),
             )
         })
         .collect::<databend_common_exception::Result<Vec<_>>>()?;
@@ -284,6 +297,7 @@ fn test_generate_virtual_column_statistics_in_memory_size() -> anyhow::Result<()
                 len: 100,
                 num_values: 10,
                 data_type: data_type_code,
+                extended_physical_type: None,
                 column_stat: Some(col_stats),
             };
             Some((idx, virtual_col_meta))
@@ -444,7 +458,7 @@ fn test_reduce_virtual_column_statistics_in_memory_size() -> anyhow::Result<()> 
 
 #[test]
 fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
-    let default_cluster_key_id = Some(0);
+    let default_cluster_key_info = ClusterKeyInfo::new((0, "(a)".to_string()), ClusterType::Linear);
     let cluster_stats_0 = Some(ClusterStatistics::new(
         0,
         vec![Scalar::from(2i64)],
@@ -468,7 +482,7 @@ fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
 
     let res_0 = reducers::reduce_cluster_statistics(
         &[cluster_stats_0.clone(), cluster_stats_1.clone()],
-        default_cluster_key_id,
+        Some(&default_cluster_key_info),
     );
     let expect = Some(ClusterStatistics::new(
         0,
@@ -480,7 +494,7 @@ fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
 
     let res_1 = reducers::reduce_cluster_statistics(
         &[cluster_stats_2, cluster_stats_0.clone()],
-        default_cluster_key_id,
+        Some(&default_cluster_key_info),
     );
     let expect = Some(ClusterStatistics::new(
         0,
@@ -492,11 +506,15 @@ fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
 
     let res_2 = reducers::reduce_cluster_statistics(
         &[cluster_stats_0.clone(), None],
-        default_cluster_key_id,
+        Some(&default_cluster_key_info),
     );
     assert_eq!(res_2, None);
 
-    let res_3 = reducers::reduce_cluster_statistics(&[cluster_stats_0, cluster_stats_1], Some(1));
+    let other_cluster_key_info = ClusterKeyInfo::new((1, "(a)".to_string()), ClusterType::Linear);
+    let res_3 = reducers::reduce_cluster_statistics(
+        &[cluster_stats_0, cluster_stats_1],
+        Some(&other_cluster_key_info),
+    );
     assert_eq!(res_3, None);
 
     // multi cluster keys.
@@ -514,7 +532,7 @@ fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
     ));
     let res_4 = reducers::reduce_cluster_statistics(
         &[multi_cluster_stats_0, multi_cluster_stats_2],
-        default_cluster_key_id,
+        Some(&default_cluster_key_info),
     );
     let expect = Some(ClusterStatistics::new(
         0,
@@ -523,6 +541,32 @@ fn test_reduce_cluster_statistics() -> anyhow::Result<()> {
         0,
     ));
     assert_eq!(res_4, expect);
+
+    let hilbert_cluster_stats_0 = Some(ClusterStatistics::new(
+        0,
+        vec![Scalar::from(5i64), Scalar::from(2i64)],
+        vec![Scalar::from(6i64), Scalar::from(4i64)],
+        1,
+    ));
+    let hilbert_cluster_stats_1 = Some(ClusterStatistics::new(
+        0,
+        vec![Scalar::from(1i64), Scalar::from(3i64)],
+        vec![Scalar::from(7i64), Scalar::from(8i64)],
+        2,
+    ));
+    let hilbert_cluster_key_info =
+        ClusterKeyInfo::new((0, "HILBERT(a, b)".to_string()), ClusterType::Hilbert);
+    let res_5 = reducers::reduce_cluster_statistics(
+        &[hilbert_cluster_stats_0, hilbert_cluster_stats_1],
+        Some(&hilbert_cluster_key_info),
+    );
+    let expect = Some(ClusterStatistics::new(
+        0,
+        vec![Scalar::from(1i64), Scalar::from(2i64)],
+        vec![Scalar::from(7i64), Scalar::from(8i64)],
+        2,
+    ));
+    assert_eq!(res_5, expect);
 
     Ok(())
 }
@@ -552,12 +596,21 @@ async fn test_ft_cluster_stats_with_vector_keeps_full_block_for_scalar_suffix() 
         BlockThresholds::new(1_000_000, 125 * 1024 * 1024, 16 * 1024 * 1024, 1000);
     let stats_gen = ClusterStatsGenerator::new(
         0,
-        vec![0, 1, 2],
+        vec![
+            ClusterStatsKey {
+                offset: 0,
+                source_column_id: Some(10),
+            },
+            ClusterStatsKey {
+                offset: 2,
+                source_column_id: Some(20),
+            },
+        ],
         0,
         0,
         block_compactor,
         vec![],
-        Some(VectorClusterOperator {
+        ClusterStatsLayout::Vector(VectorClusterOperator {
             info: VectorClusterInfo {
                 key_index: 1,
                 column_id: 1,
@@ -572,22 +625,23 @@ async fn test_ft_cluster_stats_with_vector_keeps_full_block_for_scalar_suffix() 
         FunctionContext::default(),
     );
 
-    let stats = stats_gen.gen_with_origin_stats(&blocks, origin)?;
-    assert!(stats.is_some());
-    let stats = stats.unwrap();
+    let state = stats_gen.gen_with_origin_stats(blocks, origin)?;
+    let stats = state.cluster_stats.unwrap();
+    assert_eq!(stats.min().as_slice(), &[
+        Scalar::from(1i32),
+        Scalar::from(1i32)
+    ]);
+    assert_eq!(stats.max().as_slice(), &[
+        Scalar::from(4i32),
+        Scalar::from(100i32)
+    ]);
     assert_eq!(
-        &vec![
-            Scalar::Number(NumberScalar::Int32(1)),
-            Scalar::Number(NumberScalar::Int32(1))
-        ],
-        stats.min()
+        state.column_min_max[&10],
+        (Some(Scalar::from(1i32)), Some(Scalar::from(4i32)))
     );
     assert_eq!(
-        &vec![
-            Scalar::Number(NumberScalar::Int32(4)),
-            Scalar::Number(NumberScalar::Int32(100))
-        ],
-        stats.max()
+        state.column_min_max[&20],
+        (Some(Scalar::from(1i32)), Some(Scalar::from(100i32)))
     );
 
     Ok(())
@@ -603,7 +657,7 @@ async fn test_accumulator() -> anyhow::Result<()> {
     for item in blocks {
         let block = item?;
         let col_stats =
-            gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())?;
+            gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())?;
         let block_writer = BlockWriter::new(
             &operator,
             &loc_generator,
@@ -613,7 +667,9 @@ async fn test_accumulator() -> anyhow::Result<()> {
         let (block_meta, _index_meta, _) = block_writer
             .write(FuseStorageFormat::Parquet, &schema, block, col_stats, None)
             .await?;
-        stats_acc.add_block(block_meta).unwrap();
+        stats_acc
+            .add_block(block_meta, VirtualBlockInput::None)
+            .unwrap();
     }
 
     assert_eq!(10, stats_acc.blocks_metas.len());
@@ -642,20 +698,22 @@ async fn test_ft_cluster_stats_with_stats() -> anyhow::Result<()> {
         BlockThresholds::new(1_000_000, 125 * 1024 * 1024, 16 * 1024 * 1024, 1000);
     let stats_gen = ClusterStatsGenerator::new(
         0,
-        vec![0],
+        vec![ClusterStatsKey {
+            offset: 0,
+            source_column_id: None,
+        }],
         0,
         0,
         block_compactor,
         vec![],
-        None,
+        ClusterStatsLayout::Linear,
         vec![],
         FunctionContext::default(),
     );
-    let stats = stats_gen.gen_with_origin_stats(&blocks, origin.clone())?;
-    assert!(stats.is_some());
-    let stats = stats.unwrap();
-    assert_eq!(&vec![Scalar::Number(NumberScalar::Int32(1))], stats.min());
-    assert_eq!(&vec![Scalar::Number(NumberScalar::Int32(3))], stats.max());
+    let state = stats_gen.gen_with_origin_stats(blocks.clone(), origin.clone())?;
+    let stats = state.cluster_stats.unwrap();
+    assert_eq!(stats.min().as_slice(), &[Scalar::from(1i32)]);
+    assert_eq!(stats.max().as_slice(), &[Scalar::from(3i32)]);
 
     // add expression executor.
     let expr = RawExpr::FunctionCall {
@@ -676,7 +734,7 @@ async fn test_ft_cluster_stats_with_stats() -> anyhow::Result<()> {
             },
         ],
     };
-    let expr = check(&expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = check(expr, &BUILTIN_FUNCTIONS).unwrap();
     let operators = vec![BlockOperator::Map {
         exprs: vec![expr],
         projections: None,
@@ -684,35 +742,40 @@ async fn test_ft_cluster_stats_with_stats() -> anyhow::Result<()> {
 
     let stats_gen = ClusterStatsGenerator::new(
         0,
-        vec![1],
+        vec![ClusterStatsKey {
+            offset: 1,
+            source_column_id: None,
+        }],
         0,
         0,
         block_compactor,
         operators,
-        None,
+        ClusterStatsLayout::Linear,
         vec![],
         FunctionContext::default(),
     );
-    let stats = stats_gen.gen_with_origin_stats(&blocks, origin.clone())?;
-    assert!(stats.is_some());
-    let stats = stats.unwrap();
-    assert_eq!(&vec![Scalar::Number(NumberScalar::Int64(2))], stats.min());
-    assert_eq!(&vec![Scalar::Number(NumberScalar::Int64(4))], stats.max());
+    let state = stats_gen.gen_with_origin_stats(blocks.clone(), origin.clone())?;
+    let stats = state.cluster_stats.unwrap();
+    assert_eq!(stats.min().as_slice(), &[Scalar::from(2i64)]);
+    assert_eq!(stats.max().as_slice(), &[Scalar::from(4i64)]);
 
     // different cluster_key_id.
     let stats_gen = ClusterStatsGenerator::new(
         1,
-        vec![0],
+        vec![ClusterStatsKey {
+            offset: 0,
+            source_column_id: None,
+        }],
         0,
         0,
         block_compactor,
         vec![],
-        None,
+        ClusterStatsLayout::Linear,
         vec![],
         FunctionContext::default(),
     );
-    let stats = stats_gen.gen_with_origin_stats(&blocks, origin)?;
-    assert!(stats.is_none());
+    let state = stats_gen.gen_with_origin_stats(blocks, origin)?;
+    assert!(state.cluster_stats.is_none());
 
     Ok(())
 }
@@ -742,23 +805,16 @@ fn test_ft_stats_block_stats_string_columns_trimming() -> anyhow::Result<()> {
         let trimmed_min = data_value_min.clone().trim_min();
         let trimmed_max = data_value_max.clone().trim_max();
 
-        let meaningless_to_collect_max = is_degenerated_case(max_expr.as_str());
-
-        if meaningless_to_collect_max {
-            assert!(trimmed_max.is_none());
+        // A prefix of U+10FFFF scalars only has no upper bound of its length:
+        // the bound is unknown, stored as null.
+        if is_degenerated_case(max_expr.as_str()) {
+            assert_eq!(trimmed_max, Scalar::Null);
         } else {
-            assert!(trimmed_max.is_some());
-            let trimmed = trimmed_max.unwrap().as_string().unwrap().clone();
-            assert!(char_len(&trimmed) <= STATS_STRING_PREFIX_LEN);
-            assert!(Scalar::String(trimmed) >= data_value_max)
+            assert!(char_len(trimmed_max.as_string().unwrap()) <= STATS_STRING_PREFIX_LEN);
+            assert!(trimmed_max >= data_value_max);
         }
-
-        {
-            assert!(trimmed_min.is_some());
-            let trimmed = trimmed_min.unwrap().as_string().unwrap().clone();
-            assert!(char_len(&trimmed) <= STATS_STRING_PREFIX_LEN);
-            assert!(Scalar::String(trimmed) <= data_value_min);
-        }
+        assert!(char_len(trimmed_min.as_string().unwrap()) <= STATS_STRING_PREFIX_LEN);
+        assert!(trimmed_min <= data_value_min);
         Ok(())
     };
 
@@ -818,37 +874,30 @@ fn test_ft_stats_block_stats_string_columns_trimming_using_eval() -> anyhow::Res
 
         // generate the statistics of column
         let stats_of_columns =
-            gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())
+            gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())
                 .unwrap();
 
-        // check if the max value (untrimmed) is in degenerated condition:
-        // - the length of string value is larger or equal than STRING_PREFIX_LEN
-        // - AND the string has a prefix of length STRING_PREFIX_LEN, for all the char C in prefix,
-        //   C > REPLACEMENT_CHAR; which means we can not replace any of them.
-        let string_max_expr = max_expr.as_string().unwrap().to_string();
-        let meaningless_to_collect_max = is_degenerated_case(string_max_expr.as_str());
-
-        if meaningless_to_collect_max {
-            // no stats will be collected
-            assert!(!stats_of_columns.contains_key(&0))
+        // Statistics are collected even when the max starts with U+10FFFF scalars;
+        // its upper bound is then unknown, stored as null. Otherwise
+        // check that, trimmed "col_stats.max" always large than or equal to the untrimmed "max_expr"
+        let col_stats = stats_of_columns.get(&0).unwrap();
+        if is_degenerated_case(max_expr.as_string().unwrap()) {
+            assert_eq!(col_stats.max(), &Scalar::Null);
         } else {
-            // Finally:
-            // check that, trimmed "col_stats.max" always large than or equal to the untrimmed "max_expr"
-            let col_stats = stats_of_columns.get(&0).unwrap();
             assert!(
                 col_stats.max().clone() >= max_expr.to_owned(),
                 "left [{}]\nright [{}]",
                 col_stats.max().clone(),
                 max_expr
             );
-            // check that, trimmed "col_stats.min always less than or equal to the untrimmed "mn_expr"
-            assert!(
-                col_stats.min().clone() <= min_expr.to_owned(),
-                "left [{}]\nright [{}]",
-                col_stats.min().clone(),
-                min_expr
-            );
         }
+        // check that, trimmed "col_stats.min always less than or equal to the untrimmed "mn_expr"
+        assert!(
+            col_stats.min().clone() <= min_expr.to_owned(),
+            "left [{}]\nright [{}]",
+            col_stats.min().clone(),
+            min_expr
+        );
         Ok(())
     };
 
@@ -883,7 +932,7 @@ fn char_len(value: &str) -> usize {
 fn test_reduce_block_meta() -> anyhow::Result<()> {
     // case 1: empty input should return the default statistics
     let block_metas: Vec<BlockMeta> = vec![];
-    let reduced = reduce_block_metas(&block_metas, BlockThresholds::default(), None);
+    let reduced = reduce_block_metas(&block_metas, BlockThresholds::default(), None)?;
     assert_eq!(Statistics::default(), reduced);
 
     // case 2: accumulated variants of size index should be as expected
@@ -929,13 +978,175 @@ fn test_reduce_block_meta() -> anyhow::Result<()> {
         blocks.push(block_meta);
     }
 
-    let stats = reduce_block_metas(&blocks, BlockThresholds::default(), None);
+    let stats = reduce_block_metas(&blocks, BlockThresholds::default(), None)?;
 
     assert_eq!(acc_row_count, stats.row_count);
     assert_eq!(acc_block_size, stats.uncompressed_byte_size);
     assert_eq!(acc_file_size, stats.compressed_byte_size);
     assert_eq!(acc_bloom_filter_index_size, stats.index_size);
 
+    Ok(())
+}
+
+// A block written before ADD COLUMN does not store the column and reads it as the
+// default value. A block that stores a column without statistics leaves it unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_column_statistics_complete_with_defaults() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let int = |v: i32| Scalar::Number(NumberScalar::Int32(v));
+    let int_type = TableDataType::Number(NumberDataType::Int32);
+    let schema = TableSchema::new(vec![
+        TableField::new_from_column_id("id", int_type.clone(), 0),
+        TableField::new_from_column_id("c", int_type.wrap_nullable(), 1)
+            .with_default_expr(Some("5".to_string())),
+        TableField::new_from_column_id("ts", TableDataType::Timestamp, 2)
+            .with_default_expr(Some("'2024-01-01 00:00:00'".to_string())),
+        TableField::new_from_column_id(
+            "a",
+            TableDataType::Array(Box::new(int_type.clone())).wrap_nullable(),
+            3,
+        ),
+        TableField::new_from_column_id("ts_utc", TableDataType::Timestamp, 4)
+            .with_default_expr(Some("'2024-01-01 00:00:00.000000+00:00'".to_string())),
+    ]);
+    let defaults = ColumnDefaults::new(ctx, Arc::new(schema));
+
+    let block = |stats: &[(u32, i32)], stored: &[u32]| {
+        let col_stats = stats
+            .iter()
+            .map(|(id, v)| (*id, ColumnStatistics::new(int(*v), int(*v), 0, 4, Some(1))))
+            .collect::<HashMap<_, _>>();
+        let col_metas = stored
+            .iter()
+            .map(|id| (*id, ColumnMeta::Parquet(ColumnMetaV0::new(0, 4, 1))))
+            .collect::<HashMap<_, _>>();
+        BlockMeta::new(
+            1,
+            4,
+            4,
+            col_stats,
+            col_metas,
+            None,
+            ("".to_owned(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4Raw,
+            None,
+        )
+    };
+    let reduce =
+        |blocks: &[BlockMeta]| reduce_block_metas(blocks, BlockThresholds::default(), None);
+    let old = block(&[(0, 1)], &[0]);
+    let new = block(&[(0, 2), (1, 10)], &[0, 1]);
+    let no_stats = block(&[(0, 3)], &[0, 1]);
+
+    // `old` does not store the column and counts as the default 5.
+    let blocks = [old, new.clone()];
+    let summary = reduce(&blocks)?;
+    let Cow::Owned(mut stats) = defaults.segment_summary(&summary, &blocks) else {
+        panic!("expected the missing column statistics to be filled");
+    };
+    assert_eq!(stats.col_stats[&1].min(), &int(5));
+    assert_eq!(stats.col_stats[&1].max(), &int(10));
+    // A timestamp default without an offset, read in the time zone of each session, and
+    // an array leaf without a default are not completed, and do not keep the summary
+    // incomplete. A timestamp default with an offset is the same instant everywhere.
+    assert!(!stats.col_stats.contains_key(&2) && !stats.col_stats.contains_key(&3));
+    let utc = Scalar::Timestamp(1_704_067_200_000_000);
+    assert_eq!(stats.col_stats[&4].min(), &utc);
+    assert!(defaults.is_complete(&stats));
+
+    // `no_stats` stores the column without statistics: it stays unknown.
+    let blocks = [no_stats.clone(), new];
+    let summary = reduce(&blocks)?;
+    assert!(
+        !(defaults.segment_summary(&summary, &blocks))
+            .col_stats
+            .contains_key(&1)
+    );
+    // And subtracting those rows leaves it unknown.
+    reducers::deduct_statistics_mut(&mut stats, &reduce(&[no_stats])?);
+    assert!(!stats.col_stats.contains_key(&1));
+
+    // So does subtracting more NULLs than counted, as older versions could count.
+    let with_nulls = |row_count, null_count| Statistics {
+        row_count,
+        col_stats: HashMap::from([(
+            1,
+            ColumnStatistics::new(int(5), int(5), null_count, 0, None),
+        )]),
+        ..Default::default()
+    };
+    let mut stats = with_nulls(3, 1);
+    reducers::deduct_statistics_mut(&mut stats, &with_nulls(2, 2));
+    assert!(!stats.col_stats.contains_key(&1));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_column_statistics_complete_with_literal_defaults() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx: Arc<dyn TableContext> = fixture.new_query_ctx().await?;
+    let timestamp = TableDataType::Timestamp;
+    let timestamp_tz = TableDataType::TimestampTz;
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let pair = TableDataType::Tuple {
+        fields_name: vec!["ts".to_string(), "n".to_string()],
+        fields_type: vec![timestamp.clone(), int.clone()],
+    };
+    for (data_type, default, complete) in [
+        (timestamp.clone(), "'2024-01-01 00:00:00'", false),
+        (timestamp.clone(), "'2024-01-01 00:00:00'::TIMESTAMP", false),
+        (
+            timestamp.clone(),
+            "to_timestamp('2024-01-01 00:00:00')",
+            false,
+        ),
+        (timestamp.clone(), "'2024-01-01 00:00:00+00:00'", true),
+        (timestamp.clone(), "'2024-02-30 00:00:00+00:00'", false),
+        (timestamp.wrap_nullable(), "NULL", true),
+        (timestamp_tz.clone(), "'2024-01-01T08:00:00+0800'", true),
+        // As DDL stores a TIMESTAMP_TZ value.
+        (
+            timestamp_tz.clone(),
+            "'2024-01-01 08:00:00.000000 +0800'",
+            true,
+        ),
+        (timestamp_tz, "'2024-01-01 08:00:00'", false),
+        (TableDataType::Date, "'2024-01-01'", true),
+        (TableDataType::Date, "'2024-02-30'", false),
+        (int.clone(), "-5", true),
+        (int.clone(), "1.9", false),
+        (
+            int,
+            "to_minute(to_timestamp('2024-01-01 00:00:00+00:00'))",
+            false,
+        ),
+        (pair.clone(), "('2024-01-01T00:00:00Z', -5)", true),
+        (pair, "('2024-01-01 00:00:00', -5)", false),
+    ] {
+        let field = TableField::new("a", data_type).with_default_expr(Some(default.to_string()));
+        let schema = TableSchema::new(vec![field]);
+        let defaults = ColumnDefaults::of_fields(ctx.clone(), &schema, |_| true);
+        let mut summary = Statistics {
+            row_count: 2,
+            ..Default::default()
+        };
+        defaults.complete_new_columns(&mut summary);
+        for id in schema.field(0).leaf_column_ids() {
+            assert_eq!(summary.col_stats.contains_key(&id), complete, "{default}");
+        }
+    }
     Ok(())
 }
 

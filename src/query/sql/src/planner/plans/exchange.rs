@@ -20,8 +20,10 @@ use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::PhysicalProperty;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 
@@ -49,9 +51,26 @@ impl Operator for Exchange {
     }
 
     fn derive_relational_prop(&self, rel_expr: &RelExpr) -> Result<Arc<RelationalProperty>> {
-        rel_expr.derive_relational_prop_child(0)
+        let child_prop = rel_expr.derive_relational_prop_child(0)?;
+        let outer_columns =
+            self.derive_outer_columns(child_prop.outer_columns.clone(), &child_prop.output_columns);
+        let mut used_columns = child_prop.used_columns.clone();
+        used_columns.extend(self.scalar_expr_iter().flat_map(ScalarExpr::used_columns));
+        Ok(Arc::new(RelationalProperty {
+            output_columns: child_prop.output_columns.clone(),
+            outer_columns,
+            used_columns,
+            orderings: child_prop.orderings.clone(),
+            partition_orderings: child_prop.partition_orderings.clone(),
+        }))
     }
 
+    fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
+        rel_expr.derive_cardinality_child(0, stat_ctx)
+    }
+}
+
+impl PhysicalOperator for Exchange {
     fn derive_physical_prop(&self, _rel_expr: &RelExpr) -> Result<PhysicalProperty> {
         Ok(PhysicalProperty {
             distribution: match self {
@@ -63,9 +82,5 @@ impl Operator for Exchange {
                 Exchange::Merge | Exchange::MergeSort => Distribution::Serial,
             },
         })
-    }
-
-    fn derive_stats(&self, rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
-        rel_expr.derive_cardinality_child(0)
     }
 }

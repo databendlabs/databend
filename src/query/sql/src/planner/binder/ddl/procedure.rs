@@ -34,6 +34,7 @@ use databend_common_ast::parser::tokenize_sql;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
+use databend_common_expression::resolve_type_name;
 use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -48,10 +49,12 @@ use databend_common_users::UserApiProvider;
 
 use crate::BindContext;
 use crate::Binder;
+use crate::NameResolutionContext;
 use crate::ScalarExpr;
 use crate::TypeChecker;
 use crate::binder::show::get_show_options;
 use crate::meta_service_error;
+use crate::planner::apply_statement_settings;
 use crate::plans::CallProcedurePlan;
 use crate::plans::ConstantExpr;
 use crate::plans::CreateProcedurePlan;
@@ -61,7 +64,6 @@ use crate::plans::ExecuteImmediatePlan;
 use crate::plans::Plan;
 use crate::plans::RewriteKind;
 use crate::plans::SubqueryType;
-use crate::resolve_type_name;
 
 impl Binder {
     #[async_backtrace::framed]
@@ -83,6 +85,20 @@ impl Binder {
             }
         };
 
+        let (masked_script, secrets) =
+            databend_common_ast::parser::mask_raw_sql_with_secrets(&script);
+        // Errors are returned as is; query history and logs scrub them.
+        self.ctx.add_query_secrets(secrets);
+        // Record the evaluated SQL, not a concat()/variable expression which
+        // may split a password across multiple literals. Attach before parsing
+        // so malformed inner scripts are safe too.
+        self.ctx.attach_query_str(
+            databend_common_catalog::query_kind::QueryKind::Other,
+            format!(
+                "EXECUTE IMMEDIATE {}",
+                databend_common_ast::ast::quote::QuotedString(&masked_script, '\'')
+            ),
+        );
         let settings = self.ctx.get_settings();
         let sql_dialect = settings.get_sql_dialect()?;
         let tokens = tokenize_sql(&script)?;
@@ -102,7 +118,13 @@ impl Binder {
                 })))
             }
             ScriptBlockOrStmt::Statement(stmt) => {
-                let binder = self.clone();
+                apply_statement_settings(self.ctx.clone(), &stmt)?;
+                let binder = Self {
+                    name_resolution_ctx: NameResolutionContext::try_from(
+                        self.ctx.get_settings().as_ref(),
+                    )?,
+                    ..self.clone()
+                };
                 binder.bind(&stmt).await
             }
         }
@@ -128,7 +150,7 @@ impl Binder {
 
         Ok(Plan::CreateProcedure(Box::new(CreateProcedurePlan {
             create_option: create_option.clone().into(),
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
             meta,
         })))
@@ -140,7 +162,7 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         Ok(Plan::DropProcedure(Box::new(DropProcedurePlan {
             if_exists: *if_exists,
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
             old_name: ProcedureNameIdent::new(tenant, ProcedureIdentity::from(name.clone())),
         })))
@@ -151,7 +173,7 @@ impl Binder {
 
         let tenant = self.ctx.get_tenant();
         Ok(Plan::DescProcedure(Box::new(DescProcedurePlan {
-            tenant: tenant.to_owned(),
+            tenant: tenant.clone(),
             name: generate_procedure_name_ident(&tenant, name)?,
         })))
     }
@@ -191,9 +213,9 @@ impl Binder {
         )?;
         let mut arg_types = Vec::with_capacity(arguments.len());
         for argument in arguments {
-            let box (arg, mut arg_type) = type_checker.resolve(argument)?;
+            let deref!((arg, mut arg_type)) = type_checker.resolve(argument)?;
             if let ScalarExpr::SubqueryExpr(subquery) = &arg {
-                if subquery.typ == SubqueryType::Scalar && !arg.data_type()?.is_nullable() {
+                if subquery.typ == SubqueryType::Scalar && !arg.data_type().is_nullable() {
                     arg_type = arg_type.wrap_nullable();
                 }
             }
@@ -257,7 +279,7 @@ impl Binder {
 
         let args = arguments
             .iter()
-            .zip(casts_to_apply.into_iter())
+            .zip(casts_to_apply)
             .map(|(expr, cast)| match cast {
                 Some(target_type) => Expr::Cast {
                     span: expr.span(),
@@ -369,7 +391,7 @@ fn resolve_procedure_candidate(
                 && common_super_type(
                     actual.clone(),
                     target.clone(),
-                    &BUILTIN_FUNCTIONS.default_cast_rules,
+                    BUILTIN_FUNCTIONS.default_cast_rules(),
                 )
                 .is_some_and(|common| common == target)
             {
@@ -384,7 +406,7 @@ fn resolve_procedure_candidate(
             return Ok((
                 GetProcedureReply {
                     id: *candidate.ident.procedure_id(),
-                    procedure_meta: candidate.meta.clone(),
+                    procedure_meta: candidate.meta,
                 },
                 casts,
             ));

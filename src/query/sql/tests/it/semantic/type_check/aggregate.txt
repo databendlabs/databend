@@ -1,3 +1,73 @@
+=== listagg_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: listagg(text, '|')
+status: ok
+scalar: listagg(text, '|')
+type: String NULL
+
+=== group_concat_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: group_concat(text, '|')
+status: ok
+scalar: group_concat(text, '|')
+type: String NULL
+
+=== string_agg_distinct_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: string_agg_distinct(text, '|')
+status: ok
+scalar: string_agg_distinct(text, '|')
+type: String NULL
+
+=== listagg_distinct_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: listagg_distinct(text, '|')
+status: ok
+scalar: listagg_distinct(text, '|')
+type: String NULL
+
+=== group_concat_distinct_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: group_concat_distinct(text, '|')
+status: ok
+scalar: group_concat_distinct(text, '|')
+type: String NULL
+
+=== string_agg_state_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: string_agg_state(text, '|')
+status: ok
+scalar: string_agg_state(text, '|')
+type: AggregateState(string_agg('|'), String NULL)
+
+=== histogram_distinct_legacy_buckets ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: histogram_distinct(number, 2)
+status: ok
+scalar: histogram_distinct(number, 2)
+type: String NULL
+
+=== histogram_state_legacy_buckets ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: histogram_state(number, 2)
+status: ok
+scalar: histogram_state(number, 2)
+type: AggregateState(histogram(2), Int64 NULL)
+
+=== histogram_semantic_distinct_legacy_buckets ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: histogram(distinct number, 2)
+status: ok
+scalar: histogram(DISTINCT number, 2)
+type: String NULL
+
+=== listagg_filter_legacy_delimiter ===
+description: Legacy configuration arguments should become params before aggregate construction.
+sql: listagg(text, '|') FILTER (WHERE flag)
+status: ok
+scalar: listagg(text, '|') FILTER ( WHERE flag )
+type: String NULL
+
 === count_star_removes_count_args ===
 description: count(*) should type check through the aggregate path that removes redundant count arguments.
 sql: count(*)
@@ -5,15 +75,15 @@ status: ok
 scalar: COUNT(*)
 type: UInt64
 
-=== count_distinct_rewrites_to_count_distinct ===
-description: count(distinct x) should select the count_distinct aggregate implementation.
+=== count_distinct_resolves_named_target ===
+description: A semantic count DISTINCT request should resolve to the visibly named count_distinct implementation.
 sql: count(distinct number)
 status: ok
 scalar: count(DISTINCT number)
 type: UInt64
 
-=== sum_distinct_uses_distinct_aggregate_name ===
-description: A non-count DISTINCT aggregate should append the _distinct suffix during type checking.
+=== sum_distinct_resolves_named_target ===
+description: A semantic sum DISTINCT request should use the resolved sum_distinct implementation name.
 sql: sum(distinct number)
 status: ok
 scalar: sum(DISTINCT number)
@@ -53,6 +123,13 @@ sql: sum(number) FILTER (WHERE flag)
 status: ok
 scalar: sum(number) FILTER ( WHERE flag )
 type: Int64 NULL
+
+=== aggregate_filter_preserves_json_arrow_argument ===
+description: A JSON-arrow argument before FILTER should remain an ordinary aggregate argument.
+sql: json_object_agg(text, parse_json(text) -> 'v') FILTER (WHERE flag)
+status: ok
+scalar: json_object_agg(text, parse_json(text) -> 'v') FILTER ( WHERE flag )
+type: Variant
 
 === count_star_filter_lowers_to_count_if ===
 description: COUNT(*) FILTER should add a constant count argument before the filter predicate.
@@ -122,21 +199,49 @@ description: FILTER on an aggregate that already targets a combinator (sum_if) s
 sql: sum_if(number, flag) FILTER (WHERE flag)
 status: error
 code: 1065
-message: FILTER clause is not supported for aggregate combinator `sum_if`
+message: FILTER clause is not supported for aggregate function `sum_if`
 
-=== distinct_aggregate_order_by_reports_unsupported ===
-description: Parser accepts DISTINCT aggregate ORDER BY, but execution semantics are not wired yet.
+=== aggregate_without_if_route_filter_reports_unsupported ===
+description: FILTER should be rejected when the aggregate does not advertise support for the _if route.
+sql: sum0(number) FILTER (WHERE flag)
+status: error
+code: 1065
+message: FILTER clause is not supported for aggregate function `sum0`
+
+=== distinct_aggregate_order_by_requires_argument ===
+description: DISTINCT aggregate ORDER BY must reference an argument because independent sort keys cannot be recovered after deduplication.
 sql: string_agg(DISTINCT text ORDER BY number)
 status: error
-code: 1005
-message: DISTINCT aggregate ORDER BY is not supported
+code: 1065
+message: in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list
+
+=== distinct_aggregate_order_by_argument ===
+description: DISTINCT aggregate ORDER BY on its own argument is accepted, following PostgreSQL.
+sql: string_agg(DISTINCT text ORDER BY text DESC)
+status: ok
+scalar: string_agg(DISTINCT text) WITHIN GROUP ( ORDER BY text DESC )
+type: String NULL
+
+=== listagg_distinct_within_group_argument ===
+description: DISTINCT WITHIN GROUP ORDER BY on the aggregated argument is accepted after the delimiter becomes a param.
+sql: listagg(DISTINCT text, ',') WITHIN GROUP (ORDER BY text)
+status: ok
+scalar: listagg(DISTINCT text, ',') WITHIN GROUP ( ORDER BY text )
+type: String NULL
+
+=== distinct_aggregate_order_by_mixed_keys_requires_argument ===
+description: Every DISTINCT aggregate ORDER BY key must be an argument, not only the first one.
+sql: listagg(DISTINCT text, ',') WITHIN GROUP (ORDER BY text, number)
+status: error
+code: 1065
+message: in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list
 
 === count_distinct_aggregate_order_by_reports_unsupported ===
-description: DISTINCT aggregate ORDER BY should be rejected before ordered aggregate function validation.
+description: ORDER BY is only allowed for WITHIN GROUP aggregates, with or without DISTINCT.
 sql: count(DISTINCT number ORDER BY delta)
 status: error
-code: 1005
-message: DISTINCT aggregate ORDER BY is not supported
+code: 1065
+message: only aggregate functions allowed in within group syntax
 
 === aggregate_parameter_must_be_constant ===
 description: Parameterized aggregate arguments should be constant before aggregate resolution.

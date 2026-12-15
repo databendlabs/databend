@@ -18,11 +18,11 @@ use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ConstantFolder;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
+use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_functions::aggregates::AggregateFunctionFactory;
+use databend_common_functions::aggregates::AGGR_REGISTRY;
 use smallvec::smallvec;
 
 use super::CoreDisplayExprArg;
@@ -39,37 +39,52 @@ use super::TypeChecker;
 use super::date::AdjacentDayFunction;
 use super::date::DateArithmeticFunction;
 use super::literal::infer_literal_data_type;
+use super::scalar_fold::BoundScalar;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::can_lower_binary_op;
 use super::variant::json_op_core_function;
+use super::with_semantic_span;
+use crate::NameResolutionContext;
+use crate::binder::ExprContext;
 use crate::plans::ScalarExpr;
 use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
 impl<'a> CoreExprArena<'a> {
-    pub(super) fn new(week_start: u64) -> Self {
-        Self {
-            nodes: Vec::new(),
-            week_start,
-            aggregate_function_factory: AggregateFunctionFactory::instance(),
-            in_lambda_function: false,
-        }
+    pub(super) fn new(week_start: u64, name_resolution_ctx: &NameResolutionContext) -> Self {
+        Self::with_aggregate_function_registry(week_start, &AGGR_REGISTRY, name_resolution_ctx)
     }
 
-    pub(super) fn with_aggregate_function_factory(
+    /// An arena for expressions that `adapter` type checks with
+    /// `name_resolution_ctx`.
+    pub(crate) fn for_adapter<A: TypeCheckAdapter>(
+        adapter: &A,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Result<Self> {
+        Ok(Self::with_aggregate_function_registry(
+            adapter.function_context()?.week_start as u64,
+            adapter.aggregate_function_registry(),
+            name_resolution_ctx,
+        ))
+    }
+
+    pub(super) fn with_aggregate_function_registry(
         week_start: u64,
-        aggregate_function_factory: &'static AggregateFunctionFactory,
+        aggregate_function_registry: &'static AggregateRegistry,
+        name_resolution_ctx: &NameResolutionContext,
     ) -> Self {
         Self {
             nodes: Vec::new(),
             week_start,
-            aggregate_function_factory,
-            in_lambda_function: false,
+            reads_session_context: false,
+            context_deps: ContextDeps::EMPTY,
+            aggregate_function_registry,
+            name_resolution_ctx: name_resolution_ctx.clone(),
         }
     }
 
     #[recursive::recursive]
-    pub(super) fn lower_ast_expr(&mut self, expr: &'a Expr) -> Result<CoreExprId> {
+    pub(crate) fn lower_ast_expr(&mut self, expr: &'a Expr) -> Result<CoreExprId> {
         let id = match expr {
             Expr::ColumnRef { span, column } => self.alloc(CoreExpr::ColumnRef {
                 span: *span,
@@ -361,26 +376,15 @@ impl<'a> CoreExprArena<'a> {
         func: &'a ASTFunctionCall,
     ) -> Result<CoreExprId> {
         let func_name = func.name.name.to_ascii_lowercase();
-        self.ensure_window_not_in_lambda(span, func.window.is_some())?;
         if let Some(expr) = self.try_lower_udf_call(span, &func_name, func)? {
             return Ok(expr);
         }
 
-        if func.filter.is_some() && !self.aggregate_function_factory.contains(&func_name) {
+        if func.filter.is_some() && !self.aggregate_function_registry.contains(&func_name) {
             return Err(ErrorCode::SemanticError(
                 "FILTER clause is only supported for aggregate functions",
             )
             .set_span(span));
-        }
-
-        if func.distinct
-            && !func.order_by.is_empty()
-            && self.aggregate_function_factory.contains(&func_name)
-        {
-            return Err(
-                ErrorCode::SyntaxException("DISTINCT aggregate ORDER BY is not supported")
-                    .set_span(span),
-            );
         }
 
         self.ensure_within_group_function_call(span, &func_name, !func.order_by.is_empty())?;
@@ -388,7 +392,7 @@ impl<'a> CoreExprArena<'a> {
             span,
             &func_name,
             func.window.is_some(),
-            self.aggregate_function_factory.contains(&func_name),
+            self.aggregate_function_registry.contains(&func_name),
         )?;
 
         if let Some(expr) =
@@ -507,30 +511,137 @@ impl<'a> CoreExprArena<'a> {
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    #[recursive::recursive]
+    /// Bind a node to a scalar and the type it reports, through
+    /// [`Self::resolve_core_bound`] like every node.
     pub(super) fn resolve_core(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        match arena.get(id) {
+        self.resolve_core_bound(arena, id)
+            .map(BoundScalar::into_pair)
+    }
+
+    /// Shared entry for binding, including grouping-key input memoization.
+    /// Ordinary scalars carry facts from their children and cached input forms;
+    /// specialized producers derive facts from their bound result.
+    #[recursive::recursive]
+    pub(super) fn resolve_core_bound(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+    ) -> Result<BoundScalar> {
+        match self.grouping_key_input_scope() {
+            Some(scope) => self.resolve_grouping_key_form_node(arena, id, scope),
+            None => self.resolve_core_bound_node(arena, id),
+        }
+    }
+
+    /// Bind below the input memo boundary, still matching enclosing scopes.
+    pub(super) fn resolve_core_bound_node(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+    ) -> Result<BoundScalar> {
+        if let Some(bound) = self.try_resolve_grouping_key(arena, id)? {
+            return Ok(bound);
+        }
+        // Ordinary scalars return above, from kernels over bound children;
+        // the other nodes have specialized traversals, which keep their
+        // context and validation order, and derive facts from the result.
+        let mut result = match arena.get(id) {
             CoreExpr::Literal { span, value } => {
                 let (value, data_type) = infer_literal_data_type(value.clone());
-                Ok(Box::new((
-                    crate::plans::ConstantExpr { span: *span, value }.into(),
+                return Ok(BoundScalar::constant(
+                    crate::plans::ConstantExpr { span: *span, value },
                     data_type,
-                )))
+                ));
             }
-            CoreExpr::Array { span, exprs } => self.resolve_array(arena, *span, exprs),
-            CoreExpr::Map { span, kvs } => self.resolve_map(arena, *span, kvs),
-            CoreExpr::Tuple { span, exprs } => self.resolve_tuple(arena, *span, exprs),
+            CoreExpr::Call {
+                span,
+                func_name,
+                args,
+            } => {
+                if let Some(result) = self.try_resolve_call(arena, *span, func_name, args) {
+                    return result.map(|pair| self.bind_derived_pair(pair));
+                }
+                if func_name.eq_ignore_ascii_case("grouping") {
+                    return self.resolve_grouping(arena, *span, func_name, args);
+                }
+                let bound_args = args
+                    .iter()
+                    .map(|arg| self.resolve_core_bound(arena, *arg))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.resolve_call(*span, func_name, bound_args);
+            }
+            CoreExpr::ScalarFunction {
+                span,
+                func_name,
+                params,
+                args,
+            } => {
+                let params = self.resolve_core_function_params(arena, *span, params, "scalar")?;
+                let args = args
+                    .iter()
+                    .map(|arg| self.resolve_core_bound(arena, *arg))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.resolve_bound_function_call(*span, func_name, params, args);
+            }
+            CoreExpr::Cast {
+                span,
+                is_try,
+                expr,
+                target_type,
+            } => {
+                // The pushdown binds the base of the access directly, which
+                // would skip matching the access itself to a grouping key, and
+                // checking that the column it reads is grouped.
+                if !self.in_active_grouping_scope()
+                    && let Some(result) = self.try_resolve_variant_cast_pushdown(
+                        arena,
+                        *span,
+                        *expr,
+                        target_type,
+                        *is_try,
+                    )?
+                {
+                    return Ok(self.bind_derived_pair(result));
+                }
+                let child = self.resolve_core_bound(arena, *expr)?;
+                return self.resolve_bound_cast(*span, child, target_type, *is_try);
+            }
+            CoreExpr::Array { span, exprs } => {
+                let arguments = exprs
+                    .iter()
+                    .map(|expr| self.resolve_core(arena, *expr).map(|resolved| *resolved))
+                    .collect::<Result<Vec<_>>>()?;
+                self.resolve_array(*span, arguments)
+            }
+            CoreExpr::Map { span, kvs } => {
+                let mut keys = Vec::with_capacity(kvs.len());
+                let mut vals = Vec::with_capacity(kvs.len());
+                for (key, value) in kvs {
+                    let deref!((key, _)) = self.resolve_literal(*span, key)?;
+                    keys.push(key);
+                    let deref!((value, _)) = self.resolve_core(arena, *value)?;
+                    vals.push(value);
+                }
+                self.resolve_map(*span, keys, vals)
+            }
+            CoreExpr::Tuple { span, exprs } => {
+                let arguments = exprs
+                    .iter()
+                    .map(|expr| self.resolve_core(arena, *expr).map(|resolved| resolved.0))
+                    .collect::<Result<Vec<_>>>()?;
+                self.resolve_tuple(*span, arguments)
+            }
             CoreExpr::MapAccess {
                 span,
                 expr_span,
                 expr,
                 paths,
             } => {
-                let box (scalar, data_type) = self.resolve_core(arena, *expr)?;
+                let deref!((scalar, data_type)) = self.resolve_core(arena, *expr)?;
                 self.resolve_map_access_from_scalar(
                     *span,
                     *expr_span,
@@ -539,30 +650,20 @@ where A: TypeCheckAdapter
                     paths.clone(),
                 )
             }
-            CoreExpr::Call {
-                span,
-                func_name,
-                args,
-            } => self.resolve_call(arena, *span, func_name, args),
             CoreExpr::SetReturningFunction {
                 span,
                 func_name,
                 args,
-            } => self.resolve_set_returning_function(arena, *span, func_name, args),
-            CoreExpr::ScalarFunction {
-                span,
-                func_name,
-                params,
-                args,
-            } => self.resolve_scalar_function(arena, *span, func_name, params, args),
-            CoreExpr::Cast {
-                span,
-                is_try,
-                expr,
-                target_type,
             } => {
-                let box (scalar, data_type) = self.resolve_core(arena, *expr)?;
-                self.resolve_cast_expr(*span, scalar, data_type, target_type, *is_try)
+                self.check_set_returning_function(*span)?;
+                let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
+                let original_context = self
+                    .bind_context
+                    .replace_expr_context(ExprContext::InSetReturningFunction { alias_first });
+                let arguments_result = self.resolve_expr_args(arena, args);
+                self.bind_context.expr_context = original_context;
+                let (arguments, _) = arguments_result?;
+                self.resolve_set_returning_function(*span, func_name, arguments)
             }
             CoreExpr::AggregateFunction {
                 display_name,
@@ -589,13 +690,17 @@ where A: TypeCheckAdapter
                 Ok(Box::new((agg_func.into(), data_type)))
             }
             CoreExpr::ColumnRef { span, column } => self.resolve_column_ref(*span, column),
-            CoreExpr::SpecialFunction { span, function } => function.resolve(self, arena, *span),
+            CoreExpr::SpecialFunction { span, function } => function
+                .resolve(self, arena, *span)
+                .map_err(|err| with_semantic_span(err, *span)),
             CoreExpr::UdfCall {
                 span,
                 name,
                 args,
+                ast_args,
+                has_window,
                 filter,
-            } => self.resolve_udf_call(arena, *span, name, args, *filter),
+            } => self.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter),
             CoreExpr::LambdaFunction {
                 span,
                 func_name,
@@ -613,9 +718,9 @@ where A: TypeCheckAdapter
             CoreExpr::SearchFunction { span, function } => {
                 self.resolve_core_search_function(arena, *span, function)
             }
-            CoreExpr::AsyncFunction { span, function } => {
-                self.resolve_async_function(arena, *span, function)
-            }
+            CoreExpr::AsyncFunction { span, function } => self
+                .resolve_async_function(arena, *span, function)
+                .map_err(|err| with_semantic_span(err, *span)),
             CoreExpr::InList {
                 span,
                 expr,
@@ -634,6 +739,7 @@ where A: TypeCheckAdapter
                     .transpose()?
                     .map(|resolved| *resolved);
                 self.resolve_subquery(*span, *typ, subquery, child_expr, compare_op.clone())
+                    .map_err(|err| with_semantic_span(err, *span))
             }
             CoreExpr::AggregateWindowFunction {
                 display_name,
@@ -686,7 +792,9 @@ where A: TypeCheckAdapter
                 .into(),
                 DataType::String,
             ))),
-        }
+        }?;
+        self.rewrite_grouped_output(&mut result.0)?;
+        Ok(self.bind_derived_pair(result))
     }
 
     pub(super) fn resolve_expr_args(
@@ -697,7 +805,7 @@ where A: TypeCheckAdapter
         let mut scalars = Vec::with_capacity(args.len());
         let mut data_types = Vec::with_capacity(args.len());
         for arg in args {
-            let box (scalar, data_type) = self.resolve_core(arena, *arg)?;
+            let deref!((scalar, data_type)) = self.resolve_core(arena, *arg)?;
             scalars.push(scalar);
             data_types.push(data_type);
         }
@@ -713,18 +821,15 @@ where A: TypeCheckAdapter
     ) -> Result<Vec<Scalar>> {
         let mut new_params = Vec::with_capacity(params.len());
         for (display_name, param) in params {
-            let box (scalar, _) = self.resolve_core(arena, *param)?;
-            let expr = scalar.as_expr()?;
-            let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
-            let constant = expr
-                .into_constant()
-                .map_err(|_| {
+            let param = self.resolve_core_bound(arena, *param)?;
+            let (constant, _) = self
+                .bound_constant_value(&param.scalar, &param.facts)
+                .ok_or_else(|| {
                     ErrorCode::SemanticError(format!(
                         "invalid parameter {display_name} for {kind} function, expected constant",
                     ))
                     .set_span(span)
-                })?
-                .scalar;
+                })?;
             new_params.push(constant);
         }
         Ok(new_params)
@@ -745,13 +850,13 @@ mod tests {
     fn assert_sql_lowers_to(sql: &str, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0);
+        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         check(&arena, root);
     }
 
     fn assert_expr_lowers_to(expr: &Expr, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
-        let mut arena = CoreExprArena::new(0);
+        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(expr).unwrap();
         check(&arena, root);
     }
@@ -759,7 +864,7 @@ mod tests {
     fn assert_sql_lower_error_contains(sql: &str, expected: &str) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0);
+        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
         let err = match arena.lower_ast_expr(&expr) {
             Ok(_) => panic!("expected lower to fail for `{sql}`"),
             Err(err) => err,
@@ -981,6 +1086,10 @@ mod tests {
             assert!(matches!(arena.get(root), CoreExpr::SearchFunction { .. }));
         });
 
+        assert_sql_lowers_to("sleep(0.01)", |arena, root| {
+            assert!(matches!(arena.get(root), CoreExpr::AsyncFunction { .. }));
+        });
+
         assert_sql_lowers_to("nextval(seq)", |arena, root| {
             assert!(matches!(arena.get(root), CoreExpr::AsyncFunction { .. }));
         });
@@ -994,6 +1103,61 @@ mod tests {
 
         assert_sql_lowers_to("abs(DISTINCT 1)", |arena, root| {
             assert!(matches!(arena.get(root), CoreExpr::ScalarFunction { .. }));
+        });
+    }
+
+    #[test]
+    fn lowers_trailing_lambda_through_the_existing_lambda_path() {
+        assert_sql_lowers_to(
+            "json_path_transform(doc, path, value -> value + 1)",
+            |arena, root| {
+                let CoreExpr::LambdaFunction {
+                    args,
+                    lambda_params,
+                    lambda_expr,
+                    ..
+                } = arena.get(root)
+                else {
+                    panic!("json_path_transform should lower as a lambda function");
+                };
+                assert_eq!(args.len(), 2);
+                assert_eq!(lambda_params[0], "value");
+                assert!(matches!(arena.get(*lambda_expr), CoreExpr::Call {
+                    func_name: "plus",
+                    ..
+                }));
+            },
+        );
+
+        assert_sql_lowers_to(
+            "json_path_transform(doc, path, value -> value -> 'name')",
+            |arena, root| {
+                let CoreExpr::LambdaFunction { lambda_expr, .. } = arena.get(root) else {
+                    panic!("json_path_transform should lower as a lambda function");
+                };
+                assert!(matches!(arena.get(*lambda_expr), CoreExpr::Call {
+                    func_name: "get",
+                    ..
+                }));
+            },
+        );
+
+        assert_sql_lower_error_contains(
+            "array_transform(arr, (value -> value) + 1)",
+            "must have a lambda expression",
+        );
+        assert_sql_lowers_to("to_string(doc -> 'key')", |arena, root| {
+            assert!(matches!(arena.get(root), CoreExpr::Call { .. }));
+        });
+        assert_sql_lowers_to("concat(a, b, doc -> 'key')", |arena, root| {
+            let CoreExpr::Call { args, .. } = arena.get(root) else {
+                panic!("concat should lower as a scalar function");
+            };
+            assert_eq!(args.len(), 3);
+            assert!(matches!(arena.get(args[2]), CoreExpr::Call {
+                func_name: "get",
+                ..
+            }));
         });
     }
 

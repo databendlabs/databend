@@ -15,6 +15,8 @@
 //! Principal is a user or role that accesses an entity.
 
 mod connection;
+mod external_access;
+pub use external_access::*;
 mod file_format;
 mod network_policy;
 mod ownership_info;
@@ -65,7 +67,6 @@ pub mod user_defined_file_format_ident;
 pub mod user_setting_ident;
 pub mod user_stage_ident;
 pub mod user_token;
-pub mod user_token_ident;
 
 pub use auto_increment::AutoIncrementKey;
 pub use connection::*;

@@ -22,10 +22,13 @@ pub mod date;
 pub mod decimal;
 pub mod empty_array;
 pub mod empty_map;
+pub mod encoded;
 pub mod generic;
 pub mod geography;
 pub mod geometry;
 pub mod interval;
+pub mod jsonb_codec;
+pub mod jsonb_writer;
 pub mod map;
 pub mod null;
 pub mod nullable;
@@ -35,14 +38,19 @@ pub mod opaque;
 pub mod simple_type;
 pub mod string;
 pub mod timestamp;
+pub mod timestamp_ntz;
 pub mod timestamp_tz;
 pub mod tuple;
+pub mod type_name;
 pub mod variant;
 pub mod vector;
 pub mod zero_size_type;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Debug;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::hash::Hash;
 use std::iter::TrustedLen;
 use std::ops::Deref;
@@ -51,7 +59,10 @@ use std::ops::Range;
 
 use databend_common_ast::ast::TypeName;
 pub use databend_common_base::base::OrderedFloat;
+use databend_common_column::types::months_days_micros;
+use databend_common_column::types::timestamp_tz as TimestampTzScalar;
 use databend_common_exception::ErrorCode;
+use databend_common_frozen_api::FrozenAPI;
 pub use databend_common_io::deserialize_bitmap;
 use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
@@ -72,6 +83,11 @@ pub use self::date::DateType;
 pub use self::decimal::*;
 pub use self::empty_array::EmptyArrayType;
 pub use self::empty_map::EmptyMapType;
+pub use self::encoded::DictColumn;
+pub use self::encoded::EncodedColumn;
+pub use self::encoded::EncodedView;
+pub use self::encoded::ForColumn;
+pub use self::encoded::NarrowBuffer;
 pub use self::generic::GenericType;
 pub use self::geography::GeographyColumn;
 pub use self::geography::GeographyType;
@@ -88,6 +104,7 @@ use self::simple_type::*;
 pub use self::string::StringColumn;
 pub use self::string::StringType;
 pub use self::timestamp::TimestampType;
+pub use self::timestamp_ntz::TimestampNtzType;
 pub use self::timestamp_tz::TimestampTzType;
 pub use self::tuple::*;
 pub use self::variant::VariantType;
@@ -106,10 +123,154 @@ use crate::types::date::DATE_MAX;
 use crate::types::date::DATE_MIN;
 use crate::types::timestamp::TIMESTAMP_MAX;
 use crate::types::timestamp::TIMESTAMP_MIN;
+use crate::types::timestamp_ntz::TIMESTAMP_NTZ_MAX;
+use crate::types::timestamp_ntz::TIMESTAMP_NTZ_MIN;
 use crate::values::Column;
 use crate::values::Scalar;
 
 pub type GenericMap = [DataType];
+
+/// Aggregate function parameters persisted through an explicitly tagged protobuf representation.
+/// Rust enum ordering and serde layouts are not part of the on-disk format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FrozenAPI)]
+pub enum AggregateFunctionParam {
+    Null,
+    Number(NumberScalar),
+    Decimal(DecimalScalar),
+    Timestamp(i64),
+    TimestampTz(TimestampTzScalar),
+    Date(i32),
+    Interval(months_days_micros),
+    Boolean(bool),
+    Binary(Vec<u8>),
+    String(String),
+    Bitmap(Vec<u8>),
+    Tuple(Vec<AggregateFunctionParam>),
+    Variant(Vec<u8>),
+    Geometry(Vec<u8>),
+}
+
+impl AggregateFunctionParam {
+    pub fn interval_from_parts(months: i32, days: i32, microseconds: i64) -> Self {
+        Self::Interval(months_days_micros::new(months, days, microseconds))
+    }
+
+    pub fn timestamp_tz_from_parts(timestamp: i64, offset: i32) -> Self {
+        Self::TimestampTz(TimestampTzScalar::new(timestamp, offset))
+    }
+}
+
+impl TryFrom<Scalar> for AggregateFunctionParam {
+    type Error = ErrorCode;
+
+    fn try_from(value: Scalar) -> Result<Self, Self::Error> {
+        Ok(match value {
+            Scalar::Null => Self::Null,
+            Scalar::Number(value) => Self::Number(value),
+            Scalar::Decimal(value) => Self::Decimal(value),
+            Scalar::Timestamp(value) => Self::Timestamp(value),
+            Scalar::TimestampTz(value) => Self::TimestampTz(value),
+            Scalar::Date(value) => Self::Date(value),
+            Scalar::Interval(value) => Self::Interval(value),
+            Scalar::Boolean(value) => Self::Boolean(value),
+            Scalar::Binary(value) => Self::Binary(value),
+            Scalar::String(value) => Self::String(value),
+            Scalar::Bitmap(value) => Self::Bitmap(value),
+            Scalar::Tuple(values) => Self::Tuple(
+                values
+                    .into_iter()
+                    .map(Self::try_from)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Scalar::Variant(value) => Self::Variant(value),
+            Scalar::Geometry(value) => Self::Geometry(value),
+            value => {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "Aggregate function parameter type '{}' cannot be persisted",
+                    value.as_ref().infer_data_type()
+                )));
+            }
+        })
+    }
+}
+
+impl From<AggregateFunctionParam> for Scalar {
+    fn from(value: AggregateFunctionParam) -> Self {
+        match value {
+            AggregateFunctionParam::Null => Scalar::Null,
+            AggregateFunctionParam::Number(value) => Scalar::Number(value),
+            AggregateFunctionParam::Decimal(value) => Scalar::Decimal(value),
+            AggregateFunctionParam::Timestamp(value) => Scalar::Timestamp(value),
+            AggregateFunctionParam::TimestampTz(value) => Scalar::TimestampTz(value),
+            AggregateFunctionParam::Date(value) => Scalar::Date(value),
+            AggregateFunctionParam::Interval(value) => Scalar::Interval(value),
+            AggregateFunctionParam::Boolean(value) => Scalar::Boolean(value),
+            AggregateFunctionParam::Binary(value) => Scalar::Binary(value),
+            AggregateFunctionParam::String(value) => Scalar::String(value),
+            AggregateFunctionParam::Bitmap(value) => Scalar::Bitmap(value),
+            AggregateFunctionParam::Tuple(values) => {
+                Scalar::Tuple(values.into_iter().map(Scalar::from).collect())
+            }
+            AggregateFunctionParam::Variant(value) => Scalar::Variant(value),
+            AggregateFunctionParam::Geometry(value) => Scalar::Geometry(value),
+        }
+    }
+}
+
+impl Display for AggregateFunctionParam {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&Scalar::from(self.clone()), formatter)
+    }
+}
+
+impl Hash for AggregateFunctionParam {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Scalar::from(self.clone()).hash(state)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AggregateStateDataType {
+    pub function_name: String,
+    pub params: Vec<AggregateFunctionParam>,
+    pub argument_types: Vec<DataType>,
+    pub state_type: Box<DataType>,
+    /// Version of the serialized aggregate-state protocol.
+    ///
+    /// Version 0 is the protocol used before aggregate states carried an explicit version.
+    #[serde(default)]
+    pub state_version: u64,
+}
+
+impl AggregateStateDataType {
+    pub fn physical_type(&self) -> &DataType {
+        &self.state_type
+    }
+}
+
+pub(crate) fn collect_physical_types<T, F>(fields: &[T], physical_type: F) -> Option<Vec<T>>
+where
+    T: Clone + PartialEq,
+    F: for<'a> Fn(&'a T) -> Cow<'a, T>,
+{
+    let (index, physical_field) = fields.iter().enumerate().find_map(|(index, field)| {
+        let physical_field = physical_type(field);
+        (physical_field.as_ref() != field).then_some((index, physical_field))
+    })?;
+
+    Some(
+        fields[..index]
+            .iter()
+            .cloned()
+            .chain(std::iter::once(physical_field.into_owned()))
+            .chain(
+                fields[index + 1..]
+                    .iter()
+                    .map(|field| physical_type(field).into_owned()),
+            )
+            .collect(),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, EnumAsInner)]
 pub enum DataType {
@@ -123,6 +284,7 @@ pub enum DataType {
     Decimal(DecimalSize),
     Timestamp,
     TimestampTz,
+    TimestampNtz,
     Date,
     Nullable(Box<DataType>),
     Array(Box<DataType>),
@@ -135,6 +297,7 @@ pub enum DataType {
     Geography,
     Vector(VectorDataType),
     Opaque(usize),
+    AggregateState(Box<AggregateStateDataType>),
 
     // Used internally for generic types
     Generic(usize),
@@ -143,6 +306,69 @@ pub enum DataType {
 }
 
 impl DataType {
+    pub fn physical_type(&self) -> Cow<'_, DataType> {
+        match self {
+            DataType::AggregateState(state) => Cow::Borrowed(state.physical_type()),
+            DataType::Nullable(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(DataType::Nullable(Box::new(physical_inner.into_owned())))
+                }
+            }
+            DataType::Array(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(DataType::Array(Box::new(physical_inner.into_owned())))
+                }
+            }
+            DataType::Map(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(DataType::Map(Box::new(physical_inner.into_owned())))
+                }
+            }
+            DataType::Tuple(fields) => match collect_physical_types(fields, Self::physical_type) {
+                Some(fields) => Cow::Owned(DataType::Tuple(fields)),
+                None => Cow::Borrowed(self),
+            },
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    pub fn matches_physical_type(&self, data_type: &DataType) -> bool {
+        if self == data_type {
+            return true;
+        }
+
+        match (self, data_type) {
+            (DataType::AggregateState(state), data_type) => {
+                state.physical_type().matches_physical_type(data_type)
+            }
+            (DataType::Nullable(logical), DataType::Nullable(physical)) => {
+                logical.matches_physical_type(physical)
+            }
+            (DataType::Array(logical), DataType::Array(physical))
+            | (DataType::Map(logical), DataType::Map(physical)) => {
+                logical.matches_physical_type(physical)
+            }
+            (DataType::Tuple(logical), DataType::Tuple(physical))
+                if logical.len() == physical.len() =>
+            {
+                logical
+                    .iter()
+                    .zip(physical)
+                    .all(|(logical, physical)| logical.matches_physical_type(physical))
+            }
+            _ => false,
+        }
+    }
+
     pub fn wrap_nullable(&self) -> Self {
         match self {
             DataType::Null | DataType::Nullable(_) => self.clone(),
@@ -153,11 +379,11 @@ impl DataType {
     pub fn nest_wrap_nullable(&self) -> Self {
         match self {
             DataType::Null => self.clone(),
-            DataType::Nullable(box inner_ty) => inner_ty.nest_wrap_nullable(),
-            DataType::Array(box inner_ty) => Self::Nullable(Box::new(Self::Array(Box::new(
+            DataType::Nullable(deref!(inner_ty)) => inner_ty.nest_wrap_nullable(),
+            DataType::Array(deref!(inner_ty)) => Self::Nullable(Box::new(Self::Array(Box::new(
                 inner_ty.nest_wrap_nullable(),
             )))),
-            DataType::Map(box DataType::Tuple(inner_tys)) if inner_tys.len() == 2 => {
+            DataType::Map(deref!(DataType::Tuple(inner_tys))) if inner_tys.len() == 2 => {
                 let key_ty = inner_tys[0].clone();
                 let val_ty = inner_tys[1].nest_wrap_nullable();
                 Self::Nullable(Box::new(Self::Map(Box::new(Self::Tuple(vec![
@@ -190,6 +416,13 @@ impl DataType {
         }
     }
 
+    pub fn remove_nullable_ref(&self) -> &Self {
+        match self {
+            DataType::Nullable(deref!(inner)) => inner,
+            _ => self,
+        }
+    }
+
     pub fn unnest(&self) -> Self {
         match self {
             DataType::Array(ty) => ty.unnest(),
@@ -210,6 +443,7 @@ impl DataType {
             | DataType::Decimal(_)
             | DataType::Timestamp
             | DataType::TimestampTz
+            | DataType::TimestampNtz
             | DataType::Date
             | DataType::Interval
             | DataType::Bitmap
@@ -223,6 +457,10 @@ impl DataType {
             DataType::Array(ty) => ty.has_generic(),
             DataType::Map(ty) => ty.has_generic(),
             DataType::Tuple(tys) => tys.iter().any(|ty| ty.has_generic()),
+            DataType::AggregateState(state) => {
+                state.argument_types.iter().any(DataType::has_generic)
+                    || state.state_type.has_generic()
+            }
         }
     }
 
@@ -239,6 +477,7 @@ impl DataType {
             | DataType::Decimal(_)
             | DataType::Timestamp
             | DataType::TimestampTz
+            | DataType::TimestampNtz
             | DataType::Date
             | DataType::Interval
             | DataType::Bitmap
@@ -253,6 +492,19 @@ impl DataType {
             DataType::Map(ty) => DataType::Map(Box::new(ty.remove_generics(generics))),
             DataType::Tuple(tys) => {
                 DataType::Tuple(tys.iter().map(|ty| ty.remove_generics(generics)).collect())
+            }
+            DataType::AggregateState(state) => {
+                DataType::AggregateState(Box::new(AggregateStateDataType {
+                    function_name: state.function_name.clone(),
+                    params: state.params.clone(),
+                    argument_types: state
+                        .argument_types
+                        .iter()
+                        .map(|ty| ty.remove_generics(generics))
+                        .collect(),
+                    state_type: Box::new(state.state_type.remove_generics(generics)),
+                    state_version: state.state_version,
+                }))
             }
         }
     }
@@ -269,6 +521,7 @@ impl DataType {
             | DataType::Decimal(_)
             | DataType::Timestamp
             | DataType::TimestampTz
+            | DataType::TimestampNtz
             | DataType::Date
             | DataType::Interval
             | DataType::Bitmap
@@ -277,19 +530,21 @@ impl DataType {
             | DataType::Geography
             | DataType::Vector(_)
             | DataType::Generic(_) => false,
-            DataType::Nullable(box DataType::Nullable(_) | box DataType::Null) => true,
+            DataType::Nullable(deref!(DataType::Nullable(_)) | deref!(DataType::Null)) => true,
             DataType::Nullable(ty) => ty.has_nested_nullable(),
             DataType::Array(ty) => ty.has_nested_nullable(),
             DataType::Map(ty) => ty.has_nested_nullable(),
             DataType::Tuple(tys) => tys.iter().any(|ty| ty.has_nested_nullable()),
             DataType::Opaque(_) => false,
             DataType::StageLocation => false,
+            DataType::AggregateState(state) => state.state_type.has_nested_nullable(),
         }
     }
 
     pub fn infinity(&self) -> Result<Scalar, String> {
         match &self {
             DataType::Timestamp => Ok(Scalar::Timestamp(TIMESTAMP_MAX)),
+            DataType::TimestampNtz => Ok(Scalar::TimestampNtz(TIMESTAMP_NTZ_MAX)),
             DataType::Date => Ok(Scalar::Date(DATE_MAX)),
             DataType::Number(NumberDataType::Float32) => Ok(Scalar::Number(NumberScalar::Float32(
                 OrderedFloat(f32::INFINITY),
@@ -318,6 +573,7 @@ impl DataType {
     pub fn ninfinity(&self) -> Result<Scalar, String> {
         match &self {
             DataType::Timestamp => Ok(Scalar::Timestamp(TIMESTAMP_MIN)),
+            DataType::TimestampNtz => Ok(Scalar::TimestampNtz(TIMESTAMP_NTZ_MIN)),
             DataType::Date => Ok(Scalar::Date(DATE_MIN)),
             DataType::Number(NumberDataType::Float32) => Ok(Scalar::Number(NumberScalar::Float32(
                 OrderedFloat(f32::NEG_INFINITY),
@@ -381,6 +637,57 @@ impl DataType {
         matches!(self, DataType::Timestamp | DataType::Date)
     }
 
+    /// Whether SQL equality can hide a stored timezone offset, including in nested values.
+    pub fn contains_timestamp_tz(&self) -> bool {
+        match self {
+            DataType::TimestampTz => true,
+            DataType::Nullable(inner) | DataType::Array(inner) | DataType::Map(inner) => {
+                inner.contains_timestamp_tz()
+            }
+            DataType::Tuple(fields) => fields.iter().any(Self::contains_timestamp_tz),
+            _ => false,
+        }
+    }
+
+    /// Whether values that are equal as group keys are also indistinguishable to every function,
+    /// so an expression of a group key can be computed after the aggregation from any row of its
+    /// group. Keep this in line with the hash and equality of group keys.
+    pub fn groups_by_exact_value(&self) -> bool {
+        match self {
+            // Equal keys have the same bits.
+            DataType::Boolean
+            | DataType::String
+            | DataType::Date
+            | DataType::Timestamp
+            | DataType::TimestampNtz
+            | DataType::Decimal(_) => true,
+            DataType::Number(ty) => ALL_INTEGER_TYPES.contains(ty),
+            // `NULL` only equals `NULL`.
+            DataType::Nullable(ty) => ty.groups_by_exact_value(),
+            // Floats: `+0.0` equals `-0.0` (`atan2` tells them apart).
+            // TimestampTz: equality ignores the offset. Interval: `1 month` equals `30 days`.
+            // Nested types can hold any of these. The other types are not checked yet.
+            DataType::Null
+            | DataType::EmptyArray
+            | DataType::EmptyMap
+            | DataType::Binary
+            | DataType::TimestampTz
+            | DataType::Array(_)
+            | DataType::Map(_)
+            | DataType::Bitmap
+            | DataType::Tuple(_)
+            | DataType::Variant
+            | DataType::Geometry
+            | DataType::Interval
+            | DataType::Geography
+            | DataType::Vector(_)
+            | DataType::Opaque(_)
+            | DataType::AggregateState(_)
+            | DataType::Generic(_)
+            | DataType::StageLocation => false,
+        }
+    }
+
     #[inline]
     pub fn is_string_column(&self) -> bool {
         match self {
@@ -403,7 +710,7 @@ impl DataType {
                 Some(n)
             }
             DataType::Date => Some(4),
-            DataType::Timestamp => Some(8),
+            DataType::Timestamp | DataType::TimestampNtz => Some(8),
             DataType::Interval => None, // todo
             DataType::Decimal(size) => {
                 let n = if size.can_carried_by_64() {
@@ -424,6 +731,7 @@ impl DataType {
         match self {
             DataType::Nullable(inner_ty) => format!("Nullable({})", inner_ty.wrapped_display()),
             DataType::TimestampTz => "Timestamp_Tz".to_string(),
+            DataType::TimestampNtz => "Timestamp_Ntz".to_string(),
             _ => format!("{}", self),
         }
     }
@@ -446,6 +754,7 @@ impl DataType {
             DataType::String => "VARCHAR".to_string(),
             DataType::Nullable(inner_ty) => format!("{} NULL", inner_ty.sql_name()),
             DataType::TimestampTz => "TIMESTAMP_TZ".to_string(),
+            DataType::TimestampNtz => "TIMESTAMP_NTZ".to_string(),
             _ => self.to_string().to_uppercase(),
         }
     }
@@ -468,6 +777,7 @@ impl DataType {
             DataType::Date => Ok(TypeName::Date),
             DataType::Timestamp => Ok(TypeName::Timestamp),
             DataType::TimestampTz => Ok(TypeName::TimestampTz),
+            DataType::TimestampNtz => Ok(TypeName::TimestampNtz),
             DataType::Interval => Ok(TypeName::Interval),
             DataType::Decimal(size) => {
                 let precision = size.precision();
@@ -515,7 +825,8 @@ impl DataType {
             | DataType::EmptyMap
             | DataType::Opaque(_)
             | DataType::Generic(_)
-            | DataType::StageLocation => Err(ErrorCode::BadArguments(format!(
+            | DataType::StageLocation
+            | DataType::AggregateState(_) => Err(ErrorCode::BadArguments(format!(
                 "Unsupported data type {} to sql type",
                 self
             ))),
@@ -525,13 +836,14 @@ impl DataType {
     // Returns the number of leaf columns of the DataType
     pub fn num_leaf_columns(&self) -> usize {
         match self {
-            DataType::Nullable(box inner_ty)
-            | DataType::Array(box inner_ty)
-            | DataType::Map(box inner_ty) => inner_ty.num_leaf_columns(),
+            DataType::Nullable(deref!(inner_ty))
+            | DataType::Array(deref!(inner_ty))
+            | DataType::Map(deref!(inner_ty)) => inner_ty.num_leaf_columns(),
             DataType::Tuple(inner_tys) => inner_tys
                 .iter()
                 .map(|inner_ty| inner_ty.num_leaf_columns())
                 .sum(),
+            DataType::AggregateState(state) => state.physical_type().num_leaf_columns(),
             _ => 1,
         }
     }
@@ -575,16 +887,19 @@ pub fn convert_to_type_name(ty: &DataType) -> TypeName {
         },
         DataType::Date => TypeName::Date,
         DataType::Timestamp => TypeName::Timestamp,
+        DataType::TimestampNtz => TypeName::TimestampNtz,
         DataType::String => TypeName::String,
         DataType::Bitmap => TypeName::Bitmap,
         DataType::Variant => TypeName::Variant,
         DataType::Binary => TypeName::Binary,
         DataType::Geometry => TypeName::Geometry,
-        DataType::Nullable(box inner_ty) => {
+        DataType::Nullable(deref!(inner_ty)) => {
             TypeName::Nullable(Box::new(convert_to_type_name(inner_ty)))
         }
-        DataType::Array(box inner_ty) => TypeName::Array(Box::new(convert_to_type_name(inner_ty))),
-        DataType::Map(box inner_ty) => match inner_ty {
+        DataType::Array(deref!(inner_ty)) => {
+            TypeName::Array(Box::new(convert_to_type_name(inner_ty)))
+        }
+        DataType::Map(deref!(inner_ty)) => match inner_ty {
             DataType::Tuple(inner_tys) => TypeName::Map {
                 key_type: Box::new(convert_to_type_name(&inner_tys[0])),
                 val_type: Box::new(convert_to_type_name(&inner_tys[1])),
@@ -617,6 +932,23 @@ pub trait AccessType: Debug + Clone + PartialEq + Sized + 'static {
     fn try_downcast_domain(domain: &Domain) -> Result<Self::Domain, ErrorCode>;
 
     fn try_downcast_column(col: &Column) -> Result<Self::Column, ErrorCode>;
+
+    fn try_downcast_encoded(_col: &EncodedColumn) -> Option<EncodedView<Self>> {
+        None
+    }
+
+    fn for_scalar_ref<'a>(_raw: i128) -> Self::ScalarRef<'a> {
+        unreachable!(
+            "{} does not read frame of reference columns",
+            std::any::type_name::<Self>()
+        )
+    }
+
+    /// Whether this column already represents nullable or null values at the top level.
+    /// Types with a dynamic column representation must inspect the physical column.
+    fn column_is_nullable_or_null(_col: &Self::Column) -> bool {
+        false
+    }
 
     fn column_len(col: &Self::Column) -> usize;
     fn index_column(col: &Self::Column, index: usize) -> Option<Self::ScalarRef<'_>>;

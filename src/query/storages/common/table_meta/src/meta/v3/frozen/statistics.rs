@@ -56,7 +56,9 @@ impl From<Statistics> for crate::meta::Statistics {
             virtual_col_stats: None,
             spatial_stats: None,
             cluster_stats: None,
+            partition_stats: None,
             virtual_block_count: None,
+            virtual_segment_schema: None,
             additional_stats_meta: None,
         }
     }
@@ -83,6 +85,7 @@ impl From<ColumnStatistics> for crate::meta::ColumnStatistics {
             null_count: value.null_count,
             in_memory_size: value.in_memory_size,
             distinct_of_values: value.distinct_of_values,
+            sum: None,
         }
     }
 }

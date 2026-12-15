@@ -22,6 +22,7 @@ use databend_common_expression::filter::FilterExecutor;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::desc::MARKER_KIND_FALSE;
+use super::probe_join::CrossJoinProbe;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 use crate::sql::plans::JoinType;
 
@@ -34,10 +35,16 @@ pub struct ProcessState {
     pub next_idx: usize,
 }
 
+/// A probe input that has not produced all of its output yet.
+pub(crate) enum PendingProbe {
+    Hash(ProcessState),
+    Cross(CrossJoinProbe),
+}
+
 /// ProbeState used for probe phase of hash join.
 /// We may need some reusable state for probe phase.
 pub struct ProbeState {
-    pub(crate) process_state: Option<ProcessState>,
+    pub(crate) pending: Option<PendingProbe>,
 
     pub(crate) max_block_size: usize,
     // The `mutable_indexes` is used to call `take` or `gather`.
@@ -50,8 +57,8 @@ pub struct ProbeState {
     pub(crate) func_ctx: FunctionContext,
     // The `row_state` is used to record whether a row in probe input is matched.
     pub(crate) row_state: Option<Vec<usize>>,
-    // The row_state_indexes[idx] = i records the row_state[i] has been increased 1 by the idx,
-    // if idx is filtered by other conditions, we will set row_state[idx] = row_state[idx] - 1.
+    // The row_state_indexes[idx] = i records that the matched row idx comes from probe row i.
+    // If the matched row idx passes other conditions, row_state[i] is set to 1.
     // Safe to unwrap.
     pub(crate) row_state_indexes: Option<Vec<usize>>,
     // The `probe_unmatched_indexes` is used to store unmatched keys index of input.
@@ -123,10 +130,8 @@ impl ProbeState {
         } else {
             None
         };
-        let filter_executor = if !matches!(
-            &join_type,
-            JoinType::LeftMark | JoinType::RightMark | JoinType::Cross
-        ) && let Some(predicate) = other_predicate
+        let filter_executor = if !matches!(&join_type, JoinType::LeftMark | JoinType::RightMark)
+            && let Some(predicate) = other_predicate
         {
             let filter_executor = FilterExecutor::new(
                 predicate,
@@ -141,7 +146,7 @@ impl ProbeState {
             None
         };
         ProbeState {
-            process_state: None,
+            pending: None,
             max_block_size,
             mutable_indexes: MutableIndexes::new(max_block_size),
             generation_state: ProbeBlockGenerationState::new(max_block_size),

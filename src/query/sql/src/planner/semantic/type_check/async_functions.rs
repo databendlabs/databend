@@ -39,7 +39,7 @@ use crate::plans::ConstantExpr;
 use crate::plans::ReadFileFunctionArgument;
 use crate::plans::ScalarExpr;
 
-struct CoreAsyncFunctionArg {
+pub(super) struct CoreAsyncFunctionArg {
     expr: CoreExprId,
     display: String,
 }
@@ -59,6 +59,24 @@ pub(super) enum CoreAsyncFunction<'a> {
     NextVal { sequence: &'a ColumnRef },
     DictGet(CoreDictGetFunction<'a>),
     ReadFile(CoreReadFileFunction),
+    Sleep(CoreAsyncFunctionArg),
+}
+
+impl CoreAsyncFunction<'_> {
+    /// The argument expressions of the function.
+    pub(super) fn args(&self) -> Vec<CoreExprId> {
+        match self {
+            CoreAsyncFunction::NextVal { .. } => vec![],
+            CoreAsyncFunction::DictGet(function) => vec![function.field.expr, function.key.expr],
+            CoreAsyncFunction::ReadFile(function) => function
+                .stage
+                .iter()
+                .chain(std::iter::once(&function.location))
+                .map(|arg| arg.expr)
+                .collect(),
+            CoreAsyncFunction::Sleep(arg) => vec![arg.expr],
+        }
+    }
 }
 
 impl<'a> CoreExprArena<'a> {
@@ -86,6 +104,14 @@ impl<'a> CoreExprArena<'a> {
         };
 
         let function = match func_name {
+            "sleep" => {
+                let [duration] = func.args.as_slice() else {
+                    return Err(
+                        ErrorCode::SemanticError("sleep requires one argument").set_span(span)
+                    );
+                };
+                CoreAsyncFunction::Sleep(self.lower_async_function_arg(duration)?)
+            }
             "nextval" => {
                 let [Expr::ColumnRef { column, .. }] = func.args.as_slice() else {
                     return Err(ErrorCode::SemanticError(
@@ -144,23 +170,51 @@ where A: TypeCheckAdapter
         span: Span,
         function: &CoreAsyncFunction<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        if matches!(self.bind_context.expr_context, ExprContext::InAsyncFunction) {
+        if matches!(
+            self.bind_context.expr_context,
+            ExprContext::InAsyncFunction { .. }
+        ) {
             return Err(
                 ErrorCode::SemanticError("async functions cannot be nested".to_string())
                     .set_span(span),
             );
         }
+        let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
         let original_context = self
             .bind_context
-            .replace_expr_context(ExprContext::InAsyncFunction);
+            .replace_expr_context(ExprContext::InAsyncFunction { alias_first });
         let result = match function {
+            CoreAsyncFunction::Sleep(argument) => {
+                let (scalar, _) = *self.resolve_core(arena, argument.expr)?;
+                let return_type = DataType::Number(NumberDataType::UInt8);
+                Box::new((
+                    AsyncFunctionCall {
+                        span,
+                        func_name: "sleep".to_string(),
+                        display_name: format!("sleep({})", argument.display),
+                        return_type: Box::new(return_type.clone()),
+                        arguments: vec![wrap_cast(
+                            &scalar,
+                            &DataType::Number(NumberDataType::Float64),
+                        )],
+                        func_arg: AsyncFunctionArgument::Sleep,
+                    }
+                    .into(),
+                    return_type,
+                ))
+            }
+            // A sequence gives new values, and a dictionary or a stage file may change, so the
+            // result of a query calling them is not cached.
             CoreAsyncFunction::NextVal { sequence } => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_nextval_async_function(span, sequence)?
             }
             CoreAsyncFunction::DictGet(function) => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_dict_get_async_function(arena, span, function)?
             }
             CoreAsyncFunction::ReadFile(function) => {
+                self.adapter.set_result_cache_uncacheable();
                 self.resolve_read_file_async_function(arena, span, function)?
             }
         };
@@ -244,7 +298,8 @@ where A: TypeCheckAdapter
         };
 
         // Get attr_name, attr_type and return_type.
-        let box (field_scalar, _field_data_type) = self.resolve_core(arena, function.field.expr)?;
+        let deref!((field_scalar, _field_data_type)) =
+            self.resolve_core(arena, function.field.expr)?;
         let Ok(field_expr) = ConstantExpr::try_from(field_scalar.clone()) else {
             return Err(ErrorCode::SemanticError(format!(
                 "invalid arguments for dict_get function, attr_name must be a constant string, but got {}",
@@ -264,7 +319,7 @@ where A: TypeCheckAdapter
                 .resolve_dictionary(db_name.as_deref(), &dict_name, attr_name)?;
 
         let mut args = Vec::with_capacity(1);
-        let box (key_scalar, key_type) = self.resolve_core(arena, function.key.expr)?;
+        let deref!((key_scalar, key_type)) = self.resolve_core(arena, function.key.expr)?;
 
         if dictionary.primary_type != key_type.remove_nullable() {
             args.push(wrap_cast(&key_scalar, &dictionary.primary_type));
@@ -299,7 +354,7 @@ where A: TypeCheckAdapter
         let mut has_nullable_arg = false;
 
         if let Some(stage) = function.stage.as_ref() {
-            let box (stage_scalar, stage_type) = self.resolve_core(arena, stage.expr)?;
+            let deref!((stage_scalar, stage_type)) = self.resolve_core(arena, stage.expr)?;
             has_nullable_arg |= stage_type.is_nullable_or_null();
             let stage_scalar = if stage_type.remove_nullable() != DataType::String {
                 wrap_cast(&stage_scalar, &DataType::String)
@@ -309,7 +364,7 @@ where A: TypeCheckAdapter
             resolved_args.push(stage_scalar);
         }
 
-        let box (location_scalar, location_type) =
+        let deref!((location_scalar, location_type)) =
             self.resolve_core(arena, function.location.expr)?;
         has_nullable_arg |= location_type.is_nullable_or_null();
         let location_scalar = if location_type.remove_nullable() != DataType::String {
@@ -336,9 +391,8 @@ where A: TypeCheckAdapter
             }
         } else if let ScalarExpr::ConstantExpr(constant) = &resolved_args[0] {
             if let Some(stage) = constant.value.as_string() {
-                let stage_name = parse_stage_name(stage).map_err(|err| {
-                    ErrorCode::SemanticError(err.message().to_string()).set_span(span)
-                })?;
+                let stage_name = parse_stage_name(stage)
+                    .map_err(|err| ErrorCode::SemanticError(err.message()).set_span(span))?;
                 let stage_info = self
                     .adapter
                     .resolve_read_file_stage_info(span, &stage_name)?;

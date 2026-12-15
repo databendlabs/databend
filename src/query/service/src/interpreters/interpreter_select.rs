@@ -26,7 +26,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
-use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_store::MetaStore;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::InputPort;
@@ -41,13 +40,13 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::parse_result_scan_args;
 use databend_common_storages_basic::ResultCacheReader;
 use databend_common_storages_basic::WriteResultCacheSink;
-use databend_common_storages_basic::gen_result_cache_key;
 use databend_common_users::UserApiProvider;
 use log::error;
 use log::info;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::query_build_update_stream_req;
+use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::common::result_cache_key;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -58,16 +57,17 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextResultCache;
+use crate::sessions::TableContextSession;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTelemetry;
 use crate::sql::BindContext;
-use crate::sql::optimizer::ir::SExpr;
+use crate::sql::optimizer::ir::PlannedQuery;
 
 /// Interpret SQL query with new SQL planner
 pub struct SelectInterpreter {
     ctx: Arc<QueryContext>,
-    s_expr: SExpr,
+    query: PlannedQuery,
     bind_context: BindContext,
     metadata: MetadataRef,
     formatted_ast: Option<String>,
@@ -78,14 +78,14 @@ impl SelectInterpreter {
     pub fn try_create(
         ctx: Arc<QueryContext>,
         bind_context: BindContext,
-        s_expr: SExpr,
+        query: PlannedQuery,
         metadata: MetadataRef,
         formatted_ast: Option<String>,
         ignore_result: bool,
     ) -> Result<Self> {
         Ok(SelectInterpreter {
             ctx,
-            s_expr,
+            query,
             bind_context,
             metadata,
             formatted_ast,
@@ -128,7 +128,7 @@ impl SelectInterpreter {
         let mut builder = PhysicalPlanBuilder::new(self.metadata.clone(), self.ctx.clone(), false);
         self.ctx.set_status_info("Building physical plan");
         builder
-            .build(&self.s_expr, self.bind_context.column_set())
+            .build_query(&self.query, self.bind_context.column_set())
             .await
     }
 
@@ -153,26 +153,34 @@ impl SelectInterpreter {
         .await?;
 
         // consume stream
-        let update_stream_metas = query_build_update_stream_req(&self.ctx).await?;
+        let update_stream_metas = build_update_stream_reqs(&self.ctx, true).await?;
 
         let catalog = self.ctx.get_default_catalog()?;
+        let tenant = self.ctx.get_tenant();
+        let txn_mgr = self.ctx.txn_mgr();
         build_res
             .main_pipeline
-            .set_on_finished(move |info: &ExecutionInfo| match &info.res {
-                Ok(_) => GlobalIORuntime::instance().block_on(async move {
-                    match update_stream_metas {
-                        Some(streams) => {
-                            let r = UpdateMultiTableMetaReq {
-                                update_table_metas: streams.update_table_metas,
-                                ..Default::default()
-                            };
-                            info!("Updating stream metadata to consume data");
-                            catalog.update_multi_table_meta(r).await.map(|_| ())
-                        }
-                        None => Ok(()),
-                    }
-                }),
-                Err(error_code) => Err(error_code.clone()),
+            .set_on_finished(move |info: &ExecutionInfo| {
+                if let Err(error) = &info.res {
+                    return Err(error.clone());
+                }
+                if update_stream_metas.is_empty() {
+                    return Ok(());
+                }
+                info!("Updating stream metadata to consume data");
+                let buffered = txn_mgr
+                    .lock()
+                    .buffer_query_stream_updates(&tenant, &update_stream_metas)?;
+                if buffered {
+                    return Ok(());
+                }
+                // Preserve existing stream-update error semantics: post-read CAS
+                // races may return UnresolvableConflict; never refresh the seq to retry.
+                GlobalIORuntime::instance().block_on(async move {
+                    catalog
+                        .update_stream_metas(&tenant, update_stream_metas)
+                        .await
+                })
             });
         Ok(build_res)
     }
@@ -293,100 +301,93 @@ impl Interpreter for SelectInterpreter {
     /// The QueryPipelineBuilder will use the optimized plan to generate a Pipeline
     #[fastrace::trace(name = "SelectInterpreter::execute2")]
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        self.attach_tables_to_ctx();
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            self.attach_tables_to_ctx();
 
-        self.ctx.set_status_info("Preparing execution plan");
+            self.ctx.set_status_info("Preparing execution plan");
 
-        // 0. Need to build physical plan first to get the partitions.
-        let physical_plan = self.build_physical_plan().await?;
+            // 0. Need to build physical plan first to get the partitions.
+            let physical_plan = self.build_physical_plan().await?;
 
-        let query_plan = {
-            let metadata = self.metadata.read();
-            physical_plan
-                .format(&metadata, Default::default())?
-                .format_pretty()?
-        };
-
-        info!("Query physical plan:\n{}", query_plan);
-
-        if self.ctx.get_settings().get_enable_query_result_cache()?
-            && self.ctx.result_cache_state().cacheable()
-            && self.formatted_ast.is_some()
-        {
-            let extras = self.ctx.result_cache_state().cache_key_extras();
-            let key_source = if extras.is_empty() {
-                self.formatted_ast.as_ref().unwrap().clone()
-            } else {
-                format!(
-                    "{}|{}",
-                    self.formatted_ast.as_ref().unwrap(),
-                    extras.join("|")
-                )
+            let query_plan = {
+                let metadata = self.metadata.read();
+                physical_plan.format_for_log(&metadata)?
             };
-            let key = gen_result_cache_key(&key_source);
-            // 1. Try to get result from cache.
-            let kv_store = UserApiProvider::instance().get_meta_store_client();
 
-            // Execute `select * from result_scan(last_query_id)` multiple times
-            // should return same result. Please consider the following scenarios:
-            // 1) select * from t1;
-            // 2) select * from result_scan(last_query_id()); --> returns result same as line 1
-            // 3) insert into t1 values(2);
-            // 4) select * from t1; --> result changed since we insert new data.
-            // 5) select * from result_scan(last_query_id()); --> result same as line 2 cause cache
-            // If we read cache for 5, we will see it returns same result as 1 and 2 cause the
-            // generated result_cache_key are same for this statement, so here we fetch the previous
-            // meta_key through related query_id and set this meta_key with current query_id.
-            if let Some(t) = self.result_scan_table()? {
-                let arg_query_id = parse_result_scan_args(&t.table_args().unwrap())?;
-                let meta_key = self.ctx.get_result_cache_key(&arg_query_id);
-                if let Some(meta_key) = meta_key {
+            info!("Query physical plan:\n{}", query_plan);
+
+            if self.ctx.get_settings().get_enable_query_result_cache()?
+                && self.ctx.result_cache_state().cacheable()
+                && self.formatted_ast.is_some()
+            {
+                let key =
+                    result_cache_key(self.ctx.as_ref(), self.formatted_ast.as_ref().unwrap())?;
+                // 1. Try to get result from cache.
+                let kv_store = UserApiProvider::instance().get_meta_store_client();
+
+                // Execute `select * from result_scan(last_query_id)` multiple times
+                // should return same result. Please consider the following scenarios:
+                // 1) select * from t1;
+                // 2) select * from result_scan(last_query_id()); --> returns result same as line 1
+                // 3) insert into t1 values(2);
+                // 4) select * from t1; --> result changed since we insert new data.
+                // 5) select * from result_scan(last_query_id()); --> result same as line 2 cause cache
+                // If we read cache for 5, we will see it returns same result as 1 and 2 cause the
+                // generated result_cache_key are same for this statement, so here we fetch the previous
+                // meta_key through related query_id and set this meta_key with current query_id.
+                if let Some(t) = self.result_scan_table()? {
+                    let arg_query_id = parse_result_scan_args(&t.table_args().unwrap())?;
+                    let meta_key = self.ctx.get_result_cache_key(&arg_query_id);
+                    if let Some(meta_key) = meta_key {
+                        self.ctx
+                            .set_query_id_result_cache(self.ctx.get_id(), meta_key);
+                    }
+                    return self.build_pipeline(physical_plan).await;
+                }
+
+                let cache_reader = ResultCacheReader::create(
+                    self.ctx.clone(),
+                    &key,
+                    self.formatted_ast.as_ref().unwrap(),
+                    kv_store.clone(),
                     self.ctx
-                        .set_query_id_result_cache(self.ctx.get_id(), meta_key);
-                }
-                return self.build_pipeline(physical_plan).await;
-            }
+                        .get_settings()
+                        .get_query_result_cache_allow_inconsistent()?,
+                );
 
-            let cache_reader = ResultCacheReader::create(
-                self.ctx.clone(),
-                &key,
-                self.formatted_ast.as_ref().unwrap(),
-                kv_store.clone(),
-                self.ctx
-                    .get_settings()
-                    .get_query_result_cache_allow_inconsistent()?,
-            );
-
-            // 2. Check the cache.
-            match cache_reader.try_read_cached_result().await {
-                Ok(Some(blocks)) => {
-                    // 2.0 update query_id -> result_cache_meta_key in session.
-                    self.ctx
-                        .set_query_id_result_cache(self.ctx.get_id(), cache_reader.get_meta_key());
-                    // 2.1 If found, return the result directly.
-                    return PipelineBuildResult::from_blocks(blocks);
-                }
-                Ok(None) => {
-                    let mut build_res = self.build_pipeline(physical_plan).await?;
-                    // 2.2 If not found result in cache, add pipelines to write the result to cache.
-                    let schema = infer_table_schema(&self.bind_context.output_schema())?;
-                    self.add_result_cache(
-                        &key,
-                        self.formatted_ast.as_ref().unwrap().clone(),
-                        schema,
-                        &mut build_res.main_pipeline,
-                        kv_store,
-                    )?;
-                    return Ok(build_res);
-                }
-                Err(e) => {
-                    // 2.3 If an error occurs, turn back to the normal pipeline.
-                    error!("Failed to read query result cache: {}", e);
+                // 2. Check the cache.
+                match cache_reader.try_read_cached_result().await {
+                    Ok(Some(blocks)) => {
+                        // 2.0 update query_id -> result_cache_meta_key in session.
+                        self.ctx.set_query_id_result_cache(
+                            self.ctx.get_id(),
+                            cache_reader.get_meta_key(),
+                        );
+                        // 2.1 If found, return the result directly.
+                        return PipelineBuildResult::from_blocks(blocks);
+                    }
+                    Ok(None) => {
+                        let mut build_res = self.build_pipeline(physical_plan).await?;
+                        // 2.2 If not found result in cache, add pipelines to write the result to cache.
+                        let schema = infer_table_schema(&self.bind_context.output_schema())?;
+                        self.add_result_cache(
+                            &key,
+                            self.formatted_ast.as_ref().unwrap().clone(),
+                            schema,
+                            &mut build_res.main_pipeline,
+                            kv_store,
+                        )?;
+                        return Ok(build_res);
+                    }
+                    Err(e) => {
+                        // 2.3 If an error occurs, turn back to the normal pipeline.
+                        error!("Failed to read query result cache: {}", e);
+                    }
                 }
             }
-        }
-        // Not use query cache.
-        self.build_pipeline(physical_plan).await
+            // Not use query cache.
+            self.build_pipeline(physical_plan).await
+        })
     }
 }

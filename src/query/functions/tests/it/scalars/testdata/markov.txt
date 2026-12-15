@@ -1,0 +1,112 @@
+ast            : markov_generate([(1::UInt32, 1::UInt32, 0::UInt32, {1:1}::Map(UInt32, UInt32))], '{"order":5,"sliding_window_size":8}', 0, '')
+raw expr       : markov_generate(array(tuple(CAST(1 AS UInt32), CAST(1 AS UInt32), CAST(0 AS UInt32), CAST(map(array(1), array(1)) AS Map(UInt32, UInt32)))), '{"order":5,"sliding_window_size":8}', 0, '')
+checked expr   : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>(array<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><T0>(tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(CAST<UInt8>(1_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<UInt8>(0_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0>(1_u8), array<T0=UInt8><T0>(1_u8)) AS Map(UInt32, UInt32)))), "{\"order\":5,\"sliding_window_size\":8}", CAST<UInt8>(0_u8 AS UInt64), "")
+optimized expr : ""
+output type    : String
+output domain  : {""..=""}
+output         : ''
+
+
+ast            : markov_generate([(1::UInt32, 1::UInt32, 0::UInt32, {1:1}::Map(UInt32, UInt32))], '{"order":5,"sliding_window_size":8}', 0, d)
+raw expr       : markov_generate(array(tuple(CAST(1 AS UInt32), CAST(1 AS UInt32), CAST(0 AS UInt32), CAST(map(array(1), array(1)) AS Map(UInt32, UInt32)))), '{"order":5,"sliding_window_size":8}', 0, d::String)
+checked expr   : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>(array<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><T0>(tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(CAST<UInt8>(1_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<UInt8>(0_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0>(1_u8), array<T0=UInt8><T0>(1_u8)) AS Map(UInt32, UInt32)))), "{\"order\":5,\"sliding_window_size\":8}", CAST<UInt8>(0_u8 AS UInt64), d)
+optimized expr : ""
+evaluation:
++--------+-----------+-----------+
+|        | d         | Output    |
++--------+-----------+-----------+
+| Type   | String    | String    |
+| Domain | {""..=""} | {""..=""} |
+| Row 0  | ''        | ''        |
+| Row 1  | ''        | ''        |
++--------+-----------+-----------+
+evaluation (internal):
++--------+--------------------------+
+| Column | Data                     |
++--------+--------------------------+
+| d      | Column(StringColumn[, ]) |
+| Output | StringColumn[, ]         |
++--------+--------------------------+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | markov_generate([(1::UInt32, 1::UInt32, 0::UInt32, {1:1}::Map(UInt32, UInt32))], '{"order":5,"sliding_window_size":8}', 0, d)
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ logical error in markov model while evaluating function `markov_generate([(1, 1, 0, {1:1})], '{"order":5,"sliding_window_size":8}', 0, 'a')` in expr `markov_generate(array(tuple(CAST(1 AS UInt32), CAST(1 AS UInt32), CAST(0 AS UInt32), CAST(map(array(1), array(1)) AS Map(UInt32, UInt32)))), '{"order":5,"sliding_window_size":8}', CAST(0 AS UInt64), d)`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | markov_generate([(1::UInt32, 1::UInt32, 0::UInt32, {1:1}::Map(UInt32, UInt32))], '{}', 0, '')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid params while evaluating function `markov_generate([(1, 1, 0, {1:1})], '{}', 0, '')` in expr `markov_generate(array(tuple(CAST(1 AS UInt32), CAST(1 AS UInt32), CAST(0 AS UInt32), CAST(map(array(1), array(1)) AS Map(UInt32, UInt32)))), '{}', CAST(0 AS UInt64), '')`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | markov_generate([(1::UInt32, 1::UInt32, 0::UInt32, {1:1}::Map(UInt32, UInt32))], p, 0, '')
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid order while evaluating function `markov_generate([(1, 1, 0, {1:1})], '{"order":0,"sliding_window_size":8}', 0, '')` in expr `markov_generate(array(tuple(CAST(1 AS UInt32), CAST(1 AS UInt32), CAST(0 AS UInt32), CAST(map(array(1), array(1)) AS Map(UInt32, UInt32)))), p, CAST(0 AS UInt64), '')`
+
+
+
+error: 
+  --> SQL:1:1
+  |
+1 | markov_generate([1], '{}', 0, d)
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ invalid model expect Array(Tuple([Number(UInt32), Number(UInt32), Number(UInt32), Map(Tuple([Number(UInt32), Number(UInt32)]))])), but got Array(Number(UInt8)) while evaluating function `markov_generate([1], '{}', 0, 'a')` in expr `markov_generate(array(1), '{}', CAST(0 AS UInt64), d)`
+
+
+
+ast            : markov_generate([(2732478330::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), (2959859860::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), (4294967295::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32))], '{"order":1,"sliding_window_size":8}', s, 'abcdefgh')
+raw expr       : markov_generate(array(tuple(CAST(2732478330 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32))), tuple(CAST(2959859860 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32))), tuple(CAST(4294967295 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32)))), '{"order":1,"sliding_window_size":8}', s::UInt64, 'abcdefgh')
+checked expr   : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>(array<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><T0, T0, T0>(tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(2732478330_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32))), tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(2959859860_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32))), tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(4294967295_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32)))), "{\"order\":1,\"sliding_window_size\":8}", s, "abcdefgh")
+optimized expr : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>([(2732478330, 3, 1, {97:1, 98:1}), (2959859860, 3, 1, {97:1, 98:1}), (4294967295, 3, 1, {97:1, 98:1})], "{\"order\":1,\"sliding_window_size\":8}", s, "abcdefgh")
+evaluation:
++--------+---------+--------------------+
+|        | s       | Output             |
++--------+---------+--------------------+
+| Type   | UInt64  | String             |
+| Domain | {0..=3} | Unknown            |
+| Row 0  | 0       | 'babaaaaa'         |
+| Row 1  | 1       | 'aabaaabbaab'      |
+| Row 2  | 2       | 'abbabbaaaa'       |
+| Row 3  | 3       | 'babbabaaaaaaaaba' |
++--------+---------+--------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------+
+| Column | Data                                                              |
++--------+-------------------------------------------------------------------+
+| s      | Column(UInt64([0, 1, 2, 3]))                                      |
+| Output | StringColumn[babaaaaa, aabaaabbaab, abbabbaaaa, babbabaaaaaaaaba] |
++--------+-------------------------------------------------------------------+
+
+
+ast            : markov_generate([(2732478330::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), (2959859860::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32)), (4294967295::UInt32, 3::UInt32, 1::UInt32, {97:1, 98:1}::Map(UInt32, UInt32))], '{"order":1,"sliding_window_size":8}', s, d)
+raw expr       : markov_generate(array(tuple(CAST(2732478330 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32))), tuple(CAST(2959859860 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32))), tuple(CAST(4294967295 AS UInt32), CAST(3 AS UInt32), CAST(1 AS UInt32), CAST(map(array(97, 98), array(1, 1)) AS Map(UInt32, UInt32)))), '{"order":1,"sliding_window_size":8}', s::UInt64, d::String)
+checked expr   : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>(array<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><T0, T0, T0>(tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(2732478330_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32))), tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(2959859860_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32))), tuple<UInt32, UInt32, UInt32, Map(UInt32, UInt32)>(4294967295_u32, CAST<UInt8>(3_u8 AS UInt32), CAST<UInt8>(1_u8 AS UInt32), CAST<Map(UInt8, UInt8)>(map<T0=UInt8, T1=UInt8><Array(T0), Array(T1)>(array<T0=UInt8><T0, T0>(97_u8, 98_u8), array<T0=UInt8><T0, T0>(1_u8, 1_u8)) AS Map(UInt32, UInt32)))), "{\"order\":1,\"sliding_window_size\":8}", s, d)
+optimized expr : markov_generate<T0=Tuple(UInt32, UInt32, UInt32, Map(UInt32, UInt32))><Array(T0), String, UInt64, String>([(2732478330, 3, 1, {97:1, 98:1}), (2959859860, 3, 1, {97:1, 98:1}), (4294967295, 3, 1, {97:1, 98:1})], "{\"order\":1,\"sliding_window_size\":8}", s, "abcdefgh")
+evaluation:
++--------+---------+---------------------------+---------------+
+|        | s       | d                         | Output        |
++--------+---------+---------------------------+---------------+
+| Type   | UInt64  | String                    | String        |
+| Domain | {0..=1} | {"abcdefgh"..="abcdefgh"} | Unknown       |
+| Row 0  | 0       | 'abcdefgh'                | 'babaaaaa'    |
+| Row 1  | 1       | 'abcdefgh'                | 'aabaaabbaab' |
+| Row 2  | 0       | 'abcdefgh'                | 'babaaaaa'    |
+| Row 3  | 1       | 'abcdefgh'                | 'aabaaabbaab' |
++--------+---------+---------------------------+---------------+
+evaluation (internal):
++--------+--------------------------------------------------------------+
+| Column | Data                                                         |
++--------+--------------------------------------------------------------+
+| s      | Column(UInt64([0, 1, 0, 1]))                                 |
+| d      | Column(StringColumn[abcdefgh, abcdefgh, abcdefgh, abcdefgh]) |
+| Output | StringColumn[babaaaaa, aabaaabbaab, babaaaaa, aabaaabbaab]   |
++--------+--------------------------------------------------------------+
+
+

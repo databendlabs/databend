@@ -1,0 +1,8 @@
+dynamic table is stored externally, source is not
+dt	true
+src	false
+check dynamic table is corrupted
+1
+Ok
+verify that dynamic table restored
+110

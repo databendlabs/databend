@@ -23,7 +23,6 @@ use databend_common_ast::ast::WindowSpec;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use itertools::Itertools;
 
 use super::select::SelectList;
 use crate::BindContext;
@@ -43,8 +42,6 @@ use crate::plans::LagLeadFunction;
 use crate::plans::NthValueFunction;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
-use crate::plans::Sort;
-use crate::plans::SortItem;
 use crate::plans::SubqueryExpr;
 use crate::plans::VisitorMut;
 use crate::plans::Window;
@@ -53,15 +50,61 @@ use crate::plans::WindowFuncFrame;
 use crate::plans::WindowFuncType;
 use crate::plans::WindowGroup;
 use crate::plans::WindowOrderBy;
-use crate::plans::WindowPartition;
 use crate::plans::walk_expr_mut;
+
+/// Deterministic window inputs available to consumers in the same query block.
+/// Record the final column IDs after WindowGroup input canonicalization.
+#[derive(Default)]
+pub(super) struct WindowInputColumns {
+    scalars: HashMap<ScalarExpr, ScalarExpr>,
+}
+
+impl WindowInputColumns {
+    fn extend<'a>(&mut self, items: impl IntoIterator<Item = &'a ScalarItem>) -> Result<()> {
+        for item in items {
+            if matches!(
+                item.scalar,
+                ScalarExpr::FunctionCall(_) | ScalarExpr::CastExpr(_)
+            ) && item.scalar.is_deterministic()
+            {
+                self.scalars
+                    .entry(item.scalar.clone())
+                    .or_insert(item.bound_column_expr("window_input".to_string())?);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VisitorMut<'_> for WindowInputColumns {
+    fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
+        if let Some(column) = self.scalars.get(expr)
+            && column.data_type().as_ref() == expr.data_type().as_ref()
+        {
+            *expr = column.clone();
+            return Ok(());
+        }
+        // Only rewrite row-local consumers in this query block. Lambdas,
+        // subqueries, aggregates and window functions have separate scopes.
+        match expr {
+            ScalarExpr::FunctionCall(func) => {
+                for argument in &mut func.arguments {
+                    self.visit(argument)?;
+                }
+            }
+            ScalarExpr::CastExpr(cast) => self.visit(&mut cast.argument)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 impl Binder {
     pub(super) fn bind_window_functions(
         &mut self,
         window_infos: &[WindowFunctionInfo],
         child: SExpr,
-    ) -> Result<SExpr> {
+    ) -> Result<(SExpr, WindowInputColumns)> {
         bind_window_function_infos(&self.ctx, window_infos, child)
     }
 
@@ -84,6 +127,7 @@ impl Binder {
                 spec,
                 &window_specs,
                 &mut resolved_window_specs,
+                &mut HashSet::new(),
             )?;
             window_definitions.insert(name.clone(), new_spec);
         }
@@ -126,6 +170,7 @@ impl Binder {
         window_spec: &WindowSpec,
         window_list: &HashMap<String, WindowSpec>,
         resolved_window: &mut HashMap<String, WindowSpec>,
+        visiting: &mut HashSet<String>,
     ) -> Result<WindowSpec> {
         if window_spec.existing_window_name.is_some() {
             let referenced_name = window_spec
@@ -134,6 +179,11 @@ impl Binder {
                 .unwrap()
                 .name
                 .clone();
+            if !visiting.insert(referenced_name.clone()) {
+                return Err(ErrorCode::SemanticError(format!(
+                    "Cyclic window reference: {referenced_name}"
+                )));
+            }
             // check if spec is resolved first, so that we no need to resolve again.
             let referenced_window_spec = {
                 resolved_window.get(&referenced_name).unwrap_or(
@@ -149,9 +199,11 @@ impl Binder {
                     &referenced_window_spec,
                     window_list,
                     resolved_window,
+                    visiting,
                 )?,
                 None => referenced_window_spec.clone(),
             };
+            visiting.remove(&referenced_name);
 
             // add to resolved.
             resolved_window.insert(referenced_name, resolved_spec.clone());
@@ -212,7 +264,7 @@ pub struct WindowInfo {
 impl WindowInfo {
     pub fn reorder(&mut self) {
         self.window_functions
-            .sort_by(|a, b| b.order_by_items.len().cmp(&a.order_by_items.len()));
+            .sort_by_key(|a| std::cmp::Reverse(a.order_by_items.len()));
 
         self.window_functions_map.clear();
         for (i, window) in self.window_functions.iter().enumerate() {
@@ -272,6 +324,8 @@ impl<'a> WindowRewriter<'a> {
             WindowFuncType::Aggregate(agg) => {
                 // resolve aggregate function args in window function.
                 let mut replaced_args: Vec<ScalarExpr> = Vec::with_capacity(agg.args.len());
+                let mut rewritten_args: Vec<(ScalarExpr, BoundColumnRef)> =
+                    Vec::with_capacity(agg.args.len());
                 for (i, arg) in agg.args.iter().enumerate() {
                     let mut arg = arg.clone();
                     self.rewrite_aggregate_expr(&mut arg)?;
@@ -281,6 +335,7 @@ impl<'a> WindowRewriter<'a> {
                         index: replaced_arg.column.index,
                         scalar,
                     });
+                    rewritten_args.push((arg, replaced_arg.clone()));
                     replaced_args.push(replaced_arg.into());
                 }
                 // resolve aggregate function sort describe in window function.
@@ -290,15 +345,23 @@ impl<'a> WindowRewriter<'a> {
                     let mut expr = desc.expr.clone();
                     self.rewrite_aggregate_expr(&mut expr)?;
 
-                    let name = format!("{window_func_name}_sort_desc_{i}");
-                    let (replaced_expr, scalar) = self.replace_expr(&name, &expr)?;
-
-                    let index = replaced_expr.column.index;
-                    let is_reuse_index = window_args.iter().map(|item| item.index).contains(&index);
-                    window_args.push(ScalarItem { index, scalar });
+                    // A sort key equal to an argument must share its symbol so
+                    // the aggregate sees it as `Argument`, which DISTINCT needs.
+                    let replaced_expr = if let Some((_, replaced_arg)) =
+                        rewritten_args.iter().find(|(arg, _)| *arg == expr)
+                    {
+                        replaced_arg.clone()
+                    } else {
+                        let name = format!("{window_func_name}_sort_desc_{i}");
+                        let (replaced_expr, scalar) = self.replace_expr(&name, &expr)?;
+                        window_args.push(ScalarItem {
+                            index: replaced_expr.column.index,
+                            scalar,
+                        });
+                        replaced_expr
+                    };
                     replaced_sort_descs.push(AggregateFunctionScalarSortDesc {
                         expr: replaced_expr.into(),
-                        is_reuse_index,
                         nulls_first: desc.nulls_first,
                         asc: desc.asc,
                     });
@@ -458,28 +521,8 @@ impl<'a> WindowRewriter<'a> {
         if let ScalarExpr::BoundColumnRef(col) = &arg {
             Ok((col.clone(), arg.clone()))
         } else {
-            // For window expr works with group by expr alias, we need to replace the expr with the alias index
-            // eg: select number %3 a, number %4 b ,  row_number() over(partition by b % 2) from range(1, 10) t(number)  group by a,b;
-            let mut arg = arg.clone();
-            for group_expr in self.bind_context.aggregate_info.group_items() {
-                if !group_expr.scalar.is_column_ref() {
-                    let column = ColumnBindingBuilder::new(
-                        "group_item".to_string(),
-                        group_expr.index,
-                        Box::new(group_expr.scalar.data_type()?),
-                        Visibility::Visible,
-                    )
-                    .build();
-                    let col = BoundColumnRef {
-                        span: arg.span(),
-                        column,
-                    };
-                    let expr = ScalarExpr::BoundColumnRef(col.clone());
-                    arg.replace_sub_scalar(group_expr.scalar.clone(), expr)?;
-                }
-            }
-
-            let ty = arg.data_type()?;
+            // Grouped window inputs already reference key output symbols.
+            let ty = arg.data_type().into_owned();
             let index = self
                 .metadata
                 .write()
@@ -503,21 +546,14 @@ impl<'a> WindowRewriter<'a> {
     }
 
     fn rewrite_aggregate_expr(&mut self, expr: &mut ScalarExpr) -> Result<()> {
-        if self.bind_context.aggregate_info.has_group_items()
-            || self.bind_context.aggregate_info.has_aggregate_calls()
-        {
-            AggregateRewriter::rewrite_expr(
-                &mut self.bind_context.aggregate_info,
-                self.metadata.clone(),
-                expr,
-            )?;
-        } else {
-            AggregateRewriter::rewrite_existing_expr(
-                &self.bind_context.aggregate_info,
-                expr,
-                "Window specification and arguments cannot contain aggregate functions",
-            )?;
-        }
+        // In a grouped SELECT the aggregate functions are already rewritten as
+        // they are bound, see `TypeChecker::rewrite_grouped_output`; one that is
+        // left is outside a grouped SELECT.
+        AggregateRewriter::rewrite_existing_expr(
+            &self.bind_context.aggregate_info,
+            expr,
+            "Window specification and arguments cannot contain aggregate functions",
+        )?;
 
         WindowExprChecker.visit(expr)?;
 
@@ -641,50 +677,9 @@ pub fn bind_window_function_info(
         child
     };
 
-    let settings = ctx.get_settings();
-    let default_nulls_first = settings.get_nulls_first();
-
-    let mut sort_items: Vec<SortItem> = vec![];
-    if !window_plan.partition_by.is_empty() {
-        for part in window_plan.partition_by.iter() {
-            sort_items.push(SortItem {
-                index: part.index,
-                asc: true,
-                nulls_first: default_nulls_first(true),
-            });
-        }
-    }
-
-    for order in window_plan.order_by.iter() {
-        let asc = order.asc.unwrap_or(true);
-        sort_items.push(SortItem {
-            index: order.order_by_item.index,
-            asc,
-            nulls_first: order
-                .nulls_first
-                .unwrap_or_else(|| default_nulls_first(asc)),
-        });
-    }
-
-    let child = if !sort_items.is_empty() {
-        let sort_plan = Sort {
-            items: sort_items,
-            limit: None,
-            after_exchange: None,
-            pre_projection: None,
-            window_partition: if window_plan.partition_by.is_empty() {
-                None
-            } else {
-                Some(WindowPartition {
-                    partition_by: window_plan.partition_by.clone(),
-                    top: None,
-                    func: window_plan.function.clone(),
-                })
-            },
-        };
-        SExpr::create_unary(Arc::new(sort_plan.into()), Arc::new(child))
-    } else {
-        child
+    let child = match window_plan.input_sort(ctx.get_settings().get_nulls_first()) {
+        Some(sort_plan) => SExpr::create_unary(Arc::new(sort_plan.into()), Arc::new(child)),
+        None => child,
     };
 
     Ok(SExpr::create_unary(
@@ -693,17 +688,30 @@ pub fn bind_window_function_info(
     ))
 }
 
-pub fn bind_window_function_infos(
+fn bind_window_function_infos(
     ctx: &Arc<dyn TableContext>,
     window_infos: &[WindowFunctionInfo],
     child: SExpr,
-) -> Result<SExpr> {
+) -> Result<(SExpr, WindowInputColumns)> {
+    let mut inputs = WindowInputColumns::default();
     if window_infos.is_empty() {
-        return Ok(child);
+        return Ok((child, inputs));
     }
 
-    if window_infos.len() == 1 {
-        return bind_window_function_info(ctx, &window_infos[0], child);
+    if let [window] = window_infos {
+        inputs.extend(
+            window
+                .arguments
+                .iter()
+                .chain(&window.partition_by_items)
+                .chain(
+                    window
+                        .order_by_items
+                        .iter()
+                        .map(|order| &order.order_by_item),
+                ),
+        )?;
+        return Ok((bind_window_function_info(ctx, window, child)?, inputs));
     }
 
     let mut groups = Vec::new();
@@ -780,9 +788,15 @@ pub fn bind_window_function_infos(
             .is_none_or(|window| window.partition_by.is_empty())
     });
 
-    Ok(groups.into_iter().fold(child, |child, window_group| {
+    // Prefer the outermost group's result when several groups evaluate the
+    // same expression, so consumers do not retain an earlier duplicate column.
+    for group in groups.iter().rev() {
+        inputs.extend(&group.scalar_items)?;
+    }
+    let child = groups.into_iter().fold(child, |child, window_group| {
         SExpr::create_unary(Arc::new(window_group.into()), Arc::new(child))
-    }))
+    });
+    Ok((child, inputs))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

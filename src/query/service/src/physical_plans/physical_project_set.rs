@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use databend_common_catalog::plan::DataSourcePlan;
@@ -26,8 +27,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 use itertools::Itertools;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -147,7 +147,7 @@ impl IPhysicalPlan for ProjectSet {
 impl PhysicalPlanBuilder {
     pub async fn build_project_set(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         project_set: &databend_common_sql::plans::ProjectSet,
         mut required: ColumnSet,
         stat_info: PlanStatsInfo,
@@ -155,7 +155,7 @@ impl PhysicalPlanBuilder {
         // 1. Prune unused Columns.
         let column_projections = required.clone().into_iter().collect::<Vec<_>>();
         for s in project_set.srfs.iter() {
-            required.extend(s.scalar.used_columns().iter().copied());
+            s.scalar.collect_used_columns(&mut required);
         }
 
         // 2. Build physical plan.
@@ -165,11 +165,9 @@ impl PhysicalPlanBuilder {
             .srfs
             .iter()
             .map(|item| {
-                let expr = item
-                    .scalar
-                    .type_check(input_schema.as_ref())?
-                    .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
-                let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                let expr = item.scalar.type_check_in(input_schema.as_ref())?;
+                let (expr, _) =
+                    ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok((expr.as_remote_expr(), item.index))
             })
             .collect::<Result<Vec<_>>>()?;

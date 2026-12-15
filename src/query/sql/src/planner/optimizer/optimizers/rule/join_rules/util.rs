@@ -15,23 +15,17 @@
 use databend_common_exception::Result;
 
 use crate::plans::FunctionCall;
-use crate::plans::Join;
+use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
 
-pub fn get_join_predicates(join: &Join) -> Result<Vec<ScalarExpr>> {
-    Ok(join
-        .equi_conditions
-        .iter()
-        .map(|equi_condition| {
-            Ok(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "eq".to_string(),
-                params: vec![],
-                arguments: vec![equi_condition.left.clone(), equi_condition.right.clone()],
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .chain(join.non_equi_conditions.clone())
-        .collect())
+/// Convert an equi condition to an `eq` predicate.
+///
+/// Note that the result can't represent a NULL-safe condition (`is_null_equal`), so callers
+/// must handle NULL-safe conditions separately instead of converting them with this function.
+pub fn equi_condition_to_predicate(equi_condition: &JoinEquiCondition) -> Result<ScalarExpr> {
+    Ok(FunctionCall::new(None, "eq", vec![], vec![
+        equi_condition.left.clone(),
+        equi_condition.right.clone(),
+    ])?
+    .into())
 }

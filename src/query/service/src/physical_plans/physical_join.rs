@@ -17,8 +17,9 @@ use databend_common_exception::Result;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::binder::is_range_join_condition;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
@@ -35,16 +36,20 @@ fn is_precise_single_row(stat_info: &databend_common_sql::optimizer::ir::StatInf
     matches!(stat_info.statistics.precise_cardinality, Some(1))
 }
 
-fn single_join_scalar_side_is_precise_single_row(join: &Join, s_expr: &SExpr) -> Result<bool> {
+fn single_join_scalar_side_is_precise_single_row(
+    join: &Join,
+    s_expr: &PExpr,
+    stat_context: &StatContext,
+) -> Result<bool> {
     match join.single_to_inner {
         Some(JoinType::LeftSingle) => {
-            let right_rel_expr = RelExpr::with_s_expr(s_expr.right_child());
-            let right_stat_info = right_rel_expr.derive_cardinality()?;
+            let right_rel_expr = RelExpr::with_p_expr(s_expr.right_child());
+            let right_stat_info = right_rel_expr.derive_cardinality(stat_context)?;
             Ok(is_precise_single_row(&right_stat_info))
         }
         Some(JoinType::RightSingle) => {
-            let left_rel_expr = RelExpr::with_s_expr(s_expr.left_child());
-            let left_stat_info = left_rel_expr.derive_cardinality()?;
+            let left_rel_expr = RelExpr::with_p_expr(s_expr.left_child());
+            let left_stat_info = left_rel_expr.derive_cardinality(stat_context)?;
             Ok(is_precise_single_row(&left_stat_info))
         }
         _ => Ok(false),
@@ -78,17 +83,21 @@ fn asof_hash_join_type(join_type: JoinType) -> JoinType {
 }
 
 // Choose physical join type by join conditions
-fn physical_join(join: &Join, s_expr: &SExpr) -> Result<PhysicalJoinType> {
+fn physical_join(
+    join: &Join,
+    s_expr: &PExpr,
+    stat_context: &StatContext,
+) -> Result<PhysicalJoinType> {
     if join.equi_conditions.is_empty() && join.join_type.is_any_join() {
         return Err(ErrorCode::SemanticError(
             "ANY JOIN only supports equality-based hash joins",
         ));
     }
 
-    let left_rel_expr = RelExpr::with_s_expr(s_expr.left_child());
-    let right_rel_expr = RelExpr::with_s_expr(s_expr.right_child());
-    let left_stat_info = left_rel_expr.derive_cardinality()?;
-    let right_stat_info = right_rel_expr.derive_cardinality()?;
+    let left_rel_expr = RelExpr::with_p_expr(s_expr.left_child());
+    let right_rel_expr = RelExpr::with_p_expr(s_expr.right_child());
+    let left_stat_info = left_rel_expr.derive_cardinality(stat_context)?;
+    let right_stat_info = right_rel_expr.derive_cardinality(stat_context)?;
 
     if !join.equi_conditions.is_empty() {
         // Contain equi condition, use hash join
@@ -97,6 +106,11 @@ fn physical_join(join: &Join, s_expr: &SExpr) -> Result<PhysicalJoinType> {
 
     if join.build_side_cache_info.is_some() {
         // There is a build side cache, use hash join.
+        return Ok(PhysicalJoinType::Hash);
+    }
+
+    if join.single_to_inner.is_some() {
+        // RangeJoin does not enforce scalar-subquery single-row cardinality checks.
         return Ok(PhysicalJoinType::Hash);
     }
 
@@ -130,18 +144,16 @@ fn physical_join(join: &Join, s_expr: &SExpr) -> Result<PhysicalJoinType> {
 impl PhysicalPlanBuilder {
     pub async fn build_join(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         join: &databend_common_sql::plans::Join,
         required: ColumnSet,
         stat_info: PlanStatsInfo,
     ) -> Result<PhysicalPlan> {
         // 1. Prune unused Columns.
-        let mut others_required = join
-            .non_equi_conditions
-            .iter()
-            .fold(required.clone(), |acc, v| {
-                acc.union(&v.used_columns()).cloned().collect()
-            });
+        let mut others_required = required.clone();
+        for condition in &join.non_equi_conditions {
+            condition.collect_used_columns(&mut others_required);
+        }
         if let Some(cache_info) = &join.build_side_cache_info {
             for column in &cache_info.columns {
                 others_required.insert(*column);
@@ -149,26 +161,12 @@ impl PhysicalPlanBuilder {
         }
 
         // Include columns referenced in left conditions and right conditions.
-        let left_required: ColumnSet = join
-            .equi_conditions
-            .iter()
-            .fold(required.clone(), |acc, v| {
-                acc.union(&v.left.used_columns()).cloned().collect()
-            })
-            .union(&others_required)
-            .cloned()
-            .collect();
-        let right_required: ColumnSet = join
-            .equi_conditions
-            .iter()
-            .fold(required.clone(), |acc, v| {
-                acc.union(&v.right.used_columns()).cloned().collect()
-            })
-            .union(&others_required)
-            .cloned()
-            .collect();
-        let left_required: ColumnSet = left_required.union(&others_required).cloned().collect();
-        let right_required: ColumnSet = right_required.union(&others_required).cloned().collect();
+        let mut left_required = others_required.clone();
+        let mut right_required = others_required.clone();
+        for condition in &join.equi_conditions {
+            condition.left.collect_used_columns(&mut left_required);
+            condition.right.collect_used_columns(&mut right_required);
+        }
 
         // 2. Try Build physical spatial join plan.
         if let Some(candidate) = join.spatial_join.clone() {
@@ -217,20 +215,18 @@ impl PhysicalPlanBuilder {
             let left_prop = s_expr.left_child().derive_relational_prop()?;
             let right_prop = s_expr.right_child().derive_relational_prop()?;
 
-            let (range_conditions, other_conditions) = join
-                .non_equi_conditions
-                .iter()
-                .cloned()
-                .chain(join.equi_conditions.iter().cloned().map(|condition| {
-                    FunctionCall {
-                        span: condition.left.span(),
-                        func_name: "eq".to_string(),
-                        params: vec![],
-                        arguments: vec![condition.left, condition.right],
-                    }
-                    .into()
-                }))
-                .partition(|condition| {
+            let mut conditions = join.non_equi_conditions.clone();
+            for condition in join.equi_conditions.iter().cloned() {
+                conditions.push(
+                    FunctionCall::new(condition.left.span(), "eq", vec![], vec![
+                        condition.left,
+                        condition.right,
+                    ])?
+                    .into(),
+                );
+            }
+            let (range_conditions, other_conditions) =
+                conditions.into_iter().partition(|condition| {
                     is_range_join_condition(condition, &left_prop, &right_prop).is_some()
                 });
 
@@ -244,7 +240,8 @@ impl PhysicalPlanBuilder {
             )
             .await
         } else {
-            match physical_join(join, s_expr)? {
+            let stat_context = StatContext::new(self.func_ctx.clone(), &self.ctx.get_settings());
+            match physical_join(join, s_expr, &stat_context)? {
                 PhysicalJoinType::Hash => {
                     // When a LeftSingle/RightSingle join (scalar subquery) has no
                     // equi-conditions, the hash join executes as a cross join + filter.
@@ -255,8 +252,11 @@ impl PhysicalPlanBuilder {
                     // does not prove that.
                     let join = if join.equi_conditions.is_empty()
                         && join.single_to_inner.is_some()
-                        && single_join_scalar_side_is_precise_single_row(join, s_expr)?
-                    {
+                        && single_join_scalar_side_is_precise_single_row(
+                            join,
+                            s_expr,
+                            &stat_context,
+                        )? {
                         let mut j = join.clone();
                         j.single_to_inner = None;
                         j

@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use databend_common_ast::parser::SqlSecrets;
 use databend_common_base::base::BuildInfoRef;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
@@ -22,23 +23,26 @@ use databend_common_io::prelude::InputFormatSettings;
 use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_pipeline::core::PlanProfile;
 
-use crate::merge_into_join::MergeIntoJoin;
 use crate::query_kind::QueryKind;
 
 pub trait TableContextLicense: Send + Sync {
     fn get_license_key(&self) -> String;
 }
 
-pub trait TableContextMergeInto: Send + Sync {
-    fn set_merge_into_join(&self, join: MergeIntoJoin);
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin;
-}
-
 pub trait TableContextQueryIdentity: Send + Sync {
     fn get_id(&self) -> String;
 
     fn attach_query_str(&self, kind: QueryKind, query: String);
+
+    /// Records the kind of the query as soon as it is known, before its text
+    /// is attached, so that failures in between keep it. The first known kind
+    /// wins: statements planned later on a shared context, such as
+    /// subqueries, do not replace it.
+    fn attach_query_kind(&self, _kind: QueryKind) {}
+
+    /// Records credential values hidden from the query text, so that error
+    /// messages of this query can be scrubbed instead of discarded.
+    fn add_query_secrets(&self, _secrets: SqlSecrets) {}
 
     fn attach_query_hash(&self, text_hash: String, parameterized_hash: String);
 

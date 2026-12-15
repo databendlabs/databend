@@ -144,7 +144,7 @@ insert into db2.test55(id) select number % 3 from numbers(1000)
 statement ok
 insert into db2.test55(id) select number % 3 from numbers(1000)
 
-query I
+query B
 select count(distinct created) > 1 from db2.test55;
 ----
 1
@@ -165,7 +165,7 @@ created TIMESTAMP NO now() (empty)
 statement ok
 INSERT INTO db2.test6 (id) VALUES (1)
 
-query IIT
+query IIB
 SELECT id, a, now() >= created FROM db2.test6;
 ----
 1 3 1

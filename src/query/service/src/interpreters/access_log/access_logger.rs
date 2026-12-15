@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_sql::InsertInputSource;
@@ -30,6 +29,7 @@ use crate::interpreters::access_log::log_entry::AccessLogEntry;
 use crate::interpreters::access_log::log_entry::AccessObject;
 use crate::interpreters::access_log::log_entry::AccessObjectColumn;
 use crate::interpreters::access_log::log_entry::DDLOperationType;
+use crate::interpreters::access_log::log_entry::DirectAccessObject;
 use crate::interpreters::access_log::log_entry::ModifyByDDLObject;
 use crate::interpreters::access_log::log_entry::ObjectDomain;
 use crate::sessions::QueryContext;
@@ -42,14 +42,27 @@ pub struct AccessLogger {
 }
 
 impl AccessLogger {
-    pub fn create(ctx: Arc<QueryContext>) -> Self {
-        let query_id = ctx.get_id().to_string();
-        let query_start = convert_query_log_timestamp(ctx.get_created_time());
+    pub fn create(ctx: &QueryContext) -> Self {
+        let query_id = ctx.get_id();
+        let query_start = convert_query_log_timestamp(ctx.get_query_created_time());
         let user_name = ctx.get_current_user().map(|u| u.name).unwrap_or_default();
 
         Self {
             entry: AccessLogEntry::create(query_id, query_start, user_name),
         }
+    }
+
+    pub fn log_named_access(ctx: &QueryContext, object_domain: ObjectDomain, name: &str) {
+        let mut logger = Self::create(ctx);
+        logger
+            .entry
+            .direct_objects_accessed
+            .push(DirectAccessObject {
+                object_domain,
+                object_name: name.to_owned(),
+                role_name: ctx.audit_role_name(),
+            });
+        logger.output();
     }
 
     #[recursive::recursive]
@@ -211,6 +224,20 @@ impl AccessLogger {
                     self.log(inner)
                 }
             }
+            Plan::CreateMaterializedView(plan) => {
+                let table_plan = &plan.table_plan;
+                let object_name = format!(
+                    "{}.{}.{}",
+                    table_plan.catalog, table_plan.database, table_plan.table
+                );
+                self.entry.object_modified_by_ddl.push(ModifyByDDLObject {
+                    object_domain: ObjectDomain::Table,
+                    object_name,
+                    operation_type: DDLOperationType::Create,
+                    ..Default::default()
+                });
+                self.log(&plan.query_plan)
+            }
             Plan::SetOptions(plan) => {
                 let object_name = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
                 let operation_type = DDLOperationType::Alter;
@@ -221,6 +248,31 @@ impl AccessLogger {
                     properties: HashMap::from([(
                         "set_options".to_string(),
                         serde_json::to_value(&plan.set_options).unwrap(),
+                    )]),
+                });
+            }
+            Plan::AlterTablePartitionBy(plan) => {
+                let object_name = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
+                let operation_type = DDLOperationType::Alter;
+                self.entry.object_modified_by_ddl.push(ModifyByDDLObject {
+                    object_domain: ObjectDomain::Table,
+                    object_name,
+                    operation_type,
+                    properties: HashMap::from([(
+                        "partition_by".to_string(),
+                        serde_json::to_value(&plan.partition_keys).unwrap(),
+                    )]),
+                });
+            }
+            Plan::DropTablePartitionKey(plan) => {
+                let object_name = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
+                self.entry.object_modified_by_ddl.push(ModifyByDDLObject {
+                    object_domain: ObjectDomain::Table,
+                    object_name,
+                    operation_type: DDLOperationType::Alter,
+                    properties: HashMap::from([(
+                        "partition_by".to_string(),
+                        serde_json::Value::Null,
                     )]),
                 });
             }
@@ -413,6 +465,17 @@ impl AccessLogger {
                 self.log_tag_object_modify(&plan.object);
             }
 
+            Plan::DropMaterializedView(plan) => {
+                let object_name = format!("{}.{}.{}", plan.catalog, plan.database, plan.view_name);
+                let operation_type = DDLOperationType::Drop;
+                self.entry.object_modified_by_ddl.push(ModifyByDDLObject {
+                    object_domain: ObjectDomain::Table,
+                    object_name,
+                    operation_type,
+                    ..Default::default()
+                });
+            }
+
             _ => {}
         }
     }
@@ -466,14 +529,7 @@ impl AccessLogger {
                 column_name: field.name.clone(),
             })
             .collect::<Vec<_>>();
-        let object_name = if let Some(branch) = &plan.branch {
-            format!(
-                "{}.{}.{}/{}",
-                plan.catalog, plan.database, plan.table, branch
-            )
-        } else {
-            format!("{}.{}.{}", plan.catalog, plan.database, plan.table)
-        };
+        let object_name = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
         let modified_object = AccessObject {
             object_domain: ObjectDomain::Table,
             object_name,
@@ -572,7 +628,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_info.stage_type),
                     ..Default::default()
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -581,7 +637,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_info.stage_type),
                     ..Default::default()
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -590,7 +646,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
                 let access_object = AccessObject {
                     object_domain: ObjectDomain::Stage,
                     object_name: stage_info.stage_table_info.stage_info.stage_name.clone(),
-                    stage_type: Some(stage_info.stage_table_info.stage_info.stage_type.clone()),
+                    stage_type: Some(stage_info.stage_table_info.stage_info.stage_type),
                     columns: None,
                 };
                 table_to_columns.insert(table.index(), access_object);
@@ -615,7 +671,7 @@ fn extract_metadata_ref(metadata: &MetadataRef) -> Vec<AccessObject> {
         let table_index = column.table_index();
         if let Some(index) = table_index {
             if let Some(access_object) = table_to_columns.get_mut(&index) {
-                let column_name = column.name().to_string();
+                let column_name = column.name();
                 let access_column = AccessObjectColumn { column_name };
                 if let Some(columns) = &mut access_object.columns {
                     columns.push(access_column);

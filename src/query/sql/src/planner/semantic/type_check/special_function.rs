@@ -16,11 +16,11 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ContextDep;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::Scalar;
 use databend_common_expression::shrink_scalar;
-use databend_common_expression::type_check::check_number;
 use databend_common_expression::types::DataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use unicase::Ascii;
 
 use super::AuthFunction;
@@ -87,6 +87,31 @@ pub(super) enum SpecialFunction {
     },
 }
 
+/// Whether `name`, in lowercase, is a function whose value the binder takes from the query
+/// context and binds as a constant, recording that context, see `record_context_deps`. A cached
+/// plan or query result that holds the value is keyed by the value of the context.
+/// `last_query_id` is not one, see `SessionFunction::context_deps`, nor are the functions of the
+/// roles in effect, which the adapter keeps out of the plan cache.
+pub(crate) fn is_context_function(name: &str) -> bool {
+    const FUNCTIONS: &[&str] = &[
+        "current_catalog",
+        "database",
+        "currentdatabase",
+        "current_database",
+        "version",
+        "user",
+        "currentuser",
+        "current_user",
+        "current_role",
+        "current_tenant_id",
+        "connection_id",
+        "client_session_id",
+        "timezone",
+        "getvariable",
+    ];
+    FUNCTIONS.contains(&name)
+}
+
 impl<'a, A> TypeChecker<'a, A> {
     pub fn all_special_functions() -> &'static [Ascii<&'static str>] {
         static FUNCTIONS: &[Ascii<&'static str>] = &[
@@ -101,6 +126,7 @@ impl<'a, A> TypeChecker<'a, A> {
             Ascii::new("current_role"),
             Ascii::new("current_secondary_roles"),
             Ascii::new("current_available_roles"),
+            Ascii::new("current_tenant_id"),
             Ascii::new("is_role_in_session"),
             Ascii::new("connection_id"),
             Ascii::new("client_session_id"),
@@ -186,6 +212,10 @@ impl<'a> CoreExprArena<'a> {
             "current_available_roles" => {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Auth(AuthFunction::CurrentAvailableRoles)
+            }
+            "current_tenant_id" => {
+                check_function_arity(span, func_name, args.len(), 0, Some(0))?;
+                SpecialFunction::Auth(AuthFunction::CurrentTenantId)
             }
             "is_role_in_session" => {
                 check_function_arity(span, func_name, args.len(), 1, Some(1))?;
@@ -337,6 +367,49 @@ impl<'a> CoreExprArena<'a> {
 }
 
 impl SpecialFunction {
+    /// The argument expressions of the function.
+    pub(super) fn args(&self) -> Vec<CoreExprId> {
+        match self {
+            SpecialFunction::Namespace(_)
+            | SpecialFunction::Session(_)
+            | SpecialFunction::Auth(_)
+            | SpecialFunction::Timezone => vec![],
+            SpecialFunction::IsRoleInSession { role: arg }
+            | SpecialFunction::CastToVariant { arg, .. }
+            | SpecialFunction::GetVariable { arg }
+            | SpecialFunction::DecodeString { arg, .. }
+            | SpecialFunction::Scalar { arg, .. } => vec![arg.1],
+            SpecialFunction::LastQueryId { arg } => arg.iter().map(|arg| arg.1).collect(),
+            SpecialFunction::Coalesce { args }
+            | SpecialFunction::Decode { args }
+            | SpecialFunction::GreatestOrLeast { args, .. } => {
+                args.iter().map(|arg| arg.1).collect()
+            }
+            SpecialFunction::ArraySort {
+                array,
+                sort_order,
+                nulls_order,
+            } => std::iter::once(array)
+                .chain(sort_order)
+                .chain(nulls_order)
+                .map(|arg| arg.1)
+                .collect(),
+            SpecialFunction::ArrayAggregate { array, function } => vec![array.1, function.1],
+        }
+    }
+
+    /// Whether the function binds only to scalar calls that are type checked, so
+    /// that it reads the session nowhere else, unlike `timezone()` or `array_sort`
+    /// without a NULL order.
+    pub(super) fn binds_through_checked_calls(&self) -> bool {
+        matches!(
+            self,
+            SpecialFunction::Coalesce { .. }
+                | SpecialFunction::Decode { .. }
+                | SpecialFunction::GreatestOrLeast { .. }
+        )
+    }
+
     pub(super) fn resolve<'tc, A>(
         &self,
         type_checker: &mut TypeChecker<'tc, A>,
@@ -360,31 +433,40 @@ where A: TypeCheckAdapter
         function: &SpecialFunction,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         match function {
-            SpecialFunction::Namespace(namespace_function) => self.resolve_special_literal(
-                span,
-                self.adapter
-                    .resolve_namespace_function(*namespace_function)?,
-            ),
-            SpecialFunction::Session(session_function) => self.resolve_special_literal(
-                span,
-                self.adapter.resolve_session_function(*session_function)?,
-            ),
-            SpecialFunction::Auth(authorization_function) => self.resolve_special_literal(
-                span,
-                self.adapter
-                    .resolve_authorization_function(*authorization_function)?,
-            ),
+            SpecialFunction::Namespace(namespace_function) => {
+                self.record_context_deps(namespace_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter
+                        .resolve_namespace_function(*namespace_function)?,
+                )
+            }
+            SpecialFunction::Session(session_function) => {
+                self.record_context_deps(session_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter.resolve_session_function(*session_function)?,
+                )
+            }
+            SpecialFunction::Auth(authorization_function) => {
+                self.record_context_deps(authorization_function.context_deps());
+                self.resolve_special_literal(
+                    span,
+                    self.adapter
+                        .resolve_authorization_function(*authorization_function)?,
+                )
+            }
             SpecialFunction::IsRoleInSession { role } => {
                 self.resolve_is_role_in_session(arena, span, role)
             }
-            SpecialFunction::Timezone => self.resolve_special_literal(
-                span,
-                Scalar::String(self.adapter.settings().get_timezone().unwrap()),
-            ),
+            SpecialFunction::Timezone => {
+                self.record_context_deps(ContextDep::Timezone);
+                self.resolve_special_literal(span, Scalar::String(self.adapter.timezone()?))
+            }
             SpecialFunction::LastQueryId { arg } => {
                 let scalar = match arg {
                     Some((_, arg)) => {
-                        let box (scalar, _) = self.resolve_core(arena, *arg)?;
+                        let deref!((scalar, _)) = self.resolve_core(arena, *arg)?;
                         Some(scalar)
                     }
                     None => None,
@@ -456,7 +538,7 @@ where A: TypeCheckAdapter
         arg: &'f CoreDisplayExprArg,
     ) -> Result<(&'f str, ScalarExpr, DataType)> {
         let (display, arg) = arg;
-        let box (scalar, data_type) = self.resolve_core(arena, *arg)?;
+        let deref!((scalar, data_type)) = self.resolve_core(arena, *arg)?;
         Ok((display.as_str(), scalar, data_type))
     }
 
@@ -479,10 +561,17 @@ where A: TypeCheckAdapter
     ) -> Result<Vec<(&'f str, ScalarExpr, DataType)>> {
         let mut resolved_args = Vec::with_capacity(args.len());
         for (display, arg) in args {
-            let box (scalar, data_type) = self.resolve_core(arena, *arg)?;
+            let deref!((scalar, data_type)) = self.resolve_core(arena, *arg)?;
             resolved_args.push((display.as_str(), scalar, data_type));
         }
         Ok(resolved_args)
+    }
+
+    /// Records that the expression being bound takes a value from `deps`, see
+    /// `QuerySpecificValues`. The value is bound as a constant, so the plan and the query result
+    /// hold it.
+    pub(super) fn record_context_deps(&self, deps: impl Into<ContextDeps>) {
+        self.func_ctx.query_specific_values.record_deps(deps);
     }
 
     fn resolve_special_literal(
@@ -513,7 +602,7 @@ where A: TypeCheckAdapter
                 span,
                 value: Scalar::String(effective_role),
             });
-            let box (predicate, _) =
+            let deref!((predicate, _)) =
                 self.resolve_scalar_function_call(span, "eq", vec![], vec![
                     role.clone(),
                     role_literal,
@@ -538,22 +627,18 @@ where A: TypeCheckAdapter
         scalar: Option<&ScalarExpr>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let index = if let Some(scalar) = scalar {
-            let expr = scalar.as_expr()?;
-            if expr.as_constant().is_none() {
+            if scalar.as_expr()?.as_constant().is_none() {
                 return Err(ErrorCode::BadArguments(
                     "last_query_id argument only support constant argument",
                 )
                 .set_span(span));
             }
-            check_number(span, &self.func_ctx, &expr, &BUILTIN_FUNCTIONS)?
+            self.constant_number::<i32>(span, scalar)?
         } else {
             -1
         };
-        self.resolve_special_literal(
-            span,
-            self.adapter
-                .resolve_session_function(SessionFunction::LastQueryId(index as i32))?,
-        )
+        let function = SessionFunction::LastQueryId(index);
+        self.resolve_special_literal(span, self.adapter.resolve_session_function(function)?)
     }
 
     fn resolve_coalesce(
@@ -572,7 +657,7 @@ where A: TypeCheckAdapter
             ) {
                 continue;
             }
-            let box (is_not_null, _) =
+            let deref!((is_not_null, _)) =
                 self.resolve_scalar_function_call(span, "is_not_null", vec![], vec![arg.clone()])?;
             if let ScalarExpr::ConstantExpr(ConstantExpr {
                 value: Scalar::Boolean(false),
@@ -581,7 +666,7 @@ where A: TypeCheckAdapter
             {
                 continue;
             }
-            let box (assume_not_null, _) =
+            let deref!((assume_not_null, _)) =
                 self.resolve_scalar_function_call(span, "assume_not_null", vec![], vec![
                     arg.clone(),
                 ])?;
@@ -624,25 +709,25 @@ where A: TypeCheckAdapter
             }
             let search = &args[i].1;
             let result = args[i + 1].1.clone();
-            let box (eq, _) = self.resolve_scalar_function_call(span, "eq", vec![], vec![
+            let deref!((eq, _)) = self.resolve_scalar_function_call(span, "eq", vec![], vec![
                 search_expr.clone(),
                 search.clone(),
             ])?;
-            let box (a_not_null, _) =
+            let deref!((a_not_null, _)) =
                 self.resolve_scalar_function_call(span, "is_not_null", vec![], vec![
                     search_expr.clone(),
                 ])?;
-            let box (a_null, _) =
+            let deref!((a_null, _)) =
                 self.resolve_scalar_function_call(span, "not", vec![], vec![a_not_null])?;
-            let box (b_not_null, _) =
+            let deref!((b_not_null, _)) =
                 self.resolve_scalar_function_call(span, "is_not_null", vec![], vec![
                     search.clone(),
                 ])?;
-            let box (b_null, _) =
+            let deref!((b_null, _)) =
                 self.resolve_scalar_function_call(span, "not", vec![], vec![b_not_null])?;
-            let box (both_null, _) =
+            let deref!((both_null, _)) =
                 self.resolve_scalar_function_call(span, "and", vec![], vec![a_null, b_null])?;
-            let box (condition, _) =
+            let deref!((condition, _)) =
                 self.resolve_scalar_function_call(span, "or", vec![], vec![eq, both_null])?;
             new_args.push(condition);
             new_args.push(result);
@@ -710,8 +795,10 @@ where A: TypeCheckAdapter
                 ));
             }
         }
-        let nulls_first =
-            nulls_first.unwrap_or_else(|| self.adapter.settings().get_nulls_first()(asc));
+        let nulls_first = match nulls_first {
+            Some(nulls_first) => nulls_first,
+            None => self.adapter.default_nulls_first(asc)?,
+        };
         let func_name = match (asc, nulls_first) {
             (true, true) => "array_sort_asc_null_first",
             (false, true) => "array_sort_desc_null_first",
@@ -754,7 +841,8 @@ where A: TypeCheckAdapter
             "array_min"
         };
         let scalars = args.iter().map(|(_, scalar, _)| scalar.clone()).collect();
-        let box (array, _) = self.resolve_scalar_function_call(span, "array", vec![], scalars)?;
+        let deref!((array, _)) =
+            self.resolve_scalar_function_call(span, "array", vec![], scalars)?;
         if ignore_nulls {
             return self.resolve_scalar_function_call(span, array_func, vec![], vec![array]);
         }
@@ -762,12 +850,12 @@ where A: TypeCheckAdapter
             span: None,
             value: Scalar::Null,
         });
-        let box (contains_null, _) =
+        let deref!((contains_null, _)) =
             self.resolve_scalar_function_call(span, "array_contains", vec![], vec![
                 array.clone(),
                 null_scalar.clone(),
             ])?;
-        let box (max_or_min, _) =
+        let deref!((max_or_min, _)) =
             self.resolve_scalar_function_call(span, array_func, vec![], vec![array])?;
         self.resolve_scalar_function_call(span, "if", vec![], vec![
             contains_null,
@@ -784,9 +872,9 @@ where A: TypeCheckAdapter
         if let Ok(arg) = ConstantExpr::try_from(scalar.clone())
             && let Scalar::String(var_name) = arg.value
         {
-            let var_value = self
-                .adapter
-                .resolve_session_function(SessionFunction::Variable(&var_name))?;
+            let function = SessionFunction::Variable(&var_name);
+            self.record_context_deps(function.context_deps());
+            let var_value = self.adapter.resolve_session_function(function)?;
             let var_value = shrink_scalar(var_value);
             let data_type = var_value.as_ref().infer_data_type();
             return Ok(Box::new((
@@ -809,7 +897,7 @@ where A: TypeCheckAdapter
         scalar: &ScalarExpr,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let binary_func_name = func_name.replace("_string", "_binary");
-        let box (binary, _) =
+        let deref!((binary, _)) =
             self.resolve_scalar_function_call(span, &binary_func_name, vec![], vec![
                 scalar.clone(),
             ])?;

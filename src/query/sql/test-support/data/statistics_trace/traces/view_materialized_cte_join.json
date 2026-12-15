@@ -4,7 +4,11 @@
       "catalog": "default",
       "database": "default",
       "view": "statistics_trace_recent_orders",
-      "query": "SELECT o_orderkey, o_custkey, o_total FROM default.statistics_trace_orders WHERE o_total > 10"
+      "query": "SELECT o_orderkey, o_custkey, o_total FROM default.statistics_trace_orders WHERE o_total > 10",
+      "query_namespace": [
+        "default",
+        "default"
+      ]
     }
   ],
   "udfs": [
@@ -78,7 +82,7 @@
       "statistics": {
         "num_rows": 3,
         "data_size": 78,
-        "data_size_compressed": 567,
+        "data_size_compressed": 572,
         "index_size": 629,
         "bloom_index_size": 629,
         "ngram_index_size": null,
@@ -244,7 +248,10 @@
         "max": {
           "Int": 30
         },
-        "ndv": 3,
+        "ndv": {
+          "expected": 3.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -260,7 +267,10 @@
         "max": {
           "Int": 4
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -276,7 +286,10 @@
         "max": {
           "Float": 33.0
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 33
       },
@@ -292,7 +305,10 @@
         "max": {
           "Int": 30
         },
-        "ndv": 3,
+        "ndv": {
+          "expected": 3.0,
+          "upper": 3.0
+        },
         "null_count": 0,
         "in_memory_size": 13
       },
@@ -322,7 +338,10 @@
             69
           ]
         },
-        "ndv": 3,
+        "ndv": {
+          "expected": 3.0,
+          "upper": 3.0
+        },
         "null_count": 0,
         "in_memory_size": 49
       },
@@ -338,7 +357,10 @@
         "max": {
           "Int": 30
         },
-        "ndv": 3,
+        "ndv": {
+          "expected": 3.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -354,7 +376,10 @@
         "max": {
           "Int": 4
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -370,7 +395,10 @@
         "max": {
           "Float": 33.0
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 33
       },
@@ -386,7 +414,10 @@
         "max": {
           "Int": 30
         },
-        "ndv": 3,
+        "ndv": {
+          "expected": 3.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -402,7 +433,10 @@
         "max": {
           "Int": 4
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 17
       },
@@ -418,7 +452,10 @@
         "max": {
           "Float": 33.0
         },
-        "ndv": 4,
+        "ndv": {
+          "expected": 4.0,
+          "upper": 4.0
+        },
         "null_count": 0,
         "in_memory_size": 33
       },

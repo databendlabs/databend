@@ -16,15 +16,13 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use databend_common_base::base::mask_connection_info;
-use databend_common_base::base::short_sql;
+use databend_common_ast::parser::format_sql_for_log;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_base::runtime::IoStats;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -36,8 +34,11 @@ use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::Scalar;
+use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
+use databend_common_settings::DefaultSettings;
 use databend_common_settings::ScopeLevel;
+use databend_common_settings::SettingMode;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::TxnState;
 use fastrace::future::FutureExt;
@@ -55,6 +56,7 @@ use serde::Serializer;
 use tokio::sync::Mutex as TokioMutex;
 
 use super::CloseReason;
+use super::CredentialBinding;
 use super::ExecuteState;
 use super::ExecuteStateKind;
 use super::Executor;
@@ -68,6 +70,8 @@ use super::execute_state::ExecuteStopped;
 use super::execute_state::ExecutionError;
 use super::execute_state::ExecutorSessionState;
 use super::execute_state::Progresses;
+use super::result_cache_owner::load_result_cache_key;
+use super::result_cache_owner::save_result_cache_key;
 use crate::servers::http::error::QueryError;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
@@ -75,6 +79,7 @@ use crate::servers::http::v1::QueryResponse;
 use crate::servers::http::v1::QueryStats;
 use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
+use crate::servers::http::v1::session::apply_session_settings;
 use crate::sessions::QueryAffect;
 use crate::sessions::Session;
 use crate::sessions::TableContextCluster;
@@ -102,43 +107,18 @@ pub struct HttpQueryRequest {
 impl HttpQueryRequest {
     pub(crate) fn fail_to_start_sql(&self, err: ErrorCode) -> impl IntoResponse {
         metrics_incr_http_response_errors_count(err.name(), err.code());
-        let session = self.session.as_ref().map(|s| {
-            let txn_state = if matches!(s.txn_state, Some(TxnState::Active)) {
-                Some(TxnState::Fail)
-            } else {
-                s.txn_state.clone()
-            };
-            let need_sticky = match &s.internal {
-                Some(internal) => internal.has_temp_table,
-                None => false,
-            };
-            HttpSessionConf {
-                txn_state,
-                need_sticky,
-                need_keep_alive: need_sticky,
-                ..s.clone()
-            }
-        });
-        Json(QueryResponse {
-            id: "".to_string(),
-            stats: QueryStats::default(),
-            state: ExecuteStateKind::Failed,
-            affect: None,
-            data: Arc::new(BlocksSerializer::empty()),
-            schema: vec![],
-            session_id: None,
-            warnings: vec![],
-            node_id: "".to_string(),
-            session,
-            next_uri: None,
-            stats_uri: None,
-            final_uri: None,
-            kill_uri: None,
-            error: Some(QueryError::from_error_code(err)),
-            has_result_set: None,
-            result_timeout_secs: None,
-            settings: None,
-        })
+        // `SessionTimeout` here means the server checked for the temporary
+        // tables this session claims to own and found none: they expired on
+        // this node. Tell the client, otherwise it keeps replaying the stale
+        // state and every statement on the connection fails. `SessionLost` is
+        // deliberately not handled: it also covers misroutes, where the tables
+        // still exist on the original node.
+        let temp_tables_gone = err.code() == ErrorCode::SESSION_TIMEOUT;
+        let session = self
+            .session
+            .as_ref()
+            .map(|s| s.after_failed_start(temp_tables_gone));
+        Json(QueryResponse::failed_to_start(session, err))
     }
 
     pub fn set_settings(&mut self, settings: BTreeMap<String, String>) {
@@ -161,11 +141,12 @@ impl Debug for HttpQueryRequest {
         f.debug_struct("HttpQueryRequest")
             .field("session_id", &self.session_id)
             .field("session", &self.session)
-            .field("sql", &short_sql(self.sql.clone(), 1000))
+            .field("sql", &format_sql_for_log(&self.sql))
             .field("pagination", &self.pagination)
             .field("string_fields", &self.string_fields)
             .field("stage_attachment", &self.stage_attachment)
-            .field("params", &self.params)
+            // Bound values may contain credentials even when SQL uses placeholders.
+            .field("params", &self.params.as_ref().map(|_| "<redacted>"))
             .field("arrow_result_version_max", &self.arrow_result_version_max)
             .field("arrow_features", &self.arrow_features)
             .finish()
@@ -229,12 +210,15 @@ fn is_default<T: Default + PartialEq>(t: &T) -> bool {
     *t == T::default()
 }
 
-#[derive(Deserialize, Serialize, Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Deserialize, Serialize, Default, Clone, Eq, PartialEq)]
 pub struct HttpSessionStateInternal {
     /// value is JSON of Scalar
     #[serde(default)]
     #[serde(skip_serializing_if = "is_default")]
     pub variables: Vec<(String, String)>,
+    /// The result cache key of the last query. When restoring a session, only whether it is
+    /// empty is used: the key itself is read from the server's record. It is still sent, for
+    /// nodes of older versions.
     #[serde(default)]
     #[serde(skip_serializing_if = "is_default")]
     pub last_query_result_cache_key: String,
@@ -328,7 +312,7 @@ where D: Deserializer<'de> {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Deserialize, Serialize, Default, Clone, Eq, PartialEq)]
 pub struct HttpSessionConf {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
@@ -360,6 +344,114 @@ pub struct HttpSessionConf {
 }
 
 impl HttpSessionConf {
+    /// The state a client should carry on with after a statement was rejected
+    /// before it started. Client-side state (database, role, settings,
+    /// variables) is kept; an active transaction is marked failed. With
+    /// `temp_tables_gone` the server has established that the temporary tables
+    /// this session claims no longer exist, so the session also stops being
+    /// sticky.
+    pub(crate) fn after_failed_start(&self, temp_tables_gone: bool) -> Self {
+        let txn_state = if matches!(self.txn_state, Some(TxnState::Active)) {
+            Some(TxnState::Fail)
+        } else {
+            self.txn_state.clone()
+        };
+        let internal = self.internal.clone().map(|mut internal| {
+            if temp_tables_gone {
+                internal.has_temp_table = false;
+            }
+            internal
+        });
+        let need_sticky = match &internal {
+            Some(internal) => internal.has_temp_table,
+            None => false,
+        };
+        HttpSessionConf {
+            txn_state,
+            need_sticky,
+            need_keep_alive: need_sticky,
+            internal,
+            ..self.clone()
+        }
+    }
+}
+
+impl QueryResponse {
+    /// Response for a statement rejected before a query existed, so there is
+    /// no id, node or uri. `session` is the state the client should carry on
+    /// with, see [`HttpSessionConf::after_failed_start`].
+    pub(crate) fn failed_to_start(session: Option<HttpSessionConf>, err: ErrorCode) -> Self {
+        QueryResponse {
+            id: "".to_string(),
+            stats: QueryStats::default(),
+            state: ExecuteStateKind::Failed,
+            affect: None,
+            data: Arc::new(BlocksSerializer::empty()),
+            schema: vec![],
+            session_id: None,
+            warnings: vec![],
+            node_id: "".to_string(),
+            session,
+            next_uri: None,
+            stats_uri: None,
+            final_uri: None,
+            kill_uri: None,
+            error: Some(QueryError::from_error_code(err)),
+            has_result_set: None,
+            result_timeout_secs: None,
+            settings: None,
+        }
+    }
+}
+
+impl Debug for HttpSessionStateInternal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("HttpSessionStateInternal")
+            // Variables may hold credentials, e.g. for dynamic SQL.
+            .field(
+                "variables",
+                &self.variables.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .field(
+                "last_query_result_cache_key",
+                &self.last_query_result_cache_key,
+            )
+            .field("has_temp_table", &self.has_temp_table)
+            .field("last_node_id", &self.last_node_id)
+            .field("last_query_ids", &self.last_query_ids)
+            .finish()
+    }
+}
+
+impl Debug for HttpSessionConf {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // Write-only settings, such as `enterprise_license`, are never shown.
+        let settings = self.settings.as_ref().map(|settings| {
+            settings
+                .iter()
+                .map(
+                    |(k, v)| match DefaultSettings::check_setting_mode(k, SettingMode::Read) {
+                        Ok(_) => (k, v.as_str()),
+                        Err(_) => (k, "***"),
+                    },
+                )
+                .collect::<BTreeMap<_, _>>()
+        });
+        f.debug_struct("HttpSessionConf")
+            .field("catalog", &self.catalog)
+            .field("database", &self.database)
+            .field("role", &self.role)
+            .field("secondary_roles", &self.secondary_roles)
+            .field("settings", &settings)
+            .field("txn_state", &self.txn_state)
+            .field("need_sticky", &self.need_sticky)
+            .field("need_keep_alive", &self.need_keep_alive)
+            .field("internal", &self.internal)
+            .finish()
+    }
+}
+
+impl HttpSessionConf {
     pub fn set_settings(&mut self, values: BTreeMap<String, String>) {
         let Some(settings) = self.settings.as_mut() else {
             self.settings = Some(values);
@@ -380,19 +472,7 @@ impl HttpSessionConf {
         let query_id = &http_ctx.query_id;
         let http_query_manager = HttpQueryManager::instance();
         if let Some(conf_settings) = &self.settings {
-            let settings = session.get_settings();
-            for (k, v) in conf_settings {
-                settings
-                    .set_setting(k.to_string(), v.to_string())
-                    .or_else(|e| {
-                        if e.code() == ErrorCode::UNKNOWN_VARIABLE {
-                            warn!("Unknown session setting ignored: {}", k);
-                            Ok(())
-                        } else {
-                            Err(e)
-                        }
-                    })?;
-            }
+            apply_session_settings(&session.get_settings(), conf_settings)?;
         }
         if let Some(catalog) = &self.catalog {
             if !catalog.is_empty() {
@@ -409,10 +489,9 @@ impl HttpSessionConf {
                 session.set_current_role_checked(role).await?;
             }
         }
-        // if the secondary_roles are None (which is the common case), it will not send any rpc on validation.
-        session
-            .set_secondary_roles_checked(self.secondary_roles.clone())
-            .await?;
+        // Keep the client's list even if some roles were revoked since it was set: only the roles
+        // still available take effect, and a re-granted role takes effect again.
+        session.set_secondary_roles_unchecked(self.secondary_roles.clone());
         if let Some(state) = &self.internal {
             if !state.variables.is_empty() {
                 session.set_all_variables(state.get_variables()?)
@@ -431,15 +510,27 @@ impl HttpSessionConf {
                     }
                 }
                 if !id.is_empty() {
+                    // The client's copy of the key only says that the last query has one. The key
+                    // itself is read from the record that the server keeps for the authenticated
+                    // user, so the client cannot point `RESULT_SCAN` at another cache entry.
                     let key = if state.last_query_result_cache_key.is_empty() {
                         None
                     } else {
-                        Some(state.last_query_result_cache_key.clone())
+                        load_result_cache_key(
+                            &http_ctx.authenticated_tenant,
+                            &http_ctx.user_name,
+                            id,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            warn!("Failed to load the result cache key of query {}: {}", id, e);
+                            None
+                        })
                     };
                     session.restore_query_ids_results(id.to_owned(), key);
                 }
             }
-            let has_temp_table = !session.temp_tbl_mgr().lock().is_empty();
+            let has_temp_table = session.temp_tbl_mgr().lock().has_session_scoped_tables();
             if state.has_temp_table {
                 if let Some(id) = &state.last_node_id {
                     if http_query_manager.server_info.id != *id {
@@ -563,8 +654,8 @@ impl ClientStateClosed {
     pub(crate) fn error_code(&self, timeout: u64) -> ErrorCode {
         match self.reason {
             CloseReason::Finalized => ErrorCode::ClosedQuery("closed by client"),
-            CloseReason::Canceled => ErrorCode::AbortedQuery("canceled by client"),
-            CloseReason::TimedOut => ErrorCode::AbortedQuery(format!(
+            CloseReason::Canceled => ErrorCode::QueryCanceledByClient("canceled by client"),
+            CloseReason::TimedOut => ErrorCode::QueryResultTimeout(format!(
                 "timed out after {timeout} secs, drained = {}",
                 self.is_drained
             )),
@@ -581,6 +672,8 @@ pub enum TimeoutResult {
 
 pub struct HttpQuery {
     pub(crate) id: String,
+    pub(crate) owner_tenant: Tenant,
+    pub(crate) credential_binding: Option<CredentialBinding>,
     pub(crate) user_name: String,
     pub(crate) client_session_id: Option<String>,
     pagination: PaginationConf,
@@ -588,6 +681,7 @@ pub struct HttpQuery {
     // refs
     pub(crate) temp_tbl_mgr: TempTblMgrRef,
     pub(crate) query_mem_stat: Option<Arc<MemStat>>,
+    pub(crate) query_io_stats: Arc<IoStats>,
 
     // cache only
     pub(crate) result_timeout_secs: u64,
@@ -597,8 +691,8 @@ pub struct HttpQuery {
     // client states
     client_state: Arc<Mutex<ClientState>>,
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
-    last_session_conf: Arc<Mutex<Option<HttpSessionConf>>>,
-    pub(crate) is_txn_mgr_saved: AtomicBool,
+    /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
+    saved_result_cache_key: Mutex<String>,
 }
 
 fn try_set_txn(
@@ -625,9 +719,8 @@ fn try_set_txn(
                 );
             } else {
                 // the returned TxnState should be Fail
-                return Err(ErrorCode::TransactionTimeout(format!(
-                    "Transaction timeout: last_query_id {} not found on this server",
-                    last_query_id
+                return Err(ErrorCode::TransactionNotFound(format!(
+                    "Cannot resume transaction: no stored state for last_query_id {last_query_id}"
                 )));
             }
         }
@@ -642,7 +735,7 @@ impl HttpQuery {
     #[fastrace::trace(name = "HttpQuery::try_create")]
     pub async fn try_create(
         http_ctx: &HttpQueryContext,
-        req: HttpQueryRequest,
+        req: &HttpQueryRequest,
         arrow_result_version: Option<u64>,
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
@@ -652,10 +745,8 @@ impl HttpQuery {
             .await?;
         let query_id = http_ctx.query_id.clone();
         let client_session_id = http_ctx.client_session_id.as_deref().unwrap_or("None");
-        let sql = &req.sql;
         let node_id = &GlobalConfig::instance().query.node_id;
-        let masked_sql = mask_connection_info(sql);
-        info!(query_id = query_id, session_id = client_session_id, node_id = node_id, sql = masked_sql.as_str(); "Creating new query");
+        info!(query_id = query_id, session_id = client_session_id, node_id = node_id, sql = format_sql_for_log(&req.sql).as_str(); "Creating new query");
 
         // Stage attachment is used to carry the data payload to the INSERT/REPLACE statements.
         // When stage attachment is specified, the query may look like `INSERT INTO mytbl VALUES;`,
@@ -682,6 +773,8 @@ impl HttpQuery {
                 arrow_result_version,
                 arrow_features,
             }),
+            last_session_conf: None,
+            txn_saved: false,
         }));
 
         let settings = session.get_settings();
@@ -689,9 +782,11 @@ impl HttpQuery {
 
         Ok(HttpQuery {
             id: query_id,
+            owner_tenant: http_ctx.authenticated_tenant.clone(),
+            credential_binding: http_ctx.credential_binding.clone(),
             user_name: http_ctx.user_name.clone(),
             client_session_id: http_ctx.client_session_id.clone(),
-            pagination: req.pagination,
+            pagination: req.pagination.clone(),
             execute_state: executor,
             page_manager: Arc::new(TokioMutex::new(page_manager)),
             result_timeout_secs,
@@ -701,10 +796,10 @@ impl HttpQuery {
                 is_drained: false,
                 is_polling: true,
             })),
-            temp_tbl_mgr: session.temp_tbl_mgr().clone(),
+            temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
-            is_txn_mgr_saved: Default::default(),
-            last_session_conf: Default::default(),
+            query_io_stats: ctx.get_local_io_stats(),
+            saved_result_cache_key: Default::default(),
         })
     }
 
@@ -714,15 +809,6 @@ impl HttpQuery {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session().await?;
-        let session = {
-            let mut last = self.last_session_conf.lock();
-            if Some(&session) == last.as_ref() {
-                None
-            } else {
-                *last = Some(session.clone());
-                Some(session)
-            }
-        };
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -734,17 +820,19 @@ impl HttpQuery {
         })
     }
 
-    pub fn get_response_state_only(&self) -> Result<HttpQueryResponseInternal> {
-        let state = self.get_state();
+    pub fn get_response_state_only(&self) -> HttpQueryResponseInternal {
+        self.state_only_response(self.get_state())
+    }
 
-        Ok(HttpQueryResponseInternal {
+    fn state_only_response(&self, state: ResponseState) -> HttpQueryResponseInternal {
+        HttpQueryResponseInternal {
             data: None,
             session_id: self.client_session_id.clone().unwrap_or_default(),
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             state,
             session: None,
             result_timeout_secs: self.result_timeout_secs,
-        })
+        }
     }
 
     fn get_state(&self) -> ResponseState {
@@ -753,7 +841,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self) -> Result<HttpSessionConf> {
+    async fn get_response_session(&self) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -761,14 +849,7 @@ impl HttpQuery {
         // - settings: updated by SET XXX = YYY;
         // - query cache: last_query_id and result_scan
 
-        let (session_state, is_stopped) = {
-            let executor = self.execute_state.lock();
-
-            let session_state = executor.get_session_state();
-            let is_stopped = matches!(executor.state, ExecuteState::Stopped(_));
-
-            (session_state, is_stopped)
-        };
+        let session_state = self.execute_state.lock().get_session_state();
 
         let settings = session_state
             .settings
@@ -781,8 +862,9 @@ impl HttpQuery {
         let database = session_state.current_database.clone();
         let role = session_state.current_role.clone();
         let secondary_roles = session_state.secondary_roles.clone();
-        let txn_state = session_state.txn_manager.lock().state();
-        let has_temp_table = !self.temp_tbl_mgr.lock().is_empty();
+        let has_temp_table = self.temp_tbl_mgr.lock().has_session_scoped_tables();
+
+        self.record_result_cache_key(&session_state).await?;
 
         let internal = HttpSessionStateInternal::new(
             &session_state.variables,
@@ -792,26 +874,14 @@ impl HttpQuery {
             vec![self.id.clone()],
         );
 
-        if is_stopped
-            && txn_state == TxnState::Active
-            && self
-                .is_txn_mgr_saved
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-        {
-            let timeout = session_state
-                .settings
-                .get_idle_transaction_timeout_secs()
-                .unwrap();
-            HttpQueryManager::instance()
-                .add_txn(self.id.clone(), session_state.txn_manager.clone(), timeout)
-                .await;
-        }
-
+        // The result page and the worker's successful stop both check whether
+        // they are the second to arrive, under the same lock.
+        let mut executor = self.execute_state.lock();
+        let txn_state = session_state.txn_manager.lock().state();
         let need_sticky = txn_state == TxnState::Active || has_temp_table;
         let need_keep_alive = need_sticky;
 
-        Ok(HttpSessionConf {
+        let session = HttpSessionConf {
             catalog: Some(catalog),
             database: Some(database),
             role,
@@ -822,7 +892,46 @@ impl HttpQuery {
             need_keep_alive,
 
             internal: Some(internal),
-        })
+        };
+        let session = if executor.last_session_conf.as_ref() == Some(&session) {
+            None
+        } else {
+            executor.last_session_conf = Some(session.clone());
+            Some(session)
+        };
+        executor.save_active_txn();
+        Ok(session)
+    }
+
+    /// Records the query's result cache key in meta, so that the next request of the session
+    /// reads it back from there instead of from the session state that the client sends.
+    ///
+    /// The key is recorded before the response that carries it, and again whenever it changes.
+    /// If recording fails, a later `RESULT_SCAN` of this query reports that no cache key is found.
+    async fn record_result_cache_key(&self, session_state: &ExecutorSessionState) -> Result<()> {
+        let cache_key = &session_state.last_query_result_cache_key;
+        if cache_key.is_empty() || *self.saved_result_cache_key.lock() == *cache_key {
+            return Ok(());
+        }
+
+        let ttl_secs = session_state.settings.get_query_result_cache_ttl_secs()?;
+        let saved = save_result_cache_key(
+            &self.owner_tenant,
+            &self.user_name,
+            &self.id,
+            cache_key,
+            Duration::from_secs(ttl_secs),
+        )
+        .await;
+
+        match saved {
+            Ok(()) => *self.saved_result_cache_key.lock() = cache_key.clone(),
+            Err(e) => warn!(
+                "Failed to save the result cache key of query {}: {}",
+                self.id, e
+            ),
+        }
+        Ok(())
     }
 
     #[async_backtrace::framed]
@@ -864,6 +973,8 @@ impl HttpQuery {
         let query_state = self.execute_state.clone();
         let mut tracking_payload = ThreadTracker::new_tracking_payload();
         tracking_payload.warehouse_id = query_context.get_cluster().get_warehouse_id().ok();
+        tracking_payload.io_stats = Some(query_context.get_local_io_stats());
+        tracking_payload.perf_query_token = query_context.get_perf_query_token();
 
         GlobalQueryRuntime::instance().runtime().spawn(
             tracking_payload.tracking(
@@ -900,11 +1011,12 @@ impl HttpQuery {
                             warnings: query_context.pop_warnings(),
                         };
 
-                        error!("Query state changed to Stopped, failed to start: {:?}", e);
-                        Executor::start_to_stop(
-                            &query_state,
-                            ExecuteState::Stopped(Box::new(state)),
+                        // The error is returned as is; its excerpt may quote credentials.
+                        error!(
+                            "Query state changed to Stopped, failed to start: {}",
+                            query_context.query_secrets().scrub(&format!("{e:?}"))
                         );
+                        Executor::fail_to_start(&query_state, state);
                         block_sender_closer.abort();
                     }
                 }
@@ -1011,16 +1123,152 @@ impl HttpQuery {
         }
     }
 
-    pub fn check_client_session_id(&self, id: &Option<String>) -> poem::error::Result<()> {
-        if *id != self.client_session_id {
+    /// Query ownership is restricted to the originating tenant and user.
+    /// These fields are immutable, including after the executor releases its session.
+    pub(crate) fn check_owner(&self, ctx: &HttpQueryContext) -> poem::error::Result<()> {
+        if self.owner_tenant != ctx.authenticated_tenant || self.user_name != ctx.user_name {
             return Err(poem::error::Error::from_string(
-                format!(
-                    "Authentication error: wrong client_session_id, expected {:?}, got {id:?}",
-                    &self.client_session_id
-                ),
+                "Authentication error: query owner mismatch",
                 StatusCode::UNAUTHORIZED,
             ));
         }
         Ok(())
+    }
+
+    pub fn check_client_session_id(&self, id: &Option<String>) -> poem::error::Result<()> {
+        if *id != self.client_session_id {
+            return Err(poem::error::Error::from_string(
+                "Authentication error: client session mismatch",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use headers::Authorization;
+    use poem::Endpoint;
+    use poem::EndpointExt;
+    use poem::Request;
+    use poem::middleware::CookieJarManager;
+
+    use super::CloseReason;
+    use super::Duration;
+    use super::ExecuteStateKind;
+    use super::HttpQuery;
+    use super::HttpQueryContext;
+    use super::HttpQueryManager;
+    use super::HttpQueryRequest;
+    use super::TxnState;
+    use crate::servers::HttpHandlerKind;
+    use crate::servers::http::error::HttpErrorCode;
+    use crate::servers::http::middleware::EndpointKind;
+    use crate::servers::http::middleware::HTTPSessionMiddleware;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_does_not_save_an_unannounced_transaction() -> anyhow::Result<()> {
+        #[poem::handler]
+        async fn run(ctx: &HttpQueryContext) -> poem::Result<()> {
+            let req: HttpQueryRequest = serde_json::from_value(serde_json::json!({
+                "sql": "BEGIN",
+                "pagination": {"wait_time_secs": 0},
+            }))
+            .unwrap();
+            let mut query = HttpQuery::try_create(ctx, &req, None, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+
+            // Assemble the first page before starting the interpreter, so that its
+            // AutoCommit session does not depend on which runtime wins the race.
+            let first = query
+                .get_response_page(0)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            assert_eq!(first.state.state, ExecuteStateKind::Starting);
+            assert_eq!(first.session.unwrap().txn_state, Some(TxnState::AutoCommit));
+            query
+                .start_query(req.sql, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            let state = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let state = query.get_response_state_only().state.state;
+                    if state.is_stopped() {
+                        break state;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("BEGIN did not finish");
+            assert_eq!(state, ExecuteStateKind::Succeeded);
+
+            query.mark_closed(CloseReason::Finalized).unwrap();
+            let finalized = query.get_response_state_only();
+            assert_eq!(finalized.state.state, ExecuteStateKind::Succeeded);
+            assert!(finalized.session.is_none());
+            assert!(HttpQueryManager::instance().get_txn(&query.id).is_none());
+            Ok(())
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let endpoint = run
+            .with(HTTPSessionMiddleware::create(
+                HttpHandlerKind::Query,
+                EndpointKind::StartQuery,
+            ))
+            .with(CookieJarManager::new());
+        let response = endpoint
+            .call(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/v1/query".parse()?)
+                    .typed_header(Authorization::basic("root", ""))
+                    .finish(),
+            )
+            .await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        Ok(())
+    }
+
+    #[test]
+    fn debug_masks_sql_and_hides_parameters() {
+        let request: HttpQueryRequest = serde_json::from_value(serde_json::json!({
+            "sql": "CREATE USER u IDENTIFIED BY 'request_secret'",
+            "params": ["parameter_secret"],
+        }))
+        .unwrap();
+        let logged = format!("{request:?}");
+        assert!(!logged.contains("request_secret"), "{logged}");
+        assert!(!logged.contains("parameter_secret"), "{logged}");
+
+        let internal = r#"{"variables":[["p","{\"String\":\"variable_secret\"}"]]}"#;
+        let request: HttpQueryRequest = serde_json::from_value(serde_json::json!({
+            "sql": "SELECT 1",
+            "session": {
+                "settings": {"enterprise_license": "license_secret", "max_threads": "8"},
+                "internal": internal,
+            },
+        }))
+        .unwrap();
+        let logged = format!("{request:?}");
+        assert!(!logged.contains("license_secret"), "{logged}");
+        assert!(!logged.contains("variable_secret"), "{logged}");
+        assert!(logged.contains(r#""max_threads": "8""#), "{logged}");
+        assert!(logged.contains(r#"variables: ["p"]"#), "{logged}");
+    }
+
+    #[test]
+    fn debug_bounds_long_select_sql() {
+        let vector = vec!["0.123456"; 1536].join(", ");
+        let sql = format!("SELECT id FROM t ORDER BY cosine_distance(v, [{vector}]) LIMIT 10");
+        let request: HttpQueryRequest =
+            serde_json::from_value(serde_json::json!({ "sql": sql })).unwrap();
+        let logged = format!("{request:?}");
+        assert!(logged.contains("SELECT id FROM t ORDER BY"), "{logged}");
+        assert!(logged.contains("... (+1533 more)]) LIMIT 10"), "{logged}");
     }
 }

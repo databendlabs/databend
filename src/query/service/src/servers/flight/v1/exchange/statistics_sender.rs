@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use async_channel::Sender;
 use databend_common_base::JoinHandle;
+use databend_common_base::runtime::CpuProfiler;
+use databend_common_base::runtime::IoStatsSnapshot;
 use databend_common_base::runtime::MemStat;
-use databend_common_base::runtime::QueryPerf;
-use databend_common_base::runtime::QueryPerfGuard;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -31,9 +31,10 @@ use log::warn;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
 
-use crate::pipelines::executor::PipelineExecutor;
+use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::FlightSender;
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::v1::packets::DataPacket;
 use crate::servers::flight::v1::packets::ProgressInfo;
 use crate::sessions::QueryContext;
@@ -54,8 +55,8 @@ impl StatisticsSender {
         query_id: &str,
         ctx: Arc<QueryContext>,
         exchange: FlightExchange,
-        executor: Arc<PipelineExecutor>,
-        perf_guard: Option<QueryPerfGuard>,
+        executor: Arc<QueryPipelineExecutor>,
+        perf_guard: Option<CpuProfiler>,
         profile_rx: oneshot::Receiver<HashMap<u32, PlanProfile>>,
     ) -> Self {
         let spawner = ctx.clone();
@@ -72,6 +73,7 @@ impl StatisticsSender {
                     let mut notified = Box::pin(shutdown_flag_receiver.recv());
 
                     let mem_stat = ctx.get_query_memory_tracking();
+                    let mut sent_io_stats = IoStatsSnapshot::default();
 
                     loop {
                         match futures::future::select(sleep_future, notified).await {
@@ -82,7 +84,9 @@ impl StatisticsSender {
                                 break;
                             }
                             Either::Right((Ok(Some(error_code)), _recv)) => {
-                                if let Err(error) = Self::send_io_stats(&tx).await {
+                                if let Err(error) =
+                                    Self::send_io_stats(&ctx, &mut sent_io_stats, &tx).await
+                                {
                                     warn!("IoStats send has error, cause: {:?}.", error);
                                 }
 
@@ -100,11 +104,27 @@ impl StatisticsSender {
                                 notified = right;
                                 sleep_future = Box::pin(sleep(Duration::from_millis(100)));
 
-                                if let Err(cause) = Self::send_progress(&ctx, &mem_stat, &tx).await
-                                {
+                                let cause = match Self::send_progress(&ctx, &mem_stat, &tx).await {
+                                    Ok(SendOutcome::Accepted) => None,
+                                    // The coordinator is no longer listening. Stop the local
+                                    // fragment even though EOF is not an exchange error.
+                                    Ok(SendOutcome::ReceiverClosed) => {
+                                        Some(ErrorCode::AbortedQuery(
+                                            "Coordinator closed the Flight statistics stream",
+                                        ))
+                                    }
+                                    Err(cause) => Some(cause),
+                                };
+                                if let Some(cause) = cause {
                                     ctx.get_exchange_manager()
                                         .shutdown_query(&query_id, Some(cause));
                                     return;
+                                }
+
+                                if let Err(error) =
+                                    Self::send_io_stats(&ctx, &mut sent_io_stats, &tx).await
+                                {
+                                    warn!("IoStats send has error, cause: {:?}.", error);
                                 }
 
                                 cnt += 1;
@@ -149,7 +169,7 @@ impl StatisticsSender {
                         warn!("PartStatistics send has error, cause: {:?}.", error);
                     }
 
-                    if let Err(error) = Self::send_io_stats(&tx).await {
+                    if let Err(error) = Self::send_io_stats(&ctx, &mut sent_io_stats, &tx).await {
                         warn!("IoStats send has error, cause: {:?}.", error);
                     }
                 }
@@ -186,7 +206,7 @@ impl StatisticsSender {
         ctx: &Arc<QueryContext>,
         mem_stat: &Option<Arc<MemStat>>,
         tx: &FlightSender,
-    ) -> Result<()> {
+    ) -> Result<SendOutcome> {
         let mut progress = Self::fetch_progress(ctx);
 
         if let Some(mem_stat) = mem_stat {
@@ -233,7 +253,7 @@ impl StatisticsSender {
 
     #[async_backtrace::framed]
     async fn send_profile(
-        executor: &PipelineExecutor,
+        executor: &QueryPipelineExecutor,
         tx: &FlightSender,
         collect_metrics: bool,
     ) -> Result<()> {
@@ -284,15 +304,15 @@ impl StatisticsSender {
     ) -> Result<()> {
         let data_cache_metrics = ctx.get_data_cache_metrics();
         let data_packet = DataPacket::DataCacheMetrics(data_cache_metrics.as_values());
-        flight_sender.send(data_packet).await
+        flight_sender.send(data_packet).await.map(|_| ())
     }
 
     async fn send_perf(
-        perf_guard: &Option<QueryPerfGuard>,
+        perf_guard: &Option<CpuProfiler>,
         flight_sender: &FlightSender,
     ) -> Result<()> {
-        if let Some((_flag_guard, profiler_guard)) = perf_guard {
-            let dumped = QueryPerf::dump(profiler_guard)?;
+        if let Some(profiler) = perf_guard {
+            let dumped = profiler.dump_svg()?;
             let data_packet = DataPacket::QueryPerf(dumped);
             flight_sender.send(data_packet).await?;
         }
@@ -301,7 +321,7 @@ impl StatisticsSender {
 
     async fn send_perf_counters(
         ctx: &Arc<QueryContext>,
-        executor: &Arc<PipelineExecutor>,
+        executor: &Arc<QueryPipelineExecutor>,
         flight_sender: &FlightSender,
     ) -> Result<()> {
         if ctx.get_perf_config().has_hw_counters() {
@@ -314,13 +334,27 @@ impl StatisticsSender {
         Ok(())
     }
 
-    async fn send_io_stats(flight_sender: &FlightSender) -> Result<()> {
-        let Some(stats) = ThreadTracker::io_stats() else {
+    /// Send the IO of this node for the query that has not been sent yet.
+    ///
+    /// Deltas, not cumulative snapshots, go over the wire: the receiver adds
+    /// every `DataPacket::IoStats` it gets, which is also what releases before
+    /// periodic sending did, so a coordinator running either version ends up
+    /// with the correct total.
+    async fn send_io_stats(
+        ctx: &Arc<QueryContext>,
+        sent: &mut IoStatsSnapshot,
+        flight_sender: &FlightSender,
+    ) -> Result<()> {
+        let current = ctx.get_local_io_stats().snapshot();
+        let delta = current.delta_since(sent);
+        if delta.is_empty() {
             return Ok(());
-        };
+        }
 
-        let data_packet = DataPacket::IoStats(stats.snapshot());
-        flight_sender.send(data_packet).await
+        if flight_sender.send(DataPacket::IoStats(delta)).await? == SendOutcome::Accepted {
+            *sent = current;
+        }
+        Ok(())
     }
 
     fn fetch_progress(ctx: &Arc<QueryContext>) -> Vec<ProgressInfo> {

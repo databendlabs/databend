@@ -24,17 +24,19 @@ use std::time::Instant;
 use backoff::ExponentialBackoff;
 use backoff::backoff::Backoff;
 use databend_common_base::base::GlobalInstance;
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
-use databend_common_expression::VirtualDataSchema;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableLvtCheck;
 use databend_common_meta_app::schema::TruncateTableReq;
+use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
 use databend_common_metrics::storage::*;
@@ -47,7 +49,7 @@ use databend_common_sql::plans::TruncateMode;
 use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
-use databend_storages_common_table_meta::meta::ClusterKey;
+use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -69,9 +71,7 @@ use crate::operations::CommitMeta;
 use crate::operations::ConflictResolveContext;
 use crate::operations::MutationGenerator;
 use crate::operations::SnapshotGenerator;
-use crate::operations::TransformMergeCommitMeta;
 use crate::operations::TruncateGenerator;
-use crate::operations::VirtualSchemaMode;
 use crate::operations::set_backoff;
 use crate::operations::set_compaction_num_block_hint;
 use crate::statistics::TableStatsGenerator;
@@ -84,14 +84,16 @@ enum State {
     GenerateSnapshot {
         previous: Option<Arc<TableSnapshot>>,
         table_stats_gen: TableStatsGenerator,
-        cluster_key_meta: Option<ClusterKey>,
+        cluster_key_info: Option<ClusterKeyInfo>,
         table_info: TableInfo,
     },
     TryCommit {
+        logical_delta: (u64, u64),
         data: Vec<u8>,
         snapshot: TableSnapshot,
         table_info: TableInfo,
         table_statistics: Option<TableSnapshotStatistics>,
+        lvt_check: Option<TableLvtCheck>,
     },
     Abort(ErrorCode),
     Finish,
@@ -116,8 +118,6 @@ pub struct CommitSink<F: SnapshotGenerator> {
     backoff: ExponentialBackoff,
 
     new_segment_locs: Vec<Location>,
-    new_virtual_schema: Option<VirtualDataSchema>,
-    new_virtual_schema_mode: VirtualSchemaMode,
     start_time: Instant,
     prev_snapshot_id: Option<SnapshotId>,
     statistics_hll: BlockHLL,
@@ -127,13 +127,16 @@ pub struct CommitSink<F: SnapshotGenerator> {
 
     change_tracking: bool,
     update_stream_meta: Vec<UpdateStreamMetaReq>,
-    deduplicated_label: Option<String>,
     table_meta_timestamps: TableMetaTimestamps,
     vacuum_handler: Option<Arc<VacuumHandlerWrapper>>,
     // Tracks whether the ongoing mutation produced no physical changes.
     // We still need to read the previous snapshot before deciding to skip the commit,
     // because new tables must record their first snapshot even for empty writes.
     pending_noop_commit: bool,
+    // Recluster may rewrite disjoint segment sets concurrently. Serialize only the final
+    // refresh, sequence validation, and metadata CAS.
+    acquire_commit_lock: bool,
+    expected_ttl: Option<String>,
 }
 
 #[derive(Debug)]
@@ -155,8 +158,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
         input: Arc<InputPort>,
         max_retry_elapsed: Option<Duration>,
         prev_snapshot_id: Option<SnapshotId>,
-        deduplicated_label: Option<String>,
         table_meta_timestamps: TableMetaTimestamps,
+        acquire_commit_lock: bool,
+        expected_ttl: Option<String>,
     ) -> Result<ProcessorPtr> {
         let purge_mode = Self::purge_mode(ctx.as_ref(), table, &snapshot_gen)?;
         let enable_auto_analyze = Self::enable_auto_analyze(ctx.clone(), table, &snapshot_gen);
@@ -184,8 +188,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
             max_retry_elapsed,
             input,
             new_segment_locs: vec![],
-            new_virtual_schema: None,
-            new_virtual_schema_mode: VirtualSchemaMode::Merge,
             statistics_hll: HashMap::new(),
             insert_top_n: HashMap::new(),
             statistics_rows: 0,
@@ -194,10 +196,11 @@ where F: SnapshotGenerator + Send + Sync + 'static
             prev_snapshot_id,
             change_tracking: table.change_tracking_enabled(),
             update_stream_meta,
-            deduplicated_label,
             table_meta_timestamps,
             vacuum_handler,
             pending_noop_commit: false,
+            acquire_commit_lock,
+            expected_ttl,
         })))
     }
 
@@ -208,7 +211,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
     ) -> Result<Option<PurgeMode>> {
         let mode = if Self::need_to_purge_all_history(table, snapshot_gen) {
             Some(PurgeMode::PurgeAllHistory)
-        } else if Self::is_auto_vacuum_enabled(ctx, table)? {
+        } else if snapshot_gen.skip_auto_vacuum() {
+            None
+        } else if is_auto_vacuum_enabled(ctx, table)? {
             Some(PurgeMode::PurgeAccordingToRetention)
         } else {
             None
@@ -248,23 +253,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
             })
     }
 
-    fn is_auto_vacuum_enabled(ctx: &dyn TableContext, table: &FuseTable) -> Result<bool> {
-        // Priority for auto vacuum:
-        // - If table-level option `FUSE_OPT_KEY_ENABLE_AUTO_VACUUM` is set, it takes precedence
-        // - If table-level option is not set, fall back to the setting
-        match table
-            .table_info
-            .options()
-            .get(FUSE_OPT_KEY_ENABLE_AUTO_VACUUM)
-        {
-            Some(v) => {
-                let enabled = v.parse::<u32>()? != 0;
-                Ok(enabled)
-            }
-            None => ctx.get_settings().get_enable_auto_vacuum(),
-        }
-    }
-
     fn is_error_recoverable(&self, e: &ErrorCode) -> bool {
         let code = e.code();
         // When prev_snapshot_id is some, means it is an alter table column modification or truncate.
@@ -278,9 +266,10 @@ where F: SnapshotGenerator + Send + Sync + 'static
     }
 
     fn no_side_effects_in_meta_store(e: &ErrorCode) -> bool {
-        // currently, the only error that we know,  which indicates there are no side effects
-        // is TABLE_VERSION_MISMATCHED
-        e.code() == ErrorCode::TABLE_VERSION_MISMATCHED
+        matches!(
+            e.code(),
+            ErrorCode::TABLE_VERSION_MISMATCHED | ErrorCode::TABLE_SNAPSHOT_EXPIRED
+        )
     }
 
     fn read_meta(&mut self) -> Result<Event> {
@@ -305,8 +294,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
         let CommitMeta {
             conflict_resolve_context,
             new_segment_locs,
-            virtual_schema,
-            virtual_schema_mode,
             logical_updated_rows,
             logical_deleted_rows,
             hll,
@@ -315,8 +302,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
         } = meta;
 
         let has_new_segments = !new_segment_locs.is_empty();
-        let has_virtual_schema =
-            virtual_schema.is_some() || matches!(virtual_schema_mode, VirtualSchemaMode::Replace);
         let statistics_rows = conflict_resolve_context.logical_insert_rows(logical_deleted_rows)
             + logical_updated_rows;
         let has_hll = statistics_rows > 0 && !hll.is_empty();
@@ -326,9 +311,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
             has_hll || has_top_n || (has_new_segments && is_append_only_txn);
 
         self.new_segment_locs = new_segment_locs;
-
-        self.new_virtual_schema = virtual_schema;
-        self.new_virtual_schema_mode = virtual_schema_mode;
 
         if should_preserve_statistics_rows {
             self.statistics_rows = statistics_rows;
@@ -344,7 +326,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
         self.pending_noop_commit = Self::should_skip_commit(
             &conflict_resolve_context,
             has_new_segments,
-            has_virtual_schema,
             has_hll,
             has_top_n,
             self.allow_append_only_skip(),
@@ -374,12 +355,11 @@ where F: SnapshotGenerator + Send + Sync + 'static
     fn should_skip_commit(
         ctx: &ConflictResolveContext,
         has_new_segments: bool,
-        has_virtual_schema: bool,
         has_new_hll: bool,
         has_new_top_n: bool,
         allow_append_only_skip: bool,
     ) -> bool {
-        if has_new_segments || has_virtual_schema || has_new_hll || has_new_top_n {
+        if has_new_segments || has_new_hll || has_new_top_n {
             return false;
         }
 
@@ -389,6 +369,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     && changes.replaced_segments.is_empty()
                     && changes.removed_segment_indexes.is_empty()
             }
+            ConflictResolveContext::RefreshSegments(changes) => changes.is_empty(),
             ConflictResolveContext::AppendOnly((merged, _)) => {
                 allow_append_only_skip && merged.merged_segments.is_empty()
             }
@@ -452,6 +433,37 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
         Ok(())
     }
+
+    /// Commits pending stream meta updates without creating a new snapshot for the target table.
+    ///
+    /// Used when the mutation produced no table changes but still consumed streams. The update
+    /// goes through the catalog, so it is buffered in an active explicit transaction and follows
+    /// the transaction's commit / rollback semantics, or is committed directly in autocommit mode.
+    async fn commit_stream_meta_only(&self) -> Result<()> {
+        if self.update_stream_meta.is_empty() {
+            return Ok(());
+        }
+
+        let table_info = self.table.get_table_info();
+        let catalog = self.ctx.get_catalog(table_info.catalog()).await?;
+        catalog
+            .update_multi_table_meta(&self.ctx.get_tenant(), UpdateMultiTableMetaReq {
+                update_stream_metas: self.update_stream_meta.clone(),
+                ..Default::default()
+            })
+            .await?;
+
+        let stream_descriptions = self
+            .update_stream_meta
+            .iter()
+            .map(|s| (s.stream_id, s.seq))
+            .collect::<Vec<_>>();
+        info!(
+            "No table changes detected for table {} ({}), stream metas committed: {:?}",
+            table_info.desc, table_info.ident, stream_descriptions
+        );
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -502,7 +514,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             State::GenerateSnapshot {
                 previous,
                 mut table_stats_gen,
-                cluster_key_meta,
+                cluster_key_info,
                 table_info,
             } => {
                 let change_tracking_enabled_during_commit = {
@@ -533,25 +545,44 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 //    in this case, we only need standard conflict resolution.
                 // therefore, we can safely proceed.
 
+                if self.snapshot_gen.is_noop_against(&previous) {
+                    info!(
+                        event = "commit.refresh_noop",
+                        table_id = table_info.ident.table_id,
+                        retries = self.retries;
+                        "All refreshed segments were concurrently superseded; skipping commit"
+                    );
+                    self.ctx.set_status_info(
+                        "All refreshed segments were concurrently superseded, skip commit",
+                    );
+                    self.state = State::Finish;
+                    return Ok(());
+                }
+
                 let mut table_statistics = table_stats_gen.take_table_statistics();
+                let logical_delta = self.snapshot_gen.logical_change_delta(&previous);
                 match self.snapshot_gen.generate_new_snapshot(
                     &table_info,
-                    cluster_key_meta,
+                    cluster_key_info,
                     previous,
                     self.ctx.txn_mgr(),
                     self.table_meta_timestamps,
                     table_stats_gen,
                 ) {
                     Ok(snapshot) => {
+                        let lvt_check =
+                            FuseTable::build_table_lvt_check(&table_info, snapshot.timestamp)?;
                         stamp_table_statistics_with_snapshot_predecessor(
                             &mut table_statistics,
                             &snapshot,
                         );
                         self.state = State::TryCommit {
+                            logical_delta,
                             data: snapshot.to_bytes()?,
                             snapshot,
                             table_info,
                             table_statistics,
+                            lvt_check,
                         };
                     }
                     Err(e) => {
@@ -580,10 +611,11 @@ where F: SnapshotGenerator + Send + Sync + 'static
     async fn async_process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::None) {
             State::FillDefault => {
-                let schema = self.table.schema();
-
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();
-                let previous = fuse_table.read_table_snapshot().await.map_err(|e| {
+                let previous = fuse_table
+                    .read_table_snapshot_with_policy(self.ctx.cache_policy())
+                    .await
+                    .map_err(|e| {
                     if e.code() == ErrorCode::STORAGE_NOT_FOUND {
                         e.add_message(
                             "Previous table snapshot not found. This could indicate the table is currently being vacuumed. Please check the settings for `data_retention_time_in_days` and the table option `data_retention_period_in_hours` to ensure they are not set too low.",
@@ -605,6 +637,10 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // Reset the flag so subsequent mutations (or retries) re-evaluate their own no-op status.
                 self.pending_noop_commit = false;
                 if skip_commit {
+                    // The target table is unchanged, but consumed streams must still advance.
+                    // Otherwise the stream keeps pointing at an old snapshot, which may later be
+                    // purged and make the stream unreadable.
+                    self.commit_stream_meta_only().await?;
                     self.ctx
                         .set_status_info("No table changes detected, skip commit");
                     self.state = State::Finish;
@@ -613,15 +649,14 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
                 // save current table info when commit to meta server
                 // if table_id not match, update table meta will fail
-                let mut table_info = fuse_table.table_info.clone();
-                // merge virtual schema
-                let old_virtual_schema = std::mem::take(&mut table_info.meta.virtual_schema);
-                let merged_virtual_schema = TransformMergeCommitMeta::apply_virtual_schema(
-                    old_virtual_schema,
-                    self.new_virtual_schema.clone(),
-                    self.new_virtual_schema_mode,
-                );
-                table_info.meta.virtual_schema = merged_virtual_schema;
+                let table_info = if fuse_table.table_info.meta.virtual_schema.is_some() {
+                    let mut table_info = fuse_table.table_info.clone();
+                    // The virtual schema in table meta has been deprecated
+                    table_info.meta.virtual_schema = None;
+                    table_info
+                } else {
+                    fuse_table.table_info.clone()
+                };
 
                 // check if snapshot has been changed
                 let snapshot_has_changed = self.prev_snapshot_id.is_some_and(|prev_snapshot_id| {
@@ -635,9 +670,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         "commit failed because the snapshot had changed during the commit process",
                     ));
                 } else {
-                    self.snapshot_gen
-                        .fill_default_values(&schema, &previous)
-                        .await?;
                     let table_stats_gen = fuse_table
                         .generate_table_stats(
                             &previous,
@@ -645,21 +677,24 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             self.statistics_rows,
                             &self.insert_top_n,
                             self.has_insert_top_n_input(),
+                            self.ctx.cache_policy(),
                         )
                         .await?;
                     self.state = State::GenerateSnapshot {
                         previous,
                         table_stats_gen,
-                        cluster_key_meta: fuse_table.cluster_key_meta(),
+                        cluster_key_info: fuse_table.cluster_key_info(),
                         table_info,
                     };
                 }
             }
             State::TryCommit {
+                logical_delta,
                 data,
                 snapshot,
                 table_info,
                 table_statistics,
+                lvt_check,
             } => {
                 snapshot.ensure_segments_unique()?;
                 let location = self
@@ -690,23 +725,72 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 }
 
                 let catalog = self.ctx.get_catalog(table_info.catalog()).await?;
-                let fuse_table = FuseTable::try_from_table(self.table.as_ref())?;
-                match fuse_table
-                    .update_table_meta(
-                        self.ctx.as_ref(),
-                        catalog.clone(),
-                        &table_info,
-                        &self.location_gen,
-                        snapshot,
-                        location,
-                        &self.copied_files,
-                        &self.update_stream_meta,
-                        &self.dal,
-                        self.deduplicated_label.clone(),
-                    )
-                    .await
-                {
+                let commit_guard = if self.acquire_commit_lock {
+                    let wait_start = Instant::now();
+                    let guard = self
+                        .ctx
+                        .clone()
+                        .acquire_table_lock_by_id(
+                            table_info.catalog(),
+                            table_info.ident.table_id,
+                            &LockTableOption::LockWithRetry,
+                        )
+                        .await?;
+                    metrics_observe_maintenance_commit_gate_wait_milliseconds(
+                        wait_start.elapsed().as_millis() as u64,
+                    );
+                    guard
+                } else {
+                    None
+                };
+
+                let commit_result = async {
+                    if self.acquire_commit_lock {
+                        self.table = self.table.refresh(self.ctx.as_ref()).await?;
+                        let latest_info = self.table.get_table_info();
+                        if latest_info.meta.drop_on.is_some() {
+                            return Err(ErrorCode::InvalidOperation(format!(
+                                "table {} was dropped before maintenance commit",
+                                latest_info.ident.table_id
+                            )));
+                        }
+                        if latest_info.ident.table_id != table_info.ident.table_id
+                            || latest_info.ident.seq != table_info.ident.seq
+                        {
+                            return Err(ErrorCode::TableVersionMismatched(format!(
+                                "table changed before maintenance commit: expected {}, actual {}",
+                                table_info.ident, latest_info.ident
+                            )));
+                        }
+                    }
+
+                    FuseTable::try_from_table(self.table.as_ref())?
+                        .update_table_meta(
+                            self.ctx.as_ref(),
+                            catalog.clone(),
+                            &table_info,
+                            &self.location_gen,
+                            snapshot,
+                            location,
+                            &self.copied_files,
+                            &self.update_stream_meta,
+                            &self.dal,
+                            lvt_check,
+                        )
+                        .await
+                }
+                .await;
+                // Do not hold the commit gate during vacuum, retry backoff, or snapshot rebase.
+                drop(commit_guard);
+
+                match commit_result {
                     Ok(_) => {
+                        self.ctx.txn_mgr().lock().add_table_delta(
+                            table_info.ident.table_id,
+                            logical_delta,
+                            &self.statistics_hll,
+                            self.statistics_rows,
+                        );
                         set_compaction_num_block_hint(
                             self.ctx.as_ref(),
                             &table_info,
@@ -783,6 +867,9 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         self.state = State::Finish;
                     }
                     Err(e) if self.is_error_recoverable(&e) => {
+                        if self.acquire_commit_lock {
+                            metrics_inc_maintenance_occ_retries();
+                        }
                         let table_info = self.table.get_table_info();
                         match self.backoff.next_backoff() {
                             Some(d) => {
@@ -819,16 +906,34 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         }
                     }
                     Err(e) => {
-                        // we are not sure about if the table state has been modified or not, just propagate the error
-                        // and return, without aborting anything.
-                        return Err(e);
+                        if Self::no_side_effects_in_meta_store(&e) {
+                            // Meta rejected the transaction before applying any writes. Enter the
+                            // normal abort state for consistent accounting, but do not retry: the
+                            // already-written objects retain their timestamps.
+                            self.state = State::Abort(e);
+                        } else {
+                            // The metastore outcome may be ambiguous; propagate without treating
+                            // the operation as a confirmed abort.
+                            return Err(e);
+                        }
                     }
                 };
             }
             State::RefreshTable => {
                 self.table = self.table.refresh(self.ctx.as_ref()).await?;
+                if let Some(expected) = &self.expected_ttl {
+                    if self.table.get_table_info().meta.ttl.as_deref() != Some(expected.as_str()) {
+                        return Err(ErrorCode::SemanticError(
+                            "TTL definition changed; retry MATERIALIZE TTL",
+                        ));
+                    }
+                }
+                self.snapshot_gen
+                    .validate_commit(self.table.get_table_info())?;
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();
-                let previous = fuse_table.read_table_snapshot().await?;
+                let previous = fuse_table
+                    .read_table_snapshot_with_policy(self.ctx.cache_policy())
+                    .await?;
                 let table_stats_gen = fuse_table
                     .generate_table_stats(
                         &previous,
@@ -836,30 +941,43 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         self.statistics_rows,
                         &self.insert_top_n,
                         self.has_insert_top_n_input(),
+                        self.ctx.cache_policy(),
                     )
                     .await?;
 
                 // save current table info when commit to meta server
                 // if table_id not match, update table meta will fail
-                let mut table_info = fuse_table.table_info.clone();
-                // merge virtual schema
-                let old_virtual_schema = std::mem::take(&mut table_info.meta.virtual_schema);
-                let merged_virtual_schema = TransformMergeCommitMeta::apply_virtual_schema(
-                    old_virtual_schema,
-                    self.new_virtual_schema.clone(),
-                    self.new_virtual_schema_mode,
-                );
-                table_info.meta.virtual_schema = merged_virtual_schema;
-
+                let table_info = if fuse_table.table_info.meta.virtual_schema.is_some() {
+                    let mut table_info = fuse_table.table_info.clone();
+                    // The virtual schema in table meta has been deprecated
+                    table_info.meta.virtual_schema = None;
+                    table_info
+                } else {
+                    fuse_table.table_info.clone()
+                };
                 self.state = State::GenerateSnapshot {
                     previous,
                     table_stats_gen,
-                    cluster_key_meta: fuse_table.cluster_key_meta(),
+                    cluster_key_info: fuse_table.cluster_key_info(),
                     table_info,
                 };
             }
             _ => return Err(ErrorCode::Internal("It's a bug.")),
         }
         Ok(())
+    }
+}
+
+pub fn is_auto_vacuum_enabled(ctx: &dyn TableContext, table: &FuseTable) -> Result<bool> {
+    // Priority for auto vacuum:
+    // - If table-level option `FUSE_OPT_KEY_ENABLE_AUTO_VACUUM` is set, it takes precedence.
+    // - If table-level option is not set, fall back to the setting.
+    match table
+        .table_info
+        .options()
+        .get(FUSE_OPT_KEY_ENABLE_AUTO_VACUUM)
+    {
+        Some(value) => Ok(value.parse::<u32>()? != 0),
+        None => ctx.get_settings().get_enable_auto_vacuum(),
     }
 }

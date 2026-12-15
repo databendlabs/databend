@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
@@ -24,9 +25,8 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::explain::PlanStatsInfo;
@@ -146,15 +146,16 @@ impl IPhysicalPlan for Filter {
 impl PhysicalPlanBuilder {
     pub async fn build_filter(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         filter: &databend_common_sql::plans::Filter,
         mut required: ColumnSet,
         stat_info: PlanStatsInfo,
     ) -> Result<PhysicalPlan> {
         // 1. Prune unused Columns.
-        let used = filter.predicates.iter().fold(required.clone(), |acc, v| {
-            acc.union(&v.used_columns()).cloned().collect()
-        });
+        let mut used = required.clone();
+        for predicate in &filter.predicates {
+            predicate.collect_used_columns(&mut used);
+        }
 
         // 2. Build physical plan.
         let input = self.build(s_expr.child(0)?, used).await?;
@@ -179,11 +180,10 @@ impl PhysicalPlanBuilder {
                 .predicates
                 .iter()
                 .map(|scalar| {
-                    let expr = scalar
-                        .type_check(input_schema.as_ref())?
-                        .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
+                    let expr = scalar.type_check_in(input_schema.as_ref())?;
                     let expr = cast_expr_to_non_null_boolean(expr)?;
-                    let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                    let (expr, _) =
+                        ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                     Ok(expr.as_remote_expr())
                 })
                 .collect::<Result<_>>()?,

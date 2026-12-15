@@ -58,7 +58,7 @@ fn parse_history_to_block(histories: Vec<NotificationHistory>) -> Result<DataBlo
         integration_name.push(h.name.clone());
         message.push(h.message.clone());
         status.push(h.status.clone());
-        error_message.push(h.error_message.clone());
+        error_message.push(h.error_message);
     }
 
     Ok(DataBlock::new_from_columns(vec![

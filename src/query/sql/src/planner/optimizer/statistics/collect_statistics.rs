@@ -18,13 +18,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use databend_common_catalog::statistics::BasicColumnStatistics;
 use databend_common_catalog::table::TableStatistics;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F64;
@@ -48,12 +48,14 @@ use crate::TableEntry;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::statistics::trace::ColumnStatisticsTrace;
 use crate::plans::ConstantExpr;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
 use crate::plans::Operator;
 use crate::plans::RelOperator;
 use crate::plans::Scan;
+use crate::plans::ScanColumnStatistics;
 use crate::plans::Statistics;
 use crate::plans::UDFCall;
 use crate::plans::Visitor;
@@ -61,6 +63,28 @@ use crate::plans::Visitor;
 #[derive(Clone, Default)]
 pub struct StatisticsTraceCollector {
     trace: Arc<Mutex<Option<serde_json::Value>>>,
+}
+
+struct StatisticsColumn {
+    index: Symbol,
+    id: ColumnId,
+    name: String,
+    spacing_unit: f64,
+    /// Whether the column is a field of the table, not one nested in a Tuple.
+    top_level: bool,
+}
+
+/// Persisted column statistics are collected per *leaf* column, keyed by the leaf's
+/// `ColumnId`. A nested field (array, map, tuple) shares its `ColumnId` with its first
+/// leaf, so looking the field up by id would return the leaf's statistics: the leaf's
+/// `null_count` counts NULL elements, not NULL rows, and its min/max describe element
+/// values. Those must not be attributed to the field, e.g. `count(array_col)` would be
+/// folded to the row count. Only scalar fields have field-level statistics.
+fn has_field_level_statistics(data_type: &TableDataType) -> bool {
+    !matches!(
+        data_type.remove_nullable(),
+        TableDataType::Array(_) | TableDataType::Map(_) | TableDataType::Tuple { .. }
+    )
 }
 
 impl StatisticsTraceCollector {
@@ -95,6 +119,9 @@ impl CollectStatisticsOptimizer {
     async fn optimize_async(&mut self, s_expr: &SExpr) -> Result<SExpr> {
         let mut collector = TraceCollector::default();
         let s_expr = self.collect(s_expr, &mut collector).await?;
+        // Candidate read plans live in metadata, not in the query tree. Collect their
+        // scan statistics so materialized-view rewrite can compare rewrite costs.
+        self.collect_materialized_view_candidates().await?;
         if self.should_collect_trace() {
             self.finalize_trace(&s_expr, &mut collector)?;
             if self.enable_trace {
@@ -119,6 +146,43 @@ impl CollectStatisticsOptimizer {
         Ok(s_expr)
     }
 
+    async fn collect_materialized_view_candidates(&mut self) -> Result<()> {
+        if !self.metadata.read().has_materialized_view_candidates() {
+            return Ok(());
+        }
+
+        let source_table_ids: Vec<u64> = self
+            .metadata
+            .read()
+            .materialized_view_candidates()
+            .keys()
+            .copied()
+            .collect();
+        // Candidate traces must not leak into the query statistics replay.
+        let mut collector = TraceCollector::default();
+        for source_table_id in source_table_ids {
+            let read_plans: Vec<SExpr> = self
+                .metadata
+                .read()
+                .get_materialized_view_candidates(source_table_id)
+                .unwrap_or_default()
+                .iter()
+                .map(|candidate| candidate.read_plan.clone())
+                .collect();
+            if read_plans.is_empty() {
+                continue;
+            }
+            let mut updated = Vec::with_capacity(read_plans.len());
+            for read_plan in read_plans {
+                updated.push(self.collect(&read_plan, &mut collector).await?);
+            }
+            self.metadata
+                .write()
+                .replace_materialized_view_candidate_read_plans(source_table_id, updated);
+        }
+        Ok(())
+    }
+
     fn should_collect_trace(&self) -> bool {
         self.enable_trace || self.trace_collector.is_some()
     }
@@ -133,11 +197,61 @@ impl CollectStatisticsOptimizer {
     async fn collect(&mut self, s_expr: &SExpr, collector: &mut TraceCollector) -> Result<SExpr> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns) = {
+                let (table_entry, columns, column_data_types, total_table_columns) = {
                     let metadata = self.metadata.read();
+                    let mut column_data_types = HashMap::new();
+                    let mut total_table_columns = 0usize;
+                    let columns = metadata
+                        .columns_by_table_index(scan.table_index)
+                        .filter_map(|column| match column {
+                            ColumnEntry::BaseTableColumn(BaseTableColumn {
+                                column_index,
+                                column_id,
+                                column_name,
+                                data_type,
+                                virtual_expr,
+                                path_indices,
+                                ..
+                            }) => {
+                                total_table_columns += 1;
+                                let logical_type = DataType::from(data_type);
+                                column_data_types.insert(*column_index, logical_type.clone());
+                                if virtual_expr.is_none() && has_field_level_statistics(data_type) {
+                                    Some(StatisticsColumn {
+                                        index: *column_index,
+                                        id: *column_id,
+                                        name: column_name.clone(),
+                                        spacing_unit: Statistics::histogram_spacing_unit(
+                                            &logical_type,
+                                        ),
+                                        top_level: path_indices.is_none(),
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            ColumnEntry::InternalColumn(internal) => {
+                                column_data_types.insert(
+                                    internal.column_index,
+                                    internal.internal_column.data_type(),
+                                );
+                                None
+                            }
+                            ColumnEntry::VirtualColumn(virtual_col) => {
+                                column_data_types.insert(
+                                    virtual_col.column_index,
+                                    DataType::from(&virtual_col.data_type),
+                                );
+                                None
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
                     (
                         metadata.table(scan.table_index).clone(),
-                        metadata.columns_by_table_index(scan.table_index),
+                        columns,
+                        column_data_types,
+                        total_table_columns,
                     )
                 };
                 let table = table_entry.table();
@@ -153,35 +267,45 @@ impl CollectStatisticsOptimizer {
                 let mut histograms = HashMap::new();
                 let mut top_n = HashMap::new();
                 let mut count_min_sketch = HashMap::new();
+                let mut approx_top_n = HashMap::new();
                 let collect_frequency_stats = scan.change_type.is_none();
-                for column in columns.iter() {
-                    if let ColumnEntry::BaseTableColumn(BaseTableColumn {
-                        column_index,
-                        column_id,
-                        virtual_expr,
-                        ..
-                    }) = column
+                // Only the heavy hitter aggregation reads possibly stale top-N stats.
+                let collect_approx_top_n = collect_frequency_stats
+                    && self
+                        .table_ctx
+                        .get_settings()
+                        .get_enable_heavy_hitter_aggregate()?;
+                for column in &columns {
+                    let col_stat = column_statistics_provider.column_statistics(column.id);
+                    column_stats.insert(
+                        column.index,
+                        col_stat.cloned().map(|basic| ScanColumnStatistics {
+                            basic,
+                            histogram_spacing_unit: column.spacing_unit,
+                            sum: column
+                                .top_level
+                                .then(|| column_statistics_provider.column_sum(column.id))
+                                .flatten(),
+                        }),
+                    );
+                    let histogram = column_statistics_provider.histogram(column.id);
+                    histograms.insert(column.index, histogram);
+                    if collect_frequency_stats
+                        && let Some(column_top_n) = column_statistics_provider.top_n(column.id)
                     {
-                        if virtual_expr.is_none() {
-                            let col_stat = column_statistics_provider
-                                .column_statistics(*column_id as ColumnId);
-                            column_stats.insert(*column_index, col_stat.cloned());
-                            let histogram =
-                                column_statistics_provider.histogram(*column_id as ColumnId);
-                            histograms.insert(*column_index, histogram);
-                            if collect_frequency_stats
-                                && let Some(column_top_n) =
-                                    column_statistics_provider.top_n(*column_id as ColumnId)
-                            {
-                                top_n.insert(*column_index, column_top_n);
-                            }
-                            if collect_frequency_stats
-                                && let Some(column_count_min_sketch) = column_statistics_provider
-                                    .count_min_sketch(*column_id as ColumnId)
-                            {
-                                count_min_sketch.insert(*column_index, column_count_min_sketch);
-                            }
-                        }
+                        top_n.insert(column.index, column_top_n);
+                    }
+                    if collect_frequency_stats
+                        && let Some(column_count_min_sketch) =
+                            column_statistics_provider.count_min_sketch(column.id)
+                    {
+                        count_min_sketch.insert(column.index, column_count_min_sketch);
+                    }
+                    if collect_approx_top_n
+                        && let Some(column_top_n) =
+                            column_statistics_provider.approx_top_n(column.id)
+                    {
+                        approx_top_n.insert(column.index, column_top_n);
                     }
                 }
 
@@ -215,6 +339,9 @@ impl CollectStatisticsOptimizer {
                     histograms,
                     top_n,
                     count_min_sketch,
+                    approx_top_n,
+                    column_data_types,
+                    total_table_columns,
                 });
                 let mut s_expr = s_expr.replace_plan(scan.clone());
                 if let Some(sample) = &scan.sample {
@@ -224,17 +351,17 @@ impl CollectStatisticsOptimizer {
                             && let Some(probability) =
                                 row_level.sample_probability(stats.num_rows)?
                         {
-                            let rand_expr = ScalarExpr::FunctionCall(FunctionCall {
-                                span: None,
-                                func_name: "rand".to_string(),
-                                params: vec![],
-                                arguments: vec![],
-                            });
-                            let filter = ScalarExpr::FunctionCall(FunctionCall {
-                                span: None,
-                                func_name: "lte".to_string(),
-                                params: vec![],
-                                arguments: vec![
+                            let rand_expr = ScalarExpr::FunctionCall(FunctionCall::new(
+                                None,
+                                "rand".to_string(),
+                                vec![],
+                                vec![],
+                            )?);
+                            let filter = ScalarExpr::FunctionCall(FunctionCall::new(
+                                None,
+                                "lte".to_string(),
+                                vec![],
+                                vec![
                                     rand_expr,
                                     ScalarExpr::ConstantExpr(ConstantExpr {
                                         span: None,
@@ -243,7 +370,7 @@ impl CollectStatisticsOptimizer {
                                         ))),
                                     }),
                                 ],
-                            });
+                            )?);
                             s_expr = SExpr::create_unary(
                                 Arc::new(
                                     Filter {
@@ -337,6 +464,9 @@ struct ReplayView {
     view: String,
     #[educe(PartialEq(ignore), PartialOrd(ignore))]
     query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[educe(PartialEq(ignore), PartialOrd(ignore))]
+    query_namespace: Option<(String, String)>,
 }
 
 #[derive(Educe, serde::Serialize)]
@@ -379,7 +509,7 @@ struct ScanStatisticsMapping {
 struct ColumnStatisticsMap(BTreeMap<(usize, String), ColumnStatisticsEntry>);
 
 struct ColumnStatisticsEntry {
-    statistics: Option<BasicColumnStatistics>,
+    statistics: Option<ColumnStatisticsTrace>,
     histogram: Option<LegacyHistogram>,
 }
 
@@ -424,7 +554,7 @@ impl Serialize for ColumnStatisticsMap {
         struct ColumnStatisticsMapEntry<'a> {
             table_index: usize,
             column_name: &'a str,
-            statistics: &'a Option<BasicColumnStatistics>,
+            statistics: &'a Option<ColumnStatisticsTrace>,
             histogram: &'a Option<LegacyHistogram>,
         }
 
@@ -458,6 +588,9 @@ impl TraceCollector {
                 database: table_entry.database().to_string(),
                 view: table_entry.name().to_string(),
                 query: query.clone(),
+                query_namespace: databend_storages_common_table_meta::table::stored_query_namespace(
+                    table.options(),
+                ),
             });
         }
     }
@@ -478,10 +611,10 @@ impl TraceCollector {
         &mut self,
         scan: &Scan,
         table_entry: &TableEntry,
-        columns: &[ColumnEntry],
+        columns: &[StatisticsColumn],
         table_fields: &[TableField],
         table_stats: &Option<TableStatistics>,
-        column_stats: &HashMap<Symbol, Option<BasicColumnStatistics>>,
+        column_stats: &HashMap<Symbol, Option<ScanColumnStatistics>>,
         histograms: &HashMap<Symbol, Option<Histogram>>,
         row_access_policy: Option<ReplayRowAccessPolicy>,
     ) {
@@ -494,28 +627,21 @@ impl TraceCollector {
             });
 
         for column in columns {
-            let ColumnEntry::BaseTableColumn(BaseTableColumn {
-                column_index,
-                column_name,
-                virtual_expr: None,
-                ..
-            }) = column
-            else {
-                continue;
-            };
-
-            let column_stat = column_stats.get(column_index).and_then(Option::as_ref);
-            let histogram = histograms.get(column_index).and_then(Option::as_ref);
+            let column_stat = column_stats
+                .get(&column.index)
+                .and_then(Option::as_ref)
+                .map(|stat| &stat.basic);
+            let histogram = histograms.get(&column.index).and_then(Option::as_ref);
             let entry = self
                 .column_stats
                 .0
-                .entry((scan.table_index, column_name.clone()))
+                .entry((scan.table_index, column.name.clone()))
                 .or_insert_with(|| ColumnStatisticsEntry {
                     statistics: None,
                     histogram: None,
                 });
             if entry.statistics.is_none() {
-                entry.statistics = column_stat.cloned();
+                entry.statistics = column_stat.map(ColumnStatisticsTrace::from);
             }
             if entry.histogram.is_none() {
                 entry.histogram = histogram.map(LegacyHistogram::from);
@@ -568,7 +694,7 @@ impl Optimizer for CollectStatisticsOptimizer {
         "CollectStatisticsOptimizer".to_string()
     }
 
-    async fn optimize(&mut self, s_expr: &SExpr) -> Result<SExpr> {
-        self.optimize_async(s_expr).await
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        self.optimize_async(&s_expr).await
     }
 }

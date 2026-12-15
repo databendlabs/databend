@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
@@ -33,23 +34,24 @@ use parquet::schema::types::SchemaDescriptor;
 use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
+use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
 use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::ParquetTopK;
-use crate::parquet_reader::utils::FieldPaths;
-use crate::parquet_reader::utils::compute_output_field_paths;
+use crate::parquet_reader::utils::BatchReadPlan;
+use crate::parquet_reader::utils::compute_output_read_plan;
 use crate::parquet_reader::utils::transform_record_batch;
-use crate::transformer::RecordBatchTransformer;
+use crate::read_schema::ParquetReadSchema;
 
 pub struct TopkOnlyPolicyBuilder {
     topk: Arc<ParquetTopK>,
     /// Output columns - topk column.
     remain_projection: ProjectionMask,
     remain_field_levels: FieldLevels,
-    remain_field_paths: Arc<Option<FieldPaths>>,
+    remain_read_plan: Arc<Option<BatchReadPlan>>,
 
     prefetch_schema: DataSchemaRef,
     remain_schema: DataSchemaRef,
@@ -68,6 +70,7 @@ impl TopkOnlyPolicyBuilder {
         output_schema: &TableSchema,
         output_leaves: &[usize],
         inner_projection: bool,
+        read_schema: Option<&ParquetReadSchema>,
     ) -> Result<Box<dyn ReadPolicyBuilder>> {
         let BuiltTopK {
             topk,
@@ -98,11 +101,13 @@ impl TopkOnlyPolicyBuilder {
             remain_projection.clone(),
             arrow_schema.map(|s| &s.fields),
         )?;
-        let remain_field_paths = Arc::new(compute_output_field_paths(
+        let remain_read_plan = Arc::new(compute_output_read_plan(
             schema_desc,
             &remain_projection,
             &remain_schema,
             inner_projection,
+            read_schema,
+            arrow_schema,
         )?);
 
         let mut src_schema = remain_schema.clone();
@@ -118,7 +123,7 @@ impl TopkOnlyPolicyBuilder {
             topk: topk.clone(),
             remain_projection,
             remain_field_levels,
-            remain_field_paths,
+            remain_read_plan,
             prefetch_schema,
             remain_schema,
             src_schema,
@@ -135,7 +140,6 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
         mut row_group: InMemoryRowGroup<'_>,
         mut selection: Option<RowSelection>,
         sorter: &mut Option<TopKSorter>,
-        transformer: Option<RecordBatchTransformer>,
         batch_size: usize,
         _filter: Option<Arc<ParquetPredicate>>,
     ) -> Result<Option<ReadPolicyImpl>> {
@@ -155,7 +159,7 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
             &row_group,
             self.topk.field_levels(),
             selection.clone(),
-            self.topk.field_paths(),
+            self.topk.read_plan(),
             num_rows,
         )?;
         let prefetched =
@@ -198,8 +202,7 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
         Ok(Some(Box::new(TopkOnlyPolicy {
             prefetched: prefetched_cols,
             reader,
-            transformer,
-            remain_field_paths: self.remain_field_paths.clone(),
+            remain_read_plan: self.remain_read_plan.clone(),
             remain_schema: self.remain_schema.clone(),
             src_schema: self.src_schema.clone(),
             dst_schema: self.dst_schema.clone(),
@@ -213,10 +216,8 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
 pub struct TopkOnlyPolicy {
     prefetched: Option<VecDeque<BlockEntry>>,
     reader: ParquetRecordBatchReader,
-    transformer: Option<RecordBatchTransformer>,
-
-    /// See the comments of `field_paths` in [`super::NoPrefetchPolicy`].
-    remain_field_paths: Arc<Option<FieldPaths>>,
+    /// Cached conversion for remaining columns, before merging TopK output.
+    remain_read_plan: Arc<Option<BatchReadPlan>>,
     /// The schema of remain columns.
     remain_schema: DataSchemaRef,
     /// The schema of remain columns + topk column (topk column is at the last).
@@ -228,25 +229,26 @@ pub struct TopkOnlyPolicy {
 impl ReadPolicy for TopkOnlyPolicy {
     fn read_block(&mut self) -> Result<Option<DataBlock>> {
         let batch = self.reader.next().transpose()?;
-        if let Some(mut batch) = batch {
-            if let Some(transformer) = &mut self.transformer {
-                batch = transformer.process_record_batch(batch)?;
-            }
-            debug_assert!(
-                self.prefetched.is_none() || !self.prefetched.as_ref().unwrap().is_empty()
-            );
+        if let Some(batch) = batch {
             let mut block =
-                transform_record_batch(&self.remain_schema, &batch, &self.remain_field_paths)?;
+                transform_record_batch(&self.remain_schema, &batch, &self.remain_read_plan)?;
             if let Some(q) = self.prefetched.as_mut() {
-                let prefetched = q.pop_front().unwrap();
+                let prefetched = q.pop_front().ok_or_else(|| {
+                    ErrorCode::ParquetFileInvalid(
+                        "parquet column chunks decoded to more rows than the TopK column",
+                    )
+                })?;
+                check_num_rows(block.num_rows(), prefetched.len())?;
                 block.add_entry(prefetched);
             }
             let block = block.resort(&self.src_schema, &self.dst_schema)?;
             Ok(Some(block))
         } else {
-            debug_assert!(
-                self.prefetched.is_none() || self.prefetched.as_ref().unwrap().is_empty()
-            );
+            if self.prefetched.as_ref().is_some_and(|q| !q.is_empty()) {
+                return Err(ErrorCode::ParquetFileInvalid(
+                    "parquet column chunks decoded to fewer rows than the TopK column",
+                ));
+            }
             Ok(None)
         }
     }

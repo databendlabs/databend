@@ -66,6 +66,7 @@ use databend_common_tracing::TracingConfig as InnerTracingConfig;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_with::with_prefix;
+use serfig::collectors::IntoCollector;
 use serfig::collectors::from_env;
 use serfig::collectors::from_file;
 use serfig::collectors::from_self;
@@ -139,6 +140,9 @@ pub struct Config {
     // Query engine config.
     #[clap(flatten)]
     pub query: QueryConfig,
+
+    #[clap(flatten)]
+    pub lineage: LineageConfig,
 
     #[clap(flatten)]
     pub log: LogConfig,
@@ -235,14 +239,16 @@ impl Config {
 
             if !final_config_file.is_empty() {
                 let toml = TomlIgnored::new(Box::new(|path| {
-                    log::warn!("unknown field in config: {}", &path);
+                    log::warn!("unknown field in config: {}", path);
                 }));
                 builder = builder.collect(from_file(toml, &final_config_file));
             }
         }
 
         // Then, load from env.
-        builder = builder.collect(from_env());
+        builder = builder
+            .collect(from_env())
+            .collect(Self::from_env_aliases());
 
         // Finally, load from args.
         builder = builder.collect(from_self(self));
@@ -269,20 +275,58 @@ impl Config {
 
             if !config_file.is_empty() {
                 let toml = TomlIgnored::new(Box::new(|path| {
-                    log::warn!("unknown field in config: {}", &path);
+                    log::warn!("unknown field in config: {}", path);
                 }));
                 builder = builder.collect(from_file(toml, &config_file));
             }
         }
 
         // Then, load from env.
-        builder = builder.collect(from_env());
+        builder = builder
+            .collect(from_env())
+            .collect(Self::from_env_aliases());
 
         // Check obsoleted.
         let conf = builder.build()?;
         conf.check_obsoleted()?;
 
         Ok(conf)
+    }
+
+    /// Collector for env aliases of config items, right after `from_env()`.
+    ///
+    /// An alias is another name for the same item: `ALIBABA_CLOUD_ROLE_ARN`
+    /// for `STORAGE_OSS_ROLE_ARN`, etc. It only fills items the Databend name
+    /// leaves unset, so the config reflects the identity reqsign actually uses
+    /// and `init_oss_operator` does not enable anonymous fallback for an
+    /// RRSA-only deployment.
+    ///
+    /// Only the filled items differ from `Config::default()`; serfig skips
+    /// default-valued items when merging, so precedence stays
+    /// `file < env (Databend name, then alias) < args`.
+    fn from_env_aliases() -> impl IntoCollector<Self> {
+        let set = |key: &str| env::var(key).ok().filter(|v| !v.is_empty());
+        let unset = |key: &str| set(key).is_none();
+
+        let mut compat = Self::default();
+
+        if unset("STORAGE_OSS_ROLE_ARN")
+            && let Some(role_arn) = set("ALIBABA_CLOUD_ROLE_ARN")
+        {
+            compat.storage.oss.oss_role_arn = role_arn;
+        }
+
+        // reqsign ignores a half pair; apply both or neither.
+        if unset("STORAGE_OSS_ACCESS_KEY_ID")
+            && unset("STORAGE_OSS_ACCESS_KEY_SECRET")
+            && let Some(ak) = set("ALIBABA_CLOUD_ACCESS_KEY_ID")
+            && let Some(sk) = set("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+        {
+            compat.storage.oss.oss_access_key_id = ak;
+            compat.storage.oss.oss_access_key_secret = sk;
+        }
+
+        from_self(compat)
     }
 }
 
@@ -898,6 +942,7 @@ impl TryInto<InnerStorageGcsConfig> for GcsStorageConfig {
             bucket: self.gcs_bucket,
             root: self.gcs_root,
             credential: self.credential,
+            allow_credential_chain: None,
             network_config: None,
         })
     }
@@ -1134,6 +1179,7 @@ impl TryInto<InnerStorageAzblobConfig> for AzblobStorageConfig {
             account_name: self.account_name,
             account_key: self.account_key,
             root: self.azblob_root,
+            allow_credential_chain: None,
             network_config: None,
         })
     }
@@ -1624,6 +1670,42 @@ impl serde::de::Visitor<'_> for SettingVisitor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignUploadConfig {
+    /// Allow SQL PRESIGN UPLOAD on all stages subject to stage privileges.
+    #[clap(long = "presign-upload-enabled", id = "presign_upload_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-upload-max-expire-secs",
+        id = "presign_upload_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignDownloadConfig {
+    /// Allow SQL PRESIGN DOWNLOAD, including PRESIGN without an action.
+    #[clap(long = "presign-download-enabled", id = "presign_download_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-download-max-expire-secs",
+        id = "presign_download_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
 /// Query config group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
@@ -1671,15 +1753,17 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE", default_value = "false")]
     pub global_statement_queue: bool,
 
-    /// The max total memory in bytes that can be used by this process.
+    /// The max total memory in bytes that can be used by this process. 0, the default, is 80%
+    /// of the memory of the machine, or of the cgroup the process runs in.
     #[clap(long, value_name = "VALUE", default_value = "0")]
     pub max_server_memory_usage: u64,
 
+    /// Enforce `max_server_memory_usage`: queries are killed when the process reaches it.
     #[clap(
         long,
         value_name = "VALUE",
         value_parser = clap::value_parser!(bool),
-        default_value = "false"
+        default_value = "true"
     )]
     pub max_memory_limit_enabled: bool,
 
@@ -1694,12 +1778,6 @@ pub struct QueryConfig {
 
     #[clap(long, value_name = "VALUE", default_value = "14400")]
     pub http_session_timeout_secs: u64,
-
-    #[clap(long, value_name = "VALUE", default_value = "127.0.0.1")]
-    pub flight_sql_handler_host: String,
-
-    #[clap(long, value_name = "VALUE", default_value = "8900")]
-    pub flight_sql_handler_port: u16,
 
     #[clap(long, value_name = "VALUE", default_value = "127.0.0.1:9090")]
     pub flight_api_address: String,
@@ -1721,12 +1799,6 @@ pub struct QueryConfig {
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub http_handler_tls_server_root_ca_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub flight_sql_tls_server_key: String,
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub api_tls_server_cert: String,
@@ -1908,8 +1980,46 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE")]
     pub disable_system_table_load: bool,
 
+    #[clap(flatten)]
+    pub presign_upload: PresignUploadConfig,
+
+    #[clap(flatten)]
+    pub presign_download: PresignDownloadConfig,
+
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_python_script: bool,
+
+    /// Maximum Python scalar UDF processes on this node (0 = effective CPU count).
+    #[clap(long, value_name = "VALUE", default_value = "0")]
+    pub python_udf_max_workers: usize,
+
+    /// Python worker budget shared by a tenant (0 = inherit the node limit).
+    #[clap(long, value_name = "VALUE", default_value = "0")]
+    pub python_udf_max_workers_per_tenant: usize,
+
+    /// Maximum resident Python workers per query (0 = minimum runtimes plus
+    /// max_threads - 1). Concurrent execution always respects max_threads.
+    #[clap(long, value_name = "VALUE", default_value = "0")]
+    pub python_udf_max_workers_per_query: usize,
+
+    /// Bound Python worker admission waiters independently of running queries.
+    #[clap(long, value_name = "VALUE", default_value = "128")]
+    pub python_udf_max_queued_queries: usize,
+
+    #[clap(long, value_name = "VALUE", default_value = "60")]
+    pub python_udf_queue_timeout_secs: u64,
+
+    #[clap(long, value_name = "VALUE", default_value = "300")]
+    pub python_udf_execution_timeout_secs: u64,
+
+    /// Recycle idle extra Python workers after this interval; keep one per runtime.
+    #[clap(long, value_name = "VALUE", default_value = "300")]
+    pub python_udf_worker_idle_timeout_secs: u64,
+
+    /// Install Python UDF dependencies from wheels only (`pip --only-binary=:all:`).
+    /// Source distributions run arbitrary build code on the query node at install time.
+    #[clap(long, value_name = "VALUE", default_value = "true")]
+    pub python_udf_pip_only_binary: bool,
 
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_js_script: bool,
@@ -1917,13 +2027,29 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_wasm_script: bool,
 
+    /// Memory limit in MiB of each in-process script UDF runtime: the
+    /// JavaScript heap and the WebAssembly linear memory (0 = unlimited).
+    #[clap(long, value_name = "VALUE", default_value = "1024")]
+    pub udf_script_memory_limit_mb: usize,
+
+    /// Interrupt an in-process script UDF call that runs longer than this
+    /// (0 = unlimited). Currently enforced for JavaScript only.
+    #[clap(long, value_name = "VALUE", default_value = "300")]
+    pub udf_script_execution_timeout_secs: u64,
+
     #[clap(long, value_name = "VALUE", default_value = "false")]
     pub enable_udf_sandbox: bool,
 
     #[clap(long, value_name = "VALUE", default_value = "false")]
     pub enable_udf_server: bool,
 
-    /// A list of allowed udf server addresses.
+    /// Allow integration-bound HTTP(S) access from sandboxed local Python UDFs.
+    /// This does not permit workers to create native network sockets.
+    #[clap(long, value_name = "VALUE", default_value = "false")]
+    pub enable_python_udf_external_access: bool,
+
+    /// Operator hostname ceiling for remote UDFs and Python HTTP(S) access.
+    /// Python destinations with non-public IPs require an explicit IP literal here.
     #[clap(long, value_name = "VALUE")]
     pub udf_server_allow_list: Vec<String>,
 
@@ -1948,9 +2074,6 @@ pub struct QueryConfig {
 
     #[clap(skip)]
     pub resources_management: Option<ResourcesManagementConfig>,
-
-    #[clap(long, value_name = "VALUE", default_value = "false")]
-    pub enable_queries_executor: bool,
 
     /// Controls how table hooks after write are executed. Supported values: sync, async.
     #[clap(long, value_name = "VALUE", default_value = "sync")]
@@ -2167,7 +2290,7 @@ impl TryInto<InnerLogConfig> for LogConfig {
                     "`dir` or `file.dir` must be set when `query.dir` is empty".to_string(),
                 ));
             } else {
-                query.dir = format!("{}/query-details", &file.dir);
+                query.dir = format!("{}/query-details", file.dir);
             }
         }
 
@@ -2178,7 +2301,7 @@ impl TryInto<InnerLogConfig> for LogConfig {
                     "`dir` or `file.dir` must be set when `profile.dir` is empty".to_string(),
                 ));
             } else {
-                profile.dir = format!("{}/profiles", &file.dir);
+                profile.dir = format!("{}/profiles", file.dir);
             }
         }
 
@@ -2189,7 +2312,7 @@ impl TryInto<InnerLogConfig> for LogConfig {
                     "`dir` or `file.dir` must be set when `structlog.on` is true".to_string(),
                 ));
             } else {
-                structlog.dir = format!("{}/structlogs", &file.dir);
+                structlog.dir = format!("{}/structlogs", file.dir);
             }
         }
 
@@ -2244,6 +2367,28 @@ pub struct TaskConfig {
         long = "private-task-on", value_name = "VALUE", default_value = "false", action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true"
     )]
     pub on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize, Args)]
+#[serde(default)]
+pub struct LineageConfig {
+    /// Enables query lineage capture and persistence.
+    #[clap(
+        long = "lineage-on", value_name = "VALUE", default_value = "false", action = ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true"
+    )]
+    #[serde(rename = "on")]
+    pub lineage_on: bool,
+
+    /// Retention period in hours for DML lineage. When omitted, lineage is retained permanently.
+    #[clap(long = "lineage-retention", value_name = "HOURS")]
+    #[serde(rename = "retention")]
+    pub lineage_retention: Option<usize>,
+}
+
+impl LineageConfig {
+    pub fn enabled(&self) -> bool {
+        self.lineage_on
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
@@ -2725,8 +2870,9 @@ pub struct HistoryLogTableConfig {
     pub table_name: String,
 
     /// The retention period (in hours) for history logs.
-    /// Data older than this period will be deleted during retention tasks.
-    pub retention: usize,
+    /// Data older than this period will be deleted during retention tasks. When omitted, the
+    /// predefined table policy applies.
+    pub retention: Option<usize>,
 
     /// Whether this history table is invisible for querying.
     /// Default is false.
@@ -2788,6 +2934,7 @@ impl TryInto<InnerHistoryConfig> for HistoryLogConfig {
                 .into_iter()
                 .map(|cfg| cfg.try_into())
                 .collect::<Result<Vec<_>>>()?,
+            internal_tables: vec![],
             storage_params: storage_params.map(|cfg| cfg.params),
         })
     }
@@ -3054,10 +3201,33 @@ impl Default for LocalConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// The data in meta-service using key `TenantOwnershipObjectIdent`
+    /// Deprecated, kept for backward compatibility: name `ownership` in `meta_service_caches`
+    /// instead. When true, it enables [`MetaServiceCache::Ownership`] as that name does, and the
+    /// node logs a warning at startup.
     #[clap(long = "cache-enable-meta-service-ownership", default_value = "false")]
     #[serde(default = "bool_false")]
     pub meta_service_ownership_cache: bool,
+
+    /// The meta-service data that this node watches, to read it from a local copy: names of
+    /// [`MetaServiceCache`], such as `["user", "setting"]` in a config file or
+    /// `--cache-meta-service-caches user,setting`. Defaults to `["user", "setting",
+    /// "cluster_node"]`, the data that every login, new session and cluster discovery reads; set
+    /// it to `[]` in a config file to read them all from meta-service.
+    ///
+    /// A watched copy may lag a change by the watch delay, a change made through this node
+    /// included. Only the meta-service leader serves the watches: a copy can miss changes for up
+    /// to 5 s after the leader steps down. A leader cut off from the other meta nodes ends its
+    /// watches once its quorum lease expires (databend-meta#193, fixed in v260629.8.0); with an
+    /// older meta-service its copies stay stale until the cut heals. What a stale copy can keep
+    /// from taking effect is listed with each [`MetaServiceCache`].
+    #[clap(
+        long = "cache-meta-service-caches",
+        value_name = "VALUE",
+        value_enum,
+        value_delimiter = ',',
+        default_values_t = default_meta_service_caches()
+    )]
+    pub meta_service_caches: Vec<MetaServiceCache>,
 
     /// Enable table meta cache. Default is enabled. Set it to false to disable all the table meta caches
     #[clap(long = "cache-enable-table-meta-cache", default_value = "true")]
@@ -3186,29 +3356,41 @@ pub struct CacheConfig {
     )]
     pub disk_cache_inverted_index_meta_size: u64,
 
-    /// Max bytes of cached inverted index filters used. Set it to 0 to disable it.
+    /// Max bytes of cached inverted-index term dictionaries and small fieldnorm/fast components
+    /// in memory.
     #[clap(
-        long = "cache-inverted-index-filter-size",
+        long = "cache-inverted-index-lookup-size",
         value_name = "VALUE",
-        default_value = "64424509440"
+        default_value = "8589934592"
     )]
-    pub inverted_index_filter_size: u64,
+    pub inverted_index_lookup_size: u64,
 
-    /// Max bytes of cached inverted index filters on disk. Set it to 0 to disable it.
+    /// Max bytes of cached inverted-index term dictionaries and small fieldnorm/fast components
+    /// on disk.
+    /// Set it to 0 to disable it.
     #[clap(
-        long = "disk-cache-inverted-index-data-size",
+        long = "disk-cache-inverted-index-lookup-size",
         value_name = "VALUE",
         default_value = "0"
     )]
-    pub disk_cache_inverted_index_data_size: u64,
+    pub disk_cache_inverted_index_lookup_size: u64,
 
-    /// Max percentage of in memory inverted index filter cache relative to whole memory. By default it is 0 (disabled).
+    /// Total memory budget for inverted-index payload caches: 75% for pages and 25% for
+    /// complete postings/positions components.
     #[clap(
-        long = "cache-inverted-index-filter-memory-ratio",
+        long = "cache-inverted-index-payload-size",
+        value_name = "VALUE",
+        default_value = "17179869184"
+    )]
+    pub inverted_index_payload_size: u64,
+
+    /// Max bytes of cached inverted-index payload pages on disk. Set it to 0 to disable it.
+    #[clap(
+        long = "disk-cache-inverted-index-payload-size",
         value_name = "VALUE",
         default_value = "0"
     )]
-    pub inverted_index_filter_memory_ratio: u64,
+    pub disk_cache_inverted_index_payload_size: u64,
 
     /// Max number of cached vector index meta objects. Set it to 0 to disable it.
     #[clap(
@@ -3226,13 +3408,24 @@ pub struct CacheConfig {
     )]
     pub disk_cache_vector_index_meta_size: u64,
 
-    /// Max bytes of cached vector index filters used. Set it to 0 to disable it.
+    /// Max bytes of decoded vector indexes cached in memory, including retained search workspaces.
+    /// Set it to 0 to disable retention when vector_index_filter_memory_ratio is also 0.
     #[clap(
         long = "cache-vector-index-filter-size",
         value_name = "VALUE",
         default_value = "64424509440"
     )]
     pub vector_index_filter_size: u64,
+
+    /// Max bytes of FP16 refine pages cached in memory. HNSW components and the
+    /// validity are cached decoded in the vector index cache instead. Set it to 0
+    /// to disable it.
+    #[clap(
+        long = "cache-vector-index-refine-size",
+        value_name = "VALUE",
+        default_value = "34359738368"
+    )]
+    pub vector_index_refine_size: u64,
 
     /// Max bytes of cached vector index filters on disk. Set it to 0 to disable it.
     #[clap(
@@ -3242,7 +3435,8 @@ pub struct CacheConfig {
     )]
     pub disk_cache_vector_index_data_size: u64,
 
-    /// Max percentage of in memory vector index filter cache relative to whole memory. By default it is 0 (disabled).
+    /// Max percentage of memory for decoded vector indexes. A nonzero value overrides
+    /// vector_index_filter_size; 0 uses the byte limit instead.
     #[clap(
         long = "cache-vector-index-filter-memory-ratio",
         value_name = "VALUE",
@@ -3391,12 +3585,70 @@ pub struct CacheConfig {
     )]
     pub table_data_deserialized_memory_ratio: u64,
 
+    /// Max percentage of distinct values to rows for which a block of an in-memory encoded column
+    /// (setting `enable_encoded_columns`) is dictionary encoded. By default it is 100: any block
+    /// may be, but a dictionary built from the column is only kept if it is smaller than the
+    /// regular column.
+    #[clap(
+        long = "cache-table-data-encoded-dictionary-ndv-ratio",
+        value_name = "VALUE",
+        default_value = "100"
+    )]
+    pub table_data_encoded_dictionary_ndv_ratio: u64,
+
     #[clap(
         long = "cache-iceberg-table-meta-count",
         value_name = "VALUE",
         default_value = "1024"
     )]
     pub iceberg_table_meta_count: u64,
+
+    /// Use the shared cache backend: three memory pools (meta, index and data), each sized as a
+    /// percentage of the server memory limit, evicted with S3-FIFO and shrunk under memory
+    /// pressure before queries are killed, which takes `max_memory_limit_enabled`. The per-cache
+    /// capacity options above and `enable_table_meta_cache` are then ignored; disk cache options
+    /// still apply. Set it to false for the legacy backend, sized by those options.
+    #[clap(
+        long = "cache-shared-memory-enabled",
+        value_name = "VALUE",
+        default_value = "true"
+    )]
+    #[serde(default = "bool_true")]
+    pub shared_memory_enabled: bool,
+
+    /// Shared backend: percentage of the server memory limit for table, segment and index
+    /// metadata. The three ratios may sum to at most 80.
+    #[clap(
+        long = "cache-meta-max-ratio",
+        value_name = "VALUE",
+        default_value = "10"
+    )]
+    pub meta_max_ratio: u64,
+
+    /// Shared backend: percentage of the server memory limit for bloom, vector, inverted and
+    /// spatial index data.
+    #[clap(
+        long = "cache-index-max-ratio",
+        value_name = "VALUE",
+        default_value = "40"
+    )]
+    pub index_max_ratio: u64,
+
+    /// Shared backend: percentage of the server memory limit for column data. 0 disables the
+    /// in-memory column data pool.
+    #[clap(
+        long = "cache-data-max-ratio",
+        value_name = "VALUE",
+        default_value = "0"
+    )]
+    pub data_max_ratio: u64,
+
+    /// Shared backend: byte limits of single caches within their pool, keyed by their name in
+    /// `system.caches` (e.g. `memory_cache_table_data`); 0 turns a cache off. A cache without an
+    /// entry is on, bounded only by its pool, except `memory_cache_column_data` and
+    /// `memory_cache_segment_block_metas`, off. Config file only: `[cache.kind_max_bytes]`.
+    #[clap(skip)]
+    pub kind_max_bytes: BTreeMap<String, u64>,
 
     // ----- the following options/args are all deprecated               ----
     /// Max number of cached table segment
@@ -3408,6 +3660,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             meta_service_ownership_cache: false,
+            meta_service_caches: default_meta_service_caches(),
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
@@ -3424,12 +3677,14 @@ impl Default for CacheConfig {
             disk_cache_table_bloom_index_data_size: 0,
             inverted_index_meta_count: 30000,
             disk_cache_inverted_index_meta_size: 0,
-            inverted_index_filter_size: 64424509440,
-            disk_cache_inverted_index_data_size: 0,
-            inverted_index_filter_memory_ratio: 0,
+            inverted_index_lookup_size: 8589934592,
+            disk_cache_inverted_index_lookup_size: 0,
+            inverted_index_payload_size: 17179869184,
+            disk_cache_inverted_index_payload_size: 0,
             vector_index_meta_count: 30000,
             disk_cache_vector_index_meta_size: 0,
             vector_index_filter_size: 64424509440,
+            vector_index_refine_size: 34359738368,
             disk_cache_vector_index_data_size: 0,
             vector_index_filter_memory_ratio: 0,
             spatial_index_meta_count: 30000,
@@ -3446,12 +3701,74 @@ impl Default for CacheConfig {
             data_cache_key_reload_policy: DiskCacheKeyReloadPolicy::Reset,
             table_data_deserialized_data_bytes: 0,
             table_data_deserialized_memory_ratio: 0,
+            table_data_encoded_dictionary_ndv_ratio: 100,
             iceberg_table_meta_count: 1024,
+            shared_memory_enabled: true,
+            meta_max_ratio: 10,
+            index_max_ratio: 40,
+            data_max_ratio: 0,
+            kind_max_bytes: BTreeMap::new(),
 
             // ----- the following options/args are all deprecated               ----
             table_meta_segment_count: None,
         }
     }
+}
+
+/// The default of `cache.meta_service_caches`: the meta-service data that every query reads.
+fn default_meta_service_caches() -> Vec<MetaServiceCache> {
+    vec![
+        MetaServiceCache::User,
+        MetaServiceCache::Setting,
+        MetaServiceCache::ClusterNode,
+    ]
+}
+
+impl CacheConfig {
+    /// Whether `cache` is listed in `meta_service_caches`, or, for
+    /// [`MetaServiceCache::Ownership`], enabled by the deprecated `meta_service_ownership_cache`.
+    pub fn is_meta_service_cache_enabled(&self, cache: MetaServiceCache) -> bool {
+        self.meta_service_caches.contains(&cache)
+            || (cache == MetaServiceCache::Ownership && self.meta_service_ownership_cache)
+    }
+
+    /// The warning to log at startup when this config sets the deprecated
+    /// `meta_service_ownership_cache`.
+    pub fn deprecated_ownership_cache_warning(&self) -> Option<&'static str> {
+        self.meta_service_ownership_cache.then_some(
+            "`cache.meta_service_ownership_cache` is deprecated but still enables the ownership \
+             cache; add `ownership` to `cache.meta_service_caches` instead",
+        )
+    }
+}
+
+/// A watched copy of meta-service data, enabled by its snake_case name, such as
+/// `cluster_node`, in `cache.meta_service_caches`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum MetaServiceCache {
+    /// The users of the tenant, read by HTTP password and key-pair authentication and MySQL
+    /// logins. A stale copy can delay a `DROP USER`, a password or key change, `DISABLED`, a
+    /// revoked grant or role, or a new user network policy from taking effect on this node.
+    User,
+    /// The global settings of the tenant, read by every new session. A stale copy can keep a
+    /// change of a global setting, such as the `network_policy` that logins enforce, from taking
+    /// effect for the new sessions on this node.
+    Setting,
+    /// The online nodes of this node's cluster, read by cluster discovery. Only that cluster is
+    /// watched, so it needs a configured `cluster_id`: a system-managed node, whose cluster the
+    /// warehouse management assigns at runtime, reads its cluster from meta-service. A copy that
+    /// lists the cluster without this node is not used, and a stale copy stops listing this node
+    /// within the 60 s heartbeat lift time.
+    ClusterNode,
+    /// The ownership of the objects of every tenant, `__fd_object_owners/`, listed by the
+    /// privilege checks, the visibility of objects, `SHOW GRANTS`, and the transfer of the
+    /// objects of a dropped role to `account_admin`. A stale copy can keep a new owner, such as
+    /// that of an object just created or of a `GRANT OWNERSHIP`, from taking effect for these on
+    /// this node, and can leave an object it does not list owned by a dropped role. The
+    /// deprecated `meta_service_ownership_cache = true` enables it too.
+    Ownership,
 }
 
 #[inline]
@@ -3481,10 +3798,11 @@ impl Default for CacheStorageTypeConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum DiskCacheKeyReloadPolicy {
-    // remove all the disk cache during restart
+    // Start with an empty disk cache: what was cached before a restart is never read after it.
     Reset,
-    // recovery the cache keys during restart,
-    // but cache capacity will not be checked
+    // Keep the disk cache across restarts, within the configured capacity. An object rewritten
+    // or deleted just before a host crash may then be read as cached, if the file system lost
+    // the deletion of its cached copy.
     Fuzzy,
 }
 
@@ -3497,13 +3815,13 @@ impl Default for DiskCacheKeyReloadPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
 pub struct DiskCacheConfig {
-    /// Max bytes of cached raw table data. Default 20GB, set it to 0 to disable it.
-    #[clap(
-        long = "cache-disk-max-bytes",
-        value_name = "VALUE",
-        default_value = "21474836480"
-    )]
-    pub max_bytes: u64,
+    /// Max bytes of cached raw table data; 1024 or less disables it. Unset, it is sized at
+    /// start to the room the file system under `path` leaves 5 percent below `watermark_ratio`
+    /// (85% of it in use by default), the cache's own files counted in, at most 1 TiB; the
+    /// watermark is then held to 95 at most. Nodes sharing one file system each take that room:
+    /// set it for them.
+    #[clap(long = "cache-disk-max-bytes", value_name = "VALUE")]
+    pub max_bytes: Option<u64>,
 
     /// Table disk cache root path
     #[clap(
@@ -3524,6 +3842,8 @@ pub struct DiskCacheConfig {
     ///
     /// Setting this to true improves stability in memory-constrained / containerized environments at the cost
     /// of potentially reduced write performance.
+    ///
+    /// Read at start only.
     #[clap(
         long = "cache-disk-sync-data",
         value_name = "VALUE",
@@ -3531,14 +3851,90 @@ pub struct DiskCacheConfig {
     )]
     #[serde(default = "bool_true")]
     pub sync_data: bool,
+
+    /// Share of `max_bytes` for table, segment and index metadata. The three disk pool ratios
+    /// split `max_bytes` in proportion to their sum, which need not be 100; 0 turns a pool off.
+    #[clap(
+        long = "cache-disk-meta-max-ratio",
+        id = "cache_disk_meta_max_ratio",
+        value_name = "VALUE",
+        default_value = "10"
+    )]
+    pub meta_max_ratio: u64,
+
+    /// Share of `max_bytes` for bloom, vector, inverted and spatial index data.
+    #[clap(
+        long = "cache-disk-index-max-ratio",
+        id = "cache_disk_index_max_ratio",
+        value_name = "VALUE",
+        default_value = "20"
+    )]
+    pub index_max_ratio: u64,
+
+    /// Share of `max_bytes` for column data.
+    #[clap(
+        long = "cache-disk-data-max-ratio",
+        id = "cache_disk_data_max_ratio",
+        value_name = "VALUE",
+        default_value = "70"
+    )]
+    pub data_max_ratio: u64,
+
+    /// Bytes waiting to be written to the disk cache, at most. A read whose entry finds the
+    /// queue full waits up to `queue_wait_ms` for room, then is served without filling the
+    /// cache. Read at start only.
+    #[clap(
+        long = "cache-disk-queue-bytes",
+        id = "cache_disk_queue_bytes",
+        value_name = "VALUE",
+        default_value = "268435456"
+    )]
+    pub queue_bytes: u64,
+
+    /// Milliseconds a read waits for room in a full write queue before giving up the fill;
+    /// 0 never waits. Read at start only.
+    #[clap(
+        long = "cache-disk-queue-wait-ms",
+        id = "cache_disk_queue_wait_ms",
+        value_name = "VALUE",
+        default_value = "50"
+    )]
+    pub queue_wait_ms: u64,
+
+    /// Percent of the file system in use, of its space or its inodes, above which the disk cache
+    /// evicts before it writes: other files share the disk, spill files among them. 1 to 100;
+    /// 100 never evicts for it. Read at start only.
+    #[clap(
+        long = "cache-disk-watermark-ratio",
+        id = "cache_disk_watermark_ratio",
+        value_name = "VALUE",
+        default_value = "90"
+    )]
+    pub watermark_ratio: u64,
+
+    /// Threads writing the disk cache. Read at start only.
+    #[clap(
+        long = "cache-disk-writer-threads",
+        id = "cache_disk_writer_threads",
+        value_name = "VALUE",
+        default_value = "4"
+    )]
+    pub writer_threads: u64,
 }
 
 impl Default for DiskCacheConfig {
     fn default() -> Self {
         Self {
-            max_bytes: 21474836480,
+            max_bytes: None,
             path: "./.databend/_cache".to_owned(),
             sync_data: true,
+            meta_max_ratio: 10,
+            index_max_ratio: 20,
+            data_max_ratio: 70,
+            queue_bytes: 268435456,
+            queue_wait_ms: 50,
+            watermark_ratio: 90,
+            writer_threads: 4,
         }
     }
 }
@@ -3617,6 +4013,7 @@ mod config_converters {
         fn from(inner: InnerConfig) -> Self {
             Self {
                 query: inner.query.into(),
+                lineage: inner.lineage,
                 log: inner.log.into(),
                 task: inner.task,
                 meta: inner.meta,
@@ -3637,6 +4034,7 @@ mod config_converters {
         fn try_into(self) -> Result<InnerConfig> {
             let Config {
                 query,
+                lineage,
                 log,
                 task,
                 meta,
@@ -3668,10 +4066,33 @@ mod config_converters {
             }
 
             let spill = convert_local_spill_config(spill)?;
+            let mut log: InnerLogConfig = log.try_into()?;
+
+            const LINEAGE_HISTORY_TABLE: &str = "lineage_history";
+            if log
+                .history
+                .tables
+                .iter()
+                .any(|table| table.table_name.eq_ignore_ascii_case(LINEAGE_HISTORY_TABLE))
+            {
+                return Err(ErrorCode::InvalidConfig(
+                    "`lineage_history` is internal; configure lineage with `[lineage]` instead"
+                        .to_string(),
+                ));
+            }
+
+            if lineage.lineage_on {
+                log.history.internal_tables.push(InnerHistoryTableConfig {
+                    table_name: LINEAGE_HISTORY_TABLE.to_string(),
+                    retention: lineage.lineage_retention,
+                    invisible: false,
+                });
+            }
 
             Ok(InnerConfig {
                 query: query.try_into()?,
-                log: log.try_into()?,
+                lineage,
+                log,
                 task,
                 meta,
                 storage: storage.try_into()?,
@@ -3767,6 +4188,134 @@ mod test {
     }
 
     #[test]
+    fn test_presign_config() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[query.presign_upload]\nmax_expire_secs = 60\n[query.presign_download]\nenabled = false",
+        )
+        .unwrap();
+        with_vars(
+            [
+                ("QUERY_PRESIGN_UPLOAD_ENABLED", None::<&str>),
+                ("QUERY_PRESIGN_UPLOAD_MAX_EXPIRE_SECS", None),
+                ("QUERY_PRESIGN_DOWNLOAD_ENABLED", None),
+                ("QUERY_PRESIGN_DOWNLOAD_MAX_EXPIRE_SECS", None),
+            ],
+            || {
+                let config = Config::default()
+                    .merge(file.path().to_str().unwrap())
+                    .unwrap();
+                let inner: InnerConfig = config.try_into().unwrap();
+                let query = inner.query.common;
+                assert!(query.presign_upload.enabled);
+                assert_eq!(query.presign_upload.max_expire_secs, 60);
+                assert!(!query.presign_download.enabled);
+                assert_eq!(query.presign_download.max_expire_secs, 0);
+            },
+        );
+        let query = Cmd::parse_from([
+            "databend-query",
+            "--presign-upload-enabled=false",
+            "--presign-download-max-expire-secs=7200",
+        ])
+        .config
+        .query;
+        assert!(!query.presign_upload.enabled);
+        assert_eq!(query.presign_upload.max_expire_secs, 0);
+        assert!(query.presign_download.enabled);
+        assert_eq!(query.presign_download.max_expire_secs, 7200);
+        assert!(toml::from_str::<Config>("[query.presign_upload]\nmax_expire_secs = -1").is_err());
+    }
+
+    #[test]
+    fn test_history_table_retention_is_optional() {
+        let omitted: HistoryLogTableConfig =
+            toml::from_str("table_name = 'query_history'").unwrap();
+        assert_eq!(omitted.retention, None);
+        let inner: InnerHistoryTableConfig = omitted.try_into().unwrap();
+        assert_eq!(inner.retention, None);
+
+        let explicit: HistoryLogTableConfig =
+            toml::from_str("table_name = 'query_history'\nretention = 0").unwrap();
+        assert_eq!(explicit.retention, Some(0));
+
+        let inner: InnerHistoryTableConfig = explicit.try_into().unwrap();
+        assert_eq!(inner.retention, Some(0));
+    }
+
+    #[test]
+    fn test_lineage_config_enables_history_backend() {
+        let config: Config = toml::from_str("[lineage]\non = true").unwrap();
+        let inner: InnerConfig = config.try_into().unwrap();
+
+        assert!(inner.lineage.enabled());
+        assert!(!inner.log.history.on);
+        assert!(inner.log.history.enabled());
+        assert!(inner.log.history.tables.is_empty());
+        assert_eq!(inner.log.history.internal_tables.len(), 1);
+        let lineage = &inner.log.history.internal_tables[0];
+        assert_eq!(lineage.table_name, "lineage_history");
+        assert_eq!(lineage.retention, None);
+    }
+
+    #[test]
+    fn test_lineage_config_preserves_disabled_history_tables() {
+        let config: Config = toml::from_str(
+            "[lineage]\non = true\nretention = 24\n\
+             [log.history]\non = false\nlog_only = true\n\
+             [[log.history.tables]]\ntable_name = 'query_history'\nretention = 12",
+        )
+        .unwrap();
+        let inner: InnerConfig = config.try_into().unwrap();
+
+        let lineage = inner
+            .log
+            .history
+            .internal_tables
+            .iter()
+            .find(|table| table.table_name == "lineage_history")
+            .unwrap();
+        assert_eq!(lineage.retention, Some(24));
+        let query = inner
+            .log
+            .history
+            .tables
+            .iter()
+            .find(|table| table.table_name == "query_history")
+            .unwrap();
+        assert_eq!(query.retention, Some(12));
+        assert_eq!(
+            inner
+                .log
+                .history
+                .enabled_tables()
+                .map(|table| table.table_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lineage_history"]
+        );
+        assert!(inner.log.history.transforms_enabled());
+        assert_eq!(
+            inner
+                .log
+                .history
+                .transform_tables()
+                .map(|table| table.table_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lineage_history"]
+        );
+
+        let outer = inner.into_config();
+        assert!(!outer.log.history.log_history_on);
+        assert!(outer.log.history.log_history_log_only);
+        assert_eq!(outer.log.history.log_history_tables.len(), 1);
+        assert_eq!(
+            outer.log.history.log_history_tables[0].table_name,
+            "query_history"
+        );
+    }
+
+    #[test]
     fn test_env() {
         with_vars(
             vec![
@@ -3781,6 +4330,171 @@ mod test {
                     "http://127.0.2.1:1111"
                 );
                 assert_eq!(cfg.log.tracing.tracing_capture_log_level, "DebuG");
+            },
+        );
+    }
+
+    // Synthetic fixtures: every value names only the layer it comes from.
+    const ALIAS_ROLE_ARN: &str = "acs:ram::0:role/from-alias-env";
+    const DATABEND_ROLE_ARN: &str = "acs:ram::0:role/from-databend-env";
+    const FILE_ROLE_ARN: &str = "acs:ram::0:role/from-file";
+
+    /// Identity comes only from the alias env; neither the config file nor
+    /// Databend's own env set it.
+    #[test]
+    fn test_env_aliases_fills_empty_oss_items() {
+        with_vars(
+            vec![
+                ("ALIBABA_CLOUD_ROLE_ARN", Some(ALIAS_ROLE_ARN)),
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", Some("ak-from-alias-env")),
+                ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", Some("sk-from-alias-env")),
+                ("STORAGE_OSS_ROLE_ARN", None),
+                ("STORAGE_OSS_ACCESS_KEY_ID", None),
+                ("STORAGE_OSS_ACCESS_KEY_SECRET", None),
+                ("CONFIG_FILE", None),
+            ],
+            || {
+                let cfg = Config::load_with_config_file("").unwrap();
+                assert_eq!(cfg.storage.oss.oss_role_arn, ALIAS_ROLE_ARN);
+                assert_eq!(cfg.storage.oss.oss_access_key_id, "ak-from-alias-env");
+                assert_eq!(cfg.storage.oss.oss_access_key_secret, "sk-from-alias-env");
+            },
+        );
+    }
+
+    #[test]
+    fn test_env_aliases_databend_env_wins() {
+        with_vars(
+            vec![
+                ("ALIBABA_CLOUD_ROLE_ARN", Some(ALIAS_ROLE_ARN)),
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", Some("ak-from-alias-env")),
+                ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", Some("sk-from-alias-env")),
+                ("STORAGE_OSS_ROLE_ARN", Some(DATABEND_ROLE_ARN)),
+                ("STORAGE_OSS_ACCESS_KEY_ID", Some("ak-from-databend-env")),
+                (
+                    "STORAGE_OSS_ACCESS_KEY_SECRET",
+                    Some("sk-from-databend-env"),
+                ),
+                ("CONFIG_FILE", None),
+            ],
+            || {
+                let cfg = Config::load_with_config_file("").unwrap();
+                assert_eq!(cfg.storage.oss.oss_role_arn, DATABEND_ROLE_ARN);
+                assert_eq!(cfg.storage.oss.oss_access_key_id, "ak-from-databend-env");
+                assert_eq!(
+                    cfg.storage.oss.oss_access_key_secret,
+                    "sk-from-databend-env"
+                );
+            },
+        );
+    }
+
+    /// The config file selects OSS and names the bucket but carries no
+    /// credential items at all; the identity comes only from the alias env.
+    /// The alias must land on top of the file layer without disturbing it.
+    #[test]
+    fn test_env_aliases_fills_role_arn_over_file_without_oss_credentials() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+[query]
+tenant_id = "tenant-from-file"
+cluster_id = "cluster-from-file"
+
+[storage]
+type = "oss"
+
+[storage.oss]
+bucket = "bucket-from-file"
+endpoint_url = "https://oss.example.com"
+"#,
+        )
+        .unwrap();
+
+        with_vars(
+            vec![
+                ("ALIBABA_CLOUD_ROLE_ARN", Some(ALIAS_ROLE_ARN)),
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", None),
+                ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", None),
+                ("STORAGE_OSS_ROLE_ARN", None),
+                ("STORAGE_OSS_ACCESS_KEY_ID", None),
+                ("STORAGE_OSS_ACCESS_KEY_SECRET", None),
+                ("QUERY_TENANT_ID", None),
+                ("QUERY_CLUSTER_ID", None),
+                ("CONFIG_FILE", None),
+            ],
+            || {
+                let cfg = Config::load_with_config_file(file.path().to_str().unwrap()).unwrap();
+                // From file, untouched — including a subtree the alias
+                // collector never touches, proving its `Config::default()`
+                // payload does not reset earlier layers.
+                assert_eq!(cfg.query.tenant_id, "tenant-from-file");
+                assert_eq!(cfg.query.cluster_id, "cluster-from-file");
+                assert_eq!(cfg.storage.typ, "oss");
+                assert_eq!(cfg.storage.oss.oss_bucket, "bucket-from-file");
+                assert_eq!(cfg.storage.oss.oss_endpoint_url, "https://oss.example.com");
+                // From alias env.
+                assert_eq!(cfg.storage.oss.oss_role_arn, ALIAS_ROLE_ARN);
+                assert_eq!(cfg.storage.oss.oss_access_key_id, "");
+                assert_eq!(cfg.storage.oss.oss_access_key_secret, "");
+            },
+        );
+    }
+
+    /// The alias sits in the env layer, so like `STORAGE_OSS_ROLE_ARN` it
+    /// overrides the config file (`file < env < args`).
+    #[test]
+    fn test_env_aliases_alias_overrides_file_like_any_env() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!(
+                r#"
+[storage]
+type = "oss"
+
+[storage.oss]
+bucket = "bucket-from-file"
+role_arn = "{FILE_ROLE_ARN}"
+"#
+            ),
+        )
+        .unwrap();
+
+        with_vars(
+            vec![
+                ("ALIBABA_CLOUD_ROLE_ARN", Some(ALIAS_ROLE_ARN)),
+                ("STORAGE_OSS_ROLE_ARN", None),
+                ("CONFIG_FILE", None),
+            ],
+            || {
+                let cfg = Config::load_with_config_file(file.path().to_str().unwrap()).unwrap();
+                assert_eq!(cfg.storage.oss.oss_role_arn, ALIAS_ROLE_ARN);
+            },
+        );
+    }
+
+    /// reqsign requires both halves of the static pair; a half pair yields no
+    /// static credential, so the config must stay empty too. Empty values are
+    /// treated as unset.
+    #[test]
+    fn test_env_aliases_ignores_half_pair_and_empty_values() {
+        with_vars(
+            vec![
+                ("ALIBABA_CLOUD_ROLE_ARN", Some("")),
+                ("ALIBABA_CLOUD_ACCESS_KEY_ID", Some("ak-from-alias-env")),
+                ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", None),
+                ("STORAGE_OSS_ROLE_ARN", None),
+                ("STORAGE_OSS_ACCESS_KEY_ID", None),
+                ("STORAGE_OSS_ACCESS_KEY_SECRET", None),
+                ("CONFIG_FILE", None),
+            ],
+            || {
+                let cfg = Config::load_with_config_file("").unwrap();
+                assert_eq!(cfg.storage.oss.oss_role_arn, "");
+                assert_eq!(cfg.storage.oss.oss_access_key_id, "");
+                assert_eq!(cfg.storage.oss.oss_access_key_secret, "");
             },
         );
     }

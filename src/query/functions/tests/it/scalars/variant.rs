@@ -44,6 +44,7 @@ fn test_variant() {
     test_json_path_query_first(file);
     test_json_to_string(file);
     test_json_pretty(file);
+    test_to_json(file);
     test_json_strip_nulls(file);
     test_json_typeof(file);
     test_array_construct(file);
@@ -145,6 +146,26 @@ fn test_parse_json(file: &mut impl Write) {
         &[],
     );
     run_ast(file, "parse_json('{ 123 :\"val\" }')", &[]);
+
+    // the duplicate key parameter
+    run_ast(file, "parse_json(NULL, 'd')", &[]);
+    run_ast(file, "parse_json('{\"a\":1}', NULL)", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')", &[]);
+    run_ast(file, "parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'D')", &[]);
+    run_ast(file, "parse_json(s, 'd')", &[(
+        "s",
+        StringType::from_data(vec![
+            r#"{"a":1,"b":2,"a":3}"#,
+            r#"{"a":{"x":1,"x":2}}"#,
+            r#"[{"k":1,"k":2},{"k":3}]"#,
+            r#"true"#,
+        ]),
+    )]);
+    run_ast(file, "parse_json(s, p)", &[
+        ("s", StringType::from_data(vec![r#"{"a":1}"#])),
+        ("p", StringType::from_data(vec!["d"])),
+    ]);
 }
 
 fn test_try_parse_json(file: &mut impl Write) {
@@ -178,6 +199,30 @@ fn test_try_parse_json(file: &mut impl Write) {
     run_ast(file, "try_parse_json(s)", &[(
         "s",
         StringType::from_data_with_validity(vec!["true", "ttt", "", "1234"], vec![
+            true, true, false, true,
+        ]),
+    )]);
+
+    // the duplicate key parameter
+    run_ast(file, "try_parse_json(NULL, 'x')", &[]);
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'd')",
+        &[],
+    );
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 's')",
+        &[],
+    );
+    run_ast(
+        file,
+        "try_parse_json('{\"k\":\"v\",\"k\":\"v2\"}', 'x')",
+        &[],
+    );
+    run_ast(file, "try_parse_json(s, 'd')", &[(
+        "s",
+        StringType::from_data_with_validity(vec![r#"{"a":1,"a":2}"#, "ttt", "", r#"[1,2]"#], vec![
             true, true, false, true,
         ]),
     )]);
@@ -1151,6 +1196,27 @@ fn test_json_pretty(file: &mut impl Write) {
         r#"json_pretty(parse_json('{"a":1,"b":true,"c":["1","2","3"],"d":{"a":1,"b":[1,2,3],"c":{"a":1,"b":2}}}'))"#,
         &[],
     );
+}
+
+fn test_to_json(file: &mut impl Write) {
+    run_ast(file, "to_json(NULL)", &[]);
+    // A date, timestamp or binary value is written as a JSON string.
+    run_ast(file, "to_json(to_variant(to_date('2024-01-02')))", &[]);
+    run_ast(file, "to_json(to_variant(from_hex('616263')))", &[]);
+    run_ast(file, "to_json(parse_json('-1.25'))", &[]);
+    run_ast(file, "to_json(parse_json('\"a\\\\nb测试\"'))", &[]);
+    run_ast(file, "to_json(parse_json('[1, \"a\", null]'))", &[]);
+    run_ast(
+        file,
+        "to_json(parse_json('{\"b\": 1, \"a\": {\"c\": null}}'))",
+        &[],
+    );
+    run_ast(file, "to_json(parse_json(s))", &[(
+        "s",
+        StringType::from_data_with_validity(vec![r#""x""#, r#"null"#, "", r#"{"k":[1,2]}"#], vec![
+            true, true, false, true,
+        ]),
+    )]);
 }
 
 fn test_json_strip_nulls(file: &mut impl Write) {
@@ -2661,5 +2727,127 @@ fn test_array_slice(file: &mut impl Write) {
         ),
         ("c2", Int64Type::from_data(vec![1, -3, 3])),
         ("c3", Int64Type::from_data(vec![4, -1, 3])),
+    ]);
+}
+
+#[test]
+fn test_nested_to_variant() {
+    use databend_common_expression::Column;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::Evaluator;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::Value;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_expression::types::variant::JSONB_NULL;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
+    use databend_common_functions::scalars::nested_to_variant_function;
+
+    let tuple = |names: &[&str], types: Vec<TableDataType>| TableDataType::Tuple {
+        fields_name: names.iter().map(|name| name.to_string()).collect(),
+        fields_type: types,
+    };
+    let func_ctx = FunctionContext::default();
+    let call = |is_try: bool, table_type: &TableDataType, arg: Expr| {
+        let (name, names) = nested_to_variant_function(table_type, is_try).unwrap();
+        check_function(None, name, &names, vec![arg], &BUILTIN_FUNCTIONS)
+    };
+
+    // A constant argument, with the names of the type.
+    let table_type = tuple(&["B", "a"], vec![
+        TableDataType::String,
+        TableDataType::Number(NumberDataType::Int32),
+    ]);
+    let constant = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Tuple(vec![
+            Scalar::String("x".to_string()),
+            Scalar::Number(NumberScalar::Int32(1)),
+        ]),
+        data_type: DataType::from(&table_type),
+    });
+    let expr = call(false, &table_type, constant.clone()).unwrap();
+    let block = DataBlock::empty_with_rows(1);
+    let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+    let Value::Scalar(Scalar::Variant(value)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a VARIANT scalar");
+    };
+    assert_eq!(
+        jsonb::RawJsonb::new(&value).to_string(),
+        r#"{"B":"x","a":1}"#
+    );
+
+    // A type that is not the type of the argument, or has no name for a member, is no function.
+    let other = tuple(&["B"], vec![TableDataType::String]);
+    assert!(call(false, &other, constant.clone()).is_err());
+    let unnamed = TableDataType::Tuple {
+        fields_name: vec!["B".to_string()],
+        fields_type: vec![
+            TableDataType::String,
+            TableDataType::Number(NumberDataType::Int32),
+        ],
+    };
+    assert!(call(false, &unnamed, constant).is_err());
+
+    // Without a STRUCT there are no names to keep, and no function.
+    assert!(nested_to_variant_function(&TableDataType::Null, false).is_none());
+    for name in ["nested_to_variant", "try_nested_to_variant"] {
+        let null: Expr = Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Null,
+            data_type: DataType::Null,
+        });
+        assert!(check_function(None, name, &[], vec![null], &BUILTIN_FUNCTIONS).is_err());
+    }
+
+    // A STRUCT nested 64 levels deep keeps the name of its innermost member.
+    let mut table_type = tuple(&["leaf"], vec![TableDataType::Number(
+        NumberDataType::Int32,
+    )]);
+    let mut scalar = Scalar::Tuple(vec![Scalar::Number(NumberScalar::Int32(7))]);
+    for level in 1..64 {
+        table_type = tuple(&[format!("l{level}").as_str()], vec![table_type]);
+        scalar = Scalar::Tuple(vec![scalar]);
+    }
+    let deep = Expr::Constant(Constant {
+        span: None,
+        scalar,
+        data_type: DataType::from(&table_type),
+    });
+    let expr = call(false, &table_type, deep).unwrap();
+    let Value::Scalar(Scalar::Variant(value)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a VARIANT scalar");
+    };
+    let json = jsonb::RawJsonb::new(&value).to_string();
+    assert!(json.starts_with(r#"{"l63":{"l62":"#), "{json}");
+    assert!(json.contains(r#"{"leaf":7}"#), "{json}");
+
+    // A row that cannot be encoded fails the cast, and is NULL for the TRY one.
+    let table_type = tuple(&["v"], vec![TableDataType::Variant]);
+    let column = Column::Tuple(vec![VariantType::from_data(vec![
+        vec![],
+        vec![0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xAA],
+        JSONB_NULL.to_vec(),
+    ])]);
+    let block = DataBlock::new_from_columns(vec![column]);
+    let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+    let column_ref = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: 0,
+        data_type: DataType::from(&table_type),
+        display_name: "t".to_string(),
+    });
+    let expr = call(false, &table_type, column_ref.clone()).unwrap();
+    assert!(evaluator.run(&expr).is_err());
+    let expr = call(true, &table_type, column_ref).unwrap();
+    let Value::Column(Column::Nullable(result)) = evaluator.run(&expr).unwrap() else {
+        panic!("expected a nullable column");
+    };
+    assert_eq!(result.validity().iter().collect::<Vec<_>>(), vec![
+        false, false, true
     ]);
 }

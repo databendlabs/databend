@@ -123,20 +123,21 @@ pub async fn validate_grant_object_exists(
                 ))
             };
         }
+        GrantObject::Integration(name) => {
+            UserApiProvider::instance()
+                .get_external_access_integration(&tenant, name)
+                .await?;
+        }
         GrantObject::Connection(c) => {
-            return match StageResolver::from_table_context(
+            StageResolver::from_table_context(
                 ctx.clone(),
                 databend_common_users::UserApiProvider::instance(),
                 databend_common_config::GlobalConfig::instance()
                     .storage
                     .allow_insecure,
             )?
-            .resolve_connection(c)
-            .await
-            {
-                Ok(_c) => Ok(()),
-                Err(e) => Err(e),
-            };
+            .check_connection_exists(c)
+            .await?;
         }
         GrantObject::Sequence(c) => {
             let catalog = ctx.get_default_catalog()?;

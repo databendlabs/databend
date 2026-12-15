@@ -22,6 +22,7 @@ use std::str::FromStr;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::serialize::read_decimal_with_size;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::ALL_NUMBER_CLASSES;
 use databend_common_expression::types::ALL_NUMERICS_TYPES;
@@ -61,7 +62,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("pow", &["power"]);
 
     register_unary_minus(registry);
-    register_string_to_number(registry);
+    registry.register_context_dependent(register_string_to_number);
     register_number_to_string(registry);
     register_number_to_number(registry);
 }
@@ -215,10 +216,15 @@ fn register_unary_minus(registry: &mut FunctionRegistry) {
                 registry.register_1_arg::<NumberType<NUM_TYPE>, NumberType<T>, _>(
                     "minus",
                     |_, val| {
-                        FunctionDomain::Domain(SimpleDomain::<T> {
-                            min: -(AsPrimitive::<T>::as_(val.max)),
-                            max: -(AsPrimitive::<T>::as_(val.min)),
-                        })
+                        let min = -(AsPrimitive::<T>::as_(val.max));
+                        let max = -(AsPrimitive::<T>::as_(val.min));
+                        // NaN is the greatest float and its own negation: the negation of a
+                        // domain with a NaN, such as the full domain, is not between the
+                        // negations of its bounds.
+                        if min > max {
+                            return FunctionDomain::Full;
+                        }
+                        FunctionDomain::Domain(SimpleDomain::<T> { min, max })
                     },
                     |a, _| -(AsPrimitive::<T>::as_(a)),
                 );
@@ -318,19 +324,28 @@ fn register_string_to_number(registry: &mut FunctionRegistry) {
                     .typed_1_arg::<StringType, NumberType<DEST_TYPE>>()
                     .passthrough_nullable()
                     .calc_domain(|_, _| FunctionDomain::MayThrow)
-                    .vectorized(vectorize_with_builder_1_arg::<
+                    .vectorized(try_vectorize_with_builder_1_arg::<
                         StringType,
                         NumberType<DEST_TYPE>,
-                    >(move |val, output, ctx| {
-                        match parse_number::<DEST_TYPE>(val, &data_type, ctx.func_ctx.rounding_mode)
-                        {
-                            Ok(new_val) => output.push(new_val),
-                            Err(e) => {
-                                ctx.set_error(output.len(), e);
-                                output.push(DEST_TYPE::default());
-                            }
-                        };
-                    }))
+                        _,
+                    >(
+                        move |val, output, ctx| match parse_number::<
+                        DEST_TYPE,
+                    >(
+                        val,
+                        &data_type,
+                        ctx.func_ctx.rounding_mode,
+                    ) {
+                        Ok(new_val) => {
+                            output.push(new_val);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            output.push(DEST_TYPE::default());
+                            Err(e)
+                        }
+                    }
+                    ))
                     .register();
 
                 let name = format!("try_to_{dest_type}").to_lowercase();
@@ -359,6 +374,24 @@ fn register_string_to_number(registry: &mut FunctionRegistry) {
     }
 }
 
+fn format_number<T>(value: T) -> String
+where
+    T: Number,
+    T::Native: From<T>,
+{
+    let options = T::lexical_options();
+    const FORMAT: u128 = lexical_core::format::STANDARD;
+    let mut buffer = vec![0; T::Native::FORMATTED_SIZE_DECIMAL];
+    let len = lexical_core::write_with_options::<_, FORMAT>(
+        T::Native::from(value),
+        &mut buffer,
+        &options,
+    )
+    .len();
+    buffer.truncate(len);
+    unsafe { String::from_utf8_unchecked(buffer) }
+}
+
 pub fn register_number_to_string(registry: &mut FunctionRegistry) {
     for src_type in ALL_NUMBER_CLASSES {
         with_number_mapped_type!(|NUM_TYPE| match src_type {
@@ -370,7 +403,7 @@ pub fn register_number_to_string(registry: &mut FunctionRegistry) {
                     .passthrough_nullable()
                     .calc_domain(|_, _| FunctionDomain::Full)
                     .vectorized(|from, _| match from {
-                        Value::Scalar(s) => Value::Scalar(s.to_string()),
+                        Value::Scalar(s) => Value::Scalar(format_number(s)),
                         Value::Column(from) => {
                             let options = NUM_TYPE::lexical_options();
                             const FORMAT: u128 = lexical_core::format::STANDARD;
@@ -402,7 +435,7 @@ pub fn register_number_to_string(registry: &mut FunctionRegistry) {
                     "try_to_string",
                     |_, _| FunctionDomain::Full,
                     |from, _| match from {
-                        Value::Scalar(s) => Value::Scalar(Some(s.to_string())),
+                        Value::Scalar(s) => Value::Scalar(Some(format_number(s))),
                         Value::Column(from) => {
                             let options = NUM_TYPE::lexical_options();
                             const FORMAT: u128 = lexical_core::format::STANDARD;
@@ -427,7 +460,7 @@ pub fn register_number_to_string(registry: &mut FunctionRegistry) {
                                 }
                             }
                             let result = builder.build();
-                            Value::Column(NullableColumn::new_unchecked(
+                            Value::Column(NullableColumn::new(
                                 result,
                                 Bitmap::new_constant(true, from.len()),
                             ))
@@ -461,7 +494,9 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
                         if src_type.can_lossless_cast_to(*dest_type) {
                             register_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         } else if src_type.need_round_cast_to(*dest_type) {
-                            register_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
+                            registry.register_context_dependent(|registry| {
+                                register_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
+                            });
                         } else {
                             register_lossy_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         }
@@ -470,7 +505,9 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
                         if src_type.can_lossless_cast_to(*dest_type) {
                             register_try_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         } else if src_type.need_round_cast_to(*dest_type) {
-                            register_try_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
+                            registry.register_context_dependent(|registry| {
+                                register_try_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
+                            });
                         } else {
                             register_try_lossy_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         }
@@ -486,7 +523,8 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
                     }
 
                     with_number_mapped_type!(|DEST_TYPE| match dest_type {
-                        NumberDataType::DEST_TYPE => register_decimal_to_int::<DEST_TYPE>(registry),
+                        NumberDataType::DEST_TYPE => registry
+                            .register_context_dependent(register_decimal_to_int::<DEST_TYPE>,),
                     })
                 }
                 NumberClass::Decimal256 => {
@@ -540,7 +578,7 @@ fn register_round_cast<
                 domain.overflow_cast()
             };
             if overflowing {
-                FunctionDomain::MayThrow
+                FunctionDomain::MayThrowDomain(domain)
             } else {
                 FunctionDomain::Domain(domain)
             }
@@ -575,21 +613,22 @@ fn register_lossy_cast<
         .calc_domain(|_, domain| {
             let (domain, overflowing) = domain.overflow_cast();
             if overflowing {
-                FunctionDomain::MayThrow
+                FunctionDomain::MayThrowDomain(domain)
             } else {
                 FunctionDomain::Domain(domain)
             }
         })
-        .vectorized(vectorize_with_builder_1_arg::<
+        .vectorized(try_vectorize_with_builder_1_arg::<
             NumberType<SrcType>,
             NumberType<DestType>,
-        >(move |val, output, ctx| {
-            if let Some(new_val) = num_traits::cast::cast(val) {
-                output.push(new_val);
-            } else {
-                ctx.set_error(output.len(), "number overflowed");
+            _,
+        >(move |val, output, _| {
+            let Some(new_val) = num_traits::cast::cast(val) else {
                 output.push(DestType::default());
-            }
+                return Err("number overflowed");
+            };
+            output.push(new_val);
+            Ok(())
         }))
         .register();
 }

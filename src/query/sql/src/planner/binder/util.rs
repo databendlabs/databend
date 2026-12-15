@@ -39,12 +39,44 @@ pub fn illegal_ident_name(ident_name: &str) -> bool {
         .any(|c| c == '\'' || c == '\"' || c == '\u{000C}' || c == '\u{0008}')
 }
 
-pub(crate) fn legacy_table_ref_removed_error(context: impl Into<String>) -> ErrorCode {
-    ErrorCode::Unimplemented(format!(
-        "Legacy experimental table refs were removed: {}. The remaining syntax is reserved for \
-         a future redesign and is intentionally rejected during binding.",
-        context.into()
-    ))
+/// Hint for a query denied because a column is bound to a masking policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_masking_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    column: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    let column = QuotedIdent(column, quote);
+    format!(
+        "Column {column} of table {table} is bound to masking policy {policy_id}, which no longer exists. To remove the binding, run: ALTER TABLE {table} MODIFY COLUMN {column} UNSET MASKING POLICY"
+    )
+}
+
+/// Hint for a query denied because the table is bound to a row access policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_row_access_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    format!(
+        "Table {table} is bound to row access policy {policy_id}, which no longer exists. Query denied to prevent potential data leakage. To remove the binding, run: ALTER TABLE {table} DROP ALL ROW ACCESS POLICIES"
+    )
 }
 
 impl Binder {
@@ -95,7 +127,6 @@ pub struct TableIdentifier {
     catalog: Identifier,
     database: Identifier,
     table: Identifier,
-    branch: Option<Identifier>,
     table_alias: Option<TableAlias>,
     dialect: Dialect,
     name_resolution_ctx: NameResolutionContext,
@@ -112,7 +143,6 @@ impl TableIdentifier {
             &table_ref.catalog,
             &table_ref.database,
             &table_ref.table,
-            &table_ref.branch,
             table_alias,
         )
     }
@@ -122,7 +152,6 @@ impl TableIdentifier {
         catalog: &Option<Identifier>,
         database: &Option<Identifier>,
         table: &Identifier,
-        branch: &Option<Identifier>,
         table_alias: &Option<TableAlias>,
     ) -> TableIdentifier {
         // Use the common normalization logic to handle MySQL-style identifiers.
@@ -147,7 +176,11 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: ctx.get_current_catalog(),
+                name: binder
+                    .definition_scope
+                    .namespace()
+                    .map(|(catalog, _)| catalog.clone())
+                    .unwrap_or_else(|| ctx.get_current_catalog()),
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -161,7 +194,11 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: ctx.get_current_database(),
+                name: binder
+                    .definition_scope
+                    .namespace()
+                    .map(|(_, database)| database.clone())
+                    .unwrap_or_else(|| ctx.get_current_database()),
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -179,7 +216,6 @@ impl TableIdentifier {
             catalog,
             database,
             table,
-            branch: branch.clone(),
             table_alias: table_alias.clone(),
             dialect: *dialect,
             name_resolution_ctx: name_resolution_ctx.clone(),
@@ -196,12 +232,6 @@ impl TableIdentifier {
 
     pub fn table_name(&self) -> String {
         normalize_identifier(&self.table, &self.name_resolution_ctx).name
-    }
-
-    pub fn branch_name(&self) -> Option<String> {
-        self.branch
-            .as_ref()
-            .map(|v| normalize_identifier(v, &self.name_resolution_ctx).name)
     }
 
     pub fn table_name_alias(&self) -> Option<String> {
@@ -229,7 +259,7 @@ impl TableIdentifier {
                     Some(NameResolutionSuggest::Unquoted) => {
                         format!(
                             "Unknown database {catalog}.{database} (quoted). Did you mean {} (unquoted)?",
-                            &database.name
+                            database.name
                         )
                     }
                     None => format!("Unknown database {catalog}.{database} ."),
@@ -247,7 +277,7 @@ impl TableIdentifier {
                     Some(NameResolutionSuggest::Unquoted) => {
                         format!(
                             "Unknown table {catalog}.{database}.{table} (quoted). Did you mean {} (unquoted)?",
-                            &table.name
+                            table.name
                         )
                     }
                     None => format!("Unknown table {catalog}.{database}.{table} ."),
@@ -256,5 +286,31 @@ impl TableIdentifier {
             }
             _ => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+
+    use super::missing_masking_policy_hint;
+    use super::missing_row_access_policy_hint;
+
+    #[test]
+    fn dangling_policy_hints_quote_names() {
+        let hint =
+            missing_masking_policy_hint(Dialect::PostgreSQL, "Db", "My-\"T\"", "Secret Col", 7);
+        assert!(
+            hint.ends_with(
+                r#"run: ALTER TABLE "Db"."My-""T""" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY"#
+            ),
+            "{hint}"
+        );
+
+        let hint = missing_row_access_policy_hint(Dialect::MySQL, "db", "select", 8);
+        assert!(
+            hint.ends_with("run: ALTER TABLE `db`.`select` DROP ALL ROW ACCESS POLICIES"),
+            "{hint}"
+        );
     }
 }

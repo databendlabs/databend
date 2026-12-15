@@ -28,6 +28,7 @@ use crate::with_mapped_cmp_method;
 mod select_column;
 mod select_column_scalar;
 mod select_scalar;
+mod select_string;
 
 impl Selector<'_> {
     pub(super) fn select_type_values_cmp<T: AccessType>(
@@ -171,30 +172,18 @@ impl Selector<'_> {
         has_false: bool,
     ) -> Result<usize> {
         match (has_false, not) {
-            (true, true) => self.select_column_like::<true, true>(
-                column,
-                like_pattern,
-                validity.clone(),
-                buffers,
-            ),
-            (true, false) => self.select_column_like::<true, false>(
-                column,
-                like_pattern,
-                validity.clone(),
-                buffers,
-            ),
-            (false, true) => self.select_column_like::<false, true>(
-                column,
-                like_pattern,
-                validity.clone(),
-                buffers,
-            ),
-            (false, false) => self.select_column_like::<false, false>(
-                column,
-                like_pattern,
-                validity.clone(),
-                buffers,
-            ),
+            (true, true) => {
+                self.select_column_like::<true, true>(column, like_pattern, validity, buffers)
+            }
+            (true, false) => {
+                self.select_column_like::<true, false>(column, like_pattern, validity, buffers)
+            }
+            (false, true) => {
+                self.select_column_like::<false, true>(column, like_pattern, validity, buffers)
+            }
+            (false, false) => {
+                self.select_column_like::<false, false>(column, like_pattern, validity, buffers)
+            }
         }
     }
 }

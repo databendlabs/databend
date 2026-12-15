@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod index_predicates;
 mod rule_eliminate_filter;
 mod rule_filter_nulls;
 mod rule_merge_filter;
 mod rule_merge_filter_into_mutation;
+mod rule_push_down_filter_async_function;
 mod rule_push_down_filter_eval_scalar;
 mod rule_push_down_filter_join;
 mod rule_push_down_filter_project_set;
@@ -34,6 +36,7 @@ pub use rule_eliminate_filter::RuleEliminateFilter;
 pub use rule_filter_nulls::RuleFilterNulls;
 pub use rule_merge_filter::RuleMergeFilter;
 pub use rule_merge_filter_into_mutation::RuleMergeFilterIntoMutation;
+pub use rule_push_down_filter_async_function::RulePushDownFilterAsyncFunction;
 pub use rule_push_down_filter_eval_scalar::RulePushDownFilterEvalScalar;
 pub use rule_push_down_filter_join::RulePushDownFilterJoin;
 pub use rule_push_down_filter_project_set::RulePushDownFilterProjectSet;

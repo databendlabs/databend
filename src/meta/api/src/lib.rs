@@ -17,7 +17,6 @@
 #![allow(clippy::type_complexity)]
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::unnecessary_unwrap)]
-#![feature(try_blocks)]
 
 /// The value type associated with a `kvapi::Key`.
 pub type ValueOf<K> = <K as databend_meta_client::kvapi::Key>::ValueType;
@@ -47,6 +46,7 @@ pub use api_impl::ref_api;
 pub(crate) use api_impl::row_access_policy_api;
 pub(crate) use api_impl::schema_api;
 pub use api_impl::security_api;
+pub use api_impl::segment_claim_api;
 pub(crate) use api_impl::sequence_api;
 pub use api_impl::table_api;
 pub use api_impl::tag_api;
@@ -89,6 +89,7 @@ pub use ref_api::RefApi;
 pub use row_access_policy_api::RowAccessPolicyApi;
 pub use schema_api::SchemaApi;
 pub use security_api::SecurityApi;
+pub use segment_claim_api::SegmentClaimApi;
 pub use sequence_api::SequenceApi;
 pub use serialization_util::deserialize_struct;
 pub use serialization_util::serialize_struct;

@@ -15,10 +15,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Domain;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::StatEvaluator;
+use databend_common_expression::function_stat::DomainStatBounds;
+use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::OwnedDistribution;
 use databend_common_expression::stat_distribution::ReturnStat;
 use databend_common_expression::stat_distribution::StatCardinality;
@@ -32,10 +34,12 @@ use crate::Visibility;
 use crate::optimizer::ir::ColumnStat;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics;
 use crate::plans::BoundColumnRef;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 
@@ -57,7 +61,7 @@ impl ScalarItem {
         Ok(ColumnBindingBuilder::new(
             name,
             self.index,
-            Box::new(self.scalar.data_type()?),
+            Box::new(self.scalar.data_type().into_owned()),
             Visibility::Visible,
         )
         .build())
@@ -78,28 +82,37 @@ impl ScalarItem {
 }
 
 impl EvalScalar {
+    /// Whether an item may depend on other input rows. Removing input rows before this
+    /// operator can then change the values it computes for the remaining rows.
+    pub fn depends_on_other_rows(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.scalar.depends_on_other_rows())
+    }
+
     pub fn used_columns(&self) -> Result<ColumnSet> {
         let mut used_columns = ColumnSet::new();
-        for item in self.items.iter() {
+        for item in &self.items {
             used_columns.insert(item.index);
-            used_columns.extend(item.scalar.used_columns());
+            item.scalar.collect_used_columns(&mut used_columns);
         }
         Ok(used_columns)
     }
 
-    fn derive_item_stat(
+    pub(crate) fn derive_item_stat(
         scalar: &ScalarExpr,
         input_statistics: &Statistics,
+        func_ctx: &FunctionContext,
         cardinality: StatCardinality,
     ) -> Result<Option<ColumnStat>> {
-        let expr = scalar.as_symbol_expr()?;
+        let expr = scalar.as_expr_with(&|col| col.index)?;
         let column_refs = expr.column_refs();
         let mut input_stats = HashMap::with_capacity(column_refs.len());
         for (index, data_type) in column_refs {
             let Some(column_stat) = input_statistics.column_stats.get(&index) else {
                 return Ok(None);
             };
-            let Ok(arg_stat) = column_stat.to_arg_stat(&data_type) else {
+            let Ok(arg_stat) = ArgStat::from_column_stat(column_stat, &data_type) else {
                 return Ok(None);
             };
             input_stats.insert(index, arg_stat);
@@ -107,7 +120,7 @@ impl EvalScalar {
 
         let Some(stat) = StatEvaluator::run(
             &expr,
-            &FunctionContext::default(),
+            func_ctx,
             &BUILTIN_FUNCTIONS,
             cardinality,
             &input_stats,
@@ -115,31 +128,29 @@ impl EvalScalar {
         else {
             return Ok(None);
         };
-        Ok(Self::column_stat_from_return_stat(stat.into_owned()))
+        Self::column_stat_from_return_stat(stat.into_owned())
     }
 
-    fn column_stat_from_return_stat(stat: ReturnStat) -> Option<ColumnStat> {
-        // `ColumnStat` has no representation for an all-NULL column because its
-        // min/max fields are non-optional. Do not retain the shadowed input stat
-        // in that case; unknown is safer than a stale non-NULL distribution.
-        let value_domain = match &stat.domain {
-            Domain::Nullable(domain) => domain.value.as_deref()?,
-            domain => domain,
+    fn column_stat_from_return_stat(stat: ReturnStat) -> Result<Option<ColumnStat>> {
+        let bounds = match stat.domain.stat_bounds() {
+            DomainStatBounds::Bounds(bounds) => bounds,
+            DomainStatBounds::AllNull => {
+                return Ok(Some(ColumnStat::AllNull {
+                    null_count: stat.null_count,
+                }));
+            }
+            DomainStatBounds::Unsupported => return Ok(None),
         };
-        let (min, max) = value_domain.to_minmax();
-        let min = min.to_datum()?;
-        let max = max.to_datum()?;
         let histogram = match stat.distribution {
             OwnedDistribution::Histogram(histogram) => Some(histogram),
             OwnedDistribution::Unknown | OwnedDistribution::Boolean(_) => None,
         };
-        Some(ColumnStat {
-            min,
-            max,
-            ndv: stat.ndv,
-            null_count: stat.null_count,
+        Ok(Some(ColumnStat::new(
+            bounds,
+            stat.ndv,
+            stat.null_count,
             histogram,
-        })
+        )?))
     }
 }
 
@@ -162,20 +173,12 @@ impl Operator for EvalScalar {
         }
 
         // Derive outer columns
-        let mut outer_columns = input_prop
-            .outer_columns
-            .difference(&input_prop.output_columns)
-            .cloned()
-            .collect::<ColumnSet>();
-        for item in self.items.iter() {
-            let used_columns = item.scalar.used_columns();
-            let outer = used_columns.difference(&input_prop.output_columns).cloned();
-            outer_columns.extend(outer);
-        }
+        let outer_columns =
+            self.derive_outer_columns(input_prop.outer_columns.clone(), &input_prop.output_columns);
 
         // Derive used columns
         let mut used_columns = self.used_columns()?;
-        used_columns.extend(input_prop.used_columns.clone());
+        used_columns.extend(input_prop.used_columns.iter().copied());
 
         // Derive orderings
         let orderings = input_prop.orderings.clone();
@@ -190,8 +193,17 @@ impl Operator for EvalScalar {
         }))
     }
 
-    fn derive_stats(&self, rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
-        let input = rel_expr.derive_cardinality_child(0)?;
+    fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
+        let mut defined_columns = ColumnSet::new();
+        for item in &self.items {
+            if !defined_columns.insert(item.index) {
+                return Err(ErrorCode::Internal(format!(
+                    "EvalScalar has duplicate output index {}",
+                    item.index
+                )));
+            }
+        }
+        let input = rel_expr.derive_cardinality_child(0, stat_ctx)?;
         if self.items.iter().all(|item| {
             matches!(
                 &item.scalar,
@@ -206,35 +218,30 @@ impl Operator for EvalScalar {
             .precise_cardinality
             .map(StatCardinality::exact)
             .unwrap_or_else(|| StatCardinality::estimate(input.cardinality));
-        let defined_columns = self
-            .items
-            .iter()
-            .map(|item| item.index)
-            .collect::<ColumnSet>();
-        debug_assert_eq!(
-            defined_columns.len(),
-            self.items.len(),
-            "EvalScalar output indexes must be unique"
-        );
         let Statistics {
             column_stats,
             top_n,
             count_min_sketch,
             ..
         } = &input.statistics;
-        let item_column_stats = self
+        let derived_items = self
             .items
             .iter()
             .map(|item| {
                 let stat = if let ScalarExpr::BoundColumnRef(column) = &item.scalar {
                     column_stats.get(&column.column.index).cloned()
                 } else {
-                    Self::derive_item_stat(&item.scalar, &input.statistics, cardinality)?
+                    Self::derive_item_stat(
+                        &item.scalar,
+                        &input.statistics,
+                        &stat_ctx.function_context,
+                        cardinality,
+                    )?
                 };
                 Ok(stat.map(|stat| (item.index, stat)))
             })
             .collect::<Result<Vec<_>>>()?;
-        let column_stats = item_column_stats
+        let column_stats = derived_items
             .into_iter()
             .flatten()
             .chain(column_stats.iter().filter_map(|(index, stat)| {
@@ -298,6 +305,8 @@ impl Operator for EvalScalar {
     }
 }
 
+impl PhysicalOperator for EvalScalar {}
+
 #[cfg(test)]
 mod tests {
     use databend_common_expression::Scalar;
@@ -306,7 +315,9 @@ mod tests {
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
-    use databend_common_statistics::Datum;
+    use databend_common_meta_app::tenant::Tenant;
+    use databend_common_settings::Settings;
+    use databend_common_statistics::StatBounds;
 
     use super::*;
     use crate::Visibility;
@@ -361,9 +372,9 @@ mod tests {
     }
 
     fn column_stat_with_nulls(min: i64, max: i64, ndv: f64, null_count: u64) -> ColumnStat {
-        ColumnStat {
-            min: Datum::Int(min),
-            max: Datum::Int(max),
+        ColumnStat::Int {
+            min,
+            max,
             ndv: NdvEstimate::exact(ndv),
             null_count: StatCount::exact(null_count),
             histogram: None,
@@ -387,7 +398,9 @@ mod tests {
             })),
         );
         let eval = SExpr::create_unary(EvalScalar { items }, input);
-        RelExpr::with_s_expr(&eval).derive_cardinality().unwrap()
+        RelExpr::with_s_expr(&eval)
+            .derive_cardinality(&StatContext::without_settings(Default::default()))
+            .unwrap()
     }
 
     #[test]
@@ -418,7 +431,9 @@ mod tests {
             input,
         );
 
-        let derived = RelExpr::with_s_expr(&eval).derive_cardinality().unwrap();
+        let derived = RelExpr::with_s_expr(&eval)
+            .derive_cardinality(&StatContext::without_settings(Default::default()))
+            .unwrap();
         assert!(Arc::ptr_eq(&derived, &input_stats));
     }
 
@@ -445,18 +460,12 @@ mod tests {
         assert_eq!(stats.cardinality, 10.0);
         assert_eq!(stats.statistics.precise_cardinality, Some(10));
         let alias = &stats.statistics.column_stats[&Symbol::new(1)];
-        assert_eq!(
-            (alias.min.clone(), alias.max.clone()),
-            (Datum::Int(1), Datum::Int(3))
-        );
-        assert_eq!(alias.ndv, NdvEstimate::exact(3.0));
+        assert_eq!(alias.bounds(), Some(StatBounds::Int { min: 1, max: 3 }));
+        assert_eq!(alias.ndv(), NdvEstimate::exact(3.0));
         let constant = &stats.statistics.column_stats[&Symbol::new(2)];
-        assert_eq!(
-            (constant.min.clone(), constant.max.clone()),
-            (Datum::Int(7), Datum::Int(7))
-        );
-        assert_eq!(constant.ndv, NdvEstimate::exact(1.0));
-        assert_eq!(constant.null_count, StatCount::exact(0));
+        assert_eq!(constant.bounds(), Some(StatBounds::Int { min: 7, max: 7 }));
+        assert_eq!(constant.ndv(), NdvEstimate::exact(1.0));
+        assert_eq!(constant.null_count(), StatCount::exact(0));
     }
 
     #[test]
@@ -464,15 +473,13 @@ mod tests {
         let nullable_int = DataType::Nullable(Box::new(int_type()));
         let stats = derive(
             vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "plus".to_string(),
-                    params: vec![],
-                    arguments: vec![
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "plus".to_string(), vec![], vec![
                         column_with_type(0, nullable_int.clone()),
-                        typed_int_constant(10, nullable_int),
-                    ],
-                }),
+                        typed_int_constant(10, nullable_int.clone()),
+                    ])
+                    .unwrap(),
+                ),
                 index: Symbol::new(1),
             }],
             HashMap::from([
@@ -482,12 +489,66 @@ mod tests {
         );
 
         let derived = &stats.statistics.column_stats[&Symbol::new(1)];
+        assert_eq!(derived.bounds(), Some(StatBounds::Int { min: 11, max: 13 }));
+        assert_eq!(derived.ndv(), NdvEstimate::exact(3.0));
+        assert_eq!(derived.null_count(), StatCount::exact(2));
+    }
+
+    #[test]
+    fn test_derive_item_stat_uses_function_context_timezone() {
+        let input_statistics = Statistics {
+            precise_cardinality: Some(10),
+            column_stats: HashMap::from([(Symbol::new(0), column_stat(1, 2, 2.0))]),
+            top_n: Default::default(),
+            count_min_sketch: Default::default(),
+        };
+        let cast = ScalarExpr::CastExpr(CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(column_with_type(0, DataType::Date)),
+            target_type: Box::new(DataType::Timestamp),
+        });
+        let cardinality = StatCardinality::exact(10);
+        let settings = Settings::create(Tenant::new_literal("default"));
+        settings
+            .set_setting("timezone".to_string(), "Asia/Shanghai".to_string())
+            .unwrap();
+        let shanghai_tz = settings.get_output_format_settings().unwrap().timezone;
+
+        let utc = EvalScalar::derive_item_stat(
+            &cast,
+            &input_statistics,
+            &FunctionContext::default(),
+            cardinality,
+        )
+        .unwrap()
+        .unwrap();
+        let shanghai = EvalScalar::derive_item_stat(
+            &cast,
+            &input_statistics,
+            &FunctionContext {
+                tz: shanghai_tz,
+                ..FunctionContext::default()
+            },
+            cardinality,
+        )
+        .unwrap()
+        .unwrap();
+
         assert_eq!(
-            (derived.min.clone(), derived.max.clone()),
-            (Datum::Int(11), Datum::Int(13))
+            utc.bounds(),
+            Some(StatBounds::Int {
+                min: 86_400_000_000,
+                max: 172_800_000_000,
+            })
         );
-        assert_eq!(derived.ndv, NdvEstimate::exact(3.0));
-        assert_eq!(derived.null_count, StatCount::exact(2));
+        assert_eq!(
+            shanghai.bounds(),
+            Some(StatBounds::Int {
+                min: 57_600_000_000,
+                max: 144_000_000_000,
+            })
+        );
     }
 
     #[test]
@@ -521,7 +582,10 @@ mod tests {
             ]),
         );
 
-        assert!(!stats.statistics.column_stats.contains_key(&Symbol::new(1)));
+        assert!(matches!(
+            stats.statistics.column_stats.get(&Symbol::new(1)),
+            Some(ColumnStat::AllNull { null_count }) if *null_count == StatCount::exact(10)
+        ));
         assert!(!stats.statistics.column_stats.contains_key(&Symbol::new(2)));
         assert!(stats.statistics.column_stats.contains_key(&Symbol::new(0)));
     }

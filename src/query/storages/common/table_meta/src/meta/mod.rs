@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod column_oriented_segment;
+mod column_sum;
 pub mod compression;
 mod current;
 pub mod format;
@@ -27,6 +28,7 @@ mod v2;
 mod v3;
 mod v4;
 mod versions;
+pub use column_sum::*;
 pub use compression::Compression;
 // table meta types of current version
 pub use current::*;
@@ -50,6 +52,7 @@ pub use utils::parse_storage_prefix;
 pub use utils::trim_object_prefix;
 pub(crate) use utils::trim_timestamp_to_milli_second;
 pub use utils::try_extract_uuid_str_from_path;
+pub use utils::try_extract_uuid_v7_timestamp_from_path;
 pub use utils::uuid_from_date_time;
 pub use v0::ColumnMeta as ColumnMetaV0;
 pub use versions::SegmentInfoVersion;

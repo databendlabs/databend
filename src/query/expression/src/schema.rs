@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -31,10 +32,13 @@ use crate::BlockMetaInfo;
 use crate::BlockMetaInfoDowncast;
 use crate::Scalar;
 use crate::display::display_tuple_field_name;
+use crate::types::AggregateFunctionParam;
+use crate::types::AggregateStateDataType;
 use crate::types::DataType;
 use crate::types::DecimalDataKind;
 use crate::types::NumberDataType;
 use crate::types::VectorDataType;
+use crate::types::collect_physical_types;
 use crate::types::decimal::DecimalDataType;
 
 // Column id of TableField
@@ -48,6 +52,7 @@ pub const BLOCK_NAME_COLUMN_ID: u32 = u32::MAX - 1;
 pub const SEGMENT_NAME_COLUMN_ID: u32 = u32::MAX - 2;
 pub const SNAPSHOT_NAME_COLUMN_ID: u32 = u32::MAX - 3;
 // internal stream column id.
+pub const CHANGE_ROW_ID_COLUMN_ID: u32 = u32::MAX - 4;
 pub const BASE_ROW_ID_COLUMN_ID: u32 = u32::MAX - 5;
 pub const BASE_BLOCK_IDS_COLUMN_ID: u32 = u32::MAX - 6;
 // internal search column id.
@@ -103,8 +108,7 @@ pub const ORIGIN_VERSION_COL_NAME: &str = "_origin_version";
 pub const ORIGIN_BLOCK_ID_COL_NAME: &str = "_origin_block_id";
 pub const ORIGIN_BLOCK_ROW_NUM_COL_NAME: &str = "_origin_block_row_num";
 
-// The change$row_id might be expended to the computation of
-// the ORIGIN_BLOCK_ROW_NUM_COL_NAME and BASE_ROW_ID_COL_NAME.
+// Column names reserved for engine-provided values and query pseudo columns.
 pub static INTERNAL_COLUMNS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         ROW_ID_COL_NAME,
@@ -355,8 +359,17 @@ pub enum TableDataType {
     Interval,
     Vector(VectorDataType),
     Opaque(usize),
+    AggregateState {
+        function_name: String,
+        params: Vec<AggregateFunctionParam>,
+        argument_types: Vec<TableDataType>,
+        state_type: Box<TableDataType>,
+        #[serde(default)]
+        state_version: u64,
+    },
     // Only used to persist DataType in meta
     StageLocation,
+    TimestampNtz,
 }
 
 impl DataSchema {
@@ -395,8 +408,8 @@ impl DataSchema {
 
     #[inline]
     pub fn has_field(&self, name: &str) -> bool {
-        for i in 0..self.fields.len() {
-            if self.fields[i].name() == name {
+        for field in &self.fields {
+            if field.name() == name {
                 return true;
             }
         }
@@ -766,6 +779,9 @@ impl TableSchema {
 
         let mut leaf_default_values = HashMap::with_capacity(self.num_fields());
         for (default_value, field) in default_values.iter().zip_eq(self.fields()) {
+            if is_internal_column_id(field.column_id) {
+                continue;
+            }
             let mut index = 0;
             let data_type = field.data_type();
             let column_ids = field.leaf_column_ids();
@@ -788,8 +804,8 @@ impl TableSchema {
 
     #[inline]
     pub fn has_field(&self, name: &str) -> bool {
-        for i in 0..self.fields.len() {
-            if self.fields[i].name == name {
+        for field in &self.fields {
+            if field.name == name {
                 return true;
             }
         }
@@ -819,8 +835,8 @@ impl TableSchema {
 
     /// Find the index of the column with the given name.
     pub fn index_of(&self, name: &str) -> Result<FieldIndex> {
-        for i in 0..self.fields.len() {
-            if self.fields[i].name == name {
+        for (i, field) in self.fields.iter().enumerate() {
+            if field.name == name {
                 return Ok(i);
             }
         }
@@ -1032,11 +1048,7 @@ impl TableSchema {
                         let inner_name =
                             format!("{}:{}", field.name(), display_tuple_field_name(name));
                         collect_in_field(
-                            &TableField::new_from_column_id(
-                                &inner_name,
-                                ty.clone(),
-                                *next_column_id,
-                            ),
+                            &TableField::new_from_column_id(&inner_name, ty, *next_column_id),
                             fields,
                             next_column_id,
                         );
@@ -1060,6 +1072,18 @@ impl TableSchema {
                             ty.as_ref().to_owned(),
                             *next_column_id,
                         ),
+                        fields,
+                        next_column_id,
+                    );
+                }
+                TableDataType::AggregateState { state_type, .. } => {
+                    let state_type = if ty.is_nullable() {
+                        TableDataType::Nullable(state_type)
+                    } else {
+                        *state_type
+                    };
+                    collect_in_field(
+                        &TableField::new_from_column_id(field.name(), state_type, *next_column_id),
                         fields,
                         next_column_id,
                     );
@@ -1233,6 +1257,10 @@ impl TableField {
         next_column_id: &mut ColumnId,
     ) {
         column_ids.push(*next_column_id);
+        // Internal columns have fixed IDs and do not allocate nested column IDs.
+        if is_internal_column_id(*next_column_id) {
+            return;
+        }
         match data_type.remove_nullable() {
             TableDataType::Tuple {
                 fields_name: _,
@@ -1247,6 +1275,13 @@ impl TableField {
             }
             TableDataType::Map(a) => {
                 Self::build_column_ids_from_data_type(a.as_ref(), column_ids, next_column_id);
+            }
+            TableDataType::AggregateState { state_type, .. } => {
+                Self::build_column_ids_from_data_type(
+                    state_type.as_ref(),
+                    column_ids,
+                    next_column_id,
+                );
             }
             _ => {
                 *next_column_id += 1;
@@ -1372,6 +1407,19 @@ impl From<&TableDataType> for DataType {
             TableDataType::Binary => DataType::Binary,
             TableDataType::String => DataType::String,
             TableDataType::Opaque(size) => DataType::Opaque(*size),
+            TableDataType::AggregateState {
+                function_name,
+                params,
+                argument_types,
+                state_type,
+                state_version,
+            } => DataType::AggregateState(Box::new(AggregateStateDataType {
+                function_name: function_name.clone(),
+                params: params.clone(),
+                argument_types: argument_types.iter().map(Into::into).collect(),
+                state_type: Box::new(state_type.as_ref().into()),
+                state_version: *state_version,
+            })),
             TableDataType::Interval => DataType::Interval,
             TableDataType::Number(ty) => DataType::Number(*ty),
             TableDataType::Decimal(ty) => DataType::Decimal(ty.size()),
@@ -1390,11 +1438,55 @@ impl From<&TableDataType> for DataType {
             TableDataType::Vector(ty) => DataType::Vector(*ty),
             TableDataType::StageLocation => DataType::StageLocation,
             TableDataType::TimestampTz => DataType::TimestampTz,
+            TableDataType::TimestampNtz => DataType::TimestampNtz,
         }
     }
 }
 
 impl TableDataType {
+    pub fn physical_type(&self) -> Cow<'_, TableDataType> {
+        match self {
+            TableDataType::AggregateState { state_type, .. } => Cow::Borrowed(state_type),
+            TableDataType::Nullable(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(TableDataType::Nullable(Box::new(
+                        physical_inner.into_owned(),
+                    )))
+                }
+            }
+            TableDataType::Array(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(TableDataType::Array(Box::new(physical_inner.into_owned())))
+                }
+            }
+            TableDataType::Map(inner) => {
+                let physical_inner = inner.physical_type();
+                if physical_inner.as_ref() == inner.as_ref() {
+                    Cow::Borrowed(self)
+                } else {
+                    Cow::Owned(TableDataType::Map(Box::new(physical_inner.into_owned())))
+                }
+            }
+            TableDataType::Tuple {
+                fields_name,
+                fields_type,
+            } => match collect_physical_types(fields_type, Self::physical_type) {
+                Some(fields_type) => Cow::Owned(TableDataType::Tuple {
+                    fields_name: fields_name.clone(),
+                    fields_type,
+                }),
+                None => Cow::Borrowed(self),
+            },
+            _ => Cow::Borrowed(self),
+        }
+    }
+
     pub fn wrap_nullable(&self) -> Self {
         match self {
             TableDataType::Null | TableDataType::Nullable(_) => self.clone(),
@@ -1453,6 +1545,7 @@ impl TableDataType {
                 format!("Nullable({})", inner_ty.wrapped_display())
             }
             TableDataType::TimestampTz => "Timestamp_Tz".to_string(),
+            TableDataType::TimestampNtz => "Timestamp_Ntz".to_string(),
             TableDataType::Tuple { fields_type, .. } => {
                 format!(
                     "Tuple({})",
@@ -1543,6 +1636,7 @@ impl TableDataType {
                 | TableDataType::Decimal(_)
                 | TableDataType::Timestamp
                 | TableDataType::TimestampTz
+                | TableDataType::TimestampNtz
                 | TableDataType::Date
                 | TableDataType::Bitmap
                 | TableDataType::Variant
@@ -1550,7 +1644,8 @@ impl TableDataType {
                 | TableDataType::Geography
                 | TableDataType::Interval
                 | TableDataType::Vector(_)
-                | TableDataType::StageLocation => ty.sql_name(),
+                | TableDataType::StageLocation
+                | TableDataType::AggregateState { .. } => ty.sql_name(),
             };
             if is_null {
                 format!("{} NULL", s)
@@ -1564,13 +1659,14 @@ impl TableDataType {
     // Returns the number of leaf columns of the TableDataType
     pub fn num_leaf_columns(&self) -> usize {
         match self {
-            TableDataType::Nullable(box inner_ty)
-            | TableDataType::Array(box inner_ty)
-            | TableDataType::Map(box inner_ty) => inner_ty.num_leaf_columns(),
+            TableDataType::Nullable(deref!(inner_ty))
+            | TableDataType::Array(deref!(inner_ty))
+            | TableDataType::Map(deref!(inner_ty)) => inner_ty.num_leaf_columns(),
             TableDataType::Tuple { fields_type, .. } => fields_type
                 .iter()
                 .map(|inner_ty| inner_ty.num_leaf_columns())
                 .sum(),
+            TableDataType::AggregateState { state_type, .. } => state_type.num_leaf_columns(),
             _ => 1,
         }
     }
@@ -1690,6 +1786,17 @@ pub fn infer_schema_type(data_type: &DataType) -> Result<TableDataType> {
         DataType::Binary => Ok(TableDataType::Binary),
         DataType::String => Ok(TableDataType::String),
         DataType::Opaque(size) => Ok(TableDataType::Opaque(*size)),
+        DataType::AggregateState(state) => Ok(TableDataType::AggregateState {
+            function_name: state.function_name.clone(),
+            params: state.params.clone(),
+            argument_types: state
+                .argument_types
+                .iter()
+                .map(infer_schema_type)
+                .collect::<Result<Vec<_>>>()?,
+            state_type: Box::new(infer_schema_type(&state.state_type)?),
+            state_version: state.state_version,
+        }),
         DataType::Number(number_type) => Ok(TableDataType::Number(*number_type)),
         DataType::Timestamp => Ok(TableDataType::Timestamp),
         DataType::Decimal(size) => match size.data_kind() {
@@ -1739,6 +1846,7 @@ pub fn infer_schema_type(data_type: &DataType) -> Result<TableDataType> {
             "Cannot create table with type: {data_type}",
         ))),
         DataType::TimestampTz => Ok(TableDataType::TimestampTz),
+        DataType::TimestampNtz => Ok(TableDataType::TimestampNtz),
     }
 }
 

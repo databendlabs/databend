@@ -39,9 +39,6 @@ impl RowBasedFileFormat for NdJsonInputFormat {
     }
 
     fn try_create_decoder(&self, load_ctx: Arc<LoadContext>) -> Result<Arc<dyn RowDecoder>> {
-        Ok(Arc::new(NdJsonDecoder::create(
-            self.clone(),
-            load_ctx.clone(),
-        )))
+        Ok(Arc::new(NdJsonDecoder::create(self.clone(), load_ctx)))
     }
 }

@@ -16,6 +16,7 @@ databend_common_tracing::register_module_tag!("[META_CLIENT]", "databend_meta_cl
 
 pub(crate) mod local;
 
+use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -89,11 +90,9 @@ impl MetaStore {
     }
 
     /// Create a local meta service for testing.
-    ///
-    /// It is required to assign a base port as the port number range.
     pub async fn new_local_testing<RT: RuntimeApi>() -> Self {
         MetaStore::L(Arc::new(
-            LocalMetaService::new::<RT>("MetaStore-new-local-testing")
+            LocalMetaService::new_testing::<RT>("MetaStore-new-local-testing")
                 .await
                 .unwrap(),
         ))
@@ -148,6 +147,10 @@ impl MetaStore {
 
         let name = format!("Semaphore-{prefix}-{id}");
 
+        // A failed attempt is retried after this delay, doubled after each failure in a row: an
+        // attempt can fail as soon as it starts, such as while no meta node serves its watch.
+        let mut retry_delay = Duration::from_millis(100);
+
         let mut ith = 0;
         loop {
             ith += 1;
@@ -180,9 +183,11 @@ impl MetaStore {
                 Ok(permit) => return Ok(permit),
                 Err(err) => {
                     warn!(
-                        "{} attempt {} to acquire semaphore failed: {:?}; retry at once",
-                        name, ith, err
+                        "{} attempt {} to acquire semaphore failed: {:?}; retry in {:?}",
+                        name, ith, err, retry_delay
                     );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
                     continue;
                 }
             }
@@ -215,22 +220,38 @@ impl MetaStoreProvider {
         MetaStoreProvider { rpc_conf }
     }
 
+    /// [`Self::create_meta_store`] for the production runtime.
+    ///
+    /// The embedded meta-service behind it is a whole openraft node. An `async fn`'s state
+    /// machine is code-generated in every crate that polls it, so returning it as a boxed
+    /// `dyn Future` makes this crate the only one that generates the raft code; callers only go
+    /// through the vtable.
+    pub fn create_default_meta_store(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<MetaStore, CreationError>> + Send + '_>> {
+        Box::pin(self.create_meta_store::<DatabendRuntime>())
+    }
+
     pub async fn create_meta_store<RT: RuntimeApi>(&self) -> Result<MetaStore, CreationError> {
         if self.rpc_conf.local_mode() {
-            info!(
-                conf :? =(&self.rpc_conf);
-                "use embedded meta, data will be removed when process exits"
-            );
-
-            // NOTE: This can only be used for test: data will be removed when program quit.
-            Ok(MetaStore::L(Arc::new(
-                LocalMetaService::new_with_fixed_dir::<RT>(
-                    self.rpc_conf.embedded_dir.clone(),
-                    "MetaStoreProvider-created",
-                )
-                .await
-                .unwrap(),
-            )))
+            let local = match &self.rpc_conf.embedded_dir {
+                Some(dir) => {
+                    info!(conf :? =(&self.rpc_conf), path = dir; "use persistent embedded meta");
+                    LocalMetaService::new_with_fixed_dir::<RT>(
+                        dir.clone(),
+                        "MetaStoreProvider-created",
+                    )
+                    .await
+                }
+                None => {
+                    info!(
+                        conf :? =(&self.rpc_conf);
+                        "use temporary embedded meta; data will be removed when the service exits"
+                    );
+                    LocalMetaService::new_testing::<RT>("MetaStoreProvider-created").await
+                }
+            };
+            Ok(MetaStore::L(Arc::new(local.unwrap())))
         } else {
             info!(conf :? =(&self.rpc_conf); "use remote meta");
             let client = MetaGrpcClient::try_new(&self.rpc_conf)?;

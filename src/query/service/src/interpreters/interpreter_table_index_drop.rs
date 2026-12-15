@@ -23,6 +23,7 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_sql::plans::DropTableIndexPlan;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_materialized_view_license;
 use crate::interpreters::common::cluster_key_referenced_columns;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -50,39 +51,37 @@ impl Interpreter for DropTableIndexInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        let index_name = self.plan.index_name.clone();
-        let table_id = self.plan.table_id;
-        let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
-        let index_type = match self.plan.index_type {
-            ast::TableIndexType::Aggregating => {
-                return Err(ErrorCode::InvalidArgument(
-                    "Aggregating Index does not belong to Table Index",
-                ));
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let index_name = self.plan.index_name.clone();
+            let table_id = self.plan.table_id;
+            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
+            let index_type = match self.plan.index_type {
+                ast::TableIndexType::Inverted => TableIndexType::Inverted,
+                ast::TableIndexType::Ngram => TableIndexType::Ngram,
+                ast::TableIndexType::Vector => TableIndexType::Vector,
+                ast::TableIndexType::Spatial => TableIndexType::Spatial,
+            };
+
+            if let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? {
+                check_materialized_view_license(&self.ctx, &table_meta.data.engine)?;
+                if matches!(index_type, TableIndexType::Vector) {
+                    validate_drop_vector_index(&table_meta.data, &index_name)?;
+                }
             }
-            ast::TableIndexType::Inverted => TableIndexType::Inverted,
-            ast::TableIndexType::Ngram => TableIndexType::Ngram,
-            ast::TableIndexType::Vector => TableIndexType::Vector,
-            ast::TableIndexType::Spatial => TableIndexType::Spatial,
-        };
 
-        if matches!(index_type, TableIndexType::Vector)
-            && let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await?
-        {
-            validate_drop_vector_index(&table_meta.data, &index_name)?;
-        }
+            let drop_index_req = DropTableIndexReq {
+                index_type,
+                tenant: self.ctx.get_tenant(),
+                if_exists: self.plan.if_exists,
+                table_id,
+                name: index_name,
+            };
 
-        let drop_index_req = DropTableIndexReq {
-            index_type,
-            tenant: self.ctx.get_tenant(),
-            if_exists: self.plan.if_exists,
-            table_id,
-            name: index_name,
-        };
+            catalog.drop_table_index(drop_index_req).await?;
 
-        let _ = catalog.drop_table_index(drop_index_req).await?;
-
-        Ok(PipelineBuildResult::create())
+            Ok(PipelineBuildResult::create())
+        })
     }
 }
 

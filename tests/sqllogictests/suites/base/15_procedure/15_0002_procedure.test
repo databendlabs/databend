@@ -16,6 +16,26 @@ returns (Int32)
 language SQL
 body BEGIN RETURN x; END;
 
+query T
+select body from system.procedures where name = 'p1' and arguments = 'p1(Int32) RETURN (Int32)';
+----
+BEGIN RETURN x; END;
+
+query T
+select name from system.procedures where name = 'p1' and arguments = 'p1(Int32) RETURN (Int32)' and body like '%RETURN x%';
+----
+p1
+
+query B
+select length(body) > 0 from system.procedures where name = 'p1' and arguments = 'p1(Int32) RETURN (Int32)';
+----
+1
+
+query B
+select count(*) > 0 from system.procedures;
+----
+1
+
 statement ok
 drop procedure if exists p1();
 
@@ -587,3 +607,53 @@ body BEGIN RETURN a; END;
 
 statement ok
 DROP PROCEDURE test_desc_type_case(STRING, Int32);
+
+statement ok
+CREATE OR REPLACE PROCEDURE hdr() RETURNS INT NOT NULL LANGUAGE SQL AS $$
+BEGIN
+    LET watermark_ts := (
+        SELECT COALESCE(
+            (SELECT w.number
+             FROM numbers(3) AS w
+             WHERE w.number = 1),
+            7
+        )
+    );
+    RETURN watermark_ts;
+END;
+$$;
+
+query I
+call PROCEDURE hdr();
+----
+1
+
+statement ok
+DROP PROCEDURE hdr();
+
+statement ok
+CREATE OR REPLACE PROCEDURE p_param_in_subquery(number UInt64) RETURNS UInt64 NOT NULL LANGUAGE SQL AS $$
+BEGIN
+    LET y := (SELECT count(*) FROM numbers(3) AS t WHERE t.number = number);
+    RETURN y;
+END;
+$$;
+
+query error `number` is ambiguous in a subquery
+call PROCEDURE p_param_in_subquery(1);
+
+statement ok
+CREATE OR REPLACE PROCEDURE p_param_in_subquery(number UInt64) RETURNS UInt64 NOT NULL LANGUAGE SQL AS $$
+BEGIN
+    LET y := (SELECT count(*) FROM numbers(3) AS t WHERE t.number = :number);
+    RETURN y;
+END;
+$$;
+
+query I
+call PROCEDURE p_param_in_subquery(1);
+----
+1
+
+statement ok
+DROP PROCEDURE p_param_in_subquery(UInt64);

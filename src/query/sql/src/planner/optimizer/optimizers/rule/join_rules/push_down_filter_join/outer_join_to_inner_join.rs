@@ -12,19 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::Constant;
 use databend_common_expression::ConstantFolder;
-use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
-use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
-use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
@@ -32,7 +31,6 @@ use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
 use crate::Symbol;
-use crate::TypeCheck;
 use crate::binder::JoinPredicate;
 use crate::executor::cast_expr_to_non_null_boolean;
 use crate::optimizer::ir::RelExpr;
@@ -42,7 +40,11 @@ use crate::plans::Filter;
 use crate::plans::Join;
 use crate::plans::JoinType;
 
-pub fn outer_join_to_inner_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(SExpr, bool)> {
+pub fn outer_join_to_inner_join(
+    s_expr: &SExpr,
+    metadata: MetadataRef,
+    func_ctx: &FunctionContext,
+) -> Result<(SExpr, bool)> {
     let mut join: Join = s_expr.child(0)?.plan().clone().try_into()?;
     if !join.join_type.is_outer_join() {
         return Ok((s_expr.clone(), false));
@@ -56,44 +58,62 @@ pub fn outer_join_to_inner_join(s_expr: &SExpr, metadata: MetadataRef) -> Result
     let mut can_filter_right_null = false;
     let left_prop = join_rel_expr.derive_relational_prop_child(0)?;
     let right_prop = join_rel_expr.derive_relational_prop_child(1)?;
+    // Only a null-supplying side can be filtered. Checking the preserved side would evaluate
+    // its predicates, such as `t1.ts > now()`, and keep the plan out of the planner cache.
+    let (left_supplies_null, right_supplies_null) = match join.join_type {
+        JoinType::Left | JoinType::LeftSingle => (false, true),
+        JoinType::Right | JoinType::RightSingle => (true, false),
+        JoinType::Full | JoinType::FullAsof => (true, true),
+        _ => (false, false),
+    };
     for predicate in &filter.predicates {
         let pred = JoinPredicate::new(predicate, &left_prop, &right_prop);
         match pred {
             JoinPredicate::Left(_)
-                if can_filter_null(
-                    predicate,
-                    &left_prop.output_columns,
-                    &join.join_type,
-                    metadata.clone(),
-                )? =>
+                if left_supplies_null
+                    && can_filter_null(
+                        predicate,
+                        &left_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
+                    )? =>
             {
                 can_filter_left_null = true;
             }
             JoinPredicate::Right(_)
-                if can_filter_null(
-                    predicate,
-                    &right_prop.output_columns,
-                    &join.join_type,
-                    metadata.clone(),
-                )? =>
+                if right_supplies_null
+                    && can_filter_null(
+                        predicate,
+                        &right_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
+                    )? =>
             {
                 can_filter_right_null = true;
             }
             JoinPredicate::Both { .. } | JoinPredicate::Other(_) => {
-                if can_filter_null(
-                    predicate,
-                    &left_prop.output_columns,
-                    &join.join_type,
-                    metadata.clone(),
-                )? {
+                if left_supplies_null
+                    && can_filter_null(
+                        predicate,
+                        &left_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
+                    )?
+                {
                     can_filter_left_null = true;
                 }
-                if can_filter_null(
-                    predicate,
-                    &right_prop.output_columns,
-                    &join.join_type,
-                    metadata.clone(),
-                )? {
+                if right_supplies_null
+                    && can_filter_null(
+                        predicate,
+                        &right_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
+                    )?
+                {
                     can_filter_right_null = true;
                 }
             }
@@ -128,7 +148,7 @@ pub fn outer_join_to_inner_join(s_expr: &SExpr, metadata: MetadataRef) -> Result
     Ok((result, true))
 }
 
-fn eliminate_outer_join_type(
+pub(crate) fn eliminate_outer_join_type(
     join_type: JoinType,
     can_filter_left_null: bool,
     can_filter_right_null: bool,
@@ -157,6 +177,7 @@ pub fn can_filter_null(
     columns_can_be_replaced: &ColumnSet,
     join_type: &JoinType,
     metadata: MetadataRef,
+    func_ctx: &FunctionContext,
 ) -> Result<bool> {
     // Single joins are outer joins for correlated scalar subqueries: the unmatched side is
     // null-supplying, so `IS NULL` predicates must keep their original outer-join semantics.
@@ -221,7 +242,7 @@ pub fn can_filter_null(
                     Ok(())
                 }
                 ScalarExpr::CastExpr(cast) => self.replace(&mut cast.argument),
-                ScalarExpr::ConstantExpr(_) => Ok(()),
+                ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(_, _) => Ok(()),
                 _ => {
                     self.can_replace = false;
                     Ok(())
@@ -240,18 +261,11 @@ pub fn can_filter_null(
     if replace.can_replace {
         let columns = null_scalar_expr.columns_and_data_types(metadata);
         let expr = convert_scalar_expr_to_expr(null_scalar_expr, columns)?;
-        let func_ctx = &FunctionContext::default();
-        let (expr, _) = ConstantFolder::fold(&expr, func_ctx, &BUILTIN_FUNCTIONS);
-        if expr.contains_column_ref() {
-            return Ok(false);
-        }
-        let data_block = DataBlock::empty();
-        let evaluator = Evaluator::new(&data_block, func_ctx, &BUILTIN_FUNCTIONS);
-        if let Value::Scalar(scalar) = evaluator.run(&expr)? {
-            // if null column can be filtered, return true.
-            if matches!(scalar, Scalar::Boolean(false) | Scalar::Null) {
-                return Ok(true);
-            }
+        let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
+        if let Expr::Constant(Constant { scalar, .. }) = expr.as_ref()
+            && matches!(scalar, Scalar::Boolean(false) | Scalar::Null)
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -267,10 +281,7 @@ fn convert_scalar_expr_to_expr(
         .map(|(index, data_type)| DataField::new(index.to_string().as_str(), data_type))
         .collect();
     let schema = Arc::new(DataSchema::new(fields));
-    let remote_expr = scalar_expr
-        .type_check(schema.as_ref())?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?
-        .as_remote_expr();
+    let remote_expr = scalar_expr.type_check_in(schema.as_ref())?.as_remote_expr();
     let expr = remote_expr.as_expr(&BUILTIN_FUNCTIONS);
     cast_expr_to_non_null_boolean(expr)
 }

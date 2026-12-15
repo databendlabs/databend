@@ -20,7 +20,6 @@ use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
-use databend_common_ast::ast::Expr::Array;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Identifier;
@@ -28,6 +27,7 @@ use databend_common_ast::ast::Indirection;
 use databend_common_ast::ast::Join;
 use databend_common_ast::ast::JoinCondition;
 use databend_common_ast::ast::JoinOperator;
+use databend_common_ast::ast::LambdaArgument;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_ast::ast::Pivot;
@@ -38,7 +38,6 @@ use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::TableReference;
-use databend_common_ast::ast::UnpivotName;
 use databend_common_ast::visit::VisitControl;
 use databend_common_ast::visit::Visitor;
 use databend_common_ast::visit::Walk;
@@ -47,96 +46,65 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::display::scalar_ref_to_string;
-use log::warn;
+use databend_common_functions::GENERAL_LAMBDA_FUNCTIONS;
+use unicase::Ascii;
 
 use crate::AsyncFunctionRewriter;
+use crate::DefinitionScope;
+use crate::NameResolutionContext;
 use crate::optimizer::ir::SExpr;
 use crate::planner::QueryExecutor;
 use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
-use crate::planner::binder::ExprContext;
-use crate::planner::binder::aggregate_prepass::AggregateExprInfo;
+use crate::planner::binder::GroupedSelectItems;
+use crate::planner::binder::GroupingScopeState;
+use crate::planner::binder::SelectClauseExprs;
+use crate::planner::binder::SelectClauses;
+use crate::planner::binder::SelectItemForms;
+use crate::planner::binder::SelectItems;
 use crate::planner::binder::project::SelectInfo;
 use crate::planner::binder::select::SelectAliasCatalog;
-use crate::planner::binder::select::SelectClauseFact;
 use crate::planner::binder::select::SelectList;
+use crate::planner::binder::select_clauses::SelectAggregates;
 use crate::planner::binder::sort::OrderItems;
+use crate::planner::binder::window::WindowInputColumns;
 use crate::plans::ScalarExpr;
-
-#[derive(Clone, Default)]
-struct SelectClauseFacts {
-    having: Option<SelectClauseFact>,
-    qualify: Option<SelectClauseFact>,
-    order_by: Vec<SelectClauseFact>,
-    aggregate_prepass_inputs: Vec<(Expr, ExprContext)>,
-}
-
-impl SelectClauseFacts {
-    fn merge_expr_info(
-        &mut self,
-        expr_context: ExprContext,
-        aliases: &SelectAliasCatalog,
-        expr_info: AggregateExprInfo,
-    ) {
-        let fact = SelectClauseFact {
-            alias_feature: aliases.aggregate_alias_feature(&expr_info.referenced_aliases),
-            expr_info,
-        };
-
-        match expr_context {
-            ExprContext::QualifyClause => self.qualify = Some(fact),
-            ExprContext::HavingClause => {
-                if fact.contains_or_references_aggregate() {
-                    self.aggregate_prepass_inputs
-                        .push((fact.expr_info.ast.clone(), ExprContext::HavingClause));
-                }
-                self.having = Some(fact)
-            }
-            ExprContext::OrderByClause => {
-                if fact.contains_or_references_aggregate() {
-                    self.aggregate_prepass_inputs
-                        .push((fact.expr_info.ast.clone(), ExprContext::OrderByClause));
-                }
-                self.order_by.push(fact)
-            }
-            _ => unreachable!("aggregate prepass only inspects HAVING/QUALIFY/ORDER BY"),
-        }
-    }
-}
-
-struct SelectGlobalView {
-    semantic_alias: SelectAliasCatalog,
-    rewritten_alias: SelectAliasCatalog,
-    qualify: Option<SelectClauseFact>,
-    order_by: Vec<SelectClauseFact>,
-}
-
-impl SelectGlobalView {
-    fn where_aliases(&self) -> &[(String, ScalarExpr)] {
-        self.semantic_alias.all_aliases()
-    }
-
-    fn having_aliases(&self) -> &[(String, ScalarExpr)] {
-        self.rewritten_alias.all_aliases()
-    }
-
-    fn qualify_aliases(&self) -> &[(String, ScalarExpr)] {
-        self.semantic_alias.all_aliases()
-    }
-
-    fn order_by_aliases(&self) -> &[(String, ScalarExpr)] {
-        self.semantic_alias.all_aliases()
-    }
-}
+use crate::plans::VisitorMut as _;
 
 struct SelectPreparation<'a> {
     s_expr: SExpr,
     from_context: BindContext,
     select_list: SelectList<'a>,
-    global_view: SelectGlobalView,
+    /// The aliases of the SELECT items as bound, which WHERE, QUALIFY and
+    /// ORDER BY resolve.
+    semantic_alias: SelectAliasCatalog,
+    /// The aliases after the aggregates and windows of the items are
+    /// rewritten to outputs, which HAVING resolves.
+    rewritten_alias: SelectAliasCatalog,
+    /// The state of a grouped SELECT, `None` if it is not grouped.
+    grouped: Option<GroupedSelect<'a>>,
+}
+
+/// What the clauses of a grouped SELECT bound before its SELECT list leave
+/// for the clauses bound after it.
+pub(crate) struct GroupedSelect<'a> {
+    /// The SELECT items and their pre-aggregate forms.
+    items: GroupedSelectItems<'a>,
+    /// The WHERE predicate, which is bound before the SELECT list.
+    where_predicate: Option<ScalarExpr>,
+}
+
+impl GroupedSelect<'_> {
+    /// Lend the SELECT items to the binding of a clause after the SELECT
+    /// list.
+    pub(crate) fn lend_items(&mut self) -> SelectItems<'_> {
+        self.items.lend()
+    }
 }
 
 struct AnalyzedSelect {
+    /// The input of the SELECT, with WHERE and, if the SELECT is grouped,
+    /// the aggregate.
     s_expr: SExpr,
     from_context: BindContext,
     select_info: SelectInfo,
@@ -155,7 +123,7 @@ impl Binder {
             return self.bind_dummy_table(bind_context, &stmt.select_list);
         }
 
-        let mut max_column_position = MaxColumnPosition::default();
+        let mut max_column_position = MaxColumnPosition::new(self.name_resolution_ctx.clone());
         stmt.walk(&mut max_column_position)?;
         self.metadata.write().set_stage_column_references(
             max_column_position.max_pos,
@@ -179,20 +147,41 @@ impl Binder {
         self.bind_table_reference(bind_context, &cross_joins)
     }
 
-    fn prepare_select_binding<'a>(
+    fn bind_select_from(
         &mut self,
         bind_context: &mut BindContext,
-        stmt: &'a SelectStmt,
-        order_by: &[OrderByExpr],
-    ) -> Result<SelectPreparation<'a>> {
+        stmt: &SelectStmt,
+    ) -> Result<(SExpr, BindContext)> {
         let (s_expr, mut from_context) = self.bind_select_source(bind_context, stmt)?;
+        from_context.definition_scope = self.definition_scope.clone();
 
         // Try put window definitions into bind context.
-        // This operation should be before `normalize_select_list` because window functions can be used in select list.
+        // This operation should be before `bind_select_list` because window functions can be used in select list.
         self.analyze_window_definition(&mut from_context, &stmt.window_list)?;
+        Ok((s_expr, from_context))
+    }
 
-        // Generate a analyzed select list with from context
-        let mut select_list = self.normalize_select_list(&mut from_context, &stmt.select_list)?;
+    fn prepare_select_binding<'a>(
+        &mut self,
+        s_expr: SExpr,
+        mut from_context: BindContext,
+        clauses: &'a SelectClauseExprs<'a>,
+    ) -> Result<SelectPreparation<'a>> {
+        // Whether the SELECT is grouped depends on all of its clauses, which are
+        // bound later, so it is decided from their lowered forms.
+        let SelectAggregates {
+            udaf_names,
+            contains_aggregate,
+        } = self.analyze_select_aggregates(&from_context, clauses)?;
+        let (mut select_list, grouped) = if clauses.group_by().is_some() || contains_aggregate {
+            let (select_list, grouped) =
+                self.bind_grouped_select_list(&mut from_context, clauses, &udaf_names)?;
+            (select_list, Some(grouped))
+        } else {
+            let mut forms = SelectItemForms::new(clauses);
+            let select_list = self.bind_select_list(&mut from_context, clauses, &mut forms)?;
+            (select_list, None)
+        };
 
         // analyze set returning functions
         self.analyze_project_set_select(&mut from_context, &mut select_list)?;
@@ -201,51 +190,9 @@ impl Binder {
         // after SRF analysis. WHERE / QUALIFY still need the pre-aggregate and
         // pre-window expressions behind aliases, but SRF aliases must already point
         // at the ProjectSet-produced columns instead of expanding back to raw SRFs.
-        let mut semantic_alias = select_list.alias_catalog();
-        let group_by_aliases = semantic_alias
-            .group_by_bindings(self.ctx.get_settings().get_enable_group_by_column_first()?);
-
-        // This will potentially add some alias group items to `from_context` if find some.
-        if let Some(group_by) = stmt.group_by.as_ref() {
-            self.analyze_group_items(&mut from_context, &select_list, &group_by_aliases, group_by)?;
-        }
+        let semantic_alias = select_list.alias_catalog();
 
         self.analyze_aggregate_select(&mut from_context, &mut select_list)?;
-        let udaf_names = self.find_and_load_udaf(
-            &from_context,
-            &select_list,
-            stmt.having.as_ref(),
-            stmt.qualify.as_ref(),
-            order_by,
-        )?;
-        semantic_alias.analyze_aggregate_prepass_exprs(
-            &select_list,
-            &self.name_resolution_ctx,
-            &udaf_names,
-        );
-        let SelectClauseFacts {
-            having: _,
-            qualify,
-            order_by,
-            aggregate_prepass_inputs,
-        } = self.build_select_clause_facts(
-            &udaf_names,
-            &semantic_alias,
-            stmt.having.as_ref(),
-            stmt.qualify.as_ref(),
-            order_by,
-        );
-
-        let aggregate_prepass_facts = self.derive_aggregate_prepass_facts(
-            &udaf_names,
-            &semantic_alias,
-            aggregate_prepass_inputs.into_iter(),
-        );
-        self.bind_aggregate_prepass_facts(
-            &mut from_context,
-            semantic_alias.all_aliases(),
-            &aggregate_prepass_facts,
-        )?;
 
         // `analyze_window` should behind `analyze_aggregate_select`,
         // because `analyze_window` will rewrite the aggregate functions in the window function's arguments.
@@ -259,24 +206,62 @@ impl Binder {
             "SELECT projection expects aggregate/UDAF calls to be rewritten before projection analysis",
         );
 
-        let global_view = SelectGlobalView {
-            semantic_alias,
-            rewritten_alias: select_list.alias_catalog(),
-            qualify,
-            order_by,
-        };
-
+        let rewritten_alias = select_list.alias_catalog();
         Ok(SelectPreparation {
             s_expr,
             from_context,
             select_list,
-            global_view,
+            semantic_alias,
+            rewritten_alias,
+            grouped,
         })
+    }
+
+    /// Bind keys and WHERE against input forms, then bind the SELECT list
+    /// against key outputs. Ordinary keys keep their original types; grouping
+    /// sets expose dedicated nullable outputs. A global aggregate has no keys.
+    /// The set-returning functions of the SELECT list are left to analyze.
+    pub(crate) fn bind_grouped_select_list<'a>(
+        &mut self,
+        from_context: &mut BindContext,
+        clauses: &'a SelectClauseExprs<'a>,
+        udaf_names: &HashSet<String>,
+    ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
+        let group_by = self.expand_group_by(clauses, udaf_names, from_context);
+        Self::open_grouping_scope(from_context);
+        let mut items = GroupedSelectItems::new(clauses);
+        if let Some(group_by) = &group_by {
+            self.analyze_group_items(
+                from_context,
+                SelectItems::new(items.exprs, &mut items.forms),
+                items.exprs.group_by_aliases(),
+                group_by,
+            )?;
+        }
+
+        // WHERE is evaluated before the aggregate. Bind it before the SELECT
+        // list, so that whatever its items register, e.g. set-returning
+        // functions, is registered before the aggregate.
+        if let Some(scope) = &mut from_context.grouping_key_scope {
+            scope.state = GroupingScopeState::BeforeAggregate;
+        }
+        let where_predicate = clauses
+            .selection()
+            .map(|root| self.bind_grouped_where(from_context, items.lend(), root))
+            .transpose()?;
+
+        Self::prepare_grouping_scope(from_context);
+        let select_list = self.bind_select_list(from_context, clauses, &mut items.forms)?;
+        Ok((select_list, GroupedSelect {
+            items,
+            where_predicate,
+        }))
     }
 
     fn analyze_select_clauses(
         &mut self,
-        stmt: &SelectStmt,
+        distinct: bool,
+        clauses: &SelectClauseExprs<'_>,
         order_by: &[OrderByExpr],
         limit: Option<usize>,
         preparation: SelectPreparation<'_>,
@@ -285,50 +270,50 @@ impl Binder {
             mut s_expr,
             mut from_context,
             select_list,
-            global_view,
+            semantic_alias,
+            rewritten_alias,
+            mut grouped,
         } = preparation;
-
-        // Rewrite Set-returning functions, if the argument contains aggregation function or group item,
-        // set as lazy Set-returning functions.
-        if !from_context.srf_info.srfs.is_empty() {
-            self.rewrite_project_set_select(&mut from_context)?;
-        }
-
-        // Bind Set-returning functions before filter plan and aggregate plan.
-        if !from_context.srf_info.srfs.is_empty() {
-            s_expr = self.bind_project_set(&mut from_context, s_expr, false)?;
-        }
 
         // Bind WHERE after select-list analysis so aliases are available, but
         // resolve them against the original pre-rewrite select-item semantics.
-        let where_scalar = if let Some(expr) = &stmt.selection {
-            let (new_expr, scalar) =
-                self.bind_where(&mut from_context, global_view.where_aliases(), expr, s_expr)?;
-            s_expr = new_expr;
-            Some(scalar)
-        } else {
-            None
+        let where_scalar = match &mut grouped {
+            Some(grouped) => grouped.where_predicate.take(),
+            None => clauses
+                .selection()
+                .map(|root| {
+                    self.bind_select_where(
+                        &mut from_context,
+                        semantic_alias.all_aliases(),
+                        clauses,
+                        root,
+                    )
+                })
+                .transpose()?,
         };
 
         // `analyze_projection` should behind `analyze_aggregate_select` because `analyze_aggregate_select` will rewrite `grouping`.
         let mut select_info = self.analyze_projection(&from_context, &select_list)?;
 
-        let having = if let Some(having) = &stmt.having {
+        let having = if let Some(having) = clauses.having() {
             Some(self.analyze_aggregate_having(
                 &mut from_context,
-                global_view.having_aliases(),
+                rewritten_alias.all_aliases(),
+                grouped.as_mut().map(GroupedSelect::lend_items),
+                clauses.arena(),
                 having,
             )?)
         } else {
             None
         };
 
-        let qualify = if let Some(qualify) = global_view.qualify.as_ref() {
+        let qualify = if let Some(qualify) = clauses.qualify() {
             Some(self.analyze_window_qualify(
                 &mut from_context,
-                global_view.qualify_aliases(),
-                &qualify.expr_info.ast,
-                qualify.contains_or_references_window(),
+                semantic_alias.all_aliases(),
+                grouped.as_mut().map(GroupedSelect::lend_items),
+                clauses.arena(),
+                qualify,
             )?)
         } else {
             None
@@ -337,29 +322,42 @@ impl Binder {
         let order_items = self.analyze_order_items(
             &mut from_context,
             &mut select_info,
-            // Keep ORDER BY alias resolution on the same read-only semantic alias
-            // snapshot used by the clause prepass. This avoids binding against
-            // already-rewritten select-item scalars when a later clause only
-            // needs the original alias semantics.
-            global_view.order_by_aliases(),
-            Some(&global_view.order_by),
+            // ORDER BY aliases resolve to the SELECT items as bound, before
+            // their aggregates and windows are rewritten to outputs.
+            semantic_alias.all_aliases(),
+            grouped.as_mut().map(GroupedSelect::lend_items),
             order_by,
-            stmt.distinct,
+            clauses,
+            distinct,
         )?;
         self.refresh_select_output(&from_context, &mut select_info)?;
+        // All post-aggregate expressions are bound.
+        from_context.grouping_key_scope = None;
 
         // After all analysis is done.
         if from_context.srf_info.srfs.is_empty() {
             // Ignore SRFs.
             self.analyze_lazy_materialization(
                 &from_context,
-                stmt,
+                clauses,
+                distinct,
                 &select_info,
                 &select_list,
                 &where_scalar,
                 &order_items.items,
                 limit.unwrap_or_default(),
             )?;
+        }
+
+        // The set-returning functions evaluated before the aggregate, which
+        // the SELECT list and ORDER BY may register, are below WHERE, which
+        // may refer to their outputs by alias.
+        s_expr = self.bind_project_set(&mut from_context, s_expr, false)?;
+        if let Some(predicate) = &where_scalar {
+            s_expr = Self::where_filter(predicate, s_expr);
+        }
+        if grouped.is_some() {
+            s_expr = self.bind_aggregate(&mut from_context, s_expr)?;
         }
 
         Ok(AnalyzedSelect {
@@ -372,43 +370,6 @@ impl Binder {
         })
     }
 
-    fn build_select_clause_facts(
-        &self,
-        udaf_names: &HashSet<String>,
-        aliases: &SelectAliasCatalog,
-        having: Option<&Expr>,
-        qualify: Option<&Expr>,
-        order_by: &[OrderByExpr],
-    ) -> SelectClauseFacts {
-        let alias_names = aliases.aggregate_prepass_alias_names();
-        std::iter::chain(
-            having
-                .into_iter()
-                .map(|expr| (expr, ExprContext::HavingClause)),
-            qualify
-                .into_iter()
-                .map(|expr| (expr, ExprContext::QualifyClause)),
-        )
-        .chain(
-            order_by
-                .iter()
-                .map(|order| (&order.expr, ExprContext::OrderByClause)),
-        )
-        .fold(
-            SelectClauseFacts::default(),
-            |mut facts, (expr, expr_context)| {
-                let expr_info = AggregateExprInfo::analyze(
-                    &self.name_resolution_ctx,
-                    udaf_names,
-                    &alias_names,
-                    expr,
-                );
-                facts.merge_expr_info(expr_context, aliases, expr_info);
-                facts
-            },
-        )
-    }
-
     #[async_backtrace::framed]
     pub(crate) fn bind_select(
         &mut self,
@@ -417,25 +378,30 @@ impl Binder {
         order_by: &[OrderByExpr],
         limit: Option<usize>,
     ) -> Result<(SExpr, BindContext)> {
-        if let Some(hints) = &stmt.hints {
-            if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                warn!(
-                    "In SELECT resolve optimize hints {:?} failed, err: {:?}",
-                    hints, e
-                );
-            }
-        }
-
+        self.debug_assert_definition_scope(bind_context);
         // whether allow rewrite virtual column and pushdown
         bind_context.allow_virtual_column = self.is_virtual_column_rewrite_enabled();
 
         let mut rewriter =
             SelectRewriter::new(self.name_resolution_ctx.unquoted_ident_case_sensitive)
-                .with_subquery_executor(self.subquery_executor.clone());
+                .with_subquery_executor(
+                    self.subquery_executor.clone(),
+                    self.definition_scope.clone(),
+                );
         let new_stmt = rewriter.rewrite(stmt)?;
         let stmt = new_stmt.as_ref().unwrap_or(stmt);
 
-        let preparation = self.prepare_select_binding(bind_context, stmt, order_by)?;
+        let (s_expr, from_context) = self.bind_select_from(bind_context, stmt)?;
+        // The clauses after FROM are lowered once, and bound from these nodes.
+        let clauses = self.lower_select_clauses(&from_context, SelectClauses {
+            select_list: &stmt.select_list,
+            selection: stmt.selection.as_ref(),
+            group_by: stmt.group_by.as_ref(),
+            having: stmt.having.as_ref(),
+            qualify: stmt.qualify.as_ref(),
+            order_by,
+        })?;
+        let preparation = self.prepare_select_binding(s_expr, from_context, &clauses)?;
         let AnalyzedSelect {
             mut s_expr,
             mut from_context,
@@ -443,13 +409,7 @@ impl Binder {
             having,
             qualify,
             order_items,
-        } = self.analyze_select_clauses(stmt, order_by, limit, preparation)?;
-
-        if from_context.aggregate_info.has_aggregate_calls()
-            || from_context.aggregate_info.has_group_items()
-        {
-            s_expr = self.bind_aggregate(&mut from_context, s_expr)?;
-        }
+        } = self.analyze_select_clauses(stmt.distinct, &clauses, order_by, limit, preparation)?;
 
         if let Some(having) = having {
             s_expr = self.bind_having(&mut from_context, having, s_expr)?;
@@ -457,18 +417,25 @@ impl Binder {
 
         // bind window
         // window run after the HAVING clause but before the ORDER BY clause.
+        let mut window_inputs = WindowInputColumns::default();
         if !from_context.windows.window_functions.is_empty() {
-            let window_functions = from_context.windows.window_functions.clone();
-            s_expr = self.bind_window_functions(&window_functions, s_expr)?;
+            (s_expr, window_inputs) =
+                self.bind_window_functions(&from_context.windows.window_functions, s_expr)?;
+            for item in select_info.projection_scalars.values_mut() {
+                window_inputs.visit(&mut item.scalar)?;
+            }
         }
 
         // Bind lazy Set-returning functions after aggregate plan.
-        if !from_context.srf_info.lazy_srf_set.is_empty() {
+        if from_context.srf_info.has_lazy() {
             s_expr = self.bind_project_set(&mut from_context, s_expr, true)?;
+            // Preserve the existing reuse boundary: extending QUALIFY reuse
+            // across ProjectSet row expansion is outside this refactor's scope.
+            window_inputs = WindowInputColumns::default();
         }
 
         if let Some(qualify) = qualify {
-            s_expr = self.bind_qualify(&mut from_context, qualify, s_expr)?;
+            s_expr = self.bind_qualify(&mut from_context, qualify, s_expr, &mut window_inputs)?;
         }
 
         if stmt.distinct {
@@ -494,6 +461,10 @@ impl Binder {
         s_expr = self.add_bound_columns_into_expr(&mut from_context, s_expr)?;
 
         let mut output_context = BindContext::new();
+        output_context.binding_depth = from_context.depth();
+        output_context.recursive_cte_scope = from_context.recursive_cte_scope;
+        output_context.definition_scope = from_context.definition_scope;
+        output_context.binding_views = from_context.binding_views;
         output_context.parent = from_context.parent;
         output_context
             .cte_context
@@ -511,6 +482,9 @@ impl Binder {
 struct SelectRewriter {
     new_stmt: Option<SelectStmt>,
     subquery_executor: Option<Arc<dyn QueryExecutor>>,
+    /// Where the rewritten statement was written. Subqueries run by the
+    /// rewriter are separate statements and must bind in this scope.
+    definition_scope: DefinitionScope,
 }
 
 // helper functions to SelectRewriter
@@ -576,38 +550,6 @@ impl SelectRewriter {
             alias,
         }
     }
-
-    fn expr_literal_array_from_unpivot_names(names: &[UnpivotName]) -> Expr {
-        Array {
-            span: Span::default(),
-            exprs: names
-                .iter()
-                .map(|name| Expr::Literal {
-                    span: name.ident.span,
-                    value: Literal::String(
-                        name.alias.as_ref().unwrap_or(&name.ident.name).to_string(),
-                    ),
-                })
-                .collect(),
-        }
-    }
-
-    fn expr_column_ref_array_from_vec_ident(exprs: Vec<Identifier>) -> Expr {
-        Array {
-            span: Span::default(),
-            exprs: exprs
-                .into_iter()
-                .map(|expr| Expr::ColumnRef {
-                    span: None,
-                    column: ColumnRef {
-                        database: None,
-                        table: None,
-                        column: ColumnID::Name(expr),
-                    },
-                })
-                .collect(),
-        }
-    }
 }
 
 impl SelectRewriter {
@@ -615,6 +557,7 @@ impl SelectRewriter {
         SelectRewriter {
             new_stmt: None,
             subquery_executor: None,
+            definition_scope: DefinitionScope::session(),
         }
     }
 
@@ -632,14 +575,15 @@ impl SelectRewriter {
     pub fn with_subquery_executor(
         mut self,
         subquery_executor: Option<Arc<dyn QueryExecutor>>,
+        definition_scope: DefinitionScope,
     ) -> Self {
         self.subquery_executor = subquery_executor;
+        self.definition_scope = definition_scope;
         self
     }
 
     fn rewrite(&mut self, stmt: &SelectStmt) -> Result<Option<SelectStmt>> {
         self.rewrite_pivot(stmt)?;
-        self.rewrite_unpivot(stmt)?;
         Ok(self.new_stmt.take())
     }
 
@@ -649,7 +593,7 @@ impl SelectRewriter {
         }
         let pivot = stmt.from[0].pivot().unwrap();
         let (aggregate_name, aggregate_args) = Self::parse_aggregate_function(&pivot.aggregate)?;
-        let aggregate_args_names = aggregate_args
+        let mut exclude_columns = aggregate_args
             .iter()
             .map(|expr| match expr {
                 Expr::ColumnRef {
@@ -666,7 +610,6 @@ impl SelectRewriter {
                 .set_span(expr.span())),
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut exclude_columns = aggregate_args_names.clone();
         exclude_columns.push(pivot.value_column.clone());
         let mut star_target = SelectTarget::StarColumns {
             qualified: vec![Indirection::Star(None)],
@@ -708,9 +651,10 @@ impl SelectRewriter {
             PivotValues::Subquery(subquery) => {
                 let query_sql = subquery.to_string();
                 if let Some(subquery_executor) = &self.subquery_executor {
+                    let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
                         subquery_executor
-                            .execute_query_with_sql_string(&query_sql)
+                            .execute_query_in_scope(&query_sql, scope)
                             .await
                     })?;
                     let mut values =
@@ -750,9 +694,10 @@ impl SelectRewriter {
                         }
                     }
 
+                    let scope = self.definition_scope.clone();
                     let data_blocks = databend_common_base::runtime::block_on(async move {
                         subquery_executor
-                            .execute_query_with_sql_string(&query_sql)
+                            .execute_query_in_scope(&query_sql, scope)
                             .await
                     })?;
                     let values =
@@ -971,60 +916,45 @@ impl SelectRewriter {
 
         Ok(source_query)
     }
-
-    fn rewrite_unpivot(&mut self, stmt: &SelectStmt) -> Result<()> {
-        if stmt.from.len() != 1 {
-            return Ok(());
-        }
-        let Some(unpivot) = stmt.from[0].unpivot() else {
-            return Ok(());
-        };
-        let mut new_select_list = stmt.select_list.clone();
-        let columns = unpivot
-            .column_names
-            .iter()
-            .map(|name| name.ident.to_owned())
-            .collect::<Vec<_>>();
-        if let Some(star) = new_select_list.iter_mut().find(|target| target.is_star()) {
-            star.exclude(columns.clone());
-        };
-        new_select_list.push(Self::target_func_from_name_args(
-            Identifier::from_name(stmt.span, "unnest"),
-            vec![Self::expr_literal_array_from_unpivot_names(
-                &unpivot.column_names,
-            )],
-            Some(unpivot.unpivot_column.clone()),
-        ));
-        new_select_list.push(Self::target_func_from_name_args(
-            Identifier::from_name(stmt.span, "unnest"),
-            vec![Self::expr_column_ref_array_from_vec_ident(columns)],
-            Some(unpivot.value_column.clone()),
-        ));
-
-        if let Some(ref mut new_stmt) = self.new_stmt {
-            new_stmt.select_list = new_select_list;
-        } else {
-            self.new_stmt = Some(SelectStmt {
-                select_list: new_select_list,
-                ..stmt.clone()
-            });
-        };
-        Ok(())
-    }
 }
 
 #[derive(Default)]
 pub struct MaxColumnPosition {
     pub max_pos: usize,
     pub has_name_ref: bool,
+    name_resolution_ctx: NameResolutionContext,
+    lambda_params: Vec<HashSet<String>>,
+}
+
+impl MaxColumnPosition {
+    pub fn new(name_resolution_ctx: NameResolutionContext) -> Self {
+        Self {
+            name_resolution_ctx,
+            ..Default::default()
+        }
+    }
 }
 
 impl Visitor for MaxColumnPosition {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, !> {
         if let Expr::ColumnRef { column, .. } = expr {
             match &column.column {
                 ColumnID::Position(pos) if pos.pos > self.max_pos => {
                     self.max_pos = pos.pos;
+                }
+                ColumnID::Name(name)
+                    if column.database.is_none()
+                        && column.table.is_none()
+                        && self.lambda_params.iter().rev().any(|params| {
+                            params
+                                .contains(&self.name_resolution_ctx.normalize_identifier(name).name)
+                        }) =>
+                {
+                    // Lambda parameters are resolved locally and do not refer
+                    // to columns in the stage schema.
                 }
                 ColumnID::Name(_) => {
                     self.has_name_ref = true;
@@ -1033,5 +963,76 @@ impl Visitor for MaxColumnPosition {
             }
         }
         Ok(VisitControl::Continue)
+    }
+
+    fn visit_function_call(&mut self, func: &FunctionCall) -> std::result::Result<VisitControl, !> {
+        let Some(lambda_arg) = &func.lambda else {
+            return Ok(VisitControl::Continue);
+        };
+
+        let semantic_lambda = match lambda_arg {
+            LambdaArgument::Lambda(lambda) => Some((func.args.as_slice(), lambda)),
+            LambdaArgument::Ambiguous(lambda)
+                if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(func.name.name.as_str())) =>
+            {
+                let Some((_, args)) = func.args.split_last() else {
+                    return Ok(VisitControl::Continue);
+                };
+                Some((args, lambda))
+            }
+            // For non-lambda functions the trailing arrow remains an ordinary
+            // JSON expression, so let the normal AST walk visit `args`.
+            LambdaArgument::Ambiguous(_) => None,
+        };
+        let Some((args, lambda)) = semantic_lambda else {
+            return Ok(VisitControl::Continue);
+        };
+
+        for arg in args {
+            if let VisitControl::Break(value) = arg.walk(self)? {
+                return Ok(VisitControl::Break(value));
+            }
+        }
+
+        self.lambda_params.push(
+            self.name_resolution_ctx
+                .normalize_lambda_params(&lambda.params)
+                .into_iter()
+                .collect(),
+        );
+        let result = lambda.expr.walk(self);
+        self.lambda_params.pop();
+        match result? {
+            VisitControl::Break(value) => Ok(VisitControl::Break(value)),
+            VisitControl::Continue | VisitControl::SkipChildren => Ok(VisitControl::SkipChildren),
+        }
+    }
+}
+
+#[cfg(test)]
+mod max_column_position_tests {
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_expr;
+    use databend_common_ast::parser::tokenize_sql;
+
+    use super::*;
+
+    fn has_column_name_ref(sql: &str) -> bool {
+        let tokens = tokenize_sql(sql).unwrap();
+        let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+        let mut visitor = MaxColumnPosition::default();
+        expr.walk(&mut visitor).unwrap();
+        visitor.has_name_ref
+    }
+
+    #[test]
+    fn ignores_lambda_params_but_preserves_ordinary_json_arrow_columns() {
+        assert!(!has_column_name_ref("array_transform([1], x -> 1)"));
+        assert!(!has_column_name_ref("array_transform([1], x -> x)"));
+        assert!(!has_column_name_ref("array_transform([1], X -> x)"));
+        assert!(has_column_name_ref(
+            "array_transform([1], x -> x + stage_column)"
+        ));
+        assert!(has_column_name_ref("concat(1, 2, doc -> 'key')"));
     }
 }

@@ -37,12 +37,12 @@ use databend_common_hashtable::HashtableKeyable;
 use databend_common_sql::Symbol;
 use databend_common_sql::plans::JoinType;
 use ethnum::U256;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use tokio::sync::watch;
 use tokio::sync::watch::Receiver;
 use tokio::sync::watch::Sender;
 
-use super::merge_into_hash_join_optimization::MergeIntoState;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::hash_join::build_state::BuildState;
 use crate::pipelines::processors::transforms::hash_join::transform_hash_join_build::HashTableType;
@@ -74,7 +74,6 @@ pub struct FixedKeyHashJoinHashTable<T: HashtableKeyable + FixedKey, const UNIQU
 
 pub enum HashJoinHashTable {
     Null,
-    NestedLoop(Vec<DataBlock>),
     Serializer(SerializerHashJoinHashTable),
     UniqueSerializer(UniqueSerializerHashJoinHashTable),
     SingleBinary(SingleBinaryHashJoinHashTable),
@@ -99,6 +98,9 @@ pub enum HashJoinHashTable {
 pub struct HashJoinState {
     /// A shared big hash table stores all the rows from build side
     pub(crate) hash_table: SyncUnsafeCell<HashJoinHashTable>,
+    /// Entry nodes the current `hash_table` points into. Cleared whenever the
+    /// table is replaced or released.
+    pub(crate) raw_entry_spaces: Mutex<Vec<Vec<u8>>>,
     /// After HashTable is built, send message to notify all probe processors.
     /// There are three types of messages:
     /// 1. FirstRound: it is the first time the hash table is constructed.
@@ -137,8 +139,6 @@ pub struct HashJoinState {
     /// A dummy receiver to make continue build watcher channel open
     pub(crate) _continue_build_dummy_receiver: Receiver<bool>,
 
-    pub(crate) merge_into_state: Option<SyncUnsafeCell<MergeIntoState>>,
-
     /// Build side cache info.
     /// A HashMap for mapping the column indexes to the BlockEntry indexes in DataBlock.
     pub(crate) column_map: HashMap<Symbol, usize>,
@@ -153,8 +153,6 @@ impl HashJoinState {
         build_projections: &BTreeSet<usize>,
         hash_join_desc: HashJoinDesc,
         probe_to_build: &[(usize, (bool, bool))],
-        merge_into_is_distributed: bool,
-        enable_merge_into_optimization: bool,
         build_side_cache_info: Option<(usize, HashMap<Symbol, usize>)>,
     ) -> Result<Arc<HashJoinState>> {
         if matches!(
@@ -185,6 +183,7 @@ impl HashJoinState {
         let build_schema = DataSchemaRefExt::create(projected_build_fields);
         Ok(Arc::new(HashJoinState {
             hash_table: SyncUnsafeCell::new(HashJoinHashTable::Null),
+            raw_entry_spaces: Default::default(),
             build_watcher,
             _build_done_dummy_receiver,
             hash_join_desc,
@@ -200,12 +199,6 @@ impl HashJoinState {
             is_spill_happened: AtomicBool::new(false),
             spill_partition_bits,
             spill_buffer_threshold,
-            merge_into_state: match enable_merge_into_optimization {
-                false => None,
-                true => Some(MergeIntoState::create_merge_into_state(
-                    merge_into_is_distributed,
-                )),
-            },
             column_map,
             next_cache_block_index: AtomicUsize::new(0),
         }))
@@ -227,6 +220,29 @@ impl HashJoinState {
 
     pub fn join_type(&self) -> JoinType {
         self.hash_join_desc.join_type
+    }
+
+    /// See [`probes_all_pairs`].
+    ///
+    /// [`probes_all_pairs`]: super::probes_all_pairs
+    pub(crate) fn probes_all_pairs(&self) -> bool {
+        self.hash_join_desc.probes_all_pairs()
+    }
+
+    /// The build side of an all-pairs probe without projected columns is only
+    /// a row count.
+    pub(crate) fn is_row_count_build(&self) -> bool {
+        self.probes_all_pairs() && self.hash_join_desc.build_projection.is_empty()
+    }
+
+    /// Whether probing updates build-side state that is read after the probe
+    /// output: the final scan or the RightSingle row check.
+    pub(crate) fn probe_mutates_build_side(&self) -> bool {
+        self.need_final_scan()
+            || matches!(
+                self.hash_join_desc.single_to_inner,
+                Some(JoinType::RightSingle)
+            )
     }
 
     pub fn need_outer_scan(&self) -> bool {
@@ -275,12 +291,11 @@ impl HashJoinState {
         build_state.generation_state.build_num_rows = 0;
         build_state.generation_state.build_columns.clear();
         build_state.generation_state.build_columns_data_type.clear();
-        if self.need_outer_scan() {
-            build_state.outer_scan_map.clear();
-        }
-        if self.need_mark_scan() {
-            build_state.mark_scan_map.clear();
-        }
+        // Clear both maps unconditionally: `outer_scan_map` is also filled for
+        // an inner join converted from a right single join, and rows of the
+        // next round must not be matched against the previous round's maps.
+        build_state.outer_scan_map.clear();
+        build_state.mark_scan_map.clear();
         build_state.generation_state.is_build_projected = true;
     }
 

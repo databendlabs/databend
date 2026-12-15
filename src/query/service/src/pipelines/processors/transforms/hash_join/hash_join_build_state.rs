@@ -95,7 +95,6 @@ pub struct HashJoinBuildState {
     pub(crate) method: HashMethodKind,
     /// The size of each entry in HashTable.
     pub(crate) entry_size: AtomicUsize,
-    pub(crate) raw_entry_spaces: Mutex<Vec<Vec<u8>>>,
     /// `build_projections` only contains the columns from upstream required columns
     /// and columns from other_condition which are in build schema.
     pub(crate) build_projections: BTreeSet<usize>,
@@ -148,7 +147,7 @@ impl HashJoinBuildState {
         let memory_settings = MemorySettings::from_join_settings(&ctx)?;
 
         Ok(Arc::new(Self {
-            ctx: ctx.clone(),
+            ctx,
             func_ctx,
             hash_join_state,
             collect_counter: AtomicUsize::new(0),
@@ -157,7 +156,6 @@ impl HashJoinBuildState {
             barrier: Barrier::new(num_threads),
             method,
             entry_size: Default::default(),
-            raw_entry_spaces: Default::default(),
             build_projections: build_projections.clone(),
             build_worker_num: Default::default(),
             build_hash_table_tasks: Default::default(),
@@ -212,8 +210,6 @@ impl HashJoinBuildState {
 
             build_state.generation_state.build_num_rows += data_block.num_rows();
             build_state.generation_state.chunks.push(data_block);
-
-            self.merge_into_try_add_chunk_offset(build_state);
         }
         Ok(())
     }
@@ -263,7 +259,7 @@ impl HashJoinBuildState {
                 return Ok(());
             }
 
-            if self.hash_join_state.hash_join_desc.join_type == JoinType::Cross {
+            if self.hash_join_state.probes_all_pairs() {
                 return Ok(());
             }
             let unique_entry = matches!(
@@ -394,7 +390,8 @@ impl HashJoinBuildState {
             self.entry_size.store(entry_size, Ordering::Release);
             let hash_table = unsafe { &mut *self.hash_join_state.hash_table.get() };
             *hash_table = hash_join_hash_table;
-            self.merge_into_try_generate_matched_memory();
+            // Entries of the previous spill round's table are no longer referenced.
+            self.hash_join_state.raw_entry_spaces.lock().clear();
         }
         Ok(())
     }
@@ -716,19 +713,17 @@ impl HashJoinBuildState {
                     markers,
                 );
             }
-            JoinType::RightMark => {
-                if !_has_null && !keys_entries.is_empty() {
-                    if let Some(validity) = keys_entries[0].as_column().unwrap().validity().1 {
-                        if validity.null_count() > 0 {
-                            _has_null = true;
-                            let mut has_null_ref = self
-                                .hash_join_state
-                                .hash_join_desc
-                                .marker_join_desc
-                                .has_null
-                                .write();
-                            *has_null_ref = true;
-                        }
+            JoinType::RightMark if !_has_null && !keys_entries.is_empty() => {
+                if let Some(validity) = keys_entries[0].as_column().unwrap().validity().1 {
+                    if validity.null_count() > 0 {
+                        _has_null = true;
+                        let mut has_null_ref = self
+                            .hash_join_state
+                            .hash_join_desc
+                            .marker_join_desc
+                            .has_null
+                            .write();
+                        *has_null_ref = true;
                     }
                 }
             }
@@ -768,11 +763,8 @@ impl HashJoinBuildState {
               &mut table.hash_table, &table.hash_method, chunk, build_keys, valids, chunk_index as u32, entry_size, &mut local_raw_entry_spaces, U256,
             },
             HashJoinHashTable::Null => {
-                return Err(ErrorCode::AbortedQuery(
-                    "Aborted query, because the hash table is uninitialized.",
-                ));
+                return Err(ErrorCode::Internal("Hash join table is uninitialized"));
             }
-            HashJoinHashTable::NestedLoop(_) => unreachable!(),
             HashJoinHashTable::UniqueSerializer(table) => insert_binary_key! {
               &mut table.hash_table, &table.hash_method, chunk, build_keys, valids, chunk_index as u32, entry_size, &mut local_raw_entry_spaces,
             },
@@ -800,7 +792,7 @@ impl HashJoinBuildState {
         }
 
         {
-            let mut raw_entry_spaces = self.raw_entry_spaces.lock();
+            let mut raw_entry_spaces = self.hash_join_state.raw_entry_spaces.lock();
             raw_entry_spaces.extend(local_raw_entry_spaces);
         }
         Ok(())
@@ -819,9 +811,7 @@ impl HashJoinBuildState {
         info!("finish build hash table with {} rows", build_num_rows);
 
         let data_blocks = &mut build_state.generation_state.chunks;
-        if !data_blocks.is_empty()
-            && self.hash_join_state.hash_join_desc.join_type != JoinType::Cross
-        {
+        if !data_blocks.is_empty() && !self.hash_join_state.probes_all_pairs() {
             let num_columns = data_blocks[0].num_columns();
             let columns_data_type: Vec<DataType> = (0..num_columns)
                 .map(|index| data_blocks[0].data_type(index))
@@ -845,7 +835,7 @@ impl HashJoinBuildState {
         if self.finalize_counter.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.build_generation_state();
             if self.hash_join_state.need_next_round.load(Ordering::Acquire) {
-                let partition_id = if self.join_type() != JoinType::Cross {
+                let partition_id = if !self.hash_join_state.probes_all_pairs() {
                     // If build side has spilled data, we need to wait build side to next round.
                     // Set partition id to `HashJoinState`
                     let mut spill_partitions = self.hash_join_state.spilled_partitions.write();
@@ -915,10 +905,6 @@ impl HashJoinBuildState {
                 .map_err(|_| ErrorCode::TokioError("watcher channel is closed"))?;
         }
         Ok(())
-    }
-
-    pub(crate) fn join_type(&self) -> JoinType {
-        self.hash_join_state.hash_join_desc.join_type
     }
 
     pub fn runtime_filter_desc(&self) -> &[RuntimeFilterDesc] {

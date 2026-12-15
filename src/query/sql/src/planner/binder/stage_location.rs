@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::FileLocation;
 use databend_common_ast::ast::UriLocation;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_context::TableContextAuthorization;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UserDefinedConnection;
 use databend_common_meta_app::principal::UserIdentity;
@@ -30,17 +30,19 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
 use databend_common_storage::StagePathTraversalPolicy;
 use databend_common_storage::ensure_no_stage_path_traversal;
+use databend_common_storage::is_history_log_stage;
 use databend_common_storage::is_stage_path_traversal;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
-use log::LevelFilter;
 use log::debug;
 
-use crate::binder::insert::STAGE_PLACEHOLDER;
+use crate::binder::insert::LEGACY_STREAMING_LOAD_PLACEHOLDER;
+use crate::binder::insert::streaming_load_placeholder_error;
 use crate::binder::location::apply_uri_connection;
 use crate::binder::location::get_storage_params_from_options;
 use crate::binder::location::parse_storage_params_from_uri;
 use crate::binder::location::parse_uri_location;
+use crate::planner::binder::file_format::ensure_query_file_format_supported;
 
 /// location can be:
 /// - mystage
@@ -71,10 +73,8 @@ pub fn parse_stage_location(location: &str) -> Result<(String, String)> {
             "stage path must include a stage name".to_string(),
         ));
     }
-    if names[0] == STAGE_PLACEHOLDER {
-        return Err(ErrorCode::BadArguments(
-            "placeholder @_databend_upload as location: should be used in streaming_load handler or replaced in client.",
-        ));
+    if names[0] == LEGACY_STREAMING_LOAD_PLACEHOLDER {
+        return Err(streaming_load_placeholder_error(names[0]));
     }
 
     let path = names.get(1).unwrap_or(&"").trim_start_matches('/');
@@ -95,10 +95,8 @@ pub fn parse_stage_name(location: &str) -> Result<String> {
             "stage path must include a stage name".to_string(),
         ));
     }
-    if stage_name == STAGE_PLACEHOLDER {
-        return Err(ErrorCode::BadArguments(
-            "placeholder @_databend_upload as location: should be used in streaming_load handler or replaced in client.".to_string(),
-        ));
+    if stage_name == LEGACY_STREAMING_LOAD_PLACEHOLDER {
+        return Err(streaming_load_placeholder_error(stage_name));
     }
     if stage_name.contains('/') {
         return Err(ErrorCode::BadArguments(format!(
@@ -246,6 +244,17 @@ where
     A::Target: TableContextAuthorization,
 {
     pub async fn resolve_connection(&self, name: &str) -> Result<UserDefinedConnection> {
+        let connection = self.get_connection(name).await?;
+        self.authorization
+            .record_connection_access(&connection.name);
+        Ok(connection)
+    }
+
+    pub async fn check_connection_exists(&self, name: &str) -> Result<()> {
+        self.get_connection(name).await.map(|_| ())
+    }
+
+    async fn get_connection(&self, name: &str) -> Result<UserDefinedConnection> {
         if self
             .settings
             .get_enable_experimental_connection_privilege_check()?
@@ -274,7 +283,7 @@ where
         usage: &str,
     ) -> Result<StorageParams> {
         self.resolve_uri_connection(uri).await?;
-        Ok(parse_storage_params_from_uri(uri, usage).await?)
+        parse_storage_params_from_uri(uri, usage, self.storage_allow_insecure).await
     }
 
     #[async_backtrace::framed]
@@ -287,7 +296,7 @@ where
         } else {
             None
         };
-        get_storage_params_from_options(options, connection).await
+        get_storage_params_from_options(options, connection, self.storage_allow_insecure).await
     }
 
     #[async_backtrace::framed]
@@ -296,7 +305,7 @@ where
         uri: &mut UriLocation,
     ) -> Result<(StorageParams, String)> {
         self.resolve_uri_connection(uri).await?;
-        Ok(parse_uri_location(uri).await?)
+        parse_uri_location(uri, self.storage_allow_insecure).await
     }
 
     async fn resolve_uri_connection(&self, uri: &mut UriLocation) -> Result<()> {
@@ -319,16 +328,25 @@ where
             FileLocation::Stage(location) => self.resolve_stage_location(&location, access).await,
             FileLocation::Uri(mut uri) => {
                 let (storage_params, path) = self.resolve_uri_location(&mut uri).await?;
-                if !storage_params.is_secure() && !self.storage_allow_insecure {
-                    Err(ErrorCode::StorageInsecure(
-                        "copy from insecure storage is not allowed",
-                    ))
-                } else {
-                    let stage_info = StageInfo::new_external_stage(storage_params, true);
-                    Ok((stage_info, path))
-                }
+                let stage_info = StageInfo::new_external_stage(storage_params, true);
+                Ok((stage_info, path))
             }
         }
+    }
+
+    #[async_backtrace::framed]
+    pub async fn resolve_data_file_location(
+        &self,
+        location: &FileLocation,
+        access: StagePathAccess,
+        file_format: Option<FileFormatParams>,
+    ) -> Result<(StageInfo, String)> {
+        let (mut stage, path) = self.resolve_file_location(location, access).await?;
+        if let Some(file_format) = file_format {
+            stage.file_format_params = file_format;
+        }
+        ensure_query_file_format_supported(&stage.file_format_params)?;
+        Ok((stage, path))
     }
 }
 
@@ -365,17 +383,31 @@ impl<A> StageResolver<A> {
                 .get_stage(&self.tenant, &stage_name)
                 .await?
         };
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
-            // History log transform queries use the internal history stage.
-            // Enable credential chain at runtime since the flag is not persisted in meta.
+        if is_history_log_stage(&stage) {
+            // History log transform queries use the history stage built from
+            // server config. Enable credential chain at runtime since the flag
+            // is not persisted in meta.
             stage.allow_credential_chain = true;
         }
 
         validate_stage_path_traversal(self.settings.as_ref(), &path, access.is_write())?;
 
         debug!("parsed stage: {stage:?}, path: {path}");
+        Ok((stage, path))
+    }
+
+    #[async_backtrace::framed]
+    pub async fn resolve_data_stage_location(
+        &self,
+        location: &str,
+        access: StagePathAccess,
+        file_format: Option<FileFormatParams>,
+    ) -> Result<(StageInfo, String)> {
+        let (mut stage, path) = self.resolve_stage_location(location, access).await?;
+        if let Some(file_format) = file_format {
+            stage.file_format_params = file_format;
+        }
+        ensure_query_file_format_supported(&stage.file_format_params)?;
         Ok((stage, path))
     }
 

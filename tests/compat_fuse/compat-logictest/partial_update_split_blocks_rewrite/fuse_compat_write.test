@@ -1,0 +1,14 @@
+# The older query cannot change the table or vacuum it: each reads the segment
+# first, and fails before it writes or deletes anything.
+
+statement error unknown segment version 5
+UPDATE compat_split_blocks SET c = 'old' WHERE id = 150
+
+statement error unknown segment version 5
+DELETE FROM compat_split_blocks WHERE id = 150
+
+statement ok
+SET data_retention_time_in_days = 0
+
+statement error unknown segment version 5
+VACUUM TABLE compat_split_blocks

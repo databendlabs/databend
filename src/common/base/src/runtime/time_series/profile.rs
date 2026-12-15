@@ -14,13 +14,13 @@
 
 use std::mem;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use concurrent_queue::ConcurrentQueue;
-use once_cell::sync::OnceCell;
 use serde::Serialize;
 
 // 1 second in milliseconds
@@ -39,7 +39,7 @@ pub struct TimeSeriesProfileDesc {
     name: &'static str,
     index: u32,
 }
-pub static TIME_SERIES_PROFILES_DESC: OnceCell<Arc<Vec<TimeSeriesProfileDesc>>> = OnceCell::new();
+pub static TIME_SERIES_PROFILES_DESC: OnceLock<Arc<Vec<TimeSeriesProfileDesc>>> = OnceLock::new();
 
 pub fn get_time_series_profile_desc() -> Arc<Vec<TimeSeriesProfileDesc>> {
     TIME_SERIES_PROFILES_DESC

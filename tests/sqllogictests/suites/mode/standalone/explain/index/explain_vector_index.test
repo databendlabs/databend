@@ -1,3 +1,7 @@
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 drop database if exists test_vector_index_db
 
@@ -45,15 +49,18 @@ RowFetch
 ├── output columns: [t._vector_score (#2), t._row_id (#3), t.id (#0)]
 ├── columns to fetch: [id]
 ├── estimated rows: 5.00
-└── Limit
+└── TopN(Final)
     ├── output columns: [t._vector_score (#2), t._row_id (#3)]
+    ├── sort keys: [_vector_score ASC NULLS LAST]
     ├── limit: 5
     ├── offset: 0
     ├── estimated rows: 5.00
-    └── Sort(Single)
+    └── TopN(Partial)
         ├── output columns: [t._vector_score (#2), t._row_id (#3)]
         ├── sort keys: [_vector_score ASC NULLS LAST]
-        ├── estimated rows: 16.00
+        ├── limit: 5
+        ├── offset: 0
+        ├── estimated rows: 5.00
         └── TableScan
             ├── table: default.test_vector_index_db.t
             ├── scan id: 0
@@ -62,7 +69,7 @@ RowFetch
             ├── read size: 0
             ├── partitions total: 4
             ├── partitions scanned: 3
-            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, topn pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 3 cost: <slt:ignore>>]
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 3 cost: <slt:ignore>>]
             ├── push downs: [filters: [], limit: 5]
             └── estimated rows: 16.00
 
@@ -73,15 +80,18 @@ RowFetch
 ├── output columns: [t._vector_score (#2), t._row_id (#3), t.id (#0)]
 ├── columns to fetch: [id]
 ├── estimated rows: 3.00
-└── Limit
+└── TopN(Final)
     ├── output columns: [t._vector_score (#2), t._row_id (#3)]
+    ├── sort keys: [_vector_score DESC NULLS LAST]
     ├── limit: 3
     ├── offset: 0
     ├── estimated rows: 3.00
-    └── Sort(Single)
+    └── TopN(Partial)
         ├── output columns: [t._vector_score (#2), t._row_id (#3)]
         ├── sort keys: [_vector_score DESC NULLS LAST]
-        ├── estimated rows: 16.00
+        ├── limit: 3
+        ├── offset: 0
+        ├── estimated rows: 3.00
         └── TableScan
             ├── table: default.test_vector_index_db.t
             ├── scan id: 0
@@ -90,10 +100,13 @@ RowFetch
             ├── read size: 0
             ├── partitions total: 4
             ├── partitions scanned: 2
-            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, topn pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 2 cost: <slt:ignore>>]
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 2 cost: <slt:ignore>>]
             ├── push downs: [filters: [], limit: 3]
             └── estimated rows: 16.00
 
+# The Float32 score must be widened for the Float64 threshold; 0.1 cannot be
+# rounded to Float32. The cast currently uses unknown-expression selectivity
+# (0.2), rather than the bare derived column's lower-bound estimate (0.5).
 query T
 EXPLAIN SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t WHERE similarity > 0.1 ORDER BY similarity ASC LIMIT 3;
 ----
@@ -101,19 +114,22 @@ RowFetch
 ├── output columns: [t._vector_score (#2), t._row_id (#3), t.id (#0)]
 ├── columns to fetch: [id]
 ├── estimated rows: 3.00
-└── Limit
+└── TopN(Final)
     ├── output columns: [t._vector_score (#2), t._row_id (#3)]
+    ├── sort keys: [_vector_score ASC NULLS LAST]
     ├── limit: 3
     ├── offset: 0
     ├── estimated rows: 3.00
-    └── Sort(Single)
+    └── TopN(Partial)
         ├── output columns: [t._vector_score (#2), t._row_id (#3)]
         ├── sort keys: [_vector_score ASC NULLS LAST]
-        ├── estimated rows: 8.00
+        ├── limit: 3
+        ├── offset: 0
+        ├── estimated rows: 3.00
         └── Filter
             ├── output columns: [t._vector_score (#2), t._row_id (#3)]
-            ├── filters: [t._vector_score (#2) > 0.1]
-            ├── estimated rows: 8.00
+            ├── filters: [CAST(t._vector_score (#2) AS Float64) > 0.1]
+            ├── estimated rows: 3.20
             └── TableScan
                 ├── table: default.test_vector_index_db.t
                 ├── scan id: 0
@@ -122,9 +138,40 @@ RowFetch
                 ├── read size: 0
                 ├── partitions total: 4
                 ├── partitions scanned: 3
-                ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 3 cost: <slt:ignore>>]
-                ├── push downs: [filters: [t._vector_score (#2) > 0.1], limit: 3]
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 4 to 4 cost: <slt:ignore>>, blocks: <range pruning: 4 to 4 cost: <slt:ignore>, vector pruning: 4 to 3 cost: <slt:ignore>>]
+                ├── push downs: [filters: [CAST(t._vector_score (#2) AS Float64) > 0.1], limit: 3]
                 └── estimated rows: 16.00
+
+# A filter on another column is pushed down with the TopN: the vector index
+# pruner evaluates it per block before the search, after range pruning drops the
+# segments it rejects whole. The filter runs again after reading, so the scan
+# reads `id` and there is no RowFetch.
+query T
+EXPLAIN SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t WHERE id > 8 ORDER BY similarity ASC LIMIT 5;
+----
+TopN(Final)
+├── output columns: [t.id (#0), t._vector_score (#2)]
+├── sort keys: [_vector_score ASC NULLS LAST]
+├── limit: 5
+├── offset: 0
+├── estimated rows: 5.00
+└── TopN(Partial)
+    ├── output columns: [t.id (#0), t._vector_score (#2)]
+    ├── sort keys: [_vector_score ASC NULLS LAST]
+    ├── limit: 5
+    ├── offset: 0
+    ├── estimated rows: 5.00
+    └── TableScan
+        ├── table: default.test_vector_index_db.t
+        ├── scan id: 0
+        ├── output columns: [id (#0), _vector_score (#2)]
+        ├── read rows: 8
+        ├── read size: <slt:ignore>
+        ├── partitions total: 4
+        ├── partitions scanned: 2
+        ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 4 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, vector pruning: 2 to 2 cost: <slt:ignore>>]
+        ├── push downs: [filters: [is_true(t.id (#0) > 8)], limit: 5]
+        └── estimated rows: <slt:ignore>
 
 statement ok
 CREATE TABLE IF NOT EXISTS t2(id Int, embedding1 Vector(4), embedding2 Vector(4), VECTOR INDEX idx1 (embedding1) distance='l1,l2', VECTOR INDEX idx2 (embedding2) distance='cosine') Engine = Fuse;
@@ -150,15 +197,18 @@ RowFetch
 ├── output columns: [t2._vector_score (#3), t2._row_id (#4), t2.id (#0)]
 ├── columns to fetch: [id]
 ├── estimated rows: 1.00
-└── Limit
+└── TopN(Final)
     ├── output columns: [t2._vector_score (#3), t2._row_id (#4)]
+    ├── sort keys: [_vector_score ASC NULLS LAST]
     ├── limit: 1
     ├── offset: 0
     ├── estimated rows: 1.00
-    └── Sort(Single)
+    └── TopN(Partial)
         ├── output columns: [t2._vector_score (#3), t2._row_id (#4)]
         ├── sort keys: [_vector_score ASC NULLS LAST]
-        ├── estimated rows: 8.00
+        ├── limit: 1
+        ├── offset: 0
+        ├── estimated rows: 1.00
         └── TableScan
             ├── table: default.test_vector_index_db.t2
             ├── scan id: 0
@@ -167,7 +217,7 @@ RowFetch
             ├── read size: 0
             ├── partitions total: 2
             ├── partitions scanned: 1
-            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, topn pruning: 2 to 2 cost: <slt:ignore>, vector pruning: 2 to 1 cost: <slt:ignore>>]
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, vector pruning: 2 to 1 cost: <slt:ignore>>]
             ├── push downs: [filters: [], limit: 1]
             └── estimated rows: 8.00
 
@@ -178,15 +228,18 @@ RowFetch
 ├── output columns: [t2._vector_score (#3), t2._row_id (#4), t2.id (#0)]
 ├── columns to fetch: [id]
 ├── estimated rows: 1.00
-└── Limit
+└── TopN(Final)
     ├── output columns: [t2._vector_score (#3), t2._row_id (#4)]
+    ├── sort keys: [_vector_score ASC NULLS LAST]
     ├── limit: 1
     ├── offset: 0
     ├── estimated rows: 1.00
-    └── Sort(Single)
+    └── TopN(Partial)
         ├── output columns: [t2._vector_score (#3), t2._row_id (#4)]
         ├── sort keys: [_vector_score ASC NULLS LAST]
-        ├── estimated rows: 8.00
+        ├── limit: 1
+        ├── offset: 0
+        ├── estimated rows: 1.00
         └── TableScan
             ├── table: default.test_vector_index_db.t2
             ├── scan id: 0
@@ -195,7 +248,7 @@ RowFetch
             ├── read size: 0
             ├── partitions total: 2
             ├── partitions scanned: 1
-            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, topn pruning: 2 to 2 cost: <slt:ignore>, vector pruning: 2 to 1 cost: <slt:ignore>>]
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, vector pruning: 2 to 1 cost: <slt:ignore>>]
             ├── push downs: [filters: [], limit: 1]
             └── estimated rows: 8.00
 

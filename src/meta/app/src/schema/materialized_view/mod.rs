@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_meta_client::types::SeqV;
 
@@ -25,9 +28,8 @@ mod source_table_mv_ident;
 
 pub use mv_definition_ident::MVDefinitionIdent;
 pub use mv_definition_ident::MVDefinitionResource;
-pub use mv_source_binding_version_ident::MVSourceBindingVersion;
-pub use mv_source_binding_version_ident::MVSourceBindingVersionIdent;
-pub use mv_source_binding_version_ident::MVSourceBindingVersionResource;
+pub use mv_source_binding_version_ident::LegacyMVSourceBindingVersionIdent;
+pub use mv_source_binding_version_ident::LegacyMVSourceBindingVersionResource;
 pub use source_table_mv_ident::MVSourceBinding;
 pub use source_table_mv_ident::SourceTableMV;
 pub use source_table_mv_ident::SourceTableMVIdent;
@@ -36,9 +38,65 @@ pub use source_table_mv_ident::SourceTableMVResource;
 pub const MATERIALIZED_VIEW_ENGINE: &str = "MATERIALIZED_VIEW";
 /// Internal table option containing the source table ID of a materialized view.
 pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID: &str = "materialized_view_source_table_id";
+/// Internal table option containing the source table sequence captured when the MV was created
+/// or last refreshed.
+pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ: &str = "materialized_view_source_table_seq";
+/// Internal table option holding why the MV is invalid; absent while it is valid. Never cleared.
+pub const OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON: &str = "materialized_view_invalid_reason";
+/// Internal table option holding the source columns the MV reads, as JSON.
+pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS: &str = "materialized_view_source_columns";
+/// Internal table option on a source table: how many materialized views read it.
+///
+/// Written by the meta API only: `0` when a FUSE table is created, the number of source bindings
+/// whenever CREATE or DROP of a materialized view changes them, and on the first metadata commit
+/// of a table created before the option existed. Absent means unknown, so readers must list the
+/// bindings. A count may exceed the bindings (garbage collection removes bindings without
+/// rewriting the source), never fall below them while every writer records it.
+pub const OPT_KEY_MATERIALIZED_VIEW_COUNT: &str = "materialized_view_count";
+/// Hidden physical column used to match source DELETE/UPDATE rows during refresh.
+pub const MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN: &str = "_mv_source_row_id";
 
 pub fn is_materialized_view_engine(engine: &str) -> bool {
     engine == MATERIALIZED_VIEW_ENGINE
+}
+
+/// A source column the MV reads, as recorded at CREATE.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MVSourceColumn {
+    pub id: u32,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+}
+
+impl MVSourceColumn {
+    pub fn from_field(field: &TableField) -> Self {
+        MVSourceColumn {
+            id: field.column_id,
+            name: field.name.clone(),
+            data_type: field.data_type.sql_name_explicit_null(),
+        }
+    }
+
+    /// All columns of `schema`, for an MV of an older version.
+    pub fn from_schema(schema: &TableSchema) -> Vec<Self> {
+        schema.fields().iter().map(Self::from_field).collect()
+    }
+
+    pub fn encode(columns: &[Self]) -> String {
+        serde_json::to_string(columns).expect("serializing MV source columns cannot fail")
+    }
+
+    /// Whether a recorded column is missing or changed in `schema`.
+    pub fn changed(recorded: &[Self], schema: &TableSchema) -> bool {
+        recorded.iter().any(|column| {
+            schema
+                .fields()
+                .iter()
+                .find(|field| field.column_id == column.id)
+                .is_none_or(|field| &Self::from_field(field) != column)
+        })
+    }
 }
 
 impl TableMeta {
@@ -59,6 +117,81 @@ impl TableMeta {
             )))
         })
     }
+
+    /// `None` for an MV of an older version.
+    pub fn materialized_view_source_columns(
+        &self,
+    ) -> Result<Option<Vec<MVSourceColumn>>, AppError> {
+        let Some(columns) = self.options.get(OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS) else {
+            return Ok(None);
+        };
+        serde_json::from_str(columns).map(Some).map_err(|error| {
+            AppError::InvalidMaterializedView(InvalidMaterializedView::new(format!(
+                "invalid table option {OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS}: {error}"
+            )))
+        })
+    }
+
+    /// `false` when the MV records no source columns.
+    pub fn is_materialized_view_source_schema_changed(
+        &self,
+        schema: &TableSchema,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .materialized_view_source_columns()?
+            .is_some_and(|recorded| MVSourceColumn::changed(&recorded, schema)))
+    }
+
+    /// Return the source table sequence recorded by a materialized view.
+    pub fn materialized_view_source_table_seq(&self) -> Result<u64, AppError> {
+        let source_table_seq = self
+            .options
+            .get(OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ)
+            .ok_or_else(|| {
+                AppError::InvalidMaterializedView(InvalidMaterializedView::new(format!(
+                    "missing required table option {OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ}"
+                )))
+            })?;
+
+        source_table_seq.parse::<u64>().map_err(|_| {
+            AppError::InvalidMaterializedView(InvalidMaterializedView::new(format!(
+                "invalid table option {OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ}: '{source_table_seq}'"
+            )))
+        })
+    }
+
+    /// Why the MV is invalid; `None` while it is valid.
+    pub fn materialized_view_invalid_reason(&self) -> Option<&str> {
+        self.options
+            .get(OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON)
+            .map(String::as_str)
+    }
+
+    pub fn is_valid_materialized_view(&self) -> bool {
+        self.materialized_view_invalid_reason().is_none()
+    }
+
+    /// The number of materialized views reading this table, see
+    /// [`OPT_KEY_MATERIALIZED_VIEW_COUNT`]. `None` when it is not recorded or not a number.
+    pub fn materialized_view_count(&self) -> Option<u64> {
+        self.options
+            .get(OPT_KEY_MATERIALIZED_VIEW_COUNT)?
+            .parse::<u64>()
+            .ok()
+    }
+
+    /// Whether a materialized view may read this table: `false` only when the recorded count is
+    /// 0, so a caller can skip listing the source bindings.
+    pub fn may_have_materialized_views(&self) -> bool {
+        self.materialized_view_count() != Some(0)
+    }
+
+    pub fn set_materialized_view_count(&mut self, count: u64) {
+        self.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+            count.to_string(),
+        );
+    }
 }
 
 /// Definition associated with a materialized-view table.
@@ -77,25 +210,11 @@ pub struct MVDefinition {
 
 /// Materialized-view metadata supplied only while creating a table.
 ///
-/// `definition` is persisted as [`MVDefinition`].
-/// `expected_source_generation` binds that definition to the source metadata
-/// observed while binding. `create_table` compares it with the current semantic
-/// generation, then uses the freshly read version-key KV sequence as its
-/// transaction condition. It is not persisted in the MV `TableMeta`.
-/// A source `TableMeta` sequence is intentionally not carried here because
-/// ordinary source-table writes advance it without invalidating the bound
-/// schema. `create_table` reads the current source `TableMeta` itself to reject
-/// a missing or dropped source.
+/// `definition` is persisted as [`MVDefinition`]. `create_table` reads the
+/// current source `TableMeta` itself to reject a missing or dropped source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreateMaterializedViewMeta {
     pub definition: MVDefinition,
-    /// Semantic source binding generation observed while binding.
-    ///
-    /// A missing version key is generation 0. MV-invalidating source DDL
-    /// increments the stored generation, rejecting a CREATE bound before that
-    /// DDL. The version key's KV sequence is intentionally kept inside the
-    /// Meta API as a transaction CAS token.
-    pub expected_source_generation: u64,
 }
 
 /// Complete metadata needed to use one materialized view.
@@ -106,9 +225,49 @@ pub struct MVInfo {
     pub table_meta: SeqV<TableMeta>,
 }
 
+/// Safe equality constraints accepted by the materialized-view listing API.
+///
+/// `None` means that the caller did not extract a necessary constraint for that field. The API
+/// applies these constraints only to prune candidates; SQL callers must still evaluate their
+/// complete filter expression.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MaterializedViewListFilter {
+    pub materialized_view_ids: Option<BTreeSet<u64>>,
+    pub database_names: Option<BTreeSet<String>>,
+    pub names: Option<BTreeSet<String>>,
+    pub source_table_ids: Option<BTreeSet<u64>>,
+}
+
+/// Source metadata collected for one listed materialized view.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedMVSource {
+    pub table_id: u64,
+    /// Current database identity resolved from the source table's ID-to-name mapping.
+    pub database_id: Option<u64>,
+    pub database_name: Option<String>,
+    pub table_name: Option<String>,
+    /// Whether source `TableMeta` exists and is not soft-dropped, and its database is not dropped.
+    pub is_active: bool,
+    /// Whether the source's current database is dropped. `is_active` is false in that case too;
+    /// this flag only tells management paths which of the two was dropped.
+    pub database_dropped: bool,
+}
+
+/// Complete metadata needed by management and system-table listing paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedMaterializedView {
+    pub mv: MVInfo,
+    pub database_id: u64,
+    pub database_name: String,
+    pub name: String,
+    pub source: ListedMVSource,
+}
+
 #[cfg(test)]
 mod tests {
+    use super::OPT_KEY_MATERIALIZED_VIEW_COUNT;
     use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
+    use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ;
     use crate::schema::TableMeta;
 
     #[test]
@@ -128,5 +287,48 @@ mod tests {
             "42".to_string(),
         );
         assert_eq!(table_meta.materialized_view_source_table_id().unwrap(), 42);
+    }
+
+    #[test]
+    fn test_materialized_view_source_table_seq() {
+        let mut table_meta = TableMeta::default();
+
+        assert!(table_meta.materialized_view_source_table_seq().is_err());
+
+        table_meta.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ.to_string(),
+            "invalid".to_string(),
+        );
+        assert!(table_meta.materialized_view_source_table_seq().is_err());
+
+        table_meta.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ.to_string(),
+            "42".to_string(),
+        );
+        assert_eq!(table_meta.materialized_view_source_table_seq().unwrap(), 42);
+    }
+
+    #[test]
+    fn test_materialized_view_count() {
+        let mut table_meta = TableMeta::default();
+
+        // A table of an older version records no count: it may have materialized views.
+        assert_eq!(table_meta.materialized_view_count(), None);
+        assert!(table_meta.may_have_materialized_views());
+
+        table_meta.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+            "invalid".to_string(),
+        );
+        assert_eq!(table_meta.materialized_view_count(), None);
+        assert!(table_meta.may_have_materialized_views());
+
+        table_meta.set_materialized_view_count(0);
+        assert_eq!(table_meta.materialized_view_count(), Some(0));
+        assert!(!table_meta.may_have_materialized_views());
+
+        table_meta.set_materialized_view_count(2);
+        assert_eq!(table_meta.materialized_view_count(), Some(2));
+        assert!(table_meta.may_have_materialized_views());
     }
 }

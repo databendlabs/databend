@@ -16,6 +16,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use chrono::DateTime;
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -137,7 +138,7 @@ impl Table for TaskDependentsTable {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(
             |output| {
@@ -206,7 +207,7 @@ impl TaskDependentsSource {
             predecessors.push(task.after.clone());
             state.push(task.status.to_string());
             definition.push(task.query_text.clone());
-            condition_text.push(task.condition_text.clone());
+            condition_text.push(task.condition_text);
         }
 
         Ok(DataBlock::new_from_columns(vec![

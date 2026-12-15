@@ -15,7 +15,9 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::FunctionContext;
 
+use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::binder::JoinPredicate;
 use crate::optimizer::ir::Matcher;
@@ -44,14 +46,16 @@ use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
+use crate::plans::as_runtime_filter_predicate;
 
 pub struct RulePushDownFilterJoin {
     matchers: Vec<Matcher>,
     metadata: MetadataRef,
+    func_ctx: FunctionContext,
 }
 
 impl RulePushDownFilterJoin {
-    pub fn new(metadata: MetadataRef) -> Self {
+    pub fn new(metadata: MetadataRef, func_ctx: FunctionContext) -> Self {
         Self {
             // Filter
             //  \
@@ -67,6 +71,7 @@ impl RulePushDownFilterJoin {
                 }],
             }],
             metadata,
+            func_ctx,
         }
     }
 }
@@ -85,7 +90,8 @@ impl Rule for RulePushDownFilterJoin {
         }
 
         // Second, try to convert outer join to inner join
-        let (s_expr, outer_to_inner) = outer_join_to_inner_join(s_expr, self.metadata.clone())?;
+        let (s_expr, outer_to_inner) =
+            outer_join_to_inner_join(s_expr, self.metadata.clone(), &self.func_ctx)?;
 
         // Third, check if can convert mark join to semi join
         let (s_expr, mark_to_semi) = convert_mark_to_semi_join(&s_expr, self.metadata.clone())?;
@@ -100,7 +106,8 @@ impl Rule for RulePushDownFilterJoin {
         }
 
         // Finally, push down filter to join.
-        let (need_push, mut result) = try_push_down_filter_join(&s_expr, self.metadata.clone())?;
+        let (need_push, mut result) =
+            try_push_down_filter_join(&s_expr, self.metadata.clone(), &self.func_ctx)?;
         if !need_push && !outer_to_inner && !mark_to_semi {
             return Ok(());
         }
@@ -116,7 +123,44 @@ impl Rule for RulePushDownFilterJoin {
     }
 }
 
-fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(bool, SExpr)> {
+/// A runtime filter predicate only removes rows whose probe key cannot match the build side
+/// of the join that created it, and that join rejects NULL keys. If the key is NULL for every
+/// row that this outer join extends with NULLs, filtering the null-supplying input first
+/// cannot change the rows that reach the originating join with a matchable key.
+fn can_push_runtime_filter_into_null_supplying_side(
+    predicate: &ScalarExpr,
+    null_supplying_columns: &ColumnSet,
+    join_type: &JoinType,
+    metadata: MetadataRef,
+    func_ctx: &FunctionContext,
+) -> Result<bool> {
+    // Single joins report an error for multiple matches; removing matches could hide it.
+    if !matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full) {
+        return Ok(false);
+    }
+    let Some((_, probe_key)) = as_runtime_filter_predicate(predicate) else {
+        return Ok(false);
+    };
+    let key_is_not_null = ScalarExpr::FunctionCall(FunctionCall::new(
+        None,
+        "is_not_null".to_string(),
+        vec![],
+        vec![probe_key.clone()],
+    )?);
+    can_filter_null(
+        &key_is_not_null,
+        null_supplying_columns,
+        join_type,
+        metadata,
+        func_ctx,
+    )
+}
+
+fn try_push_down_filter_join(
+    s_expr: &SExpr,
+    metadata: MetadataRef,
+    func_ctx: &FunctionContext,
+) -> Result<(bool, SExpr)> {
     // Extract or predicates from Filter to push down them to join.
     // For example: `select * from t1, t2 where (t1.a=1 and t2.b=2) or (t1.a=2 and t2.b=1)`
     // The predicate will be rewritten to `((t1.a=1 and t2.b=2) or (t1.a=2 and t2.b=1)) and (t1.a=1 or t1.a=2) and (t2.b=2 or t2.b=1)`
@@ -124,6 +168,10 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
     let mut predicates = rewrite_predicates(s_expr)?;
     let join_expr = s_expr.child(0)?;
     let mut join: Join = join_expr.plan().clone().try_into()?;
+    // A predicate moved into an input would also filter the rows that the join conditions see.
+    if join.depends_on_other_rows() {
+        return Ok((false, s_expr.clone()));
+    }
 
     let rel_expr = RelExpr::with_s_expr(join_expr);
     let left_prop = rel_expr.derive_relational_prop_child(0)?;
@@ -141,6 +189,15 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
             visitor.visit(predicate)?;
         }
     }
+    // A join converted from a single join still reports an error when the single side has
+    // several matches for a row. A filter on that side could remove matches and hide the
+    // error, so it stays above the join. Predicates inferred through the join equalities
+    // below remain safe: they cannot remove a match of any row that the filter keeps.
+    let (single_side_is_left, single_side_is_right) = match join.single_to_inner {
+        Some(JoinType::LeftSingle) => (false, true),
+        Some(JoinType::RightSingle) => (true, false),
+        _ => (false, false),
+    };
     let original_predicates_count = predicates.len();
     let mut original_predicates = vec![];
     let mut left_push_down = vec![];
@@ -157,6 +214,17 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
             JoinPredicate::ALL(_) => {
                 push_down_predicates.push(predicate);
             }
+            JoinPredicate::Left(_) if single_side_is_left => original_predicates.push(predicate),
+            JoinPredicate::Right(_) if single_side_is_right => original_predicates.push(predicate),
+            // An ANY outer join is never converted to an inner join. Filtering its
+            // null-supplying input could turn a matched row into a NULL-extended row that the
+            // predicate accepts, such as `coalesce(r.v, 0) = 0`.
+            JoinPredicate::Left(_) if join.join_type == JoinType::RightAny => {
+                original_predicates.push(predicate)
+            }
+            JoinPredicate::Right(_) if join.join_type == JoinType::LeftAny => {
+                original_predicates.push(predicate)
+            }
             JoinPredicate::Left(_) => {
                 if matches!(
                     join.join_type,
@@ -167,6 +235,13 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
                         &left_prop.output_columns,
                         &join.join_type,
                         metadata.clone(),
+                        func_ctx,
+                    )? || can_push_runtime_filter_into_null_supplying_side(
+                        &predicate,
+                        &left_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
                     )? {
                         left_push_down.push(predicate);
                     } else {
@@ -186,6 +261,13 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
                         &right_prop.output_columns,
                         &join.join_type,
                         metadata.clone(),
+                        func_ctx,
+                    )? || can_push_runtime_filter_into_null_supplying_side(
+                        &predicate,
+                        &right_prop.output_columns,
+                        &join.join_type,
+                        metadata.clone(),
+                        func_ctx,
                     )? {
                         right_push_down.push(predicate);
                     } else {
@@ -226,12 +308,12 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
         for equi_condition in join.equi_conditions.iter() {
             let left = equi_condition.left.clone();
             let right = equi_condition.right.clone();
-            push_down_predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: String::from(ComparisonOp::Equal.to_func_name()),
-                params: vec![],
-                arguments: vec![left, right],
-            }));
+            push_down_predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                String::from(ComparisonOp::Equal.to_func_name()),
+                vec![],
+                vec![left, right],
+            )?));
         }
         join.equi_conditions.clear();
         match join.join_type {
@@ -273,19 +355,27 @@ fn try_push_down_filter_join(s_expr: &SExpr, metadata: MetadataRef) -> Result<(b
             JoinPredicate::Right(_) => {
                 right_push_down.push(predicate);
             }
-            JoinPredicate::Both { left, right, .. } => {
+            JoinPredicate::Both {
+                left,
+                right,
+                is_equal_op: true,
+            } => {
                 join.equi_conditions.push(JoinEquiCondition::new(
                     left.into_owned(),
                     right.into_owned(),
                     false,
                 ));
             }
+            // A comparison other than `=` is not a hash key; keep it as a join condition.
+            JoinPredicate::Both {
+                is_equal_op: false, ..
+            } => non_equi_predicates.push(predicate),
             _ => original_predicates.push(predicate),
         }
     }
     join.non_equi_conditions.extend(non_equi_predicates);
     if !all_push_down.is_empty() {
-        left_push_down.extend(all_push_down.to_vec());
+        left_push_down.extend(all_push_down.clone());
         right_push_down.extend(all_push_down);
     }
 

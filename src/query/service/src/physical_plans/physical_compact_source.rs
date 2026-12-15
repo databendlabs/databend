@@ -14,8 +14,10 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_base::runtime::Runtime;
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -35,11 +37,15 @@ use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
+use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
 use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use crate::interpreters::common::check_expected_table_id;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
@@ -97,13 +103,17 @@ impl IPhysicalPlan for CompactSource {
 
         let is_lazy = self.parts.partitions_type() == PartInfoType::LazyLevel;
         let thresholds = table.get_block_thresholds();
-        let cluster_key_id = table.physical_cluster_key_id();
+        let cluster_key_info = table.cluster_key_info();
         let partition_key_count = table.partition_key_count();
+        let partition_key_id = table.partition_key_id();
+        let virtual_column_layout_policy = table.virtual_column_layout_policy();
         let mut max_threads = builder.settings.get_max_threads()? as usize;
 
         if is_lazy {
             let query_ctx = builder.ctx.clone();
             let dal = table.get_operator();
+            let column_defaults =
+                Arc::new(ColumnDefaults::new(builder.ctx.clone(), table.schema()));
 
             let lazy_parts = self
                 .parts
@@ -125,10 +135,13 @@ impl IPhysicalPlan for CompactSource {
                             let partitions = BlockCompactMutator::build_compact_tasks(
                                 ctx.clone(),
                                 dal.clone(),
-                                cluster_key_id,
+                                cluster_key_info,
                                 partition_key_count,
+                                partition_key_id,
                                 thresholds,
+                                virtual_column_layout_policy,
                                 lazy_parts,
+                                column_defaults,
                             )
                             .await?;
 
@@ -147,7 +160,7 @@ impl IPhysicalPlan for CompactSource {
         let block_reader = table.create_block_reader(
             builder.ctx.clone(),
             Projection::Columns(table.all_column_indices()),
-            false,
+            CachePolicy::READ_ONLY,
         )?;
         let stream_ctx = if table.change_tracking_enabled() {
             Some(StreamContext::try_create(
@@ -163,11 +176,8 @@ impl IPhysicalPlan for CompactSource {
         // Add source pipe.
         builder.main_pipeline.add_source(
             |output| {
-                let source = databend_common_storages_fuse::operations::CompactSource::create(
-                    builder.ctx.clone(),
-                    block_reader.clone(),
-                    1,
-                );
+                let source =
+                    FuseCompactSource::create(builder.ctx.clone(), block_reader.clone(), 1);
                 PrefetchAsyncSourcer::create(builder.ctx.get_scan_progress(), output, source)
             },
             max_threads,
@@ -181,6 +191,11 @@ impl IPhysicalPlan for CompactSource {
                 stream_ctx.clone(),
             )
         });
+        add_aggregate_state_reaggregate_transform(
+            &mut builder.main_pipeline,
+            table.engine(),
+            table.schema().as_ref(),
+        )?;
 
         // sort
         let cluster_stats_gen = table.cluster_gen_for_append(
@@ -232,14 +247,15 @@ impl PhysicalPlanBuilder {
             catalog,
             database,
             table,
+            expected_table_id,
             limit,
         } = compact_block;
 
         let tenant = self.ctx.get_tenant();
         let catalog = self.ctx.get_catalog(catalog).await?;
         let tbl = catalog.get_table(&tenant, database, table).await?;
-        // check mutability
-        tbl.check_mutable()?;
+        check_expected_table_id(tbl.get_id(), *expected_table_id)?;
+        tbl.check_mutable_for_maintenance()?;
 
         let table_info = tbl.get_table_info().clone();
 
@@ -263,8 +279,7 @@ impl PhysicalPlanBuilder {
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });
 
-        let is_distributed = (!self.ctx.get_cluster().is_empty())
-            && self.ctx.get_settings().get_enable_distributed_compact()?;
+        let is_distributed = !self.ctx.get_cluster().is_empty();
         if is_distributed {
             root = PhysicalPlan::new(Exchange {
                 input: root,
@@ -285,10 +300,10 @@ impl PhysicalPlanBuilder {
                 merge_meta,
             },
             update_stream_meta: vec![],
-            deduplicated_label: None,
             recluster_info: None,
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CommitSink"),
+            expected_ttl: None,
         });
 
         root.adjust_plan_id(&mut 0);

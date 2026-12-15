@@ -15,9 +15,8 @@
 #![allow(internal_features)]
 #![allow(clippy::ptr_arg)]
 #![feature(core_intrinsics)]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 #![feature(arbitrary_self_types)]
-#![feature(ptr_metadata)]
 #![feature(trusted_len)]
 
 extern crate core;
@@ -28,6 +27,7 @@ mod hashtable;
 mod keys_ref;
 mod lookup_hashtable;
 mod partitioned_hashtable;
+mod prehashed_table;
 mod row_ptr;
 mod short_string_hashtable;
 mod stack_hashtable;
@@ -102,7 +102,7 @@ pub type LookupHashMapIterMut<'a, K, const CAPACITY: usize, V> =
 
 pub use keys_ref::KeysRef;
 pub use partitioned_hashtable::hash2bucket;
+pub use prehashed_table::PrehashedKey;
+pub use prehashed_table::PrehashedTable;
 pub use row_ptr::RowPtr;
-pub use utils::Interval;
-pub use utils::MergeIntoBlockInfoIndex;
 pub use utils::fast_memcmp;

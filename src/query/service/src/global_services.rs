@@ -20,6 +20,7 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::GLOBAL_QUERIES_MANAGER;
 use databend_common_base::runtime::GlobalControlRuntime;
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::GlobalPruningRuntime;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_catalog::catalog::CatalogCreator;
 use databend_common_catalog::catalog::CatalogManager;
@@ -36,14 +37,13 @@ use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_storage::DataOperator;
 use databend_common_storage::ShareTableConfig;
-use databend_common_storages_hive::HiveCreator;
+use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_tracing::GlobalLogger;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_common_users::builtin::BuiltIn;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
 use databend_enterprise_resources_management::DummyResourcesManagement;
-use databend_meta_runtime::DatabendRuntime;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::TempDirManager;
 
@@ -56,8 +56,8 @@ use crate::catalogs::PaimonCreator;
 use crate::clusters::ClusterDiscovery;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
-use crate::locks::LockManager;
-use crate::pipelines::executor::GlobalQueriesExecutor;
+use crate::locks::CoordinationManager;
+use crate::pipelines::executor::QueryWorkerPool;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
@@ -83,6 +83,8 @@ impl GlobalServices {
         ee_mode: bool,
     ) -> Result<()> {
         StackTrace::pre_load_symbol();
+        // Fail at startup, not at the first query, if a `local_fn!` names no builtin function.
+        databend_common_functions::local::resolve_local_functions();
 
         // app name format: node_id[0..7]@cluster_id
         let app_name_shuffle = format!("databend-query-{}", config.query.common.cluster_id);
@@ -90,6 +92,30 @@ impl GlobalServices {
         // The order of initialization is very important
         // 1. global config init.
         GlobalConfig::init(config, version)?;
+
+        #[cfg(feature = "python-udf")]
+        databend_query_script_udf_support::PythonWorkerManager::init(
+            databend_query_script_udf_support::PythonWorkerConfig {
+                max_workers: config.query.common.python_udf_max_workers,
+                max_workers_per_tenant: config.query.common.python_udf_max_workers_per_tenant,
+                max_workers_per_query: config.query.common.python_udf_max_workers_per_query,
+                max_queued_queries: config.query.common.python_udf_max_queued_queries,
+                queue_timeout: std::time::Duration::from_secs(
+                    config.query.common.python_udf_queue_timeout_secs,
+                ),
+                execution_timeout: std::time::Duration::from_secs(
+                    config.query.common.python_udf_execution_timeout_secs,
+                ),
+                idle_timeout: std::time::Duration::from_secs(
+                    config.query.common.python_udf_worker_idle_timeout_secs,
+                ),
+            }
+            .resolve_limits(if config.query.common.num_cpus == 0 {
+                std::thread::available_parallelism().map_or(1, usize::from)
+            } else {
+                config.query.common.num_cpus as usize
+            })?,
+        )?;
 
         compress::GLOBAL_ENCODER.set_compress(config.meta.compress_values());
 
@@ -110,6 +136,11 @@ impl GlobalServices {
         );
         log_labels.insert("node_id".to_string(), config.query.node_id.clone());
         GlobalLogger::init(&app_name_shuffle, &config.log, log_labels);
+        // The config is loaded before logging is set up: a warning about it logged while loading
+        // reaches no log, so log it now.
+        if let Some(warning) = config.cache.deprecated_ownership_cache_warning() {
+            log::warn!("{warning}");
+        }
 
         // 3. runtime init.
         GlobalIORuntime::init(config.storage.num_cpus as usize)?;
@@ -133,7 +164,6 @@ impl GlobalServices {
 
             let catalog_creator: Vec<(CatalogType, Arc<dyn CatalogCreator>)> = vec![
                 (CatalogType::Iceberg, Arc::new(IcebergCreator)),
-                (CatalogType::Hive, Arc::new(HiveCreator)),
                 (CatalogType::Paimon, Arc::new(PaimonCreator)),
             ];
 
@@ -146,7 +176,7 @@ impl GlobalServices {
         ClientSessionManager::init(config).await?;
         DataExchangeManager::init()?;
         SessionManager::init(config)?;
-        LockManager::init()?;
+        CoordinationManager::init()?;
         TableHookScheduler::init(config.query.common.table_hook_async_max_concurrency)?;
         AuthMgr::init(config, version)?;
 
@@ -179,12 +209,15 @@ impl GlobalServices {
             &config.query.common.share_endpoint_auth_token_file,
             config.query.tenant_id.tenant_name().to_string(),
         )?;
+        // The shared pools are a share of the server memory limit. They are reclaimed when it
+        // is reached, so only while `max_memory_limit_enabled` enforces it.
         CacheManager::init(
             &config.cache,
-            &config.query.common.max_server_memory_usage,
+            &config.server_memory_limit(),
             config.query.tenant_id.tenant_name().to_string(),
             ee_mode,
         )?;
+        FuseCaches::init(&CacheManager::instance());
         TempDirManager::init(&config.spill, config.query.tenant_id.tenant_name())?;
 
         if let Some(addr) = config
@@ -201,13 +234,17 @@ impl GlobalServices {
             DummyResourcesManagement::init()?;
         }
 
-        if config.query.common.enable_queries_executor {
-            GlobalQueriesExecutor::init()?;
-        }
+        // Bound only the idle reserve, not the width or number of concurrent queries.
+        GlobalInstance::set(QueryWorkerPool::new(
+            num_cpus::get() * 4,
+            std::time::Duration::from_secs(10),
+        ));
+        // Queries prune on a global runtime, so they do not spawn and join pruning threads.
+        GlobalPruningRuntime::init(num_cpus::get())?;
 
         Self::init_workload_mgr(config).await?;
 
-        if config.log.history.on {
+        if config.log.history.enabled() {
             GlobalHistoryLog::init(config, version).await?;
         }
         #[cfg(feature = "task-support")]
@@ -232,16 +269,20 @@ impl GlobalServices {
         }
 
         GLOBAL_QUERIES_MANAGER.set_gc_handle(memory_gc_handle);
+        // The legacy cache backend keeps its old behavior: caches are not shrunk under pressure.
+        if config.cache.shared_memory_enabled {
+            let cache_manager = CacheManager::instance();
+            GLOBAL_QUERIES_MANAGER.set_reclaim_handle(move |relieved| {
+                cache_manager.shrink_for_pressure(relieved).freed
+            });
+        }
 
         Ok(())
     }
 
     async fn init_workload_mgr(config: &InnerConfig) -> Result<()> {
         let meta_api_provider = MetaStoreProvider::new(config.meta.to_meta_grpc_client_conf());
-        let meta_store = match meta_api_provider
-            .create_meta_store::<DatabendRuntime>()
-            .await
-        {
+        let meta_store = match meta_api_provider.create_default_meta_store().await {
             Ok(meta_store) => Ok(meta_store),
             Err(cause) => Err(ErrorCode::MetaServiceError(format!(
                 "Failed to create meta store: {}",
@@ -252,7 +293,7 @@ impl GlobalServices {
         let tenant = config.query.tenant_id.tenant_name().to_string();
         let workload_mgr = Arc::new(WorkloadMgr::create(meta_store, &tenant)?);
         GlobalInstance::set(workload_mgr.clone());
-        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr.clone()));
+        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr));
         Ok(())
     }
 }

@@ -15,9 +15,9 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
-use databend_common_management::RoleApi;
-use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::UserDefinedConnection;
+use databend_common_meta_app::principal::connection_ident;
+use databend_common_meta_app::tenant_key::errors::ExistError;
 use databend_common_sql::plans::CreateConnectionPlan;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
@@ -55,42 +55,52 @@ impl Interpreter for CreateConnectionInterpreter {
 
     #[fastrace::trace]
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        debug!("ctx.id" = self.ctx.get_id().as_str(); "create_connection_execute");
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            debug!("ctx.id" = self.ctx.get_id().as_str(); "create_connection_execute");
 
-        let plan = self.plan.clone();
-        let user_mgr = UserApiProvider::instance();
-        let conn = UserDefinedConnection::new(
-            &plan.name,
-            plan.storage_type.clone(),
-            plan.storage_params.clone(),
-        );
+            let plan = self.plan.clone();
+            let user_mgr = UserApiProvider::instance();
+            let conn = UserDefinedConnection::new(
+                &plan.name,
+                plan.storage_type.clone(),
+                plan.storage_params.clone(),
+            );
 
-        let tenant = self.ctx.get_tenant();
-        let _create_file_format = user_mgr
-            .add_connection(&tenant, conn, &plan.create_option)
-            .await?;
-
-        // Grant ownership as the current role
-        if self
-            .ctx
-            .get_settings()
-            .get_enable_experimental_connection_privilege_check()?
-        {
-            if let Some(current_role) = self.ctx.get_current_role() {
-                let role_api = UserApiProvider::instance().role_api(&tenant);
-                role_api
-                    .grant_ownership(
-                        &OwnershipObject::Connection {
-                            name: self.plan.name.clone(),
-                        },
-                        &current_role.name,
+            let tenant = self.ctx.get_tenant();
+            // With object checks enabled, the current role owns the connection, also after
+            // CREATE OR REPLACE. In legacy mode a new connection has no owner and a replaced
+            // one keeps its owner.
+            let owner = if self
+                .ctx
+                .get_settings()
+                .get_enable_experimental_connection_privilege_check()?
+            {
+                self.ctx.get_current_role().map(|role| role.name)
+            } else {
+                None
+            };
+            let written = user_mgr
+                .add_connection(
+                    &tenant,
+                    conn,
+                    plan.create_option.is_overriding(),
+                    owner.as_deref(),
+                )
+                .await?;
+            if !written {
+                if plan.create_option.if_return_error() {
+                    return Err(ExistError::<connection_ident::Resource>::new(
+                        plan.name.clone(),
+                        "Exist when add",
                     )
-                    .await?;
-                RoleCacheManager::instance().invalidate_cache(&tenant);
+                    .into());
+                }
+                return Ok(PipelineBuildResult::create());
             }
-        }
+            RoleCacheManager::instance().invalidate_cache(&tenant);
 
-        Ok(PipelineBuildResult::create())
+            Ok(PipelineBuildResult::create())
+        })
     }
 }

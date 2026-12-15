@@ -17,6 +17,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
 
+use chrono_tz::Tz;
 use comfy_table::Cell;
 use comfy_table::Table;
 use databend_common_ast::ast::quote::QuotedString;
@@ -30,11 +31,9 @@ use databend_common_io::display_decimal_128;
 use databend_common_io::display_decimal_256;
 use databend_common_io::ewkb_to_geo;
 use databend_common_io::geo_to_ewkt;
-use databend_common_io::geo_to_wkt;
 use geozero::ToGeo;
 use geozero::wkb::Ewkb;
 use itertools::Itertools;
-use jiff::tz::TimeZone;
 use jsonb::RawJsonb;
 use num_traits::FromPrimitive;
 use rust_decimal::Decimal;
@@ -78,7 +77,9 @@ use crate::types::number::SimpleDomain;
 use crate::types::opaque::OpaqueColumn;
 use crate::types::opaque::OpaqueScalarRef;
 use crate::types::string::StringDomain;
+use crate::types::timestamp::timestamp_from_micros;
 use crate::types::timestamp::timestamp_to_string;
+use crate::types::timestamp_ntz::timestamp_ntz_to_string;
 use crate::types::vector::VectorDataType;
 use crate::values::Scalar;
 use crate::values::ScalarRef;
@@ -147,6 +148,7 @@ impl Debug for ScalarRef<'_> {
             ScalarRef::String(s) => write!(f, "{s:?}"),
             ScalarRef::Timestamp(t) => write!(f, "{t:?}"),
             ScalarRef::TimestampTz(t) => write!(f, "{t:?}"),
+            ScalarRef::TimestampNtz(t) => write!(f, "{t:?}"),
             ScalarRef::Date(d) => write!(f, "{d:?}"),
             ScalarRef::Interval(i) => {
                 let interval = interval_to_string(i);
@@ -251,6 +253,7 @@ impl Debug for Column {
                 .finish()
         }
         match self {
+            Column::Encoded(col) => write!(f, "{col:?}"),
             Column::Null { len } => f.debug_struct("Null").field("len", len).finish(),
             Column::EmptyArray { len } => f.debug_struct("EmptyArray").field("len", len).finish(),
             Column::EmptyMap { len } => f.debug_struct("EmptyMap").field("len", len).finish(),
@@ -261,6 +264,7 @@ impl Debug for Column {
             Column::String(col) => write!(f, "{col:?}"),
             Column::Timestamp(col) => f.debug_tuple("Timestamp").field(col).finish(),
             Column::TimestampTz(col) => f.debug_tuple("TimestampTz").field(col).finish(),
+            Column::TimestampNtz(col) => f.debug_tuple("TimestampNtz").field(col).finish(),
             Column::Date(col) => f.debug_tuple("Date").field(col).finish(),
             Column::Interval(col) => write!(f, "{col:?}"),
             Column::Array(col) => write!(f, "{col:?}"),
@@ -294,9 +298,12 @@ impl Display for ScalarRef<'_> {
             }
             ScalarRef::Opaque(o) => write!(f, "{o:?}"),
             ScalarRef::String(s) => write!(f, "{}", QuotedString(s, '\'')),
-            ScalarRef::Timestamp(t) => write!(f, "'{}'", timestamp_to_string(*t, &TimeZone::UTC)),
+            ScalarRef::Timestamp(t) => {
+                write!(f, "'{}'", timestamp_to_string(*t, &Tz::UTC))
+            }
             ScalarRef::TimestampTz(t) => write!(f, "'{}'", t),
-            ScalarRef::Date(d) => write!(f, "'{}'", date_to_string(*d as i64, &TimeZone::UTC)),
+            ScalarRef::TimestampNtz(t) => write!(f, "'{}'", timestamp_ntz_to_string(*t)),
+            ScalarRef::Date(d) => write!(f, "'{}'", date_to_string(*d as i64)),
             ScalarRef::Interval(interval) => write!(f, "'{}'", interval_to_string(interval)),
             ScalarRef::Array(col) => write!(f, "[{}]", col.iter().join(", ")),
             ScalarRef::Map(col) => {
@@ -363,12 +370,121 @@ impl Display for Scalar {
     }
 }
 
+/// Formats a scalar as SQL text that rebinds to the same value.
+///
+/// `Display` serves block, diagnostic and `Expr::sql_display` output, where floats are
+/// truncated to a fixed number of fractional digits. `Expr::to_sql_string` text is
+/// parsed again, for example as a stored DEFAULT expression, so every float, including
+/// those nested in arrays, maps, tuples and vectors, keeps the shortest digits that
+/// round-trip. A `TIMESTAMP` is an instant, but text without a zone is read in the
+/// session time zone of whoever parses it, so every timestamp carries the explicit
+/// UTC offset it is rendered in.
+struct SqlScalar<'a, 'b>(&'b ScalarRef<'a>);
+
+impl Display for SqlScalar<'_, '_> {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        match self.0 {
+            ScalarRef::Number(NumberScalar::Float32(v)) => write_sql_float(f, **v, "Float32"),
+            ScalarRef::Number(NumberScalar::Float64(v)) => write_sql_float(f, **v, "Float64"),
+            ScalarRef::Timestamp(t) => write!(
+                f,
+                "'{}'",
+                timestamp_from_micros(*t, &Tz::UTC).format("%Y-%m-%d %H:%M:%S%.6f%:z")
+            ),
+            ScalarRef::Binary(_) => write!(f, "from_hex('{}')::string", self.0),
+            ScalarRef::Array(col) => {
+                write!(f, "[")?;
+                for (i, value) in col.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", SqlScalar(&value))?;
+                }
+                write!(f, "]")
+            }
+            ScalarRef::Map(col) => {
+                write!(f, "{{")?;
+                let kv_col = KvPair::<AnyType, AnyType>::try_downcast_column(col).unwrap();
+                for (i, (key, value)) in kv_col.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}:{}", SqlScalar(&key), SqlScalar(&value))?;
+                }
+                write!(f, "}}")
+            }
+            ScalarRef::Tuple(fields) => {
+                write!(f, "(")?;
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", SqlScalar(field))?;
+                }
+                if fields.len() < 2 {
+                    write!(f, ",")?;
+                }
+                write!(f, ")")
+            }
+            ScalarRef::Vector(VectorScalarRef::Float32(vals)) => {
+                write!(f, "[")?;
+                for (i, value) in vals.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write_sql_float(f, **value, "Float32")?;
+                }
+                write!(f, "]")
+            }
+            other => write!(f, "{other}"),
+        }
+    }
+}
+
+/// NaN and infinities have no numeric literal, so they are written as string casts.
+fn write_sql_float_string(value: f64, type_name: &str) -> String {
+    if value.is_nan() {
+        format!("'nan'::{type_name}")
+    } else if value < 0.0 {
+        format!("'-inf'::{type_name}")
+    } else {
+        format!("'inf'::{type_name}")
+    }
+}
+
+/// Writes the shortest digits that parse back to `value`.
+///
+/// Positional notation is used when the decimal exponent is in `-6..=20` (the range
+/// JavaScript prints positionally); outside it, positional text grows to hundreds of
+/// digits, so scientific notation is used instead. NaN and infinities have no numeric
+/// literal and are written as string casts. The sign of zero is not preserved, because
+/// `-0` parses as the integer zero; the zero class compares equal, see
+/// `docs/designs/20260921-float-value-semantics.md`.
+fn write_sql_float<T>(f: &mut Formatter, value: T, type_name: &str) -> std::fmt::Result
+where T: Copy + Display + std::fmt::LowerExp + Into<f64> {
+    let wide: f64 = value.into();
+    if !wide.is_finite() {
+        return f.write_str(&write_sql_float_string(wide, type_name));
+    }
+    let scientific = format!("{value:e}");
+    let exponent = scientific
+        .rsplit_once('e')
+        .and_then(|(_, exp)| exp.parse::<i32>().ok())
+        .unwrap_or_default();
+    if (-6..=20).contains(&exponent) {
+        write!(f, "{value}")
+    } else {
+        f.write_str(&scientific)
+    }
+}
+
 // convert scalar value to string without quotes
 pub fn scalar_ref_to_string(value: &ScalarRef) -> String {
     match value {
         ScalarRef::String(s) => s.to_string(),
-        ScalarRef::Timestamp(t) => format!("{}", timestamp_to_string(*t, &TimeZone::UTC)),
-        ScalarRef::Date(d) => format!("{}", date_to_string(*d as i64, &TimeZone::UTC)),
+        ScalarRef::Timestamp(t) => format!("{}", timestamp_to_string(*t, &Tz::UTC)),
+        ScalarRef::TimestampNtz(t) => format!("{}", timestamp_ntz_to_string(*t)),
+        ScalarRef::Date(d) => format!("{}", date_to_string(*d as i64)),
         ScalarRef::Interval(interval) => format!("{}", interval_to_string(interval)),
         ScalarRef::Bitmap(bits) => {
             let rb = deserialize_bitmap(bits).unwrap();
@@ -495,14 +611,14 @@ impl Debug for NumberColumn {
                 .debug_tuple("Float32")
                 .field(&format_args!(
                     "[{}]",
-                    &val.iter().map(|x| display_f32(x.0)).join(", ")
+                    val.iter().map(|x| display_f32(x.0)).join(", ")
                 ))
                 .finish(),
             NumberColumn::Float64(val) => f
                 .debug_tuple("Float64")
                 .field(&format_args!(
                     "[{}]",
-                    &val.iter().map(|x| display_f64(x.0)).join(", ")
+                    val.iter().map(|x| display_f64(x.0)).join(", ")
                 ))
                 .finish(),
         }
@@ -653,8 +769,26 @@ impl Display for DataType {
             DataType::Vector(vector) => write!(f, "{vector}"),
             DataType::Generic(index) => write!(f, "T{index}"),
             DataType::Opaque(size) => write!(f, "Opaque({size})"),
+            DataType::AggregateState(state) => {
+                write!(f, "AggregateState({}", state.function_name)?;
+                if !state.params.is_empty() {
+                    write!(f, "(")?;
+                    for (index, param) in state.params.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{param}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                for argument in &state.argument_types {
+                    write!(f, ", {argument}")?;
+                }
+                write!(f, ")")
+            }
             DataType::StageLocation => write!(f, "StageLocation"),
             DataType::TimestampTz => write!(f, "TimestampTz"),
+            DataType::TimestampNtz => write!(f, "Timestamp_Ntz"),
         }
     }
 }
@@ -670,6 +804,7 @@ impl Display for TableDataType {
             TableDataType::Decimal(decimal) => write!(f, "{decimal}"),
             TableDataType::Timestamp => write!(f, "Timestamp"),
             TableDataType::TimestampTz => write!(f, "TimestampTz"),
+            TableDataType::TimestampNtz => write!(f, "Timestamp_Ntz"),
             TableDataType::Date => write!(f, "Date"),
             TableDataType::Null => write!(f, "NULL"),
             TableDataType::Nullable(inner) => write!(f, "{inner} NULL"),
@@ -708,6 +843,28 @@ impl Display for TableDataType {
             TableDataType::Geography => write!(f, "Geography"),
             TableDataType::Vector(vector) => write!(f, "{vector}"),
             TableDataType::StageLocation => write!(f, "StageLocation"),
+            TableDataType::AggregateState {
+                function_name,
+                params,
+                argument_types,
+                ..
+            } => {
+                write!(f, "AggregateState({function_name}")?;
+                if !params.is_empty() {
+                    write!(f, "(")?;
+                    for (index, param) in params.iter().enumerate() {
+                        if index > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{param}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                for argument in argument_types {
+                    write!(f, ", {argument}")?;
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -956,18 +1113,129 @@ impl<I: ColumnIndex> ExprVisitor<I> for ExprFormatter<'_, '_> {
     }
 }
 
+/// How `Expr::write_sql` renders constants.
+#[derive(Clone, Copy)]
+enum SqlStyle {
+    /// For people: EXPLAIN, error messages and plan output. Floats are truncated like
+    /// block output so that plans stay stable across platforms.
+    Display,
+    /// For text that is stored and parsed again: every constant rebinds to the same
+    /// value.
+    RoundTrip,
+    /// For error messages: like `Display`, with each constant cut to
+    /// [`MAX_ERROR_ARG_CHARS`] characters, so a huge literal or folded value
+    /// is never fully rendered.
+    Error,
+}
+
+/// The most characters of an argument or constant shown in an error message.
+pub(crate) const MAX_ERROR_ARG_CHARS: usize = 256;
+
+/// The most characters of a row error message that a function reports.
+pub(crate) const MAX_ERROR_MESSAGE_CHARS: usize = 4096;
+
+/// Formats `value` for an error message, keeping the first `max_chars`
+/// characters and appending `...` when it is longer. Formatting stops at the
+/// limit, so a huge string or binary value is never fully rendered.
+pub(crate) fn truncated_display(value: &impl Display, max_chars: usize) -> String {
+    let mut buf = String::new();
+    // Writing to a `String` fails only if `value` fails to format itself.
+    let _ = write!(buf, "{}", TruncatedDisplay { value, max_chars });
+    buf
+}
+
+/// Displays an unbounded value quoted in the message of a row error, such as an argument, cut
+/// like an argument of the error: its first `MAX_ERROR_ARG_CHARS` characters, then `...` when
+/// it is longer. The rest of the message stays whole, and the value is never fully rendered.
+pub fn error_value<T: Display>(value: T) -> impl Display {
+    TruncatedDisplay {
+        value,
+        max_chars: MAX_ERROR_ARG_CHARS,
+    }
+}
+
+/// Displays the first `max_chars` characters of `value`, then `...` when it is longer.
+struct TruncatedDisplay<T> {
+    value: T,
+    max_chars: usize,
+}
+
+impl<T: Display> Display for TruncatedDisplay<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        struct Limited<'a, 'b> {
+            out: &'a mut Formatter<'b>,
+            remaining: usize,
+            truncated: bool,
+        }
+
+        impl Write for Limited<'_, '_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                match s.char_indices().nth(self.remaining) {
+                    Some((idx, _)) => {
+                        self.out.write_str(&s[..idx])?;
+                        self.remaining = 0;
+                        self.truncated = true;
+                        // Stop the `Display` impl from formatting the rest.
+                        Err(std::fmt::Error)
+                    }
+                    None => {
+                        self.out.write_str(s)?;
+                        self.remaining -= s.chars().count();
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        let mut out = Limited {
+            out: f,
+            remaining: self.max_chars,
+            truncated: false,
+        };
+        let result = write!(out, "{}", self.value);
+        if out.truncated {
+            // The error comes from reaching the limit.
+            out.out.write_str("...")
+        } else {
+            result
+        }
+    }
+}
+
 impl<Index: ColumnIndex> Expr<Index> {
+    /// Renders the expression as SQL for people, in EXPLAIN, error messages and plan
+    /// output. Float constants are truncated, so the text may not rebind to the same
+    /// value; use [`Expr::to_sql_string`] for text that is parsed again.
     pub fn sql_display(&self) -> String {
+        self.write_sql(SqlStyle::Display)
+    }
+
+    /// Renders the expression for an error message: like [`Expr::sql_display`],
+    /// with each constant cut to [`MAX_ERROR_ARG_CHARS`] characters.
+    pub fn error_display(&self) -> String {
+        self.write_sql(SqlStyle::Error)
+    }
+
+    /// Renders the expression as SQL that parses and binds back to the same constants,
+    /// for text that is persisted and parsed again, such as stored DEFAULT expressions.
+    ///
+    /// The precomputed `lambda_display` of a lambda call is embedded as is.
+    pub fn to_sql_string(&self) -> String {
+        self.write_sql(SqlStyle::RoundTrip)
+    }
+
+    fn write_sql(&self, style: SqlStyle) -> String {
         fn write_unary_op<Index: ColumnIndex>(
             op: &str,
             expr: &Expr<Index>,
             precedence: usize,
             min_precedence: usize,
+            style: SqlStyle,
         ) -> String {
             if precedence < min_precedence {
-                format!("({op} {})", write_expr(expr, precedence))
+                format!("({op} {})", write_expr(expr, precedence, style))
             } else {
-                format!("{op} {}", write_expr(expr, precedence))
+                format!("{op} {}", write_expr(expr, precedence, style))
             }
         }
 
@@ -977,49 +1245,56 @@ impl<Index: ColumnIndex> Expr<Index> {
             rhs: &Expr<Index>,
             precedence: usize,
             min_precedence: usize,
+            style: SqlStyle,
         ) -> String {
             if precedence < min_precedence || matches!(op, "AND" | "OR") {
                 format!(
                     "({} {op} {})",
-                    write_expr(lhs, precedence),
-                    write_expr(rhs, precedence)
+                    write_expr(lhs, precedence, style),
+                    write_expr(rhs, precedence, style)
                 )
             } else {
                 format!(
                     "{} {op} {}",
-                    write_expr(lhs, precedence),
-                    write_expr(rhs, precedence)
+                    write_expr(lhs, precedence, style),
+                    write_expr(rhs, precedence, style)
                 )
             }
         }
 
+        fn write_constant(scalar: &Scalar, style: SqlStyle) -> String {
+            match (style, scalar) {
+                (SqlStyle::RoundTrip, _) => SqlScalar(&scalar.as_ref()).to_string(),
+                (SqlStyle::Display, s @ Scalar::Binary(_)) => format!("from_hex('{s}')::string"),
+                (SqlStyle::Error, s @ Scalar::Binary(_)) => {
+                    format!(
+                        "from_hex('{}')::string",
+                        truncated_display(s, MAX_ERROR_ARG_CHARS)
+                    )
+                }
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float32(v)))
+                    if !v.is_finite() =>
+                {
+                    write_sql_float_string(**v as f64, "Float32")
+                }
+                (SqlStyle::Display | SqlStyle::Error, Scalar::Number(NumberScalar::Float64(v)))
+                    if !v.is_finite() =>
+                {
+                    write_sql_float_string(**v, "Float64")
+                }
+                (SqlStyle::Display, other) => other.as_ref().to_string(),
+                (SqlStyle::Error, other) => truncated_display(&other.as_ref(), MAX_ERROR_ARG_CHARS),
+            }
+        }
+
         #[recursive::recursive]
-        fn write_expr<Index: ColumnIndex>(expr: &Expr<Index>, min_precedence: usize) -> String {
+        fn write_expr<Index: ColumnIndex>(
+            expr: &Expr<Index>,
+            min_precedence: usize,
+            style: SqlStyle,
+        ) -> String {
             match expr {
-                Expr::Constant(Constant { scalar, .. }) => match scalar {
-                    s @ Scalar::Binary(_) => format!("from_hex('{s}')::string"),
-                    Scalar::Number(NumberScalar::Float32(f)) if f.is_nan() => {
-                        "'nan'::Float32".to_string()
-                    }
-                    Scalar::Number(NumberScalar::Float64(f)) if f.is_nan() => {
-                        "'nan'::Float64".to_string()
-                    }
-                    Scalar::Number(NumberScalar::Float32(f)) if f.is_infinite() => {
-                        if *f != f32::NEG_INFINITY {
-                            "'inf'::Float32".to_string()
-                        } else {
-                            "'-inf'::Float32".to_string()
-                        }
-                    }
-                    Scalar::Number(NumberScalar::Float64(f)) if f.is_infinite() => {
-                        if *f != f64::NEG_INFINITY {
-                            "'inf'::Float64".to_string()
-                        } else {
-                            "'-inf'::Float64".to_string()
-                        }
-                    }
-                    other => other.as_ref().to_string(),
-                },
+                Expr::Constant(Constant { scalar, .. }) => write_constant(scalar, style),
                 Expr::ColumnRef(ColumnRef { display_name, .. }) => display_name.clone(),
                 Expr::Cast(Cast {
                     is_try,
@@ -1028,20 +1303,22 @@ impl<Index: ColumnIndex> Expr<Index> {
                     ..
                 }) => {
                     if *is_try {
-                        format!("TRY_CAST({} AS {dest_type})", expr.sql_display())
+                        format!("TRY_CAST({} AS {dest_type})", write_expr(expr, 0, style))
                     } else {
-                        format!("CAST({} AS {dest_type})", expr.sql_display())
+                        format!("CAST({} AS {dest_type})", write_expr(expr, 0, style))
                     }
                 }
                 Expr::FunctionCall(FunctionCall {
                     function, args, id, ..
                 }) => match (function.signature.name.as_str(), args.as_slice()) {
-                    ("and", [lhs, rhs]) => write_binary_op("AND", lhs, rhs, 10, min_precedence),
+                    ("and", [lhs, rhs]) => {
+                        write_binary_op("AND", lhs, rhs, 10, min_precedence, style)
+                    }
                     ("and_filters", args) if !args.is_empty() => {
                         let precedence = 10;
                         let str = args
                             .iter()
-                            .map(|arg| write_expr(arg, precedence))
+                            .map(|arg| write_expr(arg, precedence, style))
                             .collect::<Vec<_>>()
                             .join(" and ");
 
@@ -1051,12 +1328,12 @@ impl<Index: ColumnIndex> Expr<Index> {
                             str
                         }
                     }
-                    ("or", [lhs, rhs]) => write_binary_op("OR", lhs, rhs, 5, min_precedence),
+                    ("or", [lhs, rhs]) => write_binary_op("OR", lhs, rhs, 5, min_precedence, style),
                     ("or_filters", args) if !args.is_empty() => {
                         let precedence = 5;
                         let str = args
                             .iter()
-                            .map(|arg| write_expr(arg, precedence))
+                            .map(|arg| write_expr(arg, precedence, style))
                             .collect::<Vec<_>>()
                             .join(" or ");
 
@@ -1066,21 +1343,39 @@ impl<Index: ColumnIndex> Expr<Index> {
                             str
                         }
                     }
-                    ("not", [expr]) => write_unary_op("NOT", expr, 15, min_precedence),
-                    ("gte", [lhs, rhs]) => write_binary_op(">=", lhs, rhs, 20, min_precedence),
-                    ("gt", [lhs, rhs]) => write_binary_op(">", lhs, rhs, 20, min_precedence),
-                    ("lte", [lhs, rhs]) => write_binary_op("<=", lhs, rhs, 20, min_precedence),
-                    ("lt", [lhs, rhs]) => write_binary_op("<", lhs, rhs, 20, min_precedence),
-                    ("eq", [lhs, rhs]) => write_binary_op("=", lhs, rhs, 20, min_precedence),
-                    ("noteq", [lhs, rhs]) => write_binary_op("<>", lhs, rhs, 20, min_precedence),
-                    ("plus", [expr]) => write_unary_op("+", expr, 50, min_precedence),
-                    ("minus", [expr]) => write_unary_op("-", expr, 50, min_precedence),
-                    ("plus", [lhs, rhs]) => write_binary_op("+", lhs, rhs, 30, min_precedence),
-                    ("minus", [lhs, rhs]) => write_binary_op("-", lhs, rhs, 30, min_precedence),
-                    ("multiply", [lhs, rhs]) => write_binary_op("*", lhs, rhs, 40, min_precedence),
-                    ("divide", [lhs, rhs]) => write_binary_op("/", lhs, rhs, 40, min_precedence),
-                    ("div", [lhs, rhs]) => write_binary_op("DIV", lhs, rhs, 40, min_precedence),
-                    ("modulo", [lhs, rhs]) => write_binary_op("%", lhs, rhs, 40, min_precedence),
+                    ("not", [expr]) => write_unary_op("NOT", expr, 15, min_precedence, style),
+                    ("gte", [lhs, rhs]) => {
+                        write_binary_op(">=", lhs, rhs, 20, min_precedence, style)
+                    }
+                    ("gt", [lhs, rhs]) => write_binary_op(">", lhs, rhs, 20, min_precedence, style),
+                    ("lte", [lhs, rhs]) => {
+                        write_binary_op("<=", lhs, rhs, 20, min_precedence, style)
+                    }
+                    ("lt", [lhs, rhs]) => write_binary_op("<", lhs, rhs, 20, min_precedence, style),
+                    ("eq", [lhs, rhs]) => write_binary_op("=", lhs, rhs, 20, min_precedence, style),
+                    ("noteq", [lhs, rhs]) => {
+                        write_binary_op("<>", lhs, rhs, 20, min_precedence, style)
+                    }
+                    ("plus", [expr]) => write_unary_op("+", expr, 50, min_precedence, style),
+                    ("minus", [expr]) => write_unary_op("-", expr, 50, min_precedence, style),
+                    ("plus", [lhs, rhs]) => {
+                        write_binary_op("+", lhs, rhs, 30, min_precedence, style)
+                    }
+                    ("minus", [lhs, rhs]) => {
+                        write_binary_op("-", lhs, rhs, 30, min_precedence, style)
+                    }
+                    ("multiply", [lhs, rhs]) => {
+                        write_binary_op("*", lhs, rhs, 40, min_precedence, style)
+                    }
+                    ("divide", [lhs, rhs]) => {
+                        write_binary_op("/", lhs, rhs, 40, min_precedence, style)
+                    }
+                    ("div", [lhs, rhs]) => {
+                        write_binary_op("DIV", lhs, rhs, 40, min_precedence, style)
+                    }
+                    ("modulo", [lhs, rhs]) => {
+                        write_binary_op("%", lhs, rhs, 40, min_precedence, style)
+                    }
                     _ => {
                         let mut s = String::new();
                         s += &function.signature.name;
@@ -1102,7 +1397,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                             if i > 0 {
                                 s += ", ";
                             }
-                            s += &arg.sql_display();
+                            s += &write_expr(arg, 0, style);
                         }
                         s += ")";
                         s
@@ -1121,7 +1416,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                         if i > 0 {
                             s += ", ";
                         }
-                        s += &arg.sql_display();
+                        s += &write_expr(arg, 0, style);
                     }
                     s += ", ";
                     s += lambda_display;
@@ -1131,7 +1426,7 @@ impl<Index: ColumnIndex> Expr<Index> {
             }
         }
 
-        write_expr(self, 0)
+        write_expr(self, 0, style)
     }
 }
 
@@ -1175,7 +1470,13 @@ impl Display for FunctionProperty {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         let mut properties = Vec::new();
         if self.non_deterministic {
-            properties.push("non_deterministic");
+            properties.push("non_deterministic".to_string());
+        }
+        for dep in self.context_deps.iter() {
+            properties.push(format!("depends_on_{}", dep.name()));
+        }
+        if self.depends_on_other_rows {
+            properties.push("depends_on_other_rows".to_string());
         }
         if !properties.is_empty() {
             write!(f, "{{{}}}", properties.join(", "))?;
@@ -1214,9 +1515,9 @@ impl Display for BooleanDomain {
 impl Display for StringDomain {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         if let Some(max) = &self.max {
-            write!(f, "{{{:?}..={:?}}}", &self.min, max)
+            write!(f, "{{{:?}..={:?}}}", self.min, max)
         } else {
-            write!(f, "{{{:?}..}}", &self.min)
+            write!(f, "{{{:?}..}}", self.min)
         }
     }
 }
@@ -1277,6 +1578,7 @@ impl Display for Domain {
             Domain::String(domain) => write!(f, "{domain}"),
             Domain::Timestamp(domain) => write!(f, "{domain}"),
             Domain::TimestampTz(domain) => write!(f, "{domain}"),
+            Domain::TimestampNtz(domain) => write!(f, "{domain}"),
             Domain::Date(domain) => write!(f, "{domain}"),
             Domain::Interval(domain) => write!(f, "{:?}", domain),
             Domain::Nullable(domain) => write!(f, "{domain}"),

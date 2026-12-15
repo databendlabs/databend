@@ -29,11 +29,12 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::VariantType;
 
 use crate::FuseTable;
-use crate::io::MetaReaders;
-use crate::io::SnapshotHistoryReader;
+use crate::io::FuseCaches;
 use crate::io::TableMetaLocationGenerator;
+use crate::io::snapshot_history;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
+use crate::table_functions::check_shared_table_select;
 use crate::table_functions::parse_db_tb_args;
 use crate::table_functions::string_literal;
 
@@ -85,6 +86,13 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
                 self.args.table_name.as_str(),
             )
             .await?;
+        check_shared_table_select(
+            ctx.as_ref(),
+            CATALOG_DEFAULT,
+            &self.args.database_name,
+            tbl.as_ref(),
+        )
+        .await?;
 
         let table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
             ErrorCode::StorageOther(
@@ -101,11 +109,13 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
                 .and_then(|v| v.limit)
                 .unwrap_or(DEFAULT_SNAPSHOT_LIMIT);
 
-            let table_snapshot_reader = MetaReaders::table_snapshot_reader(table.operator.clone());
+            let caches = FuseCaches::instance();
             let format_version =
                 TableMetaLocationGenerator::snapshot_version(snapshot_location.as_str());
 
-            let lite_snapshot_stream = table_snapshot_reader.snapshot_history(
+            let lite_snapshot_stream = snapshot_history(
+                &caches.snapshots,
+                table.operator.clone(),
                 snapshot_location,
                 format_version,
                 meta_location_generator.clone(),
@@ -121,7 +131,12 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
             while let Some(s) = stream.next().await {
                 let (s, _v) = s?;
                 snapshot_ids.push(s.snapshot_id.simple().to_string());
-                content.push(JsonbValue::from(serde_json::to_value(s)?).to_vec());
+                let snapshot = JsonbValue::from(serde_json::to_value(s)?)
+                    .to_vec()
+                    .map_err(|e| {
+                        ErrorCode::Internal(format!("failed to encode snapshot as jsonb: {e:?}"))
+                    })?;
+                content.push(snapshot);
             }
 
             let block = DataBlock::new_from_columns(vec![

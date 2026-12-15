@@ -86,26 +86,28 @@ fn flatten_conjuncts(predicate: &ScalarExpr) -> Vec<ScalarExpr> {
     }
 }
 
-fn build_conjunction(predicates: Vec<ScalarExpr>) -> Option<ScalarExpr> {
-    predicates.into_iter().reduce(|acc, predicate| {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: Span::None,
-            func_name: "and".to_string(),
-            params: vec![],
-            arguments: vec![acc, predicate],
+fn build_conjunction(predicates: Vec<ScalarExpr>) -> Result<Option<ScalarExpr>> {
+    let mut predicates = predicates.into_iter();
+    let Some(first) = predicates.next() else {
+        return Ok(None);
+    };
+    predicates
+        .try_fold(first, |acc, predicate| {
+            Ok(FunctionCall::new(Span::None, "and", vec![], vec![acc, predicate])?.into())
         })
-    })
+        .map(Some)
 }
 
-fn build_disjunction(predicates: Vec<ScalarExpr>) -> Option<ScalarExpr> {
-    predicates.into_iter().reduce(|acc, predicate| {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: Span::None,
-            func_name: "or".to_string(),
-            params: vec![],
-            arguments: vec![acc, predicate],
+fn build_disjunction(predicates: Vec<ScalarExpr>) -> Result<Option<ScalarExpr>> {
+    let mut predicates = predicates.into_iter();
+    let Some(first) = predicates.next() else {
+        return Ok(None);
+    };
+    predicates
+        .try_fold(first, |acc, predicate| {
+            Ok(FunctionCall::new(Span::None, "or", vec![], vec![acc, predicate])?.into())
         })
-    })
+        .map(Some)
 }
 
 fn extract_common_conjuncts(predicates: &[ScalarExpr]) -> Result<Vec<ScalarExpr>> {
@@ -166,13 +168,13 @@ fn extract_common_conjuncts(predicates: &[ScalarExpr]) -> Result<Vec<ScalarExpr>
             continue;
         }
 
-        if let Some(residual_predicate) = build_conjunction(residual_conjuncts) {
+        if let Some(residual_predicate) = build_conjunction(residual_conjuncts)? {
             dedup_append_predicate(&mut residual_predicates, residual_predicate)?;
         }
     }
 
     if !has_empty_residual {
-        if let Some(residual_predicate) = build_disjunction(residual_predicates) {
+        if let Some(residual_predicate) = build_disjunction(residual_predicates)? {
             common_predicates.push(residual_predicate);
         }
     }
@@ -191,7 +193,7 @@ impl VisitorMut<'_> for ColumnMappingRewriter {
 
 impl CTEFilterPushdownOptimizer {
     pub fn new(ctx: Arc<OptimizerContext>) -> Self {
-        let inner_optimizer = RecursiveRuleOptimizer::new(ctx.clone(), &DEFAULT_REWRITE_RULES);
+        let inner_optimizer = RecursiveRuleOptimizer::new(ctx, &DEFAULT_REWRITE_RULES);
         Self {
             cte_filters: HashMap::new(),
             rule_optimizer: inner_optimizer,
@@ -206,17 +208,16 @@ impl CTEFilterPushdownOptimizer {
                 let mut and_predicate = if filter.predicates.len() == 1 {
                     filter.predicates[0].clone()
                 } else {
-                    filter.predicates.iter().skip(1).fold(
+                    filter.predicates.iter().skip(1).try_fold(
                         filter.predicates[0].clone(),
-                        |acc, pred| {
-                            ScalarExpr::FunctionCall(FunctionCall {
-                                span: Span::None,
-                                func_name: "and".to_string(),
-                                params: vec![],
-                                arguments: vec![acc, pred.clone()],
-                            })
+                        |acc, pred| -> Result<ScalarExpr> {
+                            Ok(FunctionCall::new(Span::None, "and", vec![], vec![
+                                acc,
+                                pred.clone(),
+                            ])?
+                            .into())
                         },
-                    )
+                    )?
                 };
 
                 let mut rewriter = ColumnMappingRewriter {
@@ -253,21 +254,14 @@ impl CTEFilterPushdownOptimizer {
     }
 
     #[recursive::recursive]
-    fn add_filters_to_ctes(&self, s_expr: &SExpr) -> Result<SExpr> {
-        let new_children = s_expr
-            .children()
-            .map(|child| self.add_filters_to_ctes(child))
-            .collect::<Result<Vec<_>>>()?;
+    fn add_filters_to_ctes(&self, mut s_expr: SExpr) -> Result<SExpr> {
+        let mut new_children = Vec::with_capacity(s_expr.children.len());
+        for child in std::mem::take(&mut s_expr.children) {
+            let child = self.add_filters_to_ctes(Arc::unwrap_or_clone(child))?;
+            new_children.push(Arc::new(child));
+        }
 
-        let mut result = if new_children
-            .iter()
-            .zip(s_expr.children())
-            .any(|(new, old)| !new.eq(old))
-        {
-            s_expr.replace_children(new_children.into_iter().map(Arc::new))
-        } else {
-            s_expr.clone()
-        };
+        let mut result = s_expr.replace_children(new_children);
 
         if let RelOperator::MaterializedCTE(cte) = s_expr.plan() {
             if let Some(Some(predicates)) = self.cte_filters.get(&cte.cte_name) {
@@ -278,10 +272,10 @@ impl CTEFilterPushdownOptimizer {
                         predicates: pushdown_predicates,
                     };
 
-                    let filter_expr = SExpr::create_unary(
-                        Arc::new(RelOperator::Filter(filter)),
-                        Arc::new(result.child(0)?.clone()),
-                    );
+                    assert_eq!(result.children.len(), 1);
+                    let child = result.children.pop().unwrap();
+                    let filter_expr =
+                        SExpr::create_unary(Arc::new(RelOperator::Filter(filter)), child);
 
                     result = result.replace_children(vec![Arc::new(filter_expr)]);
                 }
@@ -294,18 +288,18 @@ impl CTEFilterPushdownOptimizer {
 
 #[async_trait]
 impl Optimizer for CTEFilterPushdownOptimizer {
-    async fn optimize(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
         self.cte_filters.clear();
 
-        self.collect_filters(s_expr)?;
+        self.collect_filters(&s_expr)?;
 
         if self.cte_filters.iter().all(|(_, v)| v.is_none()) {
-            return Ok(s_expr.clone());
+            return Ok(s_expr);
         }
 
         let expr_with_filters = self.add_filters_to_ctes(s_expr)?;
 
-        self.rule_optimizer.optimize(&expr_with_filters).await
+        self.rule_optimizer.optimize(expr_with_filters).await
     }
 
     fn name(&self) -> String {
@@ -341,19 +335,17 @@ mod tests {
     }
 
     fn eq_string(index: usize, table_index: usize, name: &str, value: &str) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: Span::None,
-            func_name: "eq".to_string(),
-            params: vec![],
-            arguments: vec![
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(Span::None, "eq".to_string(), vec![], vec![
                 bound_column(index, table_index, name),
                 ConstantExpr {
                     span: None,
                     value: Scalar::String(value.to_string()),
                 }
                 .into(),
-            ],
-        })
+            ])
+            .unwrap(),
+        )
     }
 
     fn eq_columns(
@@ -364,27 +356,23 @@ mod tests {
         right_table_index: usize,
         right_name: &str,
     ) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: Span::None,
-            func_name: "eq".to_string(),
-            params: vec![],
-            arguments: vec![
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(Span::None, "eq".to_string(), vec![], vec![
                 bound_column(left_index, left_table_index, left_name),
                 bound_column(right_index, right_table_index, right_name),
-            ],
-        })
+            ])
+            .unwrap(),
+        )
     }
 
     fn and(arguments: Vec<ScalarExpr>) -> ScalarExpr {
         arguments
             .into_iter()
             .reduce(|acc, arg| {
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: Span::None,
-                    func_name: "and".to_string(),
-                    params: vec![],
-                    arguments: vec![acc, arg],
-                })
+                ScalarExpr::FunctionCall(
+                    FunctionCall::new(Span::None, "and".to_string(), vec![], vec![acc, arg])
+                        .unwrap(),
+                )
             })
             .unwrap()
     }
@@ -393,12 +381,10 @@ mod tests {
         arguments
             .into_iter()
             .reduce(|acc, arg| {
-                ScalarExpr::FunctionCall(FunctionCall {
-                    span: Span::None,
-                    func_name: "or".to_string(),
-                    params: vec![],
-                    arguments: vec![acc, arg],
-                })
+                ScalarExpr::FunctionCall(
+                    FunctionCall::new(Span::None, "or".to_string(), vec![], vec![acc, arg])
+                        .unwrap(),
+                )
             })
             .unwrap()
     }

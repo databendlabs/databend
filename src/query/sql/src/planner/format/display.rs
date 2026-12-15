@@ -21,11 +21,11 @@ use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarExpr;
 use crate::Symbol;
-use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
-use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
-use crate::plans::RelOperator;
+use crate::plans::Operator;
+use crate::plans::RelOp;
 
 /// A trait for humanizing IDs.
 pub trait IdHumanizer {
@@ -34,11 +34,25 @@ pub trait IdHumanizer {
     fn humanize_table_id(&self, id: IndexType) -> String;
 
     fn options(&self) -> &FormatOptions;
+
+    fn stat_context(&self) -> &StatContext;
 }
 
-/// A trait for humanizing operators.
-pub trait OperatorHumanizer<I: IdHumanizer> {
-    fn humanize_operator(&self, id_humanizer: &I, op: &RelOperator) -> FormatTreeNode;
+/// Humanize one operator type without converting it to a cross-stage view.
+/// Logical and physical formatters are independent implementations.
+///
+/// ```compile_fail,E0308
+/// use databend_common_sql::planner::{IdHumanizer, OperatorHumanizer};
+/// use databend_common_sql::plans::{PhysicalRelOperator, RelOperator};
+///
+/// fn physical_with_logical_formatter<I: IdHumanizer, H: OperatorHumanizer<RelOperator>>(
+///     ids: &I, formatter: &H, physical: &PhysicalRelOperator,
+/// ) {
+///     formatter.humanize_operator(ids, physical);
+/// }
+/// ```
+pub trait OperatorHumanizer<O> {
+    fn humanize_operator<I: IdHumanizer>(&self, id_humanizer: &I, op: &O) -> FormatTreeNode;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,17 +67,20 @@ pub struct FormatOptions {
 ///
 /// # Example
 /// ```
-/// use databend_query::planner::format::display_rel_operator::DefaultIdHumanizer;
-/// use databend_query::planner::format::display_rel_operator::DefaultOperatorHumanizer;
-/// use databend_query::planner::format::display_rel_operator::Filter;
-/// use databend_query::planner::format::display_rel_operator::IdHumanizer;
-/// use databend_query::planner::format::display_rel_operator::OperatorHumanizer;
-/// use databend_query::planner::format::display_rel_operator::RelOperator;
+/// use databend_common_sql::Metadata;
+/// use databend_common_sql::optimizer::ir::StatContext;
+/// use databend_common_sql::planner::DefaultOperatorHumanizer;
+/// use databend_common_sql::planner::FormatOptions;
+/// use databend_common_sql::planner::MetadataIdHumanizer;
+/// use databend_common_sql::planner::OperatorHumanizer;
+/// use databend_common_sql::plans::Filter;
+/// use databend_common_sql::plans::RelOperator;
 ///
-/// let id_humanizer = DefaultIdHumanizer;
-/// let operator_humanizer = DefaultOperatorHumanizer;
+/// let metadata = Metadata::default();
+/// let stats = StatContext::without_settings(Default::default());
+/// let ids = MetadataIdHumanizer::new(&metadata, FormatOptions::default(), &stats);
 /// let op = RelOperator::Filter(Filter { predicates: vec![] });
-/// let tree = operator_humanizer.humanize_operator(&id_humanizer, &op);
+/// let tree = DefaultOperatorHumanizer.humanize_operator(&ids, &op);
 ///
 /// assert_eq!(tree.payload, "Filter");
 /// assert_eq!(tree.children.len(), 1);
@@ -73,11 +90,20 @@ pub struct DefaultOperatorHumanizer;
 pub struct MetadataIdHumanizer<'a> {
     metadata: &'a Metadata,
     options: FormatOptions,
+    stat_context: &'a StatContext,
 }
 
 impl<'a> MetadataIdHumanizer<'a> {
-    pub fn new(metadata: &'a Metadata, options: FormatOptions) -> Self {
-        Self { metadata, options }
+    pub fn new(
+        metadata: &'a Metadata,
+        options: FormatOptions,
+        stat_context: &'a StatContext,
+    ) -> Self {
+        Self {
+            metadata,
+            options,
+            stat_context,
+        }
     }
 }
 
@@ -120,6 +146,10 @@ impl IdHumanizer for MetadataIdHumanizer<'_> {
     fn options(&self) -> &FormatOptions {
         &self.options
     }
+
+    fn stat_context(&self) -> &StatContext {
+        self.stat_context
+    }
 }
 
 /// A humanizer for `SExpr`.
@@ -130,11 +160,7 @@ pub struct TreeHumanizer<'a, I, O> {
     operator_humanizer: &'a O,
 }
 
-impl<'a, I, O> TreeHumanizer<'a, I, O>
-where
-    I: IdHumanizer,
-    O: OperatorHumanizer<I>,
-{
+impl<'a, I: IdHumanizer, O> TreeHumanizer<'a, I, O> {
     pub fn new(id_humanizer: &'a I, operator_humanizer: &'a O) -> Self {
         TreeHumanizer {
             id_humanizer,
@@ -142,23 +168,32 @@ where
         }
     }
 
-    pub fn humanize_s_expr(&self, s_expr: &SExpr) -> Result<FormatTreeNode> {
+    pub fn humanize_expr<K: crate::optimizer::ir::ExprKind>(
+        &self,
+        s_expr: &crate::optimizer::ir::Expr<K>,
+    ) -> Result<FormatTreeNode>
+    where
+        O: OperatorHumanizer<K::Operator>,
+    {
         let op = s_expr.plan();
         let mut tree = self
             .operator_humanizer
             .humanize_operator(self.id_humanizer, op);
 
         if self.id_humanizer.options().verbose {
-            let rel_expr = RelExpr::with_s_expr(s_expr);
+            let rel_expr = K::rel_expr(s_expr);
             let prop = rel_expr.derive_relational_prop()?;
-            let stat = rel_expr.derive_cardinality()?;
+            let stat = rel_expr.derive_cardinality(self.id_humanizer.stat_context())?;
             let properties = self.humanize_property(&prop);
             let stats = self.humanize_stat(&stat)?;
             tree.children.extend(properties);
             tree.children.extend(stats);
         }
 
-        let subquerys = op.collect_subquery();
+        let mut subquerys = Vec::new();
+        for scalar in op.scalar_expr_iter() {
+            scalar.collect_subquery(&mut subquerys);
+        }
         if !subquerys.is_empty() {
             let subquerys = subquerys
                 .into_iter()
@@ -192,18 +227,18 @@ where
             ));
         }
 
-        if let RelOperator::MaterializedCTERef(_) = op {
+        if op.rel_op() == RelOp::MaterializeCTERef {
             // MaterializedCTERef definitions are represented by their producer MaterializedCTE
             // in the surrounding Sequence.
-        } else if s_expr.plan.is_join() {
+        } else if op.rel_op() == RelOp::Join {
             tree.children
-                .push(self.humanize_s_expr(s_expr.build_side_child())?);
+                .push(self.humanize_expr(s_expr.build_side_child())?);
             tree.children
-                .push(self.humanize_s_expr(s_expr.probe_side_child())?);
+                .push(self.humanize_expr(s_expr.probe_side_child())?);
         } else {
             let children = s_expr
                 .children()
-                .map(|s_expr| self.humanize_s_expr(s_expr))
+                .map(|s_expr| self.humanize_expr(s_expr))
                 .collect::<Result<Vec<_>>>()?;
             tree.children.extend(children);
         };
@@ -253,16 +288,32 @@ where
             .statistics
             .column_stats
             .iter()
-            .map(|(column, hist)| {
+            .map(|(column, stat)| {
                 let column = self.id_humanizer.humanize_column_id(*column);
-                let hist = format!(
-                    "{{ min: {}, max: {}, ndv: {}, null count: {} }}",
-                    hist.min,
-                    hist.max,
-                    hist.ndv.expected.unwrap_or(hist.ndv.upper),
-                    hist.null_count.expected()
-                );
-                FormatTreeNode::new(format!("{}: {}", column, hist))
+                let stat = match stat.bounds() {
+                    Some(bounds) => {
+                        let (min, max) = bounds.display_parts();
+                        let ndv = match stat.ndv().expected {
+                            Some(expected) => expected.to_string(),
+                            // Upper-only: the cap is not an estimate.
+                            None => format!("?[..{}]", stat.ndv().upper),
+                        };
+                        format!(
+                            "{{ min: {}, max: {}, ndv: {}, null count: {} }}",
+                            min,
+                            max,
+                            ndv,
+                            stat.null_count().expected()
+                        )
+                    }
+                    None => {
+                        format!(
+                            "{{ all null, null count: {} }}",
+                            stat.null_count().expected()
+                        )
+                    }
+                };
+                FormatTreeNode::new(format!("{}: {}", column, stat))
             })
             .sorted_by(|a, b| a.payload.cmp(&b.payload))
             .collect::<Vec<_>>();
@@ -301,18 +352,15 @@ pub fn format_scalar(scalar: &ScalarExpr) -> String {
                 .map(format_scalar)
                 .collect::<Vec<String>>()
                 .join(", ");
-            format!(
-                "{}({}, {})",
-                &lambda.func_name, args, &lambda.lambda_display,
-            )
+            format!("{}({}, {})", lambda.func_name, args, lambda.lambda_display,)
         }
         ScalarExpr::FunctionCall(func) => {
             let params = func.params.iter().map(|param| param.to_string()).join(", ");
             let arguments = func.arguments.iter().map(format_scalar).join(", ");
             if params.is_empty() {
-                format!("{}({})", &func.func_name, arguments)
+                format!("{}({})", func.func_name, arguments)
             } else {
-                format!("{}({})({})", &func.func_name, params, arguments)
+                format!("{}({})({})", func.func_name, params, arguments)
             }
         }
         ScalarExpr::CastExpr(cast) => {
@@ -326,7 +374,7 @@ pub fn format_scalar(scalar: &ScalarExpr) -> String {
         ScalarExpr::UDFCall(udf) => {
             format!(
                 "{}({})",
-                &udf.handler,
+                udf.handler,
                 udf.arguments
                     .iter()
                     .map(format_scalar)
@@ -335,7 +383,7 @@ pub fn format_scalar(scalar: &ScalarExpr) -> String {
             )
         }
         ScalarExpr::UDFLambdaCall(udf) => {
-            format!("{}({})", &udf.func_name, format_scalar(&udf.scalar))
+            format!("{}({})", udf.func_name, format_scalar(&udf.scalar))
         }
         ScalarExpr::UDAFCall(udaf) => udaf.display_name.clone(),
         ScalarExpr::AsyncFunctionCall(async_func) => async_func.display_name.clone(),

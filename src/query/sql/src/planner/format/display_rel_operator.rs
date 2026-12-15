@@ -30,46 +30,92 @@ use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::Mutation;
 use crate::plans::Operator;
+use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::Scan;
 use crate::plans::Sort;
+use crate::plans::TopN;
 use crate::plans::Udf;
 use crate::plans::UnionAll;
 use crate::plans::Window;
 use crate::plans::WindowGroup;
 
-impl<I: IdHumanizer> OperatorHumanizer<I> for DefaultOperatorHumanizer {
-    fn humanize_operator(&self, id_humanizer: &I, op: &RelOperator) -> FormatTreeNode {
-        to_format_tree(id_humanizer, op)
+impl OperatorHumanizer<RelOperator> for DefaultOperatorHumanizer {
+    fn humanize_operator<I: IdHumanizer>(&self, ids: &I, op: &RelOperator) -> FormatTreeNode {
+        match op {
+            RelOperator::Join(op) => join_to_format_tree(ids, op),
+            RelOperator::Scan(op) => scan_to_format_tree(ids, op),
+            RelOperator::EvalScalar(op) => eval_scalar_to_format_tree(ids, op),
+            RelOperator::Filter(op) => filter_to_format_tree(ids, op),
+            RelOperator::Aggregate(op) => {
+                aggregate_to_format_tree(ids, op, "Aggregate(Initial)".to_string())
+            }
+            RelOperator::Window(op) => window_to_format_tree(ids, op),
+            RelOperator::WindowGroup(op) => window_group_to_format_tree(ids, op),
+            RelOperator::Udf(op) => udf_to_format_tree(ids, op),
+            RelOperator::AsyncFunction(op) => async_func_to_format_tree(ids, op),
+            RelOperator::Sort(op) => sort_to_format_tree(ids, op),
+            RelOperator::Limit(op) => limit_to_format_tree(ids, op),
+            RelOperator::TopN(op) => top_n_to_format_tree(ids, op),
+            RelOperator::ConstantTableScan(op) => constant_scan_to_format_tree(ids, op),
+            RelOperator::UnionAll(op) => union_all_to_format_tree(ids, op),
+            RelOperator::Mutation(op) => merge_into_to_format_tree(ids, op),
+            RelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(op),
+            RelOperator::MaterializedCTERef(op) => materialized_cte_ref_to_format_tree(ids, op),
+            RelOperator::DummyTableScan(_)
+            | RelOperator::ProjectSet(_)
+            | RelOperator::ExpressionScan(_)
+            | RelOperator::CacheScan(_)
+            | RelOperator::RecursiveCteScan(_)
+            | RelOperator::CompactBlock(_)
+            | RelOperator::MutationSource(_)
+            | RelOperator::Sequence(_) => FormatTreeNode::with_children(format!("{op:?}"), vec![]),
+        }
     }
 }
 
-/// Build `FormatTreeNode` for a `RelOperator`, which may returns a tree structure instead of
-/// a single node.
-fn to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &RelOperator) -> FormatTreeNode {
-    match op {
-        RelOperator::Join(op) => join_to_format_tree(id_humanizer, op),
-        RelOperator::Scan(op) => scan_to_format_tree(id_humanizer, op),
-        RelOperator::EvalScalar(op) => eval_scalar_to_format_tree(id_humanizer, op),
-        RelOperator::Filter(op) => filter_to_format_tree(id_humanizer, op),
-        RelOperator::Aggregate(op) => aggregate_to_format_tree(id_humanizer, op),
-        RelOperator::Window(op) => window_to_format_tree(id_humanizer, op),
-        RelOperator::WindowGroup(op) => window_group_to_format_tree(id_humanizer, op),
-        RelOperator::Udf(op) => udf_to_format_tree(id_humanizer, op),
-        RelOperator::AsyncFunction(op) => async_func_to_format_tree(id_humanizer, op),
-        RelOperator::Sort(op) => sort_to_format_tree(id_humanizer, op),
-        RelOperator::Limit(op) => limit_to_format_tree(id_humanizer, op),
-        RelOperator::Exchange(op) => exchange_to_format_tree(id_humanizer, op),
-        RelOperator::ConstantTableScan(op) => constant_scan_to_format_tree(id_humanizer, op),
-        RelOperator::UnionAll(op) => union_all_to_format_tree(id_humanizer, op),
-        RelOperator::Mutation(op) => merge_into_to_format_tree(id_humanizer, op),
-        RelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(op),
-        RelOperator::MaterializedCTERef(op) => {
-            materialized_cte_ref_to_format_tree(id_humanizer, op)
+impl OperatorHumanizer<PhysicalRelOperator> for DefaultOperatorHumanizer {
+    fn humanize_operator<I: IdHumanizer>(
+        &self,
+        ids: &I,
+        op: &PhysicalRelOperator,
+    ) -> FormatTreeNode {
+        match op {
+            PhysicalRelOperator::Join(op) => join_to_format_tree(ids, op),
+            PhysicalRelOperator::Scan(op) => scan_to_format_tree(ids, op),
+            PhysicalRelOperator::EvalScalar(op) => eval_scalar_to_format_tree(ids, op),
+            PhysicalRelOperator::Filter(op) => filter_to_format_tree(ids, op),
+            PhysicalRelOperator::Aggregate(op) => {
+                aggregate_to_format_tree(ids, &op.aggregate, format!("Aggregate({:?})", op.mode))
+            }
+            PhysicalRelOperator::Window(op) => window_to_format_tree(ids, op),
+            PhysicalRelOperator::WindowGroup(op) => window_group_to_format_tree(ids, op),
+            PhysicalRelOperator::Udf(op) => udf_to_format_tree(ids, op),
+            PhysicalRelOperator::AsyncFunction(op) => async_func_to_format_tree(ids, op),
+            PhysicalRelOperator::Sort(op) => sort_to_format_tree(ids, op),
+            PhysicalRelOperator::Limit(op) => limit_to_format_tree(ids, op),
+            PhysicalRelOperator::TopN(op) => top_n_to_format_tree(ids, op),
+            PhysicalRelOperator::Exchange(op) => exchange_to_format_tree(ids, op),
+            PhysicalRelOperator::ConstantTableScan(op) => constant_scan_to_format_tree(ids, op),
+            PhysicalRelOperator::UnionAll(op) => union_all_to_format_tree(ids, op),
+            PhysicalRelOperator::Mutation(op) => merge_into_to_format_tree(ids, op),
+            PhysicalRelOperator::MaterializedCTE(op) => materialized_cte_to_format_tree(op),
+            PhysicalRelOperator::MaterializedCTERef(op) => {
+                materialized_cte_ref_to_format_tree(ids, op)
+            }
+            PhysicalRelOperator::DummyTableScan(_)
+            | PhysicalRelOperator::ProjectSet(_)
+            | PhysicalRelOperator::ExpressionScan(_)
+            | PhysicalRelOperator::CacheScan(_)
+            | PhysicalRelOperator::RecursiveCteScan(_)
+            | PhysicalRelOperator::CompactBlock(_)
+            | PhysicalRelOperator::MutationSource(_)
+            | PhysicalRelOperator::Sequence(_) => {
+                FormatTreeNode::with_children(format!("{op:?}"), vec![])
+            }
         }
-        _ => FormatTreeNode::with_children(format!("{:?}", op), vec![]),
     }
 }
 
@@ -84,7 +130,7 @@ fn format_scalar<I: IdHumanizer>(id_humanizer: &I, scalar: &ScalarExpr) -> Strin
         ScalarExpr::AggregateFunction(agg) => {
             format!(
                 "{}{}({})",
-                &agg.func_name,
+                agg.func_name,
                 if agg.params.is_empty() {
                     String::new()
                 } else {
@@ -111,10 +157,7 @@ fn format_scalar<I: IdHumanizer>(id_humanizer: &I, scalar: &ScalarExpr) -> Strin
                 .map(|arg| format_scalar(id_humanizer, arg))
                 .collect::<Vec<String>>()
                 .join(", ");
-            format!(
-                "{}({}, {})",
-                &lambda.func_name, args, &lambda.lambda_display,
-            )
+            format!("{}({}, {})", lambda.func_name, args, lambda.lambda_display,)
         }
         ScalarExpr::FunctionCall(func) => {
             let params = func.params.iter().map(|param| param.to_string()).join(", ");
@@ -124,9 +167,9 @@ fn format_scalar<I: IdHumanizer>(id_humanizer: &I, scalar: &ScalarExpr) -> Strin
                 .map(|arg| format_scalar(id_humanizer, arg))
                 .join(", ");
             if params.is_empty() {
-                format!("{}({})", &func.func_name, arguments)
+                format!("{}({})", func.func_name, arguments)
             } else {
-                format!("{}({})({})", &func.func_name, params, arguments)
+                format!("{}({})({})", func.func_name, params, arguments)
             }
         }
         ScalarExpr::CastExpr(cast) => {
@@ -142,7 +185,7 @@ fn format_scalar<I: IdHumanizer>(id_humanizer: &I, scalar: &ScalarExpr) -> Strin
         ScalarExpr::UDFCall(udf) => {
             format!(
                 "{}({})",
-                &udf.handler,
+                udf.handler,
                 udf.arguments
                     .iter()
                     .map(|arg| format_scalar(id_humanizer, arg))
@@ -153,7 +196,7 @@ fn format_scalar<I: IdHumanizer>(id_humanizer: &I, scalar: &ScalarExpr) -> Strin
         ScalarExpr::UDFLambdaCall(udf) => {
             format!(
                 "{}({})",
-                &udf.func_name,
+                udf.func_name,
                 format_scalar(id_humanizer, &udf.scalar)
             )
         }
@@ -204,6 +247,15 @@ fn scan_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &Scan) -> FormatTre
             op.limit.map_or("NONE".to_string(), |l| l.to_string())
         )),
     ];
+    if !op.runtime_filters.is_empty() {
+        children.push(FormatTreeNode::new(format!(
+            "runtime filters: [{}]",
+            op.runtime_filters
+                .iter()
+                .map(|rf| format!("#{}: {}", rf.id, format_scalar(id_humanizer, &rf.probe_key)))
+                .join(", ")
+        )));
+    }
     if op.secure_predicates.is_some() {
         children.push(FormatTreeNode::new("ROW ACCESS POLICY APPLIED".to_string()));
     }
@@ -230,14 +282,33 @@ fn join_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &Join) -> FormatTre
         .collect::<Vec<String>>()
         .join(", ");
 
-    FormatTreeNode::with_children(format!("Join({:?})", op.join_type), vec![
+    let mut children = vec![
         FormatTreeNode::new(format!("build keys: [{}]", build_keys)),
         FormatTreeNode::new(format!("probe keys: [{}]", probe_keys)),
         FormatTreeNode::new(format!("other filters: [{}]", join_filters)),
-    ])
+    ];
+    if !op.runtime_filters.is_empty() {
+        children.push(FormatTreeNode::new(format!(
+            "runtime filters: [{}]",
+            op.runtime_filters
+                .iter()
+                .map(|rf| format!(
+                    "#{}: {} -> {}",
+                    rf.id,
+                    format_scalar(id_humanizer, &rf.build_key),
+                    format_scalar(id_humanizer, &rf.probe_key)
+                ))
+                .join(", ")
+        )));
+    }
+    FormatTreeNode::with_children(format!("Join({:?})", op.join_type), children)
 }
 
-fn aggregate_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &Aggregate) -> FormatTreeNode {
+fn aggregate_to_format_tree<I: IdHumanizer>(
+    id_humanizer: &I,
+    op: &Aggregate,
+    label: String,
+) -> FormatTreeNode {
     let group_items = op
         .group_items
         .iter()
@@ -250,10 +321,17 @@ fn aggregate_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &Aggregate) ->
         .map(|item| format_scalar_item(id_humanizer, item))
         .collect::<Vec<String>>()
         .join(", ");
-    FormatTreeNode::with_children(format!("Aggregate({:?})", op.mode), vec![
+    let mut children = vec![
         FormatTreeNode::new(format!("group items: [{}]", group_items)),
         FormatTreeNode::new(format!("aggregate functions: [{}]", agg_funcs)),
-    ])
+    ];
+    if let Some(info) = op.adaptive_topk_count {
+        children.push(FormatTreeNode::new(format!(
+            "adaptive Top-K COUNT: {}, candidate hint: {}",
+            info.limit, info.likely_candidates
+        )));
+    }
+    FormatTreeNode::with_children(label, children)
 }
 
 fn window_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &Window) -> FormatTreeNode {
@@ -436,6 +514,28 @@ fn limit_to_format_tree<I: IdHumanizer>(_: &I, op: &Limit) -> FormatTreeNode {
     let limit = op.limit.unwrap_or_default();
     FormatTreeNode::with_children("Limit".to_string(), vec![
         FormatTreeNode::new(format!("limit: [{}]", limit)),
+        FormatTreeNode::new(format!("offset: [{}]", op.offset)),
+    ])
+}
+
+fn top_n_to_format_tree<I: IdHumanizer>(id_humanizer: &I, op: &TopN) -> FormatTreeNode {
+    let scalars = op
+        .items
+        .iter()
+        .map(|item| {
+            format!(
+                "{} {} NULLS {}",
+                id_humanizer.humanize_column_id(item.index),
+                if item.asc { "ASC" } else { "DESC" },
+                if item.nulls_first { "FIRST" } else { "LAST" }
+            )
+        })
+        .collect::<Vec<String>>()
+        .join(", ");
+
+    FormatTreeNode::with_children("TopN".to_string(), vec![
+        FormatTreeNode::new(format!("sort keys: [{}]", scalars)),
+        FormatTreeNode::new(format!("limit: [{}]", op.limit)),
         FormatTreeNode::new(format!("offset: [{}]", op.offset)),
     ])
 }

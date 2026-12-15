@@ -52,6 +52,7 @@ impl Binder {
 
         impl Visitor for PolicyVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, ErrorCode> {
                 match expr {
@@ -66,7 +67,7 @@ impl Binder {
                             || TypeChecker::<()>::all_rewrite_functions()
                                 .contains(&uni_case_func_name)
                             || func.window.is_none()
-                            || func.lambda.is_none()
+                            || !func.has_explicit_lambda()
                             || func.order_by.is_empty())
                         {
                             return Err(ErrorCode::InvalidArgument(

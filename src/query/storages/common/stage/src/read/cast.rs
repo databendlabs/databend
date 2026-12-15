@@ -60,12 +60,12 @@ pub fn load_can_auto_cast_to(from_type: &DataType, to_type: &DataType) -> bool {
 
         // ====  remove null first, all trivial
         (Null, Nullable(_)) => true,
-        (Nullable(box from_ty), Nullable(box to_ty))
-        | (from_ty, Nullable(box to_ty))
-        | (Nullable(box from_ty), to_ty) => load_can_auto_cast_to(from_ty, to_ty),
+        (Nullable(deref!(from_ty)), Nullable(deref!(to_ty)))
+        | (from_ty, Nullable(deref!(to_ty)))
+        | (Nullable(deref!(from_ty)), to_ty) => load_can_auto_cast_to(from_ty, to_ty),
 
         // ==== dive into nested types, must from the same out type, all trivial
-        (Map(box from_ty), Map(box to_ty)) => match (from_ty, to_ty) {
+        (Map(deref!(from_ty)), Map(deref!(to_ty))) => match (from_ty, to_ty) {
             (Tuple(_), Tuple(_)) => load_can_auto_cast_to(from_ty, to_ty),
             (_, _) => unreachable!(),
         },
@@ -81,12 +81,14 @@ pub fn load_can_auto_cast_to(from_type: &DataType, to_type: &DataType) -> bool {
         }
         (_, Tuple(_)) | (Tuple(_), _) => false,
 
-        (Array(box from_ty), Array(box to_ty)) => load_can_auto_cast_to(from_ty, to_ty),
-        (Array(box from_ty), Vector(VectorDataType::Float32(_))) => {
+        (Array(deref!(from_ty)), Array(deref!(to_ty))) => load_can_auto_cast_to(from_ty, to_ty),
+        (Array(deref!(from_ty)), Vector(VectorDataType::Float32(_))) => {
             matches!(from_ty.remove_nullable(), Number(_) | Decimal(_))
         }
         (EmptyArray, Array(_)) => true,
         (_, Array(_)) | (Array(_), _) => false,
+
+        (AggregateState(_), _) | (_, AggregateState(_)) => false,
 
         // ==== handle primary types at last, so the _ below only need to consider themselves.
         //
@@ -97,9 +99,9 @@ pub fn load_can_auto_cast_to(from_type: &DataType, to_type: &DataType) -> bool {
 
         // [ambiguity] binary to encode to HEX string, may not what user expected, and diff from Binary -> String
         (Binary, Variant) => false,
-        // [useless] cast_scalar_to_variant() accept all types (JSON map now accept only a few types as key),
-        // but let`s not allow nested types at beginning (and need exam all inner types recursively if need it).
-        // (Tuple(_) | Array | Map(_), Variant) => false,
+        // Nested types (Tuple, Array, Map) to Variant are not handled here: `project_columnar`
+        // casts them before asking, because it needs the STRUCT member names of the file and
+        // has to check the MAP key types recursively.
         (_, Variant) => true,
 
         // [useless] be strict because it lost info without error
@@ -157,5 +159,9 @@ pub fn load_can_auto_cast_to(from_type: &DataType, to_type: &DataType) -> bool {
         // [specificity]
         (String | Variant, TimestampTz) => true,
         (_, TimestampTz) => false,
+
+        // [specificity] wall-clock text; loading an instant needs an explicit timezone.
+        (String, TimestampNtz) => true,
+        (_, TimestampNtz) => false,
     }
 }

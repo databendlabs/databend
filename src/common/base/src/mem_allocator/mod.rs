@@ -25,6 +25,13 @@ pub use global::TrackingGlobalAllocator;
 pub use jemalloc::JEAllocator;
 pub use std_::StdAllocator;
 
+/// The default allocator wrapped with Databend's memory accounting.
+///
+/// Use this for allocator-aware containers that bypass Rust's global
+/// allocator. Ordinary containers such as `Vec` are already tracked by the
+/// query binary's global allocator.
+pub type TrackingAllocator = tracker::MetaTrackerAllocator<DefaultAllocator>;
+
 mod default;
 #[cfg(feature = "memory-profiling")]
 mod profiling;
@@ -32,3 +39,15 @@ mod tracker;
 
 #[cfg(feature = "memory-profiling")]
 pub use profiling::dump_profile;
+
+/// Stop and join the allocator's background threads (jemalloc purging with
+/// `background_thread:true`). For short-lived helper processes that must be
+/// single-threaded, e.g. before entering a sandbox. No-op without jemalloc.
+pub fn stop_allocator_background_threads() -> Result<(), String> {
+    #[cfg(all(feature = "jemalloc", not(target_os = "macos")))]
+    {
+        tikv_jemalloc_ctl::background_thread::write(false)
+            .map_err(|err| format!("cannot stop jemalloc background threads: {err}"))?;
+    }
+    Ok(())
+}

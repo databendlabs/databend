@@ -1,0 +1,117 @@
+# sum(INTERVAL) adds months, days and microseconds component-wise. Merging partial states used
+# to fold them into microseconds and rebuild the interval with a sign-extending cast, so a
+# negative total gained `-1 month -1 day` per merge, and the result depended on the plan.
+
+skipif mysql
+query ?
+SELECT sum(x) FROM (SELECT '-1 hour'::INTERVAL AS x)
+----
+-1:00:00
+
+statement ok
+CREATE OR REPLACE TABLE timesheet_21325 (emp INT, delta INTERVAL)
+
+# Three blocks, so that the rows are aggregated into several partial states.
+statement ok
+INSERT INTO timesheet_21325 VALUES (1, '-1 hour'), (2, '-2 hours')
+
+statement ok
+INSERT INTO timesheet_21325 VALUES (1, '-30 minutes'), (2, '1 hour')
+
+statement ok
+INSERT INTO timesheet_21325 VALUES (1, '-15 minutes'), (2, '-3 hours')
+
+skipif mysql
+query ?
+SELECT sum(delta) FROM timesheet_21325
+----
+-5:45:00
+
+skipif mysql
+query I?
+SELECT emp, sum(delta) FROM timesheet_21325 GROUP BY emp ORDER BY emp
+----
+1 -1:45:00
+2 -4:00:00
+
+statement ok
+SET max_threads = 1
+
+skipif mysql
+query ?
+SELECT sum(delta) FROM timesheet_21325
+----
+-5:45:00
+
+skipif mysql
+query I?
+SELECT emp, sum(delta) FROM timesheet_21325 GROUP BY emp ORDER BY emp
+----
+1 -1:45:00
+2 -4:00:00
+
+statement ok
+UNSET max_threads
+
+statement ok
+CREATE OR REPLACE TABLE totals_21325 AS SELECT emp, sum(delta) AS total FROM timesheet_21325 GROUP BY emp
+
+skipif mysql
+query I?T
+SELECT emp, total, TIMESTAMP '2024-03-31 12:00:00' + total FROM totals_21325 ORDER BY emp
+----
+1 -1:45:00 2024-03-31 10:15:00.000000
+2 -4:00:00 2024-03-31 08:00:00.000000
+
+# Months and days stay separate whether the rows are in one partial state or several.
+statement ok
+CREATE OR REPLACE TABLE calendar_21325 (k INT, d INTERVAL)
+
+statement ok
+INSERT INTO calendar_21325 VALUES (1, '1 month'), (1, '-2 days')
+
+statement ok
+INSERT INTO calendar_21325 VALUES (1, '1 month'), (1, '-1 hour')
+
+skipif mysql
+query ??
+SELECT sum(d), (SELECT sum(d) FROM calendar_21325 GROUP BY k) FROM calendar_21325
+----
+2 months -2 days -1:00:00 2 months -2 days -1:00:00
+
+skipif mysql
+query T
+SELECT TIMESTAMP '2024-01-31 00:00:00' + sum(d) FROM calendar_21325
+----
+2024-03-28 23:00:00.000000
+
+skipif mysql
+query ?
+SELECT sum(x) FROM (SELECT '1 hour'::INTERVAL AS x UNION ALL SELECT '2 hours'::INTERVAL)
+----
+3:00:00
+
+# A component of the sum that leaves its range is an error instead of wrapping.
+statement error 1049
+SELECT sum(x) FROM (SELECT to_days(2147483647) AS x UNION ALL SELECT to_days(1))
+
+statement error 1049
+SELECT sum(x) FROM (SELECT to_days(-2147483648) AS x UNION ALL SELECT to_days(-1))
+
+statement error 1049
+SELECT sum(x) FROM (SELECT to_months(2147483647) AS x UNION ALL SELECT to_months(1))
+
+skipif mysql
+query ?
+SELECT sum(x) FROM (SELECT to_days(2147483647) AS x UNION ALL SELECT to_days(-1))
+----
+2147483646 days
+
+statement ok
+DROP TABLE timesheet_21325
+
+statement ok
+DROP TABLE totals_21325
+
+statement ok
+DROP TABLE calendar_21325

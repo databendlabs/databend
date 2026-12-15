@@ -13,11 +13,13 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
 use databend_common_expression::ConstantFolder;
@@ -31,20 +33,22 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::optimizer::ir::Matcher;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::plans::BoundColumnRef;
 use databend_common_sql::plans::Filter;
 use databend_common_sql::plans::FunctionCall;
+use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_sql::plans::ProjectSet;
 use databend_common_sql::plans::RelOp;
-use databend_common_sql::plans::RelOperator;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::ScalarItem;
 use databend_common_sql::plans::Visitor;
+use databend_common_storages_fuse::operations::read::length_only::length_only_columns_of;
 use itertools::Itertools;
 
+use crate::physical_plans::TableScan;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::format::EvalScalarFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -207,7 +211,7 @@ impl IPhysicalPlan for EvalScalar {
 impl PhysicalPlanBuilder {
     pub async fn build_eval_scalar(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         eval_scalar: &databend_common_sql::plans::EvalScalar,
         mut required: ColumnSet,
         stat_info: PlanStatsInfo,
@@ -224,9 +228,7 @@ impl PhysicalPlanBuilder {
             // The item defines this output index. Only request the child column
             // when the defining expression itself references that index.
             required.remove(&s.index);
-            s.scalar.used_columns().iter().for_each(|c| {
-                required.insert(*c);
-            })
+            s.scalar.collect_used_columns(&mut required);
         }
         // 2. Build physical plan.
         if used.is_empty() {
@@ -243,7 +245,7 @@ impl PhysicalPlanBuilder {
                 .union(self.metadata.read().get_retained_column())
                 .cloned()
                 .collect();
-            let column_projections = column_projections.clone().into_iter().collect::<Vec<_>>();
+            let column_projections = column_projections.into_iter().collect::<Vec<_>>();
             let eval_scalar = databend_common_sql::plans::EvalScalar { items: used };
             self.create_eval_scalar(&eval_scalar, column_projections, input, stat_info)
         }
@@ -261,11 +263,9 @@ impl PhysicalPlanBuilder {
             .items
             .iter()
             .map(|item| {
-                let expr = item
-                    .scalar
-                    .type_check(input_schema.as_ref())?
-                    .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
-                let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                let expr = item.scalar.type_check_in(input_schema.as_ref())?;
+                let (expr, _) =
+                    ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 Ok((expr.as_remote_expr(), item.index))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -282,6 +282,11 @@ impl PhysicalPlanBuilder {
 
         let mut projections = BTreeSet::new();
         for column in column_projections.iter() {
+            // An item may redefine a child column under the same symbol, for example
+            // to make a grouping key nullable. Project only the new value, not both.
+            if exprs.iter().any(|(_, index)| index == column) {
+                continue;
+            }
             if let Some((index, _)) = input_schema.column_with_name(&column.to_string()) {
                 projections.insert(index);
             }
@@ -292,6 +297,7 @@ impl PhysicalPlanBuilder {
                 projections.insert(index + input_column_nums);
             }
         }
+        let input = scan_length_only_columns(input, &exprs, &projections);
         Ok(PhysicalPlan::new(EvalScalar {
             input,
             exprs,
@@ -304,8 +310,8 @@ impl PhysicalPlanBuilder {
     fn try_eliminate_flatten_columns(
         &mut self,
         scalar_items: &Vec<ScalarItem>,
-        s_expr: &SExpr,
-    ) -> Result<Option<SExpr>> {
+        s_expr: &PExpr,
+    ) -> Result<Option<PExpr>> {
         // (1) ProjectSet
         //      \
         //       *
@@ -340,7 +346,7 @@ impl PhysicalPlanBuilder {
             return Ok(None);
         }
 
-        if let RelOperator::Filter(filter) = s_expr.plan() {
+        if let PhysicalRelOperator::Filter(filter) = s_expr.plan() {
             let child = s_expr.child(0)?;
             let project_set: ProjectSet = child.plan().clone().try_into()?;
             let Some(new_project_set) =
@@ -351,7 +357,7 @@ impl PhysicalPlanBuilder {
             let mut new_child = child.clone();
             new_child.plan = Arc::new(new_project_set.into());
             let new_filter =
-                SExpr::create_unary(Arc::new(s_expr.plan().clone()), Arc::new(new_child));
+                PExpr::create_unary(Arc::new(s_expr.plan().clone()), Arc::new(new_child));
             Ok(Some(new_filter))
         } else {
             let project_set: ProjectSet = s_expr.plan().clone().try_into()?;
@@ -384,6 +390,7 @@ impl PhysicalPlanBuilder {
                     let mut visitor = FlattenColumnsVisitor {
                         params: BTreeSet::new(),
                         column_index: srf_item.index,
+                        column_referenced: false,
                     };
                     // Collect columns required by the parent plan in params.
                     for item in scalar_items {
@@ -394,13 +401,22 @@ impl PhysicalPlanBuilder {
                             visitor.visit(pred).unwrap();
                         }
                     }
+                    // The whole tuple is referenced by the parent plan (e.g. `SELECT srf, get(5)(srf)`),
+                    // so every inner column is still needed and nothing can be eliminated.
+                    if visitor.column_referenced || visitor.params.is_empty() {
+                        continue;
+                    }
 
-                    srf_item.scalar = ScalarExpr::FunctionCall(FunctionCall {
-                        span: srf_func.span,
-                        func_name: srf_func.func_name.clone(),
-                        params: visitor.params.into_iter().collect::<Vec<_>>(),
-                        arguments: srf_func.arguments.clone(),
-                    });
+                    // `flatten` is created for its params, which select the columns.
+                    let Ok(function) = FunctionCall::new(
+                        srf_func.span,
+                        srf_func.func_name.clone(),
+                        visitor.params.into_iter().collect(),
+                        srf_func.arguments.clone(),
+                    ) else {
+                        continue;
+                    };
+                    srf_item.scalar = ScalarExpr::FunctionCall(function);
                 }
             }
         }
@@ -411,9 +427,19 @@ impl PhysicalPlanBuilder {
 struct FlattenColumnsVisitor {
     params: BTreeSet<Scalar>,
     column_index: Symbol,
+    // Whether the flatten column is referenced other than through `get(N)(col)`,
+    // in which case the whole tuple is required and no inner column can be eliminated.
+    column_referenced: bool,
 }
 
 impl<'a> Visitor<'a> for FlattenColumnsVisitor {
+    fn visit_bound_column_ref(&mut self, col: &'a BoundColumnRef) -> Result<()> {
+        if col.column.index == self.column_index {
+            self.column_referenced = true;
+        }
+        Ok(())
+    }
+
     // Collect the params in get function which is used to extract the inner column of flatten function.
     fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
         if func.func_name == "get" && !func.arguments.is_empty() {
@@ -429,4 +455,65 @@ impl<'a> Visitor<'a> for FlattenColumnsVisitor {
         }
         Ok(())
     }
+}
+
+/// `input` with the columns of a fuse scan that `exprs` read only the byte lengths of
+/// (`octet_length`, comparisons with `''`) and do not pass on (`projections`), and that the
+/// filters and order of the scan read at most the lengths of, read as their lengths: see
+/// `PushDownInfo::length_only_columns`. Nothing above reads them, as they are not output. The
+/// scan keeps those of its `String` columns only.
+fn scan_length_only_columns(
+    input: PhysicalPlan,
+    exprs: &[(RemoteExpr, Symbol)],
+    projections: &BTreeSet<usize>,
+) -> PhysicalPlan {
+    let Some(scan) = input.as_any().downcast_ref::<TableScan>() else {
+        return input;
+    };
+    let (DataSourceInfo::TableSource(table_info), Some(push_downs), Ok(schema)) = (
+        &scan.source.source_info,
+        &scan.source.push_downs,
+        scan.output_schema(),
+    ) else {
+        return input;
+    };
+    if table_info.engine() != "FUSE" {
+        return input;
+    }
+    let scan_exprs = [&push_downs.filters, &push_downs.secure_filters]
+        .into_iter()
+        .flatten()
+        .flat_map(|filters| [&filters.filter, &filters.inverted_filter])
+        .chain(push_downs.prewhere.iter().map(|prewhere| &prewhere.filter))
+        .chain(push_downs.order_by.iter().map(|(expr, _, _)| expr))
+        .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
+        .collect::<Vec<_>>();
+    let scan_reads = scan_exprs
+        .iter()
+        .flat_map(|expr| expr.column_refs().into_keys())
+        .collect::<HashSet<_>>();
+    let mut columns = length_only_columns_of(
+        exprs
+            .iter()
+            .map(|(expr, _)| expr.as_expr(&BUILTIN_FUNCTIONS)),
+    )
+    .filter(|offset| !projections.contains(offset))
+    .filter_map(|offset| {
+        let symbol = schema.field(offset).name();
+        let (column, _) = scan.name_mapping.iter().find(|(_, s)| *s == symbol)?;
+        // The scan reads it at most for its lengths too.
+        (!scan_reads.contains(column)
+            || length_only_columns_of(&scan_exprs).any(|scan_column| scan_column == *column))
+        .then(|| column.clone())
+    })
+    .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return input;
+    }
+    columns.sort();
+    let mut scan = scan.clone();
+    if let Some(push_downs) = scan.source.push_downs.as_mut() {
+        push_downs.length_only_columns = columns;
+    }
+    PhysicalPlan::new(scan)
 }

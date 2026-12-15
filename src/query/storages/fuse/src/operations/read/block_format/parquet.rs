@@ -12,20 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_storage::read_metadata_async;
 use databend_storages_common_io::ReadSettings;
-use databend_storages_common_table_meta::meta::ColumnMeta;
-use opendal::Operator;
+use databend_storages_common_table_meta::meta::BlockDataFile;
 
-use super::ReadBlockMeta;
 use crate::io::BlockReadContext;
 use crate::io::BlockReadResult;
-use crate::io::build_columns_meta;
 
 pub struct FuseParquetBlockFormat;
 
@@ -34,33 +29,16 @@ impl FuseParquetBlockFormat {
         Self
     }
 
-    /// Reads raw column data from the given block location.
+    /// Reads raw column data from the data files of a block.
     pub async fn read_data_by_merge_io(
         &self,
         read_ctx: &BlockReadContext,
         settings: &ReadSettings,
-        location: &str,
-        columns_meta: &HashMap<ColumnId, ColumnMeta>,
+        files: &[BlockDataFile<'_>],
         ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> Result<BlockReadResult> {
         read_ctx
-            .read_columns_data_by_merge_io(settings, location, columns_meta, ignore_column_ids)
+            .read_files_by_merge_io(settings, files, ignore_column_ids)
             .await
-    }
-
-    /// Reads the metadata needed to fetch an arbitrary block location.
-    pub async fn read_block_meta(
-        &self,
-        operator: &Operator,
-        location: &str,
-    ) -> Option<ReadBlockMeta> {
-        let metadata = read_metadata_async(location, operator, None).await.ok()?;
-        debug_assert_eq!(metadata.num_row_groups(), 1);
-        let row_group = &metadata.row_groups()[0];
-
-        Some(ReadBlockMeta {
-            columns_meta: build_columns_meta(row_group),
-            num_rows: row_group.num_rows() as u64,
-        })
     }
 }

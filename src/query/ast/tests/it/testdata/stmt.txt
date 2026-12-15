@@ -925,7 +925,6 @@ Replace(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -1042,7 +1041,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1190,7 +1188,6 @@ Explain {
                                             quote: None,
                                             ident_type: None,
                                         },
-                                        branch: None,
                                     },
                                     alias: None,
                                     temporal: None,
@@ -1308,7 +1305,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1393,7 +1389,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1520,7 +1515,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1620,7 +1614,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1721,7 +1714,6 @@ Explain {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1797,7 +1789,6 @@ ExplainAnalyze {
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -1869,406 +1860,6 @@ DescribeTable(
 Some(
     "TabSeparatedWithNamesAndTypes",
 )
----------- Input ----------
-CREATE AGGREGATING INDEX idx1 AS SELECT SUM(a), b FROM t1 WHERE b > 3 GROUP BY b;
----------- Output ---------
-CREATE AGGREGATING INDEX idx1 AS SELECT SUM(a), b FROM t1 WHERE b > 3 GROUP BY b
----------- AST ------------
-CreateIndex(
-    CreateIndexStmt {
-        index_type: Aggregating,
-        create_option: Create,
-        index_name: Identifier {
-            span: Some(
-                25..29,
-            ),
-            name: "idx1",
-            quote: None,
-            ident_type: None,
-        },
-        query: Query {
-            span: Some(
-                33..80,
-            ),
-            with: None,
-            body: Select(
-                SelectStmt {
-                    span: Some(
-                        33..80,
-                    ),
-                    hints: None,
-                    distinct: false,
-                    top_n: None,
-                    select_list: [
-                        AliasedExpr {
-                            expr: FunctionCall {
-                                span: Some(
-                                    40..46,
-                                ),
-                                func: FunctionCall {
-                                    distinct: false,
-                                    name: Identifier {
-                                        span: Some(
-                                            40..43,
-                                        ),
-                                        name: "SUM",
-                                        quote: None,
-                                        ident_type: None,
-                                    },
-                                    args: [
-                                        ColumnRef {
-                                            span: Some(
-                                                44..45,
-                                            ),
-                                            column: ColumnRef {
-                                                database: None,
-                                                table: None,
-                                                column: Name(
-                                                    Identifier {
-                                                        span: Some(
-                                                            44..45,
-                                                        ),
-                                                        name: "a",
-                                                        quote: None,
-                                                        ident_type: None,
-                                                    },
-                                                ),
-                                            },
-                                        },
-                                    ],
-                                    params: [],
-                                    order_by: [],
-                                    filter: None,
-                                    window: None,
-                                    lambda: None,
-                                },
-                            },
-                            alias: None,
-                        },
-                        AliasedExpr {
-                            expr: ColumnRef {
-                                span: Some(
-                                    48..49,
-                                ),
-                                column: ColumnRef {
-                                    database: None,
-                                    table: None,
-                                    column: Name(
-                                        Identifier {
-                                            span: Some(
-                                                48..49,
-                                            ),
-                                            name: "b",
-                                            quote: None,
-                                            ident_type: None,
-                                        },
-                                    ),
-                                },
-                            },
-                            alias: None,
-                        },
-                    ],
-                    from: [
-                        Table {
-                            span: Some(
-                                55..57,
-                            ),
-                            table: TableRef {
-                                catalog: None,
-                                database: None,
-                                table: Identifier {
-                                    span: Some(
-                                        55..57,
-                                    ),
-                                    name: "t1",
-                                    quote: None,
-                                    ident_type: None,
-                                },
-                                branch: None,
-                            },
-                            alias: None,
-                            temporal: None,
-                            with_options: None,
-                            pivot: None,
-                            unpivot: None,
-                            sample: None,
-                        },
-                    ],
-                    selection: Some(
-                        BinaryOp {
-                            span: Some(
-                                66..67,
-                            ),
-                            op: Gt,
-                            left: ColumnRef {
-                                span: Some(
-                                    64..65,
-                                ),
-                                column: ColumnRef {
-                                    database: None,
-                                    table: None,
-                                    column: Name(
-                                        Identifier {
-                                            span: Some(
-                                                64..65,
-                                            ),
-                                            name: "b",
-                                            quote: None,
-                                            ident_type: None,
-                                        },
-                                    ),
-                                },
-                            },
-                            right: Literal {
-                                span: Some(
-                                    68..69,
-                                ),
-                                value: UInt64(
-                                    3,
-                                ),
-                            },
-                        },
-                    ),
-                    group_by: Some(
-                        Normal(
-                            [
-                                ColumnRef {
-                                    span: Some(
-                                        79..80,
-                                    ),
-                                    column: ColumnRef {
-                                        database: None,
-                                        table: None,
-                                        column: Name(
-                                            Identifier {
-                                                span: Some(
-                                                    79..80,
-                                                ),
-                                                name: "b",
-                                                quote: None,
-                                                ident_type: None,
-                                            },
-                                        ),
-                                    },
-                                },
-                            ],
-                        ),
-                    ),
-                    having: None,
-                    window_list: None,
-                    qualify: None,
-                },
-            ),
-            order_by: [],
-            limit: [],
-            offset: None,
-            ignore_result: false,
-        },
-        sync_creation: true,
-    },
-)
-
-
----------- Input ----------
-CREATE OR REPLACE AGGREGATING INDEX idx1 AS SELECT SUM(a), b FROM t1 WHERE b > 3 GROUP BY b;
----------- Output ---------
-CREATE OR REPLACE AGGREGATING INDEX idx1 AS SELECT SUM(a), b FROM t1 WHERE b > 3 GROUP BY b
----------- AST ------------
-CreateIndex(
-    CreateIndexStmt {
-        index_type: Aggregating,
-        create_option: CreateOrReplace,
-        index_name: Identifier {
-            span: Some(
-                36..40,
-            ),
-            name: "idx1",
-            quote: None,
-            ident_type: None,
-        },
-        query: Query {
-            span: Some(
-                44..91,
-            ),
-            with: None,
-            body: Select(
-                SelectStmt {
-                    span: Some(
-                        44..91,
-                    ),
-                    hints: None,
-                    distinct: false,
-                    top_n: None,
-                    select_list: [
-                        AliasedExpr {
-                            expr: FunctionCall {
-                                span: Some(
-                                    51..57,
-                                ),
-                                func: FunctionCall {
-                                    distinct: false,
-                                    name: Identifier {
-                                        span: Some(
-                                            51..54,
-                                        ),
-                                        name: "SUM",
-                                        quote: None,
-                                        ident_type: None,
-                                    },
-                                    args: [
-                                        ColumnRef {
-                                            span: Some(
-                                                55..56,
-                                            ),
-                                            column: ColumnRef {
-                                                database: None,
-                                                table: None,
-                                                column: Name(
-                                                    Identifier {
-                                                        span: Some(
-                                                            55..56,
-                                                        ),
-                                                        name: "a",
-                                                        quote: None,
-                                                        ident_type: None,
-                                                    },
-                                                ),
-                                            },
-                                        },
-                                    ],
-                                    params: [],
-                                    order_by: [],
-                                    filter: None,
-                                    window: None,
-                                    lambda: None,
-                                },
-                            },
-                            alias: None,
-                        },
-                        AliasedExpr {
-                            expr: ColumnRef {
-                                span: Some(
-                                    59..60,
-                                ),
-                                column: ColumnRef {
-                                    database: None,
-                                    table: None,
-                                    column: Name(
-                                        Identifier {
-                                            span: Some(
-                                                59..60,
-                                            ),
-                                            name: "b",
-                                            quote: None,
-                                            ident_type: None,
-                                        },
-                                    ),
-                                },
-                            },
-                            alias: None,
-                        },
-                    ],
-                    from: [
-                        Table {
-                            span: Some(
-                                66..68,
-                            ),
-                            table: TableRef {
-                                catalog: None,
-                                database: None,
-                                table: Identifier {
-                                    span: Some(
-                                        66..68,
-                                    ),
-                                    name: "t1",
-                                    quote: None,
-                                    ident_type: None,
-                                },
-                                branch: None,
-                            },
-                            alias: None,
-                            temporal: None,
-                            with_options: None,
-                            pivot: None,
-                            unpivot: None,
-                            sample: None,
-                        },
-                    ],
-                    selection: Some(
-                        BinaryOp {
-                            span: Some(
-                                77..78,
-                            ),
-                            op: Gt,
-                            left: ColumnRef {
-                                span: Some(
-                                    75..76,
-                                ),
-                                column: ColumnRef {
-                                    database: None,
-                                    table: None,
-                                    column: Name(
-                                        Identifier {
-                                            span: Some(
-                                                75..76,
-                                            ),
-                                            name: "b",
-                                            quote: None,
-                                            ident_type: None,
-                                        },
-                                    ),
-                                },
-                            },
-                            right: Literal {
-                                span: Some(
-                                    79..80,
-                                ),
-                                value: UInt64(
-                                    3,
-                                ),
-                            },
-                        },
-                    ),
-                    group_by: Some(
-                        Normal(
-                            [
-                                ColumnRef {
-                                    span: Some(
-                                        90..91,
-                                    ),
-                                    column: ColumnRef {
-                                        database: None,
-                                        table: None,
-                                        column: Name(
-                                            Identifier {
-                                                span: Some(
-                                                    90..91,
-                                                ),
-                                                name: "b",
-                                                quote: None,
-                                                ident_type: None,
-                                            },
-                                        ),
-                                    },
-                                },
-                            ],
-                        ),
-                    ),
-                    having: None,
-                    window_list: None,
-                    qualify: None,
-                },
-            ),
-            order_by: [],
-            limit: [],
-            offset: None,
-            ignore_result: false,
-        },
-        sync_creation: true,
-    },
-)
-
-
 ---------- Input ----------
 CREATE OR REPLACE INVERTED INDEX idx2 ON t1 (a, b);
 ---------- Output ---------
@@ -2419,6 +2010,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2476,6 +2068,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2548,6 +2141,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: Some(
             [
@@ -2651,6 +2245,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2705,6 +2300,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2774,6 +2370,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2844,6 +2441,7 @@ CreateTable(
         uri_location: None,
         cluster_by: Some(
             ClusterOption {
+                cluster_type: Linear,
                 cluster_exprs: [
                     ColumnRef {
                         span: Some(
@@ -2886,6 +2484,7 @@ CreateTable(
                 ],
             },
         ),
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -2977,6 +2576,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3068,6 +2668,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3113,7 +2714,6 @@ CreateTable(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -3326,6 +2926,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3435,6 +3036,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3518,6 +3120,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3683,6 +3286,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3823,6 +3427,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -3937,6 +3542,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -4051,6 +3657,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -4113,6 +3720,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -4159,6 +3767,146 @@ CreateTable(
         ),
         uri_location: None,
         cluster_by: None,
+        ttl: None,
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+create table a.b_clone clone c.d;
+---------- Output ---------
+CREATE TABLE a.b_clone CLONE c.d
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    13..14,
+                ),
+                name: "a",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                15..22,
+            ),
+            name: "b_clone",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Clone {
+                catalog: None,
+                database: Some(
+                    Identifier {
+                        span: Some(
+                            29..30,
+                        ),
+                        name: "c",
+                        quote: None,
+                        ident_type: None,
+                    },
+                ),
+                table: Identifier {
+                    span: Some(
+                        31..32,
+                    ),
+                    name: "d",
+                    quote: None,
+                    ident_type: None,
+                },
+                travel_point: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: None,
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+create table a.b_clone clone c.d at (snapshot => '0123456789abcdef');
+---------- Output ---------
+CREATE TABLE a.b_clone CLONE c.d AT (SNAPSHOT => '0123456789abcdef')
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    13..14,
+                ),
+                name: "a",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                15..22,
+            ),
+            name: "b_clone",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Clone {
+                catalog: None,
+                database: Some(
+                    Identifier {
+                        span: Some(
+                            29..30,
+                        ),
+                        name: "c",
+                        quote: None,
+                        ident_type: None,
+                    },
+                ),
+                table: Identifier {
+                    span: Some(
+                        31..32,
+                    ),
+                    name: "d",
+                    quote: None,
+                    ident_type: None,
+                },
+                travel_point: Some(
+                    Snapshot(
+                        Literal {
+                            span: Some(
+                                49..67,
+                            ),
+                            value: String(
+                                "0123456789abcdef",
+                            ),
+                        },
+                    ),
+                ),
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -4236,6 +3984,7 @@ CreateTable(
             },
         ),
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -5381,6 +5130,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: None,
         options: [],
     },
@@ -5415,6 +5165,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: Some(
             Default,
         ),
@@ -5442,6 +5193,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: Some(
             Default,
         ),
@@ -5469,6 +5221,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: None,
         options: [
             SQLProperty {
@@ -5503,6 +5256,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: Some(
             Default,
         ),
@@ -5603,6 +5357,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {
             "bloom_index_columns": "a,b,c",
             "compression": "zstd",
@@ -5635,6 +5390,7 @@ CreateDatabase(
                 ident_type: None,
             },
         },
+        from_share: None,
         engine: None,
         options: [],
     },
@@ -5838,6 +5594,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7532,6 +7289,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7622,6 +7380,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7691,6 +7450,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7756,6 +7516,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7787,6 +7548,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7832,7 +7594,6 @@ CreateTable(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -7929,6 +7690,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -7998,6 +7760,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -8662,7 +8425,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [
             Identifier {
@@ -8784,7 +8546,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -8885,7 +8646,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9113,7 +8873,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9187,7 +8946,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9268,7 +9026,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9349,7 +9106,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9430,7 +9186,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9502,7 +9257,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9526,7 +9280,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9550,7 +9303,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9622,7 +9374,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9646,7 +9397,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9670,7 +9420,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -9860,7 +9609,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -9884,7 +9632,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10028,7 +9775,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10052,7 +9798,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10196,7 +9941,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10220,7 +9964,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10364,7 +10107,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10388,7 +10130,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10532,7 +10273,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10556,7 +10296,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10700,7 +10439,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10724,7 +10462,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10868,7 +10605,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -10892,7 +10628,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11157,7 +10892,6 @@ StatementWithSettings {
                                             quote: None,
                                             ident_type: None,
                                         },
-                                        branch: None,
                                     },
                                     alias: None,
                                     temporal: None,
@@ -11181,7 +10915,6 @@ StatementWithSettings {
                                             quote: None,
                                             ident_type: None,
                                         },
-                                        branch: None,
                                     },
                                     alias: None,
                                     temporal: None,
@@ -11326,7 +11059,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11350,7 +11082,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11494,7 +11225,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11518,7 +11248,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11662,7 +11391,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11686,7 +11414,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11760,7 +11487,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -11902,7 +11628,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -11926,7 +11651,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12018,7 +11742,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12042,7 +11765,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12134,7 +11856,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12158,7 +11879,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12250,7 +11970,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12274,7 +11993,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12366,7 +12084,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12390,7 +12107,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -12464,7 +12180,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -12577,7 +12292,6 @@ Query(
                                                         quote: None,
                                                         ident_type: None,
                                                     },
-                                                    branch: None,
                                                 },
                                                 alias: None,
                                                 temporal: None,
@@ -12663,7 +12377,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -12776,7 +12489,6 @@ Query(
                                                         quote: None,
                                                         ident_type: None,
                                                     },
-                                                    branch: None,
                                                 },
                                                 alias: None,
                                                 temporal: None,
@@ -12862,7 +12574,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -12975,7 +12686,6 @@ Query(
                                                         quote: None,
                                                         ident_type: None,
                                                     },
-                                                    branch: None,
                                                 },
                                                 alias: None,
                                                 temporal: None,
@@ -13061,7 +12771,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -13172,7 +12881,6 @@ Query(
                                                         quote: None,
                                                         ident_type: None,
                                                     },
-                                                    branch: None,
                                                 },
                                                 alias: None,
                                                 temporal: None,
@@ -13712,7 +13420,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -13804,7 +13511,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -14393,7 +14099,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -14474,7 +14179,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -14553,7 +14257,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -15029,7 +14732,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [
             Identifier {
@@ -15114,7 +14816,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [
             Identifier {
@@ -15181,7 +14882,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [],
         source: Select {
@@ -15226,7 +14926,6 @@ Insert(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -15274,7 +14973,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [],
         source: Select {
@@ -15319,7 +15017,6 @@ Insert(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -15367,7 +15064,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [],
         source: Select {
@@ -15412,7 +15108,6 @@ Insert(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -15559,7 +15254,6 @@ Insert(
                 quote: None,
                 ident_type: None,
             },
-            branch: None,
         },
         columns: [
             Identifier {
@@ -15625,7 +15319,6 @@ Insert(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -15814,7 +15507,6 @@ InsertMultiTable(
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -16001,7 +15693,6 @@ InsertMultiTable(
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -16745,17 +16436,35 @@ DropRole {
 
 
 ---------- Input ----------
-OPTIMIZE TABLE t COMPACT SEGMENT LIMIT 10;
+OPTIMIZE TABLE catalog.db.t COMPACT SEGMENT LIMIT 10;
 ---------- Output ---------
-OPTIMIZE TABLE t COMPACT SEGMENT LIMIT 10
+OPTIMIZE TABLE catalog.db.t COMPACT SEGMENT LIMIT 10
 ---------- AST ------------
 OptimizeTable(
     OptimizeTableStmt {
-        catalog: None,
-        database: None,
+        catalog: Some(
+            Identifier {
+                span: Some(
+                    15..22,
+                ),
+                name: "catalog",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        database: Some(
+            Identifier {
+                span: Some(
+                    23..25,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
         table: Identifier {
             span: Some(
-                15..16,
+                26..27,
             ),
             name: "t",
             quote: None,
@@ -16799,13 +16508,12 @@ OptimizeTable(
 
 
 ---------- Input ----------
-OPTIMIZE TABLE t PURGE BEFORE (SNAPSHOT => '9828b23f74664ff3806f44bbc1925ea5') LIMIT 10;
+OPTIMIZE TABLE t PURGE;
 ---------- Output ---------
-OPTIMIZE TABLE t PURGE BEFORE (SNAPSHOT => '9828b23f74664ff3806f44bbc1925ea5') LIMIT 10
+VACUUM TABLE t
 ---------- AST ------------
-OptimizeTable(
-    OptimizeTableStmt {
-        catalog: None,
+VacuumTable(
+    VacuumTableStmt {
         database: None,
         table: Identifier {
             span: Some(
@@ -16815,68 +16523,35 @@ OptimizeTable(
             quote: None,
             ident_type: None,
         },
-        action: Purge {
-            before: Some(
-                Snapshot(
-                    Literal {
-                        span: Some(
-                            43..77,
-                        ),
-                        value: String(
-                            "9828b23f74664ff3806f44bbc1925ea5",
-                        ),
-                    },
-                ),
-            ),
-        },
-        limit: Some(
-            10,
-        ),
     },
 )
 
 
 ---------- Input ----------
-OPTIMIZE TABLE t PURGE BEFORE (TIMESTAMP => '2023-06-26 09:49:02.038483'::TIMESTAMP) LIMIT 10;
+OPTIMIZE TABLE db.t PURGE;
 ---------- Output ---------
-OPTIMIZE TABLE t PURGE BEFORE (TIMESTAMP => '2023-06-26 09:49:02.038483'::TIMESTAMP) LIMIT 10
+VACUUM TABLE db.t
 ---------- AST ------------
-OptimizeTable(
-    OptimizeTableStmt {
-        catalog: None,
-        database: None,
+VacuumTable(
+    VacuumTableStmt {
+        database: Some(
+            Identifier {
+                span: Some(
+                    15..17,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
         table: Identifier {
             span: Some(
-                15..16,
+                18..19,
             ),
             name: "t",
             quote: None,
             ident_type: None,
         },
-        action: Purge {
-            before: Some(
-                Timestamp(
-                    Cast {
-                        span: Some(
-                            72..83,
-                        ),
-                        expr: Literal {
-                            span: Some(
-                                44..72,
-                            ),
-                            value: String(
-                                "2023-06-26 09:49:02.038483",
-                            ),
-                        },
-                        target_type: Timestamp,
-                        pg_style: true,
-                    },
-                ),
-            ),
-        },
-        limit: Some(
-            10,
-        ),
     },
 )
 
@@ -16904,7 +16579,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -16915,6 +16589,7 @@ AlterTable(
         },
         action: AlterTableClusterKey {
             cluster_by: ClusterOption {
+                cluster_type: Linear,
                 cluster_exprs: [
                     ColumnRef {
                         span: Some(
@@ -16943,6 +16618,89 @@ AlterTable(
 
 
 ---------- Input ----------
+ALTER TABLE t PARTITION BY (date_trunc(day, c1), c2);
+---------- Output ---------
+ALTER TABLE t PARTITION BY (DATE_TRUNC(DAY, c1), c2)
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: false,
+        table_reference: Table {
+            span: Some(
+                12..13,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: None,
+                table: Identifier {
+                    span: Some(
+                        12..13,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: AlterTablePartitionBy {
+            partition_by: [
+                DateTrunc {
+                    span: Some(
+                        28..47,
+                    ),
+                    unit: Day,
+                    date: ColumnRef {
+                        span: Some(
+                            44..46,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        44..46,
+                                    ),
+                                    name: "c1",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                },
+                ColumnRef {
+                    span: Some(
+                        49..51,
+                    ),
+                    column: ColumnRef {
+                        database: None,
+                        table: None,
+                        column: Name(
+                            Identifier {
+                                span: Some(
+                                    49..51,
+                                ),
+                                name: "c2",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        ),
+                    },
+                },
+            ],
+        },
+    },
+)
+
+
+---------- Input ----------
 ALTER TABLE t1 swap with t2;
 ---------- Output ---------
 ALTER TABLE t1 SWAP WITH t2
@@ -16965,7 +16723,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17011,7 +16768,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17048,7 +16804,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17060,6 +16815,87 @@ AlterTable(
         action: ModifyTableComment {
             new_comment: "t1-commnet",
         },
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE t DROP PARTITION KEY;
+---------- Output ---------
+ALTER TABLE t DROP PARTITION KEY
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: false,
+        table_reference: Table {
+            span: Some(
+                12..13,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: None,
+                table: Identifier {
+                    span: Some(
+                        12..13,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: DropTablePartitionKey,
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE IF EXISTS db.t DROP PARTITION KEY;
+---------- Output ---------
+ALTER TABLE IF EXISTS db.t DROP PARTITION KEY
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: true,
+        table_reference: Table {
+            span: Some(
+                22..26,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: Some(
+                    Identifier {
+                        span: Some(
+                            22..24,
+                        ),
+                        name: "db",
+                        quote: None,
+                        ident_type: None,
+                    },
+                ),
+                table: Identifier {
+                    span: Some(
+                        25..26,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: DropTablePartitionKey,
     },
 )
 
@@ -17087,7 +16923,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17102,9 +16937,9 @@ AlterTable(
 
 
 ---------- Input ----------
-ALTER TABLE t RECLUSTER FINAL WHERE c1 > 0 LIMIT 10;
+ALTER TABLE t SET TTL event_time + INTERVAL 30 DAY;
 ---------- Output ---------
-ALTER TABLE t RECLUSTER FINAL WHERE c1 > 0 LIMIT 10
+ALTER TABLE t SET TTL event_time + INTERVAL 30 DAY
 ---------- AST ------------
 AlterTable(
     AlterTableStmt {
@@ -17124,7 +16959,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17133,7 +16967,714 @@ AlterTable(
             unpivot: None,
             sample: None,
         },
-        action: ReclusterTable {
+        action: SetTableTtl {
+            ttl: BinaryOp {
+                span: Some(
+                    33..34,
+                ),
+                op: Plus,
+                left: ColumnRef {
+                    span: Some(
+                        22..32,
+                    ),
+                    column: ColumnRef {
+                        database: None,
+                        table: None,
+                        column: Name(
+                            Identifier {
+                                span: Some(
+                                    22..32,
+                                ),
+                                name: "event_time",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        ),
+                    },
+                },
+                right: Interval {
+                    span: Some(
+                        35..50,
+                    ),
+                    expr: Literal {
+                        span: Some(
+                            44..46,
+                        ),
+                        value: UInt64(
+                            30,
+                        ),
+                    },
+                    unit: Day,
+                },
+            },
+        },
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE t SET TTL event_time + INTERVAL 7 DAY;
+---------- Output ---------
+ALTER TABLE t SET TTL event_time + INTERVAL 7 DAY
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: false,
+        table_reference: Table {
+            span: Some(
+                12..13,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: None,
+                table: Identifier {
+                    span: Some(
+                        12..13,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: SetTableTtl {
+            ttl: BinaryOp {
+                span: Some(
+                    33..34,
+                ),
+                op: Plus,
+                left: ColumnRef {
+                    span: Some(
+                        22..32,
+                    ),
+                    column: ColumnRef {
+                        database: None,
+                        table: None,
+                        column: Name(
+                            Identifier {
+                                span: Some(
+                                    22..32,
+                                ),
+                                name: "event_time",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        ),
+                    },
+                },
+                right: Interval {
+                    span: Some(
+                        35..49,
+                    ),
+                    expr: Literal {
+                        span: Some(
+                            44..45,
+                        ),
+                        value: UInt64(
+                            7,
+                        ),
+                    },
+                    unit: Day,
+                },
+            },
+        },
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE t SET TTL expire_at;
+---------- Output ---------
+ALTER TABLE t SET TTL expire_at
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: false,
+        table_reference: Table {
+            span: Some(
+                12..13,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: None,
+                table: Identifier {
+                    span: Some(
+                        12..13,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: SetTableTtl {
+            ttl: ColumnRef {
+                span: Some(
+                    22..31,
+                ),
+                column: ColumnRef {
+                    database: None,
+                    table: None,
+                    column: Name(
+                        Identifier {
+                            span: Some(
+                                22..31,
+                            ),
+                            name: "expire_at",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ),
+                },
+            },
+        },
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE t REMOVE TTL;
+---------- Output ---------
+ALTER TABLE t REMOVE TTL
+---------- AST ------------
+AlterTable(
+    AlterTableStmt {
+        if_exists: false,
+        table_reference: Table {
+            span: Some(
+                12..13,
+            ),
+            table: TableRef {
+                catalog: None,
+                database: None,
+                table: Identifier {
+                    span: Some(
+                        12..13,
+                    ),
+                    name: "t",
+                    quote: None,
+                    ident_type: None,
+                },
+            },
+            alias: None,
+            temporal: None,
+            with_options: None,
+            pivot: None,
+            unpivot: None,
+            sample: None,
+        },
+        action: RemoveTableTtl,
+    },
+)
+
+
+---------- Input ----------
+CREATE TABLE t (a int, event_time timestamp) TTL event_time + INTERVAL 30 DAY;
+---------- Output ---------
+CREATE TABLE t (a Int32, event_time TIMESTAMP) TTL event_time + INTERVAL 30 DAY
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..17,
+                            ),
+                            name: "a",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Int32,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                23..33,
+                            ),
+                            name: "event_time",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Timestamp,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: Some(
+            BinaryOp {
+                span: Some(
+                    60..61,
+                ),
+                op: Plus,
+                left: ColumnRef {
+                    span: Some(
+                        49..59,
+                    ),
+                    column: ColumnRef {
+                        database: None,
+                        table: None,
+                        column: Name(
+                            Identifier {
+                                span: Some(
+                                    49..59,
+                                ),
+                                name: "event_time",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        ),
+                    },
+                },
+                right: Interval {
+                    span: Some(
+                        62..77,
+                    ),
+                    expr: Literal {
+                        span: Some(
+                            71..73,
+                        ),
+                        value: UInt64(
+                            30,
+                        ),
+                    },
+                    unit: Day,
+                },
+            },
+        ),
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+CREATE TABLE t (a int, expire_at timestamp) TTL expire_at;
+---------- Output ---------
+CREATE TABLE t (a Int32, expire_at TIMESTAMP) TTL expire_at
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..17,
+                            ),
+                            name: "a",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Int32,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                23..32,
+                            ),
+                            name: "expire_at",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Timestamp,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: Some(
+            ColumnRef {
+                span: Some(
+                    48..57,
+                ),
+                column: ColumnRef {
+                    database: None,
+                    table: None,
+                    column: Name(
+                        Identifier {
+                            span: Some(
+                                48..57,
+                            ),
+                            name: "expire_at",
+                            quote: None,
+                            ident_type: None,
+                        },
+                    ),
+                },
+            },
+        ),
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+CREATE TABLE t (a int, event_time timestamp) CLUSTER BY (a) TTL event_time + INTERVAL 1 DAY;
+---------- Output ---------
+CREATE TABLE t (a Int32, event_time TIMESTAMP) CLUSTER BY (a) TTL event_time + INTERVAL 1 DAY
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..17,
+                            ),
+                            name: "a",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Int32,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                23..33,
+                            ),
+                            name: "event_time",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Timestamp,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: Some(
+            ClusterOption {
+                cluster_type: Linear,
+                cluster_exprs: [
+                    ColumnRef {
+                        span: Some(
+                            57..58,
+                        ),
+                        column: ColumnRef {
+                            database: None,
+                            table: None,
+                            column: Name(
+                                Identifier {
+                                    span: Some(
+                                        57..58,
+                                    ),
+                                    name: "a",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            ),
+                        },
+                    },
+                ],
+            },
+        ),
+        ttl: Some(
+            BinaryOp {
+                span: Some(
+                    75..76,
+                ),
+                op: Plus,
+                left: ColumnRef {
+                    span: Some(
+                        64..74,
+                    ),
+                    column: ColumnRef {
+                        database: None,
+                        table: None,
+                        column: Name(
+                            Identifier {
+                                span: Some(
+                                    64..74,
+                                ),
+                                name: "event_time",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        ),
+                    },
+                },
+                right: Interval {
+                    span: Some(
+                        77..91,
+                    ),
+                    expr: Literal {
+                        span: Some(
+                            86..87,
+                        ),
+                        value: UInt64(
+                            1,
+                        ),
+                    },
+                    unit: Day,
+                },
+            },
+        ),
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+CREATE TABLE t (a TIMESTAMP_NTZ, b TIMESTAMP_NTZ(0), c TIMESTAMP_NTZ(6) NOT NULL);
+---------- Output ---------
+CREATE TABLE t (a TIMESTAMP_NTZ, b TIMESTAMP_NTZ, c TIMESTAMP_NTZ NOT NULL)
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..17,
+                            ),
+                            name: "a",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: TimestampNtz,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                33..34,
+                            ),
+                            name: "b",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: TimestampNtz,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                53..54,
+                            ),
+                            name: "c",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: NotNull(
+                            TimestampNtz,
+                        ),
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: None,
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+CREATE TABLE t (ttl int);
+---------- Output ---------
+CREATE TABLE t (ttl Int32)
+---------- AST ------------
+CreateTable(
+    CreateTableStmt {
+        create_option: Create,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                13..14,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                16..19,
+                            ),
+                            name: "ttl",
+                            quote: None,
+                            ident_type: None,
+                        },
+                        data_type: Int32,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        engine: None,
+        uri_location: None,
+        cluster_by: None,
+        ttl: None,
+        table_options: {},
+        partition_by: None,
+        table_properties: None,
+        as_query: None,
+        table_type: Normal,
+    },
+)
+
+
+---------- Input ----------
+ALTER TABLE t RECLUSTER FINAL WHERE c1 > 0 LIMIT 10;
+---------- Output ---------
+OPTIMIZE TABLE t RECLUSTER FINAL WHERE c1 > 0 LIMIT 10
+---------- AST ------------
+OptimizeTable(
+    OptimizeTableStmt {
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                12..13,
+            ),
+            name: "t",
+            quote: None,
+            ident_type: None,
+        },
+        action: Recluster {
             is_final: true,
             selection: Some(
                 BinaryOp {
@@ -17170,10 +17711,10 @@ AlterTable(
                     },
                 },
             ),
-            limit: Some(
-                10,
-            ),
         },
+        limit: Some(
+            10,
+        ),
     },
 )
 
@@ -17201,7 +17742,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17258,7 +17798,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17315,7 +17854,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17372,7 +17910,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17442,7 +17979,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17517,7 +18053,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17571,7 +18106,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17617,7 +18151,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17663,7 +18196,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17683,6 +18215,7 @@ AlterTable(
                     ident_type: None,
                 },
                 "mask",
+                None,
                 None,
             ),
         },
@@ -17713,7 +18246,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17753,6 +18285,7 @@ AlterTable(
                         },
                     ],
                 ),
+                None,
             ),
         },
     },
@@ -17782,7 +18315,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17830,7 +18362,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17886,7 +18417,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -17958,7 +18488,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18004,7 +18533,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18041,7 +18569,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18124,7 +18651,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18211,7 +18737,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18300,7 +18825,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18391,7 +18915,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18455,7 +18978,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18512,7 +19034,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18569,7 +19090,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18617,7 +19137,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18659,7 +19178,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18715,7 +19233,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18800,7 +19317,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18876,7 +19392,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18922,7 +19437,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -18942,69 +19456,6 @@ AlterTable(
                     ),
                 },
             ),
-        },
-    },
-)
-
-
----------- Input ----------
-ALTER TABLE t CREATE BRANCH b1 AT (SNAPSHOT => '9828b23f74664ff3806f44bbc1925ea5') RETAIN 7 DAYS;
----------- Output ---------
-ALTER TABLE t CREATE BRANCH b1 AT (SNAPSHOT => '9828b23f74664ff3806f44bbc1925ea5') RETAIN 7 DAYS
----------- AST ------------
-AlterTable(
-    AlterTableStmt {
-        if_exists: false,
-        table_reference: Table {
-            span: Some(
-                12..13,
-            ),
-            table: TableRef {
-                catalog: None,
-                database: None,
-                table: Identifier {
-                    span: Some(
-                        12..13,
-                    ),
-                    name: "t",
-                    quote: None,
-                    ident_type: None,
-                },
-                branch: None,
-            },
-            alias: None,
-            temporal: None,
-            with_options: None,
-            pivot: None,
-            unpivot: None,
-            sample: None,
-        },
-        action: CreateTableBranch {
-            spec: CreateTableRefSpec {
-                name: Identifier {
-                    span: Some(
-                        28..30,
-                    ),
-                    name: "b1",
-                    quote: None,
-                    ident_type: None,
-                },
-                travel_point: Some(
-                    Snapshot(
-                        Literal {
-                            span: Some(
-                                47..81,
-                            ),
-                            value: String(
-                                "9828b23f74664ff3806f44bbc1925ea5",
-                            ),
-                        },
-                    ),
-                ),
-                retain: Some(
-                    604800s,
-                ),
-            },
         },
     },
 )
@@ -19033,7 +19484,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -19081,52 +19531,6 @@ AlterTable(
 
 
 ---------- Input ----------
-ALTER TABLE t DROP BRANCH b1;
----------- Output ---------
-ALTER TABLE t DROP BRANCH b1
----------- AST ------------
-AlterTable(
-    AlterTableStmt {
-        if_exists: false,
-        table_reference: Table {
-            span: Some(
-                12..13,
-            ),
-            table: TableRef {
-                catalog: None,
-                database: None,
-                table: Identifier {
-                    span: Some(
-                        12..13,
-                    ),
-                    name: "t",
-                    quote: None,
-                    ident_type: None,
-                },
-                branch: None,
-            },
-            alias: None,
-            temporal: None,
-            with_options: None,
-            pivot: None,
-            unpivot: None,
-            sample: None,
-        },
-        action: DropTableBranch {
-            branch_name: Identifier {
-                span: Some(
-                    26..28,
-                ),
-                name: "b1",
-                quote: None,
-                ident_type: None,
-            },
-        },
-    },
-)
-
-
----------- Input ----------
 ALTER TABLE t DROP TAG tag1;
 ---------- Output ---------
 ALTER TABLE t DROP TAG tag1
@@ -19149,7 +19553,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -19790,11 +20193,10 @@ AlterDatabase(
 ---------- Input ----------
 VACUUM TABLE t;
 ---------- Output ---------
-VACUUM TABLE t 
+VACUUM TABLE t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
-        catalog: None,
         database: None,
         table: Identifier {
             span: Some(
@@ -19803,117 +20205,91 @@ VacuumTable(
             name: "t",
             quote: None,
             ident_type: None,
-        },
-        option: VacuumTableOption {
-            dry_run: None,
         },
     },
 )
 
 
 ---------- Input ----------
-VACUUM TABLE t DRY RUN;
+VACUUM TABLE db.t;
 ---------- Output ---------
-VACUUM TABLE t DRY RUN
+VACUUM TABLE db.t
 ---------- AST ------------
 VacuumTable(
     VacuumTableStmt {
-        catalog: None,
-        database: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    13..15,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
         table: Identifier {
             span: Some(
-                13..14,
+                16..17,
             ),
             name: "t",
             quote: None,
             ident_type: None,
-        },
-        option: VacuumTableOption {
-            dry_run: Some(
-                false,
-            ),
         },
     },
 )
 
 
 ---------- Input ----------
-VACUUM TABLE t DRY RUN SUMMARY;
+VACUUM TABLES;
 ---------- Output ---------
-VACUUM TABLE t DRY RUN SUMMARY
+VACUUM TABLES
 ---------- AST ------------
-VacuumTable(
-    VacuumTableStmt {
-        catalog: None,
+VacuumTables(
+    VacuumTablesStmt {
         database: None,
-        table: Identifier {
-            span: Some(
-                13..14,
-            ),
-            name: "t",
-            quote: None,
-            ident_type: None,
-        },
-        option: VacuumTableOption {
-            dry_run: Some(
-                true,
-            ),
-        },
     },
+)
+
+
+---------- Input ----------
+VACUUM TABLES FROM db;
+---------- Output ---------
+VACUUM TABLES FROM db
+---------- AST ------------
+VacuumTables(
+    VacuumTablesStmt {
+        database: Some(
+            Identifier {
+                span: Some(
+                    19..21,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+    },
+)
+
+
+---------- Input ----------
+VACUUM ALL;
+---------- Output ---------
+VACUUM ALL
+---------- AST ------------
+VacuumAll(
+    VacuumAllStmt,
 )
 
 
 ---------- Input ----------
 VACUUM DROP TABLE;
 ---------- Output ---------
-VACUUM DROP TABLE 
+VACUUM DROP TABLE
 ---------- AST ------------
 VacuumDropTable(
     VacuumDropTableStmt {
-        catalog: None,
         database: None,
-        option: VacuumDropTableOption {
-            dry_run: None,
-            limit: None,
-        },
-    },
-)
-
-
----------- Input ----------
-VACUUM DROP TABLE DRY RUN;
----------- Output ---------
-VACUUM DROP TABLE DRY RUN
----------- AST ------------
-VacuumDropTable(
-    VacuumDropTableStmt {
-        catalog: None,
-        database: None,
-        option: VacuumDropTableOption {
-            dry_run: Some(
-                false,
-            ),
-            limit: None,
-        },
-    },
-)
-
-
----------- Input ----------
-VACUUM DROP TABLE DRY RUN SUMMARY;
----------- Output ---------
-VACUUM DROP TABLE DRY RUN SUMMARY
----------- AST ------------
-VacuumDropTable(
-    VacuumDropTableStmt {
-        catalog: None,
-        database: None,
-        option: VacuumDropTableOption {
-            dry_run: Some(
-                true,
-            ),
-            limit: None,
-        },
     },
 )
 
@@ -19921,11 +20297,10 @@ VacuumDropTable(
 ---------- Input ----------
 VACUUM DROP TABLE FROM db;
 ---------- Output ---------
-VACUUM DROP TABLE FROM db 
+VACUUM DROP TABLE FROM db
 ---------- AST ------------
 VacuumDropTable(
     VacuumDropTableStmt {
-        catalog: None,
         database: Some(
             Identifier {
                 span: Some(
@@ -19936,38 +20311,39 @@ VacuumDropTable(
                 ident_type: None,
             },
         ),
-        option: VacuumDropTableOption {
-            dry_run: None,
-            limit: None,
-        },
     },
 )
 
 
 ---------- Input ----------
-VACUUM DROP TABLE FROM db LIMIT 10;
+VACUUM DROPPED OBJECTS;
 ---------- Output ---------
-VACUUM DROP TABLE FROM db  LIMIT 10
+VACUUM DROP TABLE
 ---------- AST ------------
 VacuumDropTable(
     VacuumDropTableStmt {
-        catalog: None,
+        database: None,
+    },
+)
+
+
+---------- Input ----------
+VACUUM DROPPED OBJECTS FROM db;
+---------- Output ---------
+VACUUM DROP TABLE FROM db
+---------- AST ------------
+VacuumDropTable(
+    VacuumDropTableStmt {
         database: Some(
             Identifier {
                 span: Some(
-                    23..25,
+                    28..30,
                 ),
                 name: "db",
                 quote: None,
                 ident_type: None,
             },
         ),
-        option: VacuumDropTableOption {
-            dry_run: None,
-            limit: Some(
-                10,
-            ),
-        },
     },
 )
 
@@ -20252,28 +20628,6 @@ RenameDictionary(
 
 
 ---------- Input ----------
-REFRESH AGGREGATING INDEX idx1 LIMIT 10;
----------- Output ---------
-REFRESH AGGREGATING INDEX idx1 LIMIT 10
----------- AST ------------
-RefreshIndex(
-    RefreshIndexStmt {
-        index: Identifier {
-            span: Some(
-                26..30,
-            ),
-            name: "idx1",
-            quote: None,
-            ident_type: None,
-        },
-        limit: Some(
-            10,
-        ),
-    },
-)
-
-
----------- Input ----------
 REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5;
 ---------- Output ---------
 REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5
@@ -20385,6 +20739,113 @@ RefreshVirtualColumn(
 
 
 ---------- Input ----------
+REFRESH LINEAGE FOR ALL VIEWS;
+---------- Output ---------
+REFRESH LINEAGE FOR ALL VIEWS
+---------- AST ------------
+RefreshLineage(
+    RefreshLineageStmt {
+        dry_run: false,
+    },
+)
+
+
+---------- Input ----------
+refresh lineage for all views dry run;
+---------- Output ---------
+REFRESH LINEAGE FOR ALL VIEWS DRY RUN
+---------- AST ------------
+RefreshLineage(
+    RefreshLineageStmt {
+        dry_run: true,
+    },
+)
+
+
+---------- Input ----------
+SELECT lineage FROM lineage;
+---------- Output ---------
+SELECT lineage FROM lineage
+---------- AST ------------
+Query(
+    Query {
+        span: Some(
+            0..27,
+        ),
+        with: None,
+        body: Select(
+            SelectStmt {
+                span: Some(
+                    0..27,
+                ),
+                hints: None,
+                distinct: false,
+                top_n: None,
+                select_list: [
+                    AliasedExpr {
+                        expr: ColumnRef {
+                            span: Some(
+                                7..14,
+                            ),
+                            column: ColumnRef {
+                                database: None,
+                                table: None,
+                                column: Name(
+                                    Identifier {
+                                        span: Some(
+                                            7..14,
+                                        ),
+                                        name: "lineage",
+                                        quote: None,
+                                        ident_type: None,
+                                    },
+                                ),
+                            },
+                        },
+                        alias: None,
+                    },
+                ],
+                from: [
+                    Table {
+                        span: Some(
+                            20..27,
+                        ),
+                        table: TableRef {
+                            catalog: None,
+                            database: None,
+                            table: Identifier {
+                                span: Some(
+                                    20..27,
+                                ),
+                                name: "lineage",
+                                quote: None,
+                                ident_type: None,
+                            },
+                        },
+                        alias: None,
+                        temporal: None,
+                        with_options: None,
+                        pivot: None,
+                        unpivot: None,
+                        sample: None,
+                    },
+                ],
+                selection: None,
+                group_by: None,
+                having: None,
+                window_list: None,
+                qualify: None,
+            },
+        ),
+        order_by: [],
+        limit: [],
+        offset: None,
+        ignore_result: false,
+    },
+)
+
+
+---------- Input ----------
 CREATE TABLE t (a INT COMMENT 'col comment') COMMENT='Comment types type speedily \' \\\\ \'\' Fun!';
 ---------- Output ---------
 CREATE TABLE t (a Int32 COMMENT 'col comment') comment = 'Comment types type speedily \' \\\\ \'\' Fun!'
@@ -20431,6 +20892,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {
             "comment": "Comment types type speedily ' \\\\ '' Fun!",
         },
@@ -20465,7 +20927,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -20504,7 +20965,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -20630,6 +21090,7 @@ CreateTable(
         engine: None,
         uri_location: None,
         cluster_by: None,
+        ttl: None,
         table_options: {},
         partition_by: None,
         table_properties: None,
@@ -21319,6 +21780,165 @@ Grant(
 
 
 ---------- Input ----------
+CREATE SHARE share1 CONNECTION = share_conn COMMENT = 'shared data';
+---------- Output ---------
+CREATE SHARE share1 CONNECTION = share_conn COMMENT = 'shared data'
+---------- AST ------------
+CreateShare(
+    CreateShareStmt {
+        create_option: Create,
+        name: Identifier {
+            span: Some(
+                13..19,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+        connection: Some(
+            Identifier {
+                span: Some(
+                    33..43,
+                ),
+                name: "share_conn",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        comment: Some(
+            "shared data",
+        ),
+    },
+)
+
+
+---------- Input ----------
+DROP SHARE IF EXISTS share1;
+---------- Output ---------
+DROP SHARE IF EXISTS share1
+---------- AST ------------
+DropShare(
+    DropShareStmt {
+        if_exists: true,
+        name: Identifier {
+            span: Some(
+                21..27,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
+ALTER SHARE share1 SET CONNECTION = replacement_conn COMMENT = 'rotated';
+---------- Output ---------
+ALTER SHARE share1 SET CONNECTION = replacement_conn COMMENT = 'rotated'
+---------- AST ------------
+AlterShare(
+    AlterShareStmt {
+        if_exists: false,
+        name: Identifier {
+            span: Some(
+                12..18,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+        action: Set {
+            accounts: None,
+            connection: Some(
+                Identifier {
+                    span: Some(
+                        36..52,
+                    ),
+                    name: "replacement_conn",
+                    quote: None,
+                    ident_type: None,
+                },
+            ),
+            comment: Some(
+                "rotated",
+            ),
+        },
+    },
+)
+
+
+---------- Input ----------
+GRANT USAGE ON DATABASE db1 TO SHARE share1;
+---------- Output ---------
+GRANT USAGE ON DATABASE db1 TO SHARE share1
+---------- AST ------------
+GrantShare(
+    GrantShareStmt {
+        privilege: Usage,
+        object: Database(
+            Identifier {
+                span: Some(
+                    24..27,
+                ),
+                name: "db1",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        share: Identifier {
+            span: Some(
+                37..43,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
+GRANT SELECT ON TABLE db1.t1 TO SHARE share1;
+---------- Output ---------
+GRANT SELECT ON TABLE db1.t1 TO SHARE share1
+---------- AST ------------
+GrantShare(
+    GrantShareStmt {
+        privilege: Select,
+        object: Table(
+            Some(
+                Identifier {
+                    span: Some(
+                        22..25,
+                    ),
+                    name: "db1",
+                    quote: None,
+                    ident_type: None,
+                },
+            ),
+            Identifier {
+                span: Some(
+                    26..28,
+                ),
+                name: "t1",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        share: Identifier {
+            span: Some(
+                38..44,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
 GRANT CREATE MASKING POLICY ON *.* TO USER a;
 ---------- Output ---------
 GRANT CREATE MASKING POLICY ON  *.* TO USER 'a'@'%'
@@ -21688,6 +22308,76 @@ Revoke(
 
 
 ---------- Input ----------
+REVOKE USAGE ON DATABASE db1 FROM SHARE share1;
+---------- Output ---------
+REVOKE USAGE ON DATABASE db1 FROM SHARE share1
+---------- AST ------------
+RevokeShare(
+    RevokeShareStmt {
+        privilege: Usage,
+        object: Database(
+            Identifier {
+                span: Some(
+                    25..28,
+                ),
+                name: "db1",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        share: Identifier {
+            span: Some(
+                40..46,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
+REVOKE SELECT ON TABLE db1.t1 FROM SHARE share1;
+---------- Output ---------
+REVOKE SELECT ON TABLE db1.t1 FROM SHARE share1
+---------- AST ------------
+RevokeShare(
+    RevokeShareStmt {
+        privilege: Select,
+        object: Table(
+            Some(
+                Identifier {
+                    span: Some(
+                        23..26,
+                    ),
+                    name: "db1",
+                    quote: None,
+                    ident_type: None,
+                },
+            ),
+            Identifier {
+                span: Some(
+                    27..29,
+                ),
+                name: "t1",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        share: Identifier {
+            span: Some(
+                41..47,
+            ),
+            name: "share1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
 drop role 'role1';
 ---------- Output ---------
 DROP ROLE 'role1'
@@ -21831,6 +22521,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22173,6 +22864,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -22244,6 +22936,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -22314,6 +23007,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22393,6 +23087,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22472,6 +23167,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22555,6 +23251,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22638,6 +23335,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -22857,7 +23555,6 @@ CopyIntoLocation(
                                                     quote: None,
                                                     ident_type: None,
                                                 },
-                                                branch: None,
                                             },
                                             alias: None,
                                             temporal: None,
@@ -22961,7 +23658,6 @@ CopyIntoLocation(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -23077,6 +23773,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23135,6 +23832,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23205,6 +23903,64 @@ CopyIntoTable(
                     ),
                 },
             ),
+            sorted_by_cluster_key: false,
+            size_limit: 0,
+            split_size: 0,
+            validation_mode: "",
+        },
+    },
+)
+
+
+---------- Input ----------
+COPY INTO mytable
+    FROM @my_stage
+    FILE_FORMAT = (type = CSV)
+    SORTED_BY_CLUSTER_KEY = TRUE;
+---------- Output ---------
+COPY INTO mytable FROM '@my_stage' FILE_FORMAT = (type = CSV)  PURGE = false FORCE = false DISABLE_VARIANT_CHECK = false ON_ERROR = abort RETURN_FAILED_ONLY = false SORTED_BY_CLUSTER_KEY = true
+---------- AST ------------
+CopyIntoTable(
+    CopyIntoTableStmt {
+        with: None,
+        src: Location(
+            Stage(
+                "my_stage",
+            ),
+        ),
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                10..17,
+            ),
+            name: "mytable",
+            quote: None,
+            ident_type: None,
+        },
+        dst_columns: None,
+        hints: None,
+        file_format: FileFormatOptions {
+            options: {
+                "type": Keyword(
+                    "CSV",
+                ),
+            },
+        },
+        files: None,
+        pattern: None,
+        options: CopyIntoTableOptions {
+            on_error: AbortNum(
+                1,
+            ),
+            max_files: 0,
+            force: false,
+            purge: false,
+            disable_variant_check: false,
+            return_failed_only: false,
+            column_match_mode: None,
+            schema_evolution: None,
+            sorted_by_cluster_key: true,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23279,6 +24035,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23616,6 +24373,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23677,6 +24435,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -23762,6 +24521,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23832,6 +24592,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23902,6 +24663,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -23972,6 +24734,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -24051,6 +24814,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 10,
             split_size: 0,
             validation_mode: "",
@@ -24124,6 +24888,7 @@ CopyIntoTable(
             return_failed_only: false,
             column_match_mode: None,
             schema_evolution: None,
+            sorted_by_cluster_key: false,
             size_limit: 0,
             split_size: 0,
             validation_mode: "",
@@ -24642,7 +25407,7 @@ ShowIndexes {
 ---------- Input ----------
 PRESIGN @my_stage
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24650,7 +25415,7 @@ Presign(
         location: StageLocation(
             "my_stage",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24659,7 +25424,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/dir/
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/dir/ EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/dir/
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24667,7 +25432,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/dir/",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24676,7 +25441,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24684,7 +25449,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24693,7 +25458,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/my\ file.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/my\ file.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/my\ file.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24701,7 +25466,7 @@ Presign(
         location: StageLocation(
             "my_stage/my file.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24710,7 +25475,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\"file\".csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\"file\".csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\"file\".csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24718,7 +25483,7 @@ Presign(
         location: StageLocation(
             "my_stage/\"file\".csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24727,7 +25492,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\'file\'.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\'file\'.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\'file\'.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24735,7 +25500,7 @@ Presign(
         location: StageLocation(
             "my_stage/'file'.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24744,7 +25509,7 @@ Presign(
 ---------- Input ----------
 PRESIGN @my_stage/\\file\\.csv
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/\\file\\.csv EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/\\file\\.csv
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24752,7 +25517,7 @@ Presign(
         location: StageLocation(
             "my_stage/\\file\\.csv",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24761,7 +25526,7 @@ Presign(
 ---------- Input ----------
 PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- Output ---------
-PRESIGN DOWNLOAD @my_stage/path/to/file EXPIRE = 3600
+PRESIGN DOWNLOAD @my_stage/path/to/file
 ---------- AST ------------
 Presign(
     PresignStmt {
@@ -24769,7 +25534,7 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 3600s,
+        expire: None,
         content_type: None,
     },
 )
@@ -24786,7 +25551,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: None,
     },
 )
@@ -24803,7 +25570,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),
@@ -24822,7 +25591,9 @@ Presign(
         location: StageLocation(
             "my_stage/path/to/file",
         ),
-        expire: 7200s,
+        expire: Some(
+            7200s,
+        ),
         content_type: Some(
             "application/octet-stream",
         ),
@@ -26330,7 +27101,6 @@ Query(
                                         quote: None,
                                         ident_type: None,
                                     },
-                                    branch: None,
                                 },
                                 alias: None,
                                 temporal: None,
@@ -26606,7 +27376,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -26680,7 +27449,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -26833,7 +27601,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -26994,7 +27761,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27153,7 +27919,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27331,7 +28096,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27489,7 +28253,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27623,7 +28386,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27757,7 +28519,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -27899,7 +28660,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -28305,16 +29065,814 @@ ShowPasswordPolicies {
 
 
 ---------- Input ----------
+CREATE DYNAMIC TABLE `db``name`.`table``name` (`col``name` BIGINT) AS SELECT id FROM src
+---------- Output ---------
+CREATE DYNAMIC TABLE `db``name`.`table``name` (`col``name` Int64) AS SELECT id FROM src
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    21..31,
+                ),
+                name: "db`name",
+                quote: Some(
+                    '`',
+                ),
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                32..45,
+            ),
+            name: "table`name",
+            quote: Some(
+                '`',
+            ),
+            ident_type: None,
+        },
+        source: Some(
+            Columns {
+                columns: [
+                    ColumnDefinition {
+                        name: Identifier {
+                            span: Some(
+                                47..58,
+                            ),
+                            name: "col`name",
+                            quote: Some(
+                                '`',
+                            ),
+                            ident_type: None,
+                        },
+                        data_type: Int64,
+                        expr: None,
+                        check: None,
+                        comment: None,
+                        stats_truncate_len: None,
+                    },
+                ],
+                opt_table_indexes: None,
+                opt_column_constraints: None,
+                opt_table_constraints: None,
+            },
+        ),
+        cluster_by: None,
+        target_lag: Manual,
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {},
+        as_query: Query {
+            span: Some(
+                70..88,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        70..88,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    77..79,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: None,
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                77..79,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Table {
+                            span: Some(
+                                85..88,
+                            ),
+                            table: TableRef {
+                                catalog: None,
+                                database: None,
+                                table: Identifier {
+                                    span: Some(
+                                        85..88,
+                                    ),
+                                    name: "src",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            },
+                            alias: None,
+                            temporal: None,
+                            with_options: None,
+                            pivot: None,
+                            unpivot: None,
+                            sample: None,
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
+REFRESH DYNAMIC TABLE db.dt
+---------- Output ---------
+REFRESH DYNAMIC TABLE db.dt
+---------- AST ------------
+RefreshDynamicTable(
+    RefreshDynamicTableStmt {
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    22..24,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                25..27,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
+CREATE DYNAMIC TABLE dt AS SELECT a.id FROM a JOIN b ON a.id = b.id
+---------- Output ---------
+CREATE DYNAMIC TABLE dt AS SELECT a.id FROM a INNER JOIN b ON a.id = b.id
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                21..23,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+        source: None,
+        cluster_by: None,
+        target_lag: Manual,
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {},
+        as_query: Query {
+            span: Some(
+                27..67,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        27..67,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    34..35,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: Some(
+                                        Identifier {
+                                            span: Some(
+                                                34..35,
+                                            ),
+                                            name: "a",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                36..38,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Join {
+                            span: Some(
+                                46..50,
+                            ),
+                            join: Join {
+                                op: Inner,
+                                condition: On(
+                                    BinaryOp {
+                                        span: Some(
+                                            61..62,
+                                        ),
+                                        op: Eq,
+                                        left: ColumnRef {
+                                            span: Some(
+                                                56..57,
+                                            ),
+                                            column: ColumnRef {
+                                                database: None,
+                                                table: Some(
+                                                    Identifier {
+                                                        span: Some(
+                                                            56..57,
+                                                        ),
+                                                        name: "a",
+                                                        quote: None,
+                                                        ident_type: None,
+                                                    },
+                                                ),
+                                                column: Name(
+                                                    Identifier {
+                                                        span: Some(
+                                                            58..60,
+                                                        ),
+                                                        name: "id",
+                                                        quote: None,
+                                                        ident_type: None,
+                                                    },
+                                                ),
+                                            },
+                                        },
+                                        right: ColumnRef {
+                                            span: Some(
+                                                63..64,
+                                            ),
+                                            column: ColumnRef {
+                                                database: None,
+                                                table: Some(
+                                                    Identifier {
+                                                        span: Some(
+                                                            63..64,
+                                                        ),
+                                                        name: "b",
+                                                        quote: None,
+                                                        ident_type: None,
+                                                    },
+                                                ),
+                                                column: Name(
+                                                    Identifier {
+                                                        span: Some(
+                                                            65..67,
+                                                        ),
+                                                        name: "id",
+                                                        quote: None,
+                                                        ident_type: None,
+                                                    },
+                                                ),
+                                            },
+                                        },
+                                    },
+                                ),
+                                left: Table {
+                                    span: Some(
+                                        44..45,
+                                    ),
+                                    table: TableRef {
+                                        catalog: None,
+                                        database: None,
+                                        table: Identifier {
+                                            span: Some(
+                                                44..45,
+                                            ),
+                                            name: "a",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    },
+                                    alias: None,
+                                    temporal: None,
+                                    with_options: None,
+                                    pivot: None,
+                                    unpivot: None,
+                                    sample: None,
+                                },
+                                right: Table {
+                                    span: Some(
+                                        51..52,
+                                    ),
+                                    table: TableRef {
+                                        catalog: None,
+                                        database: None,
+                                        table: Identifier {
+                                            span: Some(
+                                                51..52,
+                                            ),
+                                            name: "b",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    },
+                                    alias: None,
+                                    temporal: None,
+                                    with_options: None,
+                                    pivot: None,
+                                    unpivot: None,
+                                    sample: None,
+                                },
+                            },
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
+CREATE DYNAMIC TABLE dt AS SELECT id FROM a
+---------- Output ---------
+CREATE DYNAMIC TABLE dt AS SELECT id FROM a
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                21..23,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+        source: None,
+        cluster_by: None,
+        target_lag: Manual,
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {},
+        as_query: Query {
+            span: Some(
+                27..43,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        27..43,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    34..36,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: None,
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                34..36,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Table {
+                            span: Some(
+                                42..43,
+                            ),
+                            table: TableRef {
+                                catalog: None,
+                                database: None,
+                                table: Identifier {
+                                    span: Some(
+                                        42..43,
+                                    ),
+                                    name: "a",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            },
+                            alias: None,
+                            temporal: None,
+                            with_options: None,
+                            pivot: None,
+                            unpivot: None,
+                            sample: None,
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
+CREATE DYNAMIC TABLE dt TARGET_LAG = 10 MINUTE AS SELECT id FROM a
+---------- Output ---------
+CREATE DYNAMIC TABLE dt TARGET_LAG = 600 SECOND AS SELECT id FROM a
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                21..23,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+        source: None,
+        cluster_by: None,
+        target_lag: IntervalSecs(
+            600,
+        ),
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {},
+        as_query: Query {
+            span: Some(
+                50..66,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        50..66,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    57..59,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: None,
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                57..59,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Table {
+                            span: Some(
+                                65..66,
+                            ),
+                            table: TableRef {
+                                catalog: None,
+                                database: None,
+                                table: Identifier {
+                                    span: Some(
+                                        65..66,
+                                    ),
+                                    name: "a",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            },
+                            alias: None,
+                            temporal: None,
+                            with_options: None,
+                            pivot: None,
+                            unpivot: None,
+                            sample: None,
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
+CREATE DYNAMIC TABLE dt TARGET_LAG = DOWNSTREAM AS SELECT id FROM a
+---------- Output ---------
+CREATE DYNAMIC TABLE dt TARGET_LAG = DOWNSTREAM AS SELECT id FROM a
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                21..23,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+        source: None,
+        cluster_by: None,
+        target_lag: Downstream,
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {},
+        as_query: Query {
+            span: Some(
+                51..67,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        51..67,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    58..60,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: None,
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                58..60,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Table {
+                            span: Some(
+                                66..67,
+                            ),
+                            table: TableRef {
+                                catalog: None,
+                                database: None,
+                                table: Identifier {
+                                    span: Some(
+                                        66..67,
+                                    ),
+                                    name: "a",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            },
+                            alias: None,
+                            temporal: None,
+                            with_options: None,
+                            pivot: None,
+                            unpivot: None,
+                            sample: None,
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
+CREATE DYNAMIC TABLE dt INITIALIZE = ON_CREATE AS SELECT id FROM a
+---------- Output ---------
+CREATE DYNAMIC TABLE dt initialize = 'ON_CREATE' AS SELECT id FROM a
+---------- AST ------------
+CreateDynamicTable(
+    CreateDynamicTableStmt {
+        create_option: Create,
+        transient: false,
+        catalog: None,
+        database: None,
+        table: Identifier {
+            span: Some(
+                21..23,
+            ),
+            name: "dt",
+            quote: None,
+            ident_type: None,
+        },
+        source: None,
+        cluster_by: None,
+        target_lag: Manual,
+        warehouse_opts: WarehouseOptions {
+            warehouse: None,
+        },
+        table_options: {
+            "initialize": "ON_CREATE",
+        },
+        as_query: Query {
+            span: Some(
+                50..66,
+            ),
+            with: None,
+            body: Select(
+                SelectStmt {
+                    span: Some(
+                        50..66,
+                    ),
+                    hints: None,
+                    distinct: false,
+                    top_n: None,
+                    select_list: [
+                        AliasedExpr {
+                            expr: ColumnRef {
+                                span: Some(
+                                    57..59,
+                                ),
+                                column: ColumnRef {
+                                    database: None,
+                                    table: None,
+                                    column: Name(
+                                        Identifier {
+                                            span: Some(
+                                                57..59,
+                                            ),
+                                            name: "id",
+                                            quote: None,
+                                            ident_type: None,
+                                        },
+                                    ),
+                                },
+                            },
+                            alias: None,
+                        },
+                    ],
+                    from: [
+                        Table {
+                            span: Some(
+                                65..66,
+                            ),
+                            table: TableRef {
+                                catalog: None,
+                                database: None,
+                                table: Identifier {
+                                    span: Some(
+                                        65..66,
+                                    ),
+                                    name: "a",
+                                    quote: None,
+                                    ident_type: None,
+                                },
+                            },
+                            alias: None,
+                            temporal: None,
+                            with_options: None,
+                            pivot: None,
+                            unpivot: None,
+                            sample: None,
+                        },
+                    ],
+                    selection: None,
+                    group_by: None,
+                    having: None,
+                    window_list: None,
+                    qualify: None,
+                },
+            ),
+            order_by: [],
+            limit: [],
+            offset: None,
+            ignore_result: false,
+        },
+    },
+)
+
+
+---------- Input ----------
 CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t
     TARGET_LAG = 10 SECOND
     WAREHOUSE = 'MyWarehouse'
-    REFRESH_MODE = FULL
-    INITIALIZE = ON_CREATE
     COMMENT = 'This is test dynamic table'
 AS
     SELECT * FROM t
 ---------- Output ---------
-CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t TARGET_LAG = 10 SECOND WAREHOUSE = 'MyWarehouse' REFRESH_MODE = FULL INITIALIZE = ON_CREATE comment = 'This is test dynamic table' AS SELECT * FROM t
+CREATE OR REPLACE DYNAMIC TABLE db.MyDynamic LIKE t TARGET_LAG = 10 SECOND WAREHOUSE = 'MyWarehouse' comment = 'This is test dynamic table' AS SELECT * FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -28362,20 +29920,18 @@ CreateDynamicTable(
                 "MyWarehouse",
             ),
         },
-        refresh_mode: Full,
-        initialize: OnCreate,
         table_options: {
             "comment": "This is test dynamic table",
         },
         as_query: Query {
             span: Some(
-                210..225,
+                159..174,
             ),
             with: None,
             body: Select(
                 SelectStmt {
                     span: Some(
-                        210..225,
+                        159..174,
                     ),
                     hints: None,
                     distinct: false,
@@ -28385,7 +29941,7 @@ CreateDynamicTable(
                             qualified: [
                                 Star(
                                     Some(
-                                        217..218,
+                                        166..167,
                                     ),
                                 ),
                             ],
@@ -28395,20 +29951,19 @@ CreateDynamicTable(
                     from: [
                         Table {
                             span: Some(
-                                224..225,
+                                173..174,
                             ),
                             table: TableRef {
                                 catalog: None,
                                 database: None,
                                 table: Identifier {
                                     span: Some(
-                                        224..225,
+                                        173..174,
                                     ),
                                     name: "t",
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -28438,13 +29993,11 @@ CreateDynamicTable(
 CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a int, b string)
     TARGET_LAG = 10 MINUTE
     WAREHOUSE = 'MyWarehouse'
-    REFRESH_MODE = INCREMENTAL
-    INITIALIZE = ON_SCHEDULE
     COMMENT = 'This is test dynamic table'
 AS
     SELECT * FROM t
 ---------- Output ---------
-CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a Int32, b STRING) TARGET_LAG = 600 SECOND WAREHOUSE = 'MyWarehouse' REFRESH_MODE = INCREMENTAL INITIALIZE = ON_SCHEDULE comment = 'This is test dynamic table' AS SELECT * FROM t
+CREATE DYNAMIC TABLE IF NOT EXISTS db.MyDynamic (a Int32, b STRING) TARGET_LAG = 600 SECOND WAREHOUSE = 'MyWarehouse' comment = 'This is test dynamic table' AS SELECT * FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -28517,20 +30070,18 @@ CreateDynamicTable(
                 "MyWarehouse",
             ),
         },
-        refresh_mode: Incremental,
-        initialize: OnSchedule,
         table_options: {
             "comment": "This is test dynamic table",
         },
         as_query: Query {
             span: Some(
-                233..248,
+                173..188,
             ),
             with: None,
             body: Select(
                 SelectStmt {
                     span: Some(
-                        233..248,
+                        173..188,
                     ),
                     hints: None,
                     distinct: false,
@@ -28540,7 +30091,7 @@ CreateDynamicTable(
                             qualified: [
                                 Star(
                                     Some(
-                                        240..241,
+                                        180..181,
                                     ),
                                 ),
                             ],
@@ -28550,20 +30101,19 @@ CreateDynamicTable(
                     from: [
                         Table {
                             span: Some(
-                                247..248,
+                                187..188,
                             ),
                             table: TableRef {
                                 catalog: None,
                                 database: None,
                                 table: Identifier {
                                     span: Some(
-                                        247..248,
+                                        187..188,
                                     ),
                                     name: "t",
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -28593,13 +30143,12 @@ CreateDynamicTable(
 CREATE DYNAMIC TABLE db.MyDynamic (a int, b string)
     CLUSTER BY (a)
     TARGET_LAG = 10 HOUR
-    REFRESH_MODE = AUTO
     COMMENT = 'This is test dynamic table'
     STORAGE_FORMAT = 'native'
 AS
     SELECT c, d FROM t
 ---------- Output ---------
-CREATE DYNAMIC TABLE db.MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 36000 SECOND REFRESH_MODE = AUTO INITIALIZE = ON_CREATE comment = 'This is test dynamic table' storage_format = 'native' AS SELECT c, d FROM t
+CREATE DYNAMIC TABLE db.MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 36000 SECOND comment = 'This is test dynamic table' storage_format = 'native' AS SELECT c, d FROM t
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -28665,6 +30214,7 @@ CreateDynamicTable(
         ),
         cluster_by: Some(
             ClusterOption {
+                cluster_type: Linear,
                 cluster_exprs: [
                     ColumnRef {
                         span: Some(
@@ -28694,21 +30244,19 @@ CreateDynamicTable(
         warehouse_opts: WarehouseOptions {
             warehouse: None,
         },
-        refresh_mode: Auto,
-        initialize: OnCreate,
         table_options: {
             "comment": "This is test dynamic table",
             "storage_format": "native",
         },
         as_query: Query {
             span: Some(
-                200..218,
+                176..194,
             ),
             with: None,
             body: Select(
                 SelectStmt {
                     span: Some(
-                        200..218,
+                        176..194,
                     ),
                     hints: None,
                     distinct: false,
@@ -28717,7 +30265,7 @@ CreateDynamicTable(
                         AliasedExpr {
                             expr: ColumnRef {
                                 span: Some(
-                                    207..208,
+                                    183..184,
                                 ),
                                 column: ColumnRef {
                                     database: None,
@@ -28725,7 +30273,7 @@ CreateDynamicTable(
                                     column: Name(
                                         Identifier {
                                             span: Some(
-                                                207..208,
+                                                183..184,
                                             ),
                                             name: "c",
                                             quote: None,
@@ -28739,7 +30287,7 @@ CreateDynamicTable(
                         AliasedExpr {
                             expr: ColumnRef {
                                 span: Some(
-                                    210..211,
+                                    186..187,
                                 ),
                                 column: ColumnRef {
                                     database: None,
@@ -28747,7 +30295,7 @@ CreateDynamicTable(
                                     column: Name(
                                         Identifier {
                                             span: Some(
-                                                210..211,
+                                                186..187,
                                             ),
                                             name: "d",
                                             quote: None,
@@ -28762,20 +30310,19 @@ CreateDynamicTable(
                     from: [
                         Table {
                             span: Some(
-                                217..218,
+                                193..194,
                             ),
                             table: TableRef {
                                 catalog: None,
                                 database: None,
                                 table: Identifier {
                                     span: Some(
-                                        217..218,
+                                        193..194,
                                     ),
                                     name: "t",
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -28808,7 +30355,7 @@ CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a int, b string)
 AS
     SELECT avg(a), d FROM t GROUP BY d
 ---------- Output ---------
-CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 864000 SECOND REFRESH_MODE = AUTO INITIALIZE = ON_CREATE AS SELECT avg(a), d FROM t GROUP BY d
+CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = 864000 SECOND AS SELECT avg(a), d FROM t GROUP BY d
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -28865,6 +30412,7 @@ CreateDynamicTable(
         ),
         cluster_by: Some(
             ClusterOption {
+                cluster_type: Linear,
                 cluster_exprs: [
                     ColumnRef {
                         span: Some(
@@ -28894,8 +30442,6 @@ CreateDynamicTable(
         warehouse_opts: WarehouseOptions {
             warehouse: None,
         },
-        refresh_mode: Auto,
-        initialize: OnCreate,
         table_options: {},
         as_query: Query {
             span: Some(
@@ -28995,7 +30541,6 @@ CreateDynamicTable(
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -29048,12 +30593,11 @@ CreateDynamicTable(
 ---------- Input ----------
 CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a int, b string)
     CLUSTER BY (a)
-    REFRESH_MODE = INCREMENTAL
     TARGET_LAG = DOWNSTREAM
 AS
     SELECT avg(a), d FROM db.t GROUP BY d
 ---------- Output ---------
-CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = DOWNSTREAM REFRESH_MODE = INCREMENTAL INITIALIZE = ON_CREATE AS SELECT avg(a), d FROM db.t GROUP BY d
+CREATE TRANSIENT DYNAMIC TABLE IF NOT EXISTS MyDynamic (a Int32, b STRING) CLUSTER BY (a) TARGET_LAG = DOWNSTREAM AS SELECT avg(a), d FROM db.t GROUP BY d
 ---------- AST ------------
 CreateDynamicTable(
     CreateDynamicTableStmt {
@@ -29110,6 +30654,7 @@ CreateDynamicTable(
         ),
         cluster_by: Some(
             ClusterOption {
+                cluster_type: Linear,
                 cluster_exprs: [
                     ColumnRef {
                         span: Some(
@@ -29137,18 +30682,16 @@ CreateDynamicTable(
         warehouse_opts: WarehouseOptions {
             warehouse: None,
         },
-        refresh_mode: Incremental,
-        initialize: OnCreate,
         table_options: {},
         as_query: Query {
             span: Some(
-                158..195,
+                127..164,
             ),
             with: None,
             body: Select(
                 SelectStmt {
                     span: Some(
-                        158..195,
+                        127..164,
                     ),
                     hints: None,
                     distinct: false,
@@ -29157,13 +30700,13 @@ CreateDynamicTable(
                         AliasedExpr {
                             expr: FunctionCall {
                                 span: Some(
-                                    165..171,
+                                    134..140,
                                 ),
                                 func: FunctionCall {
                                     distinct: false,
                                     name: Identifier {
                                         span: Some(
-                                            165..168,
+                                            134..137,
                                         ),
                                         name: "avg",
                                         quote: None,
@@ -29172,7 +30715,7 @@ CreateDynamicTable(
                                     args: [
                                         ColumnRef {
                                             span: Some(
-                                                169..170,
+                                                138..139,
                                             ),
                                             column: ColumnRef {
                                                 database: None,
@@ -29180,7 +30723,7 @@ CreateDynamicTable(
                                                 column: Name(
                                                     Identifier {
                                                         span: Some(
-                                                            169..170,
+                                                            138..139,
                                                         ),
                                                         name: "a",
                                                         quote: None,
@@ -29202,7 +30745,7 @@ CreateDynamicTable(
                         AliasedExpr {
                             expr: ColumnRef {
                                 span: Some(
-                                    173..174,
+                                    142..143,
                                 ),
                                 column: ColumnRef {
                                     database: None,
@@ -29210,7 +30753,7 @@ CreateDynamicTable(
                                     column: Name(
                                         Identifier {
                                             span: Some(
-                                                173..174,
+                                                142..143,
                                             ),
                                             name: "d",
                                             quote: None,
@@ -29225,14 +30768,14 @@ CreateDynamicTable(
                     from: [
                         Table {
                             span: Some(
-                                180..184,
+                                149..153,
                             ),
                             table: TableRef {
                                 catalog: None,
                                 database: Some(
                                     Identifier {
                                         span: Some(
-                                            180..182,
+                                            149..151,
                                         ),
                                         name: "db",
                                         quote: None,
@@ -29241,13 +30784,12 @@ CreateDynamicTable(
                                 ),
                                 table: Identifier {
                                     span: Some(
-                                        183..184,
+                                        152..153,
                                     ),
                                     name: "t",
                                     quote: None,
                                     ident_type: None,
                                 },
-                                branch: None,
                             },
                             alias: None,
                             temporal: None,
@@ -29263,7 +30805,7 @@ CreateDynamicTable(
                             [
                                 ColumnRef {
                                     span: Some(
-                                        194..195,
+                                        163..164,
                                     ),
                                     column: ColumnRef {
                                         database: None,
@@ -29271,7 +30813,7 @@ CreateDynamicTable(
                                         column: Name(
                                             Identifier {
                                                 span: Some(
-                                                    194..195,
+                                                    163..164,
                                                 ),
                                                 name: "d",
                                                 quote: None,
@@ -29587,7 +31129,7 @@ CopyIntoLocation(
 ---------- Input ----------
 CREATE TASK IF NOT EXISTS MyTask1 AFTER 'task2', 'task3' WHEN SYSTEM$GET_PREDECESSOR_RETURN_VALUE('task_name') != 'VALIDATION' AS VACUUM TABLE t
 ---------- Output ---------
-CREATE TASK IF NOT EXISTS MyTask1 AFTER 'task2', 'task3' WHEN SYSTEM$GET_PREDECESSOR_RETURN_VALUE('task_name') <> 'VALIDATION' AS VACUUM TABLE t 
+CREATE TASK IF NOT EXISTS MyTask1 AFTER 'task2', 'task3' WHEN SYSTEM$GET_PREDECESSOR_RETURN_VALUE('task_name') <> 'VALIDATION' AS VACUUM TABLE t
 ---------- AST ------------
 CreateTask(
     CreateTaskStmt {
@@ -29651,7 +31193,7 @@ CreateTask(
             },
         ),
         sql: SingleStatement(
-            "VACUUM TABLE t ",
+            "VACUUM TABLE t",
         ),
     },
 )
@@ -29660,7 +31202,7 @@ CreateTask(
 ---------- Input ----------
 CREATE TASK IF NOT EXISTS MyTask1 DATABASE = 'target', TIMEZONE = 'America/Los Angeles'  AS VACUUM TABLE t
 ---------- Output ---------
-CREATE TASK IF NOT EXISTS MyTask1 database = 'target', timezone = 'America/Los Angeles' AS VACUUM TABLE t 
+CREATE TASK IF NOT EXISTS MyTask1 database = 'target', timezone = 'America/Los Angeles' AS VACUUM TABLE t
 ---------- AST ------------
 CreateTask(
     CreateTaskStmt {
@@ -29678,7 +31220,7 @@ CreateTask(
         after: [],
         when_condition: None,
         sql: SingleStatement(
-            "VACUUM TABLE t ",
+            "VACUUM TABLE t",
         ),
     },
 )
@@ -29699,7 +31241,7 @@ CREATE TASK IF NOT EXISTS MyTask1 database = 'target', timezone = 'America/Los A
 BEGIN;
 INSERT INTO t VALUES ('a;');
 DELETE FROM t WHERE c = ';';
-VACUUM TABLE t ;
+VACUUM TABLE t;
 MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE *;
 COMMIT;
 END;
@@ -29724,7 +31266,7 @@ CreateTask(
                 "BEGIN",
                 "INSERT INTO t VALUES ('a;')",
                 "DELETE FROM t WHERE c = ';'",
-                "VACUUM TABLE t ",
+                "VACUUM TABLE t",
                 "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE *",
                 "COMMIT",
             ],
@@ -30477,7 +32019,7 @@ ALTER TASK MyTask2 MODIFY AS BEGIN
 BEGIN;
 INSERT INTO t VALUES ('a;');
 DELETE FROM t WHERE c = ';';
-VACUUM TABLE t ;
+VACUUM TABLE t;
 MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE *;
 COMMIT;
 END;
@@ -30492,7 +32034,7 @@ AlterTask(
                     "BEGIN",
                     "INSERT INTO t VALUES ('a;')",
                     "DELETE FROM t WHERE c = ';'",
-                    "VACUUM TABLE t ",
+                    "VACUUM TABLE t",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE *",
                     "COMMIT",
                 ],
@@ -30735,6 +32277,25 @@ DescribeConnection(
 
 
 ---------- Input ----------
+SHOW CREATE CONNECTION my_conn;
+---------- Output ---------
+SHOW CREATE CONNECTION my_conn
+---------- AST ------------
+ShowCreateConnection(
+    ShowCreateConnectionStmt {
+        name: Identifier {
+            span: Some(
+                23..30,
+            ),
+            name: "my_conn",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
 SHOW CONNECTIONS;
 ---------- Output ---------
 SHOW CONNECTIONS
@@ -30811,26 +32372,6 @@ ShowDictionaries(
                 pattern: "dict%",
             },
         ),
-    },
-)
-
-
----------- Input ----------
-DROP AGGREGATING INDEX IF EXISTS idx1
----------- Output ---------
-DROP AGGREGATING INDEX IF EXISTS idx1
----------- AST ------------
-DropIndex(
-    DropIndexStmt {
-        if_exists: true,
-        index: Identifier {
-            span: Some(
-                33..37,
-            ),
-            name: "idx1",
-            quote: None,
-            ident_type: None,
-        },
     },
 )
 
@@ -30962,6 +32503,7 @@ CreatePipe(
                 return_failed_only: false,
                 column_match_mode: None,
                 schema_evolution: None,
+                sorted_by_cluster_key: false,
                 size_limit: 0,
                 split_size: 0,
                 validation_mode: "",
@@ -31026,6 +32568,7 @@ CreatePipe(
                 return_failed_only: false,
                 column_match_mode: None,
                 schema_evolution: None,
+                sorted_by_cluster_key: false,
                 size_limit: 0,
                 split_size: 0,
                 validation_mode: "",
@@ -31160,6 +32703,7 @@ CreateNotification(
                 ),
             },
         ),
+        webhook_body_template: None,
         comments: None,
     },
 )
@@ -31185,6 +32729,7 @@ CreateNotification(
                 authorization_header: None,
             },
         ),
+        webhook_body_template: None,
         comments: Some(
             "notify",
         ),
@@ -31207,6 +32752,7 @@ AlterNotification(
                     true,
                 ),
                 webhook_opts: None,
+                webhook_body_template: None,
                 comments: None,
             },
         ),
@@ -31235,6 +32781,7 @@ AlterNotification(
                         authorization_header: None,
                     },
                 ),
+                webhook_body_template: None,
                 comments: None,
             },
         ),
@@ -31255,9 +32802,106 @@ AlterNotification(
             AlterNotificationSetOptions {
                 enabled: None,
                 webhook_opts: None,
+                webhook_body_template: None,
                 comments: Some(
                     "1",
                 ),
+            },
+        ),
+    },
+)
+
+
+---------- Input ----------
+CREATE NOTIFICATION INTEGRATION SampleNotification type = webhook enabled = true webhook = (url = 'https://example.com', method = 'POST') webhook_body_template = '{"msg_type":"text","content":{"text":"DATABEND_WEBHOOK_MESSAGE"}}' COMMENT = 'notify'
+---------- Output ---------
+CREATE NOTIFICATION INTEGRATION SampleNotification TYPE = webhook ENABLED = true WEBHOOK = ( URL = 'https://example.com' METHOD = 'POST' ) WEBHOOK_BODY_TEMPLATE = '{"msg_type":"text","content":{"text":"DATABEND_WEBHOOK_MESSAGE"}}' COMMENTS = 'notify'
+---------- AST ------------
+CreateNotification(
+    CreateNotificationStmt {
+        if_not_exists: false,
+        name: "SampleNotification",
+        notification_type: "webhook",
+        enabled: true,
+        webhook_opts: Some(
+            NotificationWebhookOptions {
+                url: Some(
+                    "https://example.com",
+                ),
+                method: Some(
+                    "POST",
+                ),
+                authorization_header: None,
+            },
+        ),
+        webhook_body_template: Some(
+            "{\"msg_type\":\"text\",\"content\":{\"text\":\"DATABEND_WEBHOOK_MESSAGE\"}}",
+        ),
+        comments: Some(
+            "notify",
+        ),
+    },
+)
+
+
+---------- Input ----------
+ALTER NOTIFICATION INTEGRATION SampleNotification SET WEBHOOK_BODY_TEMPLATE = '{"text":"DATABEND_WEBHOOK_MESSAGE"}'
+---------- Output ---------
+ALTER NOTIFICATION INTEGRATION SampleNotification SET WEBHOOK_BODY_TEMPLATE = '{"text":"DATABEND_WEBHOOK_MESSAGE"}'
+---------- AST ------------
+AlterNotification(
+    AlterNotificationStmt {
+        if_exists: false,
+        name: "SampleNotification",
+        options: Set(
+            AlterNotificationSetOptions {
+                enabled: None,
+                webhook_opts: None,
+                webhook_body_template: Some(
+                    "{\"text\":\"DATABEND_WEBHOOK_MESSAGE\"}",
+                ),
+                comments: None,
+            },
+        ),
+    },
+)
+
+
+---------- Input ----------
+ALTER NOTIFICATION INTEGRATION SampleNotification SET WEBHOOK_BODY_TEMPLATE = '{"text":"it\'s DATABEND_WEBHOOK_MESSAGE","path":"C:\\tmp"}'
+---------- Output ---------
+ALTER NOTIFICATION INTEGRATION SampleNotification SET WEBHOOK_BODY_TEMPLATE = '{"text":"it\'s DATABEND_WEBHOOK_MESSAGE","path":"C:\\tmp"}'
+---------- AST ------------
+AlterNotification(
+    AlterNotificationStmt {
+        if_exists: false,
+        name: "SampleNotification",
+        options: Set(
+            AlterNotificationSetOptions {
+                enabled: None,
+                webhook_opts: None,
+                webhook_body_template: Some(
+                    "{\"text\":\"it's DATABEND_WEBHOOK_MESSAGE\",\"path\":\"C:\\tmp\"}",
+                ),
+                comments: None,
+            },
+        ),
+    },
+)
+
+
+---------- Input ----------
+ALTER NOTIFICATION INTEGRATION SampleNotification UNSET WEBHOOK_BODY_TEMPLATE
+---------- Output ---------
+ALTER NOTIFICATION INTEGRATION SampleNotification UNSET WEBHOOK_BODY_TEMPLATE
+---------- AST ------------
+AlterNotification(
+    AlterNotificationStmt {
+        if_exists: false,
+        name: "SampleNotification",
+        options: Unset(
+            AlterNotificationUnsetOptions {
+                webhook_body_template: true,
             },
         ),
     },
@@ -31742,7 +33386,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -31870,7 +33513,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -32000,7 +33642,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -32130,7 +33771,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -32260,7 +33900,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -32383,7 +34022,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -33228,6 +34866,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFServer {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Binary,
@@ -33262,6 +34901,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFServer {
+            external_access_integrations: [],
             arg_types: NameWithTypes(
                 [
                     (
@@ -33306,6 +34946,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFServer {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Binary,
@@ -33381,6 +35022,7 @@ AlterUDF(
         },
         description: None,
         definition: UDFServer {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Binary,
@@ -33415,6 +35057,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFServer {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Binary,
@@ -33545,6 +35188,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFScript {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Int32,
@@ -33589,6 +35233,7 @@ CreateUDF(
         },
         description: None,
         definition: UDFScript {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Int32,
@@ -33713,6 +35358,7 @@ CreateUDF(
         },
         description: None,
         definition: UDAFScript {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Int32,
@@ -33830,6 +35476,7 @@ CreateUDF(
         },
         description: None,
         definition: UDAFScript {
+            external_access_integrations: [],
             arg_types: NameWithTypes(
                 [
                     (
@@ -33901,6 +35548,7 @@ AlterUDF(
         },
         description: None,
         definition: UDAFScript {
+            external_access_integrations: [],
             arg_types: Types(
                 [
                     Int32,
@@ -34203,7 +35851,6 @@ Query(
                                                                         quote: None,
                                                                         ident_type: None,
                                                                     },
-                                                                    branch: None,
                                                                 },
                                                                 alias: None,
                                                                 temporal: None,
@@ -34439,7 +36086,6 @@ Query(
                                 quote: None,
                                 ident_type: None,
                             },
-                            branch: None,
                         },
                         alias: None,
                         temporal: None,
@@ -35155,7 +36801,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -35196,7 +36841,6 @@ AlterTable(
                     quote: None,
                     ident_type: None,
                 },
-                branch: None,
             },
             alias: None,
             temporal: None,
@@ -35431,7 +37075,6 @@ CreateRowAccessPolicy(
                                                 quote: None,
                                                 ident_type: None,
                                             },
-                                            branch: None,
                                         },
                                         alias: None,
                                         temporal: None,

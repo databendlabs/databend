@@ -40,6 +40,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::UDFDefinition;
 use databend_common_storages_basic::ResultCacheMetaManager;
 use databend_common_storages_basic::ResultScan;
+use databend_common_storages_basic::is_result_cache_meta_key;
 use databend_common_users::UserApiProvider;
 use derive_visitor::DriveMut;
 
@@ -63,6 +64,7 @@ use crate::plans::RelOperator;
 use crate::plans::ScalarItem;
 
 impl Binder {
+    /// Bind a base table.
     /// Bind a table function.
     pub(crate) fn bind_table_function(
         &mut self,
@@ -144,6 +146,7 @@ impl Binder {
             params,
             named_params,
             &self.subquery_executor,
+            &self.definition_scope,
         )?;
 
         let tenant = self.ctx.get_tenant();
@@ -251,7 +254,7 @@ impl Binder {
                             }
                             .into(),
                         ),
-                        s_expr,
+                        (*s_expr).into_logical()?,
                     );
 
                     return Ok(Some((s_expr, *bind_context)));
@@ -278,6 +281,10 @@ impl Binder {
             return Ok(result);
         }
 
+        if func_name.name.eq_ignore_ascii_case("send_notification") {
+            // A cached result must never suppress a notification's side effect.
+            self.ctx.result_cache_state().set_cacheable(false);
+        }
         if func_name.name.eq_ignore_ascii_case("result_scan") {
             self.bind_result_scan(bind_context, span, alias, &table_args)
         } else {
@@ -306,9 +313,7 @@ impl Binder {
             CATALOG_DEFAULT.to_string(),
             "system".to_string(),
             table.as_table(),
-            None,
             table_alias_name,
-            false,
             false,
             false,
             None,
@@ -334,18 +339,23 @@ impl Binder {
                 .set_span(*span));
         }
         let kv_store = UserApiProvider::instance().get_meta_store_client();
-        let meta_key = self.ctx.get_result_cache_key(&query_id);
-        if meta_key.is_none() {
+        // The key can come from session state that the client sends back, so
+        // only a result cache key of the current tenant is read.
+        let tenant = self.ctx.get_tenant();
+        let meta_key = self
+            .ctx
+            .get_result_cache_key(&query_id)
+            .filter(|key| is_result_cache_meta_key(tenant.tenant_name(), key));
+        let Some(meta_key) = meta_key else {
             return Err(ErrorCode::EmptyData(format!(
                 "`RESULT_SCAN` failed: No cache key found in current session for query ID '{}'.",
                 query_id
             ))
             .set_span(*span));
-        }
+        };
 
         databend_common_base::runtime::block_on(async move {
             let result_cache_mgr = ResultCacheMetaManager::create(kv_store, 0);
-            let meta_key = meta_key.unwrap();
             let location = match result_cache_mgr.get(meta_key.clone()).await? {
                 Some(value) => value.location,
                 None => {
@@ -367,9 +377,7 @@ impl Binder {
                 CATALOG_DEFAULT.to_string(),
                 "system".to_string(),
                 table.clone(),
-                None,
                 table_alias_name,
-                false,
                 false,
                 false,
                 None,
@@ -419,17 +427,27 @@ impl Binder {
                 // Delete srf result tuple column, extract tuple inner columns instead
                 let _ = bind_context.columns.pop();
                 let scalar = &plan.items[0].scalar;
+                let scalar_type = scalar.data_type();
+                let tuple_types = scalar_type.as_tuple().ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "Invalid table function result type, expected tuple, got {scalar_type}"
+                    ))
+                })?;
 
                 // Add tuple inner columns
                 let mut items = Vec::with_capacity(fields.len());
                 for (i, field) in fields.into_iter().enumerate() {
-                    let field_expr = ScalarExpr::FunctionCall(FunctionCall {
-                        span: *span,
-                        func_name: "get".to_string(),
-                        params: vec![Scalar::Number(NumberScalar::Int64((i + 1) as i64))],
-                        arguments: vec![scalar.clone()],
-                    });
-                    let data_type = field_expr.data_type()?;
+                    let data_type = tuple_types.get(i).cloned().ok_or_else(|| {
+                        ErrorCode::Internal(format!(
+                            "Invalid table function result: field {field} has no tuple type"
+                        ))
+                    })?;
+                    let field_expr = ScalarExpr::FunctionCall(FunctionCall::new(
+                        *span,
+                        "get".to_string(),
+                        vec![Scalar::Number(NumberScalar::Int64((i + 1) as i64))],
+                        vec![scalar.clone()],
+                    )?);
                     let index = self
                         .metadata
                         .write()
@@ -497,6 +515,10 @@ impl Binder {
                 ..
             } => {
                 let mut bind_context = BindContext::with_parent(parent_context.clone())?;
+                // The virtual columns bound by the left side, e.g. by the argument of
+                // an earlier lateral function, are added to the scans only from the
+                // final FROM context: carry them over, and reuse them for equal paths.
+                bind_context.bound_virtual_columns = parent_context.bound_virtual_columns.clone();
                 let func_name = normalize_identifier(name, &self.name_resolution_ctx);
 
                 if BUILTIN_FUNCTIONS
@@ -540,7 +562,7 @@ impl Binder {
                                 column_ref.column.clone()
                             } else {
                                 // Add result column to metadata
-                                let data_type = srf_result.data_type()?;
+                                let data_type = srf_result.data_type().into_owned();
                                 let index = self
                                     .metadata
                                     .write()

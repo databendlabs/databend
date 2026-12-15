@@ -75,7 +75,7 @@ impl UdfRewriter {
             for child in s_expr.children.iter() {
                 children.push(Arc::new(self.rewrite(child)?));
             }
-            s_expr.children = children;
+            s_expr = s_expr.replace_children(children);
         }
 
         // Rewrite Udf and its arguments as derived column.
@@ -109,7 +109,7 @@ impl UdfRewriter {
                         self.visit(condition)?;
                     }
                     if let Some(update) = matched_evaluator.update.as_mut() {
-                        for (_, scalar) in update.iter_mut() {
+                        for scalar in update.values_mut() {
                             self.visit(scalar)?;
                         }
                     }
@@ -188,17 +188,18 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
             let new_column_ref = if let ScalarExpr::BoundColumnRef(column_ref) = &arg {
                 column_ref.clone()
             } else {
-                let name = format!("{}_arg_{}", &udf.display_name, i);
+                let name = format!("{}_arg_{}", udf.display_name, i);
+                let data_type = arg.data_type().into_owned();
                 let index = self
                     .metadata
                     .write()
-                    .add_derived_column(name.clone(), arg.data_type()?);
+                    .add_derived_column(name.clone(), data_type.clone());
 
                 // Generate a ColumnBinding for each argument of udf function
                 let column = ColumnBindingBuilder::new(
                     name,
                     index,
-                    Box::new(arg.data_type()?),
+                    Box::new(data_type),
                     Visibility::Visible,
                 )
                 .build();

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::HashMap;
 
 use databend_common_exception::Result;
 use databend_common_expression::DataField;
@@ -26,13 +27,13 @@ use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::evaluator::BlockOperator;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 use itertools::Itertools;
 
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
+use crate::physical_plans::count_cte_consumers;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::UnionAllFormatter;
@@ -43,10 +44,11 @@ use crate::physical_plans::physical_plan::PhysicalPlanCast;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::TransformRecursiveCteSource;
+use crate::sessions::QueryContext;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UnionAll {
-    meta: PhysicalPlanMeta,
+    pub(crate) meta: PhysicalPlanMeta,
     pub left: PhysicalPlan,
     pub right: PhysicalPlan,
     pub left_outputs: Vec<(Symbol, Option<RemoteExpr>)>,
@@ -120,11 +122,11 @@ impl IPhysicalPlan for UnionAll {
             return self.build_recursive_cte_source(builder);
         }
 
-        self.left.build_pipeline(builder)?;
+        build_branch_with_sub_ctx(&self.left, builder)?;
         self.project_input(self.left.output_schema()?, &self.left_outputs, builder)?;
         let left_sinks = builder.main_pipeline.take_sinks();
 
-        self.right.build_pipeline(builder)?;
+        build_branch_with_sub_ctx(&self.right, builder)?;
         self.project_input(self.right.output_schema()?, &self.right_outputs, builder)?;
         let right_sinks = builder.main_pipeline.take_sinks();
 
@@ -143,6 +145,18 @@ impl IPhysicalPlan for UnionAll {
                 .sequence_group(sequence_groups, outputs),
         }
     }
+}
+
+/// Builds a UNION ALL branch with its own `QueryContext`, as the hash join does
+/// for its build side. A scan stores its partitions in the context's partition
+/// queue and some sources only take them when the pipeline runs, so a branch
+/// built later on the same context would replace the partitions of an earlier one.
+fn build_branch_with_sub_ctx(branch: &PhysicalPlan, builder: &mut PipelineBuilder) -> Result<()> {
+    let mut branch_ctx = QueryContext::create_from(&builder.ctx);
+    std::mem::swap(&mut builder.ctx, &mut branch_ctx);
+    let result = branch.build_pipeline(builder);
+    std::mem::swap(&mut builder.ctx, &mut branch_ctx);
+    result
 }
 
 impl UnionAll {
@@ -190,12 +204,21 @@ impl UnionAll {
     }
 
     fn build_recursive_cte_source(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        // The steps build their pipelines when they run, and only then do the materialized
+        // CTE consumers in them take their channels.
+        let mut consumers = HashMap::new();
+        count_cte_consumers(&self.left, &mut consumers);
+        count_cte_consumers(&self.right, &mut consumers);
+        builder
+            .ctx
+            .defer_materialized_cte_consumers(consumers.into_keys());
+
         let max_threads = builder.settings.get_max_threads()?;
         builder.main_pipeline.add_source(
             |output_port| {
                 TransformRecursiveCteSource::try_create(
                     builder.ctx.clone(),
-                    output_port.clone(),
+                    output_port,
                     self.clone(),
                 )
             },
@@ -209,7 +232,7 @@ impl UnionAll {
 impl PhysicalPlanBuilder {
     pub async fn build_union_all(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         union_all: &databend_common_sql::plans::UnionAll,
         required: ColumnSet,
         stat_info: PlanStatsInfo,
@@ -258,8 +281,18 @@ impl PhysicalPlanBuilder {
             };
 
         // 2. Build physical plan.
-        let mut left_plan = self.build(s_expr.child(0)?, left_required.clone()).await?;
-        let mut right_plan = self.build(s_expr.child(1)?, right_required.clone()).await?;
+        let prev_recursive = self.in_recursive_cte;
+        if !union_all.cte_scan_names.is_empty() {
+            self.in_recursive_cte = true;
+        }
+        let left_res = self.build(s_expr.child(0)?, left_required.clone()).await;
+        let right_res = match left_res {
+            Ok(_) => Some(self.build(s_expr.child(1)?, right_required.clone()).await),
+            Err(_) => None,
+        };
+        self.in_recursive_cte = prev_recursive;
+        let mut left_plan = left_res?;
+        let mut right_plan = right_res.unwrap()?;
 
         if !union_all.cte_scan_names.is_empty() {
             left_plan = remove_exchange_for_recursive_cte(&left_plan);
@@ -277,9 +310,7 @@ impl PhysicalPlanBuilder {
         for offset in offset_indices {
             let index = union_all.output_indexes[offset];
             let data_type = if let Some(scalar_expr) = &union_all.left_outputs[offset].1 {
-                let expr = scalar_expr
-                    .type_check(left_schema.as_ref())?
-                    .project_column_ref(|idx| left_schema.index_of(&idx.to_string()))?;
+                let expr = scalar_expr.type_check_in(left_schema.as_ref())?;
                 expr.data_type().clone()
             } else {
                 let col_index = union_all.left_outputs[offset].0;
@@ -316,9 +347,7 @@ fn process_outputs(
     for index in offset_indices {
         let output = &outputs[*index];
         if let Some(scalar_expr) = &output.1 {
-            let expr = scalar_expr
-                .type_check(schema)?
-                .project_column_ref(|idx| schema.index_of(&idx.to_string()))?;
+            let expr = scalar_expr.type_check_in(schema)?;
             results.push((output.0, Some(expr.as_remote_expr())));
         } else {
             results.push((output.0, None));

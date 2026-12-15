@@ -14,13 +14,13 @@ stmt "DROP ROLE IF EXISTS role_mask_apply"
 stmt "DROP ROLE IF EXISTS role_mask_create"
 
 stmt "CREATE TABLE mp_rbac(id INT, phone STRING, email STRING)"
+stmt "CREATE ROLE role_mask_apply"
+stmt "CREATE ROLE role_mask_create"
 stmt "CREATE USER mask_create IDENTIFIED BY '123' with default_role='role_mask_create'"
 stmt "CREATE USER mask_apply IDENTIFIED BY '123' with default_role='role_mask_apply'"
-stmt "CREATE ROLE role_mask_apply"
 stmt "GRANT ROLE role_mask_apply TO mask_apply"
-stmt "CREATE ROLE role_mask_create"
 stmt "GRANT ROLE role_mask_create TO mask_create"
-stmt "CREATE USER mask_desc IDENTIFIED BY '123' with default_role='mask_desc'"
+stmt "CREATE USER mask_desc IDENTIFIED BY '123'"
 
 export USER_MASK_DESC="bendsql_connect_user mask_desc 123 -A --quote-style=never"
 
@@ -54,6 +54,13 @@ stmt "GRANT APPLY MASKING POLICY ON *.* TO ROLE role_mask_apply"
 echo "ALTER TABLE mp_rbac MODIFY COLUMN email SET MASKING POLICY mask_email;" | $USER_MASK_APPLY
 stmt "SHOW GRANTS ON MASKING POLICY mask_email" | grep mask_email|wc -l
 echo "DESC MASKING POLICY mask_email;" | $USER_MASK_APPLY | grep mask_email|wc -l
+
+comment "policy_references only reports tables visible to the current user"
+echo "SELECT * FROM policy_references(policy_name => 'mask_phone');" | $USER_MASK_APPLY | grep mp_rbac | wc -l
+echo "SELECT * FROM policy_references(ref_entity_name => 'default.mp_rbac', ref_entity_domain => 'TABLE');" | $USER_MASK_APPLY | grep mp_rbac | wc -l
+# mask_desc has no privilege on mp_rbac: no row by policy, expect failure by table
+echo "SELECT * FROM policy_references(policy_name => 'mask_phone');" | $USER_MASK_DESC | grep mp_rbac | wc -l
+echo "SELECT * FROM policy_references(ref_entity_name => 'default.mp_rbac', ref_entity_domain => 'TABLE');" | $USER_MASK_DESC 2>&1 | grep 1063 | wc -l
 
 comment "cleanup masking policy rbac environment"
 stmt "DROP TABLE IF EXISTS mp_rbac"

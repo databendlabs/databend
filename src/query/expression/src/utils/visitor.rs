@@ -25,6 +25,8 @@ use crate::types::interval::CoreInterval;
 use crate::types::opaque::OpaqueColumn;
 use crate::types::simple_type::SimpleType;
 use crate::types::timestamp::CoreTimestamp;
+use crate::types::timestamp_ntz::CoreTimestampNtz;
+use crate::types::timestamp_ntz::TimestampNtzType;
 use crate::types::timestamp_tz::CoreTimestampTz;
 use crate::types::timestamp_tz::TimestampTzType;
 use crate::types::*;
@@ -95,6 +97,10 @@ pub trait ValueVisitor: Sized {
         self.visit_typed_column::<TimestampTzType>(buffer, &DataType::TimestampTz)
     }
 
+    fn visit_timestamp_ntz(&mut self, buffer: Buffer<i64>) -> Result<Self::U, Self::Error> {
+        self.visit_typed_column::<TimestampNtzType>(buffer, &DataType::TimestampNtz)
+    }
+
     fn visit_date(&mut self, buffer: Buffer<i32>) -> Result<Self::U, Self::Error> {
         self.visit_typed_column::<DateType>(buffer, &DataType::Date)
     }
@@ -129,7 +135,7 @@ pub trait ValueVisitor: Sized {
         &mut self,
         column: Box<NullableColumn<AnyType>>,
     ) -> Result<Self::U, Self::Error> {
-        let data_type = column.column.data_type().wrap_nullable();
+        let data_type = column.column().data_type().wrap_nullable();
         self.visit_typed_column::<AnyType>(Column::Nullable(column), &data_type)
     }
 
@@ -153,6 +159,14 @@ pub trait ValueVisitor: Sized {
     fn visit_opaque(&mut self, column: OpaqueColumn) -> Result<Self::U, Self::Error> {
         let data_type = DataType::Opaque(column.size() as _);
         self.visit_typed_column::<AnyType>(Column::Opaque(column), &data_type)
+    }
+
+    /// Encoded columns are decoded by default; visitors that understand an
+    /// encoding can override this to work on the encoded values directly.
+    // Boxed like `Column::Encoded`, so implementations can reuse the box.
+    #[allow(clippy::boxed_local)]
+    fn visit_encoded(&mut self, column: Box<EncodedColumn>) -> Result<Self::U, Self::Error> {
+        self.visit_column(column.decode())
     }
 
     fn visit_typed_column<T: ValueType>(
@@ -187,6 +201,7 @@ pub trait ValueVisitor: Sized {
             Column::String(column) => visitor.visit_string(column),
             Column::Timestamp(buffer) => visitor.visit_timestamp(buffer),
             Column::TimestampTz(buffer) => visitor.visit_timestamp_tz(buffer),
+            Column::TimestampNtz(buffer) => visitor.visit_timestamp_ntz(buffer),
             Column::Date(buffer) => visitor.visit_date(buffer),
             Column::Interval(buffer) => visitor.visit_interval(buffer),
             Column::Array(column) => visitor.visit_array(column),
@@ -199,6 +214,7 @@ pub trait ValueVisitor: Sized {
             Column::Geography(column) => visitor.visit_geography(column),
             Column::Vector(column) => visitor.visit_vector(column),
             Column::Opaque(column) => visitor.visit_opaque(column),
+            Column::Encoded(column) => visitor.visit_encoded(column),
         }
     }
 
@@ -213,6 +229,9 @@ pub trait ValueVisitor: Sized {
             }
             Column::TimestampTz(buffer) => {
                 visitor.visit_simple_type::<CoreTimestampTz>(buffer, &DataType::TimestampTz)
+            }
+            Column::TimestampNtz(buffer) => {
+                visitor.visit_simple_type::<CoreTimestampNtz>(buffer, &DataType::TimestampNtz)
             }
             Column::Interval(buffer) => {
                 visitor.visit_simple_type::<CoreInterval>(buffer, &DataType::Interval)

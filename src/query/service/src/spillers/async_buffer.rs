@@ -25,6 +25,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use arrow_array::RecordBatch;
+use arrow_schema::Fields;
 use arrow_schema::Schema;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -42,8 +44,10 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_storages_parquet::ReadSettings;
 use databend_common_storages_parquet::parquet_reader::RowGroupCore;
 use databend_common_storages_parquet::parquet_reader::row_group::get_ranges;
+use databend_storages_common_blocks::trusted_utf8_schema;
 use fastrace::Span;
 use fastrace::future::FutureExt;
+use opendal::Buffer;
 use opendal::Metadata;
 use opendal::Operator;
 use opendal::Writer;
@@ -275,6 +279,21 @@ impl SpillsBufferPool {
         )
     }
 
+    pub(super) fn read_buffer(
+        &self,
+        op: Operator,
+        path: String,
+    ) -> async_channel::Receiver<Result<Buffer>> {
+        let (sender, receiver) = async_channel::bounded(1);
+        self.operator(BufferOperator::ReadBuffer(ReadBufferOperator {
+            span: Span::enter_with_local_parent("ReadBuffer"),
+            op,
+            path,
+            sender,
+        }));
+        receiver
+    }
+
     pub fn fetch_ranges(
         &self,
         op: Operator,
@@ -420,6 +439,15 @@ impl SpillsDataWriter {
     }
 
     pub fn write(&mut self, block: DataBlock) -> Result<()> {
+        // Parquet takes a row group's row count from its column writers, so a block
+        // without columns would be written as an empty row group and lose its rows.
+        if block.num_columns() == 0 {
+            return Err(ErrorCode::Internal(format!(
+                "Cannot spill a block without columns ({} rows)",
+                block.num_rows()
+            )));
+        }
+
         match self {
             SpillsDataWriter::Uninitialize {
                 writer,
@@ -558,10 +586,24 @@ impl SpillsDataReader {
             ));
         }
 
+        // Read back the arrow types the writer used. Without them, byte columns are
+        // inferred as Binary/Utf8, whose i32 offsets overflow once a column of the
+        // row group, which is decoded as one batch, holds more than 2 GiB.
+        // Hint fields must carry the names in the file, which the writer takes
+        // from the block rather than from `data_schema`.
+        let schema_descr = row_groups[0].schema_descr();
+        let arrow_schema = Schema::from(infer_table_schema(&data_schema)?.as_ref());
+        let hint = arrow_schema
+            .fields()
+            .iter()
+            .zip(schema_descr.root_schema().get_fields())
+            .map(|(field, column)| field.as_ref().clone().with_name(column.name()))
+            .collect::<Vec<_>>();
+        // Spill files are written by Databend: their strings are read without UTF-8 validation.
         let field_levels = parquet_to_arrow_field_levels(
-            row_groups[0].schema_descr(),
+            &trusted_utf8_schema(schema_descr)?,
             ProjectionMask::all(),
-            None,
+            Some(&Fields::from(hint)),
         )?;
 
         let (tx, rx) = async_channel::bounded(1);
@@ -588,6 +630,16 @@ impl SpillsDataReader {
     }
 
     pub fn read(&mut self) -> Result<Option<DataBlock>> {
+        let Some(batch) = self.read_record_batch()? else {
+            return Ok(None);
+        };
+        Ok(Some(DataBlock::from_record_batch_keep_null_const(
+            &self.data_schema,
+            &batch,
+        )?))
+    }
+
+    fn read_record_batch(&mut self) -> Result<Option<RecordBatch>> {
         let start = Instant::now();
 
         let fetched = match self.receiver.recv_blocking() {
@@ -608,13 +660,15 @@ impl SpillsDataReader {
             num_rows,
             None,
         )?;
-        let batch = reader.next().transpose()?.unwrap();
+        let Some(batch) = reader.next().transpose()? else {
+            return Err(ErrorCode::Internal(format!(
+                "Spilled row group with {} rows returned no record batch",
+                num_rows
+            )));
+        };
         debug_assert!(reader.next().is_none());
         record_read_profile(self.target, start.elapsed(), fetched.read_bytes);
-        Ok(Some(DataBlock::from_record_batch(
-            &self.data_schema,
-            &batch,
-        )?))
+        Ok(Some(batch))
     }
 }
 
@@ -623,6 +677,13 @@ pub struct CreateWriterOperator {
     op: Operator,
     path: String,
     response: Arc<BufferOperatorResp<opendal::Result<Writer>>>,
+}
+
+pub struct ReadBufferOperator {
+    span: Span,
+    op: Operator,
+    path: String,
+    sender: async_channel::Sender<Result<Buffer>>,
 }
 
 pub struct FetchOperator {
@@ -680,7 +741,7 @@ impl<T> BufferOperatorResp<T> {
         let locked = self.mutex.lock();
         let mut locked = locked.unwrap_or_else(PoisonError::into_inner);
 
-        if locked.is_none() {
+        while locked.is_none() {
             let waited = self.condvar.wait(locked);
             locked = waited.unwrap_or_else(PoisonError::into_inner);
         }
@@ -693,6 +754,7 @@ pub enum BufferOperator {
     WriterTask(BufferWriterTaskOperator),
     CreateWriter(CreateWriterOperator),
     Fetch(FetchOperator),
+    ReadBuffer(ReadBufferOperator),
     ReaderTask(ReaderTaskOperator),
 }
 
@@ -702,6 +764,7 @@ impl BufferOperator {
             BufferOperator::WriterTask(op) => &op.span,
             BufferOperator::CreateWriter(op) => &op.span,
             BufferOperator::Fetch(op) => &op.span,
+            BufferOperator::ReadBuffer(op) => &op.span,
             BufferOperator::ReaderTask(op) => &op.span,
         }
     }
@@ -730,6 +793,16 @@ impl Background {
                             op.response.done(writer);
                         },
                     ),
+                );
+            }
+            BufferOperator::ReadBuffer(op) => {
+                spawn(
+                    async_backtrace::location!(String::from("read_buffer")).frame(async move {
+                        if !op.sender.is_closed() {
+                            let result = op.op.read(&op.path).await.map_err(ErrorCode::from);
+                            let _ = op.sender.send(result).await;
+                        }
+                    }),
                 );
             }
             BufferOperator::Fetch(op) => {
@@ -819,7 +892,22 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use arrow_schema::DataType as ArrowDataType;
     use databend_common_base::runtime::spawn;
+    use databend_common_expression::Column;
+    use databend_common_expression::DataField;
+    use databend_common_expression::DataSchema;
+    use databend_common_expression::FromData;
+    use databend_common_expression::block_debug::pretty_format_blocks;
+    use databend_common_expression::types::BinaryType;
+    use databend_common_expression::types::BooleanType;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::DecimalSize;
+    use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::Int64Type;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_expression::types::VariantType;
     use opendal::Operator;
 
     use super::*;
@@ -986,6 +1074,223 @@ mod tests {
         buffer_writer.write_all(b"minimum chunk").unwrap();
         let metadata = buffer_writer.close().unwrap();
         assert!(metadata.content_length() > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_spill_rejects_blocks_without_columns() {
+        let pool = SpillsBufferPool::create(1).unwrap();
+        let operator = create_test_operator().unwrap();
+
+        // Rejected as the first block, before the parquet schema is inferred.
+        let mut writer = pool
+            .writer(
+                operator.clone(),
+                "zero_column_first_block".to_string(),
+                CHUNK_SIZE,
+                SpillTarget::Local,
+            )
+            .unwrap();
+        assert!(writer.write(DataBlock::new(vec![], 5)).is_err());
+        writer.close().unwrap();
+
+        // Rejected after the writer is initialized by a block with columns.
+        let mut writer = pool
+            .writer(
+                operator,
+                "zero_column_later_block".to_string(),
+                CHUNK_SIZE,
+                SpillTarget::Local,
+            )
+            .unwrap();
+        writer
+            .write(DataBlock::new_from_columns(vec![Int32Type::from_data(
+                vec![1, 2, 3],
+            )]))
+            .unwrap();
+        assert!(writer.write(DataBlock::new(vec![], 5)).is_err());
+        let (_, row_groups) = writer.close().unwrap();
+        assert_eq!(
+            row_groups
+                .iter()
+                .map(|rg| rg.num_rows())
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_spill_reads_byte_columns_with_writer_types() {
+        let pool = SpillsBufferPool::create(1).unwrap();
+        let operator = create_test_operator().unwrap();
+        let path = "spill_byte_column_types".to_string();
+
+        let variants = || {
+            ["[1,\"a\"]", "{\"k\":null}"]
+                .iter()
+                .map(|json| {
+                    jsonb::parse_value(json.as_bytes())
+                        .unwrap()
+                        .to_vec()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The last column has the shape of an arg_max state: (has_value, key, value).
+        let block = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec!["a", "bc"]),
+            StringType::from_opt_data(vec![Some("d"), None]),
+            BinaryType::from_data(vec![b"ef".as_slice(), b"".as_slice()]),
+            VariantType::from_data(variants()),
+            Column::Tuple(vec![
+                BooleanType::from_data(vec![true, false]),
+                Int64Type::from_data(vec![1, 2]),
+                VariantType::from_data(variants()),
+            ]),
+            // Types whose hinted arrow type also differs from the parquet default.
+            Column::random(
+                &DataType::Decimal(DecimalSize::new(10, 2).unwrap()),
+                2,
+                None,
+            ),
+            Column::random(
+                &DataType::Array(Box::new(DataType::Number(NumberDataType::Int32))),
+                2,
+                None,
+            ),
+            Column::random(
+                &DataType::Nullable(Box::new(DataType::Tuple(vec![
+                    DataType::String,
+                    DataType::Variant,
+                ]))),
+                2,
+                None,
+            ),
+        ]);
+        // Callers name the fields on their own, unlike the writer, which takes
+        // the names from the block.
+        let data_schema = Arc::new(DataSchema::new(
+            block
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| DataField::new(&format!("field_{i}"), entry.data_type()))
+                .collect(),
+        ));
+
+        let mut writer = pool
+            .writer(
+                operator.clone(),
+                path.clone(),
+                CHUNK_SIZE,
+                SpillTarget::Local,
+            )
+            .unwrap();
+        writer.write(block.clone()).unwrap();
+        let (_, row_groups) = writer.close().unwrap();
+
+        let mut reader = pool
+            .reader(
+                operator,
+                path,
+                data_schema.clone(),
+                row_groups,
+                SpillTarget::Local,
+                ReadSettings::default(),
+            )
+            .unwrap();
+        let batch = reader.read_record_batch().unwrap().unwrap();
+
+        // Binary/Utf8 would be decoded with i32 offsets and overflow at 2 GiB.
+        let types = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(&types[..4], &[
+            ArrowDataType::Utf8View,
+            ArrowDataType::Utf8View,
+            ArrowDataType::LargeBinary,
+            ArrowDataType::LargeBinary,
+        ]);
+        let ArrowDataType::Struct(state_fields) = &types[4] else {
+            panic!("expected a struct column, got {:?}", types[4]);
+        };
+        assert_eq!(state_fields[2].data_type(), &ArrowDataType::LargeBinary);
+
+        let restored = DataBlock::from_record_batch_keep_null_const(&data_schema, &batch).unwrap();
+        assert_eq!(
+            pretty_format_blocks(&[restored]).unwrap(),
+            pretty_format_blocks(&[block]).unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "decodes a byte column of more than 2 GiB in memory"]
+    async fn test_spill_reads_byte_column_over_2gib() {
+        // A leaf of one row group with more than i32::MAX bytes. The row count stays
+        // far below the writer's row group limit, so it is not split. Values stay
+        // small because the writer checks the page size only every 1024 values.
+        const ROWS: usize = 33_000;
+        const VALUE_BYTES: usize = 64 << 10;
+        assert!(ROWS * VALUE_BYTES > i32::MAX as usize);
+
+        let pool = SpillsBufferPool::create(1).unwrap();
+        let operator = create_test_operator().unwrap();
+        let path = "spill_byte_column_over_2gib".to_string();
+
+        let value = vec![0u8; VALUE_BYTES];
+        let block = DataBlock::new_from_columns(vec![Column::Tuple(vec![
+            Int64Type::from_data((0..ROWS as i64).collect::<Vec<_>>()),
+            BinaryType::from_data(vec![value.as_slice(); ROWS]),
+        ])]);
+        let data_schema = Arc::new(block.infer_schema());
+
+        let mut writer = pool
+            .writer(
+                operator.clone(),
+                path.clone(),
+                CHUNK_SIZE,
+                SpillTarget::Local,
+            )
+            .unwrap();
+        writer.write(block).unwrap();
+        let (_, row_groups) = writer.close().unwrap();
+        assert_eq!(row_groups.len(), 1);
+
+        let reader = |row_groups: Vec<RowGroupMetaData>| {
+            pool.reader(
+                operator.clone(),
+                path.clone(),
+                data_schema.clone(),
+                row_groups,
+                SpillTarget::Local,
+                ReadSettings::default(),
+            )
+            .unwrap()
+        };
+
+        // Without the writer's types, the bytes are decoded with i32 offsets.
+        let mut unhinted = reader(row_groups.clone());
+        unhinted.field_levels = parquet_to_arrow_field_levels(
+            row_groups[0].schema_descr(),
+            ProjectionMask::all(),
+            None,
+        )
+        .unwrap();
+        let err = unhinted.read().unwrap_err();
+        assert!(
+            err.message().contains("index overflow decoding byte array"),
+            "{err}"
+        );
+
+        let restored = reader(row_groups).read().unwrap().unwrap();
+        assert_eq!(restored.num_rows(), ROWS);
+        let Column::Tuple(fields) = restored.columns()[0].to_column() else {
+            panic!("expected a tuple column");
+        };
+        let values = fields[1].as_binary().unwrap();
+        assert_eq!(values.total_bytes_len(), ROWS * VALUE_BYTES);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -121,6 +121,7 @@ weekofyear -> to_week_of_year
 year -> to_year
 
 Functions overloads:
+0 __runtime_filter FACTORY
 0 abs FACTORY
 1 abs(UInt64) :: UInt64
 2 abs(UInt64 NULL) :: UInt64 NULL
@@ -934,6 +935,28 @@ Functions overloads:
 1 bitmap_xor(Bitmap NULL, Bitmap NULL) :: Bitmap NULL
 0 blake3(String) :: String
 1 blake3(String NULL) :: String NULL
+0 bucket(UInt64, String) :: UInt32
+1 bucket(UInt64 NULL, String NULL) :: UInt32 NULL
+2 bucket(UInt64, Date) :: UInt32
+3 bucket(UInt64 NULL, Date NULL) :: UInt32 NULL
+4 bucket(UInt64, Timestamp) :: UInt32
+5 bucket(UInt64 NULL, Timestamp NULL) :: UInt32 NULL
+6 bucket(UInt64, UInt8) :: UInt32
+7 bucket(UInt64 NULL, UInt8 NULL) :: UInt32 NULL
+8 bucket(UInt64, UInt16) :: UInt32
+9 bucket(UInt64 NULL, UInt16 NULL) :: UInt32 NULL
+10 bucket(UInt64, UInt32) :: UInt32
+11 bucket(UInt64 NULL, UInt32 NULL) :: UInt32 NULL
+12 bucket(UInt64, UInt64) :: UInt32
+13 bucket(UInt64 NULL, UInt64 NULL) :: UInt32 NULL
+14 bucket(UInt64, Int8) :: UInt32
+15 bucket(UInt64 NULL, Int8 NULL) :: UInt32 NULL
+16 bucket(UInt64, Int16) :: UInt32
+17 bucket(UInt64 NULL, Int16 NULL) :: UInt32 NULL
+18 bucket(UInt64, Int32) :: UInt32
+19 bucket(UInt64 NULL, Int32 NULL) :: UInt32 NULL
+20 bucket(UInt64, Int64) :: UInt32
+21 bucket(UInt64 NULL, Int64 NULL) :: UInt32 NULL
 0 build_bitmap(Array(UInt8 NULL)) :: Bitmap
 1 build_bitmap(Array(UInt8 NULL) NULL) :: Bitmap NULL
 2 build_bitmap(Array(UInt16 NULL)) :: Bitmap
@@ -1358,8 +1381,12 @@ Functions overloads:
 1 conv(String NULL, Int64 NULL, Int64 NULL) :: String NULL
 2 conv(Int64, Int64, Int64) :: String
 3 conv(Int64 NULL, Int64 NULL, Int64 NULL) :: String NULL
+0 convert_from(Binary, String) :: String
+1 convert_from(Binary NULL, String NULL) :: String NULL
 0 convert_timezone(String, Timestamp) :: Timestamp
 1 convert_timezone(String NULL, Timestamp NULL) :: Timestamp NULL
+0 convert_to(String, String) :: Binary
+1 convert_to(String NULL, String NULL) :: Binary NULL
 0 cos(Float64) :: Float64
 1 cos(Float64 NULL) :: Float64 NULL
 0 cosine_distance(Array(Float32), Array(Float32)) :: Float32
@@ -1392,6 +1419,8 @@ Functions overloads:
 1 dayofweek(Date NULL) :: UInt8 NULL
 2 dayofweek(Timestamp) :: UInt8
 3 dayofweek(Timestamp NULL) :: UInt8 NULL
+4 dayofweek(Timestamp, String) :: UInt8
+5 dayofweek(Timestamp NULL, String NULL) :: UInt8 NULL
 0 degrees(Float64) :: Float64
 1 degrees(Float64 NULL) :: Float64 NULL
 0 delete_by_keypath FACTORY
@@ -1855,78 +1884,80 @@ Functions overloads:
 7 eq(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 eq(TimestampTz, TimestampTz) :: Boolean
 9 eq(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 eq(UInt8, UInt8) :: Boolean
-11 eq(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 eq(Int8, Int8) :: Boolean
-13 eq(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 eq(UInt16, UInt16) :: Boolean
-15 eq(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 eq(Int16, Int16) :: Boolean
-17 eq(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 eq(UInt32, UInt32) :: Boolean
-19 eq(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 eq(Int32, Int32) :: Boolean
-21 eq(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 eq(UInt64, UInt64) :: Boolean
-23 eq(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 eq(Int64, Int64) :: Boolean
-25 eq(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 eq FACTORY
-27 eq(Float32, Float32) :: Boolean
-28 eq(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 eq(Float64, Float64) :: Boolean
-30 eq(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 eq(String, UInt8) :: Boolean
-32 eq(String NULL, UInt8 NULL) :: Boolean NULL
-33 eq(UInt8, String) :: Boolean
-34 eq(UInt8 NULL, String NULL) :: Boolean NULL
-35 eq(String, UInt16) :: Boolean
-36 eq(String NULL, UInt16 NULL) :: Boolean NULL
-37 eq(UInt16, String) :: Boolean
-38 eq(UInt16 NULL, String NULL) :: Boolean NULL
-39 eq(String, UInt32) :: Boolean
-40 eq(String NULL, UInt32 NULL) :: Boolean NULL
-41 eq(UInt32, String) :: Boolean
-42 eq(UInt32 NULL, String NULL) :: Boolean NULL
-43 eq(String, UInt64) :: Boolean
-44 eq(String NULL, UInt64 NULL) :: Boolean NULL
-45 eq(UInt64, String) :: Boolean
-46 eq(UInt64 NULL, String NULL) :: Boolean NULL
-47 eq(String, Int8) :: Boolean
-48 eq(String NULL, Int8 NULL) :: Boolean NULL
-49 eq(Int8, String) :: Boolean
-50 eq(Int8 NULL, String NULL) :: Boolean NULL
-51 eq(String, Int16) :: Boolean
-52 eq(String NULL, Int16 NULL) :: Boolean NULL
-53 eq(Int16, String) :: Boolean
-54 eq(Int16 NULL, String NULL) :: Boolean NULL
-55 eq(String, Int32) :: Boolean
-56 eq(String NULL, Int32 NULL) :: Boolean NULL
-57 eq(Int32, String) :: Boolean
-58 eq(Int32 NULL, String NULL) :: Boolean NULL
-59 eq(String, Int64) :: Boolean
-60 eq(String NULL, Int64 NULL) :: Boolean NULL
-61 eq(Int64, String) :: Boolean
-62 eq(Int64 NULL, String NULL) :: Boolean NULL
-63 eq(String, Float32) :: Boolean
-64 eq(String NULL, Float32 NULL) :: Boolean NULL
-65 eq(Float32, String) :: Boolean
-66 eq(Float32 NULL, String NULL) :: Boolean NULL
-67 eq(String, Float64) :: Boolean
-68 eq(String NULL, Float64 NULL) :: Boolean NULL
-69 eq(Float64, String) :: Boolean
-70 eq(Float64 NULL, String NULL) :: Boolean NULL
-71 eq(Boolean, Boolean) :: Boolean
-72 eq(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 eq(Array(Nothing), Array(Nothing)) :: Boolean
-74 eq(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 eq(Array(T0), Array(T0)) :: Boolean
-76 eq(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 eq FACTORY
-78 eq(Interval, Interval) :: Boolean
-79 eq(Interval NULL, Interval NULL) :: Boolean NULL
-80 eq(Bitmap, Bitmap) :: Boolean
-81 eq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
+10 eq(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 eq(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 eq(UInt8, UInt8) :: Boolean
+13 eq(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 eq(Int8, Int8) :: Boolean
+15 eq(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 eq(UInt16, UInt16) :: Boolean
+17 eq(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 eq(Int16, Int16) :: Boolean
+19 eq(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 eq(UInt32, UInt32) :: Boolean
+21 eq(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 eq(Int32, Int32) :: Boolean
+23 eq(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 eq(UInt64, UInt64) :: Boolean
+25 eq(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 eq(Int64, Int64) :: Boolean
+27 eq(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 eq FACTORY
+29 eq(Float32, Float32) :: Boolean
+30 eq(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 eq(Float64, Float64) :: Boolean
+32 eq(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 eq(String, UInt8) :: Boolean
+34 eq(String NULL, UInt8 NULL) :: Boolean NULL
+35 eq(UInt8, String) :: Boolean
+36 eq(UInt8 NULL, String NULL) :: Boolean NULL
+37 eq(String, UInt16) :: Boolean
+38 eq(String NULL, UInt16 NULL) :: Boolean NULL
+39 eq(UInt16, String) :: Boolean
+40 eq(UInt16 NULL, String NULL) :: Boolean NULL
+41 eq(String, UInt32) :: Boolean
+42 eq(String NULL, UInt32 NULL) :: Boolean NULL
+43 eq(UInt32, String) :: Boolean
+44 eq(UInt32 NULL, String NULL) :: Boolean NULL
+45 eq(String, UInt64) :: Boolean
+46 eq(String NULL, UInt64 NULL) :: Boolean NULL
+47 eq(UInt64, String) :: Boolean
+48 eq(UInt64 NULL, String NULL) :: Boolean NULL
+49 eq(String, Int8) :: Boolean
+50 eq(String NULL, Int8 NULL) :: Boolean NULL
+51 eq(Int8, String) :: Boolean
+52 eq(Int8 NULL, String NULL) :: Boolean NULL
+53 eq(String, Int16) :: Boolean
+54 eq(String NULL, Int16 NULL) :: Boolean NULL
+55 eq(Int16, String) :: Boolean
+56 eq(Int16 NULL, String NULL) :: Boolean NULL
+57 eq(String, Int32) :: Boolean
+58 eq(String NULL, Int32 NULL) :: Boolean NULL
+59 eq(Int32, String) :: Boolean
+60 eq(Int32 NULL, String NULL) :: Boolean NULL
+61 eq(String, Int64) :: Boolean
+62 eq(String NULL, Int64 NULL) :: Boolean NULL
+63 eq(Int64, String) :: Boolean
+64 eq(Int64 NULL, String NULL) :: Boolean NULL
+65 eq(String, Float32) :: Boolean
+66 eq(String NULL, Float32 NULL) :: Boolean NULL
+67 eq(Float32, String) :: Boolean
+68 eq(Float32 NULL, String NULL) :: Boolean NULL
+69 eq(String, Float64) :: Boolean
+70 eq(String NULL, Float64 NULL) :: Boolean NULL
+71 eq(Float64, String) :: Boolean
+72 eq(Float64 NULL, String NULL) :: Boolean NULL
+73 eq(Boolean, Boolean) :: Boolean
+74 eq(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 eq(Array(Nothing), Array(Nothing)) :: Boolean
+76 eq(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 eq(Array(T0), Array(T0)) :: Boolean
+78 eq(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 eq FACTORY
+80 eq(Interval, Interval) :: Boolean
+81 eq(Interval NULL, Interval NULL) :: Boolean NULL
+82 eq(Bitmap, Bitmap) :: Boolean
+83 eq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
 0 exp(UInt8) :: Float64
 1 exp(UInt8 NULL) :: Float64 NULL
 2 exp(UInt16) :: Float64
@@ -2040,76 +2071,78 @@ Functions overloads:
 7 gt(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 gt(TimestampTz, TimestampTz) :: Boolean
 9 gt(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 gt(UInt8, UInt8) :: Boolean
-11 gt(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 gt(Int8, Int8) :: Boolean
-13 gt(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 gt(UInt16, UInt16) :: Boolean
-15 gt(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 gt(Int16, Int16) :: Boolean
-17 gt(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 gt(UInt32, UInt32) :: Boolean
-19 gt(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 gt(Int32, Int32) :: Boolean
-21 gt(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 gt(UInt64, UInt64) :: Boolean
-23 gt(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 gt(Int64, Int64) :: Boolean
-25 gt(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 gt FACTORY
-27 gt(Float32, Float32) :: Boolean
-28 gt(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 gt(Float64, Float64) :: Boolean
-30 gt(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 gt(String, UInt8) :: Boolean
-32 gt(String NULL, UInt8 NULL) :: Boolean NULL
-33 gt(UInt8, String) :: Boolean
-34 gt(UInt8 NULL, String NULL) :: Boolean NULL
-35 gt(String, UInt16) :: Boolean
-36 gt(String NULL, UInt16 NULL) :: Boolean NULL
-37 gt(UInt16, String) :: Boolean
-38 gt(UInt16 NULL, String NULL) :: Boolean NULL
-39 gt(String, UInt32) :: Boolean
-40 gt(String NULL, UInt32 NULL) :: Boolean NULL
-41 gt(UInt32, String) :: Boolean
-42 gt(UInt32 NULL, String NULL) :: Boolean NULL
-43 gt(String, UInt64) :: Boolean
-44 gt(String NULL, UInt64 NULL) :: Boolean NULL
-45 gt(UInt64, String) :: Boolean
-46 gt(UInt64 NULL, String NULL) :: Boolean NULL
-47 gt(String, Int8) :: Boolean
-48 gt(String NULL, Int8 NULL) :: Boolean NULL
-49 gt(Int8, String) :: Boolean
-50 gt(Int8 NULL, String NULL) :: Boolean NULL
-51 gt(String, Int16) :: Boolean
-52 gt(String NULL, Int16 NULL) :: Boolean NULL
-53 gt(Int16, String) :: Boolean
-54 gt(Int16 NULL, String NULL) :: Boolean NULL
-55 gt(String, Int32) :: Boolean
-56 gt(String NULL, Int32 NULL) :: Boolean NULL
-57 gt(Int32, String) :: Boolean
-58 gt(Int32 NULL, String NULL) :: Boolean NULL
-59 gt(String, Int64) :: Boolean
-60 gt(String NULL, Int64 NULL) :: Boolean NULL
-61 gt(Int64, String) :: Boolean
-62 gt(Int64 NULL, String NULL) :: Boolean NULL
-63 gt(String, Float32) :: Boolean
-64 gt(String NULL, Float32 NULL) :: Boolean NULL
-65 gt(Float32, String) :: Boolean
-66 gt(Float32 NULL, String NULL) :: Boolean NULL
-67 gt(String, Float64) :: Boolean
-68 gt(String NULL, Float64 NULL) :: Boolean NULL
-69 gt(Float64, String) :: Boolean
-70 gt(Float64 NULL, String NULL) :: Boolean NULL
-71 gt(Boolean, Boolean) :: Boolean
-72 gt(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 gt(Array(Nothing), Array(Nothing)) :: Boolean
-74 gt(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 gt(Array(T0), Array(T0)) :: Boolean
-76 gt(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 gt FACTORY
-78 gt(Interval, Interval) :: Boolean
-79 gt(Interval NULL, Interval NULL) :: Boolean NULL
+10 gt(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 gt(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 gt(UInt8, UInt8) :: Boolean
+13 gt(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 gt(Int8, Int8) :: Boolean
+15 gt(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 gt(UInt16, UInt16) :: Boolean
+17 gt(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 gt(Int16, Int16) :: Boolean
+19 gt(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 gt(UInt32, UInt32) :: Boolean
+21 gt(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 gt(Int32, Int32) :: Boolean
+23 gt(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 gt(UInt64, UInt64) :: Boolean
+25 gt(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 gt(Int64, Int64) :: Boolean
+27 gt(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 gt FACTORY
+29 gt(Float32, Float32) :: Boolean
+30 gt(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 gt(Float64, Float64) :: Boolean
+32 gt(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 gt(String, UInt8) :: Boolean
+34 gt(String NULL, UInt8 NULL) :: Boolean NULL
+35 gt(UInt8, String) :: Boolean
+36 gt(UInt8 NULL, String NULL) :: Boolean NULL
+37 gt(String, UInt16) :: Boolean
+38 gt(String NULL, UInt16 NULL) :: Boolean NULL
+39 gt(UInt16, String) :: Boolean
+40 gt(UInt16 NULL, String NULL) :: Boolean NULL
+41 gt(String, UInt32) :: Boolean
+42 gt(String NULL, UInt32 NULL) :: Boolean NULL
+43 gt(UInt32, String) :: Boolean
+44 gt(UInt32 NULL, String NULL) :: Boolean NULL
+45 gt(String, UInt64) :: Boolean
+46 gt(String NULL, UInt64 NULL) :: Boolean NULL
+47 gt(UInt64, String) :: Boolean
+48 gt(UInt64 NULL, String NULL) :: Boolean NULL
+49 gt(String, Int8) :: Boolean
+50 gt(String NULL, Int8 NULL) :: Boolean NULL
+51 gt(Int8, String) :: Boolean
+52 gt(Int8 NULL, String NULL) :: Boolean NULL
+53 gt(String, Int16) :: Boolean
+54 gt(String NULL, Int16 NULL) :: Boolean NULL
+55 gt(Int16, String) :: Boolean
+56 gt(Int16 NULL, String NULL) :: Boolean NULL
+57 gt(String, Int32) :: Boolean
+58 gt(String NULL, Int32 NULL) :: Boolean NULL
+59 gt(Int32, String) :: Boolean
+60 gt(Int32 NULL, String NULL) :: Boolean NULL
+61 gt(String, Int64) :: Boolean
+62 gt(String NULL, Int64 NULL) :: Boolean NULL
+63 gt(Int64, String) :: Boolean
+64 gt(Int64 NULL, String NULL) :: Boolean NULL
+65 gt(String, Float32) :: Boolean
+66 gt(String NULL, Float32 NULL) :: Boolean NULL
+67 gt(Float32, String) :: Boolean
+68 gt(Float32 NULL, String NULL) :: Boolean NULL
+69 gt(String, Float64) :: Boolean
+70 gt(String NULL, Float64 NULL) :: Boolean NULL
+71 gt(Float64, String) :: Boolean
+72 gt(Float64 NULL, String NULL) :: Boolean NULL
+73 gt(Boolean, Boolean) :: Boolean
+74 gt(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 gt(Array(Nothing), Array(Nothing)) :: Boolean
+76 gt(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 gt(Array(T0), Array(T0)) :: Boolean
+78 gt(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 gt FACTORY
+80 gt(Interval, Interval) :: Boolean
+81 gt(Interval NULL, Interval NULL) :: Boolean NULL
 0 gte(Variant, Variant) :: Boolean
 1 gte(Variant NULL, Variant NULL) :: Boolean NULL
 2 gte(String, String) :: Boolean
@@ -2120,76 +2153,78 @@ Functions overloads:
 7 gte(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 gte(TimestampTz, TimestampTz) :: Boolean
 9 gte(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 gte(UInt8, UInt8) :: Boolean
-11 gte(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 gte(Int8, Int8) :: Boolean
-13 gte(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 gte(UInt16, UInt16) :: Boolean
-15 gte(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 gte(Int16, Int16) :: Boolean
-17 gte(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 gte(UInt32, UInt32) :: Boolean
-19 gte(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 gte(Int32, Int32) :: Boolean
-21 gte(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 gte(UInt64, UInt64) :: Boolean
-23 gte(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 gte(Int64, Int64) :: Boolean
-25 gte(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 gte FACTORY
-27 gte(Float32, Float32) :: Boolean
-28 gte(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 gte(Float64, Float64) :: Boolean
-30 gte(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 gte(String, UInt8) :: Boolean
-32 gte(String NULL, UInt8 NULL) :: Boolean NULL
-33 gte(UInt8, String) :: Boolean
-34 gte(UInt8 NULL, String NULL) :: Boolean NULL
-35 gte(String, UInt16) :: Boolean
-36 gte(String NULL, UInt16 NULL) :: Boolean NULL
-37 gte(UInt16, String) :: Boolean
-38 gte(UInt16 NULL, String NULL) :: Boolean NULL
-39 gte(String, UInt32) :: Boolean
-40 gte(String NULL, UInt32 NULL) :: Boolean NULL
-41 gte(UInt32, String) :: Boolean
-42 gte(UInt32 NULL, String NULL) :: Boolean NULL
-43 gte(String, UInt64) :: Boolean
-44 gte(String NULL, UInt64 NULL) :: Boolean NULL
-45 gte(UInt64, String) :: Boolean
-46 gte(UInt64 NULL, String NULL) :: Boolean NULL
-47 gte(String, Int8) :: Boolean
-48 gte(String NULL, Int8 NULL) :: Boolean NULL
-49 gte(Int8, String) :: Boolean
-50 gte(Int8 NULL, String NULL) :: Boolean NULL
-51 gte(String, Int16) :: Boolean
-52 gte(String NULL, Int16 NULL) :: Boolean NULL
-53 gte(Int16, String) :: Boolean
-54 gte(Int16 NULL, String NULL) :: Boolean NULL
-55 gte(String, Int32) :: Boolean
-56 gte(String NULL, Int32 NULL) :: Boolean NULL
-57 gte(Int32, String) :: Boolean
-58 gte(Int32 NULL, String NULL) :: Boolean NULL
-59 gte(String, Int64) :: Boolean
-60 gte(String NULL, Int64 NULL) :: Boolean NULL
-61 gte(Int64, String) :: Boolean
-62 gte(Int64 NULL, String NULL) :: Boolean NULL
-63 gte(String, Float32) :: Boolean
-64 gte(String NULL, Float32 NULL) :: Boolean NULL
-65 gte(Float32, String) :: Boolean
-66 gte(Float32 NULL, String NULL) :: Boolean NULL
-67 gte(String, Float64) :: Boolean
-68 gte(String NULL, Float64 NULL) :: Boolean NULL
-69 gte(Float64, String) :: Boolean
-70 gte(Float64 NULL, String NULL) :: Boolean NULL
-71 gte(Boolean, Boolean) :: Boolean
-72 gte(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 gte(Array(Nothing), Array(Nothing)) :: Boolean
-74 gte(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 gte(Array(T0), Array(T0)) :: Boolean
-76 gte(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 gte FACTORY
-78 gte(Interval, Interval) :: Boolean
-79 gte(Interval NULL, Interval NULL) :: Boolean NULL
+10 gte(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 gte(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 gte(UInt8, UInt8) :: Boolean
+13 gte(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 gte(Int8, Int8) :: Boolean
+15 gte(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 gte(UInt16, UInt16) :: Boolean
+17 gte(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 gte(Int16, Int16) :: Boolean
+19 gte(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 gte(UInt32, UInt32) :: Boolean
+21 gte(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 gte(Int32, Int32) :: Boolean
+23 gte(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 gte(UInt64, UInt64) :: Boolean
+25 gte(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 gte(Int64, Int64) :: Boolean
+27 gte(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 gte FACTORY
+29 gte(Float32, Float32) :: Boolean
+30 gte(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 gte(Float64, Float64) :: Boolean
+32 gte(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 gte(String, UInt8) :: Boolean
+34 gte(String NULL, UInt8 NULL) :: Boolean NULL
+35 gte(UInt8, String) :: Boolean
+36 gte(UInt8 NULL, String NULL) :: Boolean NULL
+37 gte(String, UInt16) :: Boolean
+38 gte(String NULL, UInt16 NULL) :: Boolean NULL
+39 gte(UInt16, String) :: Boolean
+40 gte(UInt16 NULL, String NULL) :: Boolean NULL
+41 gte(String, UInt32) :: Boolean
+42 gte(String NULL, UInt32 NULL) :: Boolean NULL
+43 gte(UInt32, String) :: Boolean
+44 gte(UInt32 NULL, String NULL) :: Boolean NULL
+45 gte(String, UInt64) :: Boolean
+46 gte(String NULL, UInt64 NULL) :: Boolean NULL
+47 gte(UInt64, String) :: Boolean
+48 gte(UInt64 NULL, String NULL) :: Boolean NULL
+49 gte(String, Int8) :: Boolean
+50 gte(String NULL, Int8 NULL) :: Boolean NULL
+51 gte(Int8, String) :: Boolean
+52 gte(Int8 NULL, String NULL) :: Boolean NULL
+53 gte(String, Int16) :: Boolean
+54 gte(String NULL, Int16 NULL) :: Boolean NULL
+55 gte(Int16, String) :: Boolean
+56 gte(Int16 NULL, String NULL) :: Boolean NULL
+57 gte(String, Int32) :: Boolean
+58 gte(String NULL, Int32 NULL) :: Boolean NULL
+59 gte(Int32, String) :: Boolean
+60 gte(Int32 NULL, String NULL) :: Boolean NULL
+61 gte(String, Int64) :: Boolean
+62 gte(String NULL, Int64 NULL) :: Boolean NULL
+63 gte(Int64, String) :: Boolean
+64 gte(Int64 NULL, String NULL) :: Boolean NULL
+65 gte(String, Float32) :: Boolean
+66 gte(String NULL, Float32 NULL) :: Boolean NULL
+67 gte(Float32, String) :: Boolean
+68 gte(Float32 NULL, String NULL) :: Boolean NULL
+69 gte(String, Float64) :: Boolean
+70 gte(String NULL, Float64 NULL) :: Boolean NULL
+71 gte(Float64, String) :: Boolean
+72 gte(Float64 NULL, String NULL) :: Boolean NULL
+73 gte(Boolean, Boolean) :: Boolean
+74 gte(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 gte(Array(Nothing), Array(Nothing)) :: Boolean
+76 gte(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 gte(Array(T0), Array(T0)) :: Boolean
+78 gte(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 gte FACTORY
+80 gte(Interval, Interval) :: Boolean
+81 gte(Interval NULL, Interval NULL) :: Boolean NULL
 0 h3_cell_area_m2(UInt64) :: Float64
 1 h3_cell_area_m2(UInt64 NULL) :: Float64 NULL
 0 h3_cell_area_rads2(UInt64) :: Float64
@@ -2329,6 +2364,7 @@ Functions overloads:
 1 is_timestamp(Variant NULL) :: Boolean NULL
 0 is_timestamp_tz(Variant) :: Boolean
 1 is_timestamp_tz(Variant NULL) :: Boolean NULL
+0 is_topk_count_candidate FACTORY
 0 is_true(Boolean) :: Boolean
 1 is_true(Boolean NULL) :: Boolean
 0 isinf(Float32) :: Boolean
@@ -2525,76 +2561,78 @@ Functions overloads:
 7 lt(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 lt(TimestampTz, TimestampTz) :: Boolean
 9 lt(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 lt(UInt8, UInt8) :: Boolean
-11 lt(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 lt(Int8, Int8) :: Boolean
-13 lt(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 lt(UInt16, UInt16) :: Boolean
-15 lt(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 lt(Int16, Int16) :: Boolean
-17 lt(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 lt(UInt32, UInt32) :: Boolean
-19 lt(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 lt(Int32, Int32) :: Boolean
-21 lt(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 lt(UInt64, UInt64) :: Boolean
-23 lt(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 lt(Int64, Int64) :: Boolean
-25 lt(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 lt FACTORY
-27 lt(Float32, Float32) :: Boolean
-28 lt(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 lt(Float64, Float64) :: Boolean
-30 lt(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 lt(String, UInt8) :: Boolean
-32 lt(String NULL, UInt8 NULL) :: Boolean NULL
-33 lt(UInt8, String) :: Boolean
-34 lt(UInt8 NULL, String NULL) :: Boolean NULL
-35 lt(String, UInt16) :: Boolean
-36 lt(String NULL, UInt16 NULL) :: Boolean NULL
-37 lt(UInt16, String) :: Boolean
-38 lt(UInt16 NULL, String NULL) :: Boolean NULL
-39 lt(String, UInt32) :: Boolean
-40 lt(String NULL, UInt32 NULL) :: Boolean NULL
-41 lt(UInt32, String) :: Boolean
-42 lt(UInt32 NULL, String NULL) :: Boolean NULL
-43 lt(String, UInt64) :: Boolean
-44 lt(String NULL, UInt64 NULL) :: Boolean NULL
-45 lt(UInt64, String) :: Boolean
-46 lt(UInt64 NULL, String NULL) :: Boolean NULL
-47 lt(String, Int8) :: Boolean
-48 lt(String NULL, Int8 NULL) :: Boolean NULL
-49 lt(Int8, String) :: Boolean
-50 lt(Int8 NULL, String NULL) :: Boolean NULL
-51 lt(String, Int16) :: Boolean
-52 lt(String NULL, Int16 NULL) :: Boolean NULL
-53 lt(Int16, String) :: Boolean
-54 lt(Int16 NULL, String NULL) :: Boolean NULL
-55 lt(String, Int32) :: Boolean
-56 lt(String NULL, Int32 NULL) :: Boolean NULL
-57 lt(Int32, String) :: Boolean
-58 lt(Int32 NULL, String NULL) :: Boolean NULL
-59 lt(String, Int64) :: Boolean
-60 lt(String NULL, Int64 NULL) :: Boolean NULL
-61 lt(Int64, String) :: Boolean
-62 lt(Int64 NULL, String NULL) :: Boolean NULL
-63 lt(String, Float32) :: Boolean
-64 lt(String NULL, Float32 NULL) :: Boolean NULL
-65 lt(Float32, String) :: Boolean
-66 lt(Float32 NULL, String NULL) :: Boolean NULL
-67 lt(String, Float64) :: Boolean
-68 lt(String NULL, Float64 NULL) :: Boolean NULL
-69 lt(Float64, String) :: Boolean
-70 lt(Float64 NULL, String NULL) :: Boolean NULL
-71 lt(Boolean, Boolean) :: Boolean
-72 lt(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 lt(Array(Nothing), Array(Nothing)) :: Boolean
-74 lt(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 lt(Array(T0), Array(T0)) :: Boolean
-76 lt(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 lt FACTORY
-78 lt(Interval, Interval) :: Boolean
-79 lt(Interval NULL, Interval NULL) :: Boolean NULL
+10 lt(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 lt(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 lt(UInt8, UInt8) :: Boolean
+13 lt(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 lt(Int8, Int8) :: Boolean
+15 lt(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 lt(UInt16, UInt16) :: Boolean
+17 lt(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 lt(Int16, Int16) :: Boolean
+19 lt(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 lt(UInt32, UInt32) :: Boolean
+21 lt(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 lt(Int32, Int32) :: Boolean
+23 lt(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 lt(UInt64, UInt64) :: Boolean
+25 lt(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 lt(Int64, Int64) :: Boolean
+27 lt(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 lt FACTORY
+29 lt(Float32, Float32) :: Boolean
+30 lt(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 lt(Float64, Float64) :: Boolean
+32 lt(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 lt(String, UInt8) :: Boolean
+34 lt(String NULL, UInt8 NULL) :: Boolean NULL
+35 lt(UInt8, String) :: Boolean
+36 lt(UInt8 NULL, String NULL) :: Boolean NULL
+37 lt(String, UInt16) :: Boolean
+38 lt(String NULL, UInt16 NULL) :: Boolean NULL
+39 lt(UInt16, String) :: Boolean
+40 lt(UInt16 NULL, String NULL) :: Boolean NULL
+41 lt(String, UInt32) :: Boolean
+42 lt(String NULL, UInt32 NULL) :: Boolean NULL
+43 lt(UInt32, String) :: Boolean
+44 lt(UInt32 NULL, String NULL) :: Boolean NULL
+45 lt(String, UInt64) :: Boolean
+46 lt(String NULL, UInt64 NULL) :: Boolean NULL
+47 lt(UInt64, String) :: Boolean
+48 lt(UInt64 NULL, String NULL) :: Boolean NULL
+49 lt(String, Int8) :: Boolean
+50 lt(String NULL, Int8 NULL) :: Boolean NULL
+51 lt(Int8, String) :: Boolean
+52 lt(Int8 NULL, String NULL) :: Boolean NULL
+53 lt(String, Int16) :: Boolean
+54 lt(String NULL, Int16 NULL) :: Boolean NULL
+55 lt(Int16, String) :: Boolean
+56 lt(Int16 NULL, String NULL) :: Boolean NULL
+57 lt(String, Int32) :: Boolean
+58 lt(String NULL, Int32 NULL) :: Boolean NULL
+59 lt(Int32, String) :: Boolean
+60 lt(Int32 NULL, String NULL) :: Boolean NULL
+61 lt(String, Int64) :: Boolean
+62 lt(String NULL, Int64 NULL) :: Boolean NULL
+63 lt(Int64, String) :: Boolean
+64 lt(Int64 NULL, String NULL) :: Boolean NULL
+65 lt(String, Float32) :: Boolean
+66 lt(String NULL, Float32 NULL) :: Boolean NULL
+67 lt(Float32, String) :: Boolean
+68 lt(Float32 NULL, String NULL) :: Boolean NULL
+69 lt(String, Float64) :: Boolean
+70 lt(String NULL, Float64 NULL) :: Boolean NULL
+71 lt(Float64, String) :: Boolean
+72 lt(Float64 NULL, String NULL) :: Boolean NULL
+73 lt(Boolean, Boolean) :: Boolean
+74 lt(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 lt(Array(Nothing), Array(Nothing)) :: Boolean
+76 lt(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 lt(Array(T0), Array(T0)) :: Boolean
+78 lt(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 lt FACTORY
+80 lt(Interval, Interval) :: Boolean
+81 lt(Interval NULL, Interval NULL) :: Boolean NULL
 0 lte(Variant, Variant) :: Boolean
 1 lte(Variant NULL, Variant NULL) :: Boolean NULL
 2 lte(String, String) :: Boolean
@@ -2605,76 +2643,78 @@ Functions overloads:
 7 lte(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 lte(TimestampTz, TimestampTz) :: Boolean
 9 lte(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 lte(UInt8, UInt8) :: Boolean
-11 lte(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 lte(Int8, Int8) :: Boolean
-13 lte(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 lte(UInt16, UInt16) :: Boolean
-15 lte(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 lte(Int16, Int16) :: Boolean
-17 lte(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 lte(UInt32, UInt32) :: Boolean
-19 lte(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 lte(Int32, Int32) :: Boolean
-21 lte(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 lte(UInt64, UInt64) :: Boolean
-23 lte(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 lte(Int64, Int64) :: Boolean
-25 lte(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 lte FACTORY
-27 lte(Float32, Float32) :: Boolean
-28 lte(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 lte(Float64, Float64) :: Boolean
-30 lte(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 lte(String, UInt8) :: Boolean
-32 lte(String NULL, UInt8 NULL) :: Boolean NULL
-33 lte(UInt8, String) :: Boolean
-34 lte(UInt8 NULL, String NULL) :: Boolean NULL
-35 lte(String, UInt16) :: Boolean
-36 lte(String NULL, UInt16 NULL) :: Boolean NULL
-37 lte(UInt16, String) :: Boolean
-38 lte(UInt16 NULL, String NULL) :: Boolean NULL
-39 lte(String, UInt32) :: Boolean
-40 lte(String NULL, UInt32 NULL) :: Boolean NULL
-41 lte(UInt32, String) :: Boolean
-42 lte(UInt32 NULL, String NULL) :: Boolean NULL
-43 lte(String, UInt64) :: Boolean
-44 lte(String NULL, UInt64 NULL) :: Boolean NULL
-45 lte(UInt64, String) :: Boolean
-46 lte(UInt64 NULL, String NULL) :: Boolean NULL
-47 lte(String, Int8) :: Boolean
-48 lte(String NULL, Int8 NULL) :: Boolean NULL
-49 lte(Int8, String) :: Boolean
-50 lte(Int8 NULL, String NULL) :: Boolean NULL
-51 lte(String, Int16) :: Boolean
-52 lte(String NULL, Int16 NULL) :: Boolean NULL
-53 lte(Int16, String) :: Boolean
-54 lte(Int16 NULL, String NULL) :: Boolean NULL
-55 lte(String, Int32) :: Boolean
-56 lte(String NULL, Int32 NULL) :: Boolean NULL
-57 lte(Int32, String) :: Boolean
-58 lte(Int32 NULL, String NULL) :: Boolean NULL
-59 lte(String, Int64) :: Boolean
-60 lte(String NULL, Int64 NULL) :: Boolean NULL
-61 lte(Int64, String) :: Boolean
-62 lte(Int64 NULL, String NULL) :: Boolean NULL
-63 lte(String, Float32) :: Boolean
-64 lte(String NULL, Float32 NULL) :: Boolean NULL
-65 lte(Float32, String) :: Boolean
-66 lte(Float32 NULL, String NULL) :: Boolean NULL
-67 lte(String, Float64) :: Boolean
-68 lte(String NULL, Float64 NULL) :: Boolean NULL
-69 lte(Float64, String) :: Boolean
-70 lte(Float64 NULL, String NULL) :: Boolean NULL
-71 lte(Boolean, Boolean) :: Boolean
-72 lte(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 lte(Array(Nothing), Array(Nothing)) :: Boolean
-74 lte(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 lte(Array(T0), Array(T0)) :: Boolean
-76 lte(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 lte FACTORY
-78 lte(Interval, Interval) :: Boolean
-79 lte(Interval NULL, Interval NULL) :: Boolean NULL
+10 lte(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 lte(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 lte(UInt8, UInt8) :: Boolean
+13 lte(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 lte(Int8, Int8) :: Boolean
+15 lte(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 lte(UInt16, UInt16) :: Boolean
+17 lte(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 lte(Int16, Int16) :: Boolean
+19 lte(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 lte(UInt32, UInt32) :: Boolean
+21 lte(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 lte(Int32, Int32) :: Boolean
+23 lte(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 lte(UInt64, UInt64) :: Boolean
+25 lte(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 lte(Int64, Int64) :: Boolean
+27 lte(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 lte FACTORY
+29 lte(Float32, Float32) :: Boolean
+30 lte(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 lte(Float64, Float64) :: Boolean
+32 lte(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 lte(String, UInt8) :: Boolean
+34 lte(String NULL, UInt8 NULL) :: Boolean NULL
+35 lte(UInt8, String) :: Boolean
+36 lte(UInt8 NULL, String NULL) :: Boolean NULL
+37 lte(String, UInt16) :: Boolean
+38 lte(String NULL, UInt16 NULL) :: Boolean NULL
+39 lte(UInt16, String) :: Boolean
+40 lte(UInt16 NULL, String NULL) :: Boolean NULL
+41 lte(String, UInt32) :: Boolean
+42 lte(String NULL, UInt32 NULL) :: Boolean NULL
+43 lte(UInt32, String) :: Boolean
+44 lte(UInt32 NULL, String NULL) :: Boolean NULL
+45 lte(String, UInt64) :: Boolean
+46 lte(String NULL, UInt64 NULL) :: Boolean NULL
+47 lte(UInt64, String) :: Boolean
+48 lte(UInt64 NULL, String NULL) :: Boolean NULL
+49 lte(String, Int8) :: Boolean
+50 lte(String NULL, Int8 NULL) :: Boolean NULL
+51 lte(Int8, String) :: Boolean
+52 lte(Int8 NULL, String NULL) :: Boolean NULL
+53 lte(String, Int16) :: Boolean
+54 lte(String NULL, Int16 NULL) :: Boolean NULL
+55 lte(Int16, String) :: Boolean
+56 lte(Int16 NULL, String NULL) :: Boolean NULL
+57 lte(String, Int32) :: Boolean
+58 lte(String NULL, Int32 NULL) :: Boolean NULL
+59 lte(Int32, String) :: Boolean
+60 lte(Int32 NULL, String NULL) :: Boolean NULL
+61 lte(String, Int64) :: Boolean
+62 lte(String NULL, Int64 NULL) :: Boolean NULL
+63 lte(Int64, String) :: Boolean
+64 lte(Int64 NULL, String NULL) :: Boolean NULL
+65 lte(String, Float32) :: Boolean
+66 lte(String NULL, Float32 NULL) :: Boolean NULL
+67 lte(Float32, String) :: Boolean
+68 lte(Float32 NULL, String NULL) :: Boolean NULL
+69 lte(String, Float64) :: Boolean
+70 lte(String NULL, Float64 NULL) :: Boolean NULL
+71 lte(Float64, String) :: Boolean
+72 lte(Float64 NULL, String NULL) :: Boolean NULL
+73 lte(Boolean, Boolean) :: Boolean
+74 lte(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 lte(Array(Nothing), Array(Nothing)) :: Boolean
+76 lte(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 lte(Array(T0), Array(T0)) :: Boolean
+78 lte(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 lte FACTORY
+80 lte(Interval, Interval) :: Boolean
+81 lte(Interval NULL, Interval NULL) :: Boolean NULL
 0 ltrim(String) :: String
 1 ltrim(String NULL) :: String NULL
 2 ltrim(String, String) :: String
@@ -2683,6 +2723,10 @@ Functions overloads:
 1 map(Array(Nothing) NULL, Array(Nothing) NULL) :: Map(Nothing) NULL
 2 map(Array(T0), Array(T1)) :: Map(T0, T1)
 3 map(Array(T0) NULL, Array(T1) NULL) :: Map(T0, T1) NULL
+4 map(Array(Nothing), Array(Nothing), Boolean) :: Map(Nothing)
+5 map(Array(Nothing) NULL, Array(Nothing) NULL, Boolean NULL) :: Map(Nothing) NULL
+6 map(Array(T0), Array(T1), Boolean) :: Map(T0, T1)
+7 map(Array(T0) NULL, Array(T1) NULL, Boolean NULL) :: Map(T0, T1) NULL
 0 map_cat(Map(Nothing), Map(Nothing)) :: Map(Nothing)
 1 map_cat(Map(Nothing) NULL, Map(Nothing) NULL) :: Map(Nothing) NULL
 2 map_cat(Map(T0, T1), Map(T0, T1)) :: Map(T0, T1)
@@ -2711,6 +2755,10 @@ Functions overloads:
 1 millennium(Date NULL) :: UInt16 NULL
 2 millennium(Timestamp) :: UInt16
 3 millennium(Timestamp NULL) :: UInt16 NULL
+4 millennium(Timestamp, String) :: UInt16
+5 millennium(Timestamp NULL, String NULL) :: UInt16 NULL
+0 min_scale FACTORY
+1 min_scale(NULL) :: NULL
 0 minus(Variant, Int32) :: Variant
 1 minus(Variant NULL, Int32 NULL) :: Variant NULL
 2 minus(Variant, String) :: Variant
@@ -2947,212 +2995,213 @@ Functions overloads:
 233 minus(Timestamp NULL, Int64 NULL) :: Timestamp NULL
 234 minus(Interval, Interval) :: Interval
 235 minus(Interval NULL, Interval NULL) :: Interval NULL
-236 minus(Date, Interval) :: Date
-237 minus(Date NULL, Interval NULL) :: Date NULL
+236 minus(Date, Interval) :: Timestamp
+237 minus(Date NULL, Interval NULL) :: Timestamp NULL
 238 minus(Timestamp, Interval) :: Timestamp
 239 minus(Timestamp NULL, Interval NULL) :: Timestamp NULL
 240 minus(TimestampTz, Interval) :: TimestampTz
 241 minus(TimestampTz NULL, Interval NULL) :: TimestampTz NULL
-0 modulo(UInt8, UInt8) :: UInt8
-1 modulo(UInt8 NULL, UInt8 NULL) :: UInt8 NULL
-2 modulo(UInt8, UInt16) :: UInt16
-3 modulo(UInt8 NULL, UInt16 NULL) :: UInt16 NULL
-4 modulo(UInt8, UInt32) :: UInt32
-5 modulo(UInt8 NULL, UInt32 NULL) :: UInt32 NULL
-6 modulo(UInt8, UInt64) :: UInt64
-7 modulo(UInt8 NULL, UInt64 NULL) :: UInt64 NULL
-8 modulo(UInt8, Int8) :: UInt8
-9 modulo(UInt8 NULL, Int8 NULL) :: UInt8 NULL
-10 modulo(UInt8, Int16) :: UInt16
-11 modulo(UInt8 NULL, Int16 NULL) :: UInt16 NULL
-12 modulo(UInt8, Int32) :: UInt32
-13 modulo(UInt8 NULL, Int32 NULL) :: UInt32 NULL
-14 modulo(UInt8, Int64) :: UInt64
-15 modulo(UInt8 NULL, Int64 NULL) :: UInt64 NULL
-16 modulo(UInt16, UInt8) :: UInt8
-17 modulo(UInt16 NULL, UInt8 NULL) :: UInt8 NULL
-18 modulo(UInt16, UInt16) :: UInt16
-19 modulo(UInt16 NULL, UInt16 NULL) :: UInt16 NULL
-20 modulo(UInt16, UInt32) :: UInt32
-21 modulo(UInt16 NULL, UInt32 NULL) :: UInt32 NULL
-22 modulo(UInt16, UInt64) :: UInt64
-23 modulo(UInt16 NULL, UInt64 NULL) :: UInt64 NULL
-24 modulo(UInt16, Int8) :: UInt8
-25 modulo(UInt16 NULL, Int8 NULL) :: UInt8 NULL
-26 modulo(UInt16, Int16) :: UInt16
-27 modulo(UInt16 NULL, Int16 NULL) :: UInt16 NULL
-28 modulo(UInt16, Int32) :: UInt32
-29 modulo(UInt16 NULL, Int32 NULL) :: UInt32 NULL
-30 modulo(UInt16, Int64) :: UInt64
-31 modulo(UInt16 NULL, Int64 NULL) :: UInt64 NULL
-32 modulo(UInt32, UInt8) :: UInt8
-33 modulo(UInt32 NULL, UInt8 NULL) :: UInt8 NULL
-34 modulo(UInt32, UInt16) :: UInt16
-35 modulo(UInt32 NULL, UInt16 NULL) :: UInt16 NULL
-36 modulo(UInt32, UInt32) :: UInt32
-37 modulo(UInt32 NULL, UInt32 NULL) :: UInt32 NULL
-38 modulo(UInt32, UInt64) :: UInt64
-39 modulo(UInt32 NULL, UInt64 NULL) :: UInt64 NULL
-40 modulo(UInt32, Int8) :: UInt8
-41 modulo(UInt32 NULL, Int8 NULL) :: UInt8 NULL
-42 modulo(UInt32, Int16) :: UInt16
-43 modulo(UInt32 NULL, Int16 NULL) :: UInt16 NULL
-44 modulo(UInt32, Int32) :: UInt32
-45 modulo(UInt32 NULL, Int32 NULL) :: UInt32 NULL
-46 modulo(UInt32, Int64) :: UInt64
-47 modulo(UInt32 NULL, Int64 NULL) :: UInt64 NULL
-48 modulo(UInt64, UInt8) :: UInt8
-49 modulo(UInt64 NULL, UInt8 NULL) :: UInt8 NULL
-50 modulo(UInt64, UInt16) :: UInt16
-51 modulo(UInt64 NULL, UInt16 NULL) :: UInt16 NULL
-52 modulo(UInt64, UInt32) :: UInt32
-53 modulo(UInt64 NULL, UInt32 NULL) :: UInt32 NULL
-54 modulo(UInt64, UInt64) :: UInt64
-55 modulo(UInt64 NULL, UInt64 NULL) :: UInt64 NULL
-56 modulo(UInt64, Int8) :: UInt8
-57 modulo(UInt64 NULL, Int8 NULL) :: UInt8 NULL
-58 modulo(UInt64, Int16) :: UInt16
-59 modulo(UInt64 NULL, Int16 NULL) :: UInt16 NULL
-60 modulo(UInt64, Int32) :: UInt32
-61 modulo(UInt64 NULL, Int32 NULL) :: UInt32 NULL
-62 modulo(UInt64, Int64) :: UInt64
-63 modulo(UInt64 NULL, Int64 NULL) :: UInt64 NULL
-64 modulo(Int8, UInt8) :: Int16
-65 modulo(Int8 NULL, UInt8 NULL) :: Int16 NULL
-66 modulo(Int8, UInt16) :: Int32
-67 modulo(Int8 NULL, UInt16 NULL) :: Int32 NULL
-68 modulo(Int8, UInt32) :: Int64
-69 modulo(Int8 NULL, UInt32 NULL) :: Int64 NULL
-70 modulo(Int8, UInt64) :: Int64
-71 modulo(Int8 NULL, UInt64 NULL) :: Int64 NULL
-72 modulo(Int8, Int8) :: Int16
-73 modulo(Int8 NULL, Int8 NULL) :: Int16 NULL
-74 modulo(Int8, Int16) :: Int32
-75 modulo(Int8 NULL, Int16 NULL) :: Int32 NULL
-76 modulo(Int8, Int32) :: Int64
-77 modulo(Int8 NULL, Int32 NULL) :: Int64 NULL
-78 modulo(Int8, Int64) :: Int64
-79 modulo(Int8 NULL, Int64 NULL) :: Int64 NULL
-80 modulo(Int16, UInt8) :: Int16
-81 modulo(Int16 NULL, UInt8 NULL) :: Int16 NULL
-82 modulo(Int16, UInt16) :: Int32
-83 modulo(Int16 NULL, UInt16 NULL) :: Int32 NULL
-84 modulo(Int16, UInt32) :: Int64
-85 modulo(Int16 NULL, UInt32 NULL) :: Int64 NULL
-86 modulo(Int16, UInt64) :: Int64
-87 modulo(Int16 NULL, UInt64 NULL) :: Int64 NULL
-88 modulo(Int16, Int8) :: Int16
-89 modulo(Int16 NULL, Int8 NULL) :: Int16 NULL
-90 modulo(Int16, Int16) :: Int32
-91 modulo(Int16 NULL, Int16 NULL) :: Int32 NULL
-92 modulo(Int16, Int32) :: Int64
-93 modulo(Int16 NULL, Int32 NULL) :: Int64 NULL
-94 modulo(Int16, Int64) :: Int64
-95 modulo(Int16 NULL, Int64 NULL) :: Int64 NULL
-96 modulo(Int32, UInt8) :: Int16
-97 modulo(Int32 NULL, UInt8 NULL) :: Int16 NULL
-98 modulo(Int32, UInt16) :: Int32
-99 modulo(Int32 NULL, UInt16 NULL) :: Int32 NULL
-100 modulo(Int32, UInt32) :: Int64
-101 modulo(Int32 NULL, UInt32 NULL) :: Int64 NULL
-102 modulo(Int32, UInt64) :: Int64
-103 modulo(Int32 NULL, UInt64 NULL) :: Int64 NULL
-104 modulo(Int32, Int8) :: Int16
-105 modulo(Int32 NULL, Int8 NULL) :: Int16 NULL
-106 modulo(Int32, Int16) :: Int32
-107 modulo(Int32 NULL, Int16 NULL) :: Int32 NULL
-108 modulo(Int32, Int32) :: Int64
-109 modulo(Int32 NULL, Int32 NULL) :: Int64 NULL
-110 modulo(Int32, Int64) :: Int64
-111 modulo(Int32 NULL, Int64 NULL) :: Int64 NULL
-112 modulo(Int64, UInt8) :: Int16
-113 modulo(Int64 NULL, UInt8 NULL) :: Int16 NULL
-114 modulo(Int64, UInt16) :: Int32
-115 modulo(Int64 NULL, UInt16 NULL) :: Int32 NULL
-116 modulo(Int64, UInt32) :: Int64
-117 modulo(Int64 NULL, UInt32 NULL) :: Int64 NULL
-118 modulo(Int64, UInt64) :: Int64
-119 modulo(Int64 NULL, UInt64 NULL) :: Int64 NULL
-120 modulo(Int64, Int8) :: Int16
-121 modulo(Int64 NULL, Int8 NULL) :: Int16 NULL
-122 modulo(Int64, Int16) :: Int32
-123 modulo(Int64 NULL, Int16 NULL) :: Int32 NULL
-124 modulo(Int64, Int32) :: Int64
-125 modulo(Int64 NULL, Int32 NULL) :: Int64 NULL
-126 modulo(Int64, Int64) :: Int64
-127 modulo(Int64 NULL, Int64 NULL) :: Int64 NULL
-128 modulo(UInt8, Float32) :: Float64
-129 modulo(UInt8 NULL, Float32 NULL) :: Float64 NULL
-130 modulo(UInt8, Float64) :: Float64
-131 modulo(UInt8 NULL, Float64 NULL) :: Float64 NULL
-132 modulo(UInt16, Float32) :: Float64
-133 modulo(UInt16 NULL, Float32 NULL) :: Float64 NULL
-134 modulo(UInt16, Float64) :: Float64
-135 modulo(UInt16 NULL, Float64 NULL) :: Float64 NULL
-136 modulo(UInt32, Float32) :: Float64
-137 modulo(UInt32 NULL, Float32 NULL) :: Float64 NULL
-138 modulo(UInt32, Float64) :: Float64
-139 modulo(UInt32 NULL, Float64 NULL) :: Float64 NULL
-140 modulo(UInt64, Float32) :: Float64
-141 modulo(UInt64 NULL, Float32 NULL) :: Float64 NULL
-142 modulo(UInt64, Float64) :: Float64
-143 modulo(UInt64 NULL, Float64 NULL) :: Float64 NULL
-144 modulo(Int8, Float32) :: Float64
-145 modulo(Int8 NULL, Float32 NULL) :: Float64 NULL
-146 modulo(Int8, Float64) :: Float64
-147 modulo(Int8 NULL, Float64 NULL) :: Float64 NULL
-148 modulo(Int16, Float32) :: Float64
-149 modulo(Int16 NULL, Float32 NULL) :: Float64 NULL
-150 modulo(Int16, Float64) :: Float64
-151 modulo(Int16 NULL, Float64 NULL) :: Float64 NULL
-152 modulo(Int32, Float32) :: Float64
-153 modulo(Int32 NULL, Float32 NULL) :: Float64 NULL
-154 modulo(Int32, Float64) :: Float64
-155 modulo(Int32 NULL, Float64 NULL) :: Float64 NULL
-156 modulo(Int64, Float32) :: Float64
-157 modulo(Int64 NULL, Float32 NULL) :: Float64 NULL
-158 modulo(Int64, Float64) :: Float64
-159 modulo(Int64 NULL, Float64 NULL) :: Float64 NULL
-160 modulo(Float32, UInt8) :: Float64
-161 modulo(Float32 NULL, UInt8 NULL) :: Float64 NULL
-162 modulo(Float32, UInt16) :: Float64
-163 modulo(Float32 NULL, UInt16 NULL) :: Float64 NULL
-164 modulo(Float32, UInt32) :: Float64
-165 modulo(Float32 NULL, UInt32 NULL) :: Float64 NULL
-166 modulo(Float32, UInt64) :: Float64
-167 modulo(Float32 NULL, UInt64 NULL) :: Float64 NULL
-168 modulo(Float32, Int8) :: Float64
-169 modulo(Float32 NULL, Int8 NULL) :: Float64 NULL
-170 modulo(Float32, Int16) :: Float64
-171 modulo(Float32 NULL, Int16 NULL) :: Float64 NULL
-172 modulo(Float32, Int32) :: Float64
-173 modulo(Float32 NULL, Int32 NULL) :: Float64 NULL
-174 modulo(Float32, Int64) :: Float64
-175 modulo(Float32 NULL, Int64 NULL) :: Float64 NULL
-176 modulo(Float64, UInt8) :: Float64
-177 modulo(Float64 NULL, UInt8 NULL) :: Float64 NULL
-178 modulo(Float64, UInt16) :: Float64
-179 modulo(Float64 NULL, UInt16 NULL) :: Float64 NULL
-180 modulo(Float64, UInt32) :: Float64
-181 modulo(Float64 NULL, UInt32 NULL) :: Float64 NULL
-182 modulo(Float64, UInt64) :: Float64
-183 modulo(Float64 NULL, UInt64 NULL) :: Float64 NULL
-184 modulo(Float64, Int8) :: Float64
-185 modulo(Float64 NULL, Int8 NULL) :: Float64 NULL
-186 modulo(Float64, Int16) :: Float64
-187 modulo(Float64 NULL, Int16 NULL) :: Float64 NULL
-188 modulo(Float64, Int32) :: Float64
-189 modulo(Float64 NULL, Int32 NULL) :: Float64 NULL
-190 modulo(Float64, Int64) :: Float64
-191 modulo(Float64 NULL, Int64 NULL) :: Float64 NULL
-192 modulo(Float32, Float32) :: Float64
-193 modulo(Float32 NULL, Float32 NULL) :: Float64 NULL
-194 modulo(Float32, Float64) :: Float64
-195 modulo(Float32 NULL, Float64 NULL) :: Float64 NULL
-196 modulo(Float64, Float32) :: Float64
-197 modulo(Float64 NULL, Float32 NULL) :: Float64 NULL
-198 modulo(Float64, Float64) :: Float64
-199 modulo(Float64 NULL, Float64 NULL) :: Float64 NULL
+0 modulo FACTORY
+1 modulo(UInt8, UInt8) :: UInt8
+2 modulo(UInt8 NULL, UInt8 NULL) :: UInt8 NULL
+3 modulo(UInt8, UInt16) :: UInt16
+4 modulo(UInt8 NULL, UInt16 NULL) :: UInt16 NULL
+5 modulo(UInt8, UInt32) :: UInt32
+6 modulo(UInt8 NULL, UInt32 NULL) :: UInt32 NULL
+7 modulo(UInt8, UInt64) :: UInt64
+8 modulo(UInt8 NULL, UInt64 NULL) :: UInt64 NULL
+9 modulo(UInt8, Int8) :: UInt8
+10 modulo(UInt8 NULL, Int8 NULL) :: UInt8 NULL
+11 modulo(UInt8, Int16) :: UInt16
+12 modulo(UInt8 NULL, Int16 NULL) :: UInt16 NULL
+13 modulo(UInt8, Int32) :: UInt32
+14 modulo(UInt8 NULL, Int32 NULL) :: UInt32 NULL
+15 modulo(UInt8, Int64) :: UInt64
+16 modulo(UInt8 NULL, Int64 NULL) :: UInt64 NULL
+17 modulo(UInt16, UInt8) :: UInt8
+18 modulo(UInt16 NULL, UInt8 NULL) :: UInt8 NULL
+19 modulo(UInt16, UInt16) :: UInt16
+20 modulo(UInt16 NULL, UInt16 NULL) :: UInt16 NULL
+21 modulo(UInt16, UInt32) :: UInt32
+22 modulo(UInt16 NULL, UInt32 NULL) :: UInt32 NULL
+23 modulo(UInt16, UInt64) :: UInt64
+24 modulo(UInt16 NULL, UInt64 NULL) :: UInt64 NULL
+25 modulo(UInt16, Int8) :: UInt8
+26 modulo(UInt16 NULL, Int8 NULL) :: UInt8 NULL
+27 modulo(UInt16, Int16) :: UInt16
+28 modulo(UInt16 NULL, Int16 NULL) :: UInt16 NULL
+29 modulo(UInt16, Int32) :: UInt32
+30 modulo(UInt16 NULL, Int32 NULL) :: UInt32 NULL
+31 modulo(UInt16, Int64) :: UInt64
+32 modulo(UInt16 NULL, Int64 NULL) :: UInt64 NULL
+33 modulo(UInt32, UInt8) :: UInt8
+34 modulo(UInt32 NULL, UInt8 NULL) :: UInt8 NULL
+35 modulo(UInt32, UInt16) :: UInt16
+36 modulo(UInt32 NULL, UInt16 NULL) :: UInt16 NULL
+37 modulo(UInt32, UInt32) :: UInt32
+38 modulo(UInt32 NULL, UInt32 NULL) :: UInt32 NULL
+39 modulo(UInt32, UInt64) :: UInt64
+40 modulo(UInt32 NULL, UInt64 NULL) :: UInt64 NULL
+41 modulo(UInt32, Int8) :: UInt8
+42 modulo(UInt32 NULL, Int8 NULL) :: UInt8 NULL
+43 modulo(UInt32, Int16) :: UInt16
+44 modulo(UInt32 NULL, Int16 NULL) :: UInt16 NULL
+45 modulo(UInt32, Int32) :: UInt32
+46 modulo(UInt32 NULL, Int32 NULL) :: UInt32 NULL
+47 modulo(UInt32, Int64) :: UInt64
+48 modulo(UInt32 NULL, Int64 NULL) :: UInt64 NULL
+49 modulo(UInt64, UInt8) :: UInt8
+50 modulo(UInt64 NULL, UInt8 NULL) :: UInt8 NULL
+51 modulo(UInt64, UInt16) :: UInt16
+52 modulo(UInt64 NULL, UInt16 NULL) :: UInt16 NULL
+53 modulo(UInt64, UInt32) :: UInt32
+54 modulo(UInt64 NULL, UInt32 NULL) :: UInt32 NULL
+55 modulo(UInt64, UInt64) :: UInt64
+56 modulo(UInt64 NULL, UInt64 NULL) :: UInt64 NULL
+57 modulo(UInt64, Int8) :: UInt8
+58 modulo(UInt64 NULL, Int8 NULL) :: UInt8 NULL
+59 modulo(UInt64, Int16) :: UInt16
+60 modulo(UInt64 NULL, Int16 NULL) :: UInt16 NULL
+61 modulo(UInt64, Int32) :: UInt32
+62 modulo(UInt64 NULL, Int32 NULL) :: UInt32 NULL
+63 modulo(UInt64, Int64) :: UInt64
+64 modulo(UInt64 NULL, Int64 NULL) :: UInt64 NULL
+65 modulo(Int8, UInt8) :: Int16
+66 modulo(Int8 NULL, UInt8 NULL) :: Int16 NULL
+67 modulo(Int8, UInt16) :: Int32
+68 modulo(Int8 NULL, UInt16 NULL) :: Int32 NULL
+69 modulo(Int8, UInt32) :: Int64
+70 modulo(Int8 NULL, UInt32 NULL) :: Int64 NULL
+71 modulo(Int8, UInt64) :: Int64
+72 modulo(Int8 NULL, UInt64 NULL) :: Int64 NULL
+73 modulo(Int8, Int8) :: Int16
+74 modulo(Int8 NULL, Int8 NULL) :: Int16 NULL
+75 modulo(Int8, Int16) :: Int32
+76 modulo(Int8 NULL, Int16 NULL) :: Int32 NULL
+77 modulo(Int8, Int32) :: Int64
+78 modulo(Int8 NULL, Int32 NULL) :: Int64 NULL
+79 modulo(Int8, Int64) :: Int64
+80 modulo(Int8 NULL, Int64 NULL) :: Int64 NULL
+81 modulo(Int16, UInt8) :: Int16
+82 modulo(Int16 NULL, UInt8 NULL) :: Int16 NULL
+83 modulo(Int16, UInt16) :: Int32
+84 modulo(Int16 NULL, UInt16 NULL) :: Int32 NULL
+85 modulo(Int16, UInt32) :: Int64
+86 modulo(Int16 NULL, UInt32 NULL) :: Int64 NULL
+87 modulo(Int16, UInt64) :: Int64
+88 modulo(Int16 NULL, UInt64 NULL) :: Int64 NULL
+89 modulo(Int16, Int8) :: Int16
+90 modulo(Int16 NULL, Int8 NULL) :: Int16 NULL
+91 modulo(Int16, Int16) :: Int32
+92 modulo(Int16 NULL, Int16 NULL) :: Int32 NULL
+93 modulo(Int16, Int32) :: Int64
+94 modulo(Int16 NULL, Int32 NULL) :: Int64 NULL
+95 modulo(Int16, Int64) :: Int64
+96 modulo(Int16 NULL, Int64 NULL) :: Int64 NULL
+97 modulo(Int32, UInt8) :: Int16
+98 modulo(Int32 NULL, UInt8 NULL) :: Int16 NULL
+99 modulo(Int32, UInt16) :: Int32
+100 modulo(Int32 NULL, UInt16 NULL) :: Int32 NULL
+101 modulo(Int32, UInt32) :: Int64
+102 modulo(Int32 NULL, UInt32 NULL) :: Int64 NULL
+103 modulo(Int32, UInt64) :: Int64
+104 modulo(Int32 NULL, UInt64 NULL) :: Int64 NULL
+105 modulo(Int32, Int8) :: Int16
+106 modulo(Int32 NULL, Int8 NULL) :: Int16 NULL
+107 modulo(Int32, Int16) :: Int32
+108 modulo(Int32 NULL, Int16 NULL) :: Int32 NULL
+109 modulo(Int32, Int32) :: Int64
+110 modulo(Int32 NULL, Int32 NULL) :: Int64 NULL
+111 modulo(Int32, Int64) :: Int64
+112 modulo(Int32 NULL, Int64 NULL) :: Int64 NULL
+113 modulo(Int64, UInt8) :: Int16
+114 modulo(Int64 NULL, UInt8 NULL) :: Int16 NULL
+115 modulo(Int64, UInt16) :: Int32
+116 modulo(Int64 NULL, UInt16 NULL) :: Int32 NULL
+117 modulo(Int64, UInt32) :: Int64
+118 modulo(Int64 NULL, UInt32 NULL) :: Int64 NULL
+119 modulo(Int64, UInt64) :: Int64
+120 modulo(Int64 NULL, UInt64 NULL) :: Int64 NULL
+121 modulo(Int64, Int8) :: Int16
+122 modulo(Int64 NULL, Int8 NULL) :: Int16 NULL
+123 modulo(Int64, Int16) :: Int32
+124 modulo(Int64 NULL, Int16 NULL) :: Int32 NULL
+125 modulo(Int64, Int32) :: Int64
+126 modulo(Int64 NULL, Int32 NULL) :: Int64 NULL
+127 modulo(Int64, Int64) :: Int64
+128 modulo(Int64 NULL, Int64 NULL) :: Int64 NULL
+129 modulo(UInt8, Float32) :: Float64
+130 modulo(UInt8 NULL, Float32 NULL) :: Float64 NULL
+131 modulo(UInt8, Float64) :: Float64
+132 modulo(UInt8 NULL, Float64 NULL) :: Float64 NULL
+133 modulo(UInt16, Float32) :: Float64
+134 modulo(UInt16 NULL, Float32 NULL) :: Float64 NULL
+135 modulo(UInt16, Float64) :: Float64
+136 modulo(UInt16 NULL, Float64 NULL) :: Float64 NULL
+137 modulo(UInt32, Float32) :: Float64
+138 modulo(UInt32 NULL, Float32 NULL) :: Float64 NULL
+139 modulo(UInt32, Float64) :: Float64
+140 modulo(UInt32 NULL, Float64 NULL) :: Float64 NULL
+141 modulo(UInt64, Float32) :: Float64
+142 modulo(UInt64 NULL, Float32 NULL) :: Float64 NULL
+143 modulo(UInt64, Float64) :: Float64
+144 modulo(UInt64 NULL, Float64 NULL) :: Float64 NULL
+145 modulo(Int8, Float32) :: Float64
+146 modulo(Int8 NULL, Float32 NULL) :: Float64 NULL
+147 modulo(Int8, Float64) :: Float64
+148 modulo(Int8 NULL, Float64 NULL) :: Float64 NULL
+149 modulo(Int16, Float32) :: Float64
+150 modulo(Int16 NULL, Float32 NULL) :: Float64 NULL
+151 modulo(Int16, Float64) :: Float64
+152 modulo(Int16 NULL, Float64 NULL) :: Float64 NULL
+153 modulo(Int32, Float32) :: Float64
+154 modulo(Int32 NULL, Float32 NULL) :: Float64 NULL
+155 modulo(Int32, Float64) :: Float64
+156 modulo(Int32 NULL, Float64 NULL) :: Float64 NULL
+157 modulo(Int64, Float32) :: Float64
+158 modulo(Int64 NULL, Float32 NULL) :: Float64 NULL
+159 modulo(Int64, Float64) :: Float64
+160 modulo(Int64 NULL, Float64 NULL) :: Float64 NULL
+161 modulo(Float32, UInt8) :: Float64
+162 modulo(Float32 NULL, UInt8 NULL) :: Float64 NULL
+163 modulo(Float32, UInt16) :: Float64
+164 modulo(Float32 NULL, UInt16 NULL) :: Float64 NULL
+165 modulo(Float32, UInt32) :: Float64
+166 modulo(Float32 NULL, UInt32 NULL) :: Float64 NULL
+167 modulo(Float32, UInt64) :: Float64
+168 modulo(Float32 NULL, UInt64 NULL) :: Float64 NULL
+169 modulo(Float32, Int8) :: Float64
+170 modulo(Float32 NULL, Int8 NULL) :: Float64 NULL
+171 modulo(Float32, Int16) :: Float64
+172 modulo(Float32 NULL, Int16 NULL) :: Float64 NULL
+173 modulo(Float32, Int32) :: Float64
+174 modulo(Float32 NULL, Int32 NULL) :: Float64 NULL
+175 modulo(Float32, Int64) :: Float64
+176 modulo(Float32 NULL, Int64 NULL) :: Float64 NULL
+177 modulo(Float64, UInt8) :: Float64
+178 modulo(Float64 NULL, UInt8 NULL) :: Float64 NULL
+179 modulo(Float64, UInt16) :: Float64
+180 modulo(Float64 NULL, UInt16 NULL) :: Float64 NULL
+181 modulo(Float64, UInt32) :: Float64
+182 modulo(Float64 NULL, UInt32 NULL) :: Float64 NULL
+183 modulo(Float64, UInt64) :: Float64
+184 modulo(Float64 NULL, UInt64 NULL) :: Float64 NULL
+185 modulo(Float64, Int8) :: Float64
+186 modulo(Float64 NULL, Int8 NULL) :: Float64 NULL
+187 modulo(Float64, Int16) :: Float64
+188 modulo(Float64 NULL, Int16 NULL) :: Float64 NULL
+189 modulo(Float64, Int32) :: Float64
+190 modulo(Float64 NULL, Int32 NULL) :: Float64 NULL
+191 modulo(Float64, Int64) :: Float64
+192 modulo(Float64 NULL, Int64 NULL) :: Float64 NULL
+193 modulo(Float32, Float32) :: Float64
+194 modulo(Float32 NULL, Float32 NULL) :: Float64 NULL
+195 modulo(Float32, Float64) :: Float64
+196 modulo(Float32 NULL, Float64 NULL) :: Float64 NULL
+197 modulo(Float64, Float32) :: Float64
+198 modulo(Float64 NULL, Float32 NULL) :: Float64 NULL
+199 modulo(Float64, Float64) :: Float64
+200 modulo(Float64 NULL, Float64 NULL) :: Float64 NULL
 0 months_between(Date, Date) :: Float64
 1 months_between(Date NULL, Date NULL) :: Float64 NULL
 2 months_between(Timestamp, Timestamp) :: Float64
@@ -3362,6 +3411,7 @@ Functions overloads:
 202 multiply(Int64 NULL, Interval NULL) :: Interval NULL
 203 multiply(Interval, Int64) :: Interval
 204 multiply(Interval NULL, Int64 NULL) :: Interval NULL
+0 nested_to_variant FACTORY
 0 not(Boolean) :: Boolean
 1 not(Boolean NULL) :: Boolean NULL
 0 noteq(Variant, Variant) :: Boolean
@@ -3374,78 +3424,80 @@ Functions overloads:
 7 noteq(Timestamp NULL, Timestamp NULL) :: Boolean NULL
 8 noteq(TimestampTz, TimestampTz) :: Boolean
 9 noteq(TimestampTz NULL, TimestampTz NULL) :: Boolean NULL
-10 noteq(UInt8, UInt8) :: Boolean
-11 noteq(UInt8 NULL, UInt8 NULL) :: Boolean NULL
-12 noteq(Int8, Int8) :: Boolean
-13 noteq(Int8 NULL, Int8 NULL) :: Boolean NULL
-14 noteq(UInt16, UInt16) :: Boolean
-15 noteq(UInt16 NULL, UInt16 NULL) :: Boolean NULL
-16 noteq(Int16, Int16) :: Boolean
-17 noteq(Int16 NULL, Int16 NULL) :: Boolean NULL
-18 noteq(UInt32, UInt32) :: Boolean
-19 noteq(UInt32 NULL, UInt32 NULL) :: Boolean NULL
-20 noteq(Int32, Int32) :: Boolean
-21 noteq(Int32 NULL, Int32 NULL) :: Boolean NULL
-22 noteq(UInt64, UInt64) :: Boolean
-23 noteq(UInt64 NULL, UInt64 NULL) :: Boolean NULL
-24 noteq(Int64, Int64) :: Boolean
-25 noteq(Int64 NULL, Int64 NULL) :: Boolean NULL
-26 noteq FACTORY
-27 noteq(Float32, Float32) :: Boolean
-28 noteq(Float32 NULL, Float32 NULL) :: Boolean NULL
-29 noteq(Float64, Float64) :: Boolean
-30 noteq(Float64 NULL, Float64 NULL) :: Boolean NULL
-31 noteq(String, UInt8) :: Boolean
-32 noteq(String NULL, UInt8 NULL) :: Boolean NULL
-33 noteq(UInt8, String) :: Boolean
-34 noteq(UInt8 NULL, String NULL) :: Boolean NULL
-35 noteq(String, UInt16) :: Boolean
-36 noteq(String NULL, UInt16 NULL) :: Boolean NULL
-37 noteq(UInt16, String) :: Boolean
-38 noteq(UInt16 NULL, String NULL) :: Boolean NULL
-39 noteq(String, UInt32) :: Boolean
-40 noteq(String NULL, UInt32 NULL) :: Boolean NULL
-41 noteq(UInt32, String) :: Boolean
-42 noteq(UInt32 NULL, String NULL) :: Boolean NULL
-43 noteq(String, UInt64) :: Boolean
-44 noteq(String NULL, UInt64 NULL) :: Boolean NULL
-45 noteq(UInt64, String) :: Boolean
-46 noteq(UInt64 NULL, String NULL) :: Boolean NULL
-47 noteq(String, Int8) :: Boolean
-48 noteq(String NULL, Int8 NULL) :: Boolean NULL
-49 noteq(Int8, String) :: Boolean
-50 noteq(Int8 NULL, String NULL) :: Boolean NULL
-51 noteq(String, Int16) :: Boolean
-52 noteq(String NULL, Int16 NULL) :: Boolean NULL
-53 noteq(Int16, String) :: Boolean
-54 noteq(Int16 NULL, String NULL) :: Boolean NULL
-55 noteq(String, Int32) :: Boolean
-56 noteq(String NULL, Int32 NULL) :: Boolean NULL
-57 noteq(Int32, String) :: Boolean
-58 noteq(Int32 NULL, String NULL) :: Boolean NULL
-59 noteq(String, Int64) :: Boolean
-60 noteq(String NULL, Int64 NULL) :: Boolean NULL
-61 noteq(Int64, String) :: Boolean
-62 noteq(Int64 NULL, String NULL) :: Boolean NULL
-63 noteq(String, Float32) :: Boolean
-64 noteq(String NULL, Float32 NULL) :: Boolean NULL
-65 noteq(Float32, String) :: Boolean
-66 noteq(Float32 NULL, String NULL) :: Boolean NULL
-67 noteq(String, Float64) :: Boolean
-68 noteq(String NULL, Float64 NULL) :: Boolean NULL
-69 noteq(Float64, String) :: Boolean
-70 noteq(Float64 NULL, String NULL) :: Boolean NULL
-71 noteq(Boolean, Boolean) :: Boolean
-72 noteq(Boolean NULL, Boolean NULL) :: Boolean NULL
-73 noteq(Array(Nothing), Array(Nothing)) :: Boolean
-74 noteq(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
-75 noteq(Array(T0), Array(T0)) :: Boolean
-76 noteq(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
-77 noteq FACTORY
-78 noteq(Interval, Interval) :: Boolean
-79 noteq(Interval NULL, Interval NULL) :: Boolean NULL
-80 noteq(Bitmap, Bitmap) :: Boolean
-81 noteq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
+10 noteq(Timestamp_Ntz, Timestamp_Ntz) :: Boolean
+11 noteq(Timestamp_Ntz NULL, Timestamp_Ntz NULL) :: Boolean NULL
+12 noteq(UInt8, UInt8) :: Boolean
+13 noteq(UInt8 NULL, UInt8 NULL) :: Boolean NULL
+14 noteq(Int8, Int8) :: Boolean
+15 noteq(Int8 NULL, Int8 NULL) :: Boolean NULL
+16 noteq(UInt16, UInt16) :: Boolean
+17 noteq(UInt16 NULL, UInt16 NULL) :: Boolean NULL
+18 noteq(Int16, Int16) :: Boolean
+19 noteq(Int16 NULL, Int16 NULL) :: Boolean NULL
+20 noteq(UInt32, UInt32) :: Boolean
+21 noteq(UInt32 NULL, UInt32 NULL) :: Boolean NULL
+22 noteq(Int32, Int32) :: Boolean
+23 noteq(Int32 NULL, Int32 NULL) :: Boolean NULL
+24 noteq(UInt64, UInt64) :: Boolean
+25 noteq(UInt64 NULL, UInt64 NULL) :: Boolean NULL
+26 noteq(Int64, Int64) :: Boolean
+27 noteq(Int64 NULL, Int64 NULL) :: Boolean NULL
+28 noteq FACTORY
+29 noteq(Float32, Float32) :: Boolean
+30 noteq(Float32 NULL, Float32 NULL) :: Boolean NULL
+31 noteq(Float64, Float64) :: Boolean
+32 noteq(Float64 NULL, Float64 NULL) :: Boolean NULL
+33 noteq(String, UInt8) :: Boolean
+34 noteq(String NULL, UInt8 NULL) :: Boolean NULL
+35 noteq(UInt8, String) :: Boolean
+36 noteq(UInt8 NULL, String NULL) :: Boolean NULL
+37 noteq(String, UInt16) :: Boolean
+38 noteq(String NULL, UInt16 NULL) :: Boolean NULL
+39 noteq(UInt16, String) :: Boolean
+40 noteq(UInt16 NULL, String NULL) :: Boolean NULL
+41 noteq(String, UInt32) :: Boolean
+42 noteq(String NULL, UInt32 NULL) :: Boolean NULL
+43 noteq(UInt32, String) :: Boolean
+44 noteq(UInt32 NULL, String NULL) :: Boolean NULL
+45 noteq(String, UInt64) :: Boolean
+46 noteq(String NULL, UInt64 NULL) :: Boolean NULL
+47 noteq(UInt64, String) :: Boolean
+48 noteq(UInt64 NULL, String NULL) :: Boolean NULL
+49 noteq(String, Int8) :: Boolean
+50 noteq(String NULL, Int8 NULL) :: Boolean NULL
+51 noteq(Int8, String) :: Boolean
+52 noteq(Int8 NULL, String NULL) :: Boolean NULL
+53 noteq(String, Int16) :: Boolean
+54 noteq(String NULL, Int16 NULL) :: Boolean NULL
+55 noteq(Int16, String) :: Boolean
+56 noteq(Int16 NULL, String NULL) :: Boolean NULL
+57 noteq(String, Int32) :: Boolean
+58 noteq(String NULL, Int32 NULL) :: Boolean NULL
+59 noteq(Int32, String) :: Boolean
+60 noteq(Int32 NULL, String NULL) :: Boolean NULL
+61 noteq(String, Int64) :: Boolean
+62 noteq(String NULL, Int64 NULL) :: Boolean NULL
+63 noteq(Int64, String) :: Boolean
+64 noteq(Int64 NULL, String NULL) :: Boolean NULL
+65 noteq(String, Float32) :: Boolean
+66 noteq(String NULL, Float32 NULL) :: Boolean NULL
+67 noteq(Float32, String) :: Boolean
+68 noteq(Float32 NULL, String NULL) :: Boolean NULL
+69 noteq(String, Float64) :: Boolean
+70 noteq(String NULL, Float64 NULL) :: Boolean NULL
+71 noteq(Float64, String) :: Boolean
+72 noteq(Float64 NULL, String NULL) :: Boolean NULL
+73 noteq(Boolean, Boolean) :: Boolean
+74 noteq(Boolean NULL, Boolean NULL) :: Boolean NULL
+75 noteq(Array(Nothing), Array(Nothing)) :: Boolean
+76 noteq(Array(Nothing) NULL, Array(Nothing) NULL) :: Boolean NULL
+77 noteq(Array(T0), Array(T0)) :: Boolean
+78 noteq(Array(T0) NULL, Array(T0) NULL) :: Boolean NULL
+79 noteq FACTORY
+80 noteq(Interval, Interval) :: Boolean
+81 noteq(Interval NULL, Interval NULL) :: Boolean NULL
+82 noteq(Bitmap, Bitmap) :: Boolean
+83 noteq(Bitmap NULL, Bitmap NULL) :: Boolean NULL
 0 now() :: Timestamp
 0 object_construct FACTORY
 0 object_construct_keep_null FACTORY
@@ -3466,6 +3518,8 @@ Functions overloads:
 1 parse_json(Variant NULL) :: Variant NULL
 2 parse_json(String) :: Variant
 3 parse_json(String NULL) :: Variant NULL
+4 parse_json(String, String) :: Variant
+5 parse_json(String NULL, String NULL) :: Variant NULL
 0 pi() :: Float64
 0 plus FACTORY
 1 plus(UInt8, UInt8) :: UInt16
@@ -3674,10 +3728,10 @@ Functions overloads:
 204 plus(Timestamp NULL, Int64 NULL) :: Timestamp NULL
 205 plus(Interval, Interval) :: Interval
 206 plus(Interval NULL, Interval NULL) :: Interval NULL
-207 plus(Date, Interval) :: Date
-208 plus(Date NULL, Interval NULL) :: Date NULL
-209 plus(Interval, Date) :: Date
-210 plus(Interval NULL, Date NULL) :: Date NULL
+207 plus(Date, Interval) :: Timestamp
+208 plus(Date NULL, Interval NULL) :: Timestamp NULL
+209 plus(Interval, Date) :: Timestamp
+210 plus(Interval NULL, Date NULL) :: Timestamp NULL
 211 plus(Timestamp, Interval) :: Timestamp
 212 plus(Timestamp NULL, Interval NULL) :: Timestamp NULL
 213 plus(TimestampTz, Interval) :: TimestampTz
@@ -3832,7 +3886,6 @@ Functions overloads:
 32 siphash64(Float64 NULL) :: UInt64 NULL
 33 siphash64(T0) :: UInt64
 34 siphash64(T0 NULL) :: UInt64 NULL
-0 sleep(Float64) :: UInt8
 0 slice(Variant, Int64) :: Variant
 1 slice(Variant NULL, Int64 NULL) :: Variant NULL
 2 slice(Variant, Int64, Int64) :: Variant
@@ -4108,6 +4161,8 @@ Functions overloads:
 3 time_slice(Timestamp NULL, UInt64 NULL, String NULL, String NULL) :: Timestamp NULL
 0 time_slot(Timestamp) :: Timestamp
 1 time_slot(Timestamp NULL) :: Timestamp NULL
+2 time_slot(Timestamp, String) :: Timestamp
+3 time_slot(Timestamp NULL, String NULL) :: Timestamp NULL
 0 timestamp_diff(Timestamp, Timestamp) :: Interval
 1 timestamp_diff(Timestamp NULL, Timestamp NULL) :: Interval NULL
 0 timestamp_from_parts FACTORY
@@ -4168,20 +4223,28 @@ Functions overloads:
 9 to_date(TimestampTz NULL) :: Date NULL
 10 to_date(Int64) :: Date
 11 to_date(Int64 NULL) :: Date NULL
+12 to_date(Timestamp, String) :: Date
+13 to_date(Timestamp NULL, String NULL) :: Date NULL
 0 to_day_of_month(Date) :: UInt8
 1 to_day_of_month(Date NULL) :: UInt8 NULL
 2 to_day_of_month(Timestamp) :: UInt8
 3 to_day_of_month(Timestamp NULL) :: UInt8 NULL
-4 to_day_of_month(Interval) :: Int64
-5 to_day_of_month(Interval NULL) :: Int64 NULL
+4 to_day_of_month(Timestamp, String) :: UInt8
+5 to_day_of_month(Timestamp NULL, String NULL) :: UInt8 NULL
+6 to_day_of_month(Interval) :: Int64
+7 to_day_of_month(Interval NULL) :: Int64 NULL
 0 to_day_of_week(Date) :: UInt8
 1 to_day_of_week(Date NULL) :: UInt8 NULL
 2 to_day_of_week(Timestamp) :: UInt8
 3 to_day_of_week(Timestamp NULL) :: UInt8 NULL
+4 to_day_of_week(Timestamp, String) :: UInt8
+5 to_day_of_week(Timestamp NULL, String NULL) :: UInt8 NULL
 0 to_day_of_year(Date) :: UInt16
 1 to_day_of_year(Date NULL) :: UInt16 NULL
 2 to_day_of_year(Timestamp) :: UInt16
 3 to_day_of_year(Timestamp NULL) :: UInt16 NULL
+4 to_day_of_year(Timestamp, String) :: UInt16
+5 to_day_of_year(Timestamp NULL, String NULL) :: UInt16 NULL
 0 to_days(Int64) :: Interval
 1 to_days(Int64 NULL) :: Interval NULL
 0 to_decades(Int64) :: Interval
@@ -4266,8 +4329,10 @@ Functions overloads:
 5 to_hex(Binary NULL) :: String NULL
 0 to_hour(Timestamp) :: UInt8
 1 to_hour(Timestamp NULL) :: UInt8 NULL
-2 to_hour(Interval) :: Int64
-3 to_hour(Interval NULL) :: Int64 NULL
+2 to_hour(Timestamp, String) :: UInt8
+3 to_hour(Timestamp NULL, String NULL) :: UInt8 NULL
+4 to_hour(Interval) :: Int64
+5 to_hour(Interval NULL) :: Int64 NULL
 0 to_hours(Int64) :: Interval
 1 to_hours(Int64 NULL) :: Interval NULL
 0 to_int16(Variant) :: Int16 NULL
@@ -4386,24 +4451,36 @@ Functions overloads:
 1 to_iso_year(Date NULL) :: UInt16 NULL
 2 to_iso_year(Timestamp) :: UInt16
 3 to_iso_year(Timestamp NULL) :: UInt16 NULL
+4 to_iso_year(Timestamp, String) :: UInt16
+5 to_iso_year(Timestamp NULL, String NULL) :: UInt16 NULL
+0 to_json(Variant) :: String
+1 to_json(Variant NULL) :: String NULL
 0 to_jsonb_binary(Variant) :: Binary
 1 to_jsonb_binary(Variant NULL) :: Binary NULL
 0 to_last_of_month(Date) :: Date
 1 to_last_of_month(Date NULL) :: Date NULL
 2 to_last_of_month(Timestamp) :: Date
 3 to_last_of_month(Timestamp NULL) :: Date NULL
+4 to_last_of_month(Timestamp, String) :: Date
+5 to_last_of_month(Timestamp NULL, String NULL) :: Date NULL
 0 to_last_of_quarter(Date) :: Date
 1 to_last_of_quarter(Date NULL) :: Date NULL
 2 to_last_of_quarter(Timestamp) :: Date
 3 to_last_of_quarter(Timestamp NULL) :: Date NULL
+4 to_last_of_quarter(Timestamp, String) :: Date
+5 to_last_of_quarter(Timestamp NULL, String NULL) :: Date NULL
 0 to_last_of_week(Date) :: Date
 1 to_last_of_week(Date NULL) :: Date NULL
 2 to_last_of_week(Timestamp) :: Date
 3 to_last_of_week(Timestamp NULL) :: Date NULL
+4 to_last_of_week(Timestamp, String) :: Date
+5 to_last_of_week(Timestamp NULL, String NULL) :: Date NULL
 0 to_last_of_year(Date) :: Date
 1 to_last_of_year(Date NULL) :: Date NULL
 2 to_last_of_year(Timestamp) :: Date
 3 to_last_of_year(Timestamp NULL) :: Date NULL
+4 to_last_of_year(Timestamp, String) :: Date
+5 to_last_of_year(Timestamp NULL, String NULL) :: Date NULL
 0 to_microsecond(Interval) :: Int64
 1 to_microsecond(Interval NULL) :: Int64 NULL
 0 to_microseconds(Int64) :: Interval
@@ -4414,116 +4491,176 @@ Functions overloads:
 1 to_milliseconds(Int64 NULL) :: Interval NULL
 0 to_minute(Timestamp) :: UInt8
 1 to_minute(Timestamp NULL) :: UInt8 NULL
-2 to_minute(Interval) :: Int64
-3 to_minute(Interval NULL) :: Int64 NULL
+2 to_minute(Timestamp, String) :: UInt8
+3 to_minute(Timestamp NULL, String NULL) :: UInt8 NULL
+4 to_minute(Interval) :: Int64
+5 to_minute(Interval NULL) :: Int64 NULL
 0 to_minutes(Int64) :: Interval
 1 to_minutes(Int64 NULL) :: Interval NULL
 0 to_monday(Date) :: Date
 1 to_monday(Date NULL) :: Date NULL
 2 to_monday(Timestamp) :: Date
 3 to_monday(Timestamp NULL) :: Date NULL
+4 to_monday(Timestamp, String) :: Date
+5 to_monday(Timestamp NULL, String NULL) :: Date NULL
 0 to_month(Date) :: UInt8
 1 to_month(Date NULL) :: UInt8 NULL
 2 to_month(Timestamp) :: UInt8
 3 to_month(Timestamp NULL) :: UInt8 NULL
-4 to_month(Interval) :: Int64
-5 to_month(Interval NULL) :: Int64 NULL
+4 to_month(Timestamp, String) :: UInt8
+5 to_month(Timestamp NULL, String NULL) :: UInt8 NULL
+6 to_month(Interval) :: Int64
+7 to_month(Interval NULL) :: Int64 NULL
 0 to_months(Int64) :: Interval
 1 to_months(Int64 NULL) :: Interval NULL
 0 to_next_friday(Date) :: Date
 1 to_next_friday(Date NULL) :: Date NULL
 2 to_next_friday(Timestamp) :: Date
 3 to_next_friday(Timestamp NULL) :: Date NULL
+4 to_next_friday(Timestamp, String) :: Date
+5 to_next_friday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_monday(Date) :: Date
 1 to_next_monday(Date NULL) :: Date NULL
 2 to_next_monday(Timestamp) :: Date
 3 to_next_monday(Timestamp NULL) :: Date NULL
+4 to_next_monday(Timestamp, String) :: Date
+5 to_next_monday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_saturday(Date) :: Date
 1 to_next_saturday(Date NULL) :: Date NULL
 2 to_next_saturday(Timestamp) :: Date
 3 to_next_saturday(Timestamp NULL) :: Date NULL
+4 to_next_saturday(Timestamp, String) :: Date
+5 to_next_saturday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_sunday(Date) :: Date
 1 to_next_sunday(Date NULL) :: Date NULL
 2 to_next_sunday(Timestamp) :: Date
 3 to_next_sunday(Timestamp NULL) :: Date NULL
+4 to_next_sunday(Timestamp, String) :: Date
+5 to_next_sunday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_thursday(Date) :: Date
 1 to_next_thursday(Date NULL) :: Date NULL
 2 to_next_thursday(Timestamp) :: Date
 3 to_next_thursday(Timestamp NULL) :: Date NULL
+4 to_next_thursday(Timestamp, String) :: Date
+5 to_next_thursday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_tuesday(Date) :: Date
 1 to_next_tuesday(Date NULL) :: Date NULL
 2 to_next_tuesday(Timestamp) :: Date
 3 to_next_tuesday(Timestamp NULL) :: Date NULL
+4 to_next_tuesday(Timestamp, String) :: Date
+5 to_next_tuesday(Timestamp NULL, String NULL) :: Date NULL
 0 to_next_wednesday(Date) :: Date
 1 to_next_wednesday(Date NULL) :: Date NULL
 2 to_next_wednesday(Timestamp) :: Date
 3 to_next_wednesday(Timestamp NULL) :: Date NULL
+4 to_next_wednesday(Timestamp, String) :: Date
+5 to_next_wednesday(Timestamp NULL, String NULL) :: Date NULL
 0 to_nullable(NULL) :: NULL
 1 to_nullable(T0 NULL) :: T0 NULL
 0 to_previous_friday(Date) :: Date
 1 to_previous_friday(Date NULL) :: Date NULL
 2 to_previous_friday(Timestamp) :: Date
 3 to_previous_friday(Timestamp NULL) :: Date NULL
+4 to_previous_friday(Timestamp, String) :: Date
+5 to_previous_friday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_monday(Date) :: Date
 1 to_previous_monday(Date NULL) :: Date NULL
 2 to_previous_monday(Timestamp) :: Date
 3 to_previous_monday(Timestamp NULL) :: Date NULL
+4 to_previous_monday(Timestamp, String) :: Date
+5 to_previous_monday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_saturday(Date) :: Date
 1 to_previous_saturday(Date NULL) :: Date NULL
 2 to_previous_saturday(Timestamp) :: Date
 3 to_previous_saturday(Timestamp NULL) :: Date NULL
+4 to_previous_saturday(Timestamp, String) :: Date
+5 to_previous_saturday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_sunday(Date) :: Date
 1 to_previous_sunday(Date NULL) :: Date NULL
 2 to_previous_sunday(Timestamp) :: Date
 3 to_previous_sunday(Timestamp NULL) :: Date NULL
+4 to_previous_sunday(Timestamp, String) :: Date
+5 to_previous_sunday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_thursday(Date) :: Date
 1 to_previous_thursday(Date NULL) :: Date NULL
 2 to_previous_thursday(Timestamp) :: Date
 3 to_previous_thursday(Timestamp NULL) :: Date NULL
+4 to_previous_thursday(Timestamp, String) :: Date
+5 to_previous_thursday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_tuesday(Date) :: Date
 1 to_previous_tuesday(Date NULL) :: Date NULL
 2 to_previous_tuesday(Timestamp) :: Date
 3 to_previous_tuesday(Timestamp NULL) :: Date NULL
+4 to_previous_tuesday(Timestamp, String) :: Date
+5 to_previous_tuesday(Timestamp NULL, String NULL) :: Date NULL
 0 to_previous_wednesday(Date) :: Date
 1 to_previous_wednesday(Date NULL) :: Date NULL
 2 to_previous_wednesday(Timestamp) :: Date
 3 to_previous_wednesday(Timestamp NULL) :: Date NULL
+4 to_previous_wednesday(Timestamp, String) :: Date
+5 to_previous_wednesday(Timestamp NULL, String NULL) :: Date NULL
 0 to_quarter(Date) :: UInt8
 1 to_quarter(Date NULL) :: UInt8 NULL
 2 to_quarter(Timestamp) :: UInt8
 3 to_quarter(Timestamp NULL) :: UInt8 NULL
+4 to_quarter(Timestamp, String) :: UInt8
+5 to_quarter(Timestamp NULL, String NULL) :: UInt8 NULL
+0 to_quarters(Int64) :: Interval
+1 to_quarters(Int64 NULL) :: Interval NULL
 0 to_second(Timestamp) :: UInt8
 1 to_second(Timestamp NULL) :: UInt8 NULL
-2 to_second(Interval) :: Float64
-3 to_second(Interval NULL) :: Float64 NULL
+2 to_second(Timestamp, String) :: UInt8
+3 to_second(Timestamp NULL, String NULL) :: UInt8 NULL
+4 to_second(Interval) :: Float64
+5 to_second(Interval NULL) :: Float64 NULL
 0 to_seconds(Int64) :: Interval
 1 to_seconds(Int64 NULL) :: Interval NULL
 0 to_start_of_day(Timestamp) :: Timestamp
 1 to_start_of_day(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_day(Timestamp, String) :: Timestamp
+3 to_start_of_day(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_fifteen_minutes(Timestamp) :: Timestamp
 1 to_start_of_fifteen_minutes(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_fifteen_minutes(Timestamp, String) :: Timestamp
+3 to_start_of_fifteen_minutes(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_five_minutes(Timestamp) :: Timestamp
 1 to_start_of_five_minutes(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_five_minutes(Timestamp, String) :: Timestamp
+3 to_start_of_five_minutes(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_hour(Timestamp) :: Timestamp
 1 to_start_of_hour(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_hour(Timestamp, String) :: Timestamp
+3 to_start_of_hour(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_iso_year(Date) :: Date
 1 to_start_of_iso_year(Date NULL) :: Date NULL
 2 to_start_of_iso_year(Timestamp) :: Date
 3 to_start_of_iso_year(Timestamp NULL) :: Date NULL
+4 to_start_of_iso_year(Timestamp, String) :: Date
+5 to_start_of_iso_year(Timestamp NULL, String NULL) :: Date NULL
 0 to_start_of_minute(Timestamp) :: Timestamp
 1 to_start_of_minute(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_minute(Timestamp, String) :: Timestamp
+3 to_start_of_minute(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_month(Date) :: Date
 1 to_start_of_month(Date NULL) :: Date NULL
 2 to_start_of_month(Timestamp) :: Date
 3 to_start_of_month(Timestamp NULL) :: Date NULL
+4 to_start_of_month(Timestamp, String) :: Date
+5 to_start_of_month(Timestamp NULL, String NULL) :: Date NULL
 0 to_start_of_quarter(Date) :: Date
 1 to_start_of_quarter(Date NULL) :: Date NULL
 2 to_start_of_quarter(Timestamp) :: Date
 3 to_start_of_quarter(Timestamp NULL) :: Date NULL
+4 to_start_of_quarter(Timestamp, String) :: Date
+5 to_start_of_quarter(Timestamp NULL, String NULL) :: Date NULL
 0 to_start_of_second(Timestamp) :: Timestamp
 1 to_start_of_second(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_second(Timestamp, String) :: Timestamp
+3 to_start_of_second(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_ten_minutes(Timestamp) :: Timestamp
 1 to_start_of_ten_minutes(Timestamp NULL) :: Timestamp NULL
+2 to_start_of_ten_minutes(Timestamp, String) :: Timestamp
+3 to_start_of_ten_minutes(Timestamp NULL, String NULL) :: Timestamp NULL
 0 to_start_of_week(Date) :: Date
 1 to_start_of_week(Date NULL) :: Date NULL
 2 to_start_of_week(Timestamp) :: Date
@@ -4536,6 +4673,8 @@ Functions overloads:
 1 to_start_of_year(Date NULL) :: Date NULL
 2 to_start_of_year(Timestamp) :: Date
 3 to_start_of_year(Timestamp NULL) :: Date NULL
+4 to_start_of_year(Timestamp, String) :: Date
+5 to_start_of_year(Timestamp NULL, String NULL) :: Date NULL
 0 to_string(Variant) :: String NULL
 1 to_string(Variant NULL) :: String NULL
 2 to_string(UInt8) :: String
@@ -4561,30 +4700,34 @@ Functions overloads:
 22 to_string(Float64 NULL) :: String NULL
 23 to_string(Boolean) :: String
 24 to_string(Boolean NULL) :: String NULL
-25 to_string(Timestamp, String) :: String NULL
-26 to_string(Timestamp NULL, String NULL) :: String NULL
-27 to_string(Date) :: String
-28 to_string(Date NULL) :: String NULL
-29 to_string(Timestamp) :: String
-30 to_string(Timestamp NULL) :: String NULL
-31 to_string(TimestampTz) :: String
-32 to_string(TimestampTz NULL) :: String NULL
-33 to_string(Binary) :: String
-34 to_string(Binary NULL) :: String NULL
-35 to_string(Int64, String) :: String
-36 to_string(Int64 NULL, String NULL) :: String NULL
-37 to_string(Float32, String) :: String
-38 to_string(Float32 NULL, String NULL) :: String NULL
-39 to_string(Float64, String) :: String
-40 to_string(Float64 NULL, String NULL) :: String NULL
-41 to_string(Bitmap) :: String
-42 to_string(Bitmap NULL) :: String NULL
-43 to_string(Geometry) :: String
-44 to_string(Geometry NULL) :: String NULL
-45 to_string(Geography) :: String
-46 to_string(Geography NULL) :: String NULL
-47 to_string(Interval) :: String
-48 to_string(Interval NULL) :: String NULL
+25 to_string(Timestamp_Ntz) :: String
+26 to_string(Timestamp_Ntz NULL) :: String NULL
+27 to_string(Timestamp, String) :: String NULL
+28 to_string(Timestamp NULL, String NULL) :: String NULL
+29 to_string(Date) :: String
+30 to_string(Date NULL) :: String NULL
+31 to_string(Timestamp) :: String
+32 to_string(Timestamp NULL) :: String NULL
+33 to_string(TimestampTz) :: String
+34 to_string(TimestampTz NULL) :: String NULL
+35 to_string(Binary) :: String
+36 to_string(Binary NULL) :: String NULL
+37 to_string(Binary, String) :: String
+38 to_string(Binary NULL, String NULL) :: String NULL
+39 to_string(Int64, String) :: String
+40 to_string(Int64 NULL, String NULL) :: String NULL
+41 to_string(Float32, String) :: String
+42 to_string(Float32 NULL, String NULL) :: String NULL
+43 to_string(Float64, String) :: String
+44 to_string(Float64 NULL, String NULL) :: String NULL
+45 to_string(Bitmap) :: String
+46 to_string(Bitmap NULL) :: String NULL
+47 to_string(Geometry) :: String
+48 to_string(Geometry NULL) :: String NULL
+49 to_string(Geography) :: String
+50 to_string(Geography NULL) :: String NULL
+51 to_string(Interval) :: String
+52 to_string(Interval NULL) :: String NULL
 0 to_timestamp(Variant) :: Timestamp NULL
 1 to_timestamp(Variant NULL) :: Timestamp NULL
 2 to_timestamp(String) :: Timestamp
@@ -4599,6 +4742,8 @@ Functions overloads:
 11 to_timestamp(Int64 NULL, UInt64 NULL) :: Timestamp NULL
 12 to_timestamp(TimestampTz) :: Timestamp
 13 to_timestamp(TimestampTz NULL) :: Timestamp NULL
+0 to_timestamp_ntz(String) :: Timestamp_Ntz
+1 to_timestamp_ntz(String NULL) :: Timestamp_Ntz NULL
 0 to_timestamp_tz(Variant) :: TimestampTz NULL
 1 to_timestamp_tz(Variant NULL) :: TimestampTz NULL
 2 to_timestamp_tz(String) :: TimestampTz
@@ -4719,28 +4864,40 @@ Functions overloads:
 1 to_week_of_year(Date NULL) :: UInt32 NULL
 2 to_week_of_year(Timestamp) :: UInt32
 3 to_week_of_year(Timestamp NULL) :: UInt32 NULL
+4 to_week_of_year(Timestamp, String) :: UInt32
+5 to_week_of_year(Timestamp NULL, String NULL) :: UInt32 NULL
 0 to_weeks(Int64) :: Interval
 1 to_weeks(Int64 NULL) :: Interval NULL
 0 to_year(Date) :: UInt16
 1 to_year(Date NULL) :: UInt16 NULL
 2 to_year(Timestamp) :: UInt16
 3 to_year(Timestamp NULL) :: UInt16 NULL
-4 to_year(Interval) :: Int64
-5 to_year(Interval NULL) :: Int64 NULL
+4 to_year(Timestamp, String) :: UInt16
+5 to_year(Timestamp NULL, String NULL) :: UInt16 NULL
+6 to_year(Interval) :: Int64
+7 to_year(Interval NULL) :: Int64 NULL
 0 to_years(Int64) :: Interval
 1 to_years(Int64 NULL) :: Interval NULL
 0 to_yyyymm(Date) :: UInt32
 1 to_yyyymm(Date NULL) :: UInt32 NULL
 2 to_yyyymm(Timestamp) :: UInt32
 3 to_yyyymm(Timestamp NULL) :: UInt32 NULL
+4 to_yyyymm(Timestamp, String) :: UInt32
+5 to_yyyymm(Timestamp NULL, String NULL) :: UInt32 NULL
 0 to_yyyymmdd(Date) :: UInt32
 1 to_yyyymmdd(Date NULL) :: UInt32 NULL
 2 to_yyyymmdd(Timestamp) :: UInt32
 3 to_yyyymmdd(Timestamp NULL) :: UInt32 NULL
+4 to_yyyymmdd(Timestamp, String) :: UInt32
+5 to_yyyymmdd(Timestamp NULL, String NULL) :: UInt32 NULL
 0 to_yyyymmddhh(Timestamp) :: UInt64
 1 to_yyyymmddhh(Timestamp NULL) :: UInt64 NULL
+2 to_yyyymmddhh(Timestamp, String) :: UInt64
+3 to_yyyymmddhh(Timestamp NULL, String NULL) :: UInt64 NULL
 0 to_yyyymmddhhmmss(Timestamp) :: UInt64
 1 to_yyyymmddhhmmss(Timestamp NULL) :: UInt64 NULL
+2 to_yyyymmddhhmmss(Timestamp, String) :: UInt64
+3 to_yyyymmddhhmmss(Timestamp NULL, String NULL) :: UInt64 NULL
 0 today() :: Date
 0 tomorrow() :: Date
 0 translate(String, String, String) :: String
@@ -4796,6 +4953,10 @@ Functions overloads:
 38 truncate(Float64 NULL) :: Float64 NULL
 39 truncate(Float64, Int64) :: Float64
 40 truncate(Float64 NULL, Int64 NULL) :: Float64 NULL
+0 try_convert_from(Binary, String) :: String NULL
+1 try_convert_from(Binary NULL, String NULL) :: String NULL
+0 try_convert_to(String, String) :: Binary NULL
+1 try_convert_to(String NULL, String NULL) :: Binary NULL
 0 try_from_base64(String) :: Binary NULL
 1 try_from_base64(String NULL) :: Binary NULL
 0 try_from_hex(String) :: Binary NULL
@@ -4804,12 +4965,15 @@ Functions overloads:
 1 try_inet_aton(String NULL) :: UInt32 NULL
 0 try_inet_ntoa(Int64) :: String NULL
 1 try_inet_ntoa(Int64 NULL) :: String NULL
+0 try_nested_to_variant FACTORY
 0 try_object_construct FACTORY
 0 try_object_construct_keep_null FACTORY
 0 try_parse_json(Variant) :: Variant NULL
 1 try_parse_json(Variant NULL) :: Variant NULL
 2 try_parse_json(String) :: Variant NULL
 3 try_parse_json(String NULL) :: Variant NULL
+4 try_parse_json(String, String) :: Variant NULL
+5 try_parse_json(String NULL, String NULL) :: Variant NULL
 0 try_to_binary(Variant) :: Binary NULL
 1 try_to_binary(Variant NULL) :: Binary NULL
 2 try_to_binary(Bitmap) :: Binary NULL
@@ -5066,12 +5230,16 @@ Functions overloads:
 21 try_to_string(Float64 NULL) :: String NULL
 22 try_to_string(Boolean) :: String NULL
 23 try_to_string(Boolean NULL) :: String NULL
-24 try_to_string(Date) :: String NULL
-25 try_to_string(Date NULL) :: String NULL
-26 try_to_string(Timestamp) :: String NULL
-27 try_to_string(Timestamp NULL) :: String NULL
-28 try_to_string(Binary) :: String NULL
-29 try_to_string(Binary NULL) :: String NULL
+24 try_to_string(Timestamp_Ntz) :: String NULL
+25 try_to_string(Timestamp_Ntz NULL) :: String NULL
+26 try_to_string(Date) :: String NULL
+27 try_to_string(Date NULL) :: String NULL
+28 try_to_string(Timestamp) :: String NULL
+29 try_to_string(Timestamp NULL) :: String NULL
+30 try_to_string(Binary) :: String NULL
+31 try_to_string(Binary NULL) :: String NULL
+32 try_to_string(Binary, String) :: String NULL
+33 try_to_string(Binary NULL, String NULL) :: String NULL
 0 try_to_timestamp(Variant) :: Timestamp NULL
 1 try_to_timestamp(Variant NULL) :: Timestamp NULL
 2 try_to_timestamp(String) :: Timestamp NULL
@@ -5084,6 +5252,8 @@ Functions overloads:
 9 try_to_timestamp(Int64 NULL) :: Timestamp NULL
 10 try_to_timestamp(Int64, UInt64) :: Timestamp
 11 try_to_timestamp(Int64 NULL, UInt64 NULL) :: Timestamp NULL
+0 try_to_timestamp_ntz(String) :: Timestamp_Ntz NULL
+1 try_to_timestamp_ntz(String NULL) :: Timestamp_Ntz NULL
 0 try_to_timestamp_tz(Variant) :: TimestampTz NULL
 1 try_to_timestamp_tz(Variant NULL) :: TimestampTz NULL
 2 try_to_timestamp_tz(String) :: TimestampTz NULL
@@ -5281,4 +5451,6 @@ Functions overloads:
 1 yearweek(Date NULL) :: UInt32 NULL
 2 yearweek(Timestamp) :: UInt32
 3 yearweek(Timestamp NULL) :: UInt32 NULL
+4 yearweek(Timestamp, String) :: UInt32
+5 yearweek(Timestamp NULL, String NULL) :: UInt32 NULL
 0 yesterday() :: Date

@@ -85,7 +85,7 @@ impl HashJoinProbeState {
             row_index += 1;
         }
         let boolean_column = Column::Boolean(boolean_bit_map.into());
-        let marker_column = NullableColumn::new_column(boolean_column, validity.into());
+        let marker_column = boolean_column.wrap_nullable(Some(validity.into()));
         Ok(DataBlock::new_from_columns(vec![marker_column]))
     }
 
@@ -156,7 +156,7 @@ impl HashJoinState {
             for entry in cols.iter() {
                 match entry.to_column() {
                     Column::Nullable(c) => {
-                        let bitmap = &c.validity;
+                        let bitmap = c.validity();
                         if bitmap.null_count() == 0 {
                             valids = Some(Bitmap::new_constant(true, num_rows));
                             break;
@@ -189,14 +189,17 @@ pub fn wrap_true_validity(
     num_rows: usize,
     true_validity: &Bitmap,
 ) -> BlockEntry {
-    let col = entry.to_column();
-    if col.is_null() || col.is_nullable() {
-        entry.clone()
-    } else {
-        let mut validity = true_validity.clone();
-        validity.slice(0, num_rows);
-        NullableColumn::new_column(col, validity).into()
+    if entry.data_type().is_nullable_or_null() {
+        return entry.clone();
     }
+    if let BlockEntry::Const(scalar, data_type, _) = entry
+        && true_validity.null_count() == 0
+    {
+        return BlockEntry::new_const_column(data_type.wrap_nullable(), scalar.clone(), num_rows);
+    }
+    let mut validity = true_validity.clone();
+    validity.slice(0, num_rows);
+    entry.to_column().wrap_nullable(Some(validity)).into()
 }
 
 pub fn wrap_nullable_block(input: &DataBlock) -> DataBlock {

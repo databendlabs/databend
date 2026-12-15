@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Condvar;
@@ -35,7 +34,6 @@ impl WorkerCondvar {
 }
 
 pub struct WorkersCondvar {
-    waiting_async_task: AtomicUsize,
     workers_condvar: Vec<WorkerCondvar>,
 }
 
@@ -47,22 +45,7 @@ impl WorkersCondvar {
             workers_condvar.push(WorkerCondvar::create());
         }
 
-        Arc::new(WorkersCondvar {
-            workers_condvar,
-            waiting_async_task: AtomicUsize::new(0),
-        })
-    }
-
-    pub fn has_waiting_async_task(&self) -> bool {
-        self.waiting_async_task.load(Ordering::Acquire) != 0
-    }
-
-    pub fn inc_active_async_worker(&self) {
-        self.waiting_async_task.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn dec_active_async_worker(&self) {
-        self.waiting_async_task.fetch_sub(1, Ordering::Release);
+        Arc::new(WorkersCondvar { workers_condvar })
     }
 
     pub fn wakeup(&self, worker_id: usize) {

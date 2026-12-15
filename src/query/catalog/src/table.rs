@@ -50,6 +50,7 @@ use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
 use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
 
+use crate::cache_policy::CachePolicy;
 use crate::plan::DataSourceInfo;
 use crate::plan::DataSourcePlan;
 use crate::plan::PartStatistics;
@@ -108,6 +109,15 @@ pub trait Table: Sync + Send {
     fn as_any(&self) -> &dyn Any;
 
     fn get_table_info(&self) -> &TableInfo;
+
+    /// Returns the source table whose data columns a stream exposes.
+    ///
+    /// Lineage intentionally passes through a stream to its source table.
+    /// Views are lineage boundaries and must not use this relation-level hook;
+    /// their output columns are annotated separately by the planner.
+    fn stream_source_table_info(&self) -> Option<&TableInfo> {
+        None
+    }
 
     fn get_data_source_info(&self) -> DataSourceInfo {
         DataSourceInfo::TableSource(self.get_table_info().clone())
@@ -233,9 +243,9 @@ pub trait Table: Sync + Send {
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        put_cache: bool,
+        cache_policy: CachePolicy,
     ) -> Result<()> {
-        let (_, _, _, _) = (ctx, plan, pipeline, put_cache);
+        let (_, _, _, _) = (ctx, plan, pipeline, cache_policy);
 
         Err(ErrorCode::Unimplemented(format!(
             "The 'read_data' operation is not implemented for the table '{}'. Table engine type: '{}'.",
@@ -280,7 +290,6 @@ pub trait Table: Sync + Send {
         update_stream_meta: Vec<UpdateStreamMetaReq>,
         overwrite: bool,
         prev_snapshot_id: Option<SnapshotId>,
-        _deduplicated_label: Option<String>,
         _table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         let (_, _, _, _, _, _) = (
@@ -299,19 +308,6 @@ pub trait Table: Sync + Send {
     async fn truncate(&self, ctx: Arc<dyn TableContext>, pipeline: &mut Pipeline) -> Result<()> {
         let (_, _) = (ctx, pipeline);
         Ok(())
-    }
-
-    #[async_backtrace::framed]
-    async fn purge(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        instant: Option<NavigationPoint>,
-        num_snapshot_limit: Option<usize>,
-        dry_run: bool,
-    ) -> Result<Option<Vec<String>>> {
-        let (_, _, _, _) = (ctx, instant, num_snapshot_limit, dry_run);
-
-        Ok(None)
     }
 
     async fn table_statistics(
@@ -437,12 +433,21 @@ pub trait Table: Sync + Send {
         false
     }
 
+    fn plan_can_be_cached(&self) -> bool {
+        true
+    }
+
     fn broadcast_truncate_to_warehouse(&self) -> bool {
         false
     }
 
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// Whether physical maintenance is forbidden (for example, on shared or attached data).
+    fn is_read_only_for_maintenance(&self) -> bool {
+        self.is_read_only()
     }
 
     fn is_temp(&self) -> bool {
@@ -453,15 +458,16 @@ pub trait Table: Sync + Send {
         self.engine() == "STREAM"
     }
 
+    /// Whether this table instance represents a CHANGE_TRACKING data source.
+    fn has_changes_source(&self) -> bool {
+        false
+    }
+
     fn use_own_sample_block(&self) -> bool {
         false
     }
 
-    async fn remove_aggregating_index_files(
-        &self,
-        _ctx: Arc<dyn TableContext>,
-        _index_id: u64,
-    ) -> Result<u64> {
+    async fn remove_aggregating_index_files(&self, _ctx: Arc<dyn TableContext>) -> Result<u64> {
         Ok(0)
     }
 
@@ -519,6 +525,15 @@ pub trait TableExt: Table {
                 "Modification not permitted: Table {} is READ ONLY, preventing any changes or updates.",
                 self.get_table_info().desc,
             )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Owned derived tables allow physical maintenance while rejecting user DML.
+    fn check_mutable_for_maintenance(&self) -> Result<()> {
+        if self.is_read_only_for_maintenance() {
+            self.check_mutable()
         } else {
             Ok(())
         }
@@ -591,6 +606,13 @@ pub trait ColumnStatisticsProvider: Send {
 
     fn average_size(&self, _column_id: ColumnId) -> Option<u64>;
 
+    /// Returns the exact sum of the non-NULL values of a top-level integer or
+    /// Decimal column over all the rows of the table, typed as `sum` returns it
+    /// without the Nullable wrapper, if known.
+    fn column_sum(&self, _column_id: ColumnId) -> Option<Scalar> {
+        None
+    }
+
     // return histogram if any
     fn histogram(&self, _column_id: ColumnId) -> Option<Histogram> {
         None
@@ -604,6 +626,15 @@ pub trait ColumnStatisticsProvider: Send {
     // return count-min sketch frequency stats if any
     fn count_min_sketch(&self, _column_id: ColumnId) -> Option<ColumnCountMinSketch> {
         None
+    }
+
+    /// Returns top-N frequency stats and the number of rows they summarize,
+    /// even when they were collected from an older snapshot of the table.
+    ///
+    /// The stats may not describe the current rows, so they are only a hint
+    /// for heuristics, never a bound for correctness.
+    fn approx_top_n(&self, column_id: ColumnId) -> Option<(ColumnTopN, u64)> {
+        self.top_n(column_id).zip(self.stats_num_rows())
     }
 }
 
@@ -632,7 +663,7 @@ pub struct NavigationDescriptor {
     pub point: NavigationPoint,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ParquetTableColumnStatisticsProvider {
     column_stats: HashMap<ColumnId, Option<BasicColumnStatistics>>,
     num_rows: u64,
@@ -666,7 +697,7 @@ impl ColumnStatisticsProvider for ParquetTableColumnStatisticsProvider {
     fn average_size(&self, column_id: ColumnId) -> Option<u64> {
         self.column_stats.get(&column_id).and_then(|v| {
             v.as_ref()
-                .and_then(|s| s.in_memory_size.checked_div(self.num_rows))
+                .and_then(|s| s.in_memory_size().checked_div(self.num_rows))
         })
     }
 }
@@ -706,6 +737,9 @@ impl CompactionLimits {
 #[derive(Debug)]
 pub struct Bound {
     pub value: Scalar,
+    /// `value` is not known to be the exact extreme of the column: a string
+    /// bound may have been truncated, and a null bound of a column that has
+    /// values is an unknown bound.
     pub may_be_truncated: bool,
 }
 

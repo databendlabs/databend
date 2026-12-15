@@ -24,6 +24,8 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::EvalScalar;
 use crate::plans::Filter;
+use crate::plans::FunctionCall;
+use crate::plans::LambdaFunc;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
@@ -59,8 +61,8 @@ impl RulePushDownFilterEvalScalar {
         struct PredicateVisitor<'a> {
             items: &'a [ScalarItem],
         }
-        impl<'a> VisitorMut<'a> for PredicateVisitor<'a> {
-            fn visit(&mut self, expr: &'a mut ScalarExpr) -> Result<()> {
+        impl VisitorMut<'_> for PredicateVisitor<'_> {
+            fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
                 if let ScalarExpr::BoundColumnRef(column) = expr {
                     for item in self.items {
                         if item.index == column.column.index {
@@ -72,12 +74,26 @@ impl RulePushDownFilterEvalScalar {
                 };
                 walk_expr_mut(self, expr)
             }
+
+            fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+                for argument in &mut function.arguments {
+                    self.visit(argument)?;
+                }
+                function.refresh_return_type()
+            }
+
+            fn visit_lambda_function(&mut self, lambda: &mut LambdaFunc) -> Result<()> {
+                for argument in &mut lambda.args {
+                    self.visit(argument)?;
+                }
+                lambda.refresh_return_type()
+            }
         }
 
         let mut visitor = PredicateVisitor { items };
         let mut predicate = predicate.clone();
         visitor.visit(&mut predicate)?;
-        Ok(predicate.clone())
+        Ok(predicate)
     }
 }
 
@@ -89,6 +105,9 @@ impl Rule for RulePushDownFilterEvalScalar {
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let filter: Filter = s_expr.plan().clone().try_into()?;
         let eval_scalar: EvalScalar = s_expr.child(0)?.plan().clone().try_into()?;
+        if eval_scalar.depends_on_other_rows() {
+            return Ok(());
+        }
         let scalar_rel_expr = RelExpr::with_s_expr(s_expr);
         let eval_scalar_prop = scalar_rel_expr.derive_relational_prop_child(0)?;
 

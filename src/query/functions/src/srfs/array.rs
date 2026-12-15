@@ -26,7 +26,6 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::nullable::NullableColumn;
 
 use crate::srfs::variant::unnest_variant_array;
 
@@ -41,10 +40,10 @@ pub fn register(registry: &mut FunctionRegistry) {
             [
                 ty @ (DataType::Null
                 | DataType::EmptyArray
-                | DataType::Nullable(box DataType::Null)
-                | DataType::Nullable(box DataType::EmptyArray)
-                | DataType::Nullable(box DataType::Array(_))
-                | DataType::Nullable(box DataType::Variant)
+                | DataType::Nullable(deref!(DataType::Null))
+                | DataType::Nullable(deref!(DataType::EmptyArray))
+                | DataType::Nullable(deref!(DataType::Array(_)))
+                | DataType::Nullable(deref!(DataType::Variant))
                 | DataType::Array(_)
                 | DataType::Variant),
             ] => Some(build_unnest(ty, Box::new(|ty| ty))),
@@ -67,8 +66,8 @@ fn build_unnest(
     match arg_type {
         DataType::Null
         | DataType::EmptyArray
-        | DataType::Nullable(box DataType::Null)
-        | DataType::Nullable(box DataType::EmptyArray) => Arc::new(Function {
+        | DataType::Nullable(deref!(DataType::Null))
+        | DataType::Nullable(deref!(DataType::EmptyArray)) => Arc::new(Function {
             signature: FunctionSignature {
                 name: "unnest".to_string(),
                 args_type: vec![wrap_type(arg_type.clone())],
@@ -84,7 +83,7 @@ fn build_unnest(
             ty,
             Box::new(move |ty| wrap_type(DataType::Array(Box::new(ty)))),
         ),
-        DataType::Nullable(box DataType::Array(ty)) => build_unnest(
+        DataType::Nullable(deref!(DataType::Array(ty))) => build_unnest(
             ty,
             Box::new(move |ty| {
                 wrap_type(DataType::Nullable(Box::new(DataType::Array(Box::new(ty)))))
@@ -102,17 +101,21 @@ fn build_unnest(
             },
             eval: FunctionEval::SRF {
                 eval: Box::new(|args, ctx, max_nums_per_row| {
-                    let arg = args[0].clone().to_owned();
+                    let arg = args[0].clone();
                     (0..ctx.num_rows)
                         .map(|row| {
                             fn unnest_column(col: Column) -> Column {
                                 match col {
                                     Column::Array(col) => unnest_column(col.underlying_column()),
                                     // Assuming that the invalid array has zero elements in the underlying column.
-                                    Column::Nullable(box NullableColumn {
-                                        column: Column::Array(col),
-                                        ..
-                                    }) => unnest_column(col.underlying_column()),
+                                    Column::Nullable(nullable)
+                                        if matches!(nullable.column(), Column::Array(_)) =>
+                                    {
+                                        let Column::Array(col) = nullable.destructure().0 else {
+                                            unreachable!()
+                                        };
+                                        unnest_column(col.underlying_column())
+                                    }
                                     _ => col,
                                 }
                             }

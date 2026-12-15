@@ -24,7 +24,6 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::CoreExpr;
 use super::CoreExprArena;
-use super::CoreExprArgs;
 use super::CoreExprId;
 use super::TypeChecker;
 use crate::binder::ExprContext;
@@ -72,15 +71,9 @@ impl<'a> CoreExprArena<'a> {
 impl<'a, A> TypeChecker<'a, A>
 where A: super::TypeCheckAdapter
 {
-    pub(super) fn resolve_set_returning_function(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        span: Span,
-        func_name: &str,
-        args: &CoreExprArgs,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
+    pub(super) fn check_set_returning_function(&self, span: Span) -> Result<()> {
         match self.bind_context.expr_context {
-            ExprContext::InSetReturningFunction => {
+            ExprContext::InSetReturningFunction { .. } => {
                 return Err(ErrorCode::SemanticError(
                     "set-returning functions cannot be nested".to_string(),
                 )
@@ -114,36 +107,34 @@ where A: super::TypeCheckAdapter
             .set_span(span));
         }
 
-        let original_context = self
-            .bind_context
-            .replace_expr_context(ExprContext::InSetReturningFunction);
-        let arguments_result = self.resolve_expr_args(arena, args);
-        self.bind_context.expr_context = original_context;
-        let (arguments, _) = arguments_result?;
+        Ok(())
+    }
 
-        let srf_scalar = ScalarExpr::FunctionCall(FunctionCall {
-            span,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments,
-        });
-        let srf_expr = srf_scalar.as_expr()?;
-        let srf_tuple_types = srf_expr.data_type().as_tuple().ok_or_else(|| {
+    pub(super) fn resolve_set_returning_function(
+        &self,
+        span: Span,
+        func_name: &str,
+        arguments: Vec<ScalarExpr>,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let srf_call = FunctionCall::new(span, func_name, vec![], arguments)?;
+        let srf_return_type = (*srf_call.return_type).clone();
+        let srf_tuple_types = srf_return_type.as_tuple().ok_or_else(|| {
             ErrorCode::Internal(format!(
                 "The return type of srf should be tuple, but got {}",
-                srf_expr.data_type()
+                srf_return_type
             ))
         })?;
+        let srf_scalar = ScalarExpr::FunctionCall(srf_call);
 
         let (return_scalar, return_type) = if srf_tuple_types.len() > 1 {
-            (srf_scalar, srf_expr.data_type().clone())
+            (srf_scalar, srf_return_type)
         } else {
-            let child_scalar = ScalarExpr::FunctionCall(FunctionCall {
+            let child_scalar = ScalarExpr::FunctionCall(FunctionCall::new(
                 span,
-                func_name: "get".to_string(),
-                params: vec![Scalar::Number(NumberScalar::Int64(1))],
-                arguments: vec![srf_scalar],
-            });
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(1))],
+                vec![srf_scalar],
+            )?);
             (child_scalar, srf_tuple_types[0].clone())
         };
 

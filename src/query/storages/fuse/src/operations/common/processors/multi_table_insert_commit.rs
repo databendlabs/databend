@@ -27,6 +27,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableLvtCheck;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
@@ -34,6 +35,7 @@ use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_meta_app::schema::UpdateTempTableReq;
 use databend_common_pipeline::sinks::AsyncSink;
 use databend_meta_client::types::MatchSeq;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
@@ -61,7 +63,6 @@ pub struct CommitMultiTableInsert {
     ctx: Arc<dyn TableContext>,
     overwrite: bool,
     update_stream_meta: Vec<UpdateStreamMetaReq>,
-    deduplicated_label: Option<String>,
     catalog: Arc<dyn Catalog>,
     table_meta_timestampss: HashMap<u64, TableMetaTimestamps>,
 }
@@ -72,7 +73,6 @@ impl CommitMultiTableInsert {
         ctx: Arc<dyn TableContext>,
         overwrite: bool,
         update_stream_meta: Vec<UpdateStreamMetaReq>,
-        deduplicated_label: Option<String>,
         catalog: Arc<dyn Catalog>,
         table_meta_timestampss: HashMap<u64, TableMetaTimestamps>,
     ) -> Self {
@@ -83,7 +83,6 @@ impl CommitMultiTableInsert {
             ctx,
             overwrite,
             update_stream_meta,
-            deduplicated_label,
             catalog,
             table_meta_timestampss,
         }
@@ -98,20 +97,23 @@ impl AsyncSink for CommitMultiTableInsert {
 
     #[async_backtrace::framed]
     async fn on_finish(&mut self) -> Result<()> {
+        let tenant = self.ctx.get_tenant();
         let mut update_table_metas = Vec::with_capacity(self.commit_metas.len());
         let mut update_temp_tables = Vec::with_capacity(self.commit_metas.len());
         let mut snapshot_generators = HashMap::with_capacity(self.commit_metas.len());
         let mut hlls = HashMap::with_capacity(self.commit_metas.len());
         let mut top_ns = HashMap::with_capacity(self.commit_metas.len());
         let mut imperfect_counts = HashMap::with_capacity(self.commit_metas.len());
+        let mut logical_deltas = HashMap::with_capacity(self.commit_metas.len());
         let insert_rows = std::mem::take(&mut self.insert_rows);
         for (table_id, commit_meta) in std::mem::take(&mut self.commit_metas).into_iter() {
-            // generate snapshot
-            let mut snapshot_generator = AppendGenerator::new(self.ctx.clone(), self.overwrite);
-            snapshot_generator.set_conflict_resolve_context(commit_meta.conflict_resolve_context);
             let table = self.tables.get(&table_id).unwrap();
+
+            // generate snapshot
+            let mut snapshot_generator = AppendGenerator::new(self.overwrite);
+            snapshot_generator.set_conflict_resolve_context(commit_meta.conflict_resolve_context);
             if table.is_temp() {
-                let (req, imperfect_count) = build_update_temp_table_req(
+                let prepared = build_update_temp_table_req(
                     table.as_ref(),
                     &snapshot_generator,
                     self.ctx.txn_mgr(),
@@ -121,10 +123,11 @@ impl AsyncSink for CommitMultiTableInsert {
                     &commit_meta.top_n,
                 )
                 .await?;
-                update_temp_tables.push(req);
-                imperfect_counts.insert(table_id, imperfect_count);
+                update_temp_tables.push(prepared.update);
+                logical_deltas.insert(table_id, prepared.logical_delta);
+                imperfect_counts.insert(table_id, prepared.imperfect_count);
             } else {
-                let (req, imperfect_count) = build_update_table_meta_req(
+                let prepared = build_update_table_meta_req(
                     table.as_ref(),
                     &snapshot_generator,
                     self.ctx.txn_mgr(),
@@ -134,8 +137,9 @@ impl AsyncSink for CommitMultiTableInsert {
                     &commit_meta.top_n,
                 )
                 .await?;
-                update_table_metas.push((req, table.get_table_info().clone()));
-                imperfect_counts.insert(table_id, imperfect_count);
+                update_table_metas.push((prepared.update, table.get_table_info().clone()));
+                logical_deltas.insert(table_id, prepared.logical_delta);
+                imperfect_counts.insert(table_id, prepared.imperfect_count);
             }
             snapshot_generators.insert(table_id, snapshot_generator);
             top_ns.insert(table_id, commit_meta.top_n);
@@ -149,7 +153,6 @@ impl AsyncSink for CommitMultiTableInsert {
             let update_multi_table_meta_req = build_non_temp_update_multi_table_meta_req(
                 update_table_metas.clone(),
                 self.update_stream_meta.clone(),
-                self.deduplicated_label.clone(),
             );
 
             let update_meta_result = if update_multi_table_meta_req.is_empty() {
@@ -157,7 +160,7 @@ impl AsyncSink for CommitMultiTableInsert {
             } else {
                 match self
                     .catalog
-                    .retryable_update_multi_table_meta(update_multi_table_meta_req)
+                    .retryable_update_multi_table_meta(&tenant, update_multi_table_meta_req)
                     .await
                 {
                     Ok(ret) => ret,
@@ -176,9 +179,12 @@ impl AsyncSink for CommitMultiTableInsert {
             let Err(update_failed_tbls) = update_meta_result else {
                 if !update_temp_tables.is_empty() {
                     self.catalog
-                        .update_multi_table_meta(build_temp_update_multi_table_meta_req(
-                            std::mem::take(&mut update_temp_tables),
-                        ))
+                        .update_multi_table_meta(
+                            &tenant,
+                            build_temp_update_multi_table_meta_req(std::mem::take(
+                                &mut update_temp_tables,
+                            )),
+                        )
                         .await?;
                 }
 
@@ -215,7 +221,14 @@ impl AsyncSink for CommitMultiTableInsert {
                     let txn_mgr = self.ctx.txn_mgr();
                     let mut txn_mgr = txn_mgr.lock();
                     if txn_mgr.is_active() {
-                        txn_mgr.add_multi_table_insert_rows(insert_rows.clone());
+                        for (&table_id, &delta) in &logical_deltas {
+                            txn_mgr.add_table_delta(
+                                table_id,
+                                delta,
+                                &hlls[&table_id],
+                                insert_rows.get(&table_id).copied().unwrap_or_default(),
+                            );
+                        }
                     }
                 }
 
@@ -246,7 +259,7 @@ impl AsyncSink for CommitMultiTableInsert {
                             .await?;
                         for (req, _) in update_table_metas.iter_mut() {
                             if req.table_id == tid {
-                                let (new_req, imperfect_count) = build_update_table_meta_req(
+                                let prepared = build_update_table_meta_req(
                                     table.as_ref(),
                                     snapshot_generators.get(&tid).unwrap(),
                                     self.ctx.txn_mgr(),
@@ -256,8 +269,9 @@ impl AsyncSink for CommitMultiTableInsert {
                                     top_ns.get(&tid).unwrap(),
                                 )
                                 .await?;
-                                *req = new_req;
-                                imperfect_counts.insert(tid, imperfect_count);
+                                *req = prepared.update;
+                                imperfect_counts.insert(tid, prepared.imperfect_count);
+                                logical_deltas.insert(tid, prepared.logical_delta);
                                 break;
                             }
                         }
@@ -302,11 +316,12 @@ impl AsyncSink for CommitMultiTableInsert {
         match self.commit_metas.get_mut(&meta.table_id) {
             Some(m) => {
                 let table = self.tables.get(&meta.table_id).unwrap();
-                let table = FuseTable::try_from_table(table.as_ref()).unwrap();
+                let table = FuseTable::try_from_table(table.as_ref())?;
+                let cluster_key_info = table.cluster_key_info();
                 *m = TransformMergeCommitMeta::merge_commit_meta(
                     m.clone(),
                     meta,
-                    table.physical_cluster_key_id(),
+                    cluster_key_info.as_ref(),
                 )?;
             }
             None => {
@@ -320,14 +335,11 @@ impl AsyncSink for CommitMultiTableInsert {
 fn build_non_temp_update_multi_table_meta_req(
     update_table_metas: Vec<(UpdateTableMetaReq, TableInfo)>,
     update_stream_metas: Vec<UpdateStreamMetaReq>,
-    deduplicated_label: Option<String>,
 ) -> UpdateMultiTableMetaReq {
     UpdateMultiTableMetaReq {
         update_table_metas,
-        copied_files: vec![],
         update_stream_metas,
-        deduplicated_labels: deduplicated_label.into_iter().collect(),
-        update_temp_tables: vec![],
+        ..Default::default()
     }
 }
 
@@ -340,6 +352,14 @@ fn build_temp_update_multi_table_meta_req(
     }
 }
 
+/// A prepared metadata update and the bookkeeping for that exact candidate.
+struct PreparedTableCommit<T> {
+    update: T,
+    imperfect_count: u64,
+    /// Logical UPDATE/DELETE increments, recorded only after successful commit.
+    logical_delta: (u64, u64),
+}
+
 async fn build_update_temp_table_req(
     table: &dyn Table,
     snapshot_generator: &AppendGenerator,
@@ -348,9 +368,9 @@ async fn build_update_temp_table_req(
     insert_hll: &BlockHLL,
     insert_rows: u64,
     insert_top_n: &BlockTopN,
-) -> Result<(UpdateTempTableReq, u64)> {
+) -> Result<PreparedTableCommit<UpdateTempTableReq>> {
     let table_info = table.get_table_info();
-    let (new_table_meta, imperfect_count) = write_new_snapshot_and_build_table_meta(
+    let (prepared, _) = write_new_snapshot_and_build_table_meta(
         table,
         snapshot_generator,
         txn_mgr,
@@ -361,15 +381,16 @@ async fn build_update_temp_table_req(
     )
     .await?;
 
-    Ok((
-        UpdateTempTableReq {
+    Ok(PreparedTableCommit {
+        update: UpdateTempTableReq {
             table_id: table_info.ident.table_id,
-            new_table_meta,
+            new_table_meta: prepared.update,
             copied_files: Default::default(),
             desc: table_info.desc.clone(),
         },
-        imperfect_count,
-    ))
+        imperfect_count: prepared.imperfect_count,
+        logical_delta: prepared.logical_delta,
+    })
 }
 
 async fn build_update_table_meta_req(
@@ -380,9 +401,9 @@ async fn build_update_table_meta_req(
     insert_hll: &BlockHLL,
     insert_rows: u64,
     insert_top_n: &BlockTopN,
-) -> Result<(UpdateTableMetaReq, u64)> {
+) -> Result<PreparedTableCommit<UpdateTableMetaReq>> {
     let fuse_table = FuseTable::try_from_table(table)?;
-    let (new_table_meta, imperfect_count) = write_new_snapshot_and_build_table_meta(
+    let (prepared, lvt_check) = write_new_snapshot_and_build_table_meta(
         table,
         snapshot_generator,
         txn_mgr,
@@ -398,11 +419,15 @@ async fn build_update_table_meta_req(
     let req = UpdateTableMetaReq {
         table_id,
         seq: MatchSeq::Exact(table_version),
-        new_table_meta,
+        new_table_meta: prepared.update,
         base_snapshot_location: fuse_table.snapshot_loc(),
-        lvt_check: None,
+        lvt_check,
     };
-    Ok((req, imperfect_count))
+    Ok(PreparedTableCommit {
+        update: req,
+        imperfect_count: prepared.imperfect_count,
+        logical_delta: prepared.logical_delta,
+    })
 }
 
 async fn write_new_snapshot_and_build_table_meta(
@@ -413,7 +438,7 @@ async fn write_new_snapshot_and_build_table_meta(
     insert_hll: &BlockHLL,
     insert_rows: u64,
     insert_top_n: &BlockTopN,
-) -> Result<(TableMeta, u64)> {
+) -> Result<(PreparedTableCommit<TableMeta>, Option<TableLvtCheck>)> {
     let fuse_table = FuseTable::try_from_table(table)?;
     let previous = fuse_table.read_table_snapshot().await?;
     // Match single-table commits: transaction commits may collapse intermediate snapshot
@@ -426,18 +451,21 @@ async fn write_new_snapshot_and_build_table_meta(
             insert_rows,
             insert_top_n,
             refresh_top_n,
+            CachePolicy::DEFAULT,
         )
         .await?;
     let mut table_statistics = table_stats_gen.take_table_statistics();
     let table_info = table.get_table_info();
+    let logical_delta = snapshot_generator.logical_change_delta(&previous);
     let snapshot = snapshot_generator.generate_new_snapshot(
         table_info,
-        fuse_table.cluster_key_meta(),
+        fuse_table.cluster_key_info(),
         previous,
         txn_mgr,
         table_meta_timestamps,
         table_stats_gen,
     )?;
+    let lvt_check = FuseTable::build_table_lvt_check(table_info, snapshot.timestamp)?;
     stamp_table_statistics_with_snapshot_predecessor(&mut table_statistics, &snapshot);
     snapshot.ensure_segments_unique()?;
     let imperfect_count = snapshot.summary.block_count - snapshot.summary.perfect_block_count;
@@ -456,8 +484,16 @@ async fn write_new_snapshot_and_build_table_meta(
     }
 
     Ok((
-        FuseTable::build_new_table_meta(&fuse_table.table_info.meta, &location, &snapshot),
-        imperfect_count,
+        PreparedTableCommit {
+            update: FuseTable::build_new_table_meta(
+                &fuse_table.table_info.meta,
+                &location,
+                &snapshot,
+            ),
+            imperfect_count,
+            logical_delta,
+        },
+        lvt_check,
     ))
 }
 
@@ -467,13 +503,11 @@ mod tests {
 
     #[test]
     fn non_temp_update_req_does_not_carry_temp_table_updates() {
-        let req =
-            build_non_temp_update_multi_table_meta_req(vec![], vec![], Some("label".to_string()));
+        let req = build_non_temp_update_multi_table_meta_req(vec![], vec![]);
 
         assert!(req.update_table_metas.is_empty());
         assert!(req.copied_files.is_empty());
         assert!(req.update_stream_metas.is_empty());
-        assert_eq!(req.deduplicated_labels, vec!["label".to_string()]);
         assert!(req.update_temp_tables.is_empty());
     }
 
@@ -490,7 +524,6 @@ mod tests {
         assert!(req.update_table_metas.is_empty());
         assert!(req.copied_files.is_empty());
         assert!(req.update_stream_metas.is_empty());
-        assert!(req.deduplicated_labels.is_empty());
         assert_eq!(req.update_temp_tables.len(), 1);
     }
 }

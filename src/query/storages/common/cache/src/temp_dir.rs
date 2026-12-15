@@ -302,10 +302,7 @@ impl TempDir {
         }
 
         let dir_size = *self.dir_info.size.lock().unwrap();
-        if self.dir_info.limit < dir_size + grow {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(self.dir_info.limit >= dir_size + grow)
     }
 
     fn init_dir(&self) -> Result<()> {
@@ -437,7 +434,7 @@ impl Drop for InnerPath {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches::assert_matches;
+    use std::assert_matches;
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -447,6 +444,8 @@ mod tests {
         let thread = std::thread::current();
         GlobalInstance::init_testing(thread.name().unwrap());
 
+        // A failed run leaves the directory behind.
+        let _ = fs::remove_dir_all("test_data");
         fs::create_dir("test_data")?;
 
         let config = SpillConfig::new_for_test("test_data".to_string(), 0.01, 1 << 30);
@@ -457,7 +456,7 @@ mod tests {
         let dir = mgr.get_disk_spill_dir(1 << 30, "some_query").unwrap();
         let mut path = dir.new_file_with_size(110)?.unwrap();
 
-        println!("{:?}", &path);
+        println!("{:?}", path);
 
         fs::write(&path, vec![b'a'; 100])?;
         path.set_size(100).unwrap();
@@ -485,6 +484,8 @@ mod tests {
         let thread = std::thread::current();
         GlobalInstance::init_testing(thread.name().unwrap());
 
+        // A failed run leaves the directory behind.
+        let _ = fs::remove_dir_all("test_data2");
         fs::create_dir("test_data2")?;
 
         let config = SpillConfig::new_for_test("test_data2".to_string(), 0.99, 1 << 30);

@@ -1,9 +1,601 @@
-query IT
-select max_state(number).2, typeof(max_state(number)) from numbers(100);
-----
-99 TUPLE(BOOLEAN, UINT64, BOOLEAN)
+# run-with-settings: partial_aggregate_mode=bypass
 
-query IT
-select sum_state(number).1, typeof(sum_state(number)) from numbers(10000);
+query T
+select typeof(max_state(number)) from numbers(100);
 ----
-49995000 TUPLE(UINT64, BOOLEAN)
+AGGREGATESTATE(MAX, UINT64)
+
+query T
+select typeof(sum_state(number)) from numbers(10000);
+----
+AGGREGATESTATE(SUM, UINT64)
+
+query ITIT
+select sum_state(number).1,
+       typeof(sum_state(number).1),
+       max_state(number).2,
+       typeof(max_state(number).2)
+from numbers(100);
+----
+4950 BIGINT UNSIGNED 99 BIGINT UNSIGNED
+
+query I
+select sum_merge(state)
+from (
+    select number % 2, sum_state(number) as state
+    from numbers(10000)
+    group by number % 2
+);
+----
+49995000
+
+query RT
+select sum_merge(state), typeof(sum_merge(state))
+from (
+    select number % 2, sum_state(to_decimal(number, 10, 2)) as state
+    from numbers(10)
+    group by number % 2
+);
+----
+45.00 DECIMAL(18, 2) NULL
+
+query II
+select max_merge(max_state), min_merge(min_state)
+from (
+    select number % 2, max_state(number) as max_state, min_state(number) as min_state
+    from numbers(100)
+    group by number % 2
+);
+----
+99 0
+
+query I
+select sum_merge(merged_state)
+from (
+    select sum_merge_state(state) as merged_state
+    from (
+        select number % 4, sum_state(number) as state
+        from numbers(10000)
+        group by number % 4
+    )
+);
+----
+49995000
+
+query T
+select typeof(sum_merge_state(state))
+from (
+    select number % 4, sum_state(number) as state
+    from numbers(10000)
+    group by number % 4
+);
+----
+AGGREGATESTATE(SUM, UINT64)
+
+query II
+select max_merge(max_merged_state), min_merge(min_merged_state)
+from (
+    select max_merge_state(max_state) as max_merged_state,
+           min_merge_state(min_state) as min_merged_state
+    from (
+        select number % 4, max_state(number) as max_state, min_state(number) as min_state
+        from numbers(100)
+        group by number % 4
+    )
+);
+----
+99 0
+
+query IIII
+select sum_merge(sum_state),
+       min_merge(min_state),
+       max_merge(max_state),
+       count_merge(count_state)
+from (
+    select sum_merge_state(sum_state) as sum_state,
+           min_merge_state(min_state) as min_state,
+           max_merge_state(max_state) as max_state,
+           count_merge_state(count_state) as count_state
+    from (
+        select number % 4,
+               sum_state(number) as sum_state,
+               min_state(number) as min_state,
+               max_state(number) as max_state,
+               count_state(number) as count_state
+        from numbers(100)
+        group by number % 4
+    )
+);
+----
+4950 0 99 100
+
+query I
+select arg_min_merge(state)
+from (
+    select arg_min_merge_state(state) as state
+    from (
+        select number % 4, arg_min_state(number, 100 - number) as state
+        from numbers(100)
+        group by number % 4
+    )
+);
+----
+99
+
+query T
+select typeof(state)
+from (
+    select arg_min_merge_state(state) as state
+    from (
+        select number % 4, arg_min_state(number, 100 - number) as state
+        from numbers(100)
+        group by number % 4
+    )
+);
+----
+AGGREGATESTATE(ARG_MIN, UINT64, INT64)
+
+query T
+select typeof(quantile_tdigest_state(0.5)(number))
+from numbers(100);
+----
+AGGREGATESTATE(QUANTILE_TDIGEST(0.5), UINT64)
+
+query R
+select quantile_tdigest_merge(0.5)(state)
+from (
+    select quantile_tdigest_merge_state(0.5)(state) as state
+    from (
+        select number % 4, quantile_tdigest_state(0.5)(number) as state
+        from numbers(100)
+        group by number % 4
+    )
+);
+----
+50.0
+
+statement ok
+drop table if exists aggregate_state_parameter_test
+
+statement ok
+create table aggregate_state_parameter_test as
+select number % 4 as bucket,
+       quantile_tdigest_state(0.5)(number) as state
+from numbers(100)
+group by bucket
+
+query T
+select typeof(state)
+from aggregate_state_parameter_test
+limit 1;
+----
+AGGREGATESTATE(QUANTILE_TDIGEST(0.5), UINT64) NULL
+
+query R
+select quantile_tdigest_merge(0.5)(state)
+from aggregate_state_parameter_test;
+----
+50.0
+
+statement error 1006
+select quantile_tdigest_merge(0.9)(state)
+from aggregate_state_parameter_test;
+
+statement error 1006
+select quantile_tdigest_merge_state(0.9)(state)
+from aggregate_state_parameter_test;
+
+statement ok
+drop table aggregate_state_parameter_test
+
+statement ok
+drop table if exists aggregate_state_combinator_test
+
+statement ok
+create table aggregate_state_combinator_test as
+select number % 4 as bucket,
+       sum_state(number) as sum_state,
+       min_state(number) as min_state,
+       max_state(number) as max_state,
+       count_state(number) as count_state
+from numbers(100)
+group by bucket
+
+query TTTT
+select typeof(sum_state), typeof(min_state), typeof(max_state), typeof(count_state)
+from aggregate_state_combinator_test
+limit 1
+----
+AGGREGATESTATE(SUM, UINT64) NULL AGGREGATESTATE(MIN, UINT64) NULL AGGREGATESTATE(MAX, UINT64) NULL AGGREGATESTATE(COUNT, UINT64) NULL
+
+query IIII
+select sum_merge(sum_state), min_merge(min_state), max_merge(max_state), count_merge(count_state)
+from aggregate_state_combinator_test
+----
+4950 0 99 100
+
+query III
+select (select count() from (
+           select sum_state
+           from aggregate_state_combinator_test
+           group by sum_state
+       )),
+       count(distinct sum_state),
+       count_if(sum_state is not null)
+from aggregate_state_combinator_test;
+----
+4 4 4
+
+query I
+select count()
+from (
+    select sum_state
+    from aggregate_state_combinator_test
+    order by sum_state
+);
+----
+4
+
+query I
+select sum_merge(merged_state)
+from (
+    select sum_merge_state(sum_state) as merged_state
+    from aggregate_state_combinator_test
+);
+----
+4950
+
+query I
+select array_length(array(sum_state))
+from aggregate_state_combinator_test
+limit 1;
+----
+1
+
+statement ok
+drop table if exists legacy_state_cast_test
+
+statement ok
+create table legacy_state_cast_test(state tuple(uint64, boolean) null)
+
+statement ok
+insert into legacy_state_cast_test
+select sum_state(number) from numbers(10)
+
+query I
+select count() from legacy_state_cast_test;
+----
+1
+
+statement ok
+drop table legacy_state_cast_test
+
+statement ok
+drop table aggregate_state_combinator_test
+
+statement ok
+drop table if exists legacy_aggregate_state_combinator_test
+
+statement ok
+create table legacy_aggregate_state_combinator_test as
+select bucket,
+       tuple(sum_state.1, sum_state.2) as sum_state,
+       tuple(min_state.1, min_state.2, min_state.3) as min_state,
+       tuple(max_state.1, max_state.2, max_state.3) as max_state,
+       tuple(count_state.1) as count_state,
+       tuple(arg_min_state.1, arg_min_state.2, arg_min_state.3, arg_min_state.4) as arg_min_state
+from (
+    select number % 4 as bucket,
+           sum_state(number) as sum_state,
+           min_state(number) as min_state,
+           max_state(number) as max_state,
+           count_state(number) as count_state,
+           arg_min_state(number, 100 - number) as arg_min_state
+    from numbers(100)
+    group by bucket
+)
+
+query TT
+select typeof(sum_state), typeof(arg_min_state)
+from legacy_aggregate_state_combinator_test
+limit 1;
+----
+TUPLE(UINT64, BOOLEAN) NULL TUPLE(BOOLEAN, INT64, UINT64, BOOLEAN) NULL
+
+query IIIII
+select sum_merge(sum_state),
+       min_merge(min_state),
+       max_merge(max_state),
+       count_merge(count_state),
+       arg_min_merge(arg_min_state)
+from legacy_aggregate_state_combinator_test;
+----
+4950 0 99 100 99
+
+statement error 1010
+select sum_merge(tuple(to_decimal(4500, 38, 0), true));
+
+statement error 1010
+select avg_merge(tuple(to_decimal(4500, 38, 0), 10::uint64, true));
+
+statement ok
+drop table legacy_aggregate_state_combinator_test
+
+# A v0 nullable SUM state is readable with the compact internal layout,
+# while merge_state writes the v0 layout (three fields) again.
+query III
+select s.1, s.2::int, s.3::int
+from (
+    select sum_merge_state(s) as s
+    from (select sum_state(if(number = 0, NULL, number::int64)) as s from numbers(4))
+);
+----
+6 1 1
+
+# Nullable sum keeps both the non-NULL and input-presence state flags.
+query III
+select s.1, s.2::int, s.3::int
+from (select sum_state(if(number = 0, NULL, number::int64)) as s from numbers(4));
+----
+6 1 1
+
+query I
+select sum_merge(s)
+from (
+    select sum_merge_state(s) as s
+    from (
+        select number % 2 as g,
+               sum_state(if(number = 0, NULL, number::int64)) as s
+        from numbers(4)
+        group by g
+    )
+);
+----
+6
+
+# Native nullable aggregates retain the outer v1 presence flag.
+query II
+select s.2::int, (abs(stddev_pop_merge(s) - sqrt(1.25)) < 0.000000001)::int
+from (select stddev_pop_state(number) as s from numbers(4))
+group by s.2;
+----
+1 1
+
+query TII
+select s.1, s.2::int, s.3::int
+from (select string_agg_state(if(number = 0, NULL, 'x')) as s from numbers(2));
+----
+x 1 1
+
+# String states retain a nullable value column; Decimal state metadata describes
+# raw storage integers and must not cause rescaling when merged.
+query TT
+select min_merge(s), max_merge(t)
+from (select min_state('x') as s, max_state('y') as t);
+----
+x y
+
+query III
+select (min_merge(s) = 1.10)::int,
+       (max_merge(t) = 1.10)::int,
+       (any_merge(u) = 1.10)::int
+from (
+    select min_state('1.10'::decimal(15, 2)) as s,
+           max_state('1.10'::decimal(30, 5)) as t,
+           any_state('1.10'::decimal(50, 8)) as u
+);
+----
+1 1 1
+
+# Median persists a typed array of samples, including Decimal raw values.
+query II
+select length(s.1), (median_merge(s) = 1.5)::int
+from (select median_state(number) as s from numbers(4))
+group by length(s.1);
+----
+4 1
+
+query I
+select (median_merge(s) = 1.10)::int
+from (select median_state('1.10'::decimal(30, 5)) as s);
+----
+1
+
+query T
+select json_object_agg(k, v)
+from (select 'a' as k, NULL::int as v union all select 'b', NULL::int);
+----
+{}
+
+query T
+select json_object_agg(k, v)
+from (select NULL::string as k, 1 as v);
+----
+{}
+
+query T
+select json_object_agg_merge(s)
+from (select json_object_agg_state(number::string, number) as s from numbers(0));
+----
+{}
+
+# Uniq persists only its set; overlapping partial states must not add counts.
+query I
+select uniq_merge(s)
+from (
+    select uniq_state(k) as s from (select 'a' as k union all select 'b')
+    union all
+    select uniq_state(k) as s from (select 'b' as k union all select 'c')
+);
+----
+3
+
+query I
+select length(s.1)
+from (select uniq_state(number % 2) as s from numbers(6));
+----
+2
+
+# Geographic states retain the outer flag and st_collect's typed geometry array.
+query II
+select length(s.1), s.2::int
+from (select st_collect_state(to_geometry('SRID=4326;POINT(1 2)')) as s from numbers(2));
+----
+2 1
+
+query I
+select st_srid(st_collect_merge(s))
+from (select st_collect_state(to_geometry('SRID=4326;POINT(1 2)')) as s from numbers(2));
+----
+4326
+
+query II
+select (st_area(st_union_agg_merge(s)) = 4)::int, st_srid(st_union_agg_merge(s))
+from (
+    select st_union_agg_state(to_geometry('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))')) as s
+    from numbers(2)
+);
+----
+1 4326
+
+# Vectorized serialize / merge_serialized coverage:
+# mixed empty/non-empty nullable groups, Const states, all-NULL states, Decimal overflow,
+# avg, min/max/any, arg_min/arg_max, bool_and/bool_or, retention, string_agg.
+query RRTIRTTBB
+select round(avg_merge(sa_i), 2),
+       avg_merge(sa_d),
+       max_merge(smx_s),
+       min_merge(smn_i),
+       min_merge(smn_d),
+       arg_max_merge(samx),
+       array_sort(split(string_agg_merge(ssa), ',')),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select number % 4 as g,
+           avg_state(if(number % 4 = 1, NULL, number::int64)) as sa_i,
+           avg_state(if(number % 4 = 1, NULL, to_decimal(number, 20, 2))) as sa_d,
+           max_state(if(number % 4 = 1, NULL, concat('s_', lpad(number::string, 2, '0')))) as smx_s,
+           min_state(if(number % 4 = 1, NULL, number::int64)) as smn_i,
+           min_state(if(number % 4 = 1, NULL, to_decimal(number, 20, 2))) as smn_d,
+           arg_max_state(if(number % 4 = 1, NULL, concat('a_', number::string)), if(number % 4 = 1, NULL, number::int64)) as samx,
+           string_agg_state(if(number % 4 = 1, NULL, number::string), ',') as ssa,
+           bool_and_state(if(number % 4 = 1, NULL, number > 0)) as sba,
+           bool_or_state(if(number % 4 = 1, NULL, number > 5)) as sbo
+    from numbers(8)
+    group by g
+);
+----
+3.67 3.6666 s_07 0 0.00 a_7 ["0","2","3","4","6","7"] 0 1
+
+query T
+select retention_merge(sr)
+from (
+    select number % 3 as g,
+           retention_state(number = 0, number = 4, number = 99) as sr
+    from numbers(6)
+    group by g
+);
+----
+[1,1,0]
+
+# All-NULL partial states must short-circuit cleanly and return NULL (or 0 for count).
+query IRITITBB
+select sum_merge(ss),
+       avg_merge(sa),
+       count_merge(sc),
+       min_merge(smn),
+       max_merge(smx),
+       arg_min_merge(samin),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select number % 2 as g,
+           sum_state(if(number >= 0, NULL, number::int64)) as ss,
+           avg_state(if(number >= 0, NULL, number::int64)) as sa,
+           count_state(if(number >= 0, NULL, number::int64)) as sc,
+           min_state(if(number >= 0, NULL, 'x')) as smn,
+           max_state(if(number >= 0, NULL, number::int64)) as smx,
+           arg_min_state(if(number >= 0, NULL, 'x'), if(number >= 0, NULL, number::int64)) as samin,
+           bool_and_state(if(number >= 0, NULL, true)) as sba,
+           bool_or_state(if(number >= 0, NULL, false)) as sbo
+    from numbers(4)
+    group by g
+);
+----
+NULL NULL 0 NULL NULL NULL NULL NULL
+
+# Const serialized state replicated across rows via cross join.
+query IRIITBB
+select sum_merge(ss),
+       avg_merge(sa),
+       count_merge(sc),
+       min_merge(smn),
+       arg_min_merge(samin),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select sum_state(10::int64) as ss,
+           avg_state(10::int64) as sa,
+           count_state(10::int64) as sc,
+           min_state(10::int64) as smn,
+           arg_min_state('k', 10::int64) as samin,
+           bool_and_state(true) as sba,
+           bool_or_state(false) as sbo
+) cross join numbers(3);
+----
+30 10.0 3 10 k 1 0
+
+# Decimal128 overflow must still error during vectorized avg_merge_state and sum_merge.
+statement error 1049
+select avg_merge_state(s)
+from (
+    select 1 as g, avg_state('99999999999999999999999999999999999999'::decimal(38, 0)) as s
+    union all
+    select 2 as g, avg_state('1'::decimal(38, 0)) as s
+);
+
+statement error 1049
+select sum_merge(s)
+from (
+    select 1 as g, sum_state('99999999999999999999999999999999999999'::decimal(38, 0)) as s
+    union all
+    select 2 as g, sum_state('1'::decimal(38, 0)) as s
+);
+
+# Tuple-valued min/max/any must preserve the full tuple payload (no double projection).
+query TTT
+select min(tuple(1, number + 10)),
+       max(tuple(1, number + 10)),
+       any_value(tuple(1, 42))
+from numbers(4);
+----
+(1,10) (1,13) (1,42)
+
+query TTT
+select min_merge(smn), max_merge(smx), any_merge(sav)
+from (
+    select number % 2 as g,
+           min_state(tuple(1, number + 10)) as smn,
+           max_state(tuple(1, number + 10)) as smx,
+           any_state(tuple(1, 42)) as sav
+    from numbers(4)
+    group by g
+);
+----
+(1,10) (1,13) (1,42)
+
+# Nullable state column with mixed NULL states and mixed inner flags (exercises filter & flag_bitmap).
+# Negative values ensure a leaked default 0 payload would change max_merge from -1 to 0.
+query II
+select sum_merge(r.ss), max_merge(r.smx)
+from (select number as id from numbers(4)) l
+left join (
+    select number % 3 as id,
+           sum_state(if(number = 0, NULL, number::int64)) as ss,
+           max_state(if(number = 0, NULL, -(number::int64))) as smx
+    from numbers(3)
+    group by id
+) r on l.id = r.id;
+----
+3 -1

@@ -1,4 +1,4 @@
-query F
+query II
 select number, gcd_js(number * 3, number * 6) from numbers(5) where number > 0 order by 1
 ----
 1 3

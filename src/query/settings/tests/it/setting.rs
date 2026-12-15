@@ -14,7 +14,9 @@
 
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
+use databend_common_config::default_server_memory_limit;
 use databend_common_io::prelude::HttpHandlerDataFormat;
+use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
 use databend_common_version::BUILD_INFO;
@@ -96,17 +98,32 @@ async fn test_set_settings() {
         }
 
         {
-            assert!(!settings.get_enable_proxy_bloom_pruning().unwrap());
+            assert!(settings.get_enable_top_n().unwrap());
             settings
-                .set_setting("enable_proxy_bloom_pruning".to_string(), "1".to_string())
+                .set_setting("enable_top_n".to_string(), "0".to_string())
                 .unwrap();
-            assert!(settings.get_enable_proxy_bloom_pruning().unwrap());
+            assert!(!settings.get_enable_top_n().unwrap());
+            settings
+                .set_setting("enable_top_n".to_string(), "1".to_string())
+                .unwrap();
+            assert!(settings.get_enable_top_n().unwrap());
 
-            let result =
-                settings.set_setting("enable_proxy_bloom_pruning".to_string(), "2".to_string());
+            let result = settings.set_setting("enable_top_n".to_string(), "2".to_string());
             let expect =
                 "WrongValueForVariable. Code: 2803, Text = Value 2 is not within the range [0, 1].";
             assert_eq!(expect, format!("{}", result.unwrap_err()));
+        }
+
+        {
+            assert!(settings.get_grouping_sets_to_union().unwrap());
+            assert!(settings.get_enable_cascading_grouping_sets().unwrap());
+            for name in ["grouping_sets_to_union", "enable_cascading_grouping_sets"] {
+                settings
+                    .set_setting(name.to_string(), "0".to_string())
+                    .unwrap();
+            }
+            assert!(!settings.get_grouping_sets_to_union().unwrap());
+            assert!(!settings.get_enable_cascading_grouping_sets().unwrap());
         }
 
         {
@@ -123,19 +140,6 @@ async fn test_set_settings() {
             let result = settings.set_setting("enable_spatial_join".to_string(), "2".to_string());
             let expect =
                 "WrongValueForVariable. Code: 2803, Text = Value 2 is not within the range [0, 1].";
-            assert_eq!(expect, format!("{}", result.unwrap_err()));
-        }
-
-        {
-            assert_eq!(settings.get_proxy_routing_model().unwrap(), "statistics");
-            settings
-                .set_setting("proxy_routing_model".to_string(), "prefix".to_string())
-                .unwrap();
-            assert_eq!(settings.get_proxy_routing_model().unwrap(), "prefix");
-
-            let result =
-                settings.set_setting("proxy_routing_model".to_string(), "unknown".to_string());
-            let expect = "WrongValueForVariable. Code: 2803, Text = Value unknown is not within the allowed values [\"statistics\", \"prefix\"].";
             assert_eq!(expect, format!("{}", result.unwrap_err()));
         }
 
@@ -214,6 +218,18 @@ async fn test_set_global_settings() {
         .await;
     let expect = "UnknownVariable. Code: 2801, Text = Unknown variable: \"query_flight_compression_notfound\".";
     assert_eq!(expect, format!("{}", result.unwrap_err()));
+}
+
+#[test]
+fn test_deduplicate_label_is_not_a_setting() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+    let err = settings
+        .set_setting("deduplicate_label".to_string(), "legacy".to_string())
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        databend_common_exception::ErrorCode::UNKNOWN_VARIABLE
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -348,6 +364,64 @@ async fn test_flight_keep_alive_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_flight_query_leak_timeout_setting() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+
+    // Default keeps the historical hard-coded 180 seconds.
+    assert_eq!(settings.get_flight_query_leak_timeout_secs().unwrap(), 180);
+
+    settings
+        .set_setting(
+            "flight_query_leak_timeout_secs".to_string(),
+            "1800".to_string(),
+        )
+        .unwrap();
+    assert_eq!(settings.get_flight_query_leak_timeout_secs().unwrap(), 1800);
+
+    // 0 would remove leaked queries immediately, so it is rejected.
+    let result = settings.set_setting(
+        "flight_query_leak_timeout_secs".to_string(),
+        "0".to_string(),
+    );
+    assert!(result.is_err());
+}
+
+/// `queries_queue_retry_timeout` is in seconds, 300 by default: it takes its default and other
+/// timeouts in seconds, not only 0 and 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_queries_queue_retry_timeout_setting() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+    assert_eq!(settings.get_queries_queue_retry_timeout().unwrap(), 300);
+
+    for secs in [0, 300, 86400] {
+        settings
+            .set_setting("queries_queue_retry_timeout".to_string(), secs.to_string())
+            .unwrap();
+        assert_eq!(settings.get_queries_queue_retry_timeout().unwrap(), secs);
+    }
+}
+
+/// The default of every setting that has a range lies within that range. A default outside it
+/// could not be set again, with `SET` or in the config file.
+#[test]
+fn test_setting_defaults_are_within_their_ranges() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+
+    for item in settings.as_ref() {
+        let Some(range) = &item.range else {
+            continue;
+        };
+        let within = match &item.default_value {
+            UserSettingValue::UInt64(value) => range.is_within_numeric_range(*value),
+            UserSettingValue::String(value) => range.is_within_string_range(value).map(|_| ()),
+        };
+        if let Err(err) = within {
+            panic!("the default of {} is outside its range: {}", item.name, err);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_http_json_result_mode_settings() {
     let settings = Settings::create(Tenant::new_literal("test"));
 
@@ -367,4 +441,19 @@ async fn test_http_json_result_mode_settings() {
     let result = settings.set_setting("http_json_result_mode".to_string(), "invalid".to_string());
     let expect = "WrongValueForVariable. Code: 2803, Text = Value invalid is not within the allowed values [\"display\", \"driver\"].";
     assert_eq!(expect, format!("{}", result.unwrap_err()));
+}
+
+/// With `max_server_memory_usage` 0 the `max_memory_usage` default, from which the spill
+/// thresholds derive, is the limit the allocator enforces: 80% of the machine or the cgroup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_max_memory_usage_default_is_server_memory_limit() {
+    let thread_name = std::thread::current().name().unwrap().to_string();
+    databend_common_base::base::GlobalInstance::init_testing(&thread_name);
+    GlobalConfig::init(&InnerConfig::default(), &BUILD_INFO).unwrap();
+
+    let settings = Settings::create(Tenant::new_literal("test"));
+    assert_eq!(
+        settings.get_max_memory_usage().unwrap(),
+        default_server_memory_limit()
+    );
 }

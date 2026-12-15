@@ -31,6 +31,7 @@ use databend_common_meta_api::DictionaryApi;
 use databend_common_meta_api::GarbageCollectionApi;
 use databend_common_meta_api::IndexApi;
 use databend_common_meta_api::LockApi2;
+use databend_common_meta_api::MaterializedViewApi;
 use databend_common_meta_api::RefApi;
 use databend_common_meta_api::SecurityApi;
 use databend_common_meta_api::SequenceApi;
@@ -48,8 +49,6 @@ use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
 use databend_common_meta_app::schema::CreateDictionaryReply;
 use databend_common_meta_app::schema::CreateDictionaryReq;
-use databend_common_meta_app::schema::CreateIndexReply;
-use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -65,7 +64,6 @@ use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
-use databend_common_meta_app::schema::DropIndexReq;
 use databend_common_meta_app::schema::DropSequenceReply;
 use databend_common_meta_app::schema::DropSequenceReq;
 use databend_common_meta_app::schema::DropTableByIdReq;
@@ -79,9 +77,6 @@ use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDatabaseReq;
 use databend_common_meta_app::schema::GetDictionaryReply;
-use databend_common_meta_app::schema::GetIndexReply;
-use databend_common_meta_app::schema::GetIndexReq;
-use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -90,21 +85,23 @@ use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
 use databend_common_meta_app::schema::GetTableTagReq;
-use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListDatabaseReq;
 use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
-use databend_common_meta_app::schema::ListIndexesByIdReq;
-use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
 use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::ListTableTagsReq;
+use databend_common_meta_app::schema::ListedMaterializedView;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::LvtUpdate;
+use databend_common_meta_app::schema::MVDefinition;
+use databend_common_meta_app::schema::MVInfo;
+use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -116,9 +113,11 @@ use databend_common_meta_app::schema::SetTableRowAccessPolicyReply;
 use databend_common_meta_app::schema::SetTableRowAccessPolicyReq;
 use databend_common_meta_app::schema::SwapTableReply;
 use databend_common_meta_app::schema::SwapTableReq;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::TableTag;
 use databend_common_meta_app::schema::TruncateTableReply;
 use databend_common_meta_app::schema::TruncateTableReq;
@@ -126,8 +125,6 @@ use databend_common_meta_app::schema::UndropDatabaseReply;
 use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableByIdReq;
 use databend_common_meta_app::schema::UndropTableReq;
-use databend_common_meta_app::schema::UpdateIndexReply;
-use databend_common_meta_app::schema::UpdateIndexReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
@@ -136,26 +133,24 @@ use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::dictionary_id_ident::DictionaryId;
 use databend_common_meta_app::schema::dictionary_id_ident::DictionaryIdIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
-use databend_common_meta_app::schema::index_id_ident::IndexId;
-use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::tenant::Tenant;
-use databend_common_meta_app::tenant_key::errors::UnknownError;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
-use databend_meta_runtime::DatabendRuntime;
 use fastrace::func_name;
 use log::info;
 use log::warn;
 
+use crate::catalogs::default::TableIdHints;
 use crate::catalogs::default::catalog_context::CatalogContext;
 use crate::databases::Database;
 use crate::databases::DatabaseContext;
 use crate::databases::DatabaseFactory;
+use crate::databases::DefaultDatabase;
 use crate::meta_service_error;
 use crate::meta_txn_error;
 use crate::sessions::TableContext;
@@ -197,16 +192,13 @@ impl MutableCatalog {
     /// MetaEmbedded
     /// ```
     #[async_backtrace::framed]
-    pub async fn try_create_with_config(conf: InnerConfig, _version: BuildInfoRef) -> Result<Self> {
+    pub async fn try_create_with_config(conf: InnerConfig, version: BuildInfoRef) -> Result<Self> {
         let meta = {
             let provider = Arc::new(MetaStoreProvider::new(conf.meta.to_meta_grpc_client_conf()));
 
-            provider
-                .create_meta_store::<DatabendRuntime>()
-                .await
-                .map_err(|e| {
-                    ErrorCode::MetaServiceError(format!("Failed to create meta store: {}", e))
-                })?
+            provider.create_default_meta_store().await.map_err(|e| {
+                ErrorCode::MetaServiceError(format!("Failed to create meta store: {}", e))
+            })?
         };
 
         let tenant = conf.query.tenant_id.clone();
@@ -227,12 +219,13 @@ impl MutableCatalog {
         let storage_factory = StorageFactory::create(conf.clone());
 
         // Database factory.
-        let database_factory = DatabaseFactory::create(conf.clone());
+        let database_factory = DatabaseFactory::create(version);
 
         let ctx = CatalogContext {
             meta,
             storage_factory: Arc::new(storage_factory),
             database_factory: Arc::new(database_factory),
+            table_id_hints: Arc::new(TableIdHints::new()),
         };
         Ok(MutableCatalog {
             ctx,
@@ -366,7 +359,7 @@ impl Catalog for MutableCatalog {
         info!(
             "[CATALOG] Creating database: name={}, engine={}",
             req.name_ident.database_name(),
-            &req.meta.engine
+            req.meta.engine
         );
 
         // Initial the database after creating.
@@ -387,53 +380,6 @@ impl Catalog for MutableCatalog {
     }
 
     #[async_backtrace::framed]
-    async fn create_index(&self, req: CreateIndexReq) -> Result<CreateIndexReply> {
-        Ok(self.ctx.meta.create_index(req).await?)
-    }
-
-    #[async_backtrace::framed]
-    async fn drop_index(&self, req: DropIndexReq) -> Result<()> {
-        let res = self.ctx.meta.drop_index(&req.name_ident).await;
-        let dropped = res.map_err(KVAppError::from)?;
-
-        if dropped.is_none() {
-            if req.if_exists {
-                // Alright
-            } else {
-                return Err(AppError::from(req.name_ident.unknown_error("drop_index")).into());
-            }
-        }
-        Ok(())
-    }
-
-    #[async_backtrace::framed]
-    async fn get_index(&self, req: GetIndexReq) -> Result<GetIndexReply> {
-        let got = self
-            .ctx
-            .meta
-            .get_index(&req.name_ident)
-            .await
-            .map_err(meta_service_error)?;
-        let got = got.ok_or_else(|| AppError::from(req.name_ident.unknown_error("get_index")))?;
-        Ok(got)
-    }
-
-    #[async_backtrace::framed]
-    async fn list_marked_deleted_indexes(
-        &self,
-        tenant: &Tenant,
-        table_id: Option<u64>,
-    ) -> Result<GetMarkedDeletedIndexesReply> {
-        let res = self
-            .ctx
-            .meta
-            .list_marked_deleted_indexes(tenant, table_id)
-            .await
-            .map_err(meta_service_error)?;
-        Ok(res)
-    }
-
-    #[async_backtrace::framed]
     async fn list_marked_deleted_table_indexes(
         &self,
         tenant: &Tenant,
@@ -445,21 +391,6 @@ impl Catalog for MutableCatalog {
             .list_marked_deleted_table_indexes(tenant, table_id)
             .await
             .map_err(meta_service_error)?)
-    }
-
-    #[async_backtrace::framed]
-    async fn remove_marked_deleted_index_ids(
-        &self,
-        tenant: &Tenant,
-        table_id: u64,
-        index_ids: &[u64],
-    ) -> Result<()> {
-        Ok(self
-            .ctx
-            .meta
-            .remove_marked_deleted_index_ids(tenant, table_id, index_ids)
-            .await
-            .map_err(meta_txn_error)?)
     }
 
     #[async_backtrace::framed]
@@ -475,58 +406,6 @@ impl Catalog for MutableCatalog {
             .remove_marked_deleted_table_indexes(tenant, table_id, indexes)
             .await
             .map_err(meta_txn_error)?)
-    }
-
-    #[async_backtrace::framed]
-    async fn update_index(&self, req: UpdateIndexReq) -> Result<UpdateIndexReply> {
-        let tenant = &req.tenant;
-        let index_id = IndexId::new(req.index_id);
-        let id_ident = IndexIdIdent::new_generic(tenant, index_id);
-
-        let change = self
-            .ctx
-            .meta
-            .update_index(id_ident, req.index_meta)
-            .await
-            .map_err(meta_service_error)?;
-
-        if !change.is_changed() {
-            Err(
-                KVAppError::AppError(AppError::UnknownIndex(UnknownError::new(
-                    index_id.to_string(),
-                    func_name!(),
-                )))
-                .into(),
-            )
-        } else {
-            Ok(UpdateIndexReply {})
-        }
-    }
-
-    #[async_backtrace::framed]
-    async fn list_indexes(&self, req: ListIndexesReq) -> Result<Vec<(u64, String, IndexMeta)>> {
-        let name_id_values = self.ctx.meta.list_indexes(req).await?;
-        Ok(name_id_values
-            .into_iter()
-            .map(|(name, id, v)| (*id, name, v))
-            .collect())
-    }
-
-    #[async_backtrace::framed]
-    async fn list_index_ids_by_table_id(&self, req: ListIndexesByIdReq) -> Result<Vec<u64>> {
-        let req = ListIndexesReq::new(req.tenant, Some(req.table_id));
-        let name_id_values = self.ctx.meta.list_indexes(req).await?;
-
-        Ok(name_id_values.into_iter().map(|(_, id, _)| *id).collect())
-    }
-
-    #[async_backtrace::framed]
-    async fn list_indexes_by_table_id(
-        &self,
-        req: ListIndexesByIdReq,
-    ) -> Result<Vec<(u64, String, IndexMeta)>> {
-        let req = ListIndexesReq::new(req.tenant, Some(req.table_id));
-        self.list_indexes(req).await
     }
 
     #[async_backtrace::framed]
@@ -555,6 +434,61 @@ impl Catalog for MutableCatalog {
             .await
             .map_err(meta_service_error)?;
         Ok(res)
+    }
+
+    async fn mget_table_metas_by_ids(
+        &self,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<TableMeta>>)>> {
+        self.ctx
+            .meta
+            .mget_table_metas_by_ids(table_ids)
+            .await
+            .map_err(ErrorCode::from)
+    }
+
+    async fn list_clone_group_bindings(&self, clone_group_id: u64) -> Result<Vec<(u64, u64)>> {
+        self.ctx
+            .meta
+            .list_clone_group_bindings(clone_group_id)
+            .await
+            .map_err(ErrorCode::from)
+    }
+
+    async fn get_mv_definition(
+        &self,
+        tenant: &Tenant,
+        mv_table_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>> {
+        self.ctx
+            .meta
+            .get_mv_definition(tenant, mv_table_id)
+            .await
+            .map_err(meta_service_error)
+    }
+
+    async fn list_valid_mvs_by_source_table_id(
+        &self,
+        tenant: &Tenant,
+        source_table_id: u64,
+    ) -> Result<Vec<MVInfo>> {
+        self.ctx
+            .meta
+            .list_valid_mvs_by_source_table_id(tenant, source_table_id)
+            .await
+            .map_err(meta_service_error)
+    }
+
+    async fn list_materialized_views(
+        &self,
+        tenant: &Tenant,
+        filter: &MaterializedViewListFilter,
+    ) -> Result<Vec<ListedMaterializedView>> {
+        self.ctx
+            .meta
+            .list_materialized_views(tenant, filter)
+            .await
+            .map_err(meta_service_error)
     }
 
     async fn mget_table_names_by_ids(
@@ -633,8 +567,53 @@ impl Catalog for MutableCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<Arc<dyn Table>> {
-        let db = self.get_database(tenant, db_name).await?;
-        db.get_table(table_name).await
+        Ok(self
+            .get_table_with_db_id(tenant, db_name, table_name)
+            .await?
+            .0)
+    }
+
+    #[async_backtrace::framed]
+    async fn get_table_with_db_id(
+        &self,
+        tenant: &Tenant,
+        db_name: &str,
+        table_name: &str,
+    ) -> Result<(Arc<dyn Table>, Option<u64>)> {
+        let name = TableNameIdent::new(tenant.clone(), db_name, table_name);
+        let hints = &self.ctx.table_id_hints;
+        let hint = hints.get(&name);
+        // Most lookups resolve to what the hint tells: write it only when it changes.
+        let set_hint = |resolved: Option<TableIdHint>| {
+            if resolved != hint {
+                hints.set(&name, resolved);
+            }
+        };
+        let (db_info, table_niv) = match self.ctx.meta.get_table_with_db(&name, hint).await {
+            Ok(res) => res,
+            Err(err) => {
+                set_hint(None);
+                return Err(err.into());
+            }
+        };
+        let db = self.build_db_instance(&db_info)?;
+        let db_id = db_info.database_id.db_id;
+
+        // Only a default database keeps its tables under the names `get_table_with_db` reads.
+        if !DefaultDatabase::is_default_engine(db_info.engine()) {
+            set_hint(None);
+            return Ok((db.get_table(table_name).await?, Some(db_id)));
+        }
+        let Some(table_niv) = table_niv else {
+            set_hint(None);
+            return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
+        };
+        set_hint(Some(TableIdHint {
+            db_id,
+            table_id: table_niv.id().table_id,
+        }));
+        let table_info = DefaultDatabase::table_info(db_name, table_name, table_niv);
+        Ok((db.get_table_by_info(&table_info)?, Some(db_id)))
     }
 
     #[async_backtrace::framed]
@@ -731,20 +710,8 @@ impl Catalog for MutableCatalog {
     async fn get_drop_table_infos(
         &self,
         req: ListDroppedTableReq,
-    ) -> Result<(Vec<Arc<dyn Table>>, Vec<DroppedId>)> {
-        let ctx = DatabaseContext {
-            meta: self.ctx.meta.clone(),
-            storage_factory: self.ctx.storage_factory.clone(),
-            tenant: self.tenant.clone(),
-            disable_table_info_refresh: true,
-        };
-
-        let resp = ctx.meta.get_drop_table_infos(req).await?;
-
-        let drop_ids = resp.drop_ids.clone();
-
-        let storage = ctx.storage_factory;
-
+    ) -> Result<(Vec<TableInfo>, Vec<DroppedId>)> {
+        let resp = self.ctx.meta.get_drop_table_infos(req).await?;
         let mut tables = vec![];
         for (db_name_ident, niv) in resp.vacuum_tables {
             let table_info = TableInfo::new_full(
@@ -755,9 +722,9 @@ impl Catalog for MutableCatalog {
                 self.info(),
                 DatabaseType::NormalDB,
             );
-            tables.push(storage.get_table(&table_info, ctx.disable_table_info_refresh)?);
+            tables.push(table_info);
         }
-        Ok((tables, drop_ids))
+        Ok((tables, resp.drop_ids))
     }
 
     async fn gc_drop_tables(&self, req: GcDroppedTableReq) -> Result<usize> {
@@ -830,14 +797,15 @@ impl Catalog for MutableCatalog {
     #[async_backtrace::framed]
     async fn retryable_update_multi_table_meta(
         &self,
+        tenant: &Tenant,
         req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
-        // deal with share table
-        {
-            if req.update_table_metas.len() == 1 {
-                match req.update_table_metas[0].1.db_type.clone() {
-                    DatabaseType::NormalDB => {}
-                }
+        for (_, table_info) in &req.update_table_metas {
+            if table_info.is_shared() {
+                return Err(ErrorCode::InvalidOperation(format!(
+                    "Cannot modify shared table {}: table is READ ONLY",
+                    table_info.desc
+                )));
             }
         }
 
@@ -856,15 +824,14 @@ impl Catalog for MutableCatalog {
             .collect();
 
         info!(
-            "[CATALOG] Updating multiple table metadata: table_updates=[{}], stream_updates=[{}], copied_files_len={}, deduplicated_labels_len={}, update_temp_tables_len={}",
+            "[CATALOG] Updating multiple table metadata: table_updates=[{}], stream_updates=[{}], copied_files_len={}, update_temp_tables_len={}",
             table_updates.join("; "),
             stream_updates.join("; "),
             req.copied_files.len(),
-            req.deduplicated_labels.len(),
             req.update_temp_tables.len()
         );
         let begin = Instant::now();
-        let res = self.ctx.meta.update_multi_table_meta(req).await;
+        let res = self.ctx.meta.update_multi_table_meta(tenant, req).await;
         info!(
             "[CATALOG] Multiple table metadata update completed: elapsed_time={:?}, result={:?}",
             begin.elapsed(),
@@ -921,6 +888,10 @@ impl Catalog for MutableCatalog {
     ) -> Result<TruncateTableReply> {
         match table_info.db_type.clone() {
             DatabaseType::NormalDB => Ok(self.ctx.meta.truncate_table(req).await?),
+            DatabaseType::SharedDB => Err(ErrorCode::InvalidOperation(format!(
+                "Cannot truncate shared table {}: table is READ ONLY",
+                table_info.desc
+            ))),
         }
     }
 
@@ -1109,10 +1080,22 @@ impl Catalog for MutableCatalog {
         Ok(self.ctx.meta.set_table_lvt(name_ident, value).await?)
     }
 
+    async fn mget_table_lvts(
+        &self,
+        tenant: &Tenant,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<LeastVisibleTime>>)>> {
+        Ok(self.ctx.meta.mget_table_lvts(tenant, table_ids).await?)
+    }
+
+    async fn set_table_lvts(&self, tenant: &Tenant, updates: &[LvtUpdate]) -> Result<bool> {
+        Ok(self.ctx.meta.set_table_lvts(tenant, updates).await?)
+    }
+
     async fn get_table_lvt(
         &self,
         name_ident: &LeastVisibleTimeIdent,
-    ) -> Result<Option<LeastVisibleTime>> {
+    ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         Ok(self.ctx.meta.get_table_lvt(name_ident).await?)
     }
 

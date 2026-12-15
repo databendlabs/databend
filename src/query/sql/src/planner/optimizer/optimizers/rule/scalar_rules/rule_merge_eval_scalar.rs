@@ -24,6 +24,8 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::EvalScalar;
+use crate::plans::FunctionCall;
+use crate::plans::LambdaFunc;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
@@ -86,6 +88,7 @@ fn try_merge_eval_scalars(
         let mut composer = TrivialComposer {
             down_items: &down_eval_scalar.items,
             supported: true,
+            type_changed: false,
         };
         let mut scalar = item.scalar.clone();
         composer.visit(&mut scalar)?;
@@ -126,10 +129,17 @@ fn try_merge_eval_scalars(
 struct TrivialComposer<'a> {
     down_items: &'a [ScalarItem],
     supported: bool,
+    /// Whether the type of an expression visited since the enclosing call started changed.
+    /// A call's return type depends only on its argument types, so it is resolved again
+    /// only when one of them changed.
+    type_changed: bool,
 }
 
-impl<'a> VisitorMut<'a> for TrivialComposer<'_> {
-    fn visit(&mut self, expr: &'a mut ScalarExpr) -> Result<()> {
+impl VisitorMut<'_> for TrivialComposer<'_> {
+    fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
+        if !self.supported {
+            return Ok(());
+        }
         if let ScalarExpr::BoundColumnRef(column) = expr
             && let Some(item) = self
                 .down_items
@@ -140,6 +150,7 @@ impl<'a> VisitorMut<'a> for TrivialComposer<'_> {
                 ScalarExpr::BoundColumnRef(_)
                 | ScalarExpr::ConstantExpr(_)
                 | ScalarExpr::TypedConstantExpr(_, _) => {
+                    self.type_changed |= expr.data_type() != item.scalar.data_type();
                     *expr = item.scalar.clone();
                 }
                 _ => self.supported = false,
@@ -147,6 +158,34 @@ impl<'a> VisitorMut<'a> for TrivialComposer<'_> {
             return Ok(());
         }
         walk_expr_mut(self, expr)
+    }
+
+    fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+        let outer_type_changed = std::mem::take(&mut self.type_changed);
+        for argument in &mut function.arguments {
+            self.visit(argument)?;
+        }
+        if self.type_changed {
+            let return_type = function.return_type.clone();
+            function.refresh_return_type()?;
+            self.type_changed = function.return_type != return_type;
+        }
+        self.type_changed |= outer_type_changed;
+        Ok(())
+    }
+
+    fn visit_lambda_function(&mut self, lambda: &mut LambdaFunc) -> Result<()> {
+        let outer_type_changed = std::mem::take(&mut self.type_changed);
+        for argument in &mut lambda.args {
+            self.visit(argument)?;
+        }
+        if self.type_changed {
+            let return_type = lambda.return_type.clone();
+            lambda.refresh_return_type()?;
+            self.type_changed = lambda.return_type != return_type;
+        }
+        self.type_changed |= outer_type_changed;
+        Ok(())
     }
 }
 
@@ -198,19 +237,22 @@ mod tests {
     use crate::Visibility;
     use crate::plans::BoundColumnRef;
     use crate::plans::ConstantExpr;
-    use crate::plans::FunctionCall;
 
     fn int_type() -> DataType {
         DataType::Number(NumberDataType::Int64)
     }
 
     fn column(index: Symbol) -> ScalarExpr {
+        typed_column(index, int_type().wrap_nullable())
+    }
+
+    fn typed_column(index: Symbol, data_type: DataType) -> ScalarExpr {
         BoundColumnRef {
             span: None,
             column: ColumnBindingBuilder::new(
                 index.to_string(),
                 index,
-                Box::new(int_type().wrap_nullable()),
+                Box::new(data_type),
                 Visibility::Visible,
             )
             .build(),
@@ -275,12 +317,12 @@ mod tests {
         };
         let up = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(lower_index)],
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        lower_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };
@@ -298,6 +340,39 @@ mod tests {
     }
 
     #[test]
+    fn refreshes_function_type_after_composing_column_reference() -> Result<()> {
+        let input_index = Symbol::new(0);
+        let lower_index = Symbol::new(1);
+        let output_index = Symbol::new(2);
+        let input = [input_index].into_iter().collect();
+        let down = EvalScalar {
+            items: vec![ScalarItem {
+                scalar: typed_column(input_index, int_type()),
+                index: lower_index,
+            }],
+        };
+        let up = EvalScalar {
+            items: vec![ScalarItem {
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "gte".to_string(), vec![], vec![
+                        column(lower_index),
+                        typed_column(input_index, int_type()),
+                    ])
+                    .unwrap(),
+                ),
+                index: output_index,
+            }],
+        };
+
+        let merged = try_merge_eval_scalars(&up, &down, &input)?.unwrap();
+        let ScalarExpr::FunctionCall(function) = &merged.items[0].scalar else {
+            panic!("expected the upper function to remain")
+        };
+        assert_eq!(function.return_type.as_ref(), &DataType::Boolean);
+        Ok(())
+    }
+
+    #[test]
     fn composes_constant_into_upper_expression() -> Result<()> {
         let input = ColumnSet::new();
         let lower_index = Symbol::new(1);
@@ -307,12 +382,12 @@ mod tests {
         };
         let up = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(lower_index)],
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        lower_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: output_index,
             }],
         };
@@ -347,12 +422,12 @@ mod tests {
         let input = [input_index].into_iter().collect();
         let down = EvalScalar {
             items: vec![ScalarItem {
-                scalar: ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: "is_not_null".to_string(),
-                    params: vec![],
-                    arguments: vec![column(input_index)],
-                }),
+                scalar: ScalarExpr::FunctionCall(
+                    FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![column(
+                        input_index,
+                    )])
+                    .unwrap(),
+                ),
                 index: lower_index,
             }],
         };

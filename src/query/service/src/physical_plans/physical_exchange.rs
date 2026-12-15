@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
@@ -20,9 +21,8 @@ use databend_common_expression::ConstantFolder;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::executor::physical_plans::FragmentKind;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::format::ExchangeFormatter;
@@ -95,7 +95,7 @@ impl IPhysicalPlan for Exchange {
 impl PhysicalPlanBuilder {
     pub async fn build_exchange(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         exchange: &databend_common_sql::plans::Exchange,
         mut required: ColumnSet,
     ) -> Result<PhysicalPlan> {
@@ -104,7 +104,7 @@ impl PhysicalPlanBuilder {
         | databend_common_sql::plans::Exchange::GlobalHash(exprs) = exchange
         {
             for expr in exprs {
-                required.extend(expr.used_columns());
+                expr.collect_used_columns(&mut required);
             }
         }
 
@@ -116,20 +116,18 @@ impl PhysicalPlanBuilder {
         let kind = match exchange {
             databend_common_sql::plans::Exchange::NodeToNodeHash(scalars) => {
                 for scalar in scalars {
-                    let expr = scalar
-                        .type_check(input_schema.as_ref())?
-                        .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
-                    let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                    let expr = scalar.type_check_in(input_schema.as_ref())?;
+                    let (expr, _) =
+                        ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                     keys.push(expr.as_remote_expr());
                 }
                 FragmentKind::Normal
             }
             databend_common_sql::plans::Exchange::GlobalHash(scalars) => {
                 for scalar in scalars {
-                    let expr = scalar
-                        .type_check(input_schema.as_ref())?
-                        .project_column_ref(|index| input_schema.index_of(&index.to_string()))?;
-                    let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                    let expr = scalar.type_check_in(input_schema.as_ref())?;
+                    let (expr, _) =
+                        ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                     keys.push(expr.as_remote_expr());
                 }
                 FragmentKind::GlobalShuffle

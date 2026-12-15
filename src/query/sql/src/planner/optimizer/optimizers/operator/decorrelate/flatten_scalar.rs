@@ -14,6 +14,7 @@
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::conversion::classify_conversion;
 
 use super::DerivedColumnScope;
 use crate::ColumnSet;
@@ -25,7 +26,9 @@ use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::FunctionCall;
 use crate::plans::ScalarExpr;
+use crate::plans::UDAFCall;
 use crate::plans::UDFCall;
+use crate::plans::UDFLambdaCall;
 
 impl SubqueryDecorrelatorOptimizer {
     #[recursive::recursive]
@@ -40,22 +43,38 @@ impl SubqueryDecorrelatorOptimizer {
                 let column_binding = bound_column.column.clone();
                 if correlated_columns.contains(&column_binding.index) {
                     let index = derived_columns.must_resolve(column_binding.index)?;
-                    let metadata = self.metadata.read();
+                    let metadata = self.ctx.metadata_read();
                     let column_entry = metadata.column(index);
-                    return Ok(ScalarExpr::BoundColumnRef(BoundColumnRef {
+                    let data_type = column_entry.data_type();
+                    let column = ScalarExpr::BoundColumnRef(BoundColumnRef {
                         span: scalar.span(),
                         column: ColumnBindingBuilder::new(
                             column_entry.name(),
                             index,
-                            Box::new(column_entry.data_type()),
+                            Box::new(data_type.clone()),
                             column_binding.visibility,
                         )
                         .build(),
-                    }));
+                    });
+                    // An inner column reused for an outer column via `inner = outer`
+                    // may have a narrower type, e.g. without NULL. Keep the outer
+                    // type so the types of enclosing expressions hold.
+                    let outer_type = *column_binding.data_type;
+                    if outer_type != data_type
+                        && classify_conversion(&data_type, &outer_type).is_lossless_injective()
+                    {
+                        return Ok(ScalarExpr::CastExpr(CastExpr {
+                            span: scalar.span(),
+                            is_try: false,
+                            argument: Box::new(column),
+                            target_type: Box::new(outer_type),
+                        }));
+                    }
+                    return Ok(column);
                 }
                 Ok(scalar.clone())
             }
-            ScalarExpr::ConstantExpr(_) => Ok(scalar.clone()),
+            ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(_, _) => Ok(scalar.clone()),
             ScalarExpr::AggregateFunction(agg) => {
                 let mut args = Vec::with_capacity(agg.args.len());
                 for arg in &agg.args {
@@ -69,7 +88,6 @@ impl SubqueryDecorrelatorOptimizer {
                             correlated_columns,
                             derived_columns,
                         )?,
-                        is_reuse_index: desc.is_reuse_index,
                         nulls_first: desc.nulls_first,
                         asc: desc.asc,
                     });
@@ -96,7 +114,16 @@ impl SubqueryDecorrelatorOptimizer {
                     func_name: func.func_name.clone(),
                     params: func.params.clone(),
                     arguments,
+                    return_type: func.return_type.clone(),
                 }))
+            }
+            ScalarExpr::LambdaFunction(lambda) => {
+                let args = lambda
+                    .args
+                    .iter()
+                    .map(|arg| self.flatten_scalar(arg, correlated_columns, derived_columns))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ScalarExpr::LambdaFunction(lambda.with_args(args)?))
             }
             ScalarExpr::CastExpr(cast_expr) => {
                 let scalar =
@@ -119,6 +146,7 @@ impl SubqueryDecorrelatorOptimizer {
                     name: udf.name.clone(),
                     handler: udf.handler.clone(),
                     headers: udf.headers.clone(),
+                    external_access_integrations: udf.external_access_integrations.clone(),
                     display_name: udf.display_name.clone(),
                     udf_type: udf.udf_type.clone(),
                     arg_types: udf.arg_types.clone(),
@@ -126,8 +154,40 @@ impl SubqueryDecorrelatorOptimizer {
                     arguments,
                 }))
             }
-            _ => Err(ErrorCode::Internal(
-                "Invalid scalar for flattening subquery",
+            ScalarExpr::UDAFCall(udaf) => {
+                let arguments = udaf
+                    .arguments
+                    .iter()
+                    .map(|arg| self.flatten_scalar(arg, correlated_columns, derived_columns))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(ScalarExpr::UDAFCall(UDAFCall {
+                    span: udaf.span,
+                    name: udaf.name.clone(),
+                    display_name: udaf.display_name.clone(),
+                    arg_types: udaf.arg_types.clone(),
+                    state_fields: udaf.state_fields.clone(),
+                    return_type: udaf.return_type.clone(),
+                    arguments,
+                    udf_type: udaf.udf_type.clone(),
+                }))
+            }
+            ScalarExpr::UDFLambdaCall(udf) => {
+                let scalar =
+                    self.flatten_scalar(&udf.scalar, correlated_columns, derived_columns)?;
+                Ok(ScalarExpr::UDFLambdaCall(UDFLambdaCall {
+                    span: udf.span,
+                    func_name: udf.func_name.clone(),
+                    scalar: Box::new(scalar),
+                }))
+            }
+            ScalarExpr::WindowFunction(_) => Err(ErrorCode::SemanticError(
+                "Window functions are not supported while flattening correlated subqueries",
+            )),
+            ScalarExpr::SubqueryExpr(_) => Err(ErrorCode::Internal(
+                "Nested subqueries must be decorrelated before flattening correlated subqueries",
+            )),
+            ScalarExpr::AsyncFunctionCall(_) => Err(ErrorCode::SemanticError(
+                "Async functions are not supported while flattening correlated subqueries",
             )),
         }
     }

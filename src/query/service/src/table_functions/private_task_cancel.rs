@@ -16,6 +16,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use chrono::DateTime;
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -123,7 +124,7 @@ impl Table for PrivateTaskCancelTable {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(
             |output| PrivateTaskCancelSource::create(ctx.clone(), output, self.task_name.clone()),
@@ -207,8 +208,24 @@ impl PrivateTaskCancelSource {
 impl AsyncSource for PrivateTaskCancelSource {
     const NAME: &'static str = FUNCTION_NAME;
 
+    fn generate<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> futures::future::BoxFuture<'async_trait, Result<Option<DataBlock>>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.generate_boxed()
+    }
+}
+impl PrivateTaskCancelSource {
+    fn generate_boxed<'a>(
+        &'a mut self,
+    ) -> futures::future::BoxFuture<'a, Result<Option<DataBlock>>> {
+        Box::pin(self.generate_inner())
+    }
     #[async_backtrace::framed]
-    async fn generate(&mut self) -> Result<Option<DataBlock>> {
+    async fn generate_inner(&mut self) -> Result<Option<DataBlock>> {
         if self.finished {
             return Ok(None);
         }

@@ -29,7 +29,6 @@ use databend_common_io::prelude::BinaryDisplayFormat;
 use databend_common_io::prelude::OutputFormatSettings;
 use geozero::ToJson;
 use geozero::wkb::Ewkb;
-use jsonb::RawJsonb;
 
 use crate::OutputCommonSettings;
 use crate::field_encoder::FieldEncoderBytes;
@@ -70,7 +69,10 @@ impl FieldEncoderJSON {
         out_buf: &mut Vec<u8>,
     ) -> Result<()> {
         match &column {
-            Column::Nullable(box c) => self.write_nullable(c, row_index, out_buf)?,
+            Column::Encoded(c) => c.with_row(row_index, |column, row| {
+                self.write_field(column, row, out_buf)
+            })?,
+            Column::Nullable(deref!(c)) => self.write_nullable(c, row_index, out_buf)?,
 
             Column::Binary(c) => {
                 let buf = unsafe { c.index_unchecked(row_index) };
@@ -85,18 +87,16 @@ impl FieldEncoderJSON {
             Column::Date(..)
             | Column::Timestamp(..)
             | Column::TimestampTz(..)
+            | Column::TimestampNtz(..)
             | Column::Bitmap(..)
             | Column::Interval(..) => {
-                let mut buf = Vec::new();
-                self.simple
-                    .write_field(column, row_index, &mut buf, false)?;
-                self.write_string(&buf, out_buf);
+                // These fixed renderings contain no JSON escape characters.
+                out_buf.push(b'"');
+                self.simple.write_field(column, row_index, out_buf, false)?;
+                out_buf.push(b'"');
             }
 
-            Column::Variant(c) => {
-                let v = unsafe { c.index_unchecked(row_index) };
-                out_buf.extend_from_slice(RawJsonb::new(v).to_string().as_bytes());
-            }
+            Column::Variant(c) => self.simple.write_variant(c, row_index, out_buf),
             Column::Geometry(c) => {
                 let v = unsafe { c.index_unchecked(row_index) };
                 out_buf.extend_from_slice(Ewkb(v).to_json().unwrap().as_bytes())
@@ -106,8 +106,8 @@ impl FieldEncoderJSON {
                 out_buf.extend_from_slice(Ewkb(v.0).to_json().unwrap().as_bytes())
             }
 
-            Column::Array(box c) => self.write_array(c, row_index, out_buf)?,
-            Column::Map(box c) => self.write_map(c, row_index, out_buf)?,
+            Column::Array(deref!(c)) => self.write_array(c, row_index, out_buf)?,
+            Column::Map(deref!(c)) => self.write_map(c, row_index, out_buf)?,
             Column::Tuple(fields) => self.write_tuple(fields, row_index, out_buf)?,
             Column::Vector(c) => self.simple.write_vector(c, row_index, out_buf),
 
@@ -128,11 +128,11 @@ impl FieldEncoderJSON {
         row_index: usize,
         out_buf: &mut Vec<u8>,
     ) -> Result<()> {
-        if !column.validity.get_bit(row_index) {
+        if !column.validity().get_bit(row_index) {
             self.simple.write_null(out_buf);
             Ok(())
         } else {
-            self.write_field(&column.column, row_index, out_buf)
+            self.write_field(column.column(), row_index, out_buf)
         }
     }
 

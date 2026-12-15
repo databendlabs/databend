@@ -146,6 +146,9 @@ fn new_table_meta() -> mt::TableMeta {
         cluster_key: None,
         cluster_key_v2: Some((0, "(a + 2, b)".to_string())),
         cluster_key_seq: 0,
+        partition_key_seq: 0,
+        partition_key_id: None,
+        ttl: None,
         created_on: Utc.with_ymd_and_hms(2014, 11, 28, 12, 0, 9).unwrap(),
         updated_on: Utc.with_ymd_and_hms(2014, 11, 29, 12, 0, 10).unwrap(),
         comment: s("table_comment"),
@@ -170,6 +173,7 @@ fn new_table_meta() -> mt::TableMeta {
         statistics: Default::default(),
         column_mask_policy: Some(btreemap! {s("a") => s("b")}),
         column_mask_policy_columns_ids: BTreeMap::new(),
+        masking_where_use_unmasked_value: Default::default(),
         row_access_policy: None,
         row_access_policy_columns_ids: None,
         indexes: btreemap! {},
@@ -327,6 +331,7 @@ fn new_virtual_data_schema() -> ce::VirtualDataSchema {
 
 fn new_udf_server() -> databend_common_meta_app::principal::UDFServer {
     databend_common_meta_app::principal::UDFServer {
+        external_access_integrations: vec![],
         address: "http://127.0.0.1:8888".to_string(),
         handler: "isempty".to_string(),
         headers: BTreeMap::from([
@@ -378,6 +383,36 @@ fn test_pb_from_to() -> anyhow::Result<()> {
     let p = lvt.to_pb();
     let got = mt::LeastVisibleTime::from_pb(p)?;
     assert_eq!(lvt, got);
+
+    Ok(())
+}
+
+/// Table metadata written by a newer release may carry a `BLOOM` table index
+/// (`index_type = 4`). This release must still decode that metadata, so the
+/// table remains visible to listing and `SHOW CREATE TABLE`, while any
+/// unknown value is rejected as before.
+#[test]
+fn test_table_index_type_bloom_placeholder() -> anyhow::Result<()> {
+    let mut index = new_table_index();
+    index.index_type = TableIndexType::Bloom;
+    index.options = btreemap! {s("filter_type") => s("binary_fuse32")};
+
+    let mut p = index.to_pb();
+    assert_eq!(p.index_type, 4);
+    let got = mt::TableIndex::from_pb(p.clone())?;
+    assert_eq!(index, got);
+    assert_eq!(got.index_type.to_string(), "BLOOM");
+
+    let mut tbl = new_table_meta();
+    tbl.indexes.insert(index.name.clone(), index);
+    let got = mt::TableMeta::from_pb(tbl.to_pb())?;
+    assert_eq!(tbl, got);
+
+    p.index_type = 99;
+    assert_eq!(
+        Incompatible::new(s("invalid IndexType: 99")),
+        mt::TableIndex::from_pb(p).unwrap_err()
+    );
 
     Ok(())
 }

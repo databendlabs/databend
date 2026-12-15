@@ -10,8 +10,9 @@ edition = { workspace = true }
 base64 = { workspace = true }
 bincode = { workspace = true }
 borsh = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
 databend-common-base = { workspace = true }
 databend-common-exception = { workspace = true }
 databend-common-timezone = { workspace = true }
@@ -26,7 +27,6 @@ jiff = { workspace = true }
 lexical-core = { workspace = true }
 micromarshal = { workspace = true }
 roaring = { workspace = true }
-scroll = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 wkt = { workspace = true }
@@ -34,6 +34,7 @@ wkt = { workspace = true }
 [dev-dependencies]
 aho-corasick = { workspace = true }
 anyhow = { workspace = true }
+proptest = { workspace = true }
 rand = { workspace = true }
 rmp-serde = { workspace = true }
 

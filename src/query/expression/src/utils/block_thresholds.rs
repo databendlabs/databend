@@ -18,6 +18,13 @@ use databend_common_io::constants::DEFAULT_BLOCK_PER_SEGMENT;
 use databend_common_io::constants::DEFAULT_BLOCK_ROW_COUNT;
 
 const MAX_BYTES_PER_BLOCK_FACTOR: usize = 2;
+/// Bytes of a vector value: an `f32`, as the index and k-means hold it.
+const VECTOR_VALUE_BYTES: usize = 4;
+/// Default target for a vector block: 1 GiB uncompressed across all columns.
+pub const DEFAULT_VECTOR_BLOCK_SIZE: usize = 1 << 30;
+/// Most rows the default size targets, cut from 400,000: low-dimension blocks do
+/// not grow beyond it.
+const MAX_DEFAULT_VECTOR_BLOCK_ROWS: usize = 500_000;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BlockThresholds {
@@ -57,7 +64,7 @@ impl BlockThresholds {
         BlockThresholds {
             max_rows_per_block,
             min_rows_per_block: Self::min_block_threshold(max_rows_per_block),
-            max_bytes_per_block: bytes_per_block * MAX_BYTES_PER_BLOCK_FACTOR,
+            max_bytes_per_block: bytes_per_block.saturating_mul(MAX_BYTES_PER_BLOCK_FACTOR),
             min_bytes_per_block: Self::min_block_threshold(bytes_per_block),
             max_compressed_per_block,
             min_compressed_per_block: Self::min_block_threshold(max_compressed_per_block),
@@ -74,14 +81,14 @@ impl BlockThresholds {
 
     #[inline]
     pub fn set_bytes_per_block(mut self, bytes_per_block: usize) -> Self {
-        self.max_bytes_per_block = bytes_per_block * MAX_BYTES_PER_BLOCK_FACTOR;
+        self.max_bytes_per_block = bytes_per_block.saturating_mul(MAX_BYTES_PER_BLOCK_FACTOR);
         self.min_bytes_per_block = Self::min_block_threshold(bytes_per_block);
         self
     }
 
     #[inline]
     pub fn min_block_threshold(value: usize) -> usize {
-        (value * 4).div_ceil(5)
+        value - value / 5
     }
 
     #[inline]
@@ -96,6 +103,18 @@ impl BlockThresholds {
             || file_size >= self.min_compressed_per_block
     }
 
+    /// Compaction may leave a full block untouched, even below the vector row threshold.
+    #[inline]
+    pub fn should_build_vector_index(
+        &self,
+        build_threshold: usize,
+        row_count: usize,
+        block_size: usize,
+        file_size: usize,
+    ) -> bool {
+        row_count >= build_threshold || self.check_perfect_block(row_count, block_size, file_size)
+    }
+
     #[inline]
     pub fn check_perfect_segment(
         &self,
@@ -105,9 +124,18 @@ impl BlockThresholds {
         total_compressed: usize,
     ) -> bool {
         total_blocks >= self.block_per_segment
-            && (total_rows >= self.min_rows_per_block * self.block_per_segment
-                || total_bytes >= self.min_bytes_per_block * self.block_per_segment
-                || total_compressed >= self.min_compressed_per_block * self.block_per_segment)
+            && (total_rows
+                >= self
+                    .min_rows_per_block
+                    .saturating_mul(self.block_per_segment)
+                || total_bytes
+                    >= self
+                        .min_bytes_per_block
+                        .saturating_mul(self.block_per_segment)
+                || total_compressed
+                    >= self
+                        .min_compressed_per_block
+                        .saturating_mul(self.block_per_segment))
     }
 
     #[inline]
@@ -117,7 +145,8 @@ impl BlockThresholds {
 
     #[inline]
     pub fn check_for_compact(&self, row_count: usize, block_size: usize) -> bool {
-        row_count < 2 * self.min_rows_per_block && block_size < 2 * self.min_bytes_per_block
+        row_count < self.min_rows_per_block.saturating_mul(2)
+            && block_size < self.min_bytes_per_block.saturating_mul(2)
     }
 
     #[inline]
@@ -129,25 +158,93 @@ impl BlockThresholds {
 
     #[inline]
     pub fn check_too_large(&self, row_count: usize, block_size: usize) -> bool {
-        row_count > 2 * self.min_rows_per_block || block_size > self.max_bytes_per_block
+        row_count > self.min_rows_per_block.saturating_mul(2)
+            || block_size > self.max_bytes_per_block
     }
 
     #[inline]
     pub fn calc_compact_block_num(&self, total_rows: usize, total_bytes: usize) -> usize {
-        let block_num_by_rows = if total_rows >= 2 * self.min_rows_per_block {
+        let block_num_by_rows = if total_rows >= self.min_rows_per_block.saturating_mul(2) {
             (total_rows / self.max_rows_per_block).max(2)
         } else {
             1
         };
 
         let bytes_per_block = self.max_bytes_per_block / MAX_BYTES_PER_BLOCK_FACTOR;
-        let block_num_by_bytes = if total_bytes >= 2 * self.min_bytes_per_block {
+        let block_num_by_bytes = if total_bytes >= self.min_bytes_per_block.saturating_mul(2) {
             (total_bytes / bytes_per_block).max(2)
         } else {
             1
         };
 
         block_num_by_rows.max(block_num_by_bytes).min(total_rows)
+    }
+
+    /// Thresholds the ordered compact builder cuts recluster output with.
+    ///
+    /// `rows_per_block` and `bytes_per_block` are the task-scaled targets from
+    /// [`Self::calc_rows_for_recluster`]; the builder cuts a block once it reaches 80% of
+    /// a target. The targets never go below the table's own, so whichever dimension
+    /// triggers the cut also satisfies the table's [`Self::check_large_enough`]. A task may
+    /// grow blocks past the table thresholds to approach the compressed-size target, but
+    /// never shrink them: smaller output is "not full" everywhere else, and a constant-key
+    /// block among it would never become terminal and be reclustered again and again.
+    #[inline]
+    pub fn recluster_output_thresholds(
+        &self,
+        rows_per_block: usize,
+        bytes_per_block: usize,
+    ) -> BlockThresholds {
+        let table_bytes_per_block = self
+            .max_bytes_per_block
+            .div_ceil(MAX_BYTES_PER_BLOCK_FACTOR);
+        self.set_rows_per_block(rows_per_block.max(self.max_rows_per_block))
+            .set_bytes_per_block(bytes_per_block.max(table_bytes_per_block))
+    }
+
+    /// `(bytes, most rows)` that the blocks recluster writes for a vector cluster key
+    /// target, for the `vector_block_size` table option (`None` when unset). `None`
+    /// for 0: block thresholds apply.
+    #[inline]
+    pub fn vector_block_targets(block_size: Option<usize>) -> Option<(usize, usize)> {
+        match block_size {
+            Some(0) => None,
+            Some(size) => Some((size, DEFAULT_BLOCK_ROW_COUNT)),
+            None => Some((DEFAULT_VECTOR_BLOCK_SIZE, MAX_DEFAULT_VECTOR_BLOCK_ROWS)),
+        }
+    }
+
+    /// Fewest rows of a default-size block of a table with only a `dimension`-dim
+    /// `f32` vector: 80% of the targeted rows.
+    #[inline]
+    pub fn default_vector_min_rows(dimension: usize) -> usize {
+        let rows = DEFAULT_VECTOR_BLOCK_SIZE / dimension.max(1).saturating_mul(VECTOR_VALUE_BYTES);
+        Self::min_block_threshold(rows.clamp(1, MAX_DEFAULT_VECTOR_BLOCK_ROWS))
+    }
+
+    /// Raises the `(rows, bytes)` per block `targets` to blocks of about the bytes of
+    /// `vector_targets` (see [`Self::vector_block_targets`]), with at most its rows:
+    /// wide rows give fewer rows a block. Never below `targets`; bytes scale too.
+    #[inline]
+    pub fn raise_recluster_targets(
+        total_rows: usize,
+        total_bytes: usize,
+        targets: (usize, usize),
+        vector_targets: Option<(usize, usize)>,
+    ) -> (usize, usize) {
+        let Some((block_bytes, max_rows)) = vector_targets else {
+            return targets;
+        };
+        let block_bytes = block_bytes.max(1);
+        // The nearest number of blocks, so blocks average `block_bytes`.
+        let block_nums = (total_bytes.saturating_add(block_bytes / 2) / block_bytes)
+            .max(total_rows.div_ceil(max_rows.max(1)))
+            .max(1);
+        let rows = total_rows.div_ceil(block_nums);
+        if rows <= targets.0 {
+            return targets;
+        }
+        (rows, total_bytes.div_ceil(block_nums))
     }
 
     /// Calculates the optimal rows and bytes per block based on total data size and row count.
@@ -168,45 +265,42 @@ impl BlockThresholds {
         total_bytes: usize,
         total_compressed: usize,
     ) -> (usize, usize) {
-        debug_assert!(total_rows > 0);
+        debug_assert!(total_rows > 0 && total_bytes > 0 && total_compressed > 0);
 
         let default_bytes_per_block = self
             .max_bytes_per_block
             .div_ceil(MAX_BYTES_PER_BLOCK_FACTOR);
         // Check if the data is compact enough to skip further calculations.
         if self.check_for_compact(total_rows, total_bytes)
-            && total_compressed < 2 * self.min_compressed_per_block
+            && total_compressed < self.min_compressed_per_block.saturating_mul(2)
         {
             return (total_rows, default_bytes_per_block);
         }
 
         let block_num_by_rows = std::cmp::max(total_rows / self.min_rows_per_block, 1);
         let block_num_by_compressed = total_compressed.div_ceil(self.max_compressed_per_block);
-        // If row-based block count exceeds compressed-based block count, use max rows per block.
-        if block_num_by_rows >= block_num_by_compressed {
-            return (self.max_rows_per_block, default_bytes_per_block);
-        }
 
-        let bytes_per_block = total_bytes.div_ceil(block_num_by_compressed);
-        // Adjust the number of blocks based on block size thresholds.
-        let max_bytes_per_block =
-            default_bytes_per_block + default_bytes_per_block.min(DEFAULT_BLOCK_BUFFER_SIZE);
-        if bytes_per_block > max_bytes_per_block {
-            // Case 1: If the block size is too bigger.
-            let bytes_per_block = max_bytes_per_block;
-            let block_nums = total_bytes.div_ceil(bytes_per_block);
-            (total_rows.div_ceil(block_nums).max(1), bytes_per_block)
-        } else if bytes_per_block < self.min_bytes_per_block {
-            // Case 2: If the block size is too smaller.
-            let bytes_per_block = self.min_bytes_per_block;
-            let block_nums = std::cmp::max(total_bytes / bytes_per_block, 1);
-            (total_rows.div_ceil(block_nums).max(1), bytes_per_block)
+        let max_bytes_per_block = default_bytes_per_block
+            .saturating_add(default_bytes_per_block.min(DEFAULT_BLOCK_BUFFER_SIZE));
+        let min_block_num_by_bytes = total_bytes.div_ceil(max_bytes_per_block);
+
+        // When rows require the most blocks, preserve the row-based sizing decision.
+        let block_nums = if block_num_by_rows >= block_num_by_compressed
+            && block_num_by_rows >= min_block_num_by_bytes
+        {
+            block_num_by_rows
         } else {
-            // Case 3: Otherwise, use the compressed-based block count.
-            (
-                total_rows.div_ceil(block_num_by_compressed).max(1),
-                bytes_per_block,
-            )
-        }
+            // Otherwise, choose the block count closest to the compressed-size target while
+            // keeping the uncompressed block size within the configured range.
+            let max_block_num_by_bytes =
+                (total_bytes / self.min_bytes_per_block).max(min_block_num_by_bytes);
+            block_num_by_compressed.clamp(min_block_num_by_bytes, max_block_num_by_bytes)
+        };
+        let block_nums = block_nums.max(1);
+
+        (
+            total_rows.div_ceil(block_nums),
+            total_bytes.div_ceil(block_nums),
+        )
     }
 }

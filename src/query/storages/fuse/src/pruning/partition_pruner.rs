@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use databend_common_expression::Constant;
@@ -26,25 +27,26 @@ use databend_common_expression::Scalar;
 use databend_common_expression::expr::Cast;
 use databend_common_expression::expr::ColumnRef;
 use databend_common_expression::expr::FunctionCall;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::visit_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::plans::ComparisonOp;
-use databend_common_statistics::HistogramBounds;
-use databend_common_statistics::HistogramRangeBounds;
-use databend_storages_common_table_meta::meta::ClusterStatistics;
+use databend_common_statistics::StatRangeBounds;
+use databend_storages_common_table_meta::meta::PartitionStatistics;
 
 use crate::statistics::partition_values;
 
 #[derive(Clone)]
 pub struct PartitionPruningInfo {
-    pub cluster_key_id: u32,
-    pub partition_keys: Vec<RemoteExpr<String>>,
+    /// Aligned with `PartitionStatistics::values`. `None` marks a session-dependent key
+    /// from a table defined before PARTITION BY rejected them; it is not used for pruning.
+    pub partition_keys: Vec<Option<RemoteExpr<String>>>,
+    pub partition_key_id: Option<u32>,
 }
 
 pub struct PartitionPruner {
-    cluster_key_id: u32,
-    partition_keys: Vec<Expr<String>>,
+    partition_keys: Vec<Option<Expr<String>>>,
+    partition_key_id: Option<u32>,
     filter: Expr<String>,
     func_ctx: FunctionContext,
 }
@@ -57,7 +59,7 @@ impl PartitionPruner {
     ) -> Option<Self> {
         let filter = filter?.clone();
         let info = info?;
-        if info.partition_keys.is_empty() {
+        if info.partition_keys.iter().all(Option::is_none) {
             return None;
         }
 
@@ -65,31 +67,39 @@ impl PartitionPruner {
             .partition_keys
             .into_iter()
             .map(|expr| {
-                ConstantFolder::fold(
-                    &expr.as_expr(&BUILTIN_FUNCTIONS),
-                    &func_ctx,
-                    &BUILTIN_FUNCTIONS,
-                )
-                .0
+                expr.map(|expr| {
+                    ConstantFolder::fold(
+                        Cow::Owned(expr.as_expr(&BUILTIN_FUNCTIONS)),
+                        &func_ctx,
+                        &BUILTIN_FUNCTIONS,
+                    )
+                    .0
+                    .into_owned()
+                })
             })
             .collect();
 
         Some(Self {
-            cluster_key_id: info.cluster_key_id,
             partition_keys,
+            partition_key_id: info.partition_key_id,
             filter,
             func_ctx,
         })
     }
 
-    pub fn should_keep(&self, stats: Option<&ClusterStatistics>) -> bool {
+    pub fn should_keep(&self, stats: Option<&PartitionStatistics>) -> bool {
         let Some(values) =
-            partition_values(stats, Some(self.cluster_key_id), self.partition_keys.len())
+            partition_values(stats, self.partition_keys.len(), self.partition_key_id)
         else {
             return true;
         };
 
-        let replacements = self.partition_keys.iter().zip(values).collect::<Vec<_>>();
+        let replacements = self
+            .partition_keys
+            .iter()
+            .zip(values)
+            .filter_map(|(expr, value)| Some((expr.as_ref()?, value)))
+            .collect();
         let mut visitor = PartitionPredicateRewriter {
             replacements,
             func_ctx: &self.func_ctx,
@@ -100,10 +110,11 @@ impl PartitionPruner {
         let filter = visit_expr(&self.filter, &mut visitor)
             .unwrap()
             .unwrap_or_else(|| self.filter.clone());
-        let (filter, _) = ConstantFolder::fold(&filter, &self.func_ctx, &BUILTIN_FUNCTIONS);
+        let (filter, _) =
+            ConstantFolder::fold(Cow::Owned(filter), &self.func_ctx, &BUILTIN_FUNCTIONS);
 
         !matches!(
-            filter,
+            filter.as_ref(),
             Expr::Constant(Constant {
                 scalar: Scalar::Boolean(false),
                 ..
@@ -180,23 +191,17 @@ impl PartitionPredicateRewriter<'_> {
             scalar: partition_value.clone(),
             data_type: partition_expr.data_type().clone(),
         });
-        let Ok(equality) = check_function(
-            None,
-            "eq",
-            &[],
-            &[partition_expr.clone(), expected],
-            &BUILTIN_FUNCTIONS,
-        ) else {
+        let Ok(equality) = local_fn!("eq").call(vec![partition_expr.clone(), expected]) else {
             return true;
         };
         let (equality, _) = ConstantFolder::fold_with_domain(
-            &equality,
+            Cow::Owned(equality),
             input_domains,
             self.func_ctx,
             &BUILTIN_FUNCTIONS,
         );
         !matches!(
-            equality,
+            equality.as_ref(),
             Expr::Constant(Constant {
                 scalar: Scalar::Boolean(false),
                 ..
@@ -221,31 +226,17 @@ fn predicate_domain(constraints: &[RangeConstraint<String>]) -> Option<Domain> {
         return Some(constraint.constant.as_ref().domain(data_type));
     }
 
-    let (min, max) = Domain::full(&data_type.remove_nullable()).to_minmax();
-    let mut bounds = HistogramBounds::new(min.to_datum()?, max.to_datum()?);
+    let mut bounds = data_type.full_stat_bounds().ok()?;
     for constraint in constraints {
         let op = ComparisonOp::try_from_func_name(&constraint.operator)?;
         let value = constraint.constant.clone().to_datum()?;
         let (lower, upper) = op.range_bounds(value)?;
-        bounds = match HistogramBounds::from_range_constraint(
-            bounds.lower_bound(),
-            bounds.upper_bound(),
-            &lower,
-            &upper,
-        )
-        .ok()?
-        {
-            HistogramRangeBounds::Bounds(bounds) => bounds,
-            HistogramRangeBounds::Empty | HistogramRangeBounds::Imprecise => return None,
+        bounds = match bounds.restrict_by_range(&lower, &upper) {
+            StatRangeBounds::Bounds(bounds) => bounds,
+            StatRangeBounds::Empty | StatRangeBounds::Imprecise => return None,
         };
     }
-    Domain::from_datum(
-        data_type,
-        bounds.lower_bound().clone(),
-        bounds.upper_bound().clone(),
-        false,
-    )
-    .ok()
+    Domain::from_bounds(data_type, bounds, false).ok()
 }
 
 fn collect_conjunctive_ranges(
@@ -308,7 +299,11 @@ impl ExprVisitor<String> for PartitionPredicateRewriter<'_> {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
+    use databend_common_expression::types::DecimalScalar::Decimal64;
+    use databend_common_expression::types::DecimalScalar::Decimal128;
+    use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
 
     use super::*;
@@ -339,7 +334,7 @@ mod tests {
     }
 
     fn call(name: &str, args: Vec<Expr<String>>) -> Expr<String> {
-        check_function(None, name, &[], &args, &BUILTIN_FUNCTIONS).unwrap()
+        check_function(None, name, &[], args, &BUILTIN_FUNCTIONS).unwrap()
     }
 
     fn assert_comparison_pruned(
@@ -522,7 +517,7 @@ mod tests {
 
     #[test]
     fn test_should_keep_returns_true_for_segment_without_partition_metadata() {
-        // Segments written before PARTITION BY was added have no cluster statistics.
+        // Segments written before PARTITION BY was added have no partition statistics.
         // The pruner must keep them conservatively rather than silently dropping rows.
         let partition_expr = column_ref("p", DataType::Number(NumberDataType::Int64));
         let filter = call("eq", vec![partition_expr.clone(), {
@@ -534,13 +529,90 @@ mod tests {
         }]);
 
         let pruner = PartitionPruner {
-            cluster_key_id: 0,
-            partition_keys: vec![partition_expr],
+            partition_keys: vec![Some(partition_expr)],
+            partition_key_id: Some(1),
             filter,
             func_ctx: FunctionContext::default(),
         };
 
-        // No cluster stats at all — must keep the segment.
+        // No partition stats at all — must keep the segment.
         assert!(pruner.should_keep(None));
+
+        let old_key = PartitionStatistics::new(0, vec![Scalar::Number(2_i64.into())]);
+        assert!(pruner.should_keep(Some(&old_key)));
+        let legacy = PartitionStatistics {
+            values: old_key.values.clone(),
+            partition_key_id: None,
+        };
+        assert!(pruner.should_keep(Some(&legacy)));
+        let current_key = PartitionStatistics::new(1, old_key.values);
+        assert!(!pruner.should_keep(Some(&current_key)));
+    }
+
+    #[test]
+    fn test_prunes_with_original_position_of_context_independent_key() {
+        let key = column_ref("p", DataType::Number(NumberDataType::Int64));
+        let filter = call("eq", vec![key.clone(), int64(1)]);
+        let pruner = PartitionPruner::try_create(
+            FunctionContext::default(),
+            Some(&filter),
+            Some(PartitionPruningInfo {
+                partition_keys: vec![None, Some(key.as_remote_expr())],
+                partition_key_id: Some(1),
+            }),
+        )
+        .unwrap();
+
+        let stats =
+            |p: i64| PartitionStatistics::new(1, vec![Scalar::Date(0), Scalar::Number(p.into())]);
+        assert!(pruner.should_keep(Some(&stats(1))));
+        assert!(!pruner.should_keep(Some(&stats(2))));
+    }
+
+    #[test]
+    fn test_decimal_range_keeps_partition_at_bound() {
+        let narrow = DecimalSize::new(1, 1).unwrap();
+        let wide = DecimalSize::new(38, 10).unwrap();
+        let wide_value = 123456789012345678901234567;
+        // Range bounds pass through f64 statistics: 0.3 and -0.7 become floats
+        // just inside the decimal, and the 27-digit value is finer than an f64
+        // can hold. They must stay possible while 0.4 is still pruned.
+        for (partition, bound, possible) in [
+            (Decimal64(3, narrow), Decimal64(3, narrow), true),
+            (Decimal64(-7, narrow), Decimal64(-7, narrow), true),
+            (Decimal64(4, narrow), Decimal64(3, narrow), false),
+            (
+                Decimal128(wide_value, wide),
+                Decimal128(wide_value, wide),
+                true,
+            ),
+        ] {
+            let column = column_ref("p", DataType::Decimal(partition.size()));
+            let partition = Scalar::Decimal(partition);
+            let bound = Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Decimal(bound),
+                data_type: DataType::Decimal(bound.size()),
+            });
+            let func_ctx = FunctionContext::default();
+            let rewriter = PartitionPredicateRewriter {
+                replacements: vec![(&column, &partition)],
+                func_ctx: &func_ctx,
+            };
+            for filter in [
+                call("lte", vec![column.clone(), bound.clone()]),
+                call("and_filters", vec![
+                    call("gte", vec![column.clone(), bound.clone()]),
+                    call("lte", vec![column.clone(), bound.clone()]),
+                ]),
+            ] {
+                assert_eq!(
+                    rewriter.conjunctive_predicate_possible(&filter),
+                    possible,
+                    "{partition} with {}",
+                    filter.sql_display()
+                );
+            }
+        }
     }
 }

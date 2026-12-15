@@ -28,12 +28,12 @@ use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
 use databend_common_sql::Symbol;
 use databend_common_sql::Visibility;
+use databend_common_sql::apply_statement_settings;
 use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::planner::Binder;
 use databend_common_sql::planner::Metadata;
 use databend_common_sql::planner::plans::Filter;
 use databend_common_sql::plans::Aggregate;
-use databend_common_sql::plans::AggregateMode;
 use databend_common_sql::plans::BoundColumnRef;
 use databend_common_sql::plans::ComparisonOp;
 use databend_common_sql::plans::ConstantExpr;
@@ -71,13 +71,12 @@ pub async fn execute_sql(ctx: &Arc<QueryContext>, sql: &str) -> Result<()> {
 
 /// Get raw plan from SQL
 pub async fn raw_plan(ctx: &Arc<QueryContext>, sql: &str) -> Result<Plan> {
-    let settings = ctx.get_settings();
     let planner = Planner::new(ctx.clone());
     let extras = planner.parse_sql(sql)?;
 
     let metadata = Arc::new(parking_lot::RwLock::new(Metadata::default()));
-    let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
-
+    apply_statement_settings(ctx.clone(), &extras.statement)?;
+    let name_resolution_ctx = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
     let binder = Binder::new(
         ctx.clone(),
         CatalogManager::instance(),
@@ -114,14 +113,13 @@ pub fn create_table_bound_column_ref(
     ScalarExpr::BoundColumnRef(BoundColumnRef { column, span: None })
 }
 
-/// Creates a column reference with the given name
-pub fn create_column_function_call(name: &str) -> ScalarExpr {
-    ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "column".to_string(),
-        params: vec![],
-        arguments: vec![create_constant_string(name)],
-    })
+/// Creates a Boolean column reference named `name`, whose index is derived from
+/// the name, so that the same name gives the same column.
+pub fn create_named_boolean_column(name: &str) -> ScalarExpr {
+    let index = name
+        .bytes()
+        .fold(1000usize, |index, byte| index * 31 + byte as usize);
+    create_table_bound_column_ref(Symbol::new(index), name, DataType::Boolean, None, None)
 }
 
 /// Creates an integer constant expression
@@ -383,9 +381,9 @@ impl ExprBuilder {
             .clone()
     }
 
-    /// Create a column by name using function call
+    /// Create a Boolean column by name
     pub fn column_by_name(&self, name: &str) -> ScalarExpr {
-        create_column_function_call(name)
+        create_named_boolean_column(name)
     }
 
     /// Create an integer constant
@@ -449,33 +447,24 @@ impl ExprBuilder {
 
     /// Create an AND expression
     pub fn and(&self, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and".to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and".to_string(), vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create an OR expression
     pub fn or(&self, left: ScalarExpr, right: ScalarExpr) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "or".to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "or".to_string(), vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create a comparison expression with the given operator
     pub fn comparison(&self, left: ScalarExpr, right: ScalarExpr, op: ComparisonOp) -> ScalarExpr {
         let func_name = op.to_func_name().to_string();
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name,
-            arguments: vec![left, right],
-            params: vec![],
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, func_name, vec![], vec![left, right]).unwrap(),
+        )
     }
 
     /// Create an IF expression
@@ -485,12 +474,12 @@ impl ExprBuilder {
         then_expr: ScalarExpr,
         else_expr: ScalarExpr,
     ) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "if".to_string(),
-            arguments: vec![condition, then_expr, else_expr],
-            params: vec![],
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "if".to_string(), vec![], vec![
+                condition, then_expr, else_expr,
+            ])
+            .unwrap(),
+        )
     }
 
     /// Create a join
@@ -561,13 +550,12 @@ impl ExprBuilder {
         input: SExpr,
         group_items: Vec<ScalarItem>,
         aggregate_functions: Vec<ScalarItem>,
-        mode: AggregateMode,
     ) -> SExpr {
         let agg = Aggregate {
+            adaptive_topk_count: None,
             aggregate_functions,
             group_items,
             grouping_sets: None,
-            mode,
             from_distinct: false,
             rank_limit: None,
         };

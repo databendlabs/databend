@@ -40,7 +40,7 @@ pub enum FlightCompression {
     Zstd,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FlightKeepAliveParams {
     pub time: Option<Duration>,
     pub interval: Option<Duration>,
@@ -115,10 +115,10 @@ impl Settings {
     fn try_get_string(&self, key: &str) -> Result<String> {
         DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
 
-        unsafe { self.unchecked_try_get_string(key) }
+        self.get_string_without_mode_check(key)
     }
 
-    unsafe fn unchecked_try_get_string(&self, key: &str) -> Result<String> {
+    fn get_string_without_mode_check(&self, key: &str) -> Result<String> {
         match self.changes.get(key) {
             Some(v) => Ok(v.value.as_string()),
             None => match self.configs.get(key) {
@@ -180,7 +180,7 @@ impl Settings {
     }
 
     unsafe fn unchecked_set_setting(&self, k: String, v: String) -> Result<()> {
-        let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        let (key, value) = DefaultSettings::convert_value(k, v)?;
 
         if key == "sandbox_tenant" {
             log::info!("switch sandbox tenant to {}", value);
@@ -195,6 +195,10 @@ impl Settings {
 
     pub fn get_enable_auto_fix_missing_bloom_index(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_auto_fix_missing_bloom_index")? != 0)
+    }
+
+    pub fn get_enable_table_schema_refresh(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_table_schema_refresh")? != 0)
     }
 
     // Get max_block_size.
@@ -229,8 +233,16 @@ impl Settings {
         self.try_set_u64("max_threads", val)
     }
 
+    pub fn get_enable_experimental_clone_table(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_experimental_clone_table")? != 0)
+    }
+
     pub fn get_max_vacuum_threads(&self) -> Result<u64> {
         self.try_get_u64("max_vacuum_threads")
+    }
+
+    pub fn get_storage_delete_batch_size(&self) -> Result<u64> {
+        self.try_get_u64("storage_delete_batch_size")
     }
 
     // Get storage_fetch_part_num.
@@ -295,6 +307,11 @@ impl Settings {
     // Get flight client timeout.
     pub fn get_flight_client_timeout(&self) -> Result<u64> {
         self.try_get_u64("flight_client_timeout")
+    }
+
+    // Get the timeout for a distributed query that never receives the start command.
+    pub fn get_flight_query_leak_timeout_secs(&self) -> Result<u64> {
+        self.try_get_u64("flight_query_leak_timeout_secs")
     }
 
     pub fn get_flight_keep_alive_params(&self) -> Result<FlightKeepAliveParams> {
@@ -373,6 +390,10 @@ impl Settings {
         Ok(self.try_get_u64("quoted_ident_case_sensitive")? != 0)
     }
 
+    pub fn get_allow_unsupported_ident_case_settings(&self) -> Result<bool> {
+        Ok(self.try_get_u64("allow_unsupported_ident_case_settings")? != 0)
+    }
+
     pub fn get_max_result_rows(&self) -> Result<u64> {
         self.try_get_u64("max_result_rows")
     }
@@ -397,6 +418,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_dio")? != 0)
     }
 
+    pub fn get_filter_and_strategy(&self) -> Result<String> {
+        self.try_get_string("filter_and_strategy")
+    }
+
     /// # Safety
     pub unsafe fn get_disable_join_reorder(&self) -> Result<bool> {
         Ok(unsafe { self.unchecked_try_get_u64("disable_join_reorder") }? != 0)
@@ -404,6 +429,27 @@ impl Settings {
 
     pub fn get_max_push_down_limit(&self) -> Result<usize> {
         Ok(self.try_get_u64("max_push_down_limit")? as usize)
+    }
+
+    pub fn get_enable_top_n(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_top_n")? != 0)
+    }
+
+    pub fn get_enable_aggregate_final_top_n(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_aggregate_final_top_n")? != 0)
+    }
+
+    pub fn get_enable_heavy_hitter_aggregate(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? != 0)
+    }
+
+    /// Whether the heavy hitter aggregation skips its cost heuristics.
+    pub fn get_force_heavy_hitter_aggregate(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? == 2)
+    }
+
+    pub fn get_enable_partitioned_count_distinct(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partitioned_count_distinct")? != 0)
     }
 
     pub fn get_join_spilling_memory_ratio(&self) -> Result<usize> {
@@ -436,10 +482,6 @@ impl Settings {
 
     pub fn get_inlist_to_join_threshold(&self) -> Result<usize> {
         Ok(self.try_get_u64("inlist_to_join_threshold")? as usize)
-    }
-
-    pub fn get_nested_loop_join_threshold(&self) -> Result<u64> {
-        self.try_get_u64("nested_loop_join_threshold")
     }
 
     pub fn get_bloom_runtime_filter(&self) -> Result<bool> {
@@ -480,6 +522,10 @@ impl Settings {
 
     pub fn get_enable_mutation_block_id_repartition(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_mutation_block_id_repartition")? != 0)
+    }
+
+    pub fn get_enable_mutation_in_place_update(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_mutation_in_place_update")? != 0)
     }
 
     pub fn get_max_cte_recursive_depth(&self) -> Result<usize> {
@@ -607,12 +653,16 @@ impl Settings {
         self.try_get_string("group_by_shuffle_mode")
     }
 
-    pub fn get_enable_group_by_column_first(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_group_by_column_first")? != 0)
+    pub fn get_partial_aggregate_mode(&self) -> Result<String> {
+        self.try_get_string("partial_aggregate_mode")
     }
 
     pub fn get_grouping_sets_to_union(&self) -> Result<bool> {
         Ok(self.try_get_u64("grouping_sets_to_union")? == 1)
+    }
+
+    pub fn get_enable_cascading_grouping_sets(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_cascading_grouping_sets")? == 1)
     }
 
     pub fn get_lazy_read_threshold(&self) -> Result<u64> {
@@ -639,20 +689,20 @@ impl Settings {
         self.try_set_u64("enable_table_lock", value)
     }
 
-    pub fn get_enable_experimental_rbac_check(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_rbac_check")? != 0)
-    }
-
     pub fn get_enable_experimental_row_access_policy(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_experimental_row_access_policy")? != 0)
     }
 
+    pub fn get_enable_experimental_rbac_check(&self) -> Result<bool> {
+        Ok(self.try_get_u64(crate::ENABLE_EXPERIMENTAL_RBAC_CHECK)? != 0)
+    }
+
     pub fn get_enable_experimental_connection_privilege_check(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_connection_privilege_check")? != 0)
+        Ok(self.try_get_u64(crate::ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK)? != 0)
     }
 
     pub fn get_enable_experimental_sequence_privilege_check(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_sequence_privilege_check")? != 0)
+        Ok(self.try_get_u64(crate::ENABLE_EXPERIMENTAL_SEQUENCE_PRIVILEGE_CHECK)? != 0)
     }
 
     pub fn get_enable_expand_roles(&self) -> Result<bool> {
@@ -668,31 +718,15 @@ impl Settings {
     }
 
     pub fn get_enterprise_license(&self, version: BuildInfoRef) -> String {
-        let license = unsafe {
-            self.unchecked_try_get_string("enterprise_license")
-                .unwrap_or_default()
-        };
+        let license = self
+            .get_string_without_mode_check("enterprise_license")
+            .unwrap_or_default();
         if license.is_empty() {
             // Try load license from embedded env if failed to load from settings.
             version.embedded_license.clone()
         } else {
             license
         }
-    }
-
-    /// # Safety
-    pub unsafe fn get_deduplicate_label(&self) -> Result<Option<String>> {
-        let deduplicate_label = unsafe { self.unchecked_try_get_string("deduplicate_label")? };
-        if deduplicate_label.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(deduplicate_label))
-        }
-    }
-
-    /// # Safety
-    pub unsafe fn set_deduplicate_label(&self, val: String) -> Result<()> {
-        unsafe { self.unchecked_set_setting("deduplicate_label".to_string(), val) }
     }
 
     pub fn get_enable_distributed_copy(&self) -> Result<bool> {
@@ -705,10 +739,6 @@ impl Settings {
 
     pub fn get_enable_distributed_replace(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_replace_into")? != 0)
-    }
-
-    pub fn get_enable_distributed_compact(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_distributed_compact")? != 0)
     }
 
     pub fn get_enable_analyze_histogram(&self) -> Result<bool> {
@@ -742,6 +772,14 @@ impl Settings {
 
     pub fn get_enable_aggregating_index_scan(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_aggregating_index_scan")? != 0)
+    }
+
+    pub fn get_enable_materialized_view_rewrite(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
+    }
+
+    pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
     }
 
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
@@ -789,6 +827,22 @@ impl Settings {
         self.try_get_u64("recluster_timeout_secs")
     }
 
+    pub fn get_enable_recluster_inverted_index_merge(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_recluster_inverted_index_merge")? != 0)
+    }
+
+    pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
+    }
+
+    pub fn get_enable_range_recluster(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_range_recluster")? != 0)
+    }
+
+    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
+        self.try_get_u64("recluster_depth_reduction")
+    }
+
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {
         self.try_set_u64("recluster_block_size", val)
     }
@@ -803,10 +857,6 @@ impl Settings {
 
     pub fn get_compact_max_block_selection(&self) -> Result<u64> {
         self.try_get_u64("compact_max_block_selection")
-    }
-
-    pub fn get_enable_distributed_recluster(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_distributed_recluster")? != 0)
     }
 
     pub fn get_ddl_column_type_nullable(&self) -> Result<bool> {
@@ -827,6 +877,10 @@ impl Settings {
 
     pub fn get_prewhere_selectivity_threshold(&self) -> Result<u64> {
         self.try_get_u64("prewhere_selectivity_threshold")
+    }
+
+    pub fn get_enable_encoded_columns(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_encoded_columns")? != 0)
     }
 
     pub fn get_numeric_cast_option(&self) -> Result<String> {
@@ -905,11 +959,19 @@ impl Settings {
         Ok(self.try_get_u64("enable_auto_detect_datetime_format")? != 0)
     }
 
+    pub fn get_enable_timestamp_ntz(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
+    }
+
     pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_dst_hour_fix")? != 0)
     }
     pub fn get_disable_variant_check(&self) -> Result<bool> {
         Ok(self.try_get_u64("disable_variant_check")? != 0)
+    }
+
+    pub fn get_enable_parse_json_variant_reparse(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_parse_json_variant_reparse")? != 0)
     }
 
     pub fn get_cost_factor_hash_table_per_row(&self) -> Result<u64> {
@@ -930,10 +992,6 @@ impl Settings {
 
     pub fn get_idle_transaction_timeout_secs(&self) -> Result<u64> {
         self.try_get_u64("idle_transaction_timeout_secs")
-    }
-
-    pub fn get_use_legacy_query_executor(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_legacy_query_executor")? == 1)
     }
 
     pub fn get_enable_decimal_sum_widening(&self) -> Result<bool> {
@@ -1046,20 +1104,48 @@ impl Settings {
         Ok(self.try_get_u64("enable_prune_pipeline")? == 1)
     }
 
+    pub fn get_enable_condition_cache(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_condition_cache")? == 1)
+    }
+
     pub fn get_enable_prune_cache(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_prune_cache")? == 1)
     }
 
-    pub fn get_enable_proxy_bloom_pruning(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_proxy_bloom_pruning")? == 1)
+    pub fn get_vector_refine_factor(&self) -> Result<u64> {
+        self.try_get_u64("vector_refine_factor")
     }
 
-    pub fn get_proxy_routing_model(&self) -> Result<String> {
-        self.try_get_string("proxy_routing_model")
+    pub fn get_vector_search_ef(&self) -> Result<u64> {
+        self.try_get_u64("vector_search_ef")
+    }
+
+    pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
+        self.try_get_u64("vector_index_build_threshold")
+    }
+
+    pub fn set_vector_index_build_threshold(&self, val: u64) -> Result<()> {
+        self.try_set_u64("vector_index_build_threshold", val)
     }
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_pruning")? == 1)
+    }
+
+    pub fn get_enable_partition_cache_affinity(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partition_cache_affinity")? == 1)
+    }
+
+    pub fn get_enable_segment_zone_map(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_segment_zone_map")? == 1)
+    }
+
+    pub fn get_enable_segment_zone_map_pruning(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_segment_zone_map_pruning")? == 1)
+    }
+
+    pub fn get_segment_zone_map_full_segment_threshold(&self) -> Result<u64> {
+        self.try_get_u64("segment_zone_map_full_segment_threshold")
     }
 
     pub fn get_persist_materialized_cte(&self) -> Result<bool> {
@@ -1074,12 +1160,32 @@ impl Settings {
         self.try_get_u64("flight_connection_retry_interval")
     }
 
+    pub fn get_enable_flight_control_channel_reuse(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_flight_control_channel_reuse")? != 0)
+    }
+
     pub fn get_hash_shuffle_rows_threshold(&self) -> Result<usize> {
         Ok(self.try_get_u64("hash_shuffle_rows_threshold")? as usize)
     }
 
     pub fn get_hash_shuffle_bytes_threshold(&self) -> Result<usize> {
         Ok(self.try_get_u64("hash_shuffle_bytes_threshold")? as usize)
+    }
+
+    pub fn get_hash_shuffle_send_buffer_bytes(&self) -> Result<usize> {
+        Ok(self.try_get_u64("hash_shuffle_send_buffer_bytes")? as usize)
+    }
+
+    pub fn get_exchange_frame_bytes(&self) -> Result<usize> {
+        Ok(self.try_get_u64("exchange_frame_bytes")? as usize)
+    }
+
+    pub fn get_exchange_send_queue_bytes(&self) -> Result<usize> {
+        Ok(self.try_get_u64("exchange_send_queue_bytes")? as usize)
+    }
+
+    pub fn get_exchange_recv_queue_bytes(&self) -> Result<usize> {
+        Ok(self.try_get_u64("exchange_recv_queue_bytes")? as usize)
     }
 
     pub fn get_network_policy(&self) -> Result<String> {
@@ -1224,10 +1330,10 @@ impl Settings {
     }
 
     pub fn get_s3_storage_class(&self) -> Result<S3StorageClass> {
-        let s3_storage_class_setting = self.try_get_string("s3_storage_class")?;
+        let s3_storage_class_setting = self.try_get_string("experimental_s3_storage_class")?;
         S3StorageClass::from_str(&s3_storage_class_setting).map_err(|e| {
             ErrorCode::InvalidConfig(format!(
-                "Invalid s3_storage_class setting '{}': {}. Valid values are 'standard' or 'intelligent_tiering'.",
+                "Invalid experimental_s3_storage_class setting '{}': {}. Valid values are 'standard' or 'intelligent_tiering'.",
                 s3_storage_class_setting, e
             ))
         })
@@ -1243,10 +1349,6 @@ impl Settings {
 
     pub fn get_enable_experimental_table_ref(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_experimental_table_ref")? != 0)
-    }
-
-    pub fn get_force_aggregate_shuffle_mode(&self) -> Result<String> {
-        self.try_get_string("force_aggregate_shuffle_mode")
     }
 
     pub fn get_system_tables_count_db_concurrency(&self) -> Result<u64> {

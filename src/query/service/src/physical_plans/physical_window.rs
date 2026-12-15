@@ -19,14 +19,11 @@ use std::sync::atomic::AtomicUsize;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Constant;
-use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
-use databend_common_expression::Expr;
-use databend_common_expression::FunctionContext;
+use databend_common_expression::FoldRules;
 use databend_common_expression::RawExpr;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::type_check;
@@ -35,15 +32,15 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::MemorySettings;
+use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::binder::wrap_cast;
 use databend_common_sql::executor::physical_plans::AggregateFunctionDesc;
 use databend_common_sql::executor::physical_plans::AggregateFunctionSignature;
 use databend_common_sql::executor::physical_plans::SortDesc;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::plans::WindowFuncFrame;
 use databend_common_sql::plans::WindowFuncFrameBound;
 use databend_common_sql::plans::WindowFuncType;
@@ -72,10 +69,10 @@ use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::transforms::FrameBound;
 use crate::pipelines::processors::transforms::SortStrategy;
 use crate::pipelines::processors::transforms::TransformWindow;
+use crate::pipelines::processors::transforms::TransformWindowPartitionBatch;
 use crate::pipelines::processors::transforms::TransformWindowPartitionCollect;
 use crate::pipelines::processors::transforms::WindowFunctionInfo;
 use crate::pipelines::processors::transforms::WindowPartitionExchange;
-use crate::pipelines::processors::transforms::WindowPartitionTopNExchange;
 use crate::pipelines::processors::transforms::WindowSortDesc;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -364,6 +361,7 @@ fn apply_window_transform(
                 partition_by.clone(),
                 order_by.clone(),
                 (start_bound, end_bound),
+                builder.func_ctx.clone(),
             )?) as Box<dyn Processor>
         } else {
             let start_bound = FrameBound::try_from(&window.window_frame.start_bound)?;
@@ -375,6 +373,7 @@ fn apply_window_transform(
                 partition_by.clone(),
                 order_by.clone(),
                 (start_bound, end_bound),
+                builder.func_ctx.clone(),
             )?) as Box<dyn Processor>
         };
         Ok(ProcessorPtr::create(transform))
@@ -451,23 +450,20 @@ fn apply_window_partition(
         .map(|index| input_schema.index_of(&index.to_string()))
         .collect::<Result<Vec<_>>>()?;
 
-    if let Some((top, func)) = window_top_n(window) {
-        builder.main_pipeline.exchange(
-            num_processors,
-            WindowPartitionTopNExchange::create(
-                partition_by.clone(),
-                sort_desc.clone(),
-                top,
-                func,
-                num_partitions as u64,
-            ),
-        )?;
-    } else {
-        builder.main_pipeline.exchange(
-            num_processors,
-            WindowPartitionExchange::create(partition_by.clone(), num_partitions),
-        )?;
-    }
+    let top_n = window_top_n(window);
+    builder.main_pipeline.add_accumulating_transformer(|| {
+        let transform = TransformWindowPartitionBatch::create(num_partitions);
+        match top_n {
+            Some((top, func)) => {
+                transform.with_top_n(partition_by.clone(), sort_desc.clone(), top, func)
+            }
+            None => transform,
+        }
+    });
+    builder.main_pipeline.exchange(
+        num_processors,
+        WindowPartitionExchange::create(partition_by.clone(), num_partitions),
+    )?;
 
     let window_spill_settings = MemorySettings::from_window_settings(&builder.ctx)?;
     let plan_schema = DataSchemaRefExt::create(input_schema.fields().clone());
@@ -485,7 +481,8 @@ fn apply_window_partition(
                 num_partitions,
                 window_spill_settings.clone(),
                 strategy,
-            )?,
+            )?
+            .maybe_with_top1(&plan_schema, &partition_by, &sort_desc, top_n),
         )))
     })
 }
@@ -514,7 +511,7 @@ fn window_top_n(window: &WindowSpec) -> Option<(usize, WindowPartitionTopNFunc)>
 impl PhysicalPlanBuilder {
     pub async fn build_window_group(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         window_group: &databend_common_sql::plans::WindowGroup,
         mut required: ColumnSet,
         stat_info: PlanStatsInfo,
@@ -523,30 +520,38 @@ impl PhysicalPlanBuilder {
             required.remove(&window.index);
         }
         for item in &window_group.scalar_items {
-            required.extend(item.scalar.used_columns());
             required.insert(item.index);
         }
         for window in &window_group.windows {
             for item in &window.arguments {
-                required.extend(item.scalar.used_columns());
                 required.insert(item.index);
             }
             for item in &window.partition_by {
-                required.extend(item.scalar.used_columns());
                 required.insert(item.index);
             }
             for item in &window.order_by {
-                required.extend(item.order_by_item.scalar.used_columns());
                 required.insert(item.order_by_item.index);
             }
         }
 
         let child = s_expr.child(0)?;
-        let input = self.build(child, required.clone()).await?;
+        // Sources are needed to evaluate the window inputs, but only the
+        // resulting columns and the parent's outputs need to survive the sort.
+        let mut input_required = required.clone();
+        for item in &window_group.scalar_items {
+            input_required.remove(&item.index);
+        }
+        for item in &window_group.scalar_items {
+            item.scalar.collect_used_columns(&mut input_required);
+        }
+        let input = self.build(child, input_required).await?;
         let input = if window_group.scalar_items.is_empty() {
             input
         } else {
-            let mut projections = required.iter().copied().collect::<Vec<_>>();
+            let mut projections = required
+                .union(self.metadata.read().get_retained_column())
+                .copied()
+                .collect::<Vec<_>>();
             for item in &window_group.scalar_items {
                 projections.push(item.index);
             }
@@ -602,7 +607,7 @@ impl PhysicalPlanBuilder {
 
     pub async fn build_window(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         window: &databend_common_sql::plans::Window,
         mut required: ColumnSet,
         _stat_info: PlanStatsInfo,
@@ -613,18 +618,15 @@ impl PhysicalPlanBuilder {
         // left join ( select dense_rank() over(order by t1.a desc) as rk
         // from (select 'a2' as a) t1 )s2 on s1.rk=s2.rk;
 
-        // The scalar items in window function is not replaced yet.
-        // The will be replaced in physical plan builder.
+        // The child EvalScalar has already evaluated these expressions. Keep
+        // their results across the sort/window, not their source columns.
         window.arguments.iter().for_each(|item| {
-            required.extend(item.scalar.used_columns());
             required.insert(item.index);
         });
         window.partition_by.iter().for_each(|item| {
-            required.extend(item.scalar.used_columns());
             required.insert(item.index);
         });
         window.order_by.iter().for_each(|item| {
-            required.extend(item.order_by_item.scalar.used_columns());
             required.insert(item.order_by_item.index);
         });
 
@@ -654,6 +656,10 @@ impl PhysicalPlanBuilder {
         let mut w = window.clone();
 
         if w.frame.units.is_range() && w.order_by.len() == 1 {
+            let mut common_ty = input_schema
+                .field_with_name(&w.order_by[0].order_by_item.index.to_string())?
+                .data_type()
+                .clone();
             let order_by = &mut w.order_by[0].order_by_item.scalar;
 
             let mut start = match &mut w.frame.start_bound {
@@ -667,7 +673,6 @@ impl PhysicalPlanBuilder {
                 _ => None,
             };
 
-            let mut common_ty = order_by.type_check(input_schema)?.data_type().clone();
             if common_ty.remove_nullable().is_timestamp() {
                 for scalar in start.iter_mut().chain(end.iter_mut()) {
                     let scalar_ty = scalar.as_ref().infer_data_type();
@@ -704,17 +709,20 @@ impl PhysicalPlanBuilder {
                     common_ty = common_super_type(
                         common_ty.clone(),
                         ty.clone(),
-                        &BUILTIN_FUNCTIONS.default_cast_rules,
+                        BUILTIN_FUNCTIONS.default_cast_rules(),
                     )
                     .ok_or_else(|| {
                         ErrorCode::IllegalDataType(format!(
                             "Cannot find common type for {:?} and {:?}",
-                            &common_ty, &ty
+                            common_ty, ty
                         ))
                     })?;
                 }
                 *order_by = wrap_cast(order_by, &common_ty);
 
+                // Frame offsets are folded with the statement's context, so casts that
+                // depend on session settings (e.g. rounding mode) behave like `SELECT`.
+                let func_ctx = self.ctx.get_function_context()?;
                 for scalar in start.iter_mut().chain(end.iter_mut()) {
                     let raw_expr = RawExpr::<usize>::Cast {
                         span: w.span,
@@ -726,15 +734,9 @@ impl PhysicalPlanBuilder {
                         }),
                         dest_type: common_ty.clone(),
                     };
-                    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
-                    let (expr, _) = ConstantFolder::fold(
-                        &expr,
-                        &FunctionContext::default(),
-                        &BUILTIN_FUNCTIONS,
-                    );
-                    if let Expr::Constant(Constant {
-                        scalar: new_scalar, ..
-                    }) = expr
+                    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
+                    if let Some(new_scalar) =
+                        FoldRules::eval_constant(&func_ctx, &BUILTIN_FUNCTIONS, &expr)
                     {
                         if new_scalar.is_positive() {
                             **scalar = new_scalar;
@@ -793,14 +795,10 @@ impl PhysicalPlanBuilder {
                         args: agg
                             .args
                             .iter()
-                            .map(|s| s.data_type())
-                            .collect::<Result<_>>()?,
+                            .map(|s| s.data_type().into_owned())
+                            .collect(),
                         params: agg.params.clone(),
-                        sort_descs: agg
-                            .sort_descs
-                            .iter()
-                            .map(|d| d.try_into())
-                            .collect::<Result<_>>()?,
+                        order_by: agg.bound_order_by()?,
                     },
                     output_column: w.index,
                     arg_indices: agg
@@ -817,20 +815,6 @@ impl PhysicalPlanBuilder {
                             }
                         })
                         .collect::<Result<_>>()?,
-                    sort_desc_indices: agg
-                        .sort_descs
-                        .iter()
-                        .map(|desc| {
-                            if let ScalarExpr::BoundColumnRef(col) = &desc.expr {
-                                Ok(col.column.index)
-                            } else {
-                                Err(ErrorCode::Internal(
-                                    "Aggregate function sort description must be a BoundColumnRef"
-                                        .to_string(),
-                                ))
-                            }
-                        })
-                        .collect::<Result<_>>()?,
                     display: ScalarExpr::AggregateFunction(agg.clone())
                         .as_expr()?
                         .sql_display(),
@@ -840,7 +824,7 @@ impl PhysicalPlanBuilder {
                 let new_default = match &lag_lead.default {
                     None => LagLeadDefault::Null,
                     Some(d) => match d {
-                        box ScalarExpr::BoundColumnRef(col) => {
+                        deref!(ScalarExpr::BoundColumnRef(col)) => {
                             LagLeadDefault::Index(col.column.index)
                         }
                         _ => unreachable!(),

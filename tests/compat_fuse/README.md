@@ -18,6 +18,64 @@ All test cases are defined in `test_cases.yaml`. Each entry specifies:
 
 To add a test case, append an entry to `test_cases.yaml`.
 
+## View CTE compatibility
+
+The `view_cte` suite uses a 1.2.833 writer because its `ViewRewriter` stored CTE
+references as `db.cte_name`, without namespace options. The current reader must
+preserve those views' results (including same-named real tables, nested/scalar
+queries, recursion and repeated references) while ordinary SQL and newly created
+views resolve qualified names strictly as tables. The suite also checks that
+recreating a view adopts the new rules. To retain CTE semantics, recreate from the
+original unqualified SQL; historical `SHOW CREATE` text may already have had a
+database added by the system.
+
+## Segment zone map compatibility
+
+`TableSnapshot` gained a `segment_zone_map` pointer (an optional field; the snapshot
+is MessagePack-encoded by field name, so older readers skip it). Three suites
+cover it:
+
+- `segment_zone_map_backward` (old writer → current reader): the old writer's
+  snapshot has no pointer and reads as such; zone maps are on by default, so the
+  current reader's first recluster round builds one over a table the old writer
+  created (every type with min/max statistics, NULLs), then prunes with it.
+- `segment_zone_map_forward` / `segment_zone_map_rewrite` (shared-data group): the
+  current query reclusters and builds a zone map; an older query reads and
+  writes the table, skipping the unknown field, so its commits drop the pointer;
+  the current query then reads without a zone map and rebuilds it with a
+  recluster over segments written by both versions. The old-reader test must
+  not use the new settings or the new `fuse_snapshot` column.
+
+Recluster is the only statement that builds a zone map, so the writer and
+reader steps that need one run `OPTIMIZE TABLE ... RECLUSTER` after two inserts
+with overlapping cluster key ranges.
+
+## Partial UPDATE dual-write compatibility
+
+With `enable_partial_update_dual_write`, a partial UPDATE writes each changed
+block whole under `_b/`, which a query that predates column groups reads, and
+also writes the columns it set as a column group file under `_cg/`, which the
+current query reads. `BlockMeta::column_groups` is a field the older query
+skips. The shared-data group checks a rollback and a roll forward:
+
+- `partial_update_dual_write_forward`: the current query writes dual-write
+  blocks into two tables; the older query reads the values and pruning results
+  of the partial UPDATE statements from the whole blocks.
+- `partial_update_dual_write_rewrite`: the older query rewrites one block of one
+  table, which drops `column_groups` from every block of its segment, and
+  vacuums both tables, which leaves `_cg/` alone. The current query then reads
+  the untouched table from its column group files, reads the rewritten table as
+  legacy blocks, and runs another partial UPDATE.
+
+VACUUM needs the enterprise license in `QUERY_DATABEND_ENTERPRISE_LICENSE`.
+
+Without dual-write, a partial UPDATE leaves blocks whose legacy fields do not
+describe their data, and their segment is written as segment version 5, which
+the older query does not know. The shared-data group
+`partial_update_split_blocks_forward` → `partial_update_split_blocks_rewrite`
+checks that the older query fails to read, update, delete or vacuum such a
+table, and that the current query then reads it intact.
+
 ## Usage
 
 Run all cases (CI mode):

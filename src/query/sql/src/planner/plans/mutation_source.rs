@@ -32,9 +32,11 @@ use crate::optimizer::ir::PhysicalProperty;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::RequiredProperty;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics as OpStatistics;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 
 #[derive(Clone, Debug, Default)]
@@ -93,13 +95,7 @@ impl Operator for MutationSource {
         }))
     }
 
-    fn derive_physical_prop(&self, _rel_expr: &RelExpr) -> Result<PhysicalProperty> {
-        Ok(PhysicalProperty {
-            distribution: Distribution::Random,
-        })
-    }
-
-    fn derive_stats(&self, _rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
+    fn derive_stats(&self, _rel_expr: &RelExpr, _stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
         Ok(Arc::new(StatInfo {
             cardinality: 0.0,
             statistics: OpStatistics {
@@ -109,6 +105,14 @@ impl Operator for MutationSource {
                 count_min_sketch: Default::default(),
             },
         }))
+    }
+}
+
+impl PhysicalOperator for MutationSource {
+    fn derive_physical_prop(&self, _rel_expr: &RelExpr) -> Result<PhysicalProperty> {
+        Ok(PhysicalProperty {
+            distribution: Distribution::Random,
+        })
     }
 
     // Won't be invoked at all, since `PhysicalScan` is leaf node
@@ -137,10 +141,11 @@ impl MutationSource {
     }
 
     pub fn refresh_read_partition_columns(&mut self) {
-        self.read_partition_columns = self
-            .all_predicates()
-            .flat_map(|predicate| predicate.used_columns())
-            .collect();
+        let mut read_partition_columns = ColumnSet::new();
+        for predicate in self.all_predicates() {
+            predicate.collect_used_columns(&mut read_partition_columns);
+        }
+        self.read_partition_columns = read_partition_columns;
     }
 
     /// Return all predicates (secure + user) as an owned Vec.

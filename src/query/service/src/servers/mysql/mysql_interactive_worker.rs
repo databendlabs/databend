@@ -16,10 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use databend_common_ast::parser::format_sql_for_log;
+use databend_common_ast::parser::mask_raw_sql_secrets;
+use databend_common_ast::parser::mask_raw_sql_with_secrets;
 use databend_common_base::base::BuildInfoRef;
 use databend_common_base::base::convert_byte_size;
 use databend_common_base::base::convert_number_size;
-use databend_common_base::base::mask_connection_info;
 use databend_common_base::runtime::MemStat;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
@@ -46,9 +48,12 @@ use opensrv_mysql::InitWriter;
 use opensrv_mysql::ParamParser;
 use opensrv_mysql::QueryResultWriter;
 use opensrv_mysql::StatementMetaWriter;
+use parking_lot::Mutex;
 use rand::Rng as _;
 use rand::thread_rng;
 use tokio::io::AsyncWrite;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::auth::CredentialType;
@@ -78,12 +83,59 @@ struct InteractiveWorkerBase {
     version: BuildInfoRef,
 }
 
+struct KeepAliveHandle {
+    shutdown_tx: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct KeepAliveTaskInner {
+    handle: Mutex<Option<KeepAliveHandle>>,
+}
+
+impl Drop for KeepAliveTaskInner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.get_mut().take() {
+            drop(handle.shutdown_tx);
+            handle.task.abort();
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct KeepAliveTask {
+    inner: Arc<KeepAliveTaskInner>,
+}
+
+impl KeepAliveTask {
+    fn is_started(&self) -> bool {
+        self.inner.handle.lock().is_some()
+    }
+
+    fn start(&self, shutdown_tx: oneshot::Sender<()>, task: JoinHandle<()>) {
+        let old = self
+            .inner
+            .handle
+            .lock()
+            .replace(KeepAliveHandle { shutdown_tx, task });
+        debug_assert!(old.is_none());
+    }
+
+    pub(crate) async fn stop(&self) {
+        let Some(handle) = self.inner.handle.lock().take() else {
+            return;
+        };
+        handle.shutdown_tx.send(()).ok();
+        handle.task.await.ok();
+    }
+}
+
 pub struct InteractiveWorker {
     base: InteractiveWorkerBase,
     version: String,
     salt: [u8; 20],
     client_addr: String,
-    keep_alive_task_started: bool,
+    keep_alive_task: KeepAliveTask,
 }
 
 #[async_trait::async_trait]
@@ -134,7 +186,7 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for InteractiveWorke
         login_history.auth_type = CredentialType::Password;
         login_history.client_ip = client_addr.clone();
         login_history.node_id = GlobalConfig::instance().query.node_id.clone();
-        login_history.session_id = self.base.session.get_id().to_string();
+        login_history.session_id = self.base.session.get_id();
 
         let info = CertifiedInfo::create(&username, auth_data, &client_addr);
 
@@ -253,8 +305,8 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for InteractiveWorke
                 }
 
                 let mut writer = DFQueryResultWriter::create(writer, self.base.session.clone());
-                if !self.keep_alive_task_started {
-                    self.start_keep_alive().await
+                if !self.keep_alive_task.is_started() {
+                    self.start_keep_alive()
                 }
 
                 let instant = Instant::now();
@@ -263,12 +315,16 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for InteractiveWorke
                     .do_query(query_id_str, query)
                     .await
                     .map_err(|err| err.display_with_sql(query));
+                if query_result.is_err() {
+                    // The writer logs the error, whose excerpt may quote credentials.
+                    writer.set_log_secrets(mask_raw_sql_with_secrets(query).1);
+                }
 
                 let mut write_result = writer.write(query_result).await;
 
                 if let Err(cause) = write_result {
                     self.base.session.txn_mgr().lock().set_fail();
-                    let suffix = format!("(while in query {})", mask_connection_info(query));
+                    let suffix = format!("(while in query {})", mask_raw_sql_secrets(query));
                     write_result = Err(cause.add_message_back(suffix));
                 }
                 observe_mysql_process_request_duration(instant.elapsed());
@@ -311,9 +367,13 @@ impl InteractiveWorkerBase {
         let ctx = self.session.create_query_context(self.version).await?;
         let tenant = ctx.get_tenant();
         let identity = UserIdentity::new(&info.user_name, "%");
-        let client_ip = info.user_client_address.split(':').collect::<Vec<_>>()[0];
+        let client_ip = info
+            .user_client_address
+            .split(':')
+            .next()
+            .unwrap_or_default();
         let mut user = user_api
-            .get_user_with_client_ip(&tenant, identity.clone(), Some(client_ip))
+            .get_login_user_with_client_ip(&tenant, identity.clone(), Some(client_ip))
             .await?;
 
         // check global network policy if user is not account admin
@@ -424,11 +484,12 @@ impl InteractiveWorkerBase {
                 ))
             }
             None => {
-                info!("Normal query: {}", mask_connection_info(query));
+                info!("Normal query: {}", format_sql_for_log(query));
                 let context = self.session.create_query_context(self.version).await?;
                 context.update_init_query_id(query_id);
                 let mut tracking_payload = ThreadTracker::new_tracking_payload();
                 tracking_payload.warehouse_id = context.get_cluster().get_warehouse_id().ok();
+                tracking_payload.perf_query_token = context.get_perf_query_token();
 
                 tracking_payload
                     .tracking(async {
@@ -534,17 +595,18 @@ impl InteractiveWorker {
         version: BuildInfoRef,
         client_addr: String,
         salt: [u8; 20],
+        keep_alive_task: KeepAliveTask,
     ) -> InteractiveWorker {
         InteractiveWorker {
             version: format!("{MYSQL_VERSION}-{}", version.commit_detail),
             base: InteractiveWorkerBase { session, version },
             salt,
             client_addr,
-            keep_alive_task_started: false,
+            keep_alive_task,
         }
     }
 
-    async fn start_keep_alive(&mut self) {
+    fn start_keep_alive(&mut self) {
         let session = &self.base.session;
         let tenant = session.get_current_tenant();
         let session_id = session.get_id();
@@ -552,22 +614,26 @@ impl InteractiveWorker {
             .get_current_user()
             .expect("mysql handler should be authed when call")
             .name;
-        self.keep_alive_task_started = true;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
-        databend_common_base::runtime::spawn(async move {
+        let task = databend_common_base::runtime::spawn(async move {
             loop {
                 UserApiProvider::instance()
                     .client_session_api(&tenant)
                     .upsert_client_session_id(
-                        &session_id,
                         &user_name,
+                        &session_id,
                         Duration::from_secs(3600 + 600),
                     )
                     .await
                     .ok();
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {},
+                    _ = &mut shutdown_rx => break,
+                }
             }
         });
+        self.keep_alive_task.start(shutdown_tx, task);
     }
 }
 
@@ -599,5 +665,34 @@ impl ProgressReporter for ContextProgressReporter {
     fn affected_rows(&self) -> u64 {
         let progress = self.context.get_write_progress_value();
         progress.rows as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use tokio::sync::oneshot;
+
+    use super::KeepAliveTask;
+
+    #[tokio::test]
+    async fn test_stop_keep_alive_task() {
+        let keep_alive_task = KeepAliveTask::default();
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_clone = completed.clone();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = databend_common_base::runtime::spawn(async move {
+            shutdown_rx.await.ok();
+            completed_clone.store(true, Ordering::SeqCst);
+        });
+        keep_alive_task.start(shutdown_tx, task);
+
+        keep_alive_task.stop().await;
+
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(!keep_alive_task.is_started());
     }
 }

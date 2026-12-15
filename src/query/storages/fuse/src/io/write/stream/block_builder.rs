@@ -40,6 +40,7 @@ use databend_storages_common_blocks::SerializedParquet;
 use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexBuilder;
+use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::NgramArgs;
 use databend_storages_common_index::RangeIndex;
@@ -47,7 +48,9 @@ use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
+use opendal::Operator;
 
 use crate::FuseStorageFormat;
 use crate::FuseTable;
@@ -55,6 +58,7 @@ use crate::io::BlockSerialization;
 use crate::io::BloomIndexState;
 use crate::io::InvertedIndexBuilder;
 use crate::io::InvertedIndexWriter;
+use crate::io::JsonPathStatisticsBuilder;
 use crate::io::SpatialIndexBuilder;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
@@ -62,7 +66,12 @@ use crate::io::VirtualColumnBuilder;
 use crate::io::WriteSettings;
 use crate::io::create_inverted_index_builders;
 use crate::io::write::BlockStatsBuilder;
-use crate::io::write::InvertedIndexState;
+use crate::io::write::block_index::PendingBlockIndexOutput;
+use crate::io::write::block_index::PendingIndexFile;
+use crate::io::write::block_index::PendingSpatialIndex;
+use crate::io::write::block_index::PendingVectorIndex;
+use crate::io::write::block_index::WrittenInvertedIndex;
+use crate::io::write::block_index::collect_block_index_metas;
 use crate::io::write::stream::ColumnStatisticsState;
 use crate::io::write::stream::block_builder::ArrowParquetWriter::Initialized;
 use crate::operations::column_parquet_metas;
@@ -86,6 +95,7 @@ impl UninitializedArrowWriter {
             self.table_schema.as_ref(),
             write_settings.data_page_rows,
             write_settings.data_page_bytes,
+            write_settings.string_dictionary_page_size,
         ));
         Ok(BlockParquetWriter::new(
             self.arrow_schema.clone(),
@@ -170,9 +180,10 @@ impl NdvProvider for ColumnsNdvInfo {
 pub struct StreamBlockBuilder {
     properties: Arc<StreamBlockProperties>,
     block_writer: ArrowParquetWriter,
-    inverted_index_writers: Vec<InvertedIndexWriter>,
+    inverted_index_writers: Vec<(String, InvertedIndexWriter)>,
     bloom_index_builder: BloomIndexBuilder,
     virtual_column_builder: Option<VirtualColumnBuilder>,
+    json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     vector_index_builder: Option<VectorIndexBuilder>,
     spatial_index_builder: Option<SpatialIndexBuilder>,
     block_stats_builder: BlockStatsBuilder,
@@ -195,13 +206,22 @@ impl StreamBlockBuilder {
             }
         };
 
-        let inverted_index_writers = properties
-            .inverted_index_builders
-            .iter()
-            .map(|builder| {
-                InvertedIndexWriter::try_create(Arc::new(builder.schema.clone()), &builder.options)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut inverted_index_writers =
+            Vec::with_capacity(properties.inverted_index_builders.len());
+        for builder in &properties.inverted_index_builders {
+            let location = builder.gen_inverted_index_location(
+                &properties.meta_locations,
+                properties.table_meta_timestamps,
+            );
+            let writer = InvertedIndexWriter::try_create(
+                Arc::new(builder.schema.clone()),
+                &builder.options,
+                properties.operator.clone(),
+                location.clone(),
+                builder.user_dictionary.clone(),
+            )?;
+            inverted_index_writers.push((location, writer));
+        }
 
         let bloom_index_builder = BloomIndexBuilder::create(
             properties.ctx.get_function_context()?,
@@ -211,11 +231,12 @@ impl StreamBlockBuilder {
         )?;
 
         let virtual_column_builder = properties.virtual_column_builder.clone();
+        let json_path_statistics_builder = properties.json_path_statistics_builder.clone();
         let vector_index_builder = VectorIndexBuilder::try_create(
             &properties.table_indexes,
             properties.source_schema.clone(),
             true,
-        );
+        )?;
         let spatial_index_builder = SpatialIndexBuilder::try_create(
             &properties.table_indexes,
             properties.source_schema.clone(),
@@ -237,6 +258,7 @@ impl StreamBlockBuilder {
             inverted_index_writers,
             bloom_index_builder,
             virtual_column_builder,
+            json_path_statistics_builder,
             vector_index_builder,
             spatial_index_builder,
             block_stats_builder,
@@ -269,11 +291,13 @@ impl StreamBlockBuilder {
             .add_block(&self.properties.source_schema, &block)?;
         self.bloom_index_builder.add_block(&block)?;
         self.block_stats_builder.add_block(&block)?;
-        for writer in self.inverted_index_writers.iter_mut() {
+        for (_, writer) in self.inverted_index_writers.iter_mut() {
             writer.add_block(&self.properties.source_schema, &block)?;
         }
         if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
             virtual_column_builder.add_block(&block)?;
+        } else if let Some(ref mut statistics_builder) = self.json_path_statistics_builder {
+            statistics_builder.add_block(&block)?;
         }
         if let Some(ref mut vector_index_builder) = self.vector_index_builder {
             vector_index_builder.add_block(&block)?;
@@ -336,19 +360,21 @@ impl StreamBlockBuilder {
                 }
             }
         }
-        let col_stats = self.column_stats_state.finalize(column_distinct_count)?;
+        let col_stats = self.column_stats_state.finalize(column_distinct_count);
 
-        let mut inverted_index_states = Vec::with_capacity(self.inverted_index_writers.len());
-        for (i, inverted_index_writer) in std::mem::take(&mut self.inverted_index_writers)
+        let mut written_inverted = Vec::with_capacity(self.inverted_index_writers.len());
+        for (i, (location, writer)) in std::mem::take(&mut self.inverted_index_writers)
             .into_iter()
             .enumerate()
         {
-            let inverted_index_location = self.properties.inverted_index_builders[i]
-                .gen_inverted_index_location(&block_location);
-            let data = inverted_index_writer.finalize()?;
-            let inverted_index_state =
-                InvertedIndexState::try_create(data, inverted_index_location)?;
-            inverted_index_states.push(inverted_index_state);
+            let sizes = writer.finalize()?;
+            written_inverted.push(WrittenInvertedIndex {
+                index_name: self.properties.inverted_index_builders[i].name.clone(),
+                index_version: self.properties.inverted_index_builders[i].version.clone(),
+                location: (location, INVERTED_INDEX_FILE_FORMAT_VERSION),
+                bundle_size: sizes.bundle,
+                total_size: sizes.bundle + sizes.siblings,
+            });
         }
         let virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
@@ -358,22 +384,47 @@ impl StreamBlockBuilder {
             } else {
                 None
             };
-        let (vector_index_state, vector_stats) = if let Some(ref mut vector_index_builder) =
-            self.vector_index_builder
-        {
-            let vector_index_location =
-                self.properties.meta_locations.block_vector_index_location();
-            let vector_index_state = vector_index_builder.finalize_block(&vector_index_location)?;
-            (
-                vector_index_state.index_state,
-                vector_index_state.vector_stats,
-            )
-        } else {
-            (None, None)
-        };
+        let path_statistics = self
+            .json_path_statistics_builder
+            .as_mut()
+            .map(JsonPathStatisticsBuilder::finalize)
+            .or_else(|| {
+                virtual_column_state
+                    .as_ref()
+                    .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
+            });
+        let (col_metas, block_raw_data) =
+            self.block_writer.finish(&self.properties.source_schema)?;
+        let file_size = block_raw_data.len();
+        let (vector_index_state, vector_stats) =
+            if let Some(ref mut vector_index_builder) = self.vector_index_builder {
+                let threshold = self
+                    .properties
+                    .ctx
+                    .get_settings()
+                    .get_vector_index_build_threshold()? as usize;
+                let result = vector_index_builder.finalize_block(
+                    &self.properties.meta_locations,
+                    self.properties.table_meta_timestamps,
+                    |rows| {
+                        self.properties.block_thresholds.should_build_vector_index(
+                            threshold,
+                            rows,
+                            self.block_size,
+                            file_size,
+                        )
+                    },
+                )?;
+                (result.files, result.statistics)
+            } else {
+                (Vec::new(), None)
+            };
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(vector_stats);
 
-        let vector_index_size = vector_index_state.as_ref().map(|v| v.size);
-        let vector_index_location = vector_index_state.as_ref().map(|v| v.location.clone());
+        let vector_index_size = (!vector_index_state.is_empty())
+            .then(|| vector_index_state.iter().map(|(meta, _)| meta.size).sum());
+        let vector_index_metas =
+            collect_block_index_metas(vector_index_state.iter().map(|(meta, _)| meta.clone()));
 
         let (spatial_index_state, spatial_stats) =
             if let Some(ref mut spatial_index_builder) = self.spatial_index_builder {
@@ -389,14 +440,13 @@ impl StreamBlockBuilder {
         let spatial_index_size = spatial_index_state.as_ref().map(|v| v.size);
         let spatial_index_location = spatial_index_state.as_ref().map(|v| v.location.clone());
 
-        let (col_metas, block_raw_data) =
-            self.block_writer.finish(&self.properties.source_schema)?;
-
-        let file_size = block_raw_data.len();
-        let inverted_index_size = inverted_index_states
-            .iter()
-            .map(|v| v.size)
-            .reduce(|a, b| a + b);
+        let mut inverted_index_size = None;
+        let mut inverted_index_metas = Vec::with_capacity(written_inverted.len());
+        for inverted in &written_inverted {
+            inverted_index_size = Some(inverted_index_size.unwrap_or(0) + inverted.total_size);
+            inverted_index_metas.push(inverted.to_block_index_meta());
+        }
+        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
         let block_meta = BlockMeta {
             row_count: self.row_count as u64,
             block_size: self.block_size as u64,
@@ -406,6 +456,7 @@ impl StreamBlockBuilder {
             // Stream block writing is only enabled for tables without a cluster key, so cluster
             // statistics cannot be produced on this path.
             cluster_stats: None,
+            partition_stats: None,
             location: block_location,
             bloom_filter_index_location: bloom_index_state.as_ref().map(|v| v.location.clone()),
             bloom_filter_index_size: bloom_index_state
@@ -414,27 +465,47 @@ impl StreamBlockBuilder {
                 .unwrap_or_default(),
             compression: self.properties.write_settings.table_compression.into(),
             inverted_index_size,
+            inverted_index_metas: Some(inverted_index_metas),
             vector_index_size,
-            vector_index_location,
+            vector_index_location: None,
+            vector_index_metas: Some(vector_index_metas),
             spatial_index_size,
             spatial_index_location,
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             create_on: Some(Utc::now()),
             ngram_filter_index_size: bloom_index_state
                 .as_ref()
                 .map(|v| v.ngram_size)
                 .unwrap_or_default(),
+            virtual_path_statistics: None,
+            column_groups: Vec::new(),
             virtual_block_meta: None,
+        };
+        // Vector/spatial statistics already live in the block meta above; the pending output
+        // only carries payloads awaiting upload.
+        let block_indexes = PendingBlockIndexOutput {
+            bloom: bloom_index_state.map(BloomIndexState::into_pending),
+            inverted: written_inverted,
+            vector: Some(PendingVectorIndex {
+                files: vector_index_state,
+                statistics: None,
+            }),
+            spatial: spatial_index_state.map(|state| PendingSpatialIndex {
+                file: Some(PendingIndexFile {
+                    location: state.location,
+                    data: state.data,
+                }),
+                statistics: None,
+            }),
         };
         let serialized = BlockSerialization {
             block_raw_data,
             block_meta,
-            bloom_index_state,
-            inverted_index_states,
+            block_indexes,
             virtual_column_state,
-            vector_index_state,
-            spatial_index_state,
+            path_statistics,
             column_hlls: column_hlls.map(BlockHLLState::Deserialized),
             column_top_n,
         };
@@ -444,6 +515,7 @@ impl StreamBlockBuilder {
 
 pub struct StreamBlockProperties {
     pub(crate) ctx: Arc<dyn TableContext>,
+    pub(crate) operator: Operator,
     pub(crate) write_settings: WriteSettings,
     pub(crate) block_thresholds: BlockThresholds,
 
@@ -458,6 +530,7 @@ pub struct StreamBlockProperties {
     ngram_args: Vec<NgramArgs>,
     inverted_index_builders: Vec<InvertedIndexBuilder>,
     virtual_column_builder: Option<VirtualColumnBuilder>,
+    json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     table_meta_timestamps: TableMetaTimestamps,
     table_indexes: BTreeMap<String, TableIndex>,
 }
@@ -510,13 +583,34 @@ impl StreamBlockProperties {
             .map(|v| v.column_id())
             .collect::<HashSet<_>>();
 
-        let inverted_index_builders = create_inverted_index_builders(&table.table_info.meta);
+        let inverted_index_builders = create_inverted_index_builders(table)?;
 
-        let virtual_column_builder = if table.enable_virtual_column() {
-            VirtualColumnBuilder::try_create(source_schema.clone()).ok()
-        } else {
-            None
-        };
+        // Recluster/compact/refresh materialize virtual columns and reuse the
+        // path frequencies collected by VirtualColumnBuilder. Other mutations
+        // only collect JSON path statistics.
+        let (virtual_column_builder, json_path_statistics_builder) =
+            if table.enable_virtual_column() {
+                match kind {
+                    MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh => (
+                        VirtualColumnBuilder::try_create(
+                            source_schema.clone(),
+                            table.virtual_column_layout_policy(),
+                        )
+                        .ok(),
+                        None,
+                    ),
+                    _ => (
+                        None,
+                        JsonPathStatisticsBuilder::try_create(
+                            source_schema.clone(),
+                            table.virtual_column_layout_policy(),
+                        )
+                        .ok(),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
 
         let mut stats_columns = vec![];
         let mut distinct_columns = vec![];
@@ -534,11 +628,13 @@ impl StreamBlockProperties {
         let table_indexes = table.table_info.meta.indexes.clone();
         Ok(Arc::new(StreamBlockProperties {
             ctx,
+            operator: table.get_operator(),
             meta_locations: table.meta_location_generator().clone(),
             block_thresholds: table.get_block_thresholds(),
             source_schema,
             write_settings,
             virtual_column_builder,
+            json_path_statistics_builder,
             stats_columns,
             distinct_columns,
             bloom_columns_map,

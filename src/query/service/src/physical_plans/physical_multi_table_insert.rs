@@ -22,11 +22,14 @@ use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::LimitType;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SortColumnDescription;
+use databend_common_expression::types::DataType;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
@@ -35,13 +38,16 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::AsyncSinker;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::AsyncTransformer;
+use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::Transformer;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddComputedColumns;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_sql::DefaultExprBinder;
+use databend_common_sql::Symbol;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CommitMultiTableInsert;
+use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformPartitionBy;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -53,6 +59,7 @@ use crate::physical_plans::format::ChunkFillAndReorderFormatter;
 use crate::physical_plans::format::ChunkFilterFormatter;
 use crate::physical_plans::format::ChunkMergeFormatter;
 use crate::physical_plans::format::DuplicateFormatter;
+use crate::physical_plans::format::MultiInsertRouteFormatter;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::ShuffleFormatter;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -60,6 +67,7 @@ use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::TransformAsyncFunction;
+use crate::pipelines::processors::transforms::TransformMultiInsertRoute;
 use crate::sessions::TableContextSession;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -108,6 +116,89 @@ impl IPhysicalPlan for Duplicate {
         self.input.build_pipeline(builder)?;
 
         builder.main_pipeline.duplicate(true, self.n)
+    }
+}
+
+/// Appends one boolean route column per WHEN condition of a multi-table insert, before the
+/// rows fan out to the INTO branches. See [`TransformMultiInsertRoute`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MultiInsertRoute {
+    pub meta: PhysicalPlanMeta,
+    pub input: PhysicalPlan,
+    pub is_first: bool,
+    /// Non-null boolean WHEN conditions over the input schema.
+    pub conditions: Vec<RemoteExpr>,
+    /// The output column of each condition.
+    pub route_symbols: Vec<Symbol>,
+}
+
+#[typetag::serde]
+impl IPhysicalPlan for MultiInsertRoute {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get_meta(&self) -> &PhysicalPlanMeta {
+        &self.meta
+    }
+
+    fn get_meta_mut(&mut self) -> &mut PhysicalPlanMeta {
+        &mut self.meta
+    }
+
+    #[recursive::recursive]
+    fn output_schema(&self) -> Result<DataSchemaRef> {
+        let mut fields = self.input.output_schema()?.fields().clone();
+        fields.extend(
+            self.route_symbols
+                .iter()
+                .map(|symbol| DataField::new(&symbol.to_string(), DataType::Boolean)),
+        );
+        Ok(Arc::new(DataSchema::new(fields)))
+    }
+
+    fn children<'a>(&'a self) -> Box<dyn Iterator<Item = &'a PhysicalPlan> + 'a> {
+        Box::new(std::iter::once(&self.input))
+    }
+
+    fn children_mut<'a>(&'a mut self) -> Box<dyn Iterator<Item = &'a mut PhysicalPlan> + 'a> {
+        Box::new(std::iter::once(&mut self.input))
+    }
+
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        Ok(MultiInsertRouteFormatter::create(self))
+    }
+
+    fn derive(&self, mut children: Vec<PhysicalPlan>) -> PhysicalPlan {
+        assert_eq!(children.len(), 1);
+        let input = children.pop().unwrap();
+        PhysicalPlan::new(MultiInsertRoute {
+            meta: self.meta.clone(),
+            input,
+            is_first: self.is_first,
+            conditions: self.conditions.clone(),
+            route_symbols: self.route_symbols.clone(),
+        })
+    }
+
+    fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        self.input.build_pipeline(builder)?;
+
+        let conditions = self
+            .conditions
+            .iter()
+            .map(|condition| condition.as_expr(&BUILTIN_FUNCTIONS))
+            .collect::<Vec<_>>();
+        let max_block_size = builder.settings.get_max_block_size()? as usize;
+        let func_ctx = builder.func_ctx.clone();
+        let is_first = self.is_first;
+        builder.main_pipeline.try_add_transformer(|| {
+            TransformMultiInsertRoute::try_create(
+                &conditions,
+                is_first,
+                func_ctx.clone(),
+                max_block_size,
+            )
+        })
     }
 }
 
@@ -550,15 +641,15 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                             default_schema.clone(),
                         )?
                     {
-                        let counters =
-                            TransformAsyncFunction::create_sequence_counters(async_funcs.len());
+                        let async_func_states =
+                            TransformAsyncFunction::create_async_func_states(&async_funcs);
                         let ctx = builder.ctx.clone();
                         plan.async_builder = Some(Box::new(move |input, output| {
                             let transform = TransformAsyncFunction::new(
                                 ctx.clone(),
                                 async_funcs.clone(),
                                 BTreeMap::new(),
-                                counters.clone(),
+                                async_func_states.clone(),
                             )?;
                             Ok(ProcessorPtr::create(AsyncTransformer::create(
                                 input, output, transform,
@@ -568,7 +659,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         if new_default_schema != new_default_schema_no_cast {
                             plan.cast_builder =
                                 Some(Box::new(builder.cast_schema_transform_builder(
-                                    new_default_schema_no_cast.clone(),
+                                    new_default_schema_no_cast,
                                     new_default_schema.clone(),
                                 )?));
                         }
@@ -576,7 +667,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         plan.resort_builder =
                             Some(Box::new(builder.fill_and_reorder_transform_builder(
                                 table.clone(),
-                                new_default_schema.clone(),
+                                new_default_schema,
                                 default_schema.clone(),
                             )));
                     } else {
@@ -584,7 +675,7 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                         plan.resort_builder =
                             Some(Box::new(builder.fill_and_reorder_transform_builder(
                                 table.clone(),
-                                source_schema.clone(),
+                                source_schema,
                                 default_schema.clone(),
                             )));
                     }
@@ -690,7 +781,33 @@ impl IPhysicalPlan for ChunkAppendData {
             Vec::with_capacity(self.target_tables.len());
         let mut partition_num = 0;
 
-        for append_data in self.target_tables.iter() {
+        // Each INTO branch owns an equally sized group of ports. The interpreter orders
+        // branches by target table, so repeated targets are contiguous. Coalesce all branches
+        // for one table together, then restore their lane width for the per-branch serializers
+        // and ChunkMerge. Layouts must never exchange rows between different tables.
+        let chunk_size = builder.main_pipeline.output_len() / self.target_tables.len();
+        let mut start = 0;
+        for targets in self.target_tables.chunk_by(|a, b| {
+            a.target_table_info.ident.table_id == b.target_table_info.ident.table_id
+        }) {
+            let table = builder
+                .ctx
+                .build_table_by_table_info(&targets[0].target_table_info, None)?;
+            let width = targets.len() * chunk_size;
+            builder
+                .main_pipeline
+                .build_on_outputs(start..start + width, |lanes| {
+                    PipelineBuilder::build_table_write_layout(
+                        builder.ctx.clone(),
+                        lanes,
+                        table.clone(),
+                    )?;
+                    lanes.try_resize(width)
+                })?;
+            start += width;
+        }
+
+        for append_data in &self.target_tables {
             let table = builder
                 .ctx
                 .build_table_by_table_info(&append_data.target_table_info, None)?;
@@ -708,8 +825,8 @@ impl IPhysicalPlan for ChunkAppendData {
                 block_thresholds,
                 schema,
             )?;
-            let operators = cluster_stats_gen.operators.clone();
-            if !operators.is_empty() {
+            if !cluster_stats_gen.eval_operators.is_empty() {
+                let eval_operators = cluster_stats_gen.eval_operators.clone();
                 let func_ctx2 = cluster_stats_gen.func_ctx.clone();
 
                 eval_cluster_key_builders.push(Box::new(move |input, output| {
@@ -718,25 +835,24 @@ impl IPhysicalPlan for ChunkAppendData {
                         output,
                         num_input_columns,
                         func_ctx2.clone(),
-                        operators.clone(),
+                        eval_operators.clone(),
                     )))
                 }));
                 eval_cluster_key_num += 1;
             } else {
                 eval_cluster_key_builders.push(Box::new(builder.dummy_transform_builder()));
             }
-            if let Some(vector_operator) = cluster_stats_gen.vector_operator.clone() {
+            if let Some(vector_operator) = cluster_stats_gen.vector_operator() {
                 let rows_per_block = block_thresholds.max_rows_per_block;
+                let vector_column_input_offset = vector_operator.vector_column_input_offset;
+                let dimension = vector_operator.info.dimension;
+                let distance_type = vector_operator.info.distance_type;
+                let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
                 vector_cluster_builders.push(Box::new(move |input, output| {
                     Ok(ProcessorPtr::create(AccumulatingTransformer::create(
                         input,
                         output,
-                        TransformVectorCluster::new(
-                            vector_operator.vector_column_input_offset,
-                            vector_operator.info.dimension,
-                            vector_operator.info.distance_type,
-                            rows_per_block,
-                        ),
+                        TransformVectorCluster::new(vector_column_input_offset, layout.clone()),
                     )))
                 }));
                 vector_cluster_num += 1;
@@ -762,7 +878,7 @@ impl IPhysicalPlan for ChunkAppendData {
                 sort_builders.push(Box::new(builder.dummy_transform_builder()));
             }
             let partition_key_indices: Arc<[_]> =
-                cluster_stats_gen.cluster_key_index[..cluster_stats_gen.partition_key_count].into();
+                cluster_stats_gen.partition_key_index.clone().into();
             if !partition_key_indices.is_empty() {
                 partition_builders.push(Box::new(move |input, output| {
                     Ok(ProcessorPtr::create(AccumulatingTransformer::create(
@@ -955,7 +1071,6 @@ pub struct ChunkCommitInsert {
     pub input: PhysicalPlan,
     pub update_stream_meta: Vec<UpdateStreamMetaReq>,
     pub overwrite: bool,
-    pub deduplicated_label: Option<String>,
     pub input_commit_meta: bool,
     pub targets: Vec<SerializableTable>,
 }
@@ -994,7 +1109,6 @@ impl IPhysicalPlan for ChunkCommitInsert {
             input,
             update_stream_meta: self.update_stream_meta.clone(),
             overwrite: self.overwrite,
-            deduplicated_label: self.deduplicated_label.clone(),
             input_commit_meta: self.input_commit_meta,
             targets: self.targets.clone(),
         })
@@ -1023,7 +1137,6 @@ impl IPhysicalPlan for ChunkCommitInsert {
                     builder.ctx.clone(),
                     self.overwrite,
                     self.update_stream_meta.clone(),
-                    self.deduplicated_label.clone(),
                     catalog.clone(),
                     table_meta_timestampss.clone(),
                 ),

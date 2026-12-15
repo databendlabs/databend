@@ -150,12 +150,40 @@ impl CommitTableMetaError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Cannot attach a row access or masking policy to shared table id {table_id}; revoke the table from all shares first"
+)]
+pub struct SharedTableSecurityPolicy {
+    table_id: u64,
+}
+
+impl SharedTableSecurityPolicy {
+    pub fn new(table_id: u64) -> Self {
+        Self { table_id }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("InvalidMaterializedView: {reason}")]
 pub struct InvalidMaterializedView {
     reason: String,
 }
 
 impl InvalidMaterializedView {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("InvalidTableClone: {reason}")]
+pub struct InvalidTableClone {
+    reason: String,
+}
+
+impl InvalidTableClone {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
@@ -192,6 +220,38 @@ impl TableAlreadyExists {
             table_name: table_name.into(),
             context: context.into(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Cannot replace '{table_name}': existing table uses engine {existing_engine}, but the new table uses engine {new_engine}"
+)]
+pub struct TableEngineMismatch {
+    table_name: String,
+    existing_engine: String,
+    new_engine: String,
+}
+
+impl TableEngineMismatch {
+    pub fn new(
+        table_name: impl Into<String>,
+        existing_engine: impl Into<String>,
+        new_engine: impl Into<String>,
+    ) -> Self {
+        Self {
+            table_name: table_name.into(),
+            existing_engine: existing_engine.into(),
+            new_engine: new_engine.into(),
+        }
+    }
+
+    pub fn ensure(table_name: &str, existing_engine: &str, new_engine: &str) -> Result<(), Self> {
+        if existing_engine.eq_ignore_ascii_case(new_engine) {
+            return Ok(());
+        }
+
+        Err(Self::new(table_name, existing_engine, new_engine))
     }
 }
 
@@ -733,16 +793,18 @@ impl VirtualColumnTooMany {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("TableLockExpired: `{table_id}` while `{context}`")]
-pub struct TableLockExpired {
+#[error("LeaseExpired: lease `{lease_id}` for table `{table_id}` while `{context}`")]
+pub struct LeaseExpired {
     table_id: u64,
+    lease_id: u64,
     context: String,
 }
 
-impl TableLockExpired {
-    pub fn new(table_id: u64, context: impl Into<String>) -> Self {
+impl LeaseExpired {
+    pub fn new(table_id: u64, lease_id: u64, context: impl Into<String>) -> Self {
         Self {
             table_id,
+            lease_id,
             context: context.into(),
         }
     }
@@ -887,13 +949,22 @@ pub enum AppError {
     CommitTableMetaError(#[from] CommitTableMetaError),
 
     #[error(transparent)]
+    SharedTableSecurityPolicy(#[from] SharedTableSecurityPolicy),
+
+    #[error(transparent)]
     InvalidMaterializedView(#[from] InvalidMaterializedView),
+
+    #[error(transparent)]
+    InvalidTableClone(#[from] InvalidTableClone),
 
     #[error(transparent)]
     MaterializedViewAlreadyExists(#[from] MaterializedViewAlreadyExists),
 
     #[error(transparent)]
     TableAlreadyExists(#[from] TableAlreadyExists),
+
+    #[error(transparent)]
+    TableEngineMismatch(#[from] TableEngineMismatch),
 
     #[error(transparent)]
     ViewAlreadyExists(#[from] ViewAlreadyExists),
@@ -968,7 +1039,7 @@ pub enum AppError {
     TxnRetryMaxTimes(#[from] TxnRetryMaxTimes),
 
     #[error(transparent)]
-    TableLockExpired(#[from] TableLockExpired),
+    LeaseExpired(#[from] LeaseExpired),
 
     #[error(transparent)]
     CreateIndexWithDropTime(#[from] CreateIndexWithDropTime),
@@ -1185,7 +1256,11 @@ impl AppErrorMessage for CommitTableMetaError {
     }
 }
 
+impl AppErrorMessage for SharedTableSecurityPolicy {}
+
 impl AppErrorMessage for InvalidMaterializedView {}
+
+impl AppErrorMessage for InvalidTableClone {}
 
 impl AppErrorMessage for MaterializedViewAlreadyExists {
     fn message(&self) -> String {
@@ -1198,6 +1273,8 @@ impl AppErrorMessage for TableAlreadyExists {
         format!("Table '{}' already exists", self.table_name)
     }
 }
+
+impl AppErrorMessage for TableEngineMismatch {}
 
 impl AppErrorMessage for ViewAlreadyExists {
     fn message(&self) -> String {
@@ -1232,11 +1309,11 @@ impl AppErrorMessage for UndropTableHasNoHistory {
     }
 }
 
-impl AppErrorMessage for TableLockExpired {
+impl AppErrorMessage for LeaseExpired {
     fn message(&self) -> String {
         format!(
-            "the acquired table lock in '{}' has been expired",
-            self.table_id
+            "lease '{}' for table '{}' expired while '{}'",
+            self.lease_id, self.table_id, self.context
         )
     }
 }
@@ -1405,13 +1482,16 @@ impl From<AppError> for ErrorCode {
                 ErrorCode::UndropDbWithNoDropTime(err.message())
             }
             AppError::CommitTableMetaError(err) => ErrorCode::CommitTableMetaError(err.message()),
+            AppError::SharedTableSecurityPolicy(err) => ErrorCode::AlterTableError(err.message()),
             AppError::InvalidMaterializedView(err) => {
                 ErrorCode::InvalidMaterializedView(err.message())
             }
+            AppError::InvalidTableClone(err) => ErrorCode::InvalidTableClone(err.message()),
             AppError::MaterializedViewAlreadyExists(err) => {
                 ErrorCode::MaterializedViewAlreadyExists(err.message())
             }
             AppError::TableAlreadyExists(err) => ErrorCode::TableAlreadyExists(err.message()),
+            AppError::TableEngineMismatch(err) => ErrorCode::TableEngineNotSupported(err.message()),
             AppError::ViewAlreadyExists(err) => ErrorCode::ViewAlreadyExists(err.message()),
             AppError::CreateTableWithDropTime(err) => {
                 ErrorCode::CreateTableWithDropTime(err.message())
@@ -1436,7 +1516,7 @@ impl From<AppError> for ErrorCode {
                 ErrorCode::StreamVersionMismatched(err.message())
             }
             AppError::UnknownStreamId(err) => ErrorCode::UnknownStreamId(err.message()),
-            AppError::TableLockExpired(err) => ErrorCode::TableLockExpired(err.message()),
+            AppError::LeaseExpired(err) => ErrorCode::LeaseExpired(err.message()),
             AppError::TxnRetryMaxTimes(err) => ErrorCode::TxnRetryMaxTimes(err.message()),
             AppError::DuplicatedUpsertFiles(err) => ErrorCode::DuplicatedUpsertFiles(err.message()),
             AppError::CreateIndexWithDropTime(err) => {

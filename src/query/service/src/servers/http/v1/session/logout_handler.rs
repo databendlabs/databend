@@ -18,7 +18,6 @@ use poem::IntoResponse;
 use poem::error::Result as PoemResult;
 use poem::web::Json;
 
-use crate::auth::Credential;
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::error::QueryError;
 use crate::servers::http::v1::HttpQueryContext;
@@ -43,12 +42,6 @@ pub async fn logout_handler(ctx: &HttpQueryContext) -> PoemResult<impl IntoRespo
             .drop_client_session_state(&ctx.session.get_current_tenant(), &ctx.user_name, id)
             .await
             .map_err(HttpErrorCode::server_error)?;
-        if let Credential::DatabendToken { token, .. } = &ctx.credential {
-            ClientSessionManager::instance()
-                .drop_client_session_token(token)
-                .await
-                .map_err(HttpErrorCode::server_error)?;
-        };
     }
     return Ok(Json(LogoutResponse { error: None }));
 }

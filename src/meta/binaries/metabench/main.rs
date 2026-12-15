@@ -28,6 +28,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::bail;
 use base2histogram::Histogram;
 use chrono::Utc;
 use clap::Parser;
@@ -55,6 +56,8 @@ use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_meta_control::grpc_client_config::GrpcClientConfig;
+use databend_common_meta_control::grpc_client_config::GrpcClientConfigArgs;
 use databend_common_meta_store::MetaStore;
 use databend_common_tracing::FileConfig;
 use databend_common_tracing::LogFormat;
@@ -75,6 +78,8 @@ use futures::TryStreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::time::sleep;
+
+mod ddl;
 
 struct BenchStats {
     total: AtomicU64,
@@ -223,6 +228,9 @@ struct Config {
     #[clap(long, env = "METASRV_GRPC_API_ADDRESS", default_value = "")]
     pub grpc_api_address: String,
 
+    #[clap(flatten)]
+    pub client_config: GrpcClientConfigArgs,
+
     /// The RPC to benchmark:
     /// "upsert_kv": send kv-api upsert_kv,
     /// "table": create db, table and upsert_table_option;
@@ -230,6 +238,7 @@ struct Config {
     /// "create_tables:{"db_size":1000,"meta_size":600}": after ":" is a json config string;
     /// "batch_create_tables": bulk-load, one txn writes the records of `batch` tables;
     /// "batch_create_tables:{"batch":1000,"db_size":1000,"meta_size":600}";
+    /// "ddl:{\"mode\":\"database\",\"tenant\":\"bench\",\"namespace\":\"run1\"}": measure distinct DDL by operation;
     /// "get_table": single get_table() rpc;
     /// "table_copy_file": upsert table with copy file.
     /// "table_copy_file:{"file_cnt":100}": upsert table with 100 copy files. After ":" is a json config string
@@ -249,8 +258,9 @@ struct Config {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
     let config = Config::parse();
+    let client_config = config.client_config.load()?;
 
     let log_config = databend_common_tracing::Config {
         file: FileConfig {
@@ -273,15 +283,18 @@ async fn main() {
 
     println!("config: {:?}", config);
     if config.grpc_api_address.is_empty() {
-        println!("grpc_api_address MUST not be empty!");
-        return;
+        bail!("--grpc-api-address must not be empty");
     }
 
     let client_pool_size = config.client_pool_size.max(1).min(config.client.max(1));
     let clients = (0..client_pool_size)
-        .map(|_| create_remote_meta_store(&config.grpc_api_address))
-        .collect::<Vec<_>>();
+        .map(|_| create_remote_meta_store(&config.grpc_api_address, &client_config))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     println!("effective client_pool_size: {}", client_pool_size);
+
+    if let Some(params) = config.rpc.strip_prefix("ddl:") {
+        return ddl::run(&config, clients, serde_json::from_str(params)?).await;
+    }
 
     let start = Instant::now();
     let deadline = if config.run_secs > 0 {
@@ -360,23 +373,26 @@ async fn main() {
         client_pool_size,
     );
     println!("benchmark latency histogram: {}", snapshot.histogram_line());
+    Ok(())
 }
 
 /// `grpc_api_address` is a comma-separated endpoint list; give the client every
 /// node so it can follow leader changes instead of forwarding via one node.
-fn create_remote_meta_store(grpc_api_address: &str) -> MetaStore {
+fn create_remote_meta_store(
+    grpc_api_address: &str,
+    client_config: &GrpcClientConfig,
+) -> anyhow::Result<MetaStore> {
     let client_handle = MetaGrpcClient::try_create_with_features(
         grpc_api_address.split(',').map(str::to_string).collect(),
-        "root",
-        "xxx",
+        client_config.auth.username(),
+        client_config.auth.expose_password(),
         None,
         None,
-        None,
+        client_config.tls.clone(),
         DEFAULT_GRPC_MESSAGE_SIZE,
-    )
-    .unwrap();
+    )?;
 
-    MetaStore::R(client_handle)
+    Ok(MetaStore::R(client_handle))
 }
 
 async fn run_benchmark_once(
@@ -458,7 +474,9 @@ async fn benchmark_table(client: &MetaStore, prefix: u64, client_num: u64, i: u6
             catalog_name: None,
             name_ident: tb_name_ident(),
             table_meta: Default::default(),
+            source_table_option: None,
             as_dropped: false,
+            clone: None,
             materialized_view: None,
             table_properties: None,
             table_partition: None,
@@ -513,7 +531,9 @@ async fn benchmark_table(client: &MetaStore, prefix: u64, client_num: u64, i: u6
             catalog_name: None,
             name_ident: tb_name_ident(),
             table_meta: Default::default(),
+            source_table_option: None,
             as_dropped: false,
+            clone: None,
             materialized_view: None,
             table_properties: None,
             table_partition: None,
@@ -591,7 +611,9 @@ async fn benchmark_create_tables(
                 table_name: format!("t-{}", i),
             },
             table_meta,
+            source_table_option: None,
             as_dropped: false,
+            clone: None,
             materialized_view: None,
             table_properties: None,
             table_partition: None,

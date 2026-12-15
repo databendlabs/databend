@@ -86,6 +86,8 @@ fn execute_query(
 ) -> impl Future<Output = Result<()>> {
     let id = http_query_context.query_id.clone();
     let warehouse_id = query_context.get_cluster().get_warehouse_id().ok();
+    let io_stats = query_context.get_local_io_stats();
+    let perf_query_token = query_context.get_perf_query_token();
     let fut = async move {
         let interpreter = InterpreterFactory::get(query_context.clone(), &plan).await?;
 
@@ -97,9 +99,8 @@ fn execute_query(
     };
     let mut tracking_payload = ThreadTracker::new_tracking_payload();
     tracking_payload.query_id = Some(id.clone());
-    tracking_payload.io_stats = Some(std::sync::Arc::new(
-        databend_common_base::runtime::IoStats::default(),
-    ));
+    tracking_payload.io_stats = Some(io_stats);
+    tracking_payload.perf_query_token = perf_query_token;
     tracking_payload.warehouse_id = warehouse_id;
     tracking_payload.mem_stat = Some(mem_stat);
 
@@ -155,6 +156,7 @@ pub async fn streaming_load_handler(
             Json(JsonErrorOnly {
                 error: QueryError {
                     code: err.status().as_u16(),
+                    sql_state: None,
                     message: err.to_string(),
                     detail: None,
                 },
@@ -219,13 +221,13 @@ async fn streaming_load_handler_inner(
     let settings = query_context.get_settings();
 
     let mut planner = Planner::new(query_context.clone());
-    let (mut plan, extras) = planner
+    let (mut plan, _) = planner
         .plan_sql(sql)
         .await
         .map_err(|err| err.display_with_sql(sql))
         .map_err(BadRequest)?;
 
-    let entry = QueryEntry::create(&query_context, &plan, &extras).map_err(InternalServerError)?;
+    let entry = QueryEntry::create(&query_context, &plan).map_err(InternalServerError)?;
     let _guard = QueriesQueueManager::instance()
         .acquire(entry)
         .await
@@ -310,12 +312,6 @@ async fn read_multi_part(
     tx: Sender<Result<DataBlock>>,
     input_read_buffer_size: usize,
 ) -> poem::Result<()> {
-    if matches!(file_format, FileFormatParams::Lance(_)) {
-        return Err(poem::Error::from_string(
-            "Streaming load does not support LANCE file format",
-            StatusCode::BAD_REQUEST,
-        ));
-    }
     loop {
         match multipart.next_field().await {
             Err(cause) => {
@@ -343,7 +339,7 @@ async fn read_multi_part(
                     ));
                 }
                 let filename = require_upload_filename(name, field.file_name())?;
-                debug!("Started reading file: {}", &filename);
+                debug!("Started reading file: {}", filename);
                 let mut reader = field.into_async_read();
                 match file_format {
                     FileFormatParams::Parquet(_)
@@ -404,7 +400,7 @@ async fn read_multi_part(
                             if n == 0 {
                                 debug!(
                                     "Finished reading file: {}, total size: {} bytes",
-                                    &filename, offset
+                                    filename, offset
                                 );
                                 break;
                             }

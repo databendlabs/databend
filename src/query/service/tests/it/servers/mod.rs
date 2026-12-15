@@ -14,6 +14,5 @@
 
 mod admin;
 mod flight;
-mod flight_sql;
 mod http;
 mod mysql;

@@ -186,7 +186,8 @@ impl ColumnsTable {
                 match table.engine() {
                     VIEW_ENGINE => {
                         let fields = if let Some(query) = table.options().get(QUERY) {
-                            let mut planner = Planner::new(ctx.clone());
+                            let mut planner =
+                                Planner::new(ctx.clone()).with_stored_definition(table.options());
                             match planner.plan_sql(query).await {
                                 Ok((plan, _)) => {
                                     infer_table_schema(&plan.schema())?.fields().clone()
@@ -208,7 +209,7 @@ impl ColumnsTable {
                             rows.push(TableColumnInfo {
                                 database_name: database.clone(),
                                 table_name: table.name().into(),
-                                column: field.clone(),
+                                column: field,
                                 column_comment: "".to_string(),
                             })
                         }
@@ -269,8 +270,15 @@ pub(crate) async fn dump_tables(
     push_downs: Option<PushDownInfo>,
     catalog: &Arc<dyn Catalog>,
 ) -> Result<Vec<(String, Vec<Arc<dyn Table>>)>> {
-    // For performance considerations, we do not require the most up-to-date table information here
-    let catalog = disable_catalog_refresh(catalog.clone())?;
+    // An ATTACH table's current schema only exists in its source storage. Use the original catalog
+    // when freshness is requested; otherwise avoid remote storage access and use the schema kept
+    // in the meta server.
+    let refresh = ctx.get_settings().get_enable_table_schema_refresh()?;
+    let catalog = if refresh {
+        catalog.clone()
+    } else {
+        disable_catalog_refresh(catalog.clone())?
+    };
 
     // Extract filters from push_downs
     let func_ctx = ctx.get_function_context()?;
@@ -280,7 +288,7 @@ pub(crate) async fn dump_tables(
     let db_with_tables =
         collect_visible_tables(ctx, &catalog, &filtered_db_names, &filtered_table_names).await?;
 
-    // Convert to the expected return format
+    // Convert to the expected return format.
     Ok(db_with_tables
         .into_iter()
         .map(|db| (db.name, db.tables))

@@ -24,10 +24,7 @@ use databend_common_ast::ast::CopyIntoTableSource;
 use databend_common_ast::ast::CopyIntoTableStmt;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FileLocation;
-use databend_common_ast::ast::Hint;
-use databend_common_ast::ast::HintItem;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::LiteralStringOrVariable;
 use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::ast::TableAlias;
@@ -37,6 +34,7 @@ use databend_common_ast::parser::tokenize_sql;
 use databend_common_ast::visit::Walk;
 use databend_common_catalog::plan::StageTableInfo;
 use databend_common_catalog::plan::list_stage_files;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::StageAttachment;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_config::GlobalConfig;
@@ -45,7 +43,9 @@ use databend_common_exception::Result;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::shrink_scalar;
@@ -61,7 +61,7 @@ use databend_common_storage::StageFilesInfo;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_SCHEMA_EVOLUTION;
-use log::warn;
+use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
 use parking_lot::RwLock;
 
 use crate::BindContext;
@@ -72,7 +72,10 @@ use crate::binder::Binder;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::bind_query::MaxColumnPosition;
+use crate::binder::parse_file_format;
 use crate::binder::validate_stage_files_path_traversal;
+use crate::planner::expression::ClusterKeys;
+use crate::planner::expression::parse_cluster_keys;
 use crate::plans::CopyIntoTableMode;
 use crate::plans::CopyIntoTablePlan;
 use crate::plans::Plan;
@@ -101,7 +104,8 @@ impl Binder {
                 from,
                 alias_name,
             } => {
-                let mut max_column_position = MaxColumnPosition::default();
+                let mut max_column_position =
+                    MaxColumnPosition::new(self.name_resolution_ctx.clone());
                 for target in select_list.iter() {
                     if let SelectTarget::AliasedExpr { expr, .. } = target {
                         expr.walk(&mut max_column_position)?;
@@ -122,6 +126,91 @@ impl Binder {
                     .await
             }
         }
+    }
+
+    /// Bind `SORTED_BY_CLUSTER_KEY = TRUE` to the cluster key of the target table, and check
+    /// that preserving the file order keeps the blocks written from one file non-overlapping.
+    fn resolve_file_sort_keys(
+        &self,
+        table: &Arc<dyn Table>,
+        sorted_by_cluster_key: bool,
+        source_schema: &TableSchema,
+        is_transform: bool,
+        file_format_params: &FileFormatParams,
+        enable_schema_evolution: bool,
+    ) -> Result<Option<Vec<RemoteExpr<String>>>> {
+        if !sorted_by_cluster_key {
+            return Ok(None);
+        }
+        if is_transform {
+            return Err(ErrorCode::BadArguments(
+                "SORTED_BY_CLUSTER_KEY is not supported for COPY with a transform query",
+            ));
+        }
+        if table.engine() != "FUSE" {
+            return Err(ErrorCode::BadArguments(
+                "SORTED_BY_CLUSTER_KEY requires a FUSE target table",
+            ));
+        }
+        if table.options().contains_key(OPT_KEY_PARTITION_BY) {
+            return Err(ErrorCode::BadArguments(
+                "SORTED_BY_CLUSTER_KEY is not supported for tables with PARTITION BY",
+            ));
+        }
+        let cluster_keys = match table.resolve_cluster_keys() {
+            Some(ast_exprs) => parse_cluster_keys(self.ctx.clone(), table.clone(), ast_exprs)?,
+            None => {
+                return Err(ErrorCode::BadArguments(
+                    "SORTED_BY_CLUSTER_KEY requires the target table to have a linear cluster key",
+                ));
+            }
+        };
+        let ClusterKeys::Linear(cluster_keys) = cluster_keys else {
+            return Err(ErrorCode::BadArguments(
+                "SORTED_BY_CLUSTER_KEY requires the target table to have a linear cluster key",
+            ));
+        };
+
+        // Parquet keys are checked as the source reads them, before the NULL_IF and the
+        // STRUCT to VARIANT conversions that later steps of the load apply.
+        let parquet = match file_format_params {
+            FileFormatParams::Parquet(fmt) => {
+                if enable_schema_evolution || fmt.missing_field_as != NullAs::Error {
+                    return Err(ErrorCode::BadArguments(
+                        "SORTED_BY_CLUSTER_KEY does not support Parquet files with MISSING_FIELD_AS other than ERROR, or with schema evolution, for now",
+                    ));
+                }
+                if !fmt.null_if.is_empty() {
+                    return Err(ErrorCode::BadArguments(
+                        "SORTED_BY_CLUSTER_KEY does not support Parquet files with NULL_IF, for now",
+                    ));
+                }
+                true
+            }
+            _ => false,
+        };
+
+        let table_schema = table.schema();
+        let mut remote_keys = Vec::with_capacity(cluster_keys.len());
+        for key in cluster_keys {
+            let key = key.project_column_ref(|index| {
+                let field = table_schema.field(*index);
+                let name = field.name();
+                if source_schema.field_with_name(name).is_err() {
+                    return Err(ErrorCode::BadArguments(format!(
+                        "SORTED_BY_CLUSTER_KEY requires the cluster key columns to be loaded from the files, but `{name}` is not"
+                    )));
+                }
+                if parquet && field.data_type().remove_nullable() == TableDataType::Variant {
+                    return Err(ErrorCode::BadArguments(format!(
+                        "SORTED_BY_CLUSTER_KEY does not support VARIANT cluster key columns in Parquet files, such as `{name}`, for now"
+                    )));
+                }
+                Ok(name.to_string())
+            })?;
+            remote_keys.push(key.as_remote_expr());
+        }
+        Ok(Some(remote_keys))
     }
 
     pub(crate) fn resolve_copy_pattern(
@@ -169,21 +258,18 @@ impl Binder {
         let validation_mode = ValidationMode::from_str(stmt.options.validation_mode.as_str())
             .map_err(ErrorCode::SyntaxException)?;
 
-        let (mut stage_info, path) = StageResolver::from_table_context(
+        let file_format = if stmt.file_format.is_empty() {
+            None
+        } else {
+            Some(self.try_resolve_file_format(&stmt.file_format).await?)
+        };
+        let (stage_info, path) = StageResolver::from_table_context(
             self.ctx.clone(),
             UserApiProvider::instance(),
             GlobalConfig::instance().storage.allow_insecure,
         )?
-        .resolve_file_location(location, StagePathAccess::Read)
+        .resolve_data_file_location(location, StagePathAccess::Read, file_format)
         .await?;
-        if !stmt.file_format.is_empty() {
-            stage_info.file_format_params = self.try_resolve_file_format(&stmt.file_format).await?;
-        }
-        if matches!(stage_info.file_format_params, FileFormatParams::Lance(_)) {
-            return Err(ErrorCode::IllegalFileFormat(
-                "LANCE file format is only supported in COPY INTO <location>".to_string(),
-            ));
-        }
         let mut options = stmt.options.clone();
         stage_info
             .file_format_params
@@ -223,6 +309,15 @@ impl Binder {
         let required_values_schema: DataSchemaRef =
             Arc::new(required_values_table_schema.clone().into());
 
+        let file_sort_keys = self.resolve_file_sort_keys(
+            &table,
+            stmt.options.sorted_by_cluster_key,
+            &required_values_table_schema,
+            is_transform,
+            &stage_info.file_format_params,
+            enable_schema_evolution,
+        )?;
+
         let default_values = if stage_info.file_format_params.need_field_default() {
             Some(
                 DefaultExprBinder::try_new(self.ctx.clone())?
@@ -242,7 +337,7 @@ impl Binder {
             enable_schema_evolution,
             path_prefix: None,
             no_file_to_copy: false,
-            from_attachment: false,
+            from_stage_attachment: false,
             stage_table_info: StageTableInfo {
                 schema: required_values_table_schema,
                 files_info,
@@ -251,11 +346,12 @@ impl Binder {
                 default_exprs: default_values,
                 copy_into_table_options: stmt.options.clone(),
                 is_variant: false,
+                file_sort_keys,
                 ..Default::default()
             },
             values_consts: vec![],
             required_source_schema: required_values_schema.clone(),
-            required_values_schema: required_values_schema.clone(),
+            required_values_schema,
             write_mode: CopyIntoTableMode::Copy,
             query: None,
             enable_distributed: false,
@@ -294,14 +390,12 @@ impl Binder {
                                 Some('"'),
                             )
                         } else {
-                            Identifier::from_name(
-                                None,
-                                dest_field.name().to_lowercase().to_string(),
-                            )
+                            Identifier::from_name(None, dest_field.name().to_lowercase())
                         }),
                     },
                 };
-                // cast types to variant, tuple will be rewrite as `json_object_keep_null`
+                // cast types to variant, a nested column keeps its STRUCT member names
+                // (see `TypeChecker::resolve_cast_to_variant`)
                 let expr = if dest_field.data_type().remove_nullable() == DataType::Variant {
                     Expr::Cast {
                         span: None,
@@ -333,24 +427,8 @@ impl Binder {
         &mut self,
         attachment: StageAttachment,
     ) -> Result<(StageInfo, StageFilesInfo, CopyIntoTableOptions)> {
-        let (mut stage_info, path) = StageResolver::from_table_context(
-            self.ctx.clone(),
-            UserApiProvider::instance(),
-            GlobalConfig::instance().storage.allow_insecure,
-        )?
-        .resolve_stage_location(&attachment.location[1..], StagePathAccess::Read)
-        .await?;
-
-        if let Some(ref options) = attachment.file_format_options {
-            let mut params = FileFormatParams::try_from_reader(
-                FileFormatOptionsReader::from_map(options.clone()),
-                false,
-            )?;
-            if matches!(params, FileFormatParams::Lance(_)) {
-                return Err(ErrorCode::IllegalFileFormat(
-                    "LANCE file format is only supported in COPY INTO <location>".to_string(),
-                ));
-            }
+        let file_format = if let Some(ref options) = attachment.file_format_options {
+            let mut params = parse_file_format(FileFormatOptionsReader::from_map(options.clone()))?;
             if let FileFormatParams::Csv(fmt) = &mut params {
                 // TODO: remove this after 1. the old server is no longer supported 2. Driver add the option "EmptyFieldAs=FieldDefault"
                 // CSV attachment is mainly used in Drivers for insert.
@@ -361,8 +439,21 @@ impl Binder {
                     fmt.empty_field_as = EmptyFieldAs::FieldDefault;
                 }
             }
-            stage_info.file_format_params = params;
-        }
+            Some(params)
+        } else {
+            None
+        };
+        let (stage_info, path) = StageResolver::from_table_context(
+            self.ctx.clone(),
+            UserApiProvider::instance(),
+            GlobalConfig::instance().storage.allow_insecure,
+        )?
+        .resolve_data_stage_location(
+            &attachment.location[1..],
+            StagePathAccess::Read,
+            file_format,
+        )
+        .await?;
         let mut copy_options = CopyIntoTableOptions::default();
         if let Some(ref options) = attachment.copy_options {
             copy_options.apply(options, true)?;
@@ -419,6 +510,7 @@ impl Binder {
             files_info,
             options,
             write_mode,
+            true,
         )
         .await
     }
@@ -437,6 +529,7 @@ impl Binder {
         files_info: StageFilesInfo,
         copy_into_table_options: CopyIntoTableOptions,
         write_mode: CopyIntoTableMode,
+        from_stage_attachment: bool,
     ) -> Result<Plan> {
         let catalog = self.ctx.get_catalog(&catalog_name).await?;
         let catalog_info = catalog.info();
@@ -468,7 +561,7 @@ impl Binder {
             database_name,
             table_name,
             no_file_to_copy: false,
-            from_attachment: true,
+            from_stage_attachment,
             required_source_schema: Arc::new(DataSchema::from(&required_source_schema)),
             required_values_schema,
             dedup_full_path: false,
@@ -561,34 +654,12 @@ impl Binder {
         s_expr = self.add_bound_columns_into_expr(&mut from_context, s_expr)?;
 
         let mut output_context = BindContext::new();
+        output_context.binding_depth = from_context.depth();
         output_context.parent = from_context.parent;
         output_context.columns = from_context.columns;
 
-        // disable variant check to allow copy invalid JSON into tables
-        let disable_variant_check = plan
-            .stage_table_info
-            .copy_into_table_options
-            .disable_variant_check;
-        if disable_variant_check {
-            let hints = Hint {
-                hints_list: vec![HintItem {
-                    name: Identifier::from_name(None, "disable_variant_check"),
-                    expr: Expr::Literal {
-                        span: None,
-                        value: Literal::UInt64(1),
-                    },
-                }],
-            };
-            if let Some(e) = self.opt_hints_set_var(&mut output_context, &hints).err() {
-                warn!(
-                    "In COPY resolve optimize hints {:?} failed, err: {:?}",
-                    hints, e
-                );
-            }
-        }
-
         plan.query = Some(Box::new(Plan::Query {
-            s_expr: Box::new(s_expr),
+            s_expr: Box::new(s_expr.into()),
             metadata: self.metadata.clone(),
             bind_context: Box::new(output_context),
             rewrite_kind: None,

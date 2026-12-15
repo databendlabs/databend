@@ -36,9 +36,11 @@ use databend_common_sql::ColumnSet;
 use databend_common_sql::FormatOptions;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::binder::ExplainConfig;
+use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::optimizer::ir::PlannedQuery;
+use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::Mutation;
 use databend_common_storages_basic::ResultCacheReader;
-use databend_common_storages_basic::gen_result_cache_key;
 use databend_common_storages_fuse::FuseLazyPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_users::UserApiProvider;
@@ -49,6 +51,7 @@ use super::InsertMultiTableInterpreter;
 use super::InterpreterFactory;
 use crate::interpreters::Interpreter;
 use crate::interpreters::QueryFinishHooks;
+use crate::interpreters::common::result_cache_key;
 use crate::interpreters::interpreter_mutation::MutationInterpreter;
 use crate::interpreters::interpreter_mutation::build_mutation_info;
 use crate::physical_plans::FormatContext;
@@ -59,7 +62,6 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
-use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
 use crate::schedulers::build_query_pipeline;
@@ -70,7 +72,6 @@ use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryProfile;
 use crate::sessions::TableContextRuntimeFilter;
 use crate::sessions::TableContextSettings;
-use crate::sql::optimizer::ir::SExpr;
 use crate::sql::plans::Plan;
 
 pub struct ExplainInterpreter {
@@ -100,224 +101,257 @@ impl Interpreter for ExplainInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        let options = FormatOptions {
-            verbose: self.config.verbose,
-        };
-        let blocks = match &self.kind {
-            ExplainKind::Plan if self.config.logical => self.explain_plan(&self.plan)?,
-            ExplainKind::Plan => match &self.plan {
-                Plan::Query {
-                    s_expr,
-                    metadata,
-                    bind_context,
-                    formatted_ast,
-                    ..
-                } => {
-                    self.explain_query(s_expr, metadata, bind_context, formatted_ast)
-                        .await?
-                }
-                Plan::Insert(insert_plan) => insert_plan.explain(options).await?,
-                Plan::Replace(replace_plan) => replace_plan.explain(options).await?,
-                Plan::CreateTable(plan) => match &plan.as_select {
-                    Some(box Plan::Query {
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let options = FormatOptions {
+                verbose: self.config.verbose,
+            };
+            let blocks = match &self.kind {
+                ExplainKind::Plan if self.config.logical => self.explain_plan(&self.plan)?,
+                ExplainKind::Plan => match &self.plan {
+                    Plan::Query {
                         s_expr,
                         metadata,
                         bind_context,
                         formatted_ast,
                         ..
-                    }) => {
-                        let mut res =
-                            vec![DataBlock::new_from_columns(vec![StringType::from_data(
-                                vec!["CreateTableAsSelect:", ""],
-                            )])];
-                        res.extend(
-                            self.explain_query(s_expr, metadata, bind_context, formatted_ast)
-                                .await?,
+                    } => {
+                        self.explain_query(s_expr.planned()?, metadata, bind_context, formatted_ast)
+                            .await?
+                    }
+                    Plan::Insert(insert_plan) => {
+                        let stat_context = StatContext::new(
+                            self.ctx.get_function_context()?,
+                            &self.ctx.get_settings(),
                         );
-                        vec![DataBlock::concat(&res)?]
+                        insert_plan.explain(options, &stat_context).await?
+                    }
+                    Plan::Replace(replace_plan) => {
+                        let stat_context = StatContext::new(
+                            self.ctx.get_function_context()?,
+                            &self.ctx.get_settings(),
+                        );
+                        replace_plan.explain(options, &stat_context).await?
+                    }
+                    Plan::CreateTable(plan) => match &plan.as_select {
+                        Some(
+                            deref!(Plan::Query {
+                                s_expr,
+                                metadata,
+                                bind_context,
+                                formatted_ast,
+                                ..
+                            }),
+                        ) => {
+                            let mut res =
+                                vec![DataBlock::new_from_columns(vec![StringType::from_data(
+                                    vec!["CreateTableAsSelect:", ""],
+                                )])];
+                            res.extend(
+                                self.explain_query(
+                                    s_expr.planned()?,
+                                    metadata,
+                                    bind_context,
+                                    formatted_ast,
+                                )
+                                .await?,
+                            );
+                            vec![DataBlock::concat(&res)?]
+                        }
+                        _ => self.explain_plan(&self.plan)?,
+                    },
+                    Plan::InsertMultiTable(plan) => {
+                        let physical_plan = InsertMultiTableInterpreter::try_create_static(
+                            self.ctx.clone(),
+                            *plan.clone(),
+                        )?
+                        .build_physical_plan(true)
+                        .await?;
+                        self.explain_physical_plan(&physical_plan, &plan.meta_data, &None)
+                            .await?
+                    }
+                    Plan::DataMutation {
+                        s_expr,
+                        schema,
+                        metadata,
+                    } => {
+                        let mutation: Mutation = s_expr.mutation()?.clone();
+                        let interpreter = MutationInterpreter::try_create(
+                            self.ctx.clone(),
+                            s_expr.planned()?.clone(),
+                            schema.clone(),
+                            metadata.clone(),
+                        )?;
+                        let mut plan = interpreter.build_physical_plan(&mutation, true).await?;
+                        self.inject_pruned_partitions_stats(&mut plan, metadata)
+                            .await?;
+                        self.explain_physical_plan(&plan, metadata, &None).await?
                     }
                     _ => self.explain_plan(&self.plan)?,
                 },
-                Plan::InsertMultiTable(plan) => {
-                    let physical_plan = InsertMultiTableInterpreter::try_create_static(
-                        self.ctx.clone(),
-                        *plan.clone(),
-                    )?
-                    .build_physical_plan(true)
-                    .await?;
-                    self.explain_physical_plan(&physical_plan, &plan.meta_data, &None)
-                        .await?
-                }
-                Plan::DataMutation {
-                    s_expr,
-                    schema,
-                    metadata,
-                } => {
-                    let mutation: Mutation = s_expr.plan().clone().try_into()?;
-                    let interpreter = MutationInterpreter::try_create(
-                        self.ctx.clone(),
-                        *s_expr.clone(),
-                        schema.clone(),
-                        metadata.clone(),
-                    )?;
-                    let mut plan = interpreter.build_physical_plan(&mutation, true).await?;
-                    self.inject_pruned_partitions_stats(&mut plan, metadata)?;
-                    self.explain_physical_plan(&plan, metadata, &None).await?
-                }
-                _ => self.explain_plan(&self.plan)?,
-            },
 
-            ExplainKind::Join => match &self.plan {
-                Plan::Query {
-                    s_expr,
-                    metadata,
-                    bind_context,
-                    ..
-                } => {
-                    let ctx = self.ctx.clone();
-                    let mut builder = PhysicalPlanBuilder::new(metadata.clone(), ctx, true);
-                    let plan = builder.build(s_expr, bind_context.column_set()).await?;
-
-                    let metadata = metadata.read();
-                    let mut context = FormatContext {
-                        profs: HashMap::new(),
-                        metadata: &metadata,
-                        scan_id_to_runtime_filters: HashMap::new(),
-                        runtime_filter_reports: HashMap::new(),
-                    };
-
-                    let formatter = plan.formatter()?;
-                    let format_node = formatter.format_join(&mut context)?;
-                    let result = format_node.format_pretty()?;
-                    let line_split_result: Vec<&str> = result.lines().collect();
-                    let formatted_plan = StringType::from_data(line_split_result);
-                    vec![DataBlock::new_from_columns(vec![formatted_plan])]
-                }
-                _ => Err(ErrorCode::Unimplemented(
-                    "Unsupported EXPLAIN JOIN statement",
-                ))?,
-            },
-
-            ExplainKind::AnalyzePlan | ExplainKind::Graphical => match &self.plan {
-                Plan::Query {
-                    s_expr,
-                    metadata,
-                    bind_context,
-                    ignore_result,
-                    ..
-                } => {
-                    self.explain_analyze(
+                ExplainKind::Join => match &self.plan {
+                    Plan::Query {
                         s_expr,
                         metadata,
-                        bind_context.column_set(),
-                        None,
-                        *ignore_result,
-                    )
-                    .await?
-                }
-                Plan::DataMutation { s_expr, .. } => {
-                    let plan: Mutation = s_expr.plan().clone().try_into()?;
-                    let mutation_build_info =
-                        build_mutation_info(self.ctx.clone(), &plan, true).await?;
-                    self.explain_analyze(
-                        s_expr.child(0)?,
-                        &plan.metadata,
-                        *plan.required_columns.clone(),
-                        Some(mutation_build_info),
-                        true,
-                    )
-                    .await?
-                }
-                _ => Err(ErrorCode::Unimplemented(
-                    "Unsupported EXPLAIN ANALYZE statement",
-                ))?,
-            },
+                        bind_context,
+                        ..
+                    } => {
+                        let ctx = self.ctx.clone();
+                        let mut builder = PhysicalPlanBuilder::new(metadata.clone(), ctx, true);
+                        let plan = builder
+                            .build_query(s_expr.planned()?, bind_context.column_set())
+                            .await?;
 
-            ExplainKind::Pipeline => {
-                // todo:(JackTan25), we need to make all execute2() just do `build pipeline` work,
-                // don't take real actions. for now we fix #13657 like below.
-                let mut pipeline = match &self.plan {
-                    Plan::Query { .. } | Plan::DataMutation { .. } => {
-                        let interpter =
-                            InterpreterFactory::get(self.ctx.clone(), &self.plan).await?;
-                        interpter.execute2().await?
+                        let metadata = metadata.read();
+                        let mut context = FormatContext {
+                            profs: HashMap::new(),
+                            metadata: &metadata,
+                            scan_id_to_runtime_filters: HashMap::new(),
+                            runtime_filter_reports: HashMap::new(),
+                        };
+
+                        let formatter = plan.formatter()?;
+                        let format_node = formatter.format_join(&mut context)?;
+                        let result = format_node.format_pretty()?;
+                        let line_split_result: Vec<&str> = result.lines().collect();
+                        let formatted_plan = StringType::from_data(line_split_result);
+                        vec![DataBlock::new_from_columns(vec![formatted_plan])]
                     }
-                    _ => PipelineBuildResult::create(),
-                };
+                    _ => Err(ErrorCode::Unimplemented(
+                        "Unsupported EXPLAIN JOIN statement",
+                    ))?,
+                },
 
-                // The explain pipeline does not require executing on_init and on_finished.
-                let _ = pipeline.main_pipeline.take_on_init();
-                let _ = pipeline.main_pipeline.take_on_finished();
-
-                self.ctx
-                    .get_exchange_manager()
-                    .on_finished_query(&self.ctx.get_id(), None);
-
-                for pipeline in &mut pipeline.sources_pipelines {
-                    let _ = pipeline.take_on_init();
-                    let _ = pipeline.take_on_finished();
-                }
-
-                Self::format_pipeline(&pipeline)
-            }
-
-            ExplainKind::Fragments => match &self.plan {
-                Plan::Query {
-                    s_expr,
-                    metadata,
-                    bind_context,
-                    ..
-                } => {
-                    self.explain_fragments(
-                        *s_expr.clone(),
-                        metadata.clone(),
-                        bind_context.column_set(),
-                    )
-                    .await?
-                }
-                Plan::DataMutation { s_expr, schema, .. } => {
-                    self.explain_merge_fragments(*s_expr.clone(), schema.clone())
+                ExplainKind::AnalyzePlan | ExplainKind::Graphical => match &self.plan {
+                    Plan::Query {
+                        s_expr,
+                        metadata,
+                        bind_context,
+                        ignore_result,
+                        ..
+                    } => {
+                        self.explain_analyze(
+                            s_expr.planned()?.expr(),
+                            metadata,
+                            bind_context.column_set(),
+                            None,
+                            *ignore_result,
+                        )
                         .await?
-                }
-                Plan::InsertMultiTable(plan) => {
-                    let physical_plan = InsertMultiTableInterpreter::try_create_static(
-                        self.ctx.clone(),
-                        *plan.clone(),
-                    )?
-                    .build_physical_plan(true)
-                    .await?;
-                    self.explain_physical_fragments(physical_plan, plan.meta_data.clone())
+                    }
+                    Plan::DataMutation { s_expr, .. } => {
+                        let plan: Mutation = s_expr.mutation()?.clone();
+                        let mutation_build_info =
+                            build_mutation_info(self.ctx.clone(), &plan, true, None).await?;
+                        self.explain_analyze(
+                            s_expr.planned()?.child(0)?,
+                            &plan.metadata,
+                            *plan.required_columns.clone(),
+                            Some(mutation_build_info),
+                            true,
+                        )
                         .await?
+                    }
+                    _ => Err(ErrorCode::Unimplemented(
+                        "Unsupported EXPLAIN ANALYZE statement",
+                    ))?,
+                },
+
+                ExplainKind::Pipeline => {
+                    // todo:(JackTan25), we need to make all execute2() just do `build pipeline` work,
+                    // don't take real actions. for now we fix #13657 like below.
+                    let previous_query_lineage = self.ctx.get_query_lineage();
+                    let mut pipeline = match &self.plan {
+                        Plan::Query { .. } | Plan::DataMutation { .. } => {
+                            let result = async {
+                                let interpreter =
+                                    InterpreterFactory::get(self.ctx.clone(), &self.plan).await?;
+                                interpreter.execute2().await
+                            }
+                            .await;
+                            self.ctx.attach_query_lineage(previous_query_lineage);
+                            result?
+                        }
+                        _ => {
+                            self.ctx.attach_query_lineage(previous_query_lineage);
+                            PipelineBuildResult::create()
+                        }
+                    };
+
+                    // The explain pipeline does not require executing on_init and on_finished.
+                    let _ = pipeline.main_pipeline.take_on_init();
+                    let _ = pipeline.main_pipeline.take_on_finished();
+
+                    self.ctx
+                        .get_exchange_manager()
+                        .on_finished_query(&self.ctx.get_id(), None);
+
+                    for pipeline in &mut pipeline.sources_pipelines {
+                        let _ = pipeline.take_on_init();
+                        let _ = pipeline.take_on_finished();
+                    }
+
+                    Self::format_pipeline(&pipeline)
                 }
-                _ => {
-                    return Err(ErrorCode::Unimplemented("Unsupported EXPLAIN statement"));
+
+                ExplainKind::Fragments => match &self.plan {
+                    Plan::Query {
+                        s_expr,
+                        metadata,
+                        bind_context,
+                        ..
+                    } => {
+                        self.explain_fragments(
+                            s_expr.planned()?.clone(),
+                            metadata.clone(),
+                            bind_context.column_set(),
+                        )
+                        .await?
+                    }
+                    Plan::DataMutation { s_expr, schema, .. } => {
+                        self.explain_merge_fragments(s_expr.planned()?.clone(), schema.clone())
+                            .await?
+                    }
+                    Plan::InsertMultiTable(plan) => {
+                        let physical_plan = InsertMultiTableInterpreter::try_create_static(
+                            self.ctx.clone(),
+                            *plan.clone(),
+                        )?
+                        .build_physical_plan(true)
+                        .await?;
+                        self.explain_physical_fragments(physical_plan, plan.meta_data.clone())
+                            .await?
+                    }
+                    _ => {
+                        return Err(ErrorCode::Unimplemented("Unsupported EXPLAIN statement"));
+                    }
+                },
+
+                ExplainKind::Graph => {
+                    return Err(ErrorCode::Unimplemented(
+                        "ExplainKind graph is unimplemented",
+                    ));
                 }
-            },
 
-            ExplainKind::Graph => {
-                return Err(ErrorCode::Unimplemented(
-                    "ExplainKind graph is unimplemented",
-                ));
-            }
+                ExplainKind::Ast(display_string)
+                | ExplainKind::Syntax(display_string)
+                | ExplainKind::Memo(display_string) => {
+                    let line_split_result: Vec<&str> = display_string.lines().collect();
+                    let column = StringType::from_data(line_split_result);
+                    vec![DataBlock::new_from_columns(vec![column])]
+                }
 
-            ExplainKind::Ast(display_string)
-            | ExplainKind::Syntax(display_string)
-            | ExplainKind::Memo(display_string) => {
-                let line_split_result: Vec<&str> = display_string.lines().collect();
-                let column = StringType::from_data(line_split_result);
-                vec![DataBlock::new_from_columns(vec![column])]
-            }
+                ExplainKind::Raw
+                | ExplainKind::Optimized
+                | ExplainKind::Decorrelated
+                | ExplainKind::Perf { .. } => {
+                    unreachable!()
+                }
+            };
 
-            ExplainKind::Raw
-            | ExplainKind::Optimized
-            | ExplainKind::Decorrelated
-            | ExplainKind::Perf { .. } => {
-                unreachable!()
-            }
-        };
-
-        PipelineBuildResult::from_blocks(blocks)
+            PipelineBuildResult::from_blocks(blocks)
+        })
     }
 }
 
@@ -344,7 +378,9 @@ impl ExplainInterpreter {
         let options = FormatOptions {
             verbose: self.config.verbose,
         };
-        let result = plan.format_indent(options)?;
+        let stat_context =
+            StatContext::new(self.ctx.get_function_context()?, &self.ctx.get_settings());
+        let result = plan.format_indent(options, &stat_context)?;
         let line_split_result: Vec<&str> = result.lines().collect();
         let formatted_plan = StringType::from_data(line_split_result);
         Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
@@ -360,13 +396,7 @@ impl ExplainInterpreter {
             && self.ctx.result_cache_state().cacheable()
             && formatted_ast.is_some()
         {
-            let extras = self.ctx.result_cache_state().cache_key_extras();
-            let key_source = if extras.is_empty() {
-                formatted_ast.as_ref().unwrap().clone()
-            } else {
-                format!("{}|{}", formatted_ast.as_ref().unwrap(), extras.join("|"))
-            };
-            let key = gen_result_cache_key(&key_source);
+            let key = result_cache_key(self.ctx.as_ref(), formatted_ast.as_ref().unwrap())?;
             let kv_store = UserApiProvider::instance().get_meta_store_client();
             let cache_reader = ResultCacheReader::create(
                 self.ctx.clone(),
@@ -428,13 +458,13 @@ impl ExplainInterpreter {
     #[async_backtrace::framed]
     async fn explain_fragments(
         &self,
-        s_expr: SExpr,
+        query: PlannedQuery,
         metadata: MetadataRef,
         required: ColumnSet,
     ) -> Result<Vec<DataBlock>> {
         let ctx = self.ctx.clone();
         let plan = PhysicalPlanBuilder::new(metadata.clone(), self.ctx.clone(), true)
-            .build(&s_expr, required)
+            .build_query(&query, required)
             .await?;
 
         let fragments = Fragmenter::try_create(ctx.clone())?.build_fragment(&plan)?;
@@ -481,7 +511,7 @@ impl ExplainInterpreter {
     #[async_backtrace::framed]
     async fn explain_analyze_graphical(
         &self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         metadata: &MetadataRef,
         required: ColumnSet,
         ignore_result: bool,
@@ -504,7 +534,7 @@ impl ExplainInterpreter {
     #[async_backtrace::framed]
     async fn explain_analyze(
         &self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         metadata: &MetadataRef,
         required: ColumnSet,
         mutation_build_info: Option<MutationBuildInfo>,
@@ -534,7 +564,7 @@ impl ExplainInterpreter {
                     profs: query_profiles.clone(),
                     metadata: &metadata,
                     scan_id_to_runtime_filters: HashMap::new(),
-                    runtime_filter_reports: runtime_filter_reports.clone(),
+                    runtime_filter_reports,
                 };
 
                 let formatter = plan.formatter()?;
@@ -547,7 +577,7 @@ impl ExplainInterpreter {
                     profs: query_profiles.clone(),
                     metadata: &metadata,
                     scan_id_to_runtime_filters: HashMap::new(),
-                    runtime_filter_reports: runtime_filter_reports.clone(),
+                    runtime_filter_reports,
                 };
                 let formatter = plan.formatter()?;
                 let format_node = formatter.dispatch(&mut context)?;
@@ -560,7 +590,7 @@ impl ExplainInterpreter {
         if self.graphical {
             let profiles = GraphicalProfiles {
                 query_id: self.ctx.clone().get_id(),
-                profiles: query_profiles.clone().values().cloned().collect(),
+                profiles: query_profiles.values().cloned().collect(),
                 statistics_desc: get_statistics_desc(),
             };
             return Ok(Self::graphical_profiles_to_datablocks(profiles));
@@ -604,7 +634,7 @@ impl ExplainInterpreter {
 
     async fn explain_query(
         &self,
-        s_expr: &SExpr,
+        query: &PlannedQuery,
         metadata: &MetadataRef,
         bind_context: &BindContext,
         formatted_ast: &Option<String>,
@@ -615,15 +645,18 @@ impl ExplainInterpreter {
         // we should not use `dry_run` mode to build the physical plan.
         // It's because we need to get the same partitions as the original selecting plan.
         let mut builder = PhysicalPlanBuilder::new(metadata.clone(), ctx, formatted_ast.is_none());
-        let mut plan = builder.build(s_expr, bind_context.column_set()).await?;
-        self.inject_pruned_partitions_stats(&mut plan, metadata)?;
+        let mut plan = builder
+            .build_query(query, bind_context.column_set())
+            .await?;
+        self.inject_pruned_partitions_stats(&mut plan, metadata)
+            .await?;
         self.explain_physical_plan(&plan, metadata, formatted_ast)
             .await
     }
 
     async fn explain_merge_fragments(
         &self,
-        s_expr: SExpr,
+        s_expr: PExpr,
         schema: DataSchemaRef,
     ) -> Result<Vec<DataBlock>> {
         let mutation: Mutation = s_expr.plan().clone().try_into()?;
@@ -651,7 +684,7 @@ impl ExplainInterpreter {
         Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
     }
 
-    fn inject_pruned_partitions_stats(
+    async fn inject_pruned_partitions_stats(
         &self,
         plan: &mut PhysicalPlan,
         metadata: &MetadataRef,
@@ -669,8 +702,9 @@ impl ExplainInterpreter {
         // if get partitions from the cache, we don't need to build pruning pipelines
         if !pipelines.is_empty() {
             let settings = ExecutorSettings::try_create(self.ctx.clone())?;
-            let executor = QueryPipelineExecutor::from_pipelines(pipelines, settings)?;
-            executor.execute()?;
+            let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
+            self.ctx.set_executor(executor.get_inner())?;
+            executor.execute().await?;
         }
         let mut stat = self.ctx.get_pruned_partitions_stats();
         if stat.is_empty() {

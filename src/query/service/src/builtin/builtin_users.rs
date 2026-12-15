@@ -42,15 +42,13 @@ impl BuiltinUsers {
     }
 
     fn parse_user_auth_config(user_config: UserConfig) -> Result<AuthInfo> {
-        let auth_config = user_config.auth.clone();
+        let auth_config = user_config.auth;
         let auth_type = AuthType::from_str(&auth_config.auth_type)?;
         match auth_type {
             AuthType::NoPassword => {
-                Self::check_no_auth_string(auth_config.auth_string.clone(), AuthInfo::None)
+                Self::check_no_auth_string(auth_config.auth_string, AuthInfo::None)
             }
-            AuthType::JWT => {
-                Self::check_no_auth_string(auth_config.auth_string.clone(), AuthInfo::JWT)
-            }
+            AuthType::JWT => Self::check_no_auth_string(auth_config.auth_string, AuthInfo::JWT),
             AuthType::Sha256Password | AuthType::DoubleSha1Password => {
                 let password_type = auth_type.get_password_type().expect("must success");
                 match &auth_config.auth_string {

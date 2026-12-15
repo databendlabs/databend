@@ -1,0 +1,105 @@
+# A hash join whose build side spills still prunes the probe scan with its runtime filter.
+
+statement ok
+set max_threads = 4;
+
+statement ok
+set enable_join_runtime_filter = 1;
+
+statement ok
+set bloom_runtime_filter_threshold = 0;
+
+statement ok
+set inlist_runtime_filter_threshold = 0;
+
+statement ok
+set enable_prune_cache = 0;
+
+statement ok
+set force_join_data_spill = 1;
+
+statement ok
+set join_spilling_buffer_threshold_per_proc_mb = 0;
+
+statement ok
+create or replace table rf_spill_build(k UInt64 not null) row_per_block = 1000 as
+select number + 5000 as k from numbers(10);
+
+statement ok
+create or replace table rf_spill_probe(k UInt64 not null) row_per_block = 1000;
+
+statement ok
+insert into rf_spill_probe select number from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 1000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 2000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 3000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 4000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 5000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 6000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 7000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 8000 from numbers(1000);
+
+statement ok
+insert into rf_spill_probe select number + 9000 from numbers(1000);
+
+query I
+select count() from rf_spill_probe where k in (select k from rf_spill_build);
+----
+10
+
+# The join spills, and the probe scan still prunes the parts outside the build keys.
+# EXPLAIN ANALYZE outputs are matched by fragments: `<slt:ignore>` skips everything up to
+# the next fragment, also across lines, so only the lines that matter are pinned.
+query T
+explain analyze select * from rf_spill_probe where k in (select k from rf_spill_build);
+----
+<slt:ignore>HashJoin
+<slt:ignore>── numbers remote spilled by write: <slt:ignore>
+<slt:ignore>── table: default.default.rf_spill_build
+<slt:ignore>── parts pruned by runtime filter: 9
+<slt:ignore>── table: default.default.rf_spill_probe
+<slt:ignore>── partitions total: 10
+<slt:ignore>
+
+statement ok
+drop table rf_spill_build;
+
+statement ok
+drop table rf_spill_probe;
+
+statement ok
+unset join_spilling_buffer_threshold_per_proc_mb;
+
+statement ok
+unset force_join_data_spill;
+
+statement ok
+unset enable_prune_cache;
+
+statement ok
+unset inlist_runtime_filter_threshold;
+
+statement ok
+unset bloom_runtime_filter_threshold;
+
+statement ok
+unset enable_join_runtime_filter;
+
+statement ok
+unset max_threads;

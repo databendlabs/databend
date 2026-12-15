@@ -17,6 +17,8 @@ use databend_common_column::types::timestamp_tz;
 use enum_as_inner::EnumAsInner;
 
 use crate::ColumnBuilder;
+use crate::ContextDeps;
+use crate::FunctionContext;
 use crate::Scalar;
 use crate::types::AccessType;
 use crate::types::AnyType;
@@ -43,14 +45,37 @@ use crate::types::number::NumberDomain;
 use crate::types::number::NumberScalar;
 use crate::types::number::SimpleDomain;
 use crate::types::string::StringDomain;
+use crate::types::timestamp_ntz::TimestampNtzType;
 use crate::types::timestamp_tz::TimestampTzType;
 use crate::with_decimal_mapped_type;
 use crate::with_decimal_type;
 use crate::with_number_type;
 
+/// Returns the argument for which a function is monotonically increasing under the given
+/// argument domains and function context (e.g. the session time zone). `None` means
+/// monotonicity cannot be proven for that range.
+pub type MonotonicityCheck = fn(&FunctionContext, &[Domain]) -> Option<usize>;
+
 #[derive(Debug, Clone)]
 pub struct FunctionProperty {
     pub non_deterministic: bool,
+    /// For a non-deterministic function, the context its value depends on, e.g. the date the
+    /// query started on for `today()`: queries that agree on it get the same value, so caches
+    /// keyed by it may reuse what the value went into. Empty when the value differs for every
+    /// query, as for `now()`.
+    pub context_deps: ContextDeps,
+    /// The result for a row also depends on the other rows of the input block, e.g. on the
+    /// preceding rows. Removing input rows before the function is evaluated can change its
+    /// result for the rows that remain, so a filter must not be moved below it.
+    pub depends_on_other_rows: bool,
+    /// First argument index (`Some(start)`) from which an overload expects scalar (constant)
+    /// arguments and may error or change behavior when given a column.
+    pub scalar_args_from: Option<usize>,
+    /// Pure, row-local scalar functions that may be evaluated once per dictionary entry.
+    /// Reducing the number of calls, or evaluating unreferenced entries, must have no side
+    /// effects. Errors in unreferenced entries are ignored; referenced errors report
+    /// the first error text recorded during dictionary evaluation.
+    pub dictionary_eval: bool,
     pub kind: FunctionKind,
     // strictly increasing or strictly decreasing, like y = x + 1
     // y = x ^ 2 is not monotonicity, but it's only monotonicity in [-x, 0] and [0, +x]
@@ -58,11 +83,36 @@ pub struct FunctionProperty {
     pub monotonicity: bool,
     // will be monotonicity if arg is one of `monotonicity_by_type`
     pub monotonicity_by_type: Vec<DataType>,
+    // Range-sensitive monotonicity for functions with constant or constrained arguments.
+    // This is consumed by index pruning and does not change scalar evaluation semantics.
+    pub monotonicity_check: Option<MonotonicityCheck>,
 }
 
 impl FunctionProperty {
+    pub fn dictionary_eval(mut self) -> Self {
+        self.dictionary_eval = true;
+        self
+    }
+
     pub fn non_deterministic(mut self) -> Self {
         self.non_deterministic = true;
+        self
+    }
+
+    /// The function is non-deterministic only through `deps`, see `context_deps`.
+    pub fn depends_on(mut self, deps: impl Into<ContextDeps>) -> Self {
+        self.non_deterministic = true;
+        self.context_deps = deps.into();
+        self
+    }
+
+    pub fn depends_on_other_rows(mut self) -> Self {
+        self.depends_on_other_rows = true;
+        self
+    }
+
+    pub fn scalar_args_from(mut self, start: usize) -> Self {
+        self.scalar_args_from = Some(start);
         self
     }
 
@@ -76,6 +126,11 @@ impl FunctionProperty {
         self
     }
 
+    pub fn monotonicity_check(mut self, check: MonotonicityCheck) -> Self {
+        self.monotonicity_check = Some(check);
+        self
+    }
+
     pub fn kind(mut self, kind: FunctionKind) -> Self {
         self.kind = kind;
         self
@@ -86,8 +141,13 @@ impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
             non_deterministic: false,
+            context_deps: ContextDeps::EMPTY,
+            depends_on_other_rows: false,
+            scalar_args_from: None,
+            dictionary_eval: false,
             monotonicity: false,
             monotonicity_by_type: vec![],
+            monotonicity_check: None,
             kind: FunctionKind::Scalar,
         }
     }
@@ -103,10 +163,23 @@ pub enum FunctionKind {
 /// evaluation of the function if possible.
 #[derive(Debug, Clone, PartialEq, EnumAsInner)]
 pub enum FunctionDomain<T: AccessType> {
-    /// The function may return error.
+    /// The function may return error, and the value of a row that does not can be any valid
+    /// value the type can represent.
     MayThrow,
+    /// The function may return error, and the value of a row that does not is in the domain.
+    ///
+    /// A call counts it as `MayThrow`: a row that fails is an error, so the call has no domain.
+    /// The domain is used by a cast step under `TRY_CAST`, and by `error_to_null`, where a failed
+    /// row is NULL. Only the number casts and `to_date(String)` return it. Other functions that
+    /// compute a domain but may fail still return `MayThrow`, e.g. the decimal casts; this is
+    /// not changed for now.
+    MayThrowDomain(T::Domain),
     /// The function must not return error, and the return value can be
     /// any valid value the type can represent.
+    ///
+    /// The nullable variant of the function is then NULL only where an argument is, so that
+    /// `f(x) IS NULL` may fold to FALSE without evaluating `f`. A function that may fail returns
+    /// `MayThrow` instead.
     Full,
     /// The function must not return error, and have further information
     /// about the range of the output value.
@@ -124,6 +197,7 @@ pub enum Domain {
     String(StringDomain),
     Timestamp(SimpleDomain<i64>),
     TimestampTz(SimpleDomain<timestamp_tz>),
+    TimestampNtz(SimpleDomain<i64>),
     Date(SimpleDomain<i32>),
     Interval(SimpleDomain<months_days_micros>),
     Nullable(NullableDomain<AnyType>),
@@ -140,6 +214,7 @@ impl<T: AccessType> FunctionDomain<T> {
     pub fn map<U: AccessType>(self, f: impl Fn(T::Domain) -> U::Domain) -> FunctionDomain<U> {
         match self {
             FunctionDomain::MayThrow => FunctionDomain::MayThrow,
+            FunctionDomain::MayThrowDomain(domain) => FunctionDomain::MayThrowDomain(f(domain)),
             FunctionDomain::Full => FunctionDomain::Full,
             FunctionDomain::Domain(domain) => FunctionDomain::Domain(f(domain)),
         }
@@ -152,7 +227,7 @@ impl<T: ArgType> FunctionDomain<T> {
     /// Return `None` if the function may return error.
     pub fn normalize(self) -> Option<T::Domain> {
         match self {
-            FunctionDomain::MayThrow => None,
+            FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
             FunctionDomain::Full => Some(T::full_domain()),
             FunctionDomain::Domain(domain) => Some(domain),
         }
@@ -185,15 +260,15 @@ impl Domain {
             Domain::Number(domain) => domain.finite_cardinality_upper(),
             Domain::Nullable(NullableDomain { value: None, .. }) => Some(0),
             Domain::Nullable(NullableDomain {
-                value: Some(box Domain::Boolean(domain)),
+                value: Some(deref!(Domain::Boolean(domain))),
                 ..
             }) => Some((domain.has_false as u8 + domain.has_true as u8).into()),
             Domain::Nullable(NullableDomain {
-                value: Some(box Domain::Number(domain)),
+                value: Some(deref!(Domain::Number(domain))),
                 ..
             }) => domain.finite_cardinality_upper(),
             Domain::Nullable(NullableDomain {
-                value: Some(box Domain::Nullable(_)),
+                value: Some(deref!(Domain::Nullable(_))),
                 ..
             }) => unreachable!(),
             _ => None,
@@ -226,6 +301,7 @@ impl Domain {
             | (Domain::String(_), DataType::String)
             | (Domain::Timestamp(_), DataType::Timestamp)
             | (Domain::TimestampTz(_), DataType::TimestampTz)
+            | (Domain::TimestampNtz(_), DataType::TimestampNtz)
             | (Domain::Date(_), DataType::Date)
             | (Domain::Interval(_), DataType::Interval) => true,
             (Domain::Array(None), DataType::EmptyArray | DataType::Array(_)) => true,
@@ -296,6 +372,7 @@ impl Domain {
             }
             DataType::Timestamp => Domain::Timestamp(TimestampType::full_domain()),
             DataType::TimestampTz => Domain::TimestampTz(TimestampTzType::full_domain()),
+            DataType::TimestampNtz => Domain::TimestampNtz(TimestampNtzType::full_domain()),
             DataType::Date => Domain::Date(DateType::full_domain()),
             DataType::Interval => Domain::Interval(IntervalType::full_domain()),
             DataType::Null => Domain::Nullable(NullableDomain {
@@ -320,6 +397,7 @@ impl Domain {
             | DataType::Geography
             | DataType::Vector(_)
             | DataType::Opaque(_) => Domain::Undefined,
+            DataType::AggregateState(state) => Domain::full(state.physical_type()),
             DataType::Generic(_) | DataType::StageLocation => unreachable!(),
         }
     }
@@ -363,6 +441,12 @@ impl Domain {
             }),
             (Domain::Timestamp(this), Domain::Timestamp(other)) => {
                 Domain::Timestamp(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
+            (Domain::TimestampNtz(this), Domain::TimestampNtz(other)) => {
+                Domain::TimestampNtz(SimpleDomain {
                     min: this.min.min(other.min),
                     max: this.max.max(other.max),
                 })
@@ -514,6 +598,9 @@ impl Domain {
             Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampTz(*min))
             }
+            Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
+                Some(Scalar::TimestampNtz(*min))
+            }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
             Domain::Interval(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Interval(*min))
@@ -610,6 +697,9 @@ impl Domain {
             Domain::TimestampTz(SimpleDomain { min, max }) => {
                 (Scalar::TimestampTz(*min), Scalar::TimestampTz(*max))
             }
+            Domain::TimestampNtz(SimpleDomain { min, max }) => {
+                (Scalar::TimestampNtz(*min), Scalar::TimestampNtz(*max))
+            }
             Domain::Date(SimpleDomain { min, max }) => (Scalar::Date(*min), Scalar::Date(*max)),
             Domain::Interval(SimpleDomain { min, max }) => {
                 (Scalar::Interval(*min), Scalar::Interval(*max))
@@ -665,6 +755,8 @@ impl<T: Ord> SimpleDomainCmp for SimpleDomain<T> {
     fn domain_eq(&self, other: &Self) -> FunctionDomain<BooleanType> {
         if self.min > other.max || self.max < other.min {
             FunctionDomain::Domain(ALL_FALSE_DOMAIN)
+        } else if self.min == self.max && other.min == other.max && self.min == other.min {
+            FunctionDomain::Domain(ALL_TRUE_DOMAIN)
         } else {
             FunctionDomain::Full
         }
@@ -673,6 +765,8 @@ impl<T: Ord> SimpleDomainCmp for SimpleDomain<T> {
     fn domain_noteq(&self, other: &Self) -> FunctionDomain<BooleanType> {
         if self.min > other.max || self.max < other.min {
             FunctionDomain::Domain(ALL_TRUE_DOMAIN)
+        } else if self.min == self.max && other.min == other.max && self.min == other.min {
+            FunctionDomain::Domain(ALL_FALSE_DOMAIN)
         } else {
             FunctionDomain::Full
         }
@@ -789,4 +883,64 @@ pub fn unify_string(
             max: rhs.max.clone().unwrap_or_else(|| max.clone()),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_domain_equality_for_singletons() {
+        let singleton = SimpleDomain { min: 7, max: 7 };
+
+        assert_eq!(
+            singleton.domain_eq(&singleton),
+            FunctionDomain::Domain(ALL_TRUE_DOMAIN)
+        );
+        assert_eq!(
+            singleton.domain_noteq(&singleton),
+            FunctionDomain::Domain(ALL_FALSE_DOMAIN)
+        );
+    }
+
+    #[test]
+    fn test_domain_equality_keeps_existing_range_results() {
+        let lhs = SimpleDomain { min: 1, max: 3 };
+        let overlapping = SimpleDomain { min: 2, max: 4 };
+        let disjoint = SimpleDomain { min: 5, max: 7 };
+
+        assert_eq!(lhs.domain_eq(&overlapping), FunctionDomain::Full);
+        assert_eq!(lhs.domain_noteq(&overlapping), FunctionDomain::Full);
+        assert_eq!(
+            lhs.domain_eq(&disjoint),
+            FunctionDomain::Domain(ALL_FALSE_DOMAIN)
+        );
+        assert_eq!(
+            lhs.domain_noteq(&disjoint),
+            FunctionDomain::Domain(ALL_TRUE_DOMAIN)
+        );
+    }
+
+    #[test]
+    fn test_string_domain_equality_for_singletons_and_unbounded_ranges() {
+        let singleton = StringDomain {
+            min: "databend".to_string(),
+            max: Some("databend".to_string()),
+        };
+        let unbounded = StringDomain {
+            min: "".to_string(),
+            max: None,
+        };
+
+        assert_eq!(
+            singleton.domain_eq(&singleton),
+            FunctionDomain::Domain(ALL_TRUE_DOMAIN)
+        );
+        assert_eq!(
+            singleton.domain_noteq(&singleton),
+            FunctionDomain::Domain(ALL_FALSE_DOMAIN)
+        );
+        assert_eq!(unbounded.domain_eq(&unbounded), FunctionDomain::Full);
+        assert_eq!(unbounded.domain_noteq(&unbounded), FunctionDomain::Full);
+    }
 }

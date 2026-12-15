@@ -16,12 +16,28 @@
 databend_common_tracing::register_module_tag!("[HTTP-SESSION]");
 
 mod client_session_manager;
-mod consts;
 pub mod login_handler;
 pub(crate) mod logout_handler;
-pub mod refresh_handler;
-mod token;
+
+use std::collections::BTreeMap;
 
 pub use client_session_manager::ClientSessionManager;
-pub(crate) use token::SessionClaim;
-pub(crate) use token::unix_ts;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_settings::Settings;
+use log::warn;
+
+pub(super) fn apply_session_settings(
+    settings: &Settings,
+    values: &BTreeMap<String, String>,
+) -> Result<()> {
+    for (name, value) in values {
+        if let Err(err) = settings.set_setting(name.clone(), value.clone()) {
+            if err.code() != ErrorCode::UNKNOWN_VARIABLE {
+                return Err(err);
+            }
+            warn!("Unknown session setting ignored: {name}");
+        }
+    }
+    Ok(())
+}

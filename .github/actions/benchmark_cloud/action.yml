@@ -26,6 +26,10 @@ inputs:
     description: "Warehouse cache size"
     required: false
     default: "0"
+  warehouse:
+    description: "Warehouse name; defaults to benchmark-<run_id>. Jobs that run in parallel need distinct names."
+    required: false
+    default: ""
   tries:
     description: "Number of attempts per query (1-3)"
     required: false
@@ -71,6 +75,8 @@ runs:
           fi
         fi
         echo "tries=$tries" >> $GITHUB_OUTPUT
+        warehouse="${{ inputs.warehouse }}"
+        echo "warehouse=${warehouse:-benchmark-${{ inputs.run_id }}}" >> $GITHUB_OUTPUT
 
     - name: Run Benchmark
       working-directory: benchmark
@@ -88,7 +94,7 @@ runs:
         CLOUD_USER: ${{ inputs.cloud_user }}
         CLOUD_PASSWORD: ${{ inputs.cloud_password }}
         CLOUD_GATEWAY: ${{ inputs.cloud_gateway }}
-        CLOUD_WAREHOUSE: benchmark-${{ inputs.run_id }}
+        CLOUD_WAREHOUSE: ${{ steps.prepare.outputs.warehouse }}
         RUSTFLAGS: ""
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
       shell: bash
@@ -114,4 +120,4 @@ runs:
       env:
         BENDSQL_DSN: "databend://${{ inputs.cloud_user }}:${{ inputs.cloud_password }}@${{ inputs.cloud_gateway }}:443"
       run: |
-        echo "DROP WAREHOUSE IF EXISTS 'benchmark-${{ inputs.run_id }}';" | bendsql
+        echo "DROP WAREHOUSE IF EXISTS '${{ steps.prepare.outputs.warehouse }}';" | bendsql

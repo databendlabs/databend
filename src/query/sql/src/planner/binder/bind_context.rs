@@ -17,7 +17,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::btree_map;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -44,7 +43,6 @@ use databend_common_expression::infer_schema_type;
 use databend_common_meta_app::principal::UserDefinedFunction;
 use enum_as_inner::EnumAsInner;
 use indexmap::IndexMap;
-use itertools::Itertools;
 use jsonb::keypath::OwnedKeyPaths;
 use parking_lot::RwLock;
 
@@ -52,6 +50,7 @@ use super::AggregateInfo;
 use super::INTERNAL_COLUMN_FACTORY;
 use crate::ColumnEntry;
 use crate::ColumnSet;
+use crate::DefinitionScope;
 use crate::IndexType;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
@@ -60,10 +59,84 @@ use crate::VirtualColumn;
 use crate::binder::ColumnBindingBuilder;
 use crate::binder::column_binding::ColumnBinding;
 use crate::binder::project_set::SetReturningInfo;
+use crate::binder::select_clauses::SelectItemExpr;
 use crate::binder::window::WindowInfo;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::plans::ScalarExpr;
+
+/// SELECT items that a name may resolve to by alias.
+#[derive(Clone, Copy)]
+pub struct AliasLookup<'a> {
+    table: AliasTable<'a>,
+    indices: Option<&'a [usize]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AliasTable<'a> {
+    /// Items bound up front.
+    Bound(&'a [(String, ScalarExpr)]),
+    /// The items of a grouped query, whose pre-aggregate forms are bound
+    /// when a name first resolves to them, see `grouped_select.rs`.
+    PreAggregate(&'a [SelectItemExpr<'a>]),
+}
+
+impl<'a> AliasTable<'a> {
+    pub(crate) fn name(self, index: usize) -> &'a str {
+        match self {
+            AliasTable::Bound(aliases) => &aliases[index].0,
+            AliasTable::PreAggregate(entries) => &entries[index].alias,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            AliasTable::Bound(aliases) => aliases.len(),
+            AliasTable::PreAggregate(entries) => entries.len(),
+        }
+    }
+}
+
+impl<'a> AliasLookup<'a> {
+    pub fn all(aliases: &'a [(String, ScalarExpr)]) -> Self {
+        Self::new(AliasTable::Bound(aliases), None)
+    }
+
+    pub(crate) fn new(table: AliasTable<'a>, indices: Option<&'a [usize]>) -> Self {
+        Self { table, indices }
+    }
+
+    fn indices(self) -> impl Iterator<Item = usize> + 'a {
+        let len = self.indices.map_or(self.table.len(), <[usize]>::len);
+        (0..len).map(move |index| self.indices.map_or(index, |indices| indices[index]))
+    }
+
+    fn push_candidates(self, name: &str, result: &mut NameResolutionCandidates) {
+        for index in self.indices() {
+            if self.table.name(index) != name {
+                continue;
+            }
+            match self.table {
+                AliasTable::Bound(aliases) => result.push(NameResolutionResult::Alias {
+                    alias: name.to_string(),
+                    scalar: aliases[index].1.clone(),
+                    index,
+                }),
+                AliasTable::PreAggregate(_) => result.select_items.push(index),
+            }
+        }
+    }
+}
+
+/// Where an unqualified name can be found: the input columns of its query
+/// block, its SELECT aliases, or the input columns of the enclosing query
+/// blocks, nearest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    Columns,
+    Aliases,
+    OuterColumns,
+}
 
 /// Context of current expression, this is used to check if
 /// the expression is valid in current context.
@@ -77,22 +150,60 @@ pub enum ExprContext {
     OrderByClause,
     LimitClause,
 
-    InSetReturningFunction,
+    /// The arguments of a set-returning function, which resolve names as
+    /// the clause of the call does: `alias_first` if that clause prefers
+    /// aliases.
+    InSetReturningFunction {
+        alias_first: bool,
+    },
     InAggregateFunction,
-    InLambdaFunction,
-    InAsyncFunction,
+    /// The arguments of an async function, which resolve names as the
+    /// clause of the call does, see `InSetReturningFunction`.
+    InAsyncFunction {
+        alias_first: bool,
+    },
 
     #[default]
     Unknown,
 }
 
 impl ExprContext {
+    /// Whether a name resolves to a SELECT alias before an input column. In
+    /// SELECT, WHERE and GROUP BY, which includes the arguments of
+    /// `grouping()`, a name is an input column first; in the other clauses,
+    /// e.g. ORDER BY and QUALIFY, an alias. The arguments of set-returning
+    /// and async functions resolve names as their clause does. Whether
+    /// HAVING should resolve input columns first is not settled; it prefers
+    /// aliases for now. See `name_sources` for the columns of enclosing
+    /// query blocks.
     pub fn prefer_resolve_alias(&self) -> bool {
-        !matches!(self, ExprContext::SelectClause | ExprContext::WhereClause)
+        match self {
+            ExprContext::SelectClause | ExprContext::WhereClause | ExprContext::GroupClaue => false,
+            ExprContext::InSetReturningFunction { alias_first }
+            | ExprContext::InAsyncFunction { alias_first } => *alias_first,
+            _ => true,
+        }
     }
 
     pub fn allow_resolve_alias(&self) -> bool {
         !matches!(self, ExprContext::InAggregateFunction)
+    }
+
+    /// The sources of an unqualified name, in the order they are searched;
+    /// the first that has the name wins. The columns of enclosing query
+    /// blocks always come last: an alias is a name of its own query block,
+    /// so where names are columns first, a name is a column of the block,
+    /// then an alias of it, and only then an outer column, as in PostgreSQL
+    /// for GROUP BY. A qualified name is only searched in columns.
+    pub fn name_sources(&self) -> &'static [NameSource] {
+        use NameSource::*;
+        if !self.allow_resolve_alias() {
+            &[Columns, OuterColumns]
+        } else if self.prefer_resolve_alias() {
+            &[Aliases, Columns, OuterColumns]
+        } else {
+            &[Columns, Aliases, OuterColumns]
+        }
     }
 }
 
@@ -123,14 +234,185 @@ pub struct InternalColumnBinding {
 pub enum NameResolutionResult {
     Column(ColumnBinding),
     InternalColumn(InternalColumnBinding),
-    Alias { alias: String, scalar: ScalarExpr },
+    Alias {
+        alias: String,
+        scalar: ScalarExpr,
+        /// The position of the alias in its table.
+        index: usize,
+    },
+    /// The pre-aggregate SELECT items of a grouped query named by the
+    /// alias. The name is ambiguous unless their forms are equal, which the
+    /// caller checks once it has bound them.
+    SelectItems {
+        alias: String,
+        positions: Vec<usize>,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Default)]
+struct NameResolutionCandidates {
+    first: Option<NameResolutionResult>,
+    ambiguous: bool,
+    select_items: Vec<usize>,
+}
+
+impl NameResolutionCandidates {
+    fn push(&mut self, candidate: NameResolutionResult) {
+        // Aliases of equal expressions are not ambiguous.
+        let same = |first: &NameResolutionResult| match (first, &candidate) {
+            (
+                NameResolutionResult::Alias { alias, scalar, .. },
+                NameResolutionResult::Alias {
+                    alias: other_alias,
+                    scalar: other_scalar,
+                    ..
+                },
+            ) => alias == other_alias && scalar == other_scalar,
+            (first, candidate) => first == candidate,
+        };
+        match &self.first {
+            Some(first) if !same(first) => self.ambiguous = true,
+            Some(_) => {}
+            None => self.first = Some(candidate),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.select_items.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct VirtualColumnName {
     pub table_index: IndexType,
     pub source_column_id: ColumnId,
     pub key_name: String,
+    /// The combination of `cast type` and `is try` originates from the `CAST(x AS T)`
+    /// and `TRY_CAST(x AS T)` functions, different types with the same `key_name`
+    /// will generate different virtual column binding.
+    pub target_cast: Option<(TableDataType, bool)>,
+    /// Cached sort key used by `Ord`/`Eq`, derived from `target_cast` once at construction.
+    sort_key: Option<Arc<str>>,
+}
+
+impl VirtualColumnName {
+    pub fn new(
+        table_index: IndexType,
+        source_column_id: ColumnId,
+        key_name: String,
+        target_cast: Option<(TableDataType, bool)>,
+    ) -> Self {
+        // Normalize: always store non-nullable target type so equivalent casts unify.
+        let target_cast = target_cast.map(|(ty, is_try)| (ty.remove_nullable(), is_try));
+        let sort_key = target_cast
+            .as_ref()
+            .map(|(ty, is_try)| Arc::<str>::from(format!("{}#{}", ty.wrapped_display(), *is_try)));
+        Self {
+            table_index,
+            source_column_id,
+            key_name,
+            target_cast,
+            sort_key,
+        }
+    }
+
+    fn cmp_key(&self) -> (IndexType, ColumnId, &str, Option<&str>) {
+        (
+            self.table_index,
+            self.source_column_id,
+            self.key_name.as_str(),
+            self.sort_key.as_deref(),
+        )
+    }
+}
+
+impl PartialEq for VirtualColumnName {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_key() == other.cmp_key()
+    }
+}
+
+impl Eq for VirtualColumnName {}
+
+impl Ord for VirtualColumnName {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp_key().cmp(&other.cmp_key())
+    }
+}
+
+impl PartialOrd for VirtualColumnName {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The part of a recursive CTE definition being bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecursiveCteTerm {
+    Anchor,
+    Member,
+}
+
+/// How a reference to a recursive CTE binds at the current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecursiveCteReference {
+    /// The CTE is not being defined here, so bind its whole definition.
+    Expand,
+    /// The reference is in the innermost recursive member of this CTE,
+    /// so it scans the current generation.
+    Scan,
+    /// The reference is in the anchor of this CTE. Expanding it again never ends.
+    InAnchor,
+    /// The reference is in the member of this CTE, but inside a nested recursive CTE.
+    /// The nested recursive CTE runs as a whole and cannot follow the outer generation.
+    InNestedRecursiveCte,
+}
+
+/// The recursive CTE terms enclosing the current binding position.
+#[derive(Clone, Debug, Default)]
+pub struct RecursiveCteScope {
+    /// Recursive CTE terms being bound, innermost last.
+    terms: Vec<(u32, RecursiveCteTerm)>,
+}
+
+impl RecursiveCteScope {
+    pub fn enter_anchor(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Anchor));
+    }
+
+    pub fn enter_member(&mut self, recursive_cte_id: u32) {
+        self.terms
+            .push((recursive_cte_id, RecursiveCteTerm::Member));
+    }
+
+    /// The recursive CTE whose member is the innermost term being bound.
+    pub fn active_member(&self) -> Option<u32> {
+        match self.terms.last() {
+            Some((id, RecursiveCteTerm::Member)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn resolve(&self, recursive_cte_id: u32) -> RecursiveCteReference {
+        let innermost = self.terms.len().saturating_sub(1);
+        // The innermost term defining this CTE decides. A member nested in the anchor's
+        // set operation (`a UNION ALL b UNION ALL c`) still scans the current generation.
+        match self
+            .terms
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (id, _))| *id == recursive_cte_id)
+        {
+            None => RecursiveCteReference::Expand,
+            Some((_, (_, RecursiveCteTerm::Anchor))) => RecursiveCteReference::InAnchor,
+            Some((pos, (_, RecursiveCteTerm::Member))) if pos == innermost => {
+                RecursiveCteReference::Scan
+            }
+            Some((_, (_, RecursiveCteTerm::Member))) => RecursiveCteReference::InNestedRecursiveCte,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -144,6 +426,10 @@ pub struct ViewIdent {
 #[derive(Clone, Debug)]
 pub struct BindContext {
     pub parent: Option<Box<BindContext>>,
+
+    /// Depth of the binding path, independent of the name-resolution parent.
+    /// View definitions hide the caller's names but still count toward the limit.
+    pub binding_depth: usize,
 
     pub columns: Vec<ColumnBinding>,
 
@@ -162,10 +448,19 @@ pub struct BindContext {
 
     pub cte_context: CteContext,
 
-    /// True if there is aggregation in current context, which means
-    /// non-grouping columns cannot be referenced outside aggregation
-    /// functions, otherwise a grouping error will be raised.
-    pub in_grouping: bool,
+    /// The recursive CTE terms being bound.
+    /// Keep this in the context so scalar subqueries inherit it when creating a new binder.
+    pub recursive_cte_scope: RecursiveCteScope,
+
+    /// A copy of the binder's definition scope, for binders that the type checker
+    /// creates from this context (scalar subqueries) without access to the binder.
+    /// Every `BindContext` built during binding must copy it; the binder checks this
+    /// with `Binder::debug_assert_definition_scope`. Restored on return from a view.
+    pub definition_scope: DefinitionScope,
+
+    /// Post-aggregate binding state of a grouped SELECT. Only the context of
+    /// that SELECT owns it; nested contexts see it via `parent`.
+    pub grouping_key_scope: Option<GroupingKeyScope>,
 
     /// Views that are on the current binding path.
     pub binding_views: HashSet<ViewIdent>,
@@ -191,11 +486,53 @@ pub struct BindContext {
 
     pub expr_context: ExprContext,
 
-    /// If true, the query is planning for aggregate index.
-    /// It's used to avoid infinite loop.
-    pub planning_agg_index: bool,
+    /// If true, the query is binding materialized-view rewrite candidates.
+    /// It's used to avoid recursively discovering candidates for candidate plans.
+    pub planning_materialized_view_rewrite: bool,
 
     pub window_definitions: DashMap<String, WindowSpec>,
+}
+
+/// Which expressions of a grouped SELECT are being bound, and whether they
+/// are evaluated after its aggregate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupingScopeState {
+    /// Before the aggregate, while GROUP BY is bound: the expressions bound
+    /// are the keys.
+    GroupBy,
+    /// Before the aggregate, after GROUP BY and before the SELECT list, while
+    /// WHERE is bound.
+    BeforeAggregate,
+    /// After the aggregate: nodes are matched to the keys.
+    #[default]
+    Active,
+    /// Before the aggregate, in the arguments of its aggregate functions:
+    /// the keys are not matched.
+    Suspended,
+}
+
+impl GroupingScopeState {
+    /// Whether the expressions after the aggregate are being bound, also in
+    /// the arguments of the aggregate functions in them.
+    pub fn after_aggregate(self) -> bool {
+        matches!(self, Self::Active | Self::Suspended)
+    }
+}
+
+/// The binding state of a grouped SELECT, including zero-key global
+/// aggregates, from GROUP BY on. While active, whole-key matches bind to key
+/// outputs before their children are checked. See `TypeChecker` for the
+/// rules.
+#[derive(Clone, Debug, Default)]
+pub struct GroupingKeyScope {
+    pub state: GroupingScopeState,
+    /// Input symbols owned by this SELECT, excluding later lambda parameters.
+    /// Known from the SELECT list on.
+    pub input_columns: crate::ColumnSet,
+    /// The keys of grouping sets by what they are written as, which the
+    /// nodes after the aggregate are matched against, see
+    /// `type_check/grouping_key/identity.rs`. `None` for ordinary keys.
+    pub key_identities: Option<Arc<crate::GroupingKeyIdentities>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,15 +575,19 @@ impl CteContext {
     }
 }
 
+/// `CteInfo` is cloned whenever a `CteContext` is cloned, which happens for every
+/// nested `BindContext` and every table reference. Keep the heavy payloads
+/// (`query`, `materialized_cte_info`) behind `Arc` so that cloning the map is
+/// cheap and does not deep-copy previously bound CTE definitions.
 #[derive(Clone, Debug)]
 pub struct CteInfo {
     pub columns_alias: Vec<String>,
     pub virtual_column_outputs: BTreeSet<String>,
-    pub query: Query,
+    pub query: Arc<Query>,
     pub recursive: bool,
     pub logical_recursive_cte_id: Option<u32>,
     pub columns: Vec<ColumnBinding>,
-    pub materialized_cte_info: Option<MaterializedCTEInfo>,
+    pub materialized_cte_info: Option<Arc<MaterializedCTEInfo>>,
     pub user_specified_materialized: bool,
 }
 
@@ -254,13 +595,26 @@ pub struct CteInfo {
 pub struct MaterializedCTEInfo {
     pub cte_name: String,
     pub bound_s_expr: SExpr,
-    pub bound_context: BindContext,
+    /// Output column bindings of the producer side of this CTE.
+    ///
+    /// Only the columns are kept here. Storing the whole producer `BindContext`
+    /// would embed its `cte_map` (and therefore every previously bound CTE)
+    /// into this entry, making the size of `CteInfo` grow exponentially with
+    /// the number of materialized CTEs.
+    pub bound_columns: Vec<ColumnBinding>,
 }
 
 impl BindContext {
+    /// The state of the grouping scope of this SELECT, if it is grouped and
+    /// its expressions from GROUP BY on are being bound.
+    pub fn grouping_scope_state(&self) -> Option<GroupingScopeState> {
+        self.grouping_key_scope.as_ref().map(|scope| scope.state)
+    }
+
     pub fn new() -> Self {
         Self {
             parent: None,
+            binding_depth: 1,
             columns: Vec::new(),
             bound_internal_columns: BTreeMap::new(),
             bound_virtual_columns: BTreeMap::new(),
@@ -268,7 +622,9 @@ impl BindContext {
             windows: WindowInfo::default(),
             srf_info: SetReturningInfo::default(),
             cte_context: CteContext::default(),
-            in_grouping: false,
+            recursive_cte_scope: RecursiveCteScope::default(),
+            definition_scope: DefinitionScope::session(),
+            grouping_key_scope: None,
             binding_views: HashSet::new(),
             have_async_func: false,
             have_udf_script: false,
@@ -278,16 +634,24 @@ impl BindContext {
             vector_index_map: Box::default(),
             allow_virtual_column: false,
             expr_context: ExprContext::default(),
-            planning_agg_index: false,
+            planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
         }
     }
 
+    const MAX_DEPTH: usize = 4096;
+
     pub fn depth(&self) -> usize {
-        if let Some(ref p) = self.parent {
-            return p.depth() + 1;
+        self.binding_depth
+    }
+
+    pub fn next_depth(&self) -> Result<usize> {
+        if self.depth() >= Self::MAX_DEPTH {
+            return Err(ErrorCode::Internal(
+                "Query binder exceeds the maximum iterations",
+            ));
         }
-        1
+        Ok(self.depth() + 1)
     }
 
     pub fn with_opt_parent(parent: Option<&BindContext>) -> Result<Self> {
@@ -299,15 +663,10 @@ impl BindContext {
     }
 
     pub fn with_parent(parent: BindContext) -> Result<Self> {
-        const MAX_DEPTH: usize = 4096;
-        if parent.depth() >= MAX_DEPTH {
-            return Err(ErrorCode::Internal(
-                "Query binder exceeds the maximum iterations",
-            ));
-        }
-
+        let binding_depth = parent.next_depth()?;
         Ok(BindContext {
             parent: Some(Box::new(parent.clone())),
+            binding_depth,
             columns: vec![],
             bound_internal_columns: BTreeMap::new(),
             bound_virtual_columns: BTreeMap::new(),
@@ -315,7 +674,9 @@ impl BindContext {
             windows: Default::default(),
             srf_info: Default::default(),
             cte_context: parent.cte_context.clone(),
-            in_grouping: false,
+            recursive_cte_scope: parent.recursive_cte_scope.clone(),
+            definition_scope: parent.definition_scope.clone(),
+            grouping_key_scope: None,
             binding_views: parent.binding_views.clone(),
             have_async_func: false,
             have_udf_script: false,
@@ -325,7 +686,7 @@ impl BindContext {
             vector_index_map: Box::default(),
             allow_virtual_column: parent.allow_virtual_column,
             expr_context: ExprContext::default(),
-            planning_agg_index: false,
+            planning_materialized_view_rewrite: parent.planning_materialized_view_rewrite,
             window_definitions: DashMap::new(),
         })
     }
@@ -334,10 +695,29 @@ impl BindContext {
     pub fn replace(&self) -> Self {
         let mut bind_context = BindContext::new();
         bind_context.parent = self.parent.clone();
+        bind_context.binding_depth = self.depth();
         bind_context.cte_context = self.cte_context.clone();
+        bind_context.recursive_cte_scope = self.recursive_cte_scope.clone();
+        bind_context.definition_scope = self.definition_scope.clone();
         bind_context.udf_cache = self.udf_cache.clone();
         bind_context.binding_views = self.binding_views.clone();
         bind_context
+    }
+
+    /// Create the root context for binding the definition of `view`.
+    ///
+    /// A view definition is an independent name scope: it must not resolve the
+    /// caller's CTEs or columns, so the new context has no parent and an empty
+    /// CTE context. Carry over the binding depth to limit acyclic expansion,
+    /// and the view expansion path to detect cycles.
+    pub fn new_view_scope(&self, view: ViewIdent) -> Result<Self> {
+        let mut bind_context = BindContext::new();
+        bind_context.binding_depth = self.next_depth()?;
+        bind_context.binding_views = self.binding_views.clone();
+        bind_context.binding_views.insert(view);
+        bind_context.udf_cache = self.udf_cache.clone();
+        bind_context.planning_materialized_view_rewrite = self.planning_materialized_view_rewrite;
+        Ok(bind_context)
     }
 
     pub fn check_view_loop(&self, ident: &ViewIdent) -> Result<()> {
@@ -359,6 +739,22 @@ impl BindContext {
     // The column index may not be consecutive, and the length of columns
     // cannot be used to calculate the column index of the lambda argument.
     // We need to start from the current largest column index.
+    /// Whether the expressions bound in this context read `index` from its
+    /// input: as one of its columns, or as the output of one of its grouping
+    /// keys.
+    pub fn owns_symbol(&self, index: Symbol) -> bool {
+        self.columns.iter().any(|column| column.index == index)
+            || self.aggregate_info.is_grouping_key_output(index)
+    }
+
+    /// The context that owns `index`, this one or an enclosing one, with the
+    /// number of contexts between them.
+    pub fn symbol_owner(&self, index: Symbol) -> Option<(usize, &BindContext)> {
+        std::iter::successors(Some(self), |context| context.parent.as_deref())
+            .enumerate()
+            .find(|(_, context)| context.owns_symbol(index))
+    }
+
     pub fn next_column_index(&self) -> Symbol {
         self.columns
             .iter()
@@ -369,15 +765,6 @@ impl BindContext {
 
     pub fn add_column_binding(&mut self, column_binding: ColumnBinding) {
         self.columns.push(column_binding);
-    }
-
-    pub fn named_window_spec(&self, window_name: &str) -> Result<WindowSpec> {
-        self.window_definitions
-            .get(window_name)
-            .ok_or_else(|| {
-                ErrorCode::SyntaxException(format!("Window definition {window_name} not found"))
-            })
-            .map(|entry| entry.value().clone())
     }
 
     /// Assigns 1-based column positions for the current result columns.
@@ -406,7 +793,7 @@ impl BindContext {
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
-        available_aliases: &[(String, ScalarExpr)],
+        available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Result<NameResolutionResult> {
         let result = self.resolve_name_candidates(
@@ -419,45 +806,14 @@ impl BindContext {
         Self::finish_resolve_name(column, result)
     }
 
-    pub(crate) fn resolve_name_with_alias_fallback(
-        &self,
-        database: Option<&str>,
-        table: Option<&str>,
-        column: &Identifier,
-        available_aliases: &[(String, ScalarExpr)],
-        fallback_aliases: Option<&[(String, ScalarExpr)]>,
-        name_resolution_ctx: &NameResolutionContext,
-    ) -> Result<NameResolutionResult> {
-        let mut result = self.resolve_name_candidates(
-            database,
-            table,
-            column,
-            available_aliases,
-            name_resolution_ctx,
-        )?;
-        if result.is_empty()
-            && let Some(fallback_aliases) = fallback_aliases
-        {
-            result = self.resolve_name_candidates(
-                database,
-                table,
-                column,
-                fallback_aliases,
-                name_resolution_ctx,
-            )?;
-        }
-
-        Self::finish_resolve_name(column, result)
-    }
-
     fn resolve_name_candidates(
         &self,
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
-        available_aliases: &[(String, ScalarExpr)],
+        available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
-    ) -> Result<Vec<NameResolutionResult>> {
+    ) -> Result<NameResolutionCandidates> {
         let name = &column.name;
         let column_case_sensitive = name_resolution_ctx.is_case_sensitive(column);
         if name_resolution_ctx.deny_column_reference {
@@ -471,75 +827,83 @@ impl BindContext {
             return Err(err.set_span(column.span));
         }
 
-        let mut result = vec![];
-        // Lookup parent context to resolve outer reference.
-        let mut alias_match_count = 0;
-        if !self.expr_context.allow_resolve_alias() {
-            self.search_bound_columns_recursively(
-                database,
-                table,
-                column,
-                column_case_sensitive,
-                &mut result,
-            );
-        } else if self.expr_context.prefer_resolve_alias() {
-            for (alias, scalar) in available_aliases {
-                if database.is_none() && table.is_none() && name == alias {
-                    result.push(NameResolutionResult::Alias {
-                        alias: alias.clone(),
-                        scalar: scalar.clone(),
-                    });
-
-                    alias_match_count += 1;
-                }
-            }
-
-            if alias_match_count == 0 {
-                self.search_bound_columns_recursively(
+        let mut result = NameResolutionCandidates::default();
+        for source in self.expr_context.name_sources() {
+            match source {
+                NameSource::Columns => Self::search_bound_columns_in_context(
+                    self,
                     database,
                     table,
                     column,
                     column_case_sensitive,
                     &mut result,
-                );
-            }
-        } else {
-            self.search_bound_columns_recursively(
-                database,
-                table,
-                column,
-                column_case_sensitive,
-                &mut result,
-            );
-
-            if result.is_empty() {
-                for (alias, scalar) in available_aliases {
-                    if database.is_none() && table.is_none() && name == alias {
-                        result.push(NameResolutionResult::Alias {
-                            alias: alias.clone(),
-                            scalar: scalar.clone(),
-                        });
+                ),
+                NameSource::Aliases => {
+                    if database.is_none() && table.is_none() {
+                        available_aliases.push_candidates(name, &mut result);
                     }
                 }
+                NameSource::OuterColumns => {
+                    if let Some(parent) = &self.parent {
+                        parent.search_bound_columns_recursively(
+                            database,
+                            table,
+                            column,
+                            column_case_sensitive,
+                            &mut result,
+                        );
+                    }
+                }
+            }
+            if !result.is_empty() {
+                break;
             }
         }
 
         Ok(result)
     }
 
+    /// Whether the unqualified `column`, normalized, resolves to a column of
+    /// this context, as a name that is resolved column first does before it
+    /// can be an alias. A column of an enclosing context comes after the
+    /// aliases, see `ExprContext::name_sources`.
+    pub(crate) fn resolves_to_column(
+        &self,
+        column: &Identifier,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> bool {
+        let mut result = NameResolutionCandidates::default();
+        Self::search_bound_columns_in_context(
+            self,
+            None,
+            None,
+            column,
+            name_resolution_ctx.is_case_sensitive(column),
+            &mut result,
+        );
+        !result.is_empty()
+    }
+
     fn finish_resolve_name(
         column: &Identifier,
-        mut result: Vec<NameResolutionResult>,
+        result: NameResolutionCandidates,
     ) -> Result<NameResolutionResult> {
         let name = &column.name;
-        if result.len() > 1 && !result.iter().all_equal() {
+        if result.ambiguous {
             return Err(ErrorCode::SemanticError(format!(
                 "column {name} reference or alias is ambiguous, please use another alias name",
             ))
             .set_span(column.span));
         }
 
-        if result.is_empty() {
+        if let Some(result) = result.first {
+            Ok(result)
+        } else if !result.select_items.is_empty() {
+            Ok(NameResolutionResult::SelectItems {
+                alias: name.clone(),
+                positions: result.select_items,
+            })
+        } else {
             let err = if column.is_quoted() {
                 ErrorCode::SemanticError(format!(
                     "column {name} doesn't exist, do you mean '{name}'?"
@@ -548,8 +912,6 @@ impl BindContext {
                 ErrorCode::SemanticError(format!("column {name} doesn't exist"))
             };
             Err(err.set_span(column.span))
-        } else {
-            Ok(result.remove(0))
         }
     }
 
@@ -584,13 +946,13 @@ impl BindContext {
 
     // Search bound column recursively from the parent context.
     // If current context found results, it'll stop searching.
-    pub fn search_bound_columns_recursively(
+    fn search_bound_columns_recursively(
         &self,
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
         column_case_sensitive: bool,
-        result: &mut Vec<NameResolutionResult>,
+        result: &mut NameResolutionCandidates,
     ) {
         let mut bind_context: &BindContext = self;
         loop {
@@ -621,7 +983,7 @@ impl BindContext {
         table: Option<&str>,
         column: &Identifier,
         column_case_sensitive: bool,
-        result: &mut Vec<NameResolutionResult>,
+        result: &mut NameResolutionCandidates,
     ) {
         for column_binding in bind_context.columns.iter() {
             if let Some(lower) = &column_binding.column_name_lower {
@@ -863,20 +1225,29 @@ impl BindContext {
             self.get_internal_column_table_index(column_binding)?
         };
 
-        let (column_index, is_new) =
-            match self.bound_internal_columns.entry((table_index, column_id)) {
-                btree_map::Entry::Vacant(e) => {
-                    let mut metadata = metadata.write();
-                    let column_index = metadata
-                        .add_internal_column(table_index, column_binding.internal_column.clone());
-                    e.insert(column_index);
-                    (column_index, true)
-                }
-                btree_map::Entry::Occupied(e) => {
-                    let column_index = e.get();
-                    (*column_index, false)
-                }
-            };
+        let (column_index, is_new) = match self
+            .bound_internal_columns
+            .entry((table_index, column_id))
+        {
+            btree_map::Entry::Vacant(e) => {
+                let mut metadata = metadata.write();
+                // The column may already be in the metadata without a binding in this
+                // context: lazy materialization of a subquery adds `_row_id` to the metadata
+                // directly. The scan keeps one column per internal column name, so reuse it
+                // instead of adding a second one that would never be read.
+                let column_index = match metadata.internal_column_index(table_index, column_id) {
+                    Some(index) => index,
+                    None => metadata
+                        .add_internal_column(table_index, column_binding.internal_column.clone()),
+                };
+                e.insert(column_index);
+                (column_index, true)
+            }
+            btree_map::Entry::Occupied(e) => {
+                let column_index = e.get();
+                (*column_index, false)
+            }
+        };
 
         let metadata = metadata.read();
         let table = metadata.table(table_index);
@@ -930,69 +1301,75 @@ impl BindContext {
         {
             btree_map::Entry::Vacant(e) => {
                 let mut metadata = metadata.write();
-                let table_entry = metadata.table(table_index);
-                let table = table_entry.table();
-                let table_info = table.get_table_info();
-
-                let virtual_schema = table_info.meta.virtual_schema.as_ref();
-                let column_id = virtual_schema
-                    .and_then(|virtual_schema| {
-                        virtual_schema
-                            .fields
-                            .iter()
-                            .find(|virtual_field| {
-                                virtual_field.source_column_id
-                                    == virtual_column_name.source_column_id
-                                    && virtual_field.name == virtual_column_name.key_name
-                            })
-                            .map(|virtual_field| virtual_field.column_id)
-                    })
-                    .unwrap_or_else(|| {
-                        // If the column_id does not exist, generate a temporary column_id.
-                        // This may occur in the following scenarios:
-                        // 1. The path is not an independent virtual column but is stored within shared data column.
-                        // 2. The path is an object composed of multiple virtual columns.
-                        // 3. The path is extracted from columns within a virtual column itself.
-                        // 4. The table option enables virtual columns, but no data has been written
-                        //    yet, so TableMeta.virtual_schema is still empty.
-                        let next_virtual_column_id = virtual_schema
-                            .map(|virtual_schema| virtual_schema.next_column_id)
-                            .unwrap_or(VIRTUAL_COLUMN_ID_START);
-                        let exists_virtual_columns =
-                            metadata.virtual_columns_by_table_index(table_index);
-                        let mut max_column_id = next_virtual_column_id.saturating_sub(1);
-                        for exists_virtual_column in exists_virtual_columns {
-                            if let ColumnEntry::VirtualColumn(VirtualColumn { column_id, .. }) =
-                                exists_virtual_column
-                            {
-                                if column_id > max_column_id {
-                                    max_column_id = column_id;
-                                }
-                            }
-                        }
-                        if max_column_id >= next_virtual_column_id {
-                            max_column_id + 1
-                        } else {
-                            next_virtual_column_id
-                        }
-                    });
-
                 let source_column_id = virtual_column_name.source_column_id;
-                let column_name = virtual_column_name.key_name.clone();
-                // todo
-                let table_data_type = TableDataType::Nullable(Box::new(TableDataType::Variant));
-                let is_try = true;
 
-                let column_index = metadata.add_virtual_column(
-                    table_index,
-                    source_column_name.to_string(),
-                    source_column_id,
-                    column_id,
-                    column_name,
-                    key_paths,
-                    table_data_type,
-                    is_try,
+                // If a target type is provided, the virtual column is cast to that type at the storage layer.
+                // `target_cast.ty` is non-nullable, wrap it in Nullable here because variant cast to
+                // other types are always Nullable.
+                let (table_data_type, is_try) = match virtual_column_name.target_cast.clone() {
+                    Some((ty, cast_is_try)) => (TableDataType::Nullable(Box::new(ty)), cast_is_try),
+                    None => (
+                        TableDataType::Nullable(Box::new(TableDataType::Variant)),
+                        true,
+                    ),
+                };
+                // Column display name must be unique per `(path, cast)` so that
+                // `TableScan.name_mapping` (keyed by column name) does not collapse
+                // `data['user']::String` and `data['user']` into a single field.
+                let column_name = format_virtual_column_name(
+                    &virtual_column_name.key_name,
+                    virtual_column_name.target_cast.as_ref(),
                 );
+
+                // Another bind context may have bound the same virtual column of the
+                // same scan, e.g. a CTE or subquery and the query reading its output.
+                // Reuse it: two entries with one name collapse into one field in
+                // `TableScan.name_mapping`, and the scan loses the other one.
+                let existing = metadata
+                    .virtual_columns_by_table_index(table_index)
+                    .find_map(|column| match column {
+                        ColumnEntry::VirtualColumn(column)
+                            if column.source_column_id == source_column_id
+                                && column.column_name == column_name
+                                && column.data_type == table_data_type
+                                && column.is_try == is_try =>
+                        {
+                            Some((column.query_column_id, column.column_index))
+                        }
+                        _ => None,
+                    });
+                let (column_id, column_index) = match existing {
+                    Some(existing) => existing,
+                    None => {
+                        // Allocate a query-time temporary virtual column id. This is not
+                        // a persisted segment-local column id: every segment resolves the
+                        // canonical path to its own physical column id during pruning/read.
+                        let column_id = metadata
+                            .virtual_columns_by_table_index(table_index)
+                            .filter_map(|column| match column {
+                                ColumnEntry::VirtualColumn(VirtualColumn {
+                                    query_column_id,
+                                    ..
+                                }) => Some(*query_column_id),
+                                _ => None,
+                            })
+                            .max()
+                            .map_or(VIRTUAL_COLUMN_ID_START, |column_id| {
+                                column_id.saturating_add(1)
+                            });
+                        let column_index = metadata.add_virtual_column(
+                            table_index,
+                            source_column_name.to_string(),
+                            source_column_id,
+                            column_id,
+                            column_name,
+                            key_paths,
+                            table_data_type,
+                            is_try,
+                        );
+                        (column_id, column_index)
+                    }
+                };
 
                 e.insert((column_id, column_index));
                 (column_index, true)
@@ -1018,8 +1395,9 @@ impl BindContext {
         .table_index(Some(table_index))
         .build();
 
-        if is_new {
-            debug_assert!(!self.columns.iter().any(|c| c == &column_binding));
+        // A virtual column reused from another bind context is new to this one,
+        // but may already be visible here through that context's output columns.
+        if is_new && !self.columns.iter().any(|c| c.index == column_index) {
             self.columns.push(column_binding.clone());
         }
 
@@ -1083,4 +1461,30 @@ pub fn apply_alias_for_columns(
         columns[index].column_name = column_name;
     }
     Ok(())
+}
+
+/// Build a unique display name for a virtual column, encoding the optional pushdown cast so
+/// that different cast targets on the same path never share a schema field name.
+///
+/// Examples:
+/// - no cast: `data['user']`
+/// - strict cast: `data['user']::String`
+/// - try cast: `try_cast(data['user'] AS Int32)`
+fn format_virtual_column_name(
+    key_name: &str,
+    target_cast: Option<&(TableDataType, bool)>,
+) -> String {
+    match target_cast {
+        None => key_name.to_string(),
+        Some((ty, is_try)) => {
+            let target_type = ty.remove_nullable();
+            if matches!(target_type, TableDataType::Variant) {
+                key_name.to_string()
+            } else if *is_try {
+                format!("try_cast({} AS {})", key_name, target_type)
+            } else {
+                format!("{}::{}", key_name, target_type)
+            }
+        }
+    }
 }

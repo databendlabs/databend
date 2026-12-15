@@ -14,25 +14,19 @@
 
 use core::ops::Range;
 
-use binary::BinaryColumnBuilder;
-use databend_common_base::vec_ext::VecExt;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
-use databend_common_column::buffer::Buffer;
 use databend_common_exception::Result;
 
-use crate::BlockEntry;
+use super::row_selection::RowSelection;
+use super::row_selection::SelectionVisitor;
 use crate::Column;
 use crate::ColumnBuilder;
 use crate::DataBlock;
 use crate::TakeIndex;
-use crate::Value;
 use crate::types::binary::BinaryColumn;
-use crate::types::nullable::NullableColumn;
 use crate::types::string::StringColumn;
 use crate::types::*;
-use crate::visitor::ValueVisitor;
-use crate::with_opaque_mapped_type;
 
 impl DataBlock {
     // Generate a new `DataBlock` by the specified indices ranges.
@@ -46,22 +40,7 @@ impl DataBlock {
             num_rows
         );
 
-        let mut taker = TakeRangeVisitor::new(ranges, num_rows);
-        let after_columns = self
-            .columns()
-            .iter()
-            .map(|entry| {
-                taker.visit_value(entry.value())?;
-                let result = taker.result.take().unwrap();
-                Ok(BlockEntry::new(result, || (entry.data_type(), num_rows)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(DataBlock::new_with_meta(
-            after_columns,
-            num_rows,
-            self.get_meta().cloned(),
-        ))
+        RangeSelection::visitor(ranges, num_rows, false).select_block(&self)
     }
 
     pub fn merge_indices_to_ranges(indices: &[u32]) -> Vec<Range<u32>> {
@@ -80,163 +59,101 @@ impl DataBlock {
     }
 }
 
-struct TakeRangeVisitor<'a> {
+/// The rows of `ranges`, in their order. Each range is copied at once.
+pub(super) struct RangeSelection<'a> {
     ranges: &'a [Range<u32>],
     num_rows: usize,
-    result: Option<Value<AnyType>>,
+    /// Copies `String` values instead of sharing the data buffers.
+    optimize_size: bool,
 }
 
-impl<'a> TakeRangeVisitor<'a> {
-    fn new(ranges: &'a [Range<u32>], num_rows: usize) -> Self {
-        Self {
+impl<'a> RangeSelection<'a> {
+    pub(super) fn visitor(
+        ranges: &'a [Range<u32>],
+        num_rows: usize,
+        optimize_size: bool,
+    ) -> SelectionVisitor<Self> {
+        SelectionVisitor::from_selection(Self {
             ranges,
             num_rows,
-            result: None,
-        }
+            optimize_size,
+        })
     }
 }
 
-impl ValueVisitor for TakeRangeVisitor<'_> {
-    fn visit_scalar(&mut self, scalar: crate::Scalar) -> Result<()> {
-        self.result = Some(Value::Scalar(scalar));
-        Ok(())
+impl RowSelection for RangeSelection<'_> {
+    fn num_rows(&self) -> usize {
+        self.num_rows
     }
 
-    fn visit_column(&mut self, column: Column) -> Result<()> {
-        Self::visit_column_use_simple_type(column, self)
+    fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ranges.iter().flat_map(TakeIndex::iter)
     }
 
-    fn visit_nullable(&mut self, column: Box<NullableColumn<AnyType>>) -> Result<()> {
-        self.visit_boolean(column.validity.clone())?;
-        let validity =
-            BooleanType::try_downcast_column(self.result.take().unwrap().as_column().unwrap())
-                .unwrap();
-
-        self.visit_column(column.column)?;
-        let result = self.result.take().unwrap();
-        let result = result.as_column().unwrap();
-        self.result = Some(Value::Column(NullableColumn::new_column(
-            result.clone(),
-            validity,
-        )));
-        Ok(())
+    fn copies_strings(&self, _column: &StringColumn) -> bool {
+        self.optimize_size
     }
 
-    fn visit_typed_column<T: ValueType>(
-        &mut self,
-        column: T::Column,
-        data_type: &DataType,
-    ) -> Result<()> {
-        let mut builder = ColumnBuilder::with_capacity(data_type, T::column_len(&column));
-        let mut inner_builder = T::downcast_builder(&mut builder);
-
+    fn select_values<T: Copy>(&self, values: &[T]) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.num_rows);
         for range in self.ranges {
-            for index in range.iter() {
-                inner_builder.push_item(unsafe { T::index_column_unchecked(&column, index) });
-            }
+            range.take_primitive_types(values, &mut out);
         }
-        drop(inner_builder);
-        self.result = Some(Value::Column(builder.build()));
-        Ok(())
+        out
     }
 
-    fn visit_simple_type<T: simple_type::SimpleType>(
-        &mut self,
-        buffer: Buffer<T::Scalar>,
-        data_type: &DataType,
-    ) -> Result<()> {
-        self.result = Some(Value::Column(T::upcast_column(
-            self.take_primitive_types(buffer),
-            data_type,
-        )));
-        Ok(())
-    }
-
-    fn visit_boolean(&mut self, bitmap: Bitmap) -> Result<()> {
-        // Fast path: avoid iterating column to generate a new bitmap.
-        // If this [`Bitmap`] is all true or all false and `num_rows <= bitmap.len()``,
-        // we can just slice it.
-        if self.num_rows <= bitmap.len()
-            && (bitmap.null_count() == 0 || bitmap.null_count() == bitmap.len())
-        {
-            self.result = Some(Value::Column(BooleanType::upcast_column(
-                bitmap.sliced(0, self.num_rows),
-            )));
-            return Ok(());
-        }
-
+    fn select_bits(&self, bitmap: &Bitmap) -> Bitmap {
         let mut builder = MutableBitmap::with_capacity(self.num_rows);
-        let src = bitmap.values();
-        let offset = bitmap.offset();
-        self.ranges.iter().for_each(|range| {
-            let start = range.start as usize;
-            let end = range.end as usize;
-            builder.append_packed_range(start + offset..end + offset, src)
-        });
-
-        self.result = Some(Value::Column(BooleanType::upcast_column(builder.into())));
-        Ok(())
-    }
-
-    fn visit_binary(&mut self, col: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(BinaryType::upcast_column(
-            self.take_binary_types(&col),
-        )));
-        Ok(())
-    }
-
-    fn visit_string(&mut self, column: StringColumn) -> Result<()> {
-        self.result = Some(Value::Column(StringType::upcast_column(
-            self.take_string_types(&column),
-        )));
-        Ok(())
-    }
-
-    fn visit_variant(&mut self, column: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(VariantType::upcast_column(
-            self.take_binary_types(&column),
-        )));
-        Ok(())
-    }
-
-    fn visit_opaque(&mut self, column: OpaqueColumn) -> Result<()> {
-        self.result = Some(Value::Column(
-            (with_opaque_mapped_type!(|T| match column {
-                OpaqueColumn::T(buffer) => {
-                    OpaqueType::<T>::upcast_column(self.take_primitive_types(buffer))
-                }
-            })),
-        ));
-        Ok(())
-    }
-}
-
-impl TakeRangeVisitor<'_> {
-    fn take_primitive_types<T: Copy>(&mut self, buffer: Buffer<T>) -> Buffer<T> {
-        let mut builder: Vec<T> = Vec::with_capacity(self.num_rows);
-        let values = buffer.as_slice();
+        let (src, offset) = (bitmap.values(), bitmap.offset());
         for range in self.ranges {
-            range.take_primitive_types(values, &mut builder);
+            let (start, end) = (range.start as usize, range.end as usize);
+            builder.append_packed_range(start + offset..end + offset, src);
         }
         builder.into()
     }
 
-    fn take_binary_types(&mut self, values: &BinaryColumn) -> BinaryColumn {
-        let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows, 0);
+    /// Copies the bytes and the shifted offsets of each range at once.
+    fn select_binary(&self, column: &BinaryColumn) -> BinaryColumn {
+        let offsets = column.offsets().as_slice();
+        let bytes = column.data().as_slice();
+        let data_len = self
+            .ranges
+            .iter()
+            .map(|range| (offsets[range.end as usize] - offsets[range.start as usize]) as usize)
+            .sum();
+
+        let mut data = Vec::with_capacity(data_len);
+        let mut new_offsets = Vec::with_capacity(self.num_rows + 1);
+        new_offsets.push(0);
         for range in self.ranges {
-            for index in range.start as usize..range.end as usize {
-                let value = unsafe { values.index_unchecked(index) };
-                builder.put_slice(value);
-                builder.commit_row();
+            let (start, end) = (range.start as usize, range.end as usize);
+            let (first, last) = (offsets[start], offsets[end]);
+            let base = data.len() as u64;
+            data.extend_from_slice(&bytes[first as usize..last as usize]);
+            if end - start == 1 {
+                new_offsets.push(data.len() as u64);
+            } else {
+                new_offsets.extend(
+                    offsets[start + 1..=end]
+                        .iter()
+                        .map(|offset| base + (offset - first)),
+                );
             }
         }
-        builder.build()
+        BinaryColumn::new(data.into(), new_offsets.into())
     }
 
-    fn take_string_types(&mut self, col: &StringColumn) -> StringColumn {
-        let new_views = self.take_primitive_types(col.views().clone());
-        unsafe {
-            StringColumn::new_unchecked_unknown_md(new_views, col.data_buffers().clone(), None)
+    fn select_typed<T: ValueType>(&self, column: &T::Column, data_type: &DataType) -> Column {
+        let mut builder = ColumnBuilder::with_capacity(data_type, self.num_rows);
+        let mut inner_builder = T::downcast_builder(&mut builder);
+        for range in self.ranges {
+            let (start, end) = (range.start as usize, range.end as usize);
+            match end - start {
+                1 => inner_builder.push_item(unsafe { T::index_column_unchecked(column, start) }),
+                _ => inner_builder.append_column(&T::slice_column(column, start..end)),
+            }
         }
+        drop(inner_builder);
+        builder.build()
     }
 }

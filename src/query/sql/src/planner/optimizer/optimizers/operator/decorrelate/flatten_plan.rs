@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
@@ -26,6 +25,7 @@ use databend_common_expression::types::NumberScalar;
 
 use super::DerivedColumnScope;
 use super::FlattenPlanResult;
+use super::scalar_aggregate::empty_aggregate_value;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::Metadata;
@@ -39,7 +39,6 @@ use crate::optimizer::optimizers::operator::FlattenInfo;
 use crate::optimizer::optimizers::operator::SubqueryDecorrelatorOptimizer;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
-use crate::plans::AggregateMode;
 use crate::plans::BoundColumnRef;
 use crate::plans::ConstantExpr;
 use crate::plans::ConstantTableScan;
@@ -49,6 +48,7 @@ use crate::plans::Filter;
 use crate::plans::FunctionCall;
 use crate::plans::Join;
 use crate::plans::JoinEquiCondition;
+use crate::plans::JoinType;
 use crate::plans::Limit;
 use crate::plans::Operator;
 use crate::plans::ProjectSet;
@@ -59,7 +59,6 @@ use crate::plans::ScalarItem;
 use crate::plans::Scan;
 use crate::plans::Sequence;
 use crate::plans::Sort;
-use crate::plans::SortItem;
 use crate::plans::UnionAll;
 use crate::plans::Window;
 use crate::plans::WindowFuncFrame;
@@ -67,7 +66,18 @@ use crate::plans::WindowFuncFrameBound;
 use crate::plans::WindowFuncFrameUnits;
 use crate::plans::WindowFuncType;
 use crate::plans::WindowGroup;
-use crate::plans::WindowPartition;
+
+/// How to treat filter aliases inherited by an operator, see
+/// [`SubqueryDecorrelatorOptimizer::filter_alias_action`].
+enum FilterAliasAction {
+    /// The aliases are valid for the operator and its input.
+    Keep,
+    /// Drop the aliases and materialize the outer input below the operator.
+    Materialize,
+    /// The operator computes these alias targets. Hide them from its input and restore
+    /// them above the operator.
+    Hide(ColumnSet),
+}
 
 impl SubqueryDecorrelatorOptimizer {
     fn secure_scan_columns(scan: &Scan) -> ColumnSet {
@@ -82,14 +92,144 @@ impl SubqueryDecorrelatorOptimizer {
 
     fn remap_secure_predicates(
         secure_preds: &mut [ScalarExpr],
-        column_mapping: &HashMap<Symbol, Symbol>,
+        derived_columns: &DerivedColumnScope,
     ) -> Result<()> {
         for pred in secure_preds.iter_mut() {
-            for old_col in pred.used_columns() {
-                if let Some(&new_col) = column_mapping.get(&old_col) {
-                    pred.replace_column(old_col, new_col)?;
+            pred.replace_columns(|old| Ok(derived_columns.resolve_or_self(old)))?;
+        }
+        Ok(())
+    }
+
+    /// A filter above this operator may have resolved a correlated column to an
+    /// inner alias (`s.a = t1.a` lets `s.a` stand for `t1.a`). The alias is only
+    /// valid where that filter could be pushed down unchanged:
+    /// - the alias must already be produced by this operator's inputs, not computed
+    ///   here (`t2.a + 1 AS a`, an aggregate or a set-returning function output);
+    /// - the operator must not depend on which inner rows reach it per outer row,
+    ///   which rules out an effective LIMIT/OFFSET and window functions.
+    fn filter_alias_action(
+        subquery: &SExpr,
+        correlated_columns: &ColumnSet,
+        derived_columns: &DerivedColumnScope,
+    ) -> Result<FilterAliasAction> {
+        let aliases = correlated_columns
+            .iter()
+            .filter_map(|old| derived_columns.resolve(*old))
+            .collect::<ColumnSet>();
+        Self::filter_alias_columns_action(subquery, &aliases)
+    }
+
+    fn filter_alias_columns_action(
+        subquery: &SExpr,
+        aliases: &ColumnSet,
+    ) -> Result<FilterAliasAction> {
+        if aliases.is_empty() || subquery.arity() == 0 {
+            return Ok(FilterAliasAction::Keep);
+        }
+        let defined_here = match subquery.plan() {
+            RelOperator::Limit(limit) if limit.limit.is_some() || limit.offset != 0 => None,
+            RelOperator::Window(_) | RelOperator::WindowGroup(_) => None,
+            _ => {
+                let rel_expr = RelExpr::with_s_expr(subquery);
+                let mut input_columns = ColumnSet::new();
+                for index in 0..subquery.arity() {
+                    input_columns.extend(
+                        rel_expr
+                            .derive_relational_prop_child(index)?
+                            .output_columns
+                            .iter()
+                            .copied(),
+                    );
+                }
+                let defined_here = aliases
+                    .difference(&input_columns)
+                    .copied()
+                    .collect::<ColumnSet>();
+                if defined_here.is_empty() {
+                    return Ok(FilterAliasAction::Keep);
+                }
+                Some(defined_here)
+            }
+        };
+        // A projection computing the alias only invalidates the alias below itself. If
+        // nothing below needs every correlated column, the alias can be hidden from the
+        // input and restored above the projection, where it is defined.
+        if let Some(defined_here) = defined_here
+            && matches!(subquery.plan(), RelOperator::EvalScalar(_))
+            && !Self::needs_all_correlated_columns(subquery.unary_child())?
+        {
+            return Ok(FilterAliasAction::Hide(defined_here));
+        }
+        Self::check_scalar_aggregate_alias(subquery, aliases)?;
+        Ok(FilterAliasAction::Materialize)
+    }
+
+    /// Whether the correlated part of `subquery` contains an operator that groups,
+    /// limits or unions rows per outer row, and so needs every correlated column.
+    fn needs_all_correlated_columns(subquery: &SExpr) -> Result<bool> {
+        let mut stack = vec![subquery];
+        while let Some(expr) = stack.pop() {
+            if expr.derive_relational_prop()?.outer_columns.is_empty() {
+                continue;
+            }
+            if matches!(
+                expr.plan(),
+                RelOperator::Aggregate(_)
+                    | RelOperator::Limit(_)
+                    | RelOperator::Window(_)
+                    | RelOperator::WindowGroup(_)
+                    | RelOperator::UnionAll(_)
+                    | RelOperator::ProjectSet(_)
+            ) {
+                return Ok(true);
+            }
+            stack.extend(expr.children());
+        }
+        Ok(false)
+    }
+
+    /// Materializing the outer input groups correlated aggregates by the outer columns. An
+    /// aggregate that returns a row for an empty input (no GROUP BY, or an empty grouping
+    /// set) then returns nothing for an outer row without input rows. That is only
+    /// equivalent when the alias filter would reject the empty-input row anyway: the alias
+    /// is the output of a plain aggregate without GROUP BY at this operator, and every
+    /// aliased aggregate returns NULL for an empty input. Otherwise, e.g. for `count`, for
+    /// a value computed from the aggregate, or for such an aggregate under a window or a
+    /// join, the empty-input row would be silently lost, so reject the query instead of
+    /// returning wrong results.
+    fn check_scalar_aggregate_alias(subquery: &SExpr, aliases: &ColumnSet) -> Result<()> {
+        let mut stack = vec![subquery];
+        while let Some(expr) = stack.pop() {
+            if expr.derive_relational_prop()?.outer_columns.is_empty() {
+                continue;
+            }
+            if let RelOperator::Aggregate(aggregate) = expr.plan() {
+                let returns_row_for_empty_input = aggregate.group_items.is_empty()
+                    || aggregate
+                        .grouping_sets
+                        .as_ref()
+                        .is_some_and(|grouping_sets| grouping_sets.sets.iter().any(Vec::is_empty));
+                // The empty-input value must be known to be NULL. A UDAF can return any
+                // value for an empty input even if its declared type is nullable.
+                let aliases_null_on_empty_input = std::ptr::eq(expr, subquery)
+                    && aggregate.group_items.is_empty()
+                    && aggregate.grouping_sets.is_none()
+                    && aggregate
+                        .aggregate_functions
+                        .iter()
+                        .filter(|item| aliases.contains(&item.index))
+                        .all(|item| match &item.scalar {
+                            ScalarExpr::AggregateFunction(func) => empty_aggregate_value(func)
+                                .is_some_and(|(value, _)| value == Scalar::Null),
+                            _ => false,
+                        });
+                if returns_row_for_empty_input && !aliases_null_on_empty_input {
+                    return Err(ErrorCode::Unimplemented(
+                        "Unsupported correlated subquery: an outer column is compared with a value derived from a correlated aggregate that returns a row for empty input",
+                    ));
                 }
             }
+            stack.extend(expr.children());
         }
         Ok(())
     }
@@ -132,6 +272,49 @@ impl SubqueryDecorrelatorOptimizer {
             };
         }
 
+        match Self::filter_alias_action(subquery, correlated_columns, derived_columns)? {
+            FilterAliasAction::Keep => self.flatten_operator(
+                outer,
+                subquery,
+                correlated_columns,
+                flatten_info,
+                need_cross_join,
+                derived_columns,
+            ),
+            // Drop the aliases and materialize the outer input instead, as
+            // `flatten_sub_filter` does for predicates that cannot reuse inner columns.
+            FilterAliasAction::Materialize => self.flatten_operator(
+                outer,
+                subquery,
+                correlated_columns,
+                flatten_info,
+                true,
+                &DerivedColumnScope::default(),
+            ),
+            FilterAliasAction::Hide(defined_here) => {
+                let (plan, mut scope) = self.flatten_operator(
+                    outer,
+                    subquery,
+                    correlated_columns,
+                    flatten_info,
+                    need_cross_join,
+                    &derived_columns.without_targets(&defined_here),
+                )?;
+                scope.restore_targets(derived_columns, &defined_here);
+                Ok((plan, scope))
+            }
+        }
+    }
+
+    fn flatten_operator(
+        &mut self,
+        outer: &SExpr,
+        subquery: &SExpr,
+        correlated_columns: &ColumnSet,
+        flatten_info: &mut FlattenInfo,
+        need_cross_join: bool,
+        derived_columns: &DerivedColumnScope,
+    ) -> Result<FlattenPlanResult> {
         match subquery.plan() {
             RelOperator::EvalScalar(eval_scalar) => self.flatten_sub_eval_scalar(
                 outer,
@@ -166,6 +349,7 @@ impl SubqueryDecorrelatorOptimizer {
                 join,
                 correlated_columns,
                 flatten_info,
+                need_cross_join,
                 derived_columns,
             ),
             RelOperator::Aggregate(aggregate) => self.flatten_sub_aggregate(
@@ -255,7 +439,7 @@ impl SubqueryDecorrelatorOptimizer {
             derived_columns,
         )?;
 
-        let metadata = self.metadata.clone();
+        let metadata = self.ctx.get_metadata();
         let metadata = metadata.read();
         let mut output_columns = ColumnSet::new();
         let mut items: Vec<ScalarItem> = eval_scalar
@@ -276,7 +460,10 @@ impl SubqueryDecorrelatorOptimizer {
             .collect::<Result<_>>()?;
 
         for old in correlated_columns {
-            let index = derived_columns.must_resolve(*old)?;
+            // A filter alias hidden from this input is restored above its definition.
+            let Some(index) = derived_columns.resolve(*old) else {
+                continue;
+            };
             if output_columns.insert(index) {
                 items.push(Self::scalar_item_from_index(index, "outer.", &metadata));
             }
@@ -361,7 +548,7 @@ impl SubqueryDecorrelatorOptimizer {
             };
             srfs.push(new_item);
         }
-        let metadata = self.metadata.read();
+        let metadata = self.ctx.metadata_read();
         let scalar_items = derived_columns
             .visible_symbols()
             .into_iter()
@@ -387,10 +574,27 @@ impl SubqueryDecorrelatorOptimizer {
         need_cross_join: bool,
         derived_columns: &DerivedColumnScope,
     ) -> Result<FlattenPlanResult> {
-        let (join_outer_inner, sub_derived_columns) =
+        let (join_outer_inner, sub_derived_columns, aliases) =
             self.join_outer_inner_table(filter, correlated_columns)?;
         let need_cross_join = need_cross_join || join_outer_inner;
         let child_scope = if join_outer_inner {
+            // An incompatible alias type forces materialization too. It must
+            // not bypass the empty-input aggregate checks normally reached
+            // when an alias is reusable and propagated into the child scope.
+            if !aliases.is_empty() {
+                let mut pending = vec![subquery.unary_child()];
+                while let Some(input) = pending.pop() {
+                    if input.derive_relational_prop()?.outer_columns.is_empty() {
+                        continue;
+                    }
+                    if matches!(
+                        Self::filter_alias_columns_action(input, &aliases)?,
+                        FilterAliasAction::Keep
+                    ) {
+                        pending.extend(input.children());
+                    }
+                }
+            }
             DerivedColumnScope::default()
         } else {
             derived_columns.child_scope_for_filter(sub_derived_columns)
@@ -423,6 +627,7 @@ impl SubqueryDecorrelatorOptimizer {
         join: &Join,
         correlated_columns: &ColumnSet,
         flatten_info: &mut FlattenInfo,
+        need_cross_join: bool,
         derived_columns: &DerivedColumnScope,
     ) -> Result<FlattenPlanResult> {
         // Helper function to check if conditions need a cross join
@@ -453,12 +658,13 @@ impl SubqueryDecorrelatorOptimizer {
                     .iter()
                     .map(|condition| {
                         let mut new_condition = condition.clone();
-                        for col in condition.used_columns() {
+                        new_condition.replace_columns(|col| {
                             if correlated_columns.contains(&col) {
-                                let new_col = derived_columns.must_resolve(col)?;
-                                new_condition.replace_column(col, new_col)?;
+                                derived_columns.must_resolve(col)
+                            } else {
+                                Ok(col)
                             }
-                        }
+                        })?;
                         Ok(new_condition)
                     })
                     .collect()
@@ -483,7 +689,67 @@ impl SubqueryDecorrelatorOptimizer {
                         left_need_cross_join = true;
                     } else if right_prop.output_columns.contains(&col) {
                         right_need_cross_join = true;
+                    } else {
+                        // The correlated column is only referenced by the join condition. It
+                        // must still be materialized on one side of the join before the
+                        // condition can be evaluated. Use the left side for outer-only
+                        // predicates, which also preserves LEFT JOIN semantics.
+                        left_need_cross_join = true;
                     }
+                }
+            }
+        }
+
+        // An operator above needs every correlated column, but a column that is neither
+        // resolved yet nor referenced by either input would never be materialized. Only one
+        // copy of the outer input may represent an outer row, so materialize it in the input
+        // that is already correlated, and only if the join keeps that input's rows. Otherwise
+        // the copy would not be matched with the other input's outer representation, or rows
+        // the join keeps from the other input would lose their outer columns.
+        if need_cross_join
+            && !left_need_cross_join
+            && !right_need_cross_join
+            && correlated_columns.iter().any(|col| {
+                derived_columns.resolve(*col).is_none()
+                    && !left_prop.outer_columns.contains(col)
+                    && !right_prop.outer_columns.contains(col)
+            })
+        {
+            let can_carry_left = matches!(
+                join.join_type,
+                JoinType::Cross
+                    | JoinType::Inner
+                    | JoinType::InnerAny
+                    | JoinType::Left
+                    | JoinType::LeftAny
+                    | JoinType::LeftSemi
+                    | JoinType::LeftAnti
+                    | JoinType::LeftSingle
+                    | JoinType::RightMark
+            );
+            let can_carry_right = matches!(
+                join.join_type,
+                JoinType::Cross
+                    | JoinType::Inner
+                    | JoinType::InnerAny
+                    | JoinType::Right
+                    | JoinType::RightAny
+                    | JoinType::RightSemi
+                    | JoinType::RightAnti
+                    | JoinType::RightSingle
+                    | JoinType::LeftMark
+            );
+            match (
+                left_prop.outer_columns.is_empty(),
+                right_prop.outer_columns.is_empty(),
+            ) {
+                (false, true) if can_carry_left => left_need_cross_join = true,
+                (true, false) if can_carry_right => right_need_cross_join = true,
+                _ => {
+                    return Err(ErrorCode::Unimplemented(format!(
+                        "Unsupported correlated subquery: outer columns cannot be materialized below a {} join",
+                        join.join_type
+                    )));
                 }
             }
         }
@@ -549,11 +815,11 @@ impl SubqueryDecorrelatorOptimizer {
                     join_type: join.join_type,
                     marker_index: join.marker_index,
                     from_correlated_subquery: false,
-                    need_hold_hash_table: false,
                     is_lateral: false,
                     single_to_inner: None,
                     build_side_cache_info: None,
                     spatial_join: None,
+                    runtime_filters: vec![],
                 },
                 left_flatten_plan,
                 right_flatten_plan,
@@ -584,9 +850,8 @@ impl SubqueryDecorrelatorOptimizer {
             derived_columns,
         )?;
 
-        let metadata = self.metadata.clone();
-        let metadata = metadata.read();
-        let group_items = aggregate
+        let metadata = self.ctx.metadata_read();
+        let group_items: Vec<ScalarItem> = aggregate
             .group_items
             .iter()
             .map(Item::Scalar)
@@ -597,7 +862,7 @@ impl SubqueryDecorrelatorOptimizer {
                         self.flatten_scalar(&item.scalar, correlated_columns, &derived_columns)?;
                     Ok(ScalarItem {
                         scalar,
-                        index: item.index,
+                        index: derived_columns.resolve_or_self(item.index),
                     })
                 }
                 Item::Index(old) => Ok(Self::scalar_item_from_index(
@@ -616,6 +881,11 @@ impl SubqueryDecorrelatorOptimizer {
                 // For scalar subquery, we'll convert it to single join.
                 // Single join is similar to left outer join, if there isn't matched row in the right side, we'll add NULL value for the right side.
                 // But for count aggregation function, NULL values should be 0.
+                // TODO: this only holds for a scalar aggregate. With a GROUP BY,
+                // even one on outer columns only, an outer row without matches
+                // has no group and the subquery yields NULL, but it becomes 0, e.g.
+                // `(SELECT count(*) FROM x WHERE x.a = t.a GROUP BY t.a)`. Grouping
+                // sets with an empty set do yield a 0 row and need separate care.
                 if aggregate.aggregate_functions.len() == 1
                     && (func_name.eq_ignore_ascii_case("count")
                         || func_name.eq_ignore_ascii_case("count_distinct"))
@@ -628,14 +898,28 @@ impl SubqueryDecorrelatorOptimizer {
                 index: item.index,
             })
         }
+        let mut grouping_sets = aggregate.grouping_sets.clone();
+        if let Some(grouping_sets) = &mut grouping_sets {
+            // Correlated columns partition the subquery per outer row, so they
+            // belong to every grouping set and never receive injected NULLs.
+            let correlated_keys = group_items[aggregate.group_items.len()..]
+                .iter()
+                .map(|item| item.index)
+                .collect::<Vec<_>>();
+            for set in &mut grouping_sets.sets {
+                set.extend(correlated_keys.iter().copied());
+                set.sort();
+                set.dedup();
+            }
+        }
         Ok((
             flatten_plan.build_unary(Aggregate {
-                mode: AggregateMode::Initial,
+                adaptive_topk_count: None,
                 group_items,
                 aggregate_functions: agg_items,
                 from_distinct: aggregate.from_distinct,
                 rank_limit: aggregate.rank_limit.clone(),
-                grouping_sets: aggregate.grouping_sets.clone(),
+                grouping_sets,
             }),
             derived_columns,
         ))
@@ -660,23 +944,30 @@ impl SubqueryDecorrelatorOptimizer {
             need_cross_join,
             derived_columns,
         )?;
-        // Check if sort contains `count() or distinct count()`.
-        if sort.items.iter().any(|item| {
-            let metadata = self.metadata.read();
-            let col = metadata.column(item.index);
-            if let ColumnEntry::DerivedColumn(derived_col) = col {
-                // A little tricky here, we'll check if a sort item is a count aggregation function later.
+        if self.sort_contains_count(sort) {
+            flatten_info.from_count_func = false;
+        }
+        let mut sort = sort.clone();
+        sort.replace_columns(|old| {
+            if correlated_columns.contains(&old) {
+                derived_columns.must_resolve(old)
+            } else {
+                Ok(old)
+            }
+        })?;
+        Ok((flatten_plan.build_unary(sort), derived_columns))
+    }
+
+    fn sort_contains_count(&self, sort: &Sort) -> bool {
+        let metadata = self.ctx.metadata_read();
+        sort.items.iter().any(|item| {
+            if let ColumnEntry::DerivedColumn(derived_col) = metadata.column(item.index) {
+                // Keep the existing alias-based check for count() and count(distinct ...).
                 derived_col.alias.to_lowercase().starts_with("count")
             } else {
                 false
             }
-        }) {
-            flatten_info.from_count_func = false;
-        }
-        Ok((
-            flatten_plan.build_unary(subquery.plan.clone()),
-            derived_columns,
-        ))
+        })
     }
 
     fn flatten_sub_limit(
@@ -700,19 +991,11 @@ impl SubqueryDecorrelatorOptimizer {
                     derived_columns,
                 )?;
 
-                if sort.items.iter().any(|item| {
-                    let metadata = self.metadata.read();
-                    let col = metadata.column(item.index);
-                    if let ColumnEntry::DerivedColumn(derived_col) = col {
-                        derived_col.alias.to_lowercase().starts_with("count")
-                    } else {
-                        false
-                    }
-                }) {
+                if self.sort_contains_count(sort) {
                     flatten_info.from_count_func = false;
                 }
 
-                let metadata = self.metadata.read();
+                let metadata = self.ctx.metadata_read();
                 let order_by = sort
                     .items
                     .iter()
@@ -744,7 +1027,7 @@ impl SubqueryDecorrelatorOptimizer {
             return Ok((flatten_plan, derived_columns));
         }
 
-        let metadata = self.metadata.read();
+        let metadata = self.ctx.metadata_read();
         let partition_by = correlated_columns
             .iter()
             .copied()
@@ -759,40 +1042,18 @@ impl SubqueryDecorrelatorOptimizer {
         drop(metadata);
 
         let row_number_type = DataType::Number(NumberDataType::UInt64);
-        let row_number_index = self.metadata.write().add_derived_column(
+        let row_number_index = self.ctx.get_metadata().write().add_derived_column(
             "correlated_limit_row_number".to_string(),
             row_number_type.clone(),
         );
-
-        let sort_settings = self.ctx.get_settings();
-        let default_nulls_first = sort_settings.get_nulls_first();
-
-        let mut sort_items = Vec::with_capacity(partition_by.len() + order_by.len());
-        for part in &partition_by {
-            sort_items.push(SortItem {
-                index: part.index,
-                asc: true,
-                nulls_first: default_nulls_first(true),
-            });
-        }
-        for order in &order_by {
-            let asc = order.asc.unwrap_or(true);
-            sort_items.push(SortItem {
-                index: order.order_by_item.index,
-                asc,
-                nulls_first: order
-                    .nulls_first
-                    .unwrap_or_else(|| default_nulls_first(asc)),
-            });
-        }
 
         let window_plan = Window {
             span: None,
             index: row_number_index,
             function: WindowFuncType::RowNumber,
             arguments: vec![],
-            partition_by: partition_by.clone(),
-            order_by: order_by.clone(),
+            partition_by,
+            order_by,
             frame: WindowFuncFrame {
                 units: WindowFuncFrameUnits::Rows,
                 start_bound: WindowFuncFrameBound::Preceding(None),
@@ -802,24 +1063,10 @@ impl SubqueryDecorrelatorOptimizer {
             top: None,
         };
 
-        let window_child = if sort_items.is_empty() {
-            flatten_plan
-        } else {
-            flatten_plan.build_unary(Sort {
-                items: sort_items,
-                limit: None,
-                after_exchange: None,
-                pre_projection: None,
-                window_partition: if partition_by.is_empty() {
-                    None
-                } else {
-                    Some(WindowPartition {
-                        partition_by: partition_by.clone(),
-                        top: None,
-                        func: WindowFuncType::RowNumber,
-                    })
-                },
-            })
+        let settings = self.ctx.get_table_ctx().get_settings();
+        let window_child = match window_plan.input_sort(settings.get_nulls_first()) {
+            Some(sort) => flatten_plan.build_unary(sort),
+            None => flatten_plan,
         };
 
         let row_number_column = ScalarExpr::BoundColumnRef(BoundColumnRef {
@@ -835,11 +1082,11 @@ impl SubqueryDecorrelatorOptimizer {
 
         let mut predicates = Vec::new();
         if let Some(row_limit) = limit.limit {
-            predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "lte".to_string(),
-                params: vec![],
-                arguments: vec![
+            predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                "lte".to_string(),
+                vec![],
+                vec![
                     row_number_column.clone(),
                     ScalarExpr::ConstantExpr(ConstantExpr {
                         span: None,
@@ -848,22 +1095,22 @@ impl SubqueryDecorrelatorOptimizer {
                         )),
                     }),
                 ],
-            }));
+            )?));
         }
 
         if limit.offset > 0 {
-            predicates.push(ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "gt".to_string(),
-                params: vec![],
-                arguments: vec![
+            predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                None,
+                "gt".to_string(),
+                vec![],
+                vec![
                     row_number_column,
                     ScalarExpr::ConstantExpr(ConstantExpr {
                         span: None,
                         value: Scalar::Number(NumberScalar::UInt64(limit.offset as u64)),
                     }),
                 ],
-            }));
+            )?));
         }
 
         Ok((
@@ -872,6 +1119,107 @@ impl SubqueryDecorrelatorOptimizer {
                 .build_unary(Filter { predicates }),
             derived_columns,
         ))
+    }
+
+    fn flatten_window_function(
+        &self,
+        function: &WindowFuncType,
+        correlated_columns: &ColumnSet,
+        derived_columns: &DerivedColumnScope,
+    ) -> Result<WindowFuncType> {
+        let mut function = function.clone();
+        match &mut function {
+            WindowFuncType::Aggregate(aggregate) => {
+                for expr in aggregate.exprs_mut() {
+                    *expr = self.flatten_scalar(expr, correlated_columns, derived_columns)?;
+                }
+            }
+            WindowFuncType::LagLead(function) => {
+                function.arg = Box::new(self.flatten_scalar(
+                    &function.arg,
+                    correlated_columns,
+                    derived_columns,
+                )?);
+                if let Some(default) = &mut function.default {
+                    *default = Box::new(self.flatten_scalar(
+                        default,
+                        correlated_columns,
+                        derived_columns,
+                    )?);
+                }
+            }
+            WindowFuncType::NthValue(function) => {
+                function.arg = Box::new(self.flatten_scalar(
+                    &function.arg,
+                    correlated_columns,
+                    derived_columns,
+                )?);
+            }
+            WindowFuncType::RowNumber
+            | WindowFuncType::Rank
+            | WindowFuncType::DenseRank
+            | WindowFuncType::PercentRank
+            | WindowFuncType::Ntile(_)
+            | WindowFuncType::CumeDist => {}
+        }
+        Ok(function)
+    }
+
+    fn flatten_window(
+        &self,
+        window: &Window,
+        correlated_columns: &ColumnSet,
+        derived_columns: &DerivedColumnScope,
+    ) -> Result<Window> {
+        let mut window = window.clone();
+        window.arguments = window
+            .arguments
+            .into_iter()
+            .map(|mut item| {
+                item.index = derived_columns.resolve_or_self(item.index);
+                item.scalar =
+                    self.flatten_scalar(&item.scalar, correlated_columns, derived_columns)?;
+                Ok(item)
+            })
+            .collect::<Result<_>>()?;
+        window.partition_by = window
+            .partition_by
+            .into_iter()
+            .map(|mut item| {
+                item.index = derived_columns.resolve_or_self(item.index);
+                item.scalar =
+                    self.flatten_scalar(&item.scalar, correlated_columns, derived_columns)?;
+                Ok(item)
+            })
+            .collect::<Result<_>>()?;
+        window.order_by = window
+            .order_by
+            .into_iter()
+            .map(|mut item| {
+                item.order_by_item.index =
+                    derived_columns.resolve_or_self(item.order_by_item.index);
+                item.order_by_item.scalar = self.flatten_scalar(
+                    &item.order_by_item.scalar,
+                    correlated_columns,
+                    derived_columns,
+                )?;
+                Ok(item)
+            })
+            .collect::<Result<_>>()?;
+        window.function =
+            self.flatten_window_function(&window.function, correlated_columns, derived_columns)?;
+
+        let metadata = self.ctx.metadata_read();
+        for correlated_column in correlated_columns {
+            window.partition_by.push(Self::scalar_item_from_index(
+                derived_columns.must_resolve(*correlated_column)?,
+                "outer.",
+                &metadata,
+            ));
+        }
+        drop(metadata);
+
+        Ok(window)
     }
 
     fn flatten_sub_window(
@@ -883,49 +1231,40 @@ impl SubqueryDecorrelatorOptimizer {
         flatten_info: &mut FlattenInfo,
         derived_columns: &DerivedColumnScope,
     ) -> Result<FlattenPlanResult> {
-        if !window.used_columns()?.is_disjoint(correlated_columns) {
-            return Err(ErrorCode::SemanticError(
-                "correlated columns in window functions not supported",
-            ));
+        // Replace the binder's window sort: decorrelation adds partition keys,
+        // so neither its ordering nor its partition exchange is sufficient.
+        let mut input = subquery.unary_child();
+        let mut skipped_count_sort = false;
+        if let RelOperator::Sort(sort) = input.plan()
+            && sort.preserves_rows()
+            && (!window.partition_by.is_empty() || !window.order_by.is_empty())
+        {
+            skipped_count_sort = self.sort_contains_count(sort);
+            input = input.unary_child();
         }
         let (flatten_plan, derived_columns) = self.flatten_plan_with_scope(
             outer,
-            subquery.unary_child(),
+            input,
             correlated_columns,
             flatten_info,
             true,
             derived_columns,
         )?;
-        let metadata = self.metadata.read();
-        let partition_by = window
-            .partition_by
-            .iter()
-            .cloned()
-            .map(Ok)
-            .chain(correlated_columns.iter().copied().map(|old| {
-                Ok(Self::scalar_item_from_index(
-                    derived_columns.must_resolve(old)?,
-                    "outer.",
-                    &metadata,
-                ))
-            }))
-            .collect::<Result<_>>()?;
-        drop(metadata);
+        // Preserve flatten_sub_sort's bookkeeping after the aggregate below has been flattened.
+        if skipped_count_sort {
+            flatten_info.from_count_func = false;
+        }
+        let window = self.flatten_window(window, correlated_columns, &derived_columns)?;
 
-        Ok((
-            flatten_plan.build_unary(Window {
-                span: window.span,
-                index: window.index,
-                function: window.function.clone(),
-                arguments: window.arguments.clone(),
-                partition_by,
-                order_by: window.order_by.clone(),
-                frame: window.frame.clone(),
-                limit: window.limit,
-                top: window.top,
-            }),
-            derived_columns,
-        ))
+        // TransformWindow consumes contiguous, ordered partitions. Even OVER ()
+        // needs a sort now that each outer row defines a separate partition.
+        let settings = self.ctx.get_table_ctx().get_settings();
+        let flatten_plan = match window.input_sort(settings.get_nulls_first()) {
+            Some(sort) => flatten_plan.build_unary(sort),
+            None => flatten_plan,
+        };
+
+        Ok((flatten_plan.build_unary(window), derived_columns))
     }
 
     fn flatten_sub_window_group(
@@ -937,11 +1276,6 @@ impl SubqueryDecorrelatorOptimizer {
         flatten_info: &mut FlattenInfo,
         derived_columns: &DerivedColumnScope,
     ) -> Result<FlattenPlanResult> {
-        if !window_group.used_columns()?.is_disjoint(correlated_columns) {
-            return Err(ErrorCode::SemanticError(
-                "correlated columns in window functions not supported",
-            ));
-        }
         let (flatten_plan, derived_columns) = self.flatten_plan_with_scope(
             outer,
             subquery.unary_child(),
@@ -951,43 +1285,30 @@ impl SubqueryDecorrelatorOptimizer {
             derived_columns,
         )?;
 
-        let metadata = self.metadata.read();
         let windows = window_group
             .windows
             .iter()
-            .map(|window| {
-                let partition_by = window
-                    .partition_by
-                    .iter()
-                    .cloned()
-                    .map(Ok)
-                    .chain(correlated_columns.iter().copied().map(|old| {
-                        Ok(Self::scalar_item_from_index(
-                            derived_columns.must_resolve(old)?,
-                            "outer.",
-                            &metadata,
-                        ))
-                    }))
-                    .collect::<Result<_>>()?;
-                Ok(Window {
-                    span: window.span,
-                    index: window.index,
-                    function: window.function.clone(),
-                    arguments: window.arguments.clone(),
-                    partition_by,
-                    order_by: window.order_by.clone(),
-                    frame: window.frame.clone(),
-                    limit: window.limit,
-                    top: window.top,
+            .map(|window| self.flatten_window(window, correlated_columns, &derived_columns))
+            .collect::<Result<Vec<_>>>()?;
+        let scalar_items = window_group
+            .scalar_items
+            .iter()
+            .map(|item| {
+                Ok(ScalarItem {
+                    index: derived_columns.resolve_or_self(item.index),
+                    scalar: self.flatten_scalar(
+                        &item.scalar,
+                        correlated_columns,
+                        &derived_columns,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        drop(metadata);
 
         Ok((
             flatten_plan.build_unary(WindowGroup {
                 windows,
-                scalar_items: window_group.scalar_items.clone(),
+                scalar_items,
             }),
             derived_columns,
         ))
@@ -1044,7 +1365,8 @@ impl SubqueryDecorrelatorOptimizer {
             &right_derived,
         )?;
 
-        let mut metadata = self.metadata.write();
+        let metadata = self.ctx.get_metadata();
+        let mut metadata = metadata.write();
         let mut derived_columns = DerivedColumnScope::default();
         union_all
             .output_indexes
@@ -1075,7 +1397,7 @@ impl SubqueryDecorrelatorOptimizer {
                     return Ok((old, expr));
                 };
                 if let Some(expr) = &mut expr {
-                    expr.replace_column(old, new)?;
+                    expr.replace_columns(|column| Ok(if column == old { new } else { column }))?;
                 };
                 Ok((new, expr))
             })
@@ -1116,7 +1438,7 @@ impl SubqueryDecorrelatorOptimizer {
         let outer = self.clone_outer_recursive(outer, &mut derived_columns)?;
 
         // Wrap logical get with distinct to eliminate duplicates rows.
-        let metadata = self.metadata.read();
+        let metadata = self.ctx.metadata_read();
         let group_items = correlated_columns
             .iter()
             .copied()
@@ -1130,7 +1452,6 @@ impl SubqueryDecorrelatorOptimizer {
             .collect::<Result<_>>()?;
 
         let aggr = outer.build_unary(Aggregate {
-            mode: AggregateMode::Initial,
             group_items,
             ..Default::default()
         });
@@ -1142,7 +1463,7 @@ impl SubqueryDecorrelatorOptimizer {
     }
 
     #[recursive::recursive]
-    fn clone_outer_recursive(
+    pub(super) fn clone_outer_recursive(
         &mut self,
         outer: &SExpr,
         derived_columns: &mut DerivedColumnScope,
@@ -1184,27 +1505,29 @@ impl SubqueryDecorrelatorOptimizer {
             RelOperator::Limit(limit) => limit.clone().into(),
             RelOperator::Sort(sort) => {
                 let mut sort = sort.clone();
-                for old in sort.used_columns() {
-                    sort.replace_column(old, derived_columns.must_resolve(old)?);
-                }
+                sort.replace_columns(|old| derived_columns.must_resolve(old))?;
                 sort.into()
             }
             RelOperator::Filter(filter) => {
                 let mut filter = filter.clone();
                 for predicate in &mut filter.predicates {
-                    for old in predicate.used_columns() {
-                        predicate.replace_column(old, derived_columns.must_resolve(old)?)?;
-                    }
+                    predicate.replace_columns(|old| derived_columns.must_resolve(old))?;
                 }
                 filter.into()
             }
             RelOperator::Join(join) => {
                 let mut join = join.clone();
-                for old in join.used_columns()? {
-                    join.replace_column(old, derived_columns.must_resolve(old)?)?;
-                }
+                let marker_index = join.marker_index;
+                join.replace_columns(|old| {
+                    if marker_index == Some(old) {
+                        Ok(old)
+                    } else {
+                        derived_columns.must_resolve(old)
+                    }
+                })?;
                 if let Some(mark) = &mut join.marker_index {
-                    let mut metadata = self.metadata.write();
+                    let metadata = self.ctx.get_metadata();
+                    let mut metadata = metadata.write();
                     let column_entry = metadata.column(*mark);
                     let name = column_entry.name();
                     let data_type = column_entry.data_type();
@@ -1216,20 +1539,32 @@ impl SubqueryDecorrelatorOptimizer {
             }
             RelOperator::Aggregate(aggregate) => {
                 let mut aggregate = aggregate.clone();
-                let metadata = self.metadata.clone();
+                let metadata = self.ctx.get_metadata();
                 let mut metadata = metadata.write();
+                if let Some(grouping_sets) = &mut aggregate.grouping_sets {
+                    // Unlike the other keys, `_grouping_id` is produced by the
+                    // aggregate expansion itself and has no child binding to clone.
+                    let old = grouping_sets.grouping_id_index;
+                    let column = metadata.column(old);
+                    let (name, data_type) = (column.name(), column.data_type());
+                    let new = metadata.add_derived_column(name, data_type);
+                    derived_columns.record(old, new);
+                    grouping_sets.grouping_id_index = new;
+                }
                 for item in &mut aggregate.group_items {
                     *item = self.clone_outer_scalar_item(item, &mut metadata, derived_columns)?;
                 }
                 for func in &mut aggregate.aggregate_functions {
                     *func = self.clone_outer_scalar_item(func, &mut metadata, derived_columns)?;
                 }
-                aggregate.rank_limit = None;
-                if aggregate.grouping_sets.is_some() {
-                    return Err(ErrorCode::Unimplemented(
-                        "join left plan can't contain aggregate with GROUPING SETS to dcorrelated join right plan",
-                    ));
+                if let Some(grouping_sets) = &mut aggregate.grouping_sets {
+                    for set in &mut grouping_sets.sets {
+                        for index in set {
+                            *index = derived_columns.must_resolve(*index)?;
+                        }
+                    }
                 }
+                aggregate.rank_limit = None;
                 aggregate.into()
             }
             _ => {
@@ -1247,7 +1582,8 @@ impl SubqueryDecorrelatorOptimizer {
         scan: &ConstantTableScan,
         derived_columns: &mut DerivedColumnScope,
     ) -> Result<RelOperator> {
-        let mut metadata = self.metadata.write();
+        let metadata = self.ctx.get_metadata();
+        let mut metadata = metadata.write();
         let ((values, fields), columns) = scan
             .columns
             .iter()
@@ -1277,7 +1613,8 @@ impl SubqueryDecorrelatorOptimizer {
         scan: &Scan,
         derived_columns: &mut DerivedColumnScope,
     ) -> Result<RelOperator> {
-        let mut metadata = self.metadata.write();
+        let metadata_ref = self.ctx.get_metadata();
+        let mut metadata = metadata_ref.write();
         let original_columns = Self::secure_scan_columns(scan);
         let columns = original_columns
             .iter()
@@ -1299,7 +1636,7 @@ impl SubqueryDecorrelatorOptimizer {
         // new derived column IDs. Without this, RAP predicates would reference
         // stale column symbols after decorrelation.
         if let Some(secure_preds) = &mut new_scan.secure_predicates {
-            Self::remap_secure_predicates(secure_preds, &derived_columns.snapshot())?;
+            Self::remap_secure_predicates(secure_preds, derived_columns)?;
         }
 
         Ok(new_scan.into())
@@ -1310,7 +1647,8 @@ impl SubqueryDecorrelatorOptimizer {
         scan: &RecursiveCteScan,
         derived_columns: &mut DerivedColumnScope,
     ) -> Result<RelOperator> {
-        let mut metadata = self.metadata.write();
+        let metadata_ref = self.ctx.get_metadata();
+        let mut metadata = metadata_ref.write();
         let fields = scan
             .fields
             .iter()
@@ -1349,12 +1687,7 @@ impl SubqueryDecorrelatorOptimizer {
                     return Ok((old, expr));
                 };
                 if let Some(expr) = &mut expr {
-                    for used_column in expr.used_columns() {
-                        expr.replace_column(
-                            used_column,
-                            derived_columns.must_resolve(used_column)?,
-                        )?;
-                    }
+                    expr.replace_columns(|column| derived_columns.must_resolve(column))?;
                 }
                 Ok((new, expr))
             })
@@ -1367,25 +1700,21 @@ impl SubqueryDecorrelatorOptimizer {
                     return Ok((old, expr));
                 };
                 if let Some(expr) = &mut expr {
-                    for used_column in expr.used_columns() {
-                        expr.replace_column(
-                            used_column,
-                            derived_columns.must_resolve(used_column)?,
-                        )?;
-                    }
+                    expr.replace_columns(|column| derived_columns.must_resolve(column))?;
                 }
                 Ok((new, expr))
             })
             .collect::<Result<_>>()?;
 
-        let mut metadata = self.metadata.write();
+        let metadata_ref = self.ctx.get_metadata();
+        let mut metadata = metadata_ref.write();
         union_all.output_indexes = union_all
             .output_indexes
             .iter()
             .copied()
             .map(|old| {
                 let column_entry = metadata.column(old);
-                let name = column_entry.name().to_string();
+                let name = column_entry.name();
                 let data_type = column_entry.data_type();
                 let new = metadata.add_derived_column(name, data_type);
                 derived_columns.record(old, new);
@@ -1405,8 +1734,8 @@ impl SubqueryDecorrelatorOptimizer {
         eval: &EvalScalar,
         derived_columns: &mut DerivedColumnScope,
     ) -> Result<RelOperator> {
-        let metadata = self.metadata.clone();
-        let mut metadata = metadata.write();
+        let metadata_ref = self.ctx.get_metadata();
+        let mut metadata = metadata_ref.write();
         let items = eval
             .items
             .iter()
@@ -1433,9 +1762,7 @@ impl SubqueryDecorrelatorOptimizer {
                 })
             }
             _ => {
-                for old in scalar.used_columns() {
-                    scalar.replace_column(old, derived_columns.must_resolve(old)?)?;
-                }
+                scalar.replace_columns(|old| derived_columns.must_resolve(old))?;
                 let column_entry = metadata.column(index);
                 let name = column_entry.name();
                 let data_type = column_entry.data_type();

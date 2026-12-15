@@ -68,7 +68,7 @@ fn build_add_chain(depth: usize) -> RawExpr {
 #[test]
 fn test_deep_nested_abs_no_stack_overflow() {
     let raw_expr = build_nested_abs(1000);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
 
     let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1i32])]);
     let func_ctx = FunctionContext::default();
@@ -82,7 +82,7 @@ fn test_deep_nested_abs_no_stack_overflow() {
 #[test]
 fn test_deep_add_chain_no_stack_overflow() {
     let raw_expr = build_add_chain(2000);
-    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
 
     let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1i32])]);
     let func_ctx = FunctionContext::default();

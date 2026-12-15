@@ -59,6 +59,7 @@ def test_error_detail():
 
     assert copy_result["error"] == {
         "code": 1046,
+        "sql_state": "22000",
         "message": "Number of columns in file (2) does not match that of the corresponding table (3)",
         "detail": "at file 'select.csv', line 1",
     }

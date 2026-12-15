@@ -16,9 +16,8 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
-
-use once_cell::sync::OnceCell;
 
 use crate::base::convert_byte_size;
 use crate::base::convert_number_size;
@@ -65,6 +64,10 @@ pub enum ProfileStatisticsName {
     MemoryUsage,
     ExternalServerRetryCount,
     ExternalServerRequestCount,
+
+    ExchangeSendQueueWaitTime,
+    ExchangeHeldBackTime,
+    ExchangeReceiveQueueWaitTime,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize, Debug)]
@@ -118,12 +121,12 @@ impl ProfileDesc {
     }
 }
 
-pub static PROFILES_DESC: OnceCell<Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>>> =
-    OnceCell::new();
+pub static PROFILES_DESC: OnceLock<Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>>> =
+    OnceLock::new();
 
-pub static PROFILES_INDEX: OnceCell<
+pub static PROFILES_INDEX: OnceLock<
     Arc<[Option<ProfileStatisticsName>; std::mem::variant_count::<ProfileStatisticsName>()]>,
-> = OnceCell::new();
+> = OnceLock::new();
 
 pub fn get_statistics_name_index()
 -> Arc<[Option<ProfileStatisticsName>; std::mem::variant_count::<ProfileStatisticsName>()]> {
@@ -367,6 +370,27 @@ pub fn get_statistics_desc() -> Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>
                 index: ProfileStatisticsName::ExternalServerRequestCount as usize,
                 unit: StatisticsUnit::Count,
                 plain_statistics: true,
+            }),
+            (ProfileStatisticsName::ExchangeSendQueueWaitTime, ProfileDesc {
+                display_name: "exchange send queue wait time",
+                desc: "The time senders waited for room in the send queue, which fills when the network or the receivers do not keep up",
+                index: ProfileStatisticsName::ExchangeSendQueueWaitTime as usize,
+                unit: StatisticsUnit::NanoSeconds,
+                plain_statistics: false,
+            }),
+            (ProfileStatisticsName::ExchangeHeldBackTime, ProfileDesc {
+                display_name: "exchange held back time",
+                desc: "The time queued data waited because its connection had as many frames or bytes in flight as allowed, summed over connections",
+                index: ProfileStatisticsName::ExchangeHeldBackTime as usize,
+                unit: StatisticsUnit::NanoSeconds,
+                plain_statistics: false,
+            }),
+            (ProfileStatisticsName::ExchangeReceiveQueueWaitTime, ProfileDesc {
+                display_name: "exchange receive queue wait time",
+                desc: "The time received data waited for room in the receive queue, which fills when the downstream operators do not keep up",
+                index: ProfileStatisticsName::ExchangeReceiveQueueWaitTime as usize,
+                unit: StatisticsUnit::NanoSeconds,
+                plain_statistics: false,
             }),
         ]))
     }).clone()

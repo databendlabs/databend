@@ -19,12 +19,14 @@
 use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_column::types::months_days_micros;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
@@ -32,18 +34,21 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::arithmetics_type::ResultTypeOfUnary;
-use databend_common_expression::date_helper::EvalMonthsImpl;
-use databend_common_expression::date_helper::calc_date_to_timestamp;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::Number;
+use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
+use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::with_number_mapped_type;
+use databend_common_expression::with_number_type;
+use databend_common_functions::scalars::dt_func::date_arithmetic::EvalMonthsImpl;
+use databend_common_functions::scalars::dt_func::date_conversion::calc_date_to_timestamp;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -112,6 +117,9 @@ pub struct TransformWindow {
     partition_indices: Vec<usize>,
     // The second field indicate if the order by column is nullable.
     order_by: Vec<WindowSortDesc>,
+    /// Session function context. RANGE frames with INTERVAL offsets on
+    /// DATE/TIMESTAMP order keys do month arithmetic in the session time zone.
+    func_ctx: FunctionContext,
 
     /// A queue of data blocks that we need to process.
     /// If partition is ended, we may free the data block from front of the queue.
@@ -230,8 +238,7 @@ impl TransformWindow {
 
         debug_assert!(end.block == self.partition_end.block + 1);
 
-        let partition_by_columns = self.partition_indices.len();
-        if partition_by_columns == 0 {
+        if self.partition_indices.is_empty() {
             self.partition_size += self.block_rows(&self.partition_end);
             self.partition_end = end;
             return;
@@ -241,36 +248,44 @@ impl TransformWindow {
 
         let block_rows = self.block_rows(&self.partition_end);
 
-        // STEP 1: Increment `self.partition_end` until it reaches the end of the partition or the end of the block.
-        while self.partition_end.row < block_rows {
-            // STEP 2: Check each partition column to see if it has changed.
-            let mut i = 0;
-            while i < partition_by_columns {
-                // Should use `prev_frame_start` or `peer_group_start` because the block at `partition_start` may already be popped out of the buffer queue.
-                let index = if self.is_ranking {
-                    &self.peer_group_start
-                } else {
-                    &self.prev_frame_start
-                };
-                let start_column = self.entry_at(index, self.partition_indices[i]);
-                let compare_column = self.entry_at(&self.partition_end, self.partition_indices[i]);
+        // Should use `prev_frame_start` or `peer_group_start` because the block at `partition_start` may already be popped out of the buffer queue.
+        let index = if self.is_ranking {
+            self.peer_group_start
+        } else {
+            self.prev_frame_start
+        };
 
-                if unsafe {
-                    start_column.index_unchecked(index.row)
-                        != compare_column.index_unchecked(self.partition_end.row)
-                } {
+        // STEP 1: The partition goes on while every partition column equals its value at `index`,
+        // so it ends at the first row where any column changes. The rows are scanned in chunks
+        // that double in size, so each column compares at most about twice as many rows as the
+        // partition holds: a column that never changes does not scan the rest of the block
+        // before the next column ends the partition.
+        let mut chunk = 1;
+        while self.partition_end.row < block_rows {
+            let begin = self.partition_end.row;
+            let end = (begin + chunk).min(block_rows);
+            let mut len = end - begin;
+            for &offset in &self.partition_indices {
+                if len == 0 {
                     break;
                 }
-                i += 1;
+                len = leading_entries_eq(
+                    self.entry_at(&index, offset),
+                    index.row,
+                    self.entry_at(&self.partition_end, offset),
+                    begin..begin + len,
+                );
             }
+            self.partition_end.row += len;
+            self.partition_size += len;
 
-            // STEP 3: If any partition column has changed, we have reached the end of the partition.
-            if i < partition_by_columns {
+            // STEP 2: If a partition column has changed in this block, we have reached the end
+            // of the partition.
+            if begin + len < end {
                 self.partition_ended = true;
                 return;
             }
-            self.partition_end.row += 1;
-            self.partition_size += 1;
+            chunk *= 2;
         }
 
         assert_eq!(self.partition_end.row, block_rows);
@@ -440,6 +455,14 @@ impl TransformWindow {
             }
         }
         true
+    }
+
+    /// The last partition's blocks are only released when a new partition
+    /// starts, and the processor is kept until the query ends, so release them
+    /// once the processor finishes.
+    fn release_blocks(&mut self) {
+        self.blocks = VecDeque::new();
+        self.outputs = VecDeque::new();
     }
 
     fn check_outputs(&mut self) {
@@ -671,10 +694,7 @@ impl TransformWindow {
         debug_assert!(self.order_by.len() == 1);
         let col = self.entry_at(&self.current_row, self.order_by[0].offset);
         let value = unsafe { col.index_unchecked(self.current_row.row) };
-        if value.is_null() {
-            return true;
-        }
-        false
+        value.is_null()
     }
 
     #[inline]
@@ -747,6 +767,7 @@ impl TransformWindow {
         partition_indices: Vec<usize>,
         order_by: Vec<WindowSortDesc>,
         bounds: (FrameBound, FrameBound),
+        func_ctx: FunctionContext,
     ) -> Result<Self> {
         let func = WindowFunctionImpl::try_create(func)?;
         let (start_bound, end_bound) = bounds;
@@ -775,6 +796,7 @@ impl TransformWindow {
             func,
             partition_indices,
             order_by,
+            func_ctx,
             blocks: VecDeque::new(),
             outputs: VecDeque::new(),
             first_block: 0,
@@ -822,6 +844,7 @@ impl TransformWindow {
         partition_indices: Vec<usize>,
         order_by: Vec<WindowSortDesc>,
         bounds: (FrameBound, FrameBound),
+        func_ctx: FunctionContext,
     ) -> Result<Self> {
         let func = WindowFunctionImpl::try_create(func)?;
         let (start_bound, end_bound) = bounds;
@@ -850,6 +873,7 @@ impl TransformWindow {
             func,
             partition_indices,
             order_by,
+            func_ctx,
             blocks: VecDeque::new(),
             outputs: VecDeque::new(),
             first_block: 0,
@@ -1201,6 +1225,7 @@ fn compare_date(
     ref_v: i32,
     offset: &DateOffset,
     is_preceding: bool,
+    func_ctx: &FunctionContext,
 ) -> Result<Ordering> {
     match offset {
         DateOffset::Days(n) => {
@@ -1219,7 +1244,6 @@ fn compare_date(
             Ok(ordering)
         }
         DateOffset::Interval(n) => {
-            let func_ctx = FunctionContext::default();
             let tz = &func_ctx.tz;
             let cmp_v_timestamp = calc_date_to_timestamp(cmp_v, tz)?;
             let ref_v_timestamp = calc_date_to_timestamp(ref_v, tz)?;
@@ -1248,8 +1272,8 @@ fn compare_timestamp(
     ref_v: i64,
     offset: &months_days_micros,
     is_preceding: bool,
+    func_ctx: &FunctionContext,
 ) -> Result<Ordering> {
-    let func_ctx = FunctionContext::default();
     let ref_v = if is_preceding {
         timestamp_sub(ref_v, offset, func_ctx)?
     } else {
@@ -1258,7 +1282,7 @@ fn compare_timestamp(
     Ok(cmp_v.cmp(&ref_v))
 }
 
-fn timestamp_add(a: i64, b: &months_days_micros, func_ctx: FunctionContext) -> Result<i64> {
+fn timestamp_add(a: i64, b: &months_days_micros, func_ctx: &FunctionContext) -> Result<i64> {
     let ts = a
         .wrapping_add(b.microseconds())
         .wrapping_add((b.days() as i64).wrapping_mul(86_400_000_000));
@@ -1270,7 +1294,7 @@ fn timestamp_add(a: i64, b: &months_days_micros, func_ctx: FunctionContext) -> R
     )?)
 }
 
-fn timestamp_sub(a: i64, b: &months_days_micros, func_ctx: FunctionContext) -> Result<i64> {
+fn timestamp_sub(a: i64, b: &months_days_micros, func_ctx: &FunctionContext) -> Result<i64> {
     let ts = a
         .wrapping_sub(b.microseconds())
         .wrapping_sub((b.days() as i64).wrapping_mul(86_400_000_000));
@@ -1338,6 +1362,7 @@ impl TransformWindow {
         let WindowSortDesc { offset, asc, .. } = self.order_by[0];
 
         let preceding = asc == is_preceding;
+        let func_ctx = self.func_ctx.clone();
         let ref_entry = self.entry_at(&self.current_row, offset).clone();
         let data_type = ref_entry.data_type().remove_nullable();
 
@@ -1356,7 +1381,7 @@ impl TransformWindow {
                 let ref_v = unsafe { view.index_unchecked(self.current_row.row) };
                 let date_offset = prepare_date_offset(n_scalar.as_ref())?;
                 self.advance_frame_range_loop::<I, DateType, _>(offset, asc, |cmp_v| {
-                    compare_date(cmp_v, ref_v, &date_offset, preceding)
+                    compare_date(cmp_v, ref_v, &date_offset, preceding, &func_ctx)
                 })
             }
             DataType::Timestamp => {
@@ -1364,7 +1389,7 @@ impl TransformWindow {
                 let ref_v = unsafe { view.index_unchecked(self.current_row.row) };
                 let timestamp_offset = prepare_timestamp_offset(n_scalar.as_ref())?;
                 self.advance_frame_range_loop::<I, TimestampType, _>(offset, asc, |cmp_v| {
-                    compare_timestamp(cmp_v, ref_v, &timestamp_offset, preceding)
+                    compare_timestamp(cmp_v, ref_v, &timestamp_offset, preceding, &func_ctx)
                 })
             }
             _ => Err(ErrorCode::IllegalDataType(
@@ -1420,6 +1445,7 @@ impl TransformWindow {
         } = self.order_by[0];
 
         let preceding = asc == is_preceding;
+        let func_ctx = self.func_ctx.clone();
         // Current row should not be in the null frame.
         let ref_entry = self
             .entry_at(&self.current_row, offset)
@@ -1454,7 +1480,7 @@ impl TransformWindow {
                     offset,
                     asc,
                     nulls_first,
-                    |cmp_v| compare_date(cmp_v, ref_v, &date_offset, preceding),
+                    |cmp_v| compare_date(cmp_v, ref_v, &date_offset, preceding, &func_ctx),
                 )
             }
             DataType::Timestamp => {
@@ -1469,7 +1495,9 @@ impl TransformWindow {
                     offset,
                     asc,
                     nulls_first,
-                    |cmp_v| compare_timestamp(cmp_v, ref_v, &timestamp_offset, preceding),
+                    |cmp_v| {
+                        compare_timestamp(cmp_v, ref_v, &timestamp_offset, preceding, &func_ctx)
+                    },
                 )
             }
             _ => Err(ErrorCode::IllegalDataType(
@@ -1544,6 +1572,7 @@ impl Processor for TransformWindow {
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() {
             self.input.finish();
+            self.release_blocks();
             return Ok(Event::Finished);
         }
 
@@ -1570,6 +1599,7 @@ impl Processor for TransformWindow {
                             Ok(Event::Sync)
                         } else {
                             self.output.finish();
+                            self.release_blocks();
                             Ok(Event::Finished)
                         }
                     }
@@ -1605,6 +1635,87 @@ impl Processor for TransformWindow {
     }
 }
 
+/// The number of rows at the start of `rows` of `entry` that equal row `start_row` of `start`, as
+/// `ScalarRef` equality decides.
+fn leading_entries_eq(
+    start: &BlockEntry,
+    start_row: usize,
+    entry: &BlockEntry,
+    rows: Range<usize>,
+) -> usize {
+    match (start, entry) {
+        (BlockEntry::Column(start), BlockEntry::Column(column)) => {
+            leading_rows_eq(start, start_row, column, rows)
+        }
+        _ => {
+            let value = unsafe { start.index_unchecked(start_row) };
+            rows.take_while(|&i| value == unsafe { entry.index_unchecked(i) })
+                .count()
+        }
+    }
+}
+
+/// The number of rows at the start of `rows` of `column` that equal row `start_row` of `start`,
+/// as `ScalarRef` equality decides: nulls equal each other, and so do NaNs.
+///
+/// Strings compare by view, reading their bytes only when the length and the first bytes tie, and
+/// numbers, dates and timestamps compare their native values, so no row builds a `ScalarRef`.
+fn leading_rows_eq(start: &Column, start_row: usize, column: &Column, rows: Range<usize>) -> usize {
+    fn leading_values_eq<T: PartialEq>(start: &[T], start_row: usize, values: &[T]) -> usize {
+        let value = &start[start_row];
+        values.iter().take_while(|v| *v == value).count()
+    }
+
+    match (start, column) {
+        (Column::String(start), Column::String(column)) => rows
+            .take_while(|&i| StringColumn::equal(column, i, start, start_row))
+            .count(),
+        (Column::Number(start), Column::Number(column)) => {
+            with_number_type!(|NUM_TYPE| match (start, column) {
+                (NumberColumn::NUM_TYPE(start), NumberColumn::NUM_TYPE(column)) => {
+                    leading_values_eq(start.as_slice(), start_row, &column.as_slice()[rows])
+                }
+                _ => leading_scalars_eq(
+                    &Column::Number(start.clone()),
+                    start_row,
+                    &Column::Number(column.clone()),
+                    rows
+                ),
+            })
+        }
+        (Column::Date(start), Column::Date(column)) => {
+            leading_values_eq(start.as_slice(), start_row, &column.as_slice()[rows])
+        }
+        (Column::Timestamp(start), Column::Timestamp(column)) => {
+            leading_values_eq(start.as_slice(), start_row, &column.as_slice()[rows])
+        }
+        (Column::Nullable(start), Column::Nullable(column)) => {
+            let validity = column.validity();
+            if !start.validity().get_bit(start_row) {
+                return rows.take_while(|&i| !validity.get_bit(i)).count();
+            }
+            // Compare the values first and count the valid rows only among the equal ones, so
+            // the validity scan stops where the values change.
+            let equal = leading_rows_eq(start.column(), start_row, column.column(), rows.clone());
+            (rows.start..rows.start + equal)
+                .take_while(|&i| validity.get_bit(i))
+                .count()
+        }
+        (start, column) => leading_scalars_eq(start, start_row, column, rows),
+    }
+}
+
+fn leading_scalars_eq(
+    start: &Column,
+    start_row: usize,
+    column: &Column,
+    rows: Range<usize>,
+) -> usize {
+    let value = unsafe { start.index_unchecked(start_row) };
+    rows.take_while(|&i| value == unsafe { column.index_unchecked(i) })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1615,12 +1726,13 @@ mod tests {
     use databend_common_expression::DataBlock;
     use databend_common_expression::FromData;
     use databend_common_expression::Scalar;
+    use databend_common_expression::aggregate::aggregate_function::RawAggregateCall;
     use databend_common_expression::block_debug::assert_blocks_eq;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int32Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
-    use databend_common_functions::aggregates::AggregateFunctionFactory;
+    use databend_common_functions::aggregates::AGGR_REGISTRY;
     use databend_common_pipeline::core::Event;
     use databend_common_pipeline::core::InputPort;
     use databend_common_pipeline::core::OutputPort;
@@ -1644,6 +1756,7 @@ mod tests {
                 is_nullable: false,
             }],
             bounds,
+            FunctionContext::default(),
         )
     }
 
@@ -1652,8 +1765,13 @@ mod tests {
         bounds: (FrameBound, FrameBound),
         arg_type: DataType,
     ) -> Result<TransformWindow> {
-        let agg =
-            AggregateFunctionFactory::instance().get("sum", vec![], vec![arg_type], vec![])?;
+        let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "sum",
+            params: &[],
+            args_type: &[arg_type],
+            distinct: false,
+            order_by: &[],
+        })?;
         let func = WindowFunctionInfo::Aggregate(agg, vec![0]);
         TransformWindow::try_create_rows(
             InputPort::create(),
@@ -1667,6 +1785,7 @@ mod tests {
                 is_nullable: false,
             }],
             bounds,
+            FunctionContext::default(),
         )
     }
 
@@ -1675,8 +1794,13 @@ mod tests {
         bounds: (FrameBound, FrameBound),
         arg_type: DataType,
     ) -> Result<TransformWindow> {
-        let agg =
-            AggregateFunctionFactory::instance().get("sum", vec![], vec![arg_type], vec![])?;
+        let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "sum",
+            params: &[],
+            args_type: &[arg_type],
+            distinct: false,
+            order_by: &[],
+        })?;
         let func = WindowFunctionInfo::Aggregate(agg, vec![0]);
         TransformWindow::try_create_rows(
             InputPort::create(),
@@ -1685,6 +1809,7 @@ mod tests {
             vec![0],
             vec![],
             bounds,
+            FunctionContext::default(),
         )
     }
 
@@ -2527,12 +2652,13 @@ mod tests {
         _unit: WindowFuncFrameUnits,
         bounds: (FrameBound, FrameBound),
     ) -> Result<(Box<dyn Processor>, Arc<InputPort>, Arc<OutputPort>)> {
-        let agg = AggregateFunctionFactory::instance().get(
-            "sum",
-            vec![],
-            vec![DataType::Number(NumberDataType::Int32)],
-            vec![],
-        )?;
+        let agg = AGGR_REGISTRY.resolve(RawAggregateCall {
+            name: "sum",
+            params: &[],
+            args_type: &[DataType::Number(NumberDataType::Int32)],
+            distinct: false,
+            order_by: &[],
+        })?;
         let func = WindowFunctionInfo::Aggregate(agg, vec![0]);
         let input = InputPort::create();
         let output = OutputPort::create();
@@ -2543,6 +2669,7 @@ mod tests {
             vec![0],
             vec![],
             bounds,
+            FunctionContext::default(),
         )?;
 
         Ok((Box::new(transform), input, output))
@@ -2816,6 +2943,182 @@ mod tests {
             assert!(matches!(transform.event()?, Event::Finished));
         }
 
+        Ok(())
+    }
+
+    /// Checks `leading_entries_eq` against comparing `ScalarRef`s, from every start row over
+    /// every range, with the start row in a column of its own.
+    fn assert_leading_eq_matches_scalars(column: &Column) {
+        let other = column.clone();
+        let entries = [
+            BlockEntry::Column(column.clone()),
+            BlockEntry::Const(
+                unsafe { column.index_unchecked(0) }.to_owned(),
+                column.data_type(),
+                column.len(),
+            ),
+        ];
+        for start_row in 0..column.len() {
+            let value = unsafe { other.index_unchecked(start_row) };
+            for begin in 0..=column.len() {
+                for entry in &entries {
+                    let expected = (begin..column.len())
+                        .take_while(|&i| value == unsafe { entry.index_unchecked(i) })
+                        .count();
+                    let actual = leading_entries_eq(
+                        &BlockEntry::Column(other.clone()),
+                        start_row,
+                        entry,
+                        begin..column.len(),
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "start {start_row}, rows {begin}.., {entry:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_leading_rows_eq_matches_scalars() {
+        use databend_common_column::bitmap::Bitmap;
+        use databend_common_expression::types::DateType;
+        use databend_common_expression::types::Float64Type;
+        use databend_common_expression::types::StringType;
+
+        let strings = StringType::from_data(vec![
+            "",
+            "",
+            "\0",
+            "abcd",
+            "abcd",
+            "abcd\0",
+            "abcdefghijkl",
+            "abcdefghijkl",
+            "abcdefghijklm",
+            "https://www.example.com/a",
+            "https://www.example.com/a",
+            "https://www.example.com/b",
+        ]);
+        assert_leading_eq_matches_scalars(&strings);
+        assert_leading_eq_matches_scalars(&Int32Type::from_data(vec![1, 1, 2, 2, 2, 3, 1]));
+        // NaNs equal each other, and -0.0 equals 0.0.
+        assert_leading_eq_matches_scalars(&Float64Type::from_data(vec![
+            f64::NAN,
+            f64::NAN,
+            0.0,
+            -0.0,
+            1.0,
+        ]));
+        assert_leading_eq_matches_scalars(&DateType::from_data(vec![7, 7, 8]));
+        // Nulls equal each other, whatever value sits under them.
+        let validity: Bitmap = [true, true, false, false, true, false, true]
+            .into_iter()
+            .collect();
+        assert_leading_eq_matches_scalars(
+            &StringType::from_data(vec!["a", "a", "a", "b", "b", "b", "b"])
+                .wrap_nullable(Some(validity.clone())),
+        );
+        assert_leading_eq_matches_scalars(
+            &Int32Type::from_data(vec![1, 1, 1, 2, 2, 2, 2]).wrap_nullable(Some(validity)),
+        );
+    }
+
+    /// Runs `row_number() OVER (PARTITION BY <every column>)` over `blocks`.
+    fn run_row_number(blocks: Vec<DataBlock>) -> Result<Vec<u64>> {
+        let partition_by = (0..blocks[0].num_columns()).collect();
+        let input = InputPort::create();
+        let output = OutputPort::create();
+        let mut transform = TransformWindow::try_create_rows(
+            input.clone(),
+            output.clone(),
+            WindowFunctionInfo::RowNumber,
+            partition_by,
+            vec![],
+            (FrameBound::Preceding(None), FrameBound::CurrentRow),
+            FunctionContext::default(),
+        )?;
+        let upstream = OutputPort::create();
+        let downstream = InputPort::create();
+        unsafe {
+            connect(&input, &upstream);
+            connect(&downstream, &output);
+        }
+        downstream.set_need_data();
+        let mut blocks = blocks.into_iter();
+        let mut numbers = Vec::new();
+        loop {
+            match transform.event()? {
+                Event::NeedData => match blocks.next() {
+                    Some(block) => upstream.push_data(Ok(block)),
+                    None => upstream.finish(),
+                },
+                Event::Sync => transform.process()?,
+                Event::NeedConsume => {
+                    let block = downstream.pull_data().unwrap()?;
+                    let column = block.get_last_column();
+                    for row in 0..column.len() {
+                        let ScalarRef::Number(NumberScalar::UInt64(n)) =
+                            (unsafe { column.index_unchecked(row) })
+                        else {
+                            unreachable!()
+                        };
+                        numbers.push(n);
+                    }
+                    downstream.set_need_data();
+                }
+                Event::Finished => return Ok(numbers),
+                Event::Async => unreachable!(),
+            }
+        }
+    }
+
+    /// Partitions that span blocks, end inside a block, and are ended by either partition
+    /// column, including nullable string keys, against numbering the rows directly.
+    #[test]
+    fn test_row_number_over_multi_column_partitions() -> Result<()> {
+        use databend_common_column::bitmap::Bitmap;
+        use databend_common_expression::types::StringType;
+
+        // Sorted by (tenant, key); runs of different lengths, so some partitions are longer
+        // than a block and some end after one row.
+        let mut rows: Vec<(i32, Option<String>)> = Vec::new();
+        for tenant in 0..3 {
+            for key in 0..12 {
+                let run = [1, 2, 7, 40][(tenant * 12 + key) % 4];
+                let value = (key % 5 != 0).then(|| format!("https://example.com/{key:02}"));
+                rows.extend(std::iter::repeat_n((tenant as i32, value), run));
+            }
+        }
+        let mut expected = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let n = if i > 0 && rows[i - 1] == *row {
+                expected[i - 1] + 1
+            } else {
+                1
+            };
+            expected.push(n);
+        }
+
+        for block_rows in [1, 3, 16, 64, rows.len()] {
+            let blocks = rows
+                .chunks(block_rows)
+                .map(|chunk| {
+                    let tenants = Int32Type::from_data(chunk.iter().map(|r| r.0));
+                    let validity: Bitmap = chunk.iter().map(|r| r.1.is_some()).collect();
+                    let keys = StringType::from_data(
+                        chunk
+                            .iter()
+                            .map(|r| r.1.clone().unwrap_or_default())
+                            .collect::<Vec<_>>(),
+                    )
+                    .wrap_nullable(Some(validity));
+                    DataBlock::new_from_columns(vec![tenants, keys])
+                })
+                .collect();
+            assert_eq!(run_row_number(blocks)?, expected, "block rows {block_rows}");
+        }
         Ok(())
     }
 }

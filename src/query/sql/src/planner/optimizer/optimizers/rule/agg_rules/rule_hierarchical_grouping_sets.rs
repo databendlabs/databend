@@ -24,6 +24,9 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 
+use super::grouping_sets_common::ensure_group_items_are_projected;
+use super::grouping_sets_common::grouping_id;
+use super::grouping_sets_common::union_output_indexes;
 use crate::ColumnBindingBuilder;
 use crate::Symbol;
 use crate::Visibility;
@@ -36,11 +39,12 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::planner::binder::is_grouping_id_item;
 use crate::plans::Aggregate;
-use crate::plans::AggregateMode;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
+use crate::plans::FunctionCall;
+use crate::plans::LambdaFunc;
 use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::RelOp;
@@ -50,8 +54,6 @@ use crate::plans::Sequence;
 use crate::plans::UnionAll;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
-
-const ID: RuleID = RuleID::HierarchicalGroupingSetsToUnion;
 
 /// True hierarchical optimization for GROUPING SETS with multi-layer dependency analysis.
 ///
@@ -65,20 +67,17 @@ const ID: RuleID = RuleID::HierarchicalGroupingSetsToUnion;
 /// Level 3: CTE_level_1_* -> GROUP BY () -> CTE_level_0
 /// Final: UNION ALL of all results
 pub struct RuleHierarchicalGroupingSetsToUnion {
-    id: RuleID,
     matchers: Vec<Matcher>,
     cte_channel_size: usize,
+    enable_cascading: bool,
 }
 
 impl RuleHierarchicalGroupingSetsToUnion {
     pub fn new(ctx: Arc<OptimizerContext>) -> Self {
-        let cte_channel_size = ctx
-            .get_table_ctx()
-            .get_settings()
-            .get_grouping_sets_channel_size()
-            .unwrap();
+        let settings = ctx.get_table_ctx().get_settings();
+        let cte_channel_size = settings.get_grouping_sets_channel_size().unwrap();
+        let enable_cascading = settings.get_enable_cascading_grouping_sets().unwrap();
         Self {
-            id: ID,
             matchers: vec![Matcher::MatchOp {
                 op_type: RelOp::EvalScalar,
                 children: vec![Matcher::MatchOp {
@@ -87,6 +86,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                 }],
             }],
             cte_channel_size: cte_channel_size as usize,
+            enable_cascading,
         }
     }
 
@@ -128,7 +128,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
         levels.push(original_input_level);
 
         // Sort by specificity (most detailed first)
-        levels.sort_by(|a, b| b.level.cmp(&a.level));
+        levels.sort_by_key(|a| std::cmp::Reverse(a.level));
 
         // Build parent-child relationships
         for i in 0..levels.len() {
@@ -206,18 +206,26 @@ impl RuleHierarchicalGroupingSetsToUnion {
         }
     }
 
-    /// Optimize the hierarchy to minimize intermediate CTEs while maximizing reuse
+    /// Choose between the existing shared-base hierarchy and a nearest-parent cascade.
     fn optimize_hierarchy(&self, levels: &mut [GroupingLevel]) {
-        // For each level, choose the most detailed parent that can generate it
         for i in 0..levels.len() {
             if !levels[i].possible_parents.is_empty() {
-                // Choose the parent with maximum columns (most detailed)
-                // This ensures we reuse the most specific aggregation available
-                let best_parent_level_idx = *levels[i]
-                    .possible_parents
-                    .iter()
-                    .max_by_key(|&&parent_idx| levels[parent_idx].level)
-                    .unwrap();
+                let best_parent_level_idx = if self.enable_cascading {
+                    // The closest strict superset minimizes the rows re-aggregated by a
+                    // ROLLUP chain, at the cost of a longer dependency path.
+                    *levels[i]
+                        .possible_parents
+                        .iter()
+                        .min_by_key(|&&parent_idx| levels[parent_idx].level)
+                        .unwrap()
+                } else {
+                    // Preserve the existing shared-base shape for controlled A/B tests.
+                    *levels[i]
+                        .possible_parents
+                        .iter()
+                        .max_by_key(|&&parent_idx| levels[parent_idx].level)
+                        .unwrap()
+                };
 
                 // Store the set_index of the chosen parent, not the level index
                 levels[i].chosen_parent = Some(levels[best_parent_level_idx].set_index);
@@ -227,18 +235,24 @@ impl RuleHierarchicalGroupingSetsToUnion {
 
     /// Check if aggregates are suitable for hierarchical optimization
     fn can_optimize_hierarchically(&self, agg_functions: &[ScalarItem]) -> bool {
-        agg_functions.iter().all(|item| {
-            if let ScalarExpr::AggregateFunction(agg) = &item.scalar {
-                // Only functions that support hierarchical aggregation
-                matches!(
-                    agg.func_name.as_str(),
-                    "sum" | "count" | "min" | "max" | "sum0"
-                ) && !agg.distinct
-                    && agg.args.len() <= 1
-            } else {
-                false
-            }
-        })
+        // Without aggregate functions there is nothing to re-aggregate between
+        // levels. The grand-total level would become a key-less, function-less
+        // aggregate that the physical builder folds into a zero-column
+        // ConstantTableScan; a materialized CTE cannot carry such rows and its
+        // consumers never finish. Leave these queries to the ordinary UNION rewrite.
+        !agg_functions.is_empty()
+            && agg_functions.iter().all(|item| {
+                if let ScalarExpr::AggregateFunction(agg) = &item.scalar {
+                    // Only functions that support hierarchical aggregation
+                    matches!(
+                        agg.func_name.as_str(),
+                        "sum" | "count" | "min" | "max" | "sum0"
+                    ) && !agg.distinct
+                        && agg.args.len() <= 1
+                } else {
+                    false
+                }
+            })
     }
 
     /// Build the complete hierarchical plan with true layering
@@ -385,7 +399,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                     };
 
                     all_ctes.push(CteInfo {
-                        name: cte_name.clone(),
+                        name: cte_name,
                         set_index: level.set_index,
                         cte,
                     });
@@ -404,7 +418,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
 
         // Step 4: Assemble the complete plan
         let union_result =
-            self.create_union_all(&union_branches, eval_scalar, grouping_id_index)?;
+            self.create_union_all(&union_branches, eval_scalar, agg, grouping_id_index)?;
 
         // Step 5: Chain all CTEs in correct dependency order
         // Sequence semantics: left executes first, right executes after
@@ -594,7 +608,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                 column: ColumnBindingBuilder::new(
                     format!("group_item_{}", group_item.index),
                     group_item.index,
-                    group_item.scalar.data_type()?.into(),
+                    Box::new(group_item.scalar.data_type().into_owned()),
                     Visibility::Visible,
                 )
                 .build(),
@@ -604,7 +618,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
         // Transform aggregate functions for re-aggregation
         for agg_func in hierarchical_agg.aggregate_functions.iter_mut() {
             // Get the original data type before modifying the function
-            let original_data_type = agg_func.scalar.data_type()?;
+            let original_data_type = agg_func.scalar.data_type().into_owned();
             if let ScalarExpr::AggregateFunction(func) = &mut agg_func.scalar {
                 match func.func_name.as_str() {
                     "count" => {
@@ -618,7 +632,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                                 column: ColumnBindingBuilder::new(
                                     format!("agg_result_{}", agg_func.index),
                                     agg_func.index,
-                                    original_data_type.clone().into(), // Keep original UInt64 type, not nullable
+                                    Box::new(original_data_type), // Keep original UInt64 type, not nullable
                                     Visibility::Visible,
                                 )
                                 .build(),
@@ -633,7 +647,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
                             column: ColumnBindingBuilder::new(
                                 format!("agg_result_{}", agg_func.index),
                                 agg_func.index,
-                                original_data_type.into(),
+                                Box::new(original_data_type),
                                 Visibility::Visible,
                             )
                             .build(),
@@ -777,8 +791,9 @@ impl RuleHierarchicalGroupingSetsToUnion {
         agg: &Aggregate,
         grouping_id_index: Symbol,
     ) -> Result<()> {
-        let grouping_id =
-            self.calculate_grouping_id(group_columns, &agg.group_items, grouping_id_index);
+        ensure_group_items_are_projected(eval_scalar, agg, grouping_id_index)?;
+
+        let grouping_id = grouping_id(&agg.group_items, grouping_id_index, group_columns);
 
         let null_group_ids: Vec<Symbol> = agg
             .group_items
@@ -822,6 +837,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
         &self,
         branches: &[SExpr],
         eval_scalar: &EvalScalar,
+        agg: &Aggregate,
         grouping_id_index: Symbol,
     ) -> Result<SExpr> {
         if branches.is_empty() {
@@ -830,10 +846,7 @@ impl RuleHierarchicalGroupingSetsToUnion {
             ));
         }
 
-        let mut output_indexes: Vec<Symbol> = eval_scalar.items.iter().map(|x| x.index).collect();
-        if !output_indexes.contains(&grouping_id_index) {
-            output_indexes.push(grouping_id_index);
-        }
+        let output_indexes = union_output_indexes(eval_scalar, agg, grouping_id_index);
 
         let mut result = branches[0].clone();
         for branch in branches.iter().skip(1) {
@@ -853,41 +866,16 @@ impl RuleHierarchicalGroupingSetsToUnion {
 
         Ok(result)
     }
-
-    fn calculate_grouping_id(
-        &self,
-        group_columns: &[Symbol],
-        all_groups: &[ScalarItem],
-        grouping_id_index: Symbol,
-    ) -> u32 {
-        let all_groups: Vec<&ScalarItem> = all_groups
-            .iter()
-            .filter(|item| !is_grouping_id_item(item, grouping_id_index))
-            .collect();
-        let mask = (1 << all_groups.len()) - 1;
-        let mut id = 0;
-
-        for (i, group_item) in all_groups.iter().enumerate() {
-            if group_columns.contains(&group_item.index) {
-                id |= 1 << i;
-            }
-        }
-        !id & mask
-    }
 }
 
 impl Rule for RuleHierarchicalGroupingSetsToUnion {
     fn id(&self) -> RuleID {
-        self.id
+        RuleID::HierarchicalGroupingSetsToUnion
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
         let eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
         let agg: Aggregate = s_expr.child(0)?.plan().clone().try_into()?;
-
-        if agg.mode != AggregateMode::Initial {
-            return Ok(());
-        }
 
         let Some(grouping_sets) = &agg.grouping_sets else {
             return Ok(());
@@ -985,17 +973,18 @@ struct GroupingSetsNullVisitor {
 
 impl VisitorMut<'_> for GroupingSetsNullVisitor {
     fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
-        let old = expr.clone();
         if let ScalarExpr::BoundColumnRef(col) = expr {
             if self.group_indexes.contains(&col.column.index) {
-                // For base CTE, we need to cast to nullable, but use the correct target type
-                // The target type should be UInt64 to match the CTE's actual output type
-                *expr = ScalarExpr::CastExpr(CastExpr {
-                    argument: Box::new(old),
-                    is_try: true,
-                    target_type: Box::new(col.column.data_type.wrap_nullable()),
-                    span: col.span,
-                });
+                // Binder-generated grouping keys are already nullable, including
+                // in the intermediate CTEs of the hierarchy.
+                if !col.column.data_type.is_nullable_or_null() {
+                    *expr = ScalarExpr::CastExpr(CastExpr {
+                        argument: Box::new(col.clone().into()),
+                        is_try: true,
+                        target_type: Box::new(col.column.data_type.wrap_nullable()),
+                        span: col.span,
+                    });
+                }
             } else if self.exclude_group_indexes.contains(&col.column.index) {
                 // Replace with NULL for excluded grouping columns
                 *expr = ScalarExpr::TypedConstantExpr(
@@ -1016,5 +1005,19 @@ impl VisitorMut<'_> for GroupingSetsNullVisitor {
             return Ok(());
         }
         walk_expr_mut(self, expr)
+    }
+
+    fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+        for argument in &mut function.arguments {
+            self.visit(argument)?;
+        }
+        function.refresh_return_type()
+    }
+
+    fn visit_lambda_function(&mut self, lambda: &mut LambdaFunc) -> Result<()> {
+        for argument in &mut lambda.args {
+            self.visit(argument)?;
+        }
+        lambda.refresh_return_type()
     }
 }

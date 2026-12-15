@@ -33,7 +33,6 @@ storage-hdfs = [
 ]
 
 [dependencies]
-anyhow = { workspace = true }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
@@ -52,10 +51,8 @@ backon = { workspace = true }
 base64 = { workspace = true }
 buf-list = { workspace = true }
 bumpalo = { workspace = true }
-byteorder = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
-cfg-if = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 concurrent-queue = { workspace = true }
@@ -94,10 +91,8 @@ databend-common-sql = { workspace = true }
 databend-common-statistics = { workspace = true }
 databend-common-storage = { workspace = true }
 databend-common-storages-basic = { workspace = true }
-databend-common-storages-delta = { workspace = true }
 databend-common-storages-factory = { workspace = true }
 databend-common-storages-fuse = { workspace = true }
-databend-common-storages-hive = { workspace = true }
 databend-common-storages-iceberg = { workspace = true }
 databend-common-storages-information-schema = { workspace = true }
 databend-common-storages-orc = { workspace = true }
@@ -111,6 +106,8 @@ databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
 databend-enterprise-attach-table = { workspace = true }
 databend-enterprise-data-mask-feature = { workspace = true }
+databend-enterprise-data-sharing = { workspace = true }
+databend-enterprise-materialized-view = { workspace = true }
 databend-enterprise-resources-management = { workspace = true }
 databend-enterprise-row-access-policy-feature = { workspace = true }
 databend-enterprise-stream-handler = { workspace = true }
@@ -133,20 +130,20 @@ derive-visitor = { workspace = true }
 dyn-clone = { workspace = true }
 ethnum = { workspace = true }
 fastrace = { workspace = true }
-flatbuffers = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 geo = { workspace = true }
 geo-index = { workspace = true }
 headers = { workspace = true }
 hex = { workspace = true }
+hmac = { workspace = true }
 http = { workspace = true }
 humantime = { workspace = true }
 itertools = { workspace = true }
-jiff = { workspace = true }
 jsonb = { workspace = true }
 jwt-simple = { workspace = true }
 log = { workspace = true }
+lz4_flex = { workspace = true }
 match-template = { workspace = true }
 md-5 = { workspace = true }
 num_cpus = { workspace = true }
@@ -160,7 +157,6 @@ petgraph = { workspace = true }
 pin-project-lite = { workspace = true }
 poem = { workspace = true }
 prometheus-client = { workspace = true }
-prost = { workspace = true }
 rand = { workspace = true }
 recursive = { workspace = true }
 redis = { workspace = true }
@@ -175,40 +171,33 @@ serde_stacker = { workspace = true }
 sha2 = { workspace = true }
 socket2 = { workspace = true }
 sqlx = { workspace = true }
+subtle = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
+twox-hash-v2 = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 walkdir = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
+anyhow = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
 databend-enterprise-query = { workspace = true }
 databend-storages-common-pruner = { workspace = true }
-geo = { workspace = true }
 goldenfile = { workspace = true }
-hex = { workspace = true }
-hyper-util = { workspace = true }
-jwt-simple = { workspace = true }
 maplit = { workspace = true }
 mysql_async = { workspace = true }
 p256 = { workspace = true }
 paimon = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
-reqwest = { workspace = true }
-serde_json.workspace = true
-serde_yaml = { workspace = true }
-tantivy = { workspace = true }
 temp-env = { workspace = true }
-tempfile = { workspace = true }
-tower = { workspace = true }
-url = { workspace = true }
 wiremock = { workspace = true }
 
 [build-dependencies]

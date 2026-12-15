@@ -17,20 +17,15 @@ backtrace = { workspace = true }
 bincode = { workspace = true }
 cidr = { workspace = true }
 geozero = { workspace = true }
-gimli = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 jiff = { workspace = true }
-libc = { workspace = true }
-object = { workspace = true }
-once_cell = { workspace = true }
 opendal = { workspace = true }
 parquet = { workspace = true }
 paste = { workspace = true }
 prost = { workspace = true }
 redis = { workspace = true }
 reqwest = { workspace = true }
-rustc-demangle = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
@@ -38,6 +33,12 @@ tantivy = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gimli = { workspace = true }
+libc = { workspace = true }
+object = { workspace = true }
+rustc-demangle = { workspace = true }
 
 [lints]
 workspace = true

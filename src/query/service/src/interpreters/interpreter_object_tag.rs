@@ -50,6 +50,7 @@ use crate::meta_service_error;
 use crate::meta_txn_error;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextTableAccess;
 
 pub struct SetObjectTagsInterpreter {
@@ -85,21 +86,23 @@ impl Interpreter for SetObjectTagsInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        if let Some(object) =
-            resolve_taggable_object(&self.ctx, &self.plan.tenant, &self.plan.object).await?
-        {
-            let tag_pairs = resolve_tag_assignments(&self.plan.tenant, &self.plan.tags).await?;
-            set_tags(&self.plan.tenant, object.clone(), tag_pairs).await?;
-            let tag_assignments: Vec<_> = self
-                .plan
-                .tags
-                .iter()
-                .map(|t| format!("{}='{}'", t.name, t.value))
-                .collect();
-            info!("set tags on {}: {}", object, tag_assignments.join(", "));
-        }
-        Ok(PipelineBuildResult::create())
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            if let Some(object) =
+                resolve_taggable_object(&self.ctx, &self.plan.tenant, &self.plan.object).await?
+            {
+                let tag_pairs = resolve_tag_assignments(&self.plan.tenant, &self.plan.tags).await?;
+                set_tags(&self.plan.tenant, object.clone(), tag_pairs).await?;
+                let tag_assignments: Vec<_> = self
+                    .plan
+                    .tags
+                    .iter()
+                    .map(|t| format!("{}='{}'", t.name, t.value))
+                    .collect();
+                info!("set tags on {}: {}", object, tag_assignments.join(", "));
+            }
+            Ok(PipelineBuildResult::create())
+        })
     }
 }
 
@@ -114,15 +117,17 @@ impl Interpreter for UnsetObjectTagsInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        if let Some(object) =
-            resolve_taggable_object(&self.ctx, &self.plan.tenant, &self.plan.object).await?
-        {
-            let tag_ids = resolve_tag_ids(&self.plan.tenant, &self.plan.tags).await?;
-            unset_tags(&self.plan.tenant, object.clone(), tag_ids).await?;
-            info!("unset tags from {}: {}", object, self.plan.tags.join(", "));
-        }
-        Ok(PipelineBuildResult::create())
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            if let Some(object) =
+                resolve_taggable_object(&self.ctx, &self.plan.tenant, &self.plan.object).await?
+            {
+                let tag_ids = resolve_tag_ids(&self.plan.tenant, &self.plan.tags).await?;
+                unset_tags(&self.plan.tenant, object.clone(), tag_ids).await?;
+                info!("unset tags from {}: {}", object, self.plan.tags.join(", "));
+            }
+            Ok(PipelineBuildResult::create())
+        })
     }
 }
 
@@ -137,7 +142,7 @@ async fn resolve_taggable_object(
         TagSetObject::Stage(target) => resolve_stage_object(tenant, target).await,
         TagSetObject::User(target) => resolve_user_object(tenant, target).await,
         TagSetObject::Role(target) => resolve_role_object(tenant, target).await,
-        TagSetObject::Connection(target) => resolve_connection_object(tenant, target).await,
+        TagSetObject::Connection(target) => resolve_connection_object(ctx, tenant, target).await,
         TagSetObject::View(target) => resolve_view_object(ctx, tenant, target).await,
         TagSetObject::Stream(target) => resolve_stream_object(ctx, tenant, target).await,
         TagSetObject::UDF(target) => resolve_udf_object(tenant, target).await,
@@ -284,15 +289,14 @@ async fn resolve_role_object(
         .get_role(tenant, target.role_name.clone())
         .await
     {
-        Ok(role) => Ok(Some(TaggableObject::Role {
-            name: role.name.clone(),
-        })),
+        Ok(role) => Ok(Some(TaggableObject::Role { name: role.name })),
         Err(e) if e.code() == ErrorCode::UNKNOWN_ROLE && target.if_exists => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 async fn resolve_connection_object(
+    ctx: &QueryContext,
     tenant: &Tenant,
     target: &ConnectionTagSetTarget,
 ) -> Result<Option<TaggableObject>> {
@@ -300,9 +304,12 @@ async fn resolve_connection_object(
         .get_connection(tenant, &target.connection_name)
         .await
     {
-        Ok(_) => Ok(Some(TaggableObject::Connection {
-            name: target.connection_name.clone(),
-        })),
+        Ok(connection) => {
+            ctx.record_connection_access(&connection.name);
+            Ok(Some(TaggableObject::Connection {
+                name: connection.name,
+            }))
+        }
         Err(e) if e.code() == ErrorCode::UNKNOWN_CONNECTION && target.if_exists => Ok(None),
         Err(e) => Err(e),
     }

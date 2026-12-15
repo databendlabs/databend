@@ -25,7 +25,6 @@ use databend_common_expression::FunctionKind;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::UInt8Type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_users::Object;
 
 use crate::BindContext;
 use crate::DefaultExprBinder;
@@ -35,55 +34,53 @@ use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::binder::wrap_cast;
 use crate::evaluator::BlockOperator;
+use crate::plans::AsyncFunctionArgument;
 use crate::plans::ConstantExpr;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
 pub(crate) struct ExprValuesRewriter {
     ctx: Arc<dyn TableContext>,
-    scalars: Vec<ScalarExpr>,
+    invalid: bool,
 }
 
 impl ExprValuesRewriter {
     pub fn new(ctx: Arc<dyn TableContext>) -> Self {
         Self {
             ctx,
-            scalars: vec![],
+            invalid: false,
         }
     }
 
-    pub fn reset_scalars(&mut self) {
-        self.scalars.clear();
+    pub fn reset(&mut self) {
+        self.invalid = false;
     }
 
-    pub fn scalars(&self) -> &[ScalarExpr] {
-        &self.scalars
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
     }
 }
 
 impl<'a> VisitorMut<'a> for ExprValuesRewriter {
     fn visit(&mut self, expr: &'a mut ScalarExpr) -> Result<()> {
+        if self.invalid {
+            return Ok(());
+        }
+
         match &expr {
             ScalarExpr::AsyncFunctionCall(async_func) => {
                 let tenant = self.ctx.get_tenant();
                 let catalog = self.ctx.get_default_catalog()?;
-                let visibility_checker = if self
-                    .ctx
-                    .get_settings()
-                    .get_enable_experimental_sequence_privilege_check()?
-                {
-                    let ctx = self.ctx.clone();
-                    Some(databend_common_base::runtime::block_on(async move {
-                        ctx.get_visibility_checker(false, Object::Sequence).await
-                    })?)
-                } else {
-                    None
-                };
+                let visibility_checker =
+                    databend_common_base::runtime::block_on(self.ctx.sequence_usage_checker())?;
                 let value = databend_common_base::runtime::block_on(async move {
                     async_func
                         .generate(tenant.clone(), catalog.clone(), visibility_checker)
                         .await
                 })?;
+                if let AsyncFunctionArgument::SequenceFunction(name) = &async_func.func_arg {
+                    self.ctx.record_sequence_access(name);
+                }
 
                 *expr = ScalarExpr::ConstantExpr(ConstantExpr {
                     span: async_func.span,
@@ -96,7 +93,7 @@ impl<'a> VisitorMut<'a> for ExprValuesRewriter {
                     .map(|property| property.kind == FunctionKind::SRF)
                     .unwrap_or(false)
                 {
-                    self.scalars.push(expr.clone());
+                    self.invalid = true;
                     return Ok(());
                 }
             }
@@ -105,7 +102,7 @@ impl<'a> VisitorMut<'a> for ExprValuesRewriter {
             | ScalarExpr::SubqueryExpr(_)
             | ScalarExpr::UDFCall(_)
             | ScalarExpr::UDAFCall(_) => {
-                self.scalars.push(expr.clone());
+                self.invalid = true;
                 return Ok(());
             }
             ScalarExpr::BoundColumnRef(_)
@@ -138,8 +135,7 @@ impl BindContext {
             )));
         }
         let mut scalar_binder =
-            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata.clone(), &[
-            ]);
+            ScalarBinder::new(self, ctx.clone(), name_resolution_ctx, metadata, &[]);
 
         let mut map_exprs = Vec::with_capacity(exprs.len());
 
@@ -158,10 +154,10 @@ impl BindContext {
 
             let (mut scalar, data_type) = scalar_binder.bind(expr)?;
 
-            rewriter.reset_scalars();
+            rewriter.reset();
             rewriter.visit(&mut scalar)?;
 
-            if !rewriter.scalars().is_empty() {
+            if rewriter.is_invalid() {
                 return Err(ErrorCode::SemanticError(
                     "Aggregate, external udf and window functions are not allowed in value expressions"
                         .to_string(),
@@ -172,9 +168,7 @@ impl BindContext {
             if data_type != *target_type {
                 scalar = wrap_cast(&scalar, target_type);
             }
-            let expr = scalar
-                .as_expr()?
-                .project_column_ref(|col| schema.index_of(&col.index.to_string()))?;
+            let expr = scalar.try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))?;
             map_exprs.push(expr);
         }
 

@@ -32,8 +32,6 @@ use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
 use databend_common_meta_app::schema::CreateDictionaryReply;
 use databend_common_meta_app::schema::CreateDictionaryReq;
-use databend_common_meta_app::schema::CreateIndexReply;
-use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -46,7 +44,6 @@ use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
-use databend_common_meta_app::schema::DropIndexReq;
 use databend_common_meta_app::schema::DropSequenceReply;
 use databend_common_meta_app::schema::DropSequenceReq;
 use databend_common_meta_app::schema::DropTableByIdReq;
@@ -59,9 +56,6 @@ use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDictionaryReply;
-use databend_common_meta_app::schema::GetIndexReply;
-use databend_common_meta_app::schema::GetIndexReq;
-use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -69,20 +63,22 @@ use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
-use databend_common_meta_app::schema::ListIndexesByIdReq;
-use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
 use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::ListTableTagsReq;
+use databend_common_meta_app::schema::ListedMaterializedView;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::LvtUpdate;
+use databend_common_meta_app::schema::MVDefinition;
+use databend_common_meta_app::schema::MVInfo;
+use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -103,8 +99,6 @@ use databend_common_meta_app::schema::UndropDatabaseReply;
 use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableByIdReq;
 use databend_common_meta_app::schema::UndropTableReq;
-use databend_common_meta_app::schema::UpdateIndexReply;
-use databend_common_meta_app::schema::UpdateIndexReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
@@ -119,6 +113,7 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
+use databend_storages_common_session::ResolvedTempTables;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::TxnManagerRef;
@@ -136,6 +131,7 @@ pub struct SessionCatalog {
     inner: MutableCatalog,
     txn_mgr: TxnManagerRef,
     temp_tbl_mgr: TempTblMgrRef,
+    resolved_temp_tables: ResolvedTempTables,
 }
 
 impl SessionCatalog {
@@ -143,12 +139,14 @@ impl SessionCatalog {
         let SessionState {
             txn_mgr,
             temp_tbl_mgr,
+            resolved_temp_tables,
             ..
         } = session_state;
         SessionCatalog {
             inner,
             txn_mgr,
             temp_tbl_mgr,
+            resolved_temp_tables,
         }
     }
 }
@@ -204,34 +202,6 @@ impl Catalog for SessionCatalog {
         self.inner.undrop_database(req).await
     }
 
-    async fn create_index(&self, req: CreateIndexReq) -> Result<CreateIndexReply> {
-        if is_temp_table_id(req.meta.table_id) {
-            return Err(ErrorCode::StorageUnsupported(format!(
-                "CreateIndex: table id {} is a temporary table id",
-                req.meta.table_id
-            )));
-        }
-        self.inner.create_index(req).await
-    }
-
-    async fn drop_index(&self, req: DropIndexReq) -> Result<()> {
-        self.inner.drop_index(req).await
-    }
-
-    async fn get_index(&self, req: GetIndexReq) -> Result<GetIndexReply> {
-        self.inner.get_index(req).await
-    }
-
-    async fn list_marked_deleted_indexes(
-        &self,
-        tenant: &Tenant,
-        table_id: Option<u64>,
-    ) -> Result<GetMarkedDeletedIndexesReply> {
-        self.inner
-            .list_marked_deleted_indexes(tenant, table_id)
-            .await
-    }
-
     async fn list_marked_deleted_table_indexes(
         &self,
         tenant: &Tenant,
@@ -239,18 +209,6 @@ impl Catalog for SessionCatalog {
     ) -> Result<GetMarkedDeletedTableIndexesReply> {
         self.inner
             .list_marked_deleted_table_indexes(tenant, table_id)
-            .await
-    }
-
-    #[async_backtrace::framed]
-    async fn remove_marked_deleted_index_ids(
-        &self,
-        tenant: &Tenant,
-        table_id: u64,
-        index_ids: &[u64],
-    ) -> Result<()> {
-        self.inner
-            .remove_marked_deleted_index_ids(tenant, table_id, index_ids)
             .await
     }
 
@@ -264,34 +222,6 @@ impl Catalog for SessionCatalog {
         self.inner
             .remove_marked_deleted_table_indexes(tenant, table_id, indexes)
             .await
-    }
-
-    async fn update_index(&self, req: UpdateIndexReq) -> Result<UpdateIndexReply> {
-        self.inner.update_index(req).await
-    }
-
-    async fn list_indexes(&self, req: ListIndexesReq) -> Result<Vec<(u64, String, IndexMeta)>> {
-        if req.table_id.is_some_and(is_temp_table_id) {
-            return Ok(vec![]);
-        }
-        self.inner.list_indexes(req).await
-    }
-
-    async fn list_index_ids_by_table_id(&self, req: ListIndexesByIdReq) -> Result<Vec<u64>> {
-        if is_temp_table_id(req.table_id) {
-            return Ok(vec![]);
-        }
-        self.inner.list_index_ids_by_table_id(req).await
-    }
-
-    async fn list_indexes_by_table_id(
-        &self,
-        req: ListIndexesByIdReq,
-    ) -> Result<Vec<(u64, String, IndexMeta)>> {
-        if is_temp_table_id(req.table_id) {
-            return Ok(vec![]);
-        }
-        self.inner.list_indexes_by_table_id(req).await
     }
 
     async fn rename_database(&self, req: RenameDatabaseReq) -> Result<RenameDatabaseReply> {
@@ -312,13 +242,50 @@ impl Catalog for SessionCatalog {
                 None
             }
         } {
-            return Ok(Some(SeqV::new(t.ident.seq, t.meta.clone())));
+            return Ok(Some(SeqV::new(t.ident.seq, t.meta)));
         }
         if is_temp_table_id(table_id) {
             self.temp_tbl_mgr.lock().get_table_meta_by_id(table_id)
         } else {
             self.inner.get_table_meta_by_id(table_id).await
         }
+    }
+
+    async fn mget_table_metas_by_ids(
+        &self,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<TableMeta>>)>> {
+        self.inner.mget_table_metas_by_ids(table_ids).await
+    }
+
+    async fn list_clone_group_bindings(&self, clone_group_id: u64) -> Result<Vec<(u64, u64)>> {
+        self.inner.list_clone_group_bindings(clone_group_id).await
+    }
+
+    async fn get_mv_definition(
+        &self,
+        tenant: &Tenant,
+        mv_table_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>> {
+        self.inner.get_mv_definition(tenant, mv_table_id).await
+    }
+
+    async fn list_valid_mvs_by_source_table_id(
+        &self,
+        tenant: &Tenant,
+        source_table_id: u64,
+    ) -> Result<Vec<MVInfo>> {
+        self.inner
+            .list_valid_mvs_by_source_table_id(tenant, source_table_id)
+            .await
+    }
+
+    async fn list_materialized_views(
+        &self,
+        tenant: &Tenant,
+        filter: &MaterializedViewListFilter,
+    ) -> Result<Vec<ListedMaterializedView>> {
+        self.inner.list_materialized_views(tenant, filter).await
     }
 
     async fn mget_table_names_by_ids(
@@ -368,6 +335,18 @@ impl Catalog for SessionCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<Arc<dyn Table>> {
+        Ok(self
+            .get_table_with_db_id(tenant, db_name, table_name)
+            .await?
+            .0)
+    }
+
+    async fn get_table_with_db_id(
+        &self,
+        tenant: &Tenant,
+        db_name: &str,
+        table_name: &str,
+    ) -> Result<(Arc<dyn Table>, Option<u64>)> {
         let (table_in_txn, is_active) = {
             let guard = self.txn_mgr.lock();
             if guard.is_active() {
@@ -382,50 +361,25 @@ impl Catalog for SessionCatalog {
                 (None, false)
             }
         };
-        if let Some(table) = table_in_txn {
-            return table;
-        }
-        if let Some(table) = self.temp_tbl_mgr.lock().get_table(db_name, table_name)? {
-            return self.get_table_by_info(&table);
-        }
-        let table = self.inner.get_table(tenant, db_name, table_name).await?;
-        if table.is_stream() && is_active {
-            self.txn_mgr
-                .lock()
-                .upsert_table_desc_to_id(table.get_table_info().clone());
-        }
-        Ok(table)
-    }
-
-    async fn get_table_branch_with_expire_ctl(
-        &self,
-        tenant: &Tenant,
-        db_name: &str,
-        table_name: &str,
-        branch_name: &str,
-        include_expired: bool,
-    ) -> Result<Arc<dyn Table>> {
-        {
-            let guard = self.txn_mgr.lock();
-            if guard.is_active() {
-                let branch_desc = format!("'{}'.'{}'/'{}'", db_name, table_name, branch_name);
-                if let Some(table) = guard
-                    .get_table_from_buffer(&branch_desc)
-                    .map(|table_info| self.get_table_by_info(&table_info))
-                {
-                    return table;
-                }
+        let (table, db_id) = if let Some(table) = table_in_txn {
+            (table?, None)
+        } else if let Some(table) = self.temp_tbl_mgr.lock().get_table(db_name, table_name)? {
+            (self.get_table_by_info(&table)?, None)
+        } else {
+            let (table, db_id) = self
+                .inner
+                .get_table_with_db_id(tenant, db_name, table_name)
+                .await?;
+            if table.is_stream() && is_active {
+                self.txn_mgr
+                    .lock()
+                    .upsert_table_desc_to_id(table.get_table_info().clone());
             }
-        }
-        self.inner
-            .get_table_branch_with_expire_ctl(
-                tenant,
-                db_name,
-                table_name,
-                branch_name,
-                include_expired,
-            )
-            .await
+            (table, db_id)
+        };
+        self.resolved_temp_tables
+            .resolve(db_name, table_name, table.is_temp())?;
+        Ok((table, db_id))
     }
 
     async fn create_table_tag(&self, req: CreateTableTagReq) -> Result<()> {
@@ -489,9 +443,12 @@ impl Catalog for SessionCatalog {
 
         let mut result = Vec::with_capacity(table_names.len());
         for table_name in table_names {
-            if let Some(table) = temp_tables.get(table_name) {
-                result.push(table.clone());
-            } else if let Some(table) = non_temp_map.get(table_name) {
+            if let Some(table) = temp_tables
+                .get(table_name)
+                .or_else(|| non_temp_map.get(table_name))
+            {
+                self.resolved_temp_tables
+                    .resolve(db_name, table_name, table.is_temp())?;
                 result.push(table.clone());
             }
         }
@@ -533,7 +490,7 @@ impl Catalog for SessionCatalog {
     async fn get_drop_table_infos(
         &self,
         req: ListDroppedTableReq,
-    ) -> Result<(Vec<Arc<dyn Table>>, Vec<DroppedId>)> {
+    ) -> Result<(Vec<TableInfo>, Vec<DroppedId>)> {
         self.inner.get_drop_table_infos(req).await
     }
 
@@ -543,7 +500,10 @@ impl Catalog for SessionCatalog {
 
     async fn create_table(&self, req: CreateTableReq) -> Result<CreateTableReply> {
         match req.table_meta.options.get(OPT_KEY_TEMP_PREFIX).cloned() {
-            Some(prefix) => self.temp_tbl_mgr.lock().create_table(req, prefix.clone()),
+            Some(_) if req.source_table_option.is_some() => Err(ErrorCode::Unimplemented(
+                "Atomic source option update is not supported for temporary tables",
+            )),
+            Some(prefix) => self.temp_tbl_mgr.lock().create_table(req, prefix),
             None => self.inner.create_table(req).await,
         }
     }
@@ -582,7 +542,16 @@ impl Catalog for SessionCatalog {
         let reply = self.temp_tbl_mgr.lock().rename_table(&req)?;
         match reply {
             Some(r) => Ok(r),
-            None => self.inner.rename_table(req).await,
+            None => {
+                // The catalog renames by name: not the permanent table under a name this query
+                // resolved to a temporary table. `get_table` refuses such a name already; this
+                // covers a temporary table dropped between that `get_table` and this rename,
+                // see `test_rename_refuses_permanent_table_after_temp_resolve`.
+                let name = &req.name_ident;
+                self.resolved_temp_tables
+                    .resolve(&name.db_name, &name.table_name, false)?;
+                self.inner.rename_table(req).await
+            }
         }
     }
 
@@ -605,24 +574,32 @@ impl Catalog for SessionCatalog {
 
     async fn retryable_update_multi_table_meta(
         &self,
+        tenant: &Tenant,
         mut req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
         let state = self.txn_mgr.lock().state();
         match state {
             TxnState::AutoCommit => {
                 let update_temp_tables = std::mem::take(&mut req.update_temp_tables);
-                let reply = if req.is_empty() {
+                let reply = if !req.has_persistent_updates() {
                     Ok(Default::default())
                 } else {
-                    self.inner.retryable_update_multi_table_meta(req).await?
+                    self.inner
+                        .retryable_update_multi_table_meta(tenant, req)
+                        .await?
                 };
-                self.temp_tbl_mgr
-                    .lock()
-                    .update_multi_table_meta(update_temp_tables);
+                // An OCC conflict is an inner Err, not a successful commit.
+                // Keep temporary tables unchanged until persistent updates succeed;
+                // otherwise a failed retry can partially commit a mixed transaction.
+                if reply.is_ok() {
+                    self.temp_tbl_mgr
+                        .lock()
+                        .update_multi_table_meta(update_temp_tables);
+                }
                 Ok(reply)
             }
             TxnState::Active => {
-                self.txn_mgr.lock().update_multi_table_meta(req);
+                self.txn_mgr.lock().update_multi_table_meta(tenant, req)?;
                 Ok(Ok(Default::default()))
             }
             TxnState::Fail => unreachable!(),
@@ -683,9 +660,7 @@ impl Catalog for SessionCatalog {
     ) -> Result<GetTableCopiedFileReply> {
         let table_id = req.table_id;
         let mut reply = if is_temp_table_id(table_id) {
-            self.temp_tbl_mgr
-                .lock()
-                .get_table_copied_file_info(req.clone())?
+            self.temp_tbl_mgr.lock().get_table_copied_file_info(req)?
         } else {
             self.inner
                 .get_table_copied_file_info(tenant, db_name, req)
@@ -912,10 +887,22 @@ impl Catalog for SessionCatalog {
         self.inner.set_table_lvt(name_ident, value).await
     }
 
+    async fn mget_table_lvts(
+        &self,
+        tenant: &Tenant,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<LeastVisibleTime>>)>> {
+        self.inner.mget_table_lvts(tenant, table_ids).await
+    }
+
+    async fn set_table_lvts(&self, tenant: &Tenant, updates: &[LvtUpdate]) -> Result<bool> {
+        self.inner.set_table_lvts(tenant, updates).await
+    }
+
     async fn get_table_lvt(
         &self,
         name_ident: &LeastVisibleTimeIdent,
-    ) -> Result<Option<LeastVisibleTime>> {
+    ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         self.inner.get_table_lvt(name_ident).await
     }
 

@@ -36,6 +36,7 @@ use super::ARROW_EXT_TYPE_GEOGRAPHY;
 use super::ARROW_EXT_TYPE_GEOMETRY;
 use super::ARROW_EXT_TYPE_INTERVAL;
 use super::ARROW_EXT_TYPE_OPAQUE;
+use super::ARROW_EXT_TYPE_TIMESTAMP_NTZ;
 use super::ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE;
 use super::ARROW_EXT_TYPE_VARIANT;
 use super::ARROW_EXT_TYPE_VECTOR;
@@ -173,6 +174,10 @@ impl From<&TableField> for Field {
                     *size as _,
                 )
             }
+            TableDataType::AggregateState { state_type, .. } => {
+                let field = TableField::new(&f.name, state_type.as_ref().clone());
+                return Field::from(&field).with_name(&f.name);
+            }
 
             TableDataType::Number(ty) => with_number_type!(|TYPE| match ty {
                 NumberDataType::TYPE => ArrowDataType::TYPE,
@@ -203,6 +208,14 @@ impl From<&TableField> for Field {
                     ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE.to_string(),
                 );
                 ArrowDataType::Decimal128(38, 0)
+            }
+            TableDataType::TimestampNtz => {
+                // Same Arrow type as TIMESTAMP; the key keeps the two apart on read.
+                metadata.insert(
+                    EXTENSION_KEY.to_string(),
+                    ARROW_EXT_TYPE_TIMESTAMP_NTZ.to_string(),
+                );
+                ArrowDataType::Timestamp(TimeUnit::Microsecond, None)
             }
             TableDataType::Date => ArrowDataType::Date32,
             TableDataType::Nullable(ty) => {
@@ -420,6 +433,7 @@ impl From<&Column> for ArrayData {
     fn from(value: &Column) -> Self {
         let arrow_type = ArrowDataType::from(&value.data_type());
         match value {
+            Column::Encoded(encoded) => ArrayData::from(&encoded.decode()),
             Column::Null { len } => {
                 let builder = ArrayDataBuilder::new(arrow_type).len(*len);
                 unsafe { builder.build_unchecked() }
@@ -446,6 +460,7 @@ impl From<&Column> for ArrayData {
             Column::String(col) => col.clone().into(),
             Column::Timestamp(col) => buffer_to_array_data((col.clone(), arrow_type)),
             Column::TimestampTz(col) => buffer_to_array_data((col.clone(), arrow_type)),
+            Column::TimestampNtz(col) => buffer_to_array_data((col.clone(), arrow_type)),
             Column::Date(col) => buffer_to_array_data((col.clone(), arrow_type)),
             Column::Interval(col) => buffer_to_array_data((col.clone(), arrow_type)),
             Column::Array(col) => {
@@ -458,9 +473,9 @@ impl From<&Column> for ArrayData {
                 unsafe { builder.build_unchecked() }
             }
             Column::Nullable(col) => {
-                let data = ArrayData::from(&col.column);
+                let data = ArrayData::from(col.column());
                 let builder = data.into_builder();
-                let nulls = col.validity.clone().into();
+                let nulls = col.validity().clone().into();
                 unsafe { builder.nulls(Some(nulls)).build_unchecked() }
             }
             Column::Map(col) => {

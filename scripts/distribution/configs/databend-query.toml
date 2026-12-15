@@ -24,10 +24,6 @@ mysql_handler_port = 3307
 http_handler_host = "0.0.0.0"
 http_handler_port = 8000
 
-# Query Handler: Experimental Arrow Flight SQL API
-flight_sql_handler_host = "0.0.0.0"
-flight_sql_handler_port = 8900
-
 tenant_id = "default"
 cluster_id = "default"
 
@@ -50,6 +46,18 @@ cluster_id = "default"
 # # to generate auth_string: echo -n "datafuselabs" | sha256sum
 # auth_string = "6db1a2f5da402b43c066fcadcbf78f04260b3236d9035e44dd463f21e29e6f3b"
 
+
+# These policies apply to new SQL PRESIGN URLs on all stages, not existing URLs
+# or internal UDF imports. A positive max_expire_secs is both the default and
+# the upper bound for EXPIRE. Zero keeps the 3600s default with no server cap.
+[query.presign_upload]
+enabled = true
+max_expire_secs = 0
+
+# PRESIGN without an action is a download.
+[query.presign_download]
+enabled = true
+max_expire_secs = 0
 
 [log]
 
@@ -140,5 +148,8 @@ data_cache_storage = "none"
 [cache.disk]
 # cache path
 path = "/var/lib/databend/cache"
-# max bytes of cached data 20G
+# max bytes of cached data 20G. Unset, it is sized at start to the room the file system under
+# `path` leaves 5% below `watermark_ratio` (85% of it in use by default; the watermark is then
+# held to 95% at most), the cache's own files counted in, at most 1 TiB. Set it when several
+# nodes share one file system.
 max_bytes = 21474836480

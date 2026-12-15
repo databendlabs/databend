@@ -36,7 +36,7 @@ use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
-use databend_common_pipeline::sinks::AsyncSink;
+use databend_common_pipeline::sinks::Sink;
 use geo_index::rtree::RTreeBuilder;
 use geo_index::rtree::RTreeIndex;
 use geo_index::rtree::RTreeRef;
@@ -426,7 +426,9 @@ pub struct TransformSpatialJoinProbe {
     output_port: Arc<OutputPort>,
     input_data: Option<DataBlock>,
     output_data: VecDeque<DataBlock>,
-    state: Arc<SpatialJoinState>,
+    // Released once this processor finishes so the build side and R-tree are
+    // freed when the last spatial join processor is done, not when the query ends.
+    state: Option<Arc<SpatialJoinState>>,
     step: SpatialJoinStep,
 }
 
@@ -441,9 +443,21 @@ impl TransformSpatialJoinProbe {
             output_port,
             input_data: None,
             output_data: VecDeque::new(),
-            state,
+            state: Some(state),
             step: SpatialJoinStep::WaitBuild,
         })
+    }
+
+    fn state(&self) -> Result<&Arc<SpatialJoinState>> {
+        self.state
+            .as_ref()
+            .ok_or_else(|| ErrorCode::Internal("Spatial join state is already released"))
+    }
+
+    fn finish(&mut self) -> Event {
+        self.output_data.clear();
+        self.state = None;
+        Event::Finished
     }
 }
 
@@ -462,7 +476,7 @@ impl Processor for TransformSpatialJoinProbe {
             SpatialJoinStep::WaitBuild => Ok(Event::Async),
             SpatialJoinStep::Probe => {
                 if self.output_port.is_finished() {
-                    return Ok(Event::Finished);
+                    return Ok(self.finish());
                 }
                 if !self.output_port.can_push() {
                     return Ok(Event::NeedConsume);
@@ -476,7 +490,7 @@ impl Processor for TransformSpatialJoinProbe {
                 }
                 if self.input_port.is_finished() {
                     self.output_port.finish();
-                    return Ok(Event::Finished);
+                    return Ok(self.finish());
                 }
                 if self.input_port.has_data() {
                     self.input_data = Some(self.input_port.pull_data().unwrap()?);
@@ -491,7 +505,8 @@ impl Processor for TransformSpatialJoinProbe {
 
     fn process(&mut self) -> Result<()> {
         if let Some(block) = self.input_data.take() {
-            self.output_data.extend(self.state.probe_block(block)?);
+            let output = self.state()?.probe_block(block)?;
+            self.output_data.extend(output);
         }
         Ok(())
     }
@@ -499,7 +514,7 @@ impl Processor for TransformSpatialJoinProbe {
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
         if let SpatialJoinStep::WaitBuild = self.step {
-            self.state.wait_build_finish().await;
+            self.state()?.wait_build_finish().await;
             self.step = SpatialJoinStep::Probe;
         }
         Ok(())
@@ -507,28 +522,37 @@ impl Processor for TransformSpatialJoinProbe {
 }
 
 pub struct TransformSpatialJoinBuild {
-    state: Arc<SpatialJoinState>,
+    // Released once the sink finishes; see `TransformSpatialJoinProbe::state`.
+    state: Option<Arc<SpatialJoinState>>,
 }
 
 impl TransformSpatialJoinBuild {
     pub fn create(state: Arc<SpatialJoinState>) -> Self {
         state.build_attach();
-        Self { state }
+        Self { state: Some(state) }
+    }
+
+    fn state(&self) -> Result<&Arc<SpatialJoinState>> {
+        self.state
+            .as_ref()
+            .ok_or_else(|| ErrorCode::Internal("Spatial join state is already released"))
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncSink for TransformSpatialJoinBuild {
+impl Sink for TransformSpatialJoinBuild {
     const NAME: &'static str = "TransformSpatialJoinBuild";
 
-    async fn consume(&mut self, data_block: DataBlock) -> Result<bool> {
-        self.state.sink_local_build(data_block);
-        Ok(false)
+    fn consume(&mut self, data_block: DataBlock) -> Result<()> {
+        self.state()?.sink_local_build(data_block);
+        Ok(())
     }
 
-    async fn on_finish(&mut self) -> Result<()> {
-        self.state.finish_local_build()?;
-        self.state.build_detach_and_finish()
+    fn on_finish(&mut self) -> Result<()> {
+        let Some(state) = self.state.take() else {
+            return Ok(());
+        };
+        state.finish_local_build()?;
+        state.build_detach_and_finish()
     }
 }
 
@@ -681,7 +705,7 @@ mod tests {
             None,
             "st_intersects",
             &[],
-            &[
+            vec![
                 ColumnRef {
                     span: None,
                     id: 0usize,
@@ -846,6 +870,100 @@ mod tests {
             "Incompatible SRID: 3857 and 4326",
             "expected fallback-aligned SRID order for left build, got: {err}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spatial_join_build_sink_runs_purely_sync_and_wakes_probe() -> Result<()> {
+        use std::time::Duration;
+
+        use databend_common_pipeline::core::port::connect;
+        use databend_common_pipeline::sinks::Sinker;
+
+        let drive_sync_sink =
+            |state: Arc<SpatialJoinState>, blocks: Vec<DataBlock>| -> Result<usize> {
+                let input = InputPort::create();
+                let up = OutputPort::create();
+                unsafe {
+                    connect(&input, &up);
+                }
+                let mut sink = Sinker::create(input, TransformSpatialJoinBuild::create(state));
+                let mut sync_calls = 0usize;
+                let mut iter = blocks.into_iter();
+                loop {
+                    match sink.event()? {
+                        Event::NeedData => {
+                            if let Some(block) = iter.next() {
+                                up.push_data(Ok(block));
+                            } else {
+                                up.finish();
+                            }
+                        }
+                        Event::Sync => {
+                            sync_calls += 1;
+                            sink.process()?;
+                        }
+                        Event::Finished => break,
+                        Event::Async => {
+                            panic!("TransformSpatialJoinBuild must never return Event::Async");
+                        }
+                        other => panic!("unexpected sink event: {other:?}"),
+                    }
+                }
+                Ok(sync_calls)
+            };
+
+        // 1. Empty build side finishes purely in Sync and wakes probe waiters immediately.
+        let empty_state = SpatialJoinState::create(
+            FunctionContext::default(),
+            geom_column_ref("build_geom").as_remote_expr(),
+            geom_column_ref("probe_geom").as_remote_expr(),
+            vec![],
+            vec![0, 1],
+            SpatialBuildSide::Right,
+            None,
+            8192,
+        );
+        let syncs = drive_sync_sink(empty_state.clone(), vec![])?;
+        assert!(syncs >= 1);
+        tokio::time::timeout(Duration::from_secs(1), empty_state.wait_build_finish())
+            .await
+            .expect("empty sync build must wake probe waiters");
+
+        // 2. Multi-block build side builds R-tree purely in Event::Sync and serves probe.
+        let state = SpatialJoinState::create(
+            FunctionContext::default(),
+            geom_column_ref("build_geom").as_remote_expr(),
+            geom_column_ref("probe_geom").as_remote_expr(),
+            vec![],
+            vec![0, 1],
+            SpatialBuildSide::Right,
+            None,
+            8192,
+        );
+        let b1 =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POLYGON((0 0, 5 0, 5 5, 0 5, 0 0))",
+                None,
+            )?])]);
+        let b2 =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POLYGON((20 20, 25 20, 25 25, 20 25, 20 20))",
+                None,
+            )?])]);
+        let syncs = drive_sync_sink(state.clone(), vec![b1, b2])?;
+        assert!(syncs >= 3);
+        tokio::time::timeout(Duration::from_secs(1), state.wait_build_finish())
+            .await
+            .expect("sync build must wake probe waiters");
+
+        let probe =
+            DataBlock::new_from_columns(vec![GeometryType::from_data(vec![geometry_from_ewkt(
+                "POINT(22 22)",
+                None,
+            )?])]);
+        let out = state.probe_block(probe)?;
+        assert_eq!(out.iter().map(DataBlock::num_rows).sum::<usize>(), 1);
         Ok(())
     }
 }

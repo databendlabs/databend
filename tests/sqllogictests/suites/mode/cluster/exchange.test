@@ -229,6 +229,40 @@ Exchange
         ├── apply join filters: [#0]
         └── estimated rows: 2.00
 
+# The grand-total MaterializedCTE is scalar and ends in Merge exchange. The
+# MCTE placement optimizer redistributes it with a constant-key GlobalHash
+# before Exchange-sensitive stage lowering, exercising Merge-input fragment
+# scheduling on a real MCTE producer chain.
+statement ok
+set grouping_sets_to_union = 1;
+
+query III rowsort
+select number % 2 as a, number % 3 as b, sum(number)
+from numbers(6)
+group by rollup(a, b);
+----
+0 0 0
+0 1 4
+0 2 2
+0 NULL 6
+1 0 3
+1 1 1
+1 2 5
+1 NULL 9
+NULL NULL 15
+
+# Keep scalar aggregate semantics for an empty MCTE input while exercising the
+# same Merge-to-GlobalHash fragment topology.
+query III
+select number % 2 as a, number % 3 as b, count()
+from numbers(0)
+group by rollup(a, b);
+----
+NULL NULL 0
+
+statement ok
+unset grouping_sets_to_union;
+
 query T
 explain fragments select * from (select sum(number) as number from numbers(1) group by number) t, numbers(2) t1 where t.number = t1.number
 ----
@@ -340,7 +374,7 @@ AggregateFinal
             │   ├── keys is null equal: [false]
             │   ├── filters: []
             │   ├── build join filters:
-            │   │   └── filter id:0, build key:t1.a (#0), probe targets:[t2.a (#1)@scan1], filter type:bloom,inlist,min_max
+            │   │   └── filter id:0, build key:t1.a (#0), probe targets:[numbers.number (#1)@scan1], filter type:bloom,inlist,min_max
             │   ├── estimated rows: 10000.00
             │   ├── Exchange(Build)
             │   │   ├── output columns: [numbers.number (#0)]
@@ -374,7 +408,7 @@ AggregateFinal
                 ├── keys is null equal: [false]
                 ├── filters: []
                 ├── build join filters:
-                │   └── filter id:1, build key:t3.a (#3), probe targets:[t1.a (#2)@scan2], filter type:bloom,inlist,min_max
+                │   └── filter id:1, build key:t3.a (#3), probe targets:[numbers.number (#2)@scan2], filter type:bloom,inlist,min_max
                 ├── estimated rows: 100.00
                 ├── Exchange(Build)
                 │   ├── output columns: [numbers.number (#3)]
@@ -437,7 +471,7 @@ AggregateFinal
         │       ├── keys is null equal: [false]
         │       ├── filters: []
         │       ├── build join filters:
-        │       │   └── filter id:0, build key:t1.a (#0), probe targets:[t2.a (#1)@scan1], filter type:bloom,inlist,min_max
+        │       │   └── filter id:0, build key:t1.a (#0), probe targets:[numbers.number (#1)@scan1], filter type:bloom,inlist,min_max
         │       ├── estimated rows: 10000.00
         │       ├── Exchange(Build)
         │       │   ├── output columns: [numbers.number (#0)]
@@ -463,52 +497,84 @@ AggregateFinal
         │           ├── push downs: [filters: [], limit: NONE]
         │           ├── apply join filters: [#0]
         │           └── estimated rows: 1000.00
-        └── AggregateFinal
+        └── EvalScalar
             ├── output columns: [sum(t1.a) (#4)]
-            ├── group by: []
-            ├── aggregate functions: [sum(number)]
+            ├── expressions: [sum(t1.a) (#18)]
             ├── estimated rows: 1.00
-            └── Exchange
-                ├── output columns: [sum(t1.a) (#4)]
-                ├── exchange type: Merge
-                └── AggregatePartial
-                    ├── group by: []
-                    ├── aggregate functions: [sum(number)]
-                    ├── estimated rows: 1.00
-                    └── HashJoin
-                        ├── output columns: [numbers.number (#2)]
-                        ├── join type: INNER
-                        ├── build keys: [t3.a (#3)]
-                        ├── probe keys: [t1.a (#2)]
-                        ├── keys is null equal: [false]
-                        ├── filters: []
-                        ├── build join filters:
-                        │   └── filter id:1, build key:t3.a (#3), probe targets:[t1.a (#2)@scan2], filter type:bloom,inlist,min_max
-                        ├── estimated rows: 100.00
-                        ├── Exchange(Build)
-                        │   ├── output columns: [numbers.number (#3)]
-                        │   ├── exchange type: Broadcast
-                        │   └── TableScan
-                        │       ├── table: default.system.numbers
-                        │       ├── scan id: 3
-                        │       ├── output columns: [number (#3)]
-                        │       ├── read rows: 10
-                        │       ├── read size: < 1 KiB
-                        │       ├── partitions total: 1
-                        │       ├── partitions scanned: 1
-                        │       ├── push downs: [filters: [], limit: NONE]
-                        │       └── estimated rows: 10.00
-                        └── TableScan(Probe)
-                            ├── table: default.system.numbers
-                            ├── scan id: 2
-                            ├── output columns: [number (#2)]
-                            ├── read rows: 10
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 1
-                            ├── partitions scanned: 1
-                            ├── push downs: [filters: [], limit: NONE]
-                            ├── apply join filters: [#1]
-                            └── estimated rows: 10.00
+            └── AggregateFinal
+                ├── output columns: [_eager_final_sum (#18)]
+                ├── group by: []
+                ├── aggregate functions: [sum(sum(t1.a) * _eager_count)]
+                ├── estimated rows: 1.00
+                └── Exchange
+                    ├── output columns: [_eager_final_sum (#18)]
+                    ├── exchange type: Merge
+                    └── AggregatePartial
+                        ├── group by: []
+                        ├── aggregate functions: [sum(sum(t1.a) * _eager_count)]
+                        ├── estimated rows: 1.00
+                        └── EvalScalar
+                            ├── output columns: [sum(t1.a) * _eager_count (#20)]
+                            ├── expressions: [_eager (#4) * CAST(_eager_count (#19) AS UInt64 NULL)]
+                            ├── estimated rows: 11.11
+                            └── HashJoin
+                                ├── output columns: [sum(t1.a) (#4), count(*) (#19)]
+                                ├── join type: INNER
+                                ├── build keys: [t3.a (#3)]
+                                ├── probe keys: [t1.a (#2)]
+                                ├── keys is null equal: [false]
+                                ├── filters: []
+                                ├── build join filters:
+                                │   └── filter id:1, build key:t3.a (#3), probe targets:[numbers.number (#2)@scan2], filter type:bloom,inlist,min_max
+                                ├── estimated rows: 11.11
+                                ├── Exchange(Build)
+                                │   ├── output columns: [count(*) (#19), numbers.number (#3)]
+                                │   ├── exchange type: Broadcast
+                                │   └── AggregateFinal
+                                │       ├── output columns: [count(*) (#19), numbers.number (#3)]
+                                │       ├── group by: [number]
+                                │       ├── aggregate functions: [count()]
+                                │       ├── estimated rows: 3.33
+                                │       └── Exchange
+                                │           ├── output columns: [count(*) (#19), numbers.number (#3)]
+                                │           ├── exchange type: Hash(0)
+                                │           └── AggregatePartial
+                                │               ├── group by: [number]
+                                │               ├── aggregate functions: [count()]
+                                │               ├── estimated rows: 3.33
+                                │               └── TableScan
+                                │                   ├── table: default.system.numbers
+                                │                   ├── scan id: 3
+                                │                   ├── output columns: [number (#3)]
+                                │                   ├── read rows: 10
+                                │                   ├── read size: < 1 KiB
+                                │                   ├── partitions total: 1
+                                │                   ├── partitions scanned: 1
+                                │                   ├── push downs: [filters: [], limit: NONE]
+                                │                   └── estimated rows: 10.00
+                                └── AggregateFinal(Probe)
+                                    ├── output columns: [sum(t1.a) (#4), numbers.number (#2)]
+                                    ├── group by: [number]
+                                    ├── aggregate functions: [sum(number)]
+                                    ├── estimated rows: 3.33
+                                    └── Exchange
+                                        ├── output columns: [sum(t1.a) (#4), numbers.number (#2)]
+                                        ├── exchange type: Hash(0)
+                                        └── AggregatePartial
+                                            ├── group by: [number]
+                                            ├── aggregate functions: [sum(number)]
+                                            ├── estimated rows: 3.33
+                                            └── TableScan
+                                                ├── table: default.system.numbers
+                                                ├── scan id: 2
+                                                ├── output columns: [number (#2)]
+                                                ├── read rows: 10
+                                                ├── read size: < 1 KiB
+                                                ├── partitions total: 1
+                                                ├── partitions scanned: 1
+                                                ├── push downs: [filters: [], limit: NONE]
+                                                ├── apply join filters: [#1]
+                                                └── estimated rows: 10.00
 
 query T
 explain
@@ -545,7 +611,7 @@ AggregateFinal
             │   ├── keys is null equal: [false]
             │   ├── filters: []
             │   ├── build join filters:
-            │   │   └── filter id:0, build key:t1.a (#0), probe targets:[t2.a (#1)@scan1], filter type:bloom,inlist,min_max
+            │   │   └── filter id:0, build key:t1.a (#0), probe targets:[numbers.number (#1)@scan1], filter type:bloom,inlist,min_max
             │   ├── estimated rows: 10000.00
             │   ├── Exchange(Build)
             │   │   ├── output columns: [numbers.number (#0)]

@@ -47,7 +47,7 @@ impl ViewsTable {
         );
 
         let mut options = BTreeMap::new();
-        options.insert(QUERY.to_string(), query.to_string());
+        options.insert(QUERY.to_string(), query);
         let table_info = TableInfo {
             desc: "'information_schema'.'views'".to_string(),
             name: "views".to_string(),

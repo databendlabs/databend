@@ -21,6 +21,7 @@ use databend_common_ast::Span;
 use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::DeclareItem;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Identifier;
@@ -30,6 +31,7 @@ use databend_common_ast::ast::IterableItem;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::Query;
 use databend_common_ast::ast::ReturnItem;
+use databend_common_ast::ast::ScriptBlock;
 use databend_common_ast::ast::ScriptStatement;
 use databend_common_ast::ast::SelectStmt;
 use databend_common_ast::ast::SelectTarget;
@@ -37,10 +39,12 @@ use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::UnaryOperator;
+use databend_common_ast::span::merge_span;
+use databend_common_ast::visit::VisitControl;
+use databend_common_ast::visit::VisitorMut;
+use databend_common_ast::visit::WalkMut;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use derive_visitor::DriveMut;
-use derive_visitor::VisitorMut;
 
 use crate::ir::ColumnAccess;
 use crate::ir::IterRef;
@@ -50,6 +54,18 @@ use crate::ir::ScriptIR;
 use crate::ir::SetRef;
 use crate::ir::StatementTemplate;
 use crate::ir::VarRef;
+
+/// Compile a block with its declarations in the same scope as its body.
+/// This only produces IR; it does not execute any statements.
+pub fn compile_block(block: ScriptBlock) -> Result<Vec<ScriptIR>> {
+    let mut statements = Vec::with_capacity(block.declares.len() + block.body.len());
+    statements.extend(block.declares.into_iter().map(|declare| match declare {
+        DeclareItem::Var(declare) => ScriptStatement::LetVar { declare },
+        DeclareItem::Set(declare) => ScriptStatement::LetStatement { declare },
+    }));
+    statements.extend(block.body);
+    compile(&statements)
+}
 
 #[fastrace::trace]
 pub fn compile(code: &[ScriptStatement]) -> Result<Vec<ScriptIR>> {
@@ -461,7 +477,7 @@ impl Compiler {
                     span: variable.span,
                     lateral: false,
                     name: Identifier::from_name(variable.span, "generate_series"),
-                    params: vec![start.clone(), end.clone(), Expr::Literal {
+                    params: vec![start, end, Expr::Literal {
                         span: variable.span,
                         value: Literal::Decimal256 {
                             value: step.into(),
@@ -522,7 +538,7 @@ impl Compiler {
         output.append(&mut self.compile(body)?);
 
         // NEXT for_index_iter
-        output.push(ScriptIR::Next { iter: iter.clone() });
+        output.push(ScriptIR::Next { iter });
 
         // GOTO LOOP
         output.push(ScriptIR::Goto {
@@ -579,7 +595,7 @@ impl Compiler {
         output.append(&mut self.compile(body)?);
 
         // NEXT iter
-        output.push(ScriptIR::Next { iter: iter.clone() });
+        output.push(ScriptIR::Next { iter });
 
         // GOTO LOOP
         output.push(ScriptIR::Goto {
@@ -802,9 +818,7 @@ impl Compiler {
         }
 
         // Label IF_END
-        output.push(ScriptIR::Label {
-            label: end_label.clone(),
-        });
+        output.push(ScriptIR::Label { label: end_label });
 
         self.pop_scope();
 
@@ -826,92 +840,113 @@ impl Compiler {
         self.compile_if(span, &conditions, results, else_result)
     }
 
+    fn rewrite_sql_hole_expr(&self, expr: &mut Expr) -> Result<()> {
+        if let Expr::Hole { span, name } = expr {
+            let index = self.lookup_var(&Identifier::from_name(*span, name.clone()))?;
+            *expr = Expr::Hole {
+                span: *span,
+                name: index.index.to_string(),
+            };
+        }
+        Ok(())
+    }
+
+    fn rewrite_sql_hole_ident(&self, ident: &mut Identifier) -> Result<()> {
+        if ident.is_hole() {
+            let index = self.lookup_var(ident)?;
+            *ident = Identifier::from_name(ident.span, index.index.to_string());
+            ident.ident_type = IdentifierType::Hole;
+        }
+        Ok(())
+    }
+
+    /// Reject names in nested SQL that older versions resolved to script
+    /// variables, so they cannot silently change meaning now that nested SQL
+    /// follows SQL name resolution.
+    fn check_nested_sql_column_ref(&self, expr: &Expr) -> Result<()> {
+        let Expr::ColumnRef {
+            span,
+            column:
+                ColumnRef {
+                    database: None,
+                    table,
+                    column: ColumnID::Name(column),
+                },
+        } = expr
+        else {
+            return Ok(());
+        };
+
+        match table {
+            None if matches!(self.lookup_ref(column), Ok(RefItem::Var(_))) => {
+                let name = self.normalize_ident(column);
+                Err(ErrorCode::ScriptSemanticError(format!(
+                    "`{name}` is ambiguous in a subquery: use `:{name}` for the \
+                     script variable, or qualify the column with its table name"
+                ))
+                .set_span(*span))
+            }
+            Some(iter) if matches!(self.lookup_ref(iter), Ok(RefItem::Iter(_))) => {
+                let span = merge_span(*span, column.span);
+                let iter = self.normalize_ident(iter);
+                let column = self.normalize_ident(column);
+                Err(ErrorCode::ScriptSemanticError(format!(
+                    "`{iter}.{column}` is ambiguous in a subquery: assign `{iter}.{column}` \
+                     to a variable and use it as `:var`, or use a table alias other than `{iter}`"
+                ))
+                .set_span(span))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn compile_sql_statement(
         &self,
         span: Span,
         stmt: &Statement,
         to_set: SetRef,
     ) -> Result<Vec<ScriptIR>> {
-        #[derive(VisitorMut)]
-        #[visitor(Expr(enter), Identifier(enter), Statement(enter))]
         struct QuoteVisitor<'a> {
             compiler: &'a Compiler,
-            error: Option<ErrorCode>,
         }
 
-        impl QuoteVisitor<'_> {
-            fn enter_expr(&mut self, expr: &mut Expr) {
-                if let Expr::Hole { span, name } = expr {
-                    let index = self
-                        .compiler
-                        .lookup_var(&Identifier::from_name(*span, name.clone()));
-                    match index {
-                        Ok(index) => {
-                            *expr = Expr::Hole {
-                                span: *span,
-                                name: index.index.to_string(),
-                            };
-                        }
-                        Err(e) => {
-                            self.error = Some(e.set_span(*span));
-                        }
-                    }
-                }
+        impl VisitorMut for QuoteVisitor<'_> {
+            type Error = ErrorCode;
+            type Break = ();
+
+            fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+                self.compiler.rewrite_sql_hole_expr(expr)?;
+                Ok(VisitControl::Continue)
             }
 
-            fn enter_identifier(&mut self, ident: &mut Identifier) {
-                if ident.is_hole() {
-                    let index = self.compiler.lookup_var(ident);
-                    match index {
-                        Ok(index) => {
-                            *ident = Identifier::from_name(ident.span, index.index.to_string());
-                            ident.ident_type = IdentifierType::Hole;
-                        }
-                        Err(e) => {
-                            self.error = Some(e.set_span(ident.span));
-                        }
-                    }
-                }
+            fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl> {
+                self.compiler.rewrite_sql_hole_ident(ident)?;
+                Ok(VisitControl::Continue)
             }
 
             // TODO(andylokandy: handle these statement)
-            fn enter_statement(&mut self, stmt: &mut Statement) {
+            fn visit_statement(&mut self, stmt: &mut Statement) -> Result<VisitControl> {
                 match stmt {
-                    Statement::Begin => {
-                        self.error = Some(ErrorCode::Unimplemented(
-                            "BEGIN in script is not supported yet".to_string(),
-                        ));
-                    }
-                    Statement::Commit => {
-                        self.error = Some(ErrorCode::Unimplemented(
-                            "COMMIT in script is not supported yet".to_string(),
-                        ));
-                    }
-                    Statement::Abort => {
-                        self.error = Some(ErrorCode::Unimplemented(
-                            "ABORT in script is not supported yet".to_string(),
-                        ));
-                    }
-                    Statement::Call { .. } => {
-                        self.error = Some(ErrorCode::Unimplemented(
-                            "CALL in script is not supported yet".to_string(),
-                        ));
-                    }
-                    _ => (),
+                    Statement::Begin => Err(ErrorCode::Unimplemented(
+                        "BEGIN in script is not supported yet".to_string(),
+                    )),
+                    Statement::Commit => Err(ErrorCode::Unimplemented(
+                        "COMMIT in script is not supported yet".to_string(),
+                    )),
+                    Statement::Abort => Err(ErrorCode::Unimplemented(
+                        "ABORT in script is not supported yet".to_string(),
+                    )),
+                    Statement::Call { .. } => Err(ErrorCode::Unimplemented(
+                        "CALL in script is not supported yet".to_string(),
+                    )),
+                    _ => Ok(VisitControl::Continue),
                 }
             }
         }
 
         let mut stmt = stmt.clone();
-        let mut visitor = QuoteVisitor {
-            compiler: self,
-            error: None,
-        };
-        stmt.drive_mut(&mut visitor);
-
-        if let Some(e) = visitor.error {
-            return Err(e);
-        }
+        let mut visitor = QuoteVisitor { compiler: self };
+        stmt.walk_mut(&mut visitor)?;
 
         // QUERY <stmt>, to_set
         let stmt = StatementTemplate::new(span, stmt);
@@ -943,18 +978,18 @@ impl Compiler {
         let name = self.normalize_ident(ident);
         let continue_label = LabelRef::new(
             ident.span,
-            &format!("{}_LOOP", &name.0),
+            &format!("{}_LOOP", name.0),
             &mut self.ref_allocator,
         );
         let break_label = LabelRef::new(
             ident.span,
-            &format!("{}_LOOP_END", &name.0),
+            &format!("{}_LOOP_END", name.0),
             &mut self.ref_allocator,
         );
         let loop_item = LoopItem {
-            name: Some(name.clone()),
-            continue_label: continue_label.clone(),
-            break_label: break_label.clone(),
+            name: Some(name),
+            continue_label,
+            break_label,
         };
         self.scopes.last_mut().unwrap().loop_item = Some(loop_item.clone());
         Ok(loop_item)
@@ -965,8 +1000,8 @@ impl Compiler {
         let break_label = LabelRef::new_internal(span, "LOOP_END", &mut self.ref_allocator);
         let loop_item = LoopItem {
             name: None,
-            continue_label: continue_label.clone(),
-            break_label: break_label.clone(),
+            continue_label,
+            break_label,
         };
         self.scopes.last_mut().unwrap().loop_item = Some(loop_item.clone());
         Ok(loop_item)
@@ -1065,16 +1100,34 @@ impl Compiler {
     }
 
     fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr)> {
-        #[derive(VisitorMut)]
-        #[visitor(Expr(enter), Identifier(enter))]
         struct QuoteVisitor<'a> {
             compiler: &'a mut Compiler,
             output: Vec<ScriptIR>,
-            error: Option<ErrorCode>,
+            query_depth: usize,
         }
 
-        impl QuoteVisitor<'_> {
-            fn enter_expr(&mut self, expr: &mut Expr) {
+        impl VisitorMut for QuoteVisitor<'_> {
+            type Error = ErrorCode;
+            type Break = ();
+
+            fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
+                self.query_depth += 1;
+                Ok(VisitControl::Continue)
+            }
+
+            fn leave_query(&mut self, _query: &mut Query) -> Result<()> {
+                self.query_depth -= 1;
+                Ok(())
+            }
+
+            fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+                if self.query_depth > 0 {
+                    // Nested SQL uses the same quoting rules as RESULTSET/RETURN TABLE:
+                    // bare names stay SQL names, `:var` is a script variable.
+                    self.compiler.check_nested_sql_column_ref(expr)?;
+                    self.compiler.rewrite_sql_hole_expr(expr)?;
+                    return Ok(VisitControl::Continue);
+                }
                 match expr {
                     // Transform `variable` to `:index`.
                     Expr::ColumnRef {
@@ -1086,18 +1139,11 @@ impl Compiler {
                                 column: ColumnID::Name(column),
                             },
                     } => {
-                        let index = self.compiler.lookup_var(column);
-                        match index {
-                            Ok(index) => {
-                                *expr = Expr::Hole {
-                                    span: *span,
-                                    name: index.index.to_string(),
-                                };
-                            }
-                            Err(e) => {
-                                self.error = Some(e.set_span(*span));
-                            }
-                        }
+                        let index = self.compiler.lookup_var(column)?;
+                        *expr = Expr::Hole {
+                            span: *span,
+                            name: index.index.to_string(),
+                        };
                     }
                     // Transform `iter.column` to `READ <iter>, <column>, to_var`, and replace the
                     // expression with `:to_var_index`.
@@ -1110,55 +1156,50 @@ impl Compiler {
                                 column: ColumnID::Name(column),
                             },
                     } => {
-                        let res = try {
-                            // READ <iter>, <column>, to_var
-                            let to_var = VarRef::new_internal(
-                                column.span,
-                                &format!("{iter}.{column}"),
-                                &mut self.compiler.ref_allocator,
-                            );
-                            let iter = self.compiler.lookup_iter(iter)?;
-                            let column =
-                                ColumnAccess::Name(self.compiler.normalize_ident(column).0);
-                            self.output.push(ScriptIR::Read {
-                                iter,
-                                column,
-                                to_var: to_var.clone(),
-                            });
+                        // READ <iter>, <column>, to_var
+                        let to_var = VarRef::new_internal(
+                            column.span,
+                            &format!("{iter}.{column}"),
+                            &mut self.compiler.ref_allocator,
+                        );
+                        let iter = self.compiler.lookup_iter(iter)?;
+                        let column = ColumnAccess::Name(self.compiler.normalize_ident(column).0);
+                        self.output.push(ScriptIR::Read {
+                            iter,
+                            column,
+                            to_var: to_var.clone(),
+                        });
 
-                            *expr = Expr::Hole {
-                                span: *span,
-                                name: to_var.index.to_string(),
-                            };
+                        *expr = Expr::Hole {
+                            span: *span,
+                            name: to_var.index.to_string(),
                         };
-
-                        if let Err(err) = res {
-                            self.error = Some(err);
-                        }
                     }
                     Expr::Hole { span, .. } => {
-                        self.error = Some(
-                            ErrorCode::ScriptSemanticError(
-                                "variable doesn't need to be quoted in this context, \
+                        return Err(ErrorCode::ScriptSemanticError(
+                            "variable doesn't need to be quoted in this context, \
                                     try removing the colon"
-                                    .to_string(),
-                            )
-                            .set_span(*span),
-                        );
+                                .to_string(),
+                        )
+                        .set_span(*span));
                     }
                     _ => {}
                 }
+                Ok(VisitControl::Continue)
             }
 
-            fn enter_identifier(&mut self, ident: &mut Identifier) {
-                if ident.is_hole() {
-                    self.error = Some(
-                        ErrorCode::ScriptSemanticError(
-                            "variable is not allowed in this context".to_string(),
-                        )
-                        .set_span(ident.span),
-                    );
+            fn visit_identifier(&mut self, ident: &mut Identifier) -> Result<VisitControl> {
+                if self.query_depth > 0 {
+                    self.compiler.rewrite_sql_hole_ident(ident)?;
+                    return Ok(VisitControl::Continue);
                 }
+                if ident.is_hole() {
+                    return Err(ErrorCode::ScriptSemanticError(
+                        "variable is not allowed in this context".to_string(),
+                    )
+                    .set_span(ident.span));
+                }
+                Ok(VisitControl::Continue)
             }
         }
 
@@ -1166,13 +1207,9 @@ impl Compiler {
         let mut visitor = QuoteVisitor {
             compiler: self,
             output: vec![],
-            error: None,
+            query_depth: 0,
         };
-        expr.drive_mut(&mut visitor);
-
-        if let Some(err) = visitor.error {
-            return Err(err);
-        }
+        expr.walk_mut(&mut visitor)?;
 
         Ok((visitor.output, expr))
     }

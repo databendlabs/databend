@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -31,6 +30,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TopKSorter;
 use databend_common_pipeline::core::Event;
@@ -47,14 +47,17 @@ use crate::ParquetFileMeta;
 use crate::ParquetFilePart;
 use crate::ParquetPart;
 use crate::ParquetReaderBuilder;
+use crate::file_order::FileOrder;
 use crate::meta::check_parquet_schema;
 use crate::meta::read_metadata_async_cached;
 use crate::parquet_part::DeleteTask;
+use crate::parquet_reader::DataBlockIterator;
 use crate::parquet_reader::ParquetWholeFileReader;
 use crate::parquet_reader::RowGroupReader;
 use crate::parquet_reader::cached_range_full_read;
 use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::partition::ParquetRowGroupPart;
+use crate::read_schema::same_read_schema;
 use crate::read_settings::ReadSettings;
 
 enum State {
@@ -65,8 +68,58 @@ enum State {
         location: String,
         meta: ParquetFileMeta,
     },
-    // (bytes, path, file-meta)
-    ReadFiles(Vec<(Bytes, String, ParquetFileMeta)>),
+    ReadFiles {
+        // Compressed files are fetched concurrently, then decoded one at a time.
+        buffers: VecDeque<(Bytes, String, ParquetFileMeta)>,
+        reader: Option<SmallFileReader>,
+    },
+}
+
+struct SmallFileReader {
+    blocks: DataBlockIterator,
+    path: String,
+    meta: ParquetFileMeta,
+    rows_start: u64,
+    copy_status_registered: bool,
+}
+
+impl SmallFileReader {
+    fn next_block(
+        &mut self,
+        internal_columns: &[InternalColumnType],
+        is_copy: bool,
+        copy_status: &CopyStatus,
+    ) -> Result<Option<DataBlock>> {
+        let Some(mut block) = self.blocks.next().transpose()? else {
+            if is_copy && !self.copy_status_registered {
+                copy_status.add_chunk(self.path.as_str(), FileStatus {
+                    num_rows_loaded: 0,
+                    error: None,
+                });
+                self.copy_status_registered = true;
+            }
+            return Ok(None);
+        };
+
+        add_internal_columns_with_meta(
+            internal_columns,
+            self.path.clone(),
+            &mut block,
+            &mut self.rows_start,
+            self.meta.content_key.as_deref(),
+            self.meta.last_modified,
+        );
+
+        if is_copy {
+            copy_status.add_chunk(self.path.as_str(), FileStatus {
+                num_rows_loaded: block.num_rows(),
+                error: None,
+            });
+            self.copy_status_registered = true;
+        }
+
+        Ok(Some(block))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -74,18 +127,8 @@ pub enum ParquetSourceType {
     StageTable,
     ResultCache,
     Iceberg,
-    DeltaLake,
     Hive,
     StreamingLoad,
-}
-
-impl ParquetSourceType {
-    pub fn need_transformer(&self) -> bool {
-        !matches!(
-            self,
-            ParquetSourceType::StageTable | ParquetSourceType::StreamingLoad
-        )
-    }
 }
 
 pub struct ParquetSource {
@@ -101,6 +144,9 @@ pub struct ParquetSource {
 
     // Used to read parquet.
     row_group_reader: Arc<RowGroupReader>,
+    // Bounded per-source cache: reuse policies for consecutive files with the
+    // same resolved physical schema, even when it differs from the catalog.
+    last_file_reader: Option<Arc<RowGroupReader>>,
     whole_file_reader: Option<Arc<ParquetWholeFileReader>>,
 
     state: State,
@@ -118,6 +164,8 @@ pub struct ParquetSource {
     push_downs: Option<PushDownInfo>,
     topk: Arc<Option<TopK>>,
     op_registry: Arc<dyn OperatorRegistry>,
+    /// COPY with `SORTED_BY_CLUSTER_KEY`: build blocks from consecutive rows of one file.
+    file_order: Option<FileOrder>,
 }
 
 impl ParquetSource {
@@ -143,12 +191,28 @@ impl ParquetSource {
             .as_ref()
             .map(|t| TopKSorter::new(t.limit, t.asc));
 
+        let file_order = match ctx.copy_state().get_file_sort_keys() {
+            Some(keys) if is_copy && source_type == ParquetSourceType::StageTable => {
+                let output_schema =
+                    PushDownInfo::projection_of_push_downs(&table_schema, push_downs.as_ref())
+                        .project_schema(&table_schema);
+                Some(FileOrder::try_create(
+                    &keys,
+                    &DataSchema::from(&output_schema),
+                    ctx.get_function_context()?,
+                    ctx.read_block_thresholds().get(),
+                )?)
+            }
+            _ => None,
+        };
+
         Ok(ProcessorPtr::create(Box::new(Self {
             source_type,
             output,
             scan_progress,
             ctx,
             row_group_reader,
+            last_file_reader: None,
             whole_file_reader: full_reader,
             generated_data: None,
             is_finished: false,
@@ -161,6 +225,7 @@ impl ParquetSource {
             push_downs,
             topk,
             op_registry,
+            file_order,
         })))
     }
 }
@@ -193,7 +258,7 @@ impl Processor for ParquetSource {
             None => match &self.state {
                 State::Init => Ok(Event::Async),
                 State::ReadRowGroup { .. } => Ok(Event::Sync),
-                State::ReadFiles(_) => Ok(Event::Sync),
+                State::ReadFiles { .. } => Ok(Event::Sync),
             },
             Some(data_block) => {
                 let progress_values = ProgressValues {
@@ -235,9 +300,18 @@ impl Processor for ParquetSource {
                                 error: None,
                             });
                         }
-                        self.generated_data = Some(block);
+                        self.generated_data = match &mut self.file_order {
+                            Some(file_order) => file_order.add(&location, block)?,
+                            None => Some(block),
+                        };
                     } else {
                         vs.pop_front();
+                        if vs.is_empty()
+                            && let Some(file_order) = &mut self.file_order
+                        {
+                            // The part holds the whole file: its last rows end here.
+                            self.generated_data = file_order.finish_file()?;
+                        }
                     }
                     self.state = State::ReadRowGroup {
                         readers: vs,
@@ -247,42 +321,43 @@ impl Processor for ParquetSource {
                 }
                 // Else: The reader is finished. We should try to build another reader.
             }
-            State::ReadFiles(buffers) => {
-                let mut blocks = Vec::with_capacity(buffers.len());
-                for (buffer, path, meta) in buffers {
-                    let bs: Result<Vec<DataBlock>> = self
+            State::ReadFiles {
+                mut buffers,
+                mut reader,
+            } => {
+                loop {
+                    if let Some(current) = reader.as_mut() {
+                        if let Some(block) = current.next_block(
+                            &self.internal_columns,
+                            self.is_copy,
+                            &self.copy_status,
+                        )? {
+                            self.generated_data = Some(block);
+                            break;
+                        }
+                        reader = None;
+                    }
+
+                    let Some((buffer, path, meta)) = buffers.pop_front() else {
+                        break;
+                    };
+                    let blocks = self
                         .whole_file_reader
                         .as_ref()
                         .unwrap()
-                        .read_blocks_from_binary(buffer, &path)?
-                        .collect();
-                    let mut bs = bs?;
-
-                    if self.is_copy {
-                        let num_rows = bs.iter().map(|b| b.num_rows()).sum();
-                        self.copy_status.add_chunk(path.as_str(), FileStatus {
-                            num_rows_loaded: num_rows,
-                            error: None,
-                        });
-                    }
-                    let mut rows_start = 0;
-                    for b in bs.iter_mut() {
-                        add_internal_columns_with_meta(
-                            &self.internal_columns,
-                            path.to_string(),
-                            b,
-                            &mut rows_start,
-                            meta.content_key.as_deref(),
-                            meta.last_modified,
-                        );
-                    }
-                    blocks.extend(bs);
+                        .read_blocks_from_binary(buffer, &path)?;
+                    reader = Some(SmallFileReader {
+                        blocks,
+                        path,
+                        meta,
+                        rows_start: 0,
+                        copy_status_registered: false,
+                    });
                 }
 
-                if !blocks.is_empty() {
-                    self.generated_data = Some(DataBlock::concat(&blocks)?);
+                if reader.is_some() || !buffers.is_empty() {
+                    self.state = State::ReadFiles { buffers, reader };
                 }
-                // Else: no output data is generated.
             }
             _ => unreachable!(),
         }
@@ -340,9 +415,20 @@ impl Processor for ParquetSource {
                                 });
                             }
                             let results = futures::future::try_join_all(handlers).await?;
-                            self.state = State::ReadFiles(results);
+                            self.state = State::ReadFiles {
+                                buffers: results.into(),
+                                reader: None,
+                            };
                         }
                         ParquetPart::File(part) => {
+                            if self.is_copy && self.file_order.is_some() {
+                                // The part holds the whole file: list it in the COPY result
+                                // even if it has no rows, as small files are.
+                                self.copy_status.add_chunk(part.file.as_str(), FileStatus {
+                                    num_rows_loaded: 0,
+                                    error: None,
+                                });
+                            }
                             let readers = self.get_rows_readers(part, None).await?;
                             if !readers.is_empty() {
                                 self.state = State::ReadRowGroup {
@@ -388,44 +474,73 @@ impl ParquetSource {
                 .await?;
 
         let from_stage_table = matches!(self.source_type, ParquetSourceType::StageTable);
+        let expected_schema = self.row_group_reader.schema_desc();
+        let file_schema = meta.file_metadata().schema_descr();
         if from_stage_table {
+            let schema_from = self.row_group_reader.schema_desc_from().ok_or_else(|| {
+                ErrorCode::Internal(
+                    "Parquet StageTable reader is missing the source of its inferred schema",
+                )
+            })?;
             check_parquet_schema(
-                self.row_group_reader.schema_desc(),
-                meta.file_metadata().schema_descr(),
-                "first_file",
+                expected_schema,
+                file_schema,
                 part.file.as_str(),
+                schema_from,
+                self.row_group_reader.schema_desc_from_arrow_fallback(),
             )?;
         }
-        // The schema of the table in iceberg may be inconsistent with the schema in parquet
-        let reader = if self.row_group_reader.schema_desc().root_schema()
-            != meta.file_metadata().schema_descr().root_schema()
+        // Resolve identities before comparing schemas. Having a resolver is not
+        // itself a reason to rebuild predicate, TopK and read policies.
+        let resolver = self.row_group_reader.schema_resolver();
+        let schema_desc = if let Some(resolver) = resolver {
+            Arc::new(resolver.resolve(file_schema)?)
+        } else {
+            meta.file_metadata().schema_descr_ptr()
+        };
+        let reader = if from_stage_table || same_read_schema(expected_schema, &schema_desc) {
+            self.row_group_reader.clone()
+        } else if let Some(cached) = self
+            .last_file_reader
+            .as_ref()
+            .filter(|reader| same_read_schema(reader.schema_desc(), &schema_desc))
         {
+            cached.clone()
+        } else {
             let read_options = ParquetReadOptions::default()
                 .with_prune_row_groups(true)
                 .with_prune_pages(false);
 
-            let arrow_schema = parquet_to_arrow_schema(meta.file_metadata().schema_descr(), None)?;
+            let arrow_schema = parquet_to_arrow_schema(&schema_desc, None)?;
             let need_row_number = self
                 .internal_columns
                 .contains(&InternalColumnType::FileRowNumber);
-            let mut builder = ParquetReaderBuilder::create(
+            // ArrowSchemaConverter chooses the writer's physical types (e.g. INT64 for
+            // decimal(15,2)), which may differ from this file's physical types.
+            // Keep the actual file descriptor when rebuilding the reader.
+            let mut builder = ParquetReaderBuilder::create_with_parquet_schema(
                 self.ctx.clone(),
                 self.op_registry.clone(),
                 self.table_schema.clone(),
-                arrow_schema,
-            )?
+                schema_desc,
+                Some(arrow_schema),
+                None,
+                false,
+            )
             .with_options(read_options)
             .with_push_downs(self.push_downs.as_ref());
 
+            if let Some(resolver) = resolver {
+                builder = builder.with_schema_resolver(resolver.clone());
+            }
             if !need_row_number {
                 builder = builder.with_topk(self.topk.as_ref().as_ref());
             }
 
-            Cow::Owned(Arc::new(
-                builder.build_row_group_reader(self.source_type, need_row_number)?,
-            ))
-        } else {
-            Cow::Borrowed(&self.row_group_reader)
+            let reader =
+                Arc::new(builder.build_row_group_reader(self.source_type, need_row_number)?);
+            self.last_file_reader = Some(reader.clone());
+            reader
         };
 
         let should_read = |rowgroup_idx: usize, bucket_option: Option<(usize, usize)>| -> bool {

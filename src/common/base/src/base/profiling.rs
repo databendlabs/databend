@@ -18,6 +18,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use pprof::protos::Message;
 
+use crate::runtime::CpuProfiler;
+use crate::runtime::ProfileScope;
+
 pub struct Profiling {
     duration: Duration,
     frequency: i32,
@@ -32,27 +35,12 @@ impl Profiling {
     }
 
     pub async fn report(&self) -> Result<pprof::Report> {
-        let guard = pprof::ProfilerGuardBuilder::default()
-            .frequency(self.frequency)
-            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
-            .build()
-            .map_err(|e| ErrorCode::UnknownException(e.to_string()))?;
+        let profiler = CpuProfiler::start(ProfileScope::Process, self.frequency)
+            .map_err(|e| ErrorCode::UnknownException(e.message()))?;
         tokio::time::sleep(self.duration).await;
-        guard
+        profiler
             .report()
-            .build()
-            .map_err(|e| ErrorCode::UnknownException(e.to_string()))
-    }
-
-    pub async fn dump_flamegraph(&self) -> Result<Vec<u8>> {
-        let mut body: Vec<u8> = Vec::new();
-
-        let report = self.report().await?;
-        report
-            .flamegraph(&mut body)
-            .map_err(|e| ErrorCode::UnknownException(e.to_string()))?;
-
-        Ok(body)
+            .map_err(|e| ErrorCode::UnknownException(e.message()))
     }
 
     pub async fn dump_proto(&self) -> Result<Vec<u8>> {

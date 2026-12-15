@@ -82,6 +82,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Default::default(),
         dal,
         schema,
         push_down,
@@ -98,6 +99,11 @@ async fn apply_block_pruning(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_block_pruner() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
+    // The blocks of the test have 10 rows.
+    fixture
+        .default_session()
+        .get_settings()
+        .set_vector_index_build_threshold(0)?;
 
     let ctx = fixture.new_query_ctx().await?;
     fixture.create_default_database().await?;
@@ -154,11 +160,14 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         field_stats_truncate_len: vec![],
         as_select: None,
         cluster_key: None,
+        ttl: None,
         table_indexes: Some(table_indexes),
         table_constraints: None,
+        clone: None,
         attached_columns: None,
         table_partition: None,
         table_properties: None,
+        index_user_dictionaries: None,
     };
 
     let interpreter = CreateTableInterpreter::try_create(ctx.clone(), create_table_plan)?;
@@ -654,9 +663,16 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         block0, block1, block2, block3, block4, block5, block6, block7, block8, block9,
     ];
 
+    // Expected results below include physical segment/block indexes. Keep the
+    // fixture write single-threaded so parallel serialization cannot reorder them,
+    // then restore the normal thread count for the pruning under test.
+    let settings = fixture.default_session().get_settings();
+    let max_threads = settings.get_max_threads()?;
+    settings.set_max_threads(1)?;
     fixture
         .append_commit_blocks(table.clone(), blocks, false, true)
         .await?;
+    settings.set_max_threads(max_threads)?;
 
     // Define query vectors for testing
     let query_values1 = vec![-0.6886994, 0.594091, 0.90251667, -0.5796461];
@@ -709,13 +725,13 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         // First query: cosine_distance with query_values1
         vec![
             vec![
-                VectorScoreResult::new(0, 0, 0, 0.005022526),
-                VectorScoreResult::new(0, 0, 9, 0.05992174),
-                VectorScoreResult::new(0, 0, 1, 0.09289217),
+                VectorScoreResult::new(0, 0, 0, 0.005970001),
+                VectorScoreResult::new(0, 0, 9, 0.054593563),
+                VectorScoreResult::new(0, 0, 1, 0.09478426),
             ],
             vec![
-                VectorScoreResult::new(1, 0, 9, 0.05186367),
-                VectorScoreResult::new(1, 0, 5, 0.07403374),
+                VectorScoreResult::new(1, 0, 9, 0.061877728),
+                VectorScoreResult::new(1, 0, 5, 0.082732916),
             ],
         ],
         // Second query: l1_distance with query_values1
@@ -725,48 +741,53 @@ async fn test_block_pruner() -> anyhow::Result<()> {
                 VectorScoreResult::new(0, 0, 9, 0.84269863),
                 VectorScoreResult::new(0, 0, 1, 1.0792456),
             ],
-            vec![VectorScoreResult::new(0, 4, 2, 0.9375271)],
-            vec![VectorScoreResult::new(1, 0, 9, 0.7167929)],
+            vec![VectorScoreResult::new(0, 4, 2, 0.9251157)],
+            vec![VectorScoreResult::new(1, 0, 9, 0.7133254)],
         ],
         // Third query: l2_distance with query_values1
         vec![
             vec![
-                VectorScoreResult::new(0, 0, 0, 3.5187712),
-                VectorScoreResult::new(0, 0, 9, 3.5518785),
+                VectorScoreResult::new(0, 0, 0, 0.0),
+                VectorScoreResult::new(0, 0, 9, 0.4838298),
+                VectorScoreResult::new(0, 0, 1, 0.59597003),
             ],
             vec![
-                VectorScoreResult::new(1, 3, 6, 3.4702706),
-                VectorScoreResult::new(1, 3, 7, 3.5206928),
-                VectorScoreResult::new(1, 3, 1, 3.556445),
+                VectorScoreResult::new(1, 0, 9, 0.5099522),
+                VectorScoreResult::new(1, 0, 5, 0.6016475),
             ],
         ],
         // Fourth query: cosine_distance with query_values2
         vec![
-            vec![VectorScoreResult::new(0, 1, 6, 0.18258381)],
-            vec![VectorScoreResult::new(0, 3, 8, 0.15948296)],
+            vec![VectorScoreResult::new(0, 1, 6, 0.12493038)],
+            vec![VectorScoreResult::new(0, 3, 8, 0.15407562)],
             vec![
-                VectorScoreResult::new(1, 1, 8, 0.008677483),
-                VectorScoreResult::new(1, 1, 7, 0.21170044),
+                VectorScoreResult::new(1, 1, 8, 0.004954815),
+                VectorScoreResult::new(1, 1, 7, 0.19408059),
             ],
-            vec![VectorScoreResult::new(1, 4, 8, 0.0657177)],
+            vec![VectorScoreResult::new(1, 4, 8, 0.06488633)],
         ],
         // Fifth query: l1_distance with query_values2
         vec![
-            vec![VectorScoreResult::new(0, 1, 6, 0.7965471)],
-            vec![VectorScoreResult::new(0, 2, 7, 1.3045802)],
+            vec![VectorScoreResult::new(0, 1, 6, 0.80632144)],
+            vec![VectorScoreResult::new(0, 2, 7, 1.2798928)],
             vec![VectorScoreResult::new(1, 1, 8, 0.0)],
             vec![
-                VectorScoreResult::new(1, 4, 8, 0.8538904),
-                VectorScoreResult::new(1, 4, 7, 1.021619),
+                VectorScoreResult::new(1, 4, 8, 0.8386424),
+                VectorScoreResult::new(1, 4, 7, 1.0368669),
             ],
         ],
         // Sixth query: l2_distance with query_values2
-        vec![vec![VectorScoreResult::new(1, 1, 8, 3.4763064)], vec![
-            VectorScoreResult::new(1, 3, 5, 3.4903116),
-            VectorScoreResult::new(1, 3, 9, 3.4926815),
-            VectorScoreResult::new(1, 3, 0, 3.527872),
-            VectorScoreResult::new(1, 3, 8, 3.560473),
-        ]],
+        vec![
+            vec![
+                VectorScoreResult::new(0, 1, 6, 0.49870515),
+                VectorScoreResult::new(0, 1, 5, 0.7635957),
+            ],
+            vec![VectorScoreResult::new(1, 1, 8, 0.0)],
+            vec![
+                VectorScoreResult::new(1, 4, 8, 0.46475348),
+                VectorScoreResult::new(1, 4, 7, 0.71714437),
+            ],
+        ],
     ];
 
     let mut extras = Vec::new();
@@ -801,10 +822,11 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         None,
         "gt",
         &[],
-        &[filter_arg0_expr, filter_arg1_expr],
+        vec![filter_arg0_expr, filter_arg1_expr],
         &BUILTIN_FUNCTIONS,
     )?;
-    let inverted_filter = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
+    let inverted_filter =
+        check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
 
     let filters = Filters {
         filter: filter.as_remote_expr(),
@@ -816,173 +838,41 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         vec![],
         // Second query: l1_distance with filter and query_values1
         vec![
-            vec![
-                VectorScoreResult::new(0, 0, 0, 0.0),
-                VectorScoreResult::new(0, 0, 1, 1.0792456),
-                VectorScoreResult::new(0, 0, 2, 3.7108307),
-                VectorScoreResult::new(0, 0, 3, 3.2820892),
-                VectorScoreResult::new(0, 0, 4, 2.6611536),
-                VectorScoreResult::new(0, 0, 5, 2.0845702),
-                VectorScoreResult::new(0, 0, 6, 3.6664782),
-                VectorScoreResult::new(0, 0, 7, 3.6369097),
-                VectorScoreResult::new(0, 0, 8, 4.361335),
-                VectorScoreResult::new(0, 0, 9, 0.84269863),
-            ],
-            vec![
-                VectorScoreResult::new(0, 1, 0, 1.9089664),
-                VectorScoreResult::new(0, 1, 1, 1.6205615),
-                VectorScoreResult::new(0, 1, 2, 2.6231122),
-                VectorScoreResult::new(0, 1, 3, 2.375908),
-                VectorScoreResult::new(0, 1, 4, 2.8565829),
-                VectorScoreResult::new(0, 1, 5, 3.26859),
-                VectorScoreResult::new(0, 1, 6, 2.3896415),
-                VectorScoreResult::new(0, 1, 7, 2.11497),
-                VectorScoreResult::new(0, 1, 8, 3.1175208),
-                VectorScoreResult::new(0, 1, 9, 1.9913678),
-            ],
-            vec![
-                VectorScoreResult::new(0, 2, 0, 1.5041043),
-                VectorScoreResult::new(0, 2, 1, 3.1616886),
-                VectorScoreResult::new(0, 2, 2, 2.0873284),
-                VectorScoreResult::new(0, 2, 3, 4.6504445),
-                VectorScoreResult::new(0, 2, 4, 1.6268883),
-                VectorScoreResult::new(0, 2, 5, 1.9338483),
-                VectorScoreResult::new(0, 2, 6, 5.4485407),
-                VectorScoreResult::new(0, 2, 7, 3.7449126),
-                VectorScoreResult::new(0, 2, 8, 2.3789403),
-                VectorScoreResult::new(0, 2, 9, 2.5017245),
-            ],
-            vec![
-                VectorScoreResult::new(0, 3, 0, 2.1560328),
-                VectorScoreResult::new(0, 3, 1, 3.256665),
-                VectorScoreResult::new(0, 3, 2, 2.0957243),
-                VectorScoreResult::new(0, 3, 3, 1.5981783),
-                VectorScoreResult::new(0, 3, 4, 3.4074366),
-                VectorScoreResult::new(0, 3, 5, 1.9751071),
-                VectorScoreResult::new(0, 3, 6, 3.151125),
-                VectorScoreResult::new(0, 3, 7, 3.0908165),
-                VectorScoreResult::new(0, 3, 8, 3.543131),
-                VectorScoreResult::new(0, 3, 9, 1.3117124),
-            ],
-            vec![
-                VectorScoreResult::new(1, 0, 0, 2.1198769),
-                VectorScoreResult::new(1, 0, 1, 4.0567427),
-                VectorScoreResult::new(1, 0, 2, 2.8214188),
-                VectorScoreResult::new(1, 0, 3, 4.499019),
-                VectorScoreResult::new(1, 0, 4, 2.4858987),
-                VectorScoreResult::new(1, 0, 5, 1.1590694),
-                VectorScoreResult::new(1, 0, 6, 3.8737319),
-                VectorScoreResult::new(1, 0, 7, 2.074124),
-                VectorScoreResult::new(1, 0, 8, 4.8192883),
-                VectorScoreResult::new(1, 0, 9, 0.7167929),
-            ],
+            vec![VectorScoreResult::new(0, 0, 5, 2.0845702)],
+            vec![VectorScoreResult::new(0, 1, 9, 2.078467)],
+            vec![VectorScoreResult::new(0, 2, 2, 2.0930011)],
+            vec![VectorScoreResult::new(0, 3, 2, 2.1096973)],
+            vec![VectorScoreResult::new(1, 0, 7, 2.0698013)],
         ],
         // Third query: l2_distance with filter and query_values1
         vec![
-            vec![
-                VectorScoreResult::new(0, 0, 0, 3.5187712),
-                VectorScoreResult::new(0, 0, 1, 3.5688834),
-                VectorScoreResult::new(0, 0, 2, 4.158467),
-                VectorScoreResult::new(0, 0, 3, 3.8972623),
-                VectorScoreResult::new(0, 0, 4, 3.9402654),
-                VectorScoreResult::new(0, 0, 5, 3.8295133),
-                VectorScoreResult::new(0, 0, 6, 4.16049),
-                VectorScoreResult::new(0, 0, 7, 4.1032534),
-                VectorScoreResult::new(0, 0, 8, 4.2184787),
-                VectorScoreResult::new(0, 0, 9, 3.5518785),
-            ],
-            vec![
-                VectorScoreResult::new(1, 3, 0, 3.9212408),
-                VectorScoreResult::new(1, 3, 1, 3.556445),
-                VectorScoreResult::new(1, 3, 2, 3.7241573),
-                VectorScoreResult::new(1, 3, 3, 4.1835504),
-                VectorScoreResult::new(1, 3, 4, 3.6078227),
-                VectorScoreResult::new(1, 3, 5, 3.5779395),
-                VectorScoreResult::new(1, 3, 6, 3.4702706),
-                VectorScoreResult::new(1, 3, 7, 3.5206928),
-                VectorScoreResult::new(1, 3, 8, 3.8251386),
-                VectorScoreResult::new(1, 3, 9, 3.616931),
-            ],
+            vec![VectorScoreResult::new(0, 0, 7, 2.1106725)],
+            vec![VectorScoreResult::new(0, 1, 8, 2.0426788)],
+            vec![VectorScoreResult::new(0, 3, 1, 2.046281)],
+            vec![VectorScoreResult::new(1, 1, 4, 2.070839)],
+            vec![VectorScoreResult::new(1, 2, 9, 2.0169299)],
         ],
         // Fourth query: cosine_distance with filter and query_values2
         vec![],
         // Fifth query: l1_distance with filter and query_values2
         vec![
+            vec![VectorScoreResult::new(0, 1, 9, 2.0144303)],
             vec![
-                VectorScoreResult::new(0, 2, 0, 2.2254603),
-                VectorScoreResult::new(0, 2, 1, 2.8700764),
-                VectorScoreResult::new(0, 2, 2, 2.9007723),
-                VectorScoreResult::new(0, 2, 3, 2.1487203),
-                VectorScoreResult::new(0, 2, 4, 1.3966682),
-                VectorScoreResult::new(0, 2, 5, 3.1463404),
-                VectorScoreResult::new(0, 2, 6, 2.9468164),
-                VectorScoreResult::new(0, 2, 7, 1.3045802),
-                VectorScoreResult::new(0, 2, 8, 2.0566323),
-                VectorScoreResult::new(0, 2, 9, 1.9645443),
+                VectorScoreResult::new(0, 2, 8, 2.0177133),
+                VectorScoreResult::new(0, 2, 3, 2.1381738),
             ],
-            vec![
-                VectorScoreResult::new(0, 4, 0, 3.383887),
-                VectorScoreResult::new(0, 4, 1, 2.329169),
-                VectorScoreResult::new(0, 4, 2, 2.7686348),
-                VectorScoreResult::new(0, 4, 3, 3.0909097),
-                VectorScoreResult::new(0, 4, 4, 2.2852223),
-                VectorScoreResult::new(0, 4, 5, 3.3545892),
-                VectorScoreResult::new(0, 4, 6, 2.9151235),
-                VectorScoreResult::new(0, 4, 7, 1.7139168),
-                VectorScoreResult::new(0, 4, 8, 2.0068939),
-                VectorScoreResult::new(0, 4, 9, 3.0762608),
-            ],
-            vec![
-                VectorScoreResult::new(1, 0, 0, 2.0131204),
-                VectorScoreResult::new(1, 0, 1, 4.071994),
-                VectorScoreResult::new(1, 0, 2, 2.8366697),
-                VectorScoreResult::new(1, 0, 3, 2.3181388),
-                VectorScoreResult::new(1, 0, 4, 1.921615),
-                VectorScoreResult::new(1, 0, 5, 3.4619572),
-                VectorScoreResult::new(1, 0, 6, 3.0959353),
-                VectorScoreResult::new(1, 0, 7, 2.3943932),
-                VectorScoreResult::new(1, 0, 8, 2.9434261),
-                VectorScoreResult::new(1, 0, 9, 2.3486407),
-            ],
-            vec![
-                VectorScoreResult::new(1, 3, 0, 2.011335),
-                VectorScoreResult::new(1, 3, 1, 2.4690871),
-                VectorScoreResult::new(1, 3, 2, 2.5800574),
-                VectorScoreResult::new(1, 3, 3, 2.5523148),
-                VectorScoreResult::new(1, 3, 4, 3.5649178),
-                VectorScoreResult::new(1, 3, 5, 2.1223052),
-                VectorScoreResult::new(1, 3, 6, 3.25975),
-                VectorScoreResult::new(1, 3, 7, 1.9281074),
-                VectorScoreResult::new(1, 3, 8, 2.4968297),
-                VectorScoreResult::new(1, 3, 9, 2.011335),
-            ],
+            vec![VectorScoreResult::new(0, 3, 5, 2.196995)],
+            vec![VectorScoreResult::new(1, 3, 5, 2.108434)],
         ],
         // Sixth query: l2_distance with filter and query_values2
         vec![
+            vec![VectorScoreResult::new(0, 0, 6, 2.1242461)],
             vec![
-                VectorScoreResult::new(1, 1, 0, 3.819309),
-                VectorScoreResult::new(1, 1, 1, 3.8105543),
-                VectorScoreResult::new(1, 1, 2, 3.8291273),
-                VectorScoreResult::new(1, 1, 3, 3.7389958),
-                VectorScoreResult::new(1, 1, 4, 3.5913217),
-                VectorScoreResult::new(1, 1, 5, 3.870244),
-                VectorScoreResult::new(1, 1, 6, 3.7941854),
-                VectorScoreResult::new(1, 1, 7, 3.585766),
-                VectorScoreResult::new(1, 1, 8, 3.4763064),
-                VectorScoreResult::new(1, 1, 9, 3.709784),
+                VectorScoreResult::new(0, 1, 3, 2.0198286),
+                VectorScoreResult::new(0, 1, 7, 2.111833),
             ],
-            vec![
-                VectorScoreResult::new(1, 3, 0, 3.527872),
-                VectorScoreResult::new(1, 3, 1, 3.5928586),
-                VectorScoreResult::new(1, 3, 2, 3.5736349),
-                VectorScoreResult::new(1, 3, 3, 3.6239994),
-                VectorScoreResult::new(1, 3, 4, 3.8320742),
-                VectorScoreResult::new(1, 3, 5, 3.4903116),
-                VectorScoreResult::new(1, 3, 6, 3.70468),
-                VectorScoreResult::new(1, 3, 7, 3.586185),
-                VectorScoreResult::new(1, 3, 8, 3.560473),
-                VectorScoreResult::new(1, 3, 9, 3.4926815),
-            ],
+            vec![VectorScoreResult::new(0, 3, 1, 2.0830386)],
+            vec![VectorScoreResult::new(1, 2, 0, 2.112619)],
         ],
     ];
 
@@ -1002,6 +892,8 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         extras.push((Some(extra), result));
     }
 
+    // The expected rows are the TopN rows of the SQ8 scores: with a filter, the 5
+    // lowest scores above 2.0 (none for cosine).
     for (extra, expected_results) in extras {
         let block_metas = apply_block_pruning(
             snapshot.clone(),
@@ -1017,10 +909,24 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         for ((block_meta_index, _), expected_scores) in
             block_metas.iter().zip(expected_results.iter())
         {
-            assert!(block_meta_index.vector_scores.is_some());
-            let vector_scores = block_meta_index.vector_scores.clone().unwrap();
+            // The pruner attaches the scored rows; compare them in row order.
+            let matches = block_meta_index
+                .vector_index_matches
+                .as_ref()
+                .expect("missing vector scores");
+            let scores = matches.scores.as_ref().expect("missing vector scores");
+            assert_eq!(scores.len(), matches.rows.len());
+            let mut vector_scores: Vec<(usize, F32)> = matches
+                .rows
+                .iter()
+                .map(|row| *row as usize)
+                .zip(scores.iter().copied())
+                .collect();
+            vector_scores.sort_by_key(|(row, _)| *row);
+            let mut expected_scores = expected_scores.clone();
+            expected_scores.sort_by_key(|expected| expected.vector_idx);
             assert_eq!(vector_scores.len(), expected_scores.len());
-            for (vector_score, expected_score) in vector_scores.iter().zip(expected_scores) {
+            for (vector_score, expected_score) in vector_scores.iter().zip(&expected_scores) {
                 assert_eq!(block_meta_index.segment_idx, expected_score.segment_idx);
                 assert_eq!(block_meta_index.block_idx, expected_score.block_idx);
                 assert_eq!(vector_score.0, expected_score.vector_idx);

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -35,12 +36,13 @@ use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_common_expression::SEARCH_SCORE_COL_NAME;
 use databend_common_expression::Scalar;
-use databend_common_expression::SymbolOrOffset;
 use databend_common_expression::VECTOR_SCORE_COL_NAME;
+use databend_common_expression::aggregate_function::AggregateBoundOrderByItem;
+use databend_common_expression::aggregate_function::AggregateBoundOrderBySource;
+use databend_common_expression::type_check;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_functions::aggregates::AggregateFunctionSortDesc;
 use databend_common_meta_app::principal::AutoIncrementKey;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
@@ -112,6 +114,9 @@ impl PartialEq for ScalarExpr {
                 l.column.index == r.column.index && l.column.table_index == r.column.table_index
             }
             (ScalarExpr::ConstantExpr(l), ScalarExpr::ConstantExpr(r)) => l.eq(r),
+            (ScalarExpr::TypedConstantExpr(l, lt), ScalarExpr::TypedConstantExpr(r, rt)) => {
+                l.eq(r) && lt.eq(rt)
+            }
             (ScalarExpr::WindowFunction(l), ScalarExpr::WindowFunction(r)) => l.eq(r),
             (ScalarExpr::AggregateFunction(l), ScalarExpr::AggregateFunction(r)) => l.eq(r),
             (ScalarExpr::LambdaFunction(l), ScalarExpr::LambdaFunction(r)) => l.eq(r),
@@ -136,7 +141,10 @@ impl Hash for ScalarExpr {
                 v.column.table_index.hash(state);
             }
             ScalarExpr::ConstantExpr(v) => v.hash(state),
-            ScalarExpr::TypedConstantExpr(v, _) => v.hash(state),
+            ScalarExpr::TypedConstantExpr(v, dt) => {
+                v.hash(state);
+                dt.hash(state);
+            }
             ScalarExpr::WindowFunction(v) => v.hash(state),
             ScalarExpr::AggregateFunction(v) => v.hash(state),
             ScalarExpr::LambdaFunction(v) => v.hash(state),
@@ -159,25 +167,64 @@ impl ScalarExpr {
         )
     }
 
-    pub fn data_type(&self) -> Result<DataType> {
-        Ok(self.as_expr()?.data_type().clone())
+    pub fn data_type(&self) -> Cow<'_, DataType> {
+        match self {
+            ScalarExpr::BoundColumnRef(column) => Cow::Borrowed(column.column.data_type.as_ref()),
+            ScalarExpr::ConstantExpr(constant) => {
+                Cow::Owned(constant.value.as_ref().infer_data_type())
+            }
+            ScalarExpr::TypedConstantExpr(_, data_type) => Cow::Borrowed(data_type),
+            ScalarExpr::WindowFunction(window) => Cow::Owned(window.func.return_type()),
+            ScalarExpr::AggregateFunction(aggregate) => {
+                Cow::Borrowed(aggregate.return_type.as_ref())
+            }
+            ScalarExpr::LambdaFunction(function) => Cow::Borrowed(function.return_type.as_ref()),
+            ScalarExpr::FunctionCall(function) => Cow::Borrowed(function.return_type.as_ref()),
+            ScalarExpr::CastExpr(cast) => Cow::Borrowed(cast.target_type.as_ref()),
+            ScalarExpr::SubqueryExpr(subquery) => Cow::Owned(subquery.output_data_type()),
+            ScalarExpr::UDFCall(udf) => Cow::Borrowed(udf.return_type.as_ref()),
+            ScalarExpr::UDAFCall(udaf) => Cow::Borrowed(udaf.return_type.as_ref()),
+            ScalarExpr::UDFLambdaCall(udf) => udf.scalar.data_type(),
+            ScalarExpr::AsyncFunctionCall(function) => Cow::Borrowed(function.return_type.as_ref()),
+        }
+    }
+
+    pub fn passthrough_nullable_type<'a>(
+        data_type: DataType,
+        arguments: impl IntoIterator<Item = &'a ScalarExpr>,
+    ) -> DataType {
+        if arguments
+            .into_iter()
+            .any(|argument| argument.data_type().is_nullable_or_null())
+        {
+            data_type.wrap_nullable()
+        } else {
+            data_type
+        }
     }
 
     pub fn used_columns(&self) -> ColumnSet {
-        struct UsedColumnsVisitor {
-            columns: ColumnSet,
+        let mut columns = ColumnSet::new();
+        self.collect_used_columns(&mut columns);
+        columns
+    }
+
+    pub fn collect_used_columns<C>(&self, columns: &mut C)
+    where C: Extend<Symbol> {
+        struct UsedColumnsVisitor<'a, C> {
+            columns: &'a mut C,
         }
 
-        impl<'a> Visitor<'a> for UsedColumnsVisitor {
+        impl<'a, C> Visitor<'a> for UsedColumnsVisitor<'_, C>
+        where C: Extend<Symbol>
+        {
             fn visit_bound_column_ref(&mut self, col: &'a BoundColumnRef) -> Result<()> {
-                self.columns.insert(col.column.index);
+                self.columns.extend(std::iter::once(col.column.index));
                 Ok(())
             }
 
             fn visit_subquery(&mut self, subquery: &'a SubqueryExpr) -> Result<()> {
-                for idx in subquery.outer_columns.iter() {
-                    self.columns.insert(*idx);
-                }
+                self.columns.extend(subquery.outer_columns.iter().copied());
                 if let Some(child_expr) = subquery.child_expr.as_ref() {
                     self.visit(child_expr)?;
                 }
@@ -185,11 +232,8 @@ impl ScalarExpr {
             }
         }
 
-        let mut visitor = UsedColumnsVisitor {
-            columns: ColumnSet::new(),
-        };
+        let mut visitor = UsedColumnsVisitor { columns };
         visitor.visit(self).unwrap();
-        visitor.columns
     }
 
     pub fn is_deterministic(&self) -> bool {
@@ -259,43 +303,43 @@ impl ScalarExpr {
 
     /// Returns true if the expression can be evaluated from a row of data.
     pub fn evaluable(&self) -> bool {
-        let mut visitor = EvaluableVisitor {
-            evaluable: true,
-            has_nextval: false,
-        };
-        visitor.visit(self).unwrap();
-        visitor.evaluable && !visitor.has_nextval
+        self.is_compile_time_evaluable() && !self.contains_nextval()
     }
 
-    /// Returns if the expression can be evaluated as default value
-    /// and whether contains `nextval` async function.
-    pub fn default_value_evaluable(&self) -> (bool, bool) {
-        let mut visitor = EvaluableVisitor {
-            evaluable: true,
-            has_nextval: false,
-        };
+    /// Returns true if the expression can be evaluated at compile time.
+    pub fn is_compile_time_evaluable(&self) -> bool {
+        let mut visitor = CompileTimeEvaluableVisitor { evaluable: true };
         visitor.visit(self).unwrap();
-        (visitor.evaluable, visitor.has_nextval)
+        visitor.evaluable
+    }
+
+    /// Returns true if the expression contains the `nextval` async function.
+    pub fn contains_nextval(&self) -> bool {
+        let mut visitor = ContainsNextvalVisitor { has_nextval: false };
+        visitor.visit(self).unwrap();
+        visitor.has_nextval
     }
 
     pub fn replace_column(&mut self, old: Symbol, new: Symbol) -> Result<()> {
-        struct ReplaceColumnVisitor {
-            old: Symbol,
-            new: Symbol,
+        self.replace_columns(|column| Ok(if column == old { new } else { column }))
+    }
+
+    pub fn replace_columns<F>(&mut self, replace: F) -> Result<()>
+    where F: FnMut(Symbol) -> Result<Symbol> {
+        struct ReplaceColumnsVisitor<F> {
+            replace: F,
         }
 
-        impl VisitorMut<'_> for ReplaceColumnVisitor {
+        impl<F> VisitorMut<'_> for ReplaceColumnsVisitor<F>
+        where F: FnMut(Symbol) -> Result<Symbol>
+        {
             fn visit_bound_column_ref(&mut self, col: &mut BoundColumnRef) -> Result<()> {
-                if col.column.index == self.old {
-                    col.column.index = self.new;
-                }
+                col.column.index = (self.replace)(col.column.index)?;
                 Ok(())
             }
         }
 
-        let mut visitor = ReplaceColumnVisitor { old, new };
-        visitor.visit(self)?;
-        Ok(())
+        ReplaceColumnsVisitor { replace }.visit(self)
     }
 
     pub fn replace_column_binding(
@@ -533,6 +577,81 @@ impl ScalarExpr {
         visitor.has_set_returning_function
     }
 
+    /// Whether the result for a row may depend on the other input rows, e.g. through
+    /// `running_difference` or `nextval`. Removing input rows before such an expression is
+    /// evaluated can change its result for the remaining rows, so filters must not be moved
+    /// below it.
+    pub fn depends_on_other_rows(&self) -> bool {
+        struct DependsOnOtherRowsVisitor {
+            depends_on_other_rows: bool,
+        }
+
+        impl<'a> Visitor<'a> for DependsOnOtherRowsVisitor {
+            fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
+                if BUILTIN_FUNCTIONS
+                    .get_property(&func.func_name)
+                    .is_some_and(|property| property.depends_on_other_rows)
+                {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &func.arguments {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+
+            fn visit_async_function_call(&mut self, func: &'a AsyncFunctionCall) -> Result<()> {
+                if func.func_arg.depends_on_other_rows() {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &func.arguments {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+
+            fn visit_lambda_function(&mut self, lambda: &'a LambdaFunc) -> Result<()> {
+                // A lambda body may be evaluated over the values of several rows at once, as
+                // `json_path_transform` does.
+                if remote_expr_depends_on_other_rows(&lambda.lambda_expr) {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &lambda.args {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn remote_expr_depends_on_other_rows(expr: &RemoteExpr) -> bool {
+            match expr {
+                RemoteExpr::Constant { .. } | RemoteExpr::ColumnRef { .. } => false,
+                RemoteExpr::Cast { expr, .. } => remote_expr_depends_on_other_rows(expr),
+                RemoteExpr::FunctionCall { id, args, .. } => {
+                    BUILTIN_FUNCTIONS
+                        .get_property(&id.name())
+                        .is_some_and(|property| property.depends_on_other_rows)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+                RemoteExpr::LambdaFunctionCall {
+                    args, lambda_expr, ..
+                } => {
+                    remote_expr_depends_on_other_rows(lambda_expr)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+            }
+        }
+
+        let mut visitor = DependsOnOtherRowsVisitor {
+            depends_on_other_rows: false,
+        };
+        visitor.visit(self).unwrap();
+        visitor.depends_on_other_rows
+    }
+
     pub fn collect_subquery(&self, result: &mut Vec<SubqueryExpr>) {
         struct CollectSubQuery<'a> {
             subquerys: &'a mut Vec<SubqueryExpr>,
@@ -550,17 +669,22 @@ impl ScalarExpr {
     }
 }
 
-struct EvaluableVisitor {
+struct CompileTimeEvaluableVisitor {
     evaluable: bool,
+}
+
+struct ContainsNextvalVisitor {
     has_nextval: bool,
 }
 
-impl<'a> Visitor<'a> for EvaluableVisitor {
+impl<'a> Visitor<'a> for CompileTimeEvaluableVisitor {
     fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
-        if BUILTIN_FUNCTIONS
-            .get_property(&func.func_name)
-            .map(|property| property.kind == FunctionKind::SRF)
-            .unwrap_or(false)
+        // `grouping` is a placeholder until the aggregate rewriter replaces it.
+        if func.func_name.eq_ignore_ascii_case("grouping")
+            || BUILTIN_FUNCTIONS
+                .get_property(&func.func_name)
+                .map(|property| property.kind == FunctionKind::SRF)
+                .unwrap_or(false)
         {
             self.evaluable = false;
         } else {
@@ -595,10 +719,28 @@ impl<'a> Visitor<'a> for EvaluableVisitor {
         Ok(())
     }
     fn visit_async_function_call(&mut self, func: &'a AsyncFunctionCall) -> Result<()> {
+        if func.func_name != "nextval" {
+            self.evaluable = false;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Visitor<'a> for ContainsNextvalVisitor {
+    fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
+        if self.has_nextval {
+            return Ok(());
+        }
+        walk_expr(self, expr)
+    }
+
+    fn visit_async_function_call(&mut self, func: &'a AsyncFunctionCall) -> Result<()> {
         if func.func_name == "nextval" {
             self.has_nextval = true;
         } else {
-            self.evaluable = false;
+            for expr in &func.arguments {
+                self.visit(expr)?;
+            }
         }
         Ok(())
     }
@@ -949,28 +1091,20 @@ impl SubqueryComparisonOp {
         }
     }
 
-    pub fn to_func_call(&self, span: Span, left: ScalarExpr, right: ScalarExpr) -> FunctionCall {
-        if let SubqueryComparisonOp::Like(escape) = self {
-            let mut arguments = vec![left, right];
-            if let Some(escape) = escape {
-                arguments.push(ScalarExpr::ConstantExpr(ConstantExpr {
-                    span,
-                    value: Scalar::String(escape.clone()),
-                }))
-            }
-            return FunctionCall {
+    pub fn to_func_call(
+        &self,
+        span: Span,
+        left: ScalarExpr,
+        right: ScalarExpr,
+    ) -> Result<FunctionCall> {
+        let mut arguments = vec![left, right];
+        if let SubqueryComparisonOp::Like(Some(escape)) = self {
+            arguments.push(ScalarExpr::ConstantExpr(ConstantExpr {
                 span,
-                func_name: "like".to_string(),
-                params: vec![],
-                arguments,
-            };
+                value: Scalar::String(escape.clone()),
+            }))
         }
-        FunctionCall {
-            span,
-            func_name: self.to_func_name().to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-        }
+        FunctionCall::new(span, self.to_func_name(), vec![], arguments)
     }
 }
 
@@ -996,30 +1130,8 @@ impl<'a> TryFrom<&'a BinaryOperator> for SubqueryComparisonOp {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct AggregateFunctionScalarSortDesc {
     pub expr: ScalarExpr,
-    pub is_reuse_index: bool,
     pub nulls_first: bool,
     pub asc: bool,
-}
-
-impl TryInto<AggregateFunctionSortDesc> for &AggregateFunctionScalarSortDesc {
-    type Error = ErrorCode;
-
-    fn try_into(self) -> std::result::Result<AggregateFunctionSortDesc, Self::Error> {
-        let expr = &self.expr;
-        let ScalarExpr::BoundColumnRef(col) = expr else {
-            return Err(ErrorCode::Internal(
-                "Aggregate function sort description must be a BoundColumnRef".to_string(),
-            ));
-        };
-
-        Ok(AggregateFunctionSortDesc {
-            index: SymbolOrOffset::Symbol(col.column.index),
-            is_reuse_index: self.is_reuse_index,
-            data_type: expr.data_type()?,
-            nulls_first: self.nulls_first,
-            asc: self.asc,
-        })
-    }
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1038,6 +1150,44 @@ pub struct AggregateFunction {
 }
 
 impl AggregateFunction {
+    pub fn bound_order_by(&self) -> Result<Vec<AggregateBoundOrderByItem>> {
+        let mut input_symbols = self
+            .args
+            .iter()
+            .map(|arg| match arg {
+                ScalarExpr::BoundColumnRef(column) => Ok(column.column.index),
+                _ => Err(ErrorCode::Internal(
+                    "Aggregate function argument must be a BoundColumnRef".to_string(),
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.sort_descs
+            .iter()
+            .map(|desc| {
+                let ScalarExpr::BoundColumnRef(sort_column) = &desc.expr else {
+                    return Err(ErrorCode::Internal(
+                        "Aggregate function sort description must be a BoundColumnRef".to_string(),
+                    ));
+                };
+                let index = sort_column.column.index;
+                let source = match input_symbols.iter().position(|i| *i == index) {
+                    Some(index) => AggregateBoundOrderBySource::Argument { index },
+                    None => {
+                        input_symbols.push(index);
+                        AggregateBoundOrderBySource::Derived
+                    }
+                };
+                Ok(AggregateBoundOrderByItem {
+                    index,
+                    source,
+                    data_type: desc.expr.data_type().into_owned(),
+                    nulls_first: desc.nulls_first,
+                    asc: desc.asc,
+                })
+            })
+            .collect()
+    }
+
     pub fn exprs(&self) -> impl Iterator<Item = &ScalarExpr> {
         self.args
             .iter()
@@ -1113,14 +1263,112 @@ pub struct LambdaFunc {
     pub return_type: Box<DataType>,
 }
 
-#[derive(Clone, Debug, Educe)]
-#[educe(PartialEq, Eq, Hash)]
+impl LambdaFunc {
+    fn sync_return_type_nullability(&mut self, is_nullable: bool) {
+        if self.return_type.is_nullable() == is_nullable {
+            return;
+        }
+
+        self.return_type = Box::new(if is_nullable {
+            self.return_type.wrap_nullable()
+        } else {
+            self.return_type.remove_nullable()
+        });
+    }
+
+    pub fn with_args(&self, args: Vec<ScalarExpr>) -> Result<Self> {
+        let mut lambda = self.clone();
+        lambda.args = args;
+        lambda.refresh_return_type()?;
+        Ok(lambda)
+    }
+
+    pub fn refresh_return_type(&mut self) -> Result<()> {
+        if self.func_name == "json_path_transform" {
+            let [json, path, ..] = self.args.as_slice() else {
+                return Err(ErrorCode::Internal(
+                    "json_path_transform requires json and path arguments",
+                ));
+            };
+            let is_nullable =
+                json.data_type().is_nullable_or_null() || path.data_type().is_nullable_or_null();
+            self.sync_return_type_nullability(is_nullable);
+            return Ok(());
+        }
+
+        // Captured columns precede the collection argument. Planner rewrites
+        // may change only the collection's outer nullability; its element, key,
+        // and value types remain those used to type-check the lambda body.
+        let collection_type = self
+            .args
+            .last()
+            .ok_or_else(|| ErrorCode::Internal("lambda function requires a collection argument"))?
+            .data_type();
+        if self.func_name != "array_reduce" {
+            self.sync_return_type_nullability(collection_type.is_nullable_or_null());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Educe)]
+#[educe(Debug, PartialEq, Eq, Hash)]
 pub struct FunctionCall {
     #[educe(Hash(ignore), PartialEq(ignore))]
     pub span: Span,
     pub func_name: String,
     pub params: Vec<Scalar>,
     pub arguments: Vec<ScalarExpr>,
+    #[educe(Debug(ignore))]
+    pub return_type: Box<DataType>,
+}
+
+impl FunctionCall {
+    /// The call of `func_name` with `arguments`, typed as type checking resolves it.
+    pub fn new(
+        span: Span,
+        func_name: impl Into<String>,
+        params: Vec<Scalar>,
+        arguments: Vec<ScalarExpr>,
+    ) -> Result<Self> {
+        let func_name = func_name.into();
+        let return_type = resolve_return_type(span, &func_name, &params, &arguments)?;
+        Ok(FunctionCall {
+            span,
+            func_name,
+            params,
+            arguments,
+            return_type: Box::new(return_type),
+        })
+    }
+
+    /// The return type of the call for the current arguments, resolved again, to
+    /// validate the stored `return_type`. Read `return_type` for the type of the call.
+    pub(crate) fn checked_return_type(&self) -> Result<DataType> {
+        resolve_return_type(self.span, &self.func_name, &self.params, &self.arguments)
+    }
+
+    /// Resolve the call again after its arguments changed.
+    pub fn refresh_return_type(&mut self) -> Result<()> {
+        self.return_type = Box::new(self.checked_return_type()?);
+        Ok(())
+    }
+}
+
+/// The return type of `func_name` for `arguments`, as type checking resolves the call.
+fn resolve_return_type(
+    span: Span,
+    func_name: &str,
+    params: &[Scalar],
+    arguments: &[ScalarExpr],
+) -> Result<DataType> {
+    type_check::infer_function_return_type(
+        span,
+        func_name,
+        params,
+        arguments.iter().map(ScalarExpr::data_type),
+        &BUILTIN_FUNCTIONS,
+    )
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1155,6 +1403,10 @@ pub struct SubqueryExpr {
     pub compare_op: Option<SubqueryComparisonOp>,
     // Output column of Any/All and scalar subqueries.
     pub output_column: ColumnBinding,
+    // All output columns when a row value is compared positionally against a
+    // multi-column subquery, such as `(a, b) IN (SELECT x, y FROM t)`.
+    // Empty for every other subquery, including a single tuple-typed column.
+    pub row_columns: Vec<ColumnBinding>,
     pub projection_index: Option<Symbol>,
     pub(crate) data_type: Box<DataType>,
     #[educe(Hash(method = "hash_column_set"))]
@@ -1183,6 +1435,7 @@ fn hash_column_set<H: Hasher>(columns: &ColumnSet, state: &mut H) {
 #[derive(Clone, Debug, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct UDFCall {
+    pub external_access_integrations: Vec<String>,
     #[educe(Hash(ignore), PartialEq(ignore))]
     pub span: Span,
     // name in meta
@@ -1253,6 +1506,8 @@ impl Display for UDFLanguage {
 #[derive(Clone, Debug, Educe, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[educe(Hash(bound = false))]
 pub struct UDFScriptCode {
+    #[serde(default)]
+    pub external_access_integrations: Vec<String>,
     pub language: UDFLanguage,
     pub runtime_version: String,
     #[educe(Hash(ignore))]
@@ -1262,17 +1517,61 @@ pub struct UDFScriptCode {
     pub code: Arc<Box<[u8]>>,
 }
 
-#[derive(Clone, Debug, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize, EnumAsInner)]
+#[derive(Clone, Debug, Hash, Eq, PartialEq, serde::Deserialize, EnumAsInner)]
 pub enum UDFType {
     Server(String), // server_addr
     Script(Box<UDFScriptCode>),
+    // An old executing node must fail deserialization rather than ignore a
+    // mandatory policy field and run under the legacy network exception.
+    ScriptWithExternalAccess(Box<UDFScriptCode>),
+}
+
+impl serde::Serialize for UDFType {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(rename = "UDFType")]
+        enum Wire<'a> {
+            Server(&'a str),
+            Script(&'a UDFScriptCode),
+            ScriptWithExternalAccess(&'a UDFScriptCode),
+        }
+        // Enforce fail-closed serialization even if a caller bypasses script().
+        let wire = match self {
+            Self::Server(address) => Wire::Server(address),
+            Self::Script(code) if code.external_access_integrations.is_empty() => {
+                Wire::Script(code)
+            }
+            Self::Script(code) | Self::ScriptWithExternalAccess(code) => {
+                Wire::ScriptWithExternalAccess(code)
+            }
+        };
+        serde::Serialize::serialize(&wire, serializer)
+    }
 }
 
 impl UDFType {
+    pub fn script_code(&self) -> Option<&UDFScriptCode> {
+        match self {
+            Self::Script(code) | Self::ScriptWithExternalAccess(code) => Some(code),
+            Self::Server(_) => None,
+        }
+    }
+
+    pub fn script(code: UDFScriptCode) -> Self {
+        if code.external_access_integrations.is_empty() {
+            Self::Script(Box::new(code))
+        } else {
+            Self::ScriptWithExternalAccess(Box::new(code))
+        }
+    }
+
     pub fn match_type(&self, is_script: bool) -> bool {
         match self {
             UDFType::Server(_) => !is_script,
-            UDFType::Script(_) => is_script,
+            UDFType::Script(_) | UDFType::ScriptWithExternalAccess(_) => is_script,
         }
     }
 }
@@ -1304,6 +1603,23 @@ pub enum AsyncFunctionArgument {
     DictGetFunction(DictGetFunctionArgument),
     // Used by `read_file` function to read stage files.
     ReadFile(ReadFileFunctionArgument),
+    Sleep,
+}
+
+impl AsyncFunctionArgument {
+    /// Whether the value returned for a row may depend on the calls for the other rows.
+    /// Removing input rows before the call can then change the values of the remaining rows.
+    pub fn depends_on_other_rows(&self) -> bool {
+        match self {
+            // Each call takes the next value, so a skipped row shifts the later values.
+            AsyncFunctionArgument::SequenceFunction(_)
+            | AsyncFunctionArgument::AutoIncrement { .. } => true,
+            // The value only depends on the arguments of the row.
+            AsyncFunctionArgument::DictGetFunction(_)
+            | AsyncFunctionArgument::ReadFile(_)
+            | AsyncFunctionArgument::Sleep => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
@@ -1418,6 +1734,9 @@ impl AsyncFunctionCall {
             }
             AsyncFunctionArgument::DictGetFunction(_dict_get_function_argument) => {
                 Err(ErrorCode::Internal("Cannot generate dict_get function"))
+            }
+            AsyncFunctionArgument::Sleep => {
+                Err(ErrorCode::Internal("Cannot generate sleep function"))
             }
             AsyncFunctionArgument::ReadFile(_) => {
                 Err(ErrorCode::Internal("Cannot generate read_file function"))
@@ -1659,21 +1978,45 @@ pub fn walk_window_mut<'a, V: VisitorMut<'a>>(
     Ok(())
 }
 
+/// Classifies the columns a predicate reads: the matches and scores of an
+/// inverted index (`_search_matched`, `_search_score`), the vector score
+/// (`_vector_score`), or the columns of the table.
 pub struct IndexPredicateChecker {
-    allow_search_columns: bool,
-    allow_vector_columns: bool,
-    pub has_index_column: bool,
-    pub valid: bool,
+    /// Whether the columns of the table are allowed, besides the index columns:
+    /// the vector index pruner evaluates predicates on them per block.
+    allow_table_columns: bool,
+    has_search_column: bool,
+    has_vector_column: bool,
+    valid: bool,
 }
 
 impl IndexPredicateChecker {
-    pub fn new(allow_search_columns: bool, allow_vector_columns: bool) -> Self {
+    pub fn new(allow_table_columns: bool) -> Self {
         Self {
-            allow_search_columns,
-            allow_vector_columns,
-            has_index_column: false,
+            allow_table_columns,
+            has_search_column: false,
+            has_vector_column: false,
             valid: true,
         }
+    }
+
+    /// Whether the predicate reads the matches or scores of an inverted index.
+    pub fn has_search_column(&self) -> bool {
+        self.has_search_column
+    }
+
+    /// Whether the predicate reads the vector score.
+    pub fn has_vector_column(&self) -> bool {
+        self.has_vector_column
+    }
+
+    pub fn has_index_column(&self) -> bool {
+        self.has_search_column || self.has_vector_column
+    }
+
+    /// False once the predicate reads a column that is not allowed.
+    pub fn valid(&self) -> bool {
+        self.valid
     }
 }
 
@@ -1687,17 +2030,242 @@ impl<'a> Visitor<'a> for IndexPredicateChecker {
 
     fn visit_bound_column_ref(&mut self, column: &'a BoundColumnRef) -> Result<()> {
         let name = column.column.column_name.as_str();
-        let is_search_column = name == SEARCH_MATCHED_COL_NAME || name == SEARCH_SCORE_COL_NAME;
-        let is_vector_column = name == VECTOR_SCORE_COL_NAME;
-
-        if (is_search_column && self.allow_search_columns)
-            || (is_vector_column && self.allow_vector_columns)
-        {
-            self.has_index_column = true;
-        } else {
+        if name == SEARCH_MATCHED_COL_NAME || name == SEARCH_SCORE_COL_NAME {
+            self.has_search_column = true;
+        } else if name == VECTOR_SCORE_COL_NAME {
+            self.has_vector_column = true;
+        } else if !self.allow_table_columns {
             self.valid = false;
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use databend_common_expression::types::number::NumberDataType;
+
+    use super::*;
+    use crate::ColumnBindingBuilder;
+    use crate::Visibility;
+
+    #[test]
+    fn script_network_policy_survives_distributed_plan_serialization() {
+        #[derive(serde::Deserialize)]
+        enum LegacyType {
+            Server,
+            Script,
+        }
+        let code = UDFScriptCode {
+            external_access_integrations: vec!["access".into()],
+            language: UDFLanguage::Python,
+            runtime_version: String::new(),
+            imports_stage_info: vec![],
+            imports: vec![],
+            packages: vec![],
+            code: Arc::new(Box::new([])),
+        };
+        // Direct construction must serialize with the fail-closed variant too.
+        let direct = UDFType::Script(Box::new(code.clone()));
+        let plan = UDFType::script(code);
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        assert_eq!(serde_json::to_vec(&direct).unwrap(), bytes);
+        let round_trip: UDFType = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plan, round_trip);
+        assert!(matches!(round_trip, UDFType::ScriptWithExternalAccess(_)));
+        let error = serde_json::from_slice::<LegacyType>(&bytes).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown variant `ScriptWithExternalAccess`"),
+            "{error}"
+        );
+        // Keep the existing wire shapes for unbound scripts and remote UDFs.
+        let mut unbound_code = plan.script_code().unwrap().clone();
+        unbound_code.external_access_integrations.clear();
+        let unbound = UDFType::script(unbound_code);
+        let value = serde_json::to_value(&unbound).unwrap();
+        assert!(value.get("Script").is_some());
+        assert_eq!(serde_json::from_value::<UDFType>(value).unwrap(), unbound);
+        assert_eq!(
+            serde_json::to_value(UDFType::Server("address".into())).unwrap(),
+            serde_json::json!({"Server": "address"})
+        );
+    }
+
+    fn column_expr(index: usize) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                format!("c{index}"),
+                Symbol::new(index),
+                Box::new(DataType::Number(NumberDataType::Int32)),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    fn casted_nextval_expr() -> ScalarExpr {
+        ScalarExpr::CastExpr(CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(ScalarExpr::AsyncFunctionCall(AsyncFunctionCall {
+                span: None,
+                func_name: "nextval".to_string(),
+                display_name: "nextval(seq_19451)".to_string(),
+                return_type: Box::new(DataType::Number(NumberDataType::UInt64)),
+                arguments: vec![],
+                func_arg: AsyncFunctionArgument::SequenceFunction("seq_19451".to_string()),
+            })),
+            target_type: Box::new(DataType::Number(NumberDataType::Int32)),
+        })
+    }
+
+    fn tuple_expr(number: NumberScalar) -> ScalarExpr {
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "tuple".to_string(), vec![], vec![
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: Scalar::Number(number),
+                }),
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    span: None,
+                    value: Scalar::String("value".to_string()),
+                }),
+            ])
+            .unwrap(),
+        )
+    }
+
+    fn assert_stored_type_matches_inferred(expr: &ScalarExpr) {
+        assert_eq!(
+            expr.data_type().as_ref(),
+            expr.as_expr().unwrap().data_type()
+        );
+    }
+
+    #[test]
+    fn test_typed_constant_expr_hash_map_lookup() {
+        let expr = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::Int64(1)),
+            },
+            DataType::Number(NumberDataType::Int64),
+        );
+        let mut expr_index = HashMap::new();
+        expr_index.insert(expr.clone(), 0);
+
+        assert_eq!(expr_index.get(&expr), Some(&0));
+    }
+
+    #[test]
+    fn test_scalar_expr_is_deterministic_handles_async_function_call() {
+        let expr = casted_nextval_expr();
+
+        assert!(expr.is_compile_time_evaluable());
+        assert!(expr.contains_nextval());
+        assert!(
+            !expr.is_deterministic(),
+            "AsyncFunctionCall wrapped in CastExpr should stay non-deterministic at the ScalarExpr layer"
+        );
+    }
+
+    #[test]
+    fn test_depends_on_other_rows_handles_async_function_call() {
+        assert!(casted_nextval_expr().depends_on_other_rows());
+
+        let sleep = ScalarExpr::AsyncFunctionCall(AsyncFunctionCall {
+            span: None,
+            func_name: "sleep".to_string(),
+            display_name: "sleep(0)".to_string(),
+            return_type: Box::new(DataType::Number(NumberDataType::UInt8)),
+            arguments: vec![column_expr(0)],
+            func_arg: AsyncFunctionArgument::Sleep,
+        });
+        assert!(!sleep.depends_on_other_rows());
+    }
+
+    #[test]
+    fn test_function_call_return_type_survives_type_preserving_rewrite() {
+        let mut expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(
+                None,
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(2))],
+                vec![tuple_expr(NumberScalar::Int64(1))],
+            )
+            .unwrap(),
+        );
+        assert_stored_type_matches_inferred(&expr);
+
+        let ScalarExpr::FunctionCall(function) = &mut expr else {
+            unreachable!()
+        };
+        function.arguments[0] = tuple_expr(NumberScalar::UInt64(1));
+
+        assert_stored_type_matches_inferred(&expr);
+    }
+
+    #[test]
+    fn test_tuple_get_return_type_inherits_nullability() {
+        let nullable_tuple = ScalarExpr::CastExpr(CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(tuple_expr(NumberScalar::Int64(1))),
+            target_type: Box::new(DataType::Nullable(Box::new(DataType::Tuple(vec![
+                DataType::Number(NumberDataType::Int64),
+                DataType::String,
+            ])))),
+        });
+        let expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(
+                None,
+                "get".to_string(),
+                vec![Scalar::Number(NumberScalar::Int64(2))],
+                vec![nullable_tuple],
+            )
+            .unwrap(),
+        );
+
+        assert_stored_type_matches_inferred(&expr);
+    }
+
+    #[test]
+    fn test_replace_columns_visits_each_column_reference_once() -> Result<()> {
+        let mut expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "tuple", vec![], vec![
+                column_expr(1),
+                ScalarExpr::CastExpr(CastExpr {
+                    span: None,
+                    is_try: false,
+                    argument: Box::new(column_expr(2)),
+                    target_type: Box::new(DataType::Number(NumberDataType::Int64)),
+                }),
+                column_expr(1),
+            ])
+            .unwrap(),
+        );
+        let mut visited = Vec::new();
+
+        expr.replace_columns(|column| {
+            visited.push(column);
+            Ok(Symbol::new(column.as_usize() + 10))
+        })?;
+
+        assert_eq!(visited, vec![
+            Symbol::new(1),
+            Symbol::new(2),
+            Symbol::new(1)
+        ]);
+        assert_eq!(
+            expr.used_columns(),
+            [Symbol::new(11), Symbol::new(12)].into_iter().collect()
+        );
         Ok(())
     }
 }

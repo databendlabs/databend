@@ -23,36 +23,34 @@ use databend_common_catalog::table::TableStatistics;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::TableSchemaRef;
-use databend_common_expression::stat_distribution::NdvEstimate;
+use databend_common_expression::Scalar;
 use databend_common_expression::stat_distribution::StatCardinality;
-use databend_common_expression::stat_distribution::StatCount;
-use databend_common_statistics::DEFAULT_HISTOGRAM_BUCKETS;
+use databend_common_expression::types::DataType;
 use databend_common_statistics::Histogram;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::table::ChangeType;
 
-use super::ScalarItem;
 use crate::ColumnSet;
 use crate::IndexType;
 use crate::Symbol;
-use crate::optimizer::ir::ColumnStat;
 use crate::optimizer::ir::ColumnStatSet;
 use crate::optimizer::ir::CountMinSketchSet;
 use crate::optimizer::ir::Distribution;
-use crate::optimizer::ir::HistogramBuilder;
 use crate::optimizer::ir::PhysicalProperty;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::RequiredProperty;
 use crate::optimizer::ir::SelectivityEstimator;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics as OpStatistics;
 use crate::optimizer::ir::TopNSet;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
+use crate::plans::ScanRuntimeFilter;
 use crate::plans::SortItem;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -65,27 +63,16 @@ pub struct Prewhere {
     pub predicates: Vec<ScalarExpr>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AggIndexInfo {
-    pub index_id: u64,
-    pub schema: TableSchemaRef,
-    pub selection: Vec<ScalarItem>,
-    pub predicates: Vec<ScalarExpr>,
-    pub is_agg: bool,
-    pub num_agg_funcs: usize,
-}
-
-impl AggIndexInfo {
-    pub fn used_columns(&self) -> ColumnSet {
-        let mut used_columns = ColumnSet::new();
-        for item in self.selection.iter() {
-            used_columns.extend(item.scalar.used_columns());
-        }
-        for pred in self.predicates.iter() {
-            used_columns.extend(pred.used_columns());
-        }
-        used_columns
-    }
+#[derive(Clone, Debug)]
+pub struct ScanColumnStatistics {
+    pub basic: BasicColumnStatistics,
+    /// Domain unit for lazy synthesis; Datum no longer carries the logical type.
+    /// Sampled histograms do not use this construction input.
+    pub histogram_spacing_unit: f64,
+    /// The exact sum of the non-NULL values of the column over all the rows of
+    /// the table, typed as `sum` returns it without the Nullable wrapper. Only a
+    /// scan that reads every row, unfiltered, may use it.
+    pub sum: Option<Scalar>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,10 +80,33 @@ pub struct Statistics {
     // statistics will be ignored in comparison and hashing
     pub table_stats: Option<TableStatistics>,
     // statistics will be ignored in comparison and hashing
-    pub column_stats: HashMap<Symbol, Option<BasicColumnStatistics>>,
+    pub column_stats: HashMap<Symbol, Option<ScanColumnStatistics>>,
     pub histograms: HashMap<Symbol, Option<Histogram>>,
     pub top_n: HashMap<Symbol, ColumnTopN>,
     pub count_min_sketch: HashMap<Symbol, ColumnCountMinSketch>,
+    /// Top-N stats that may come from an older snapshot, with the number of
+    /// rows they summarize. Only a hint for heuristics, see
+    /// `ColumnStatisticsProvider::approx_top_n`.
+    pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
+    pub column_data_types: HashMap<Symbol, DataType>,
+    pub total_table_columns: usize,
+}
+
+impl Statistics {
+    /// Date uses days and Timestamp uses microseconds. Both temporal types use
+    /// the same reference interval; other domains use their native numeric unit.
+    /// Decimal Datum values have already been normalized by their declared scale.
+    pub fn histogram_spacing_unit(data_type: &databend_common_expression::types::DataType) -> f64 {
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::timestamp::MICROS_PER_SEC;
+
+        match data_type.remove_nullable() {
+            DataType::Timestamp | DataType::TimestampTz | DataType::TimestampNtz => {
+                (86_400 * MICROS_PER_SEC) as f64
+            }
+            _ => 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -114,7 +124,6 @@ pub struct Scan {
     pub limit: Option<usize>,
     pub order_by: Option<Vec<SortItem>>,
     pub prewhere: Option<Prewhere>,
-    pub agg_index: Option<AggIndexInfo>,
     pub change_type: Option<ChangeType>,
     // Whether to update stream columns.
     pub update_stream_columns: bool,
@@ -125,6 +134,8 @@ pub struct Scan {
     pub sample: Option<SampleConfig>,
     pub scan_id: usize,
     pub statistics: Arc<Statistics>,
+    /// Join runtime filters pushed down to this scan.
+    pub runtime_filters: Vec<ScanRuntimeFilter>,
 }
 
 impl Scan {
@@ -159,6 +170,20 @@ impl Scan {
             .filter(|(col, _)| columns.contains(*col))
             .map(|(col, count_min_sketch)| (*col, count_min_sketch.clone()))
             .collect();
+        let approx_top_n = self
+            .statistics
+            .approx_top_n
+            .iter()
+            .filter(|(col, _)| columns.contains(*col))
+            .map(|(col, top_n)| (*col, top_n.clone()))
+            .collect();
+        let column_data_types = self
+            .statistics
+            .column_data_types
+            .iter()
+            .filter(|(col, _)| columns.contains(*col))
+            .map(|(col, data_type)| (*col, data_type.clone()))
+            .collect();
 
         Scan {
             table_index: self.table_index,
@@ -173,9 +198,11 @@ impl Scan {
                 histograms,
                 top_n,
                 count_min_sketch,
+                approx_top_n,
+                column_data_types,
+                total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,
-            agg_index: self.agg_index.clone(),
             change_type: self.change_type.clone(),
             update_stream_columns: self.update_stream_columns,
             inverted_index: self.inverted_index.clone(),
@@ -183,6 +210,7 @@ impl Scan {
             is_lazy_table: self.is_lazy_table,
             sample: self.sample.clone(),
             scan_id: self.scan_id,
+            runtime_filters: self.runtime_filters.clone(),
         }
     }
 
@@ -211,8 +239,8 @@ impl Scan {
             limit: None,
             order_by: None,
             prewhere: None,
-            agg_index: None,
             statistics: Arc::new(Statistics::default()),
+            runtime_filters: vec![],
         }
     }
 
@@ -223,13 +251,13 @@ impl Scan {
     pub(crate) fn used_columns(&self) -> ColumnSet {
         let mut used_columns = ColumnSet::new();
         if let Some(preds) = &self.push_down_predicates {
-            for pred in preds.iter() {
-                used_columns.extend(pred.used_columns());
+            for pred in preds {
+                pred.collect_used_columns(&mut used_columns);
             }
         }
         if let Some(preds) = &self.secure_predicates {
-            for pred in preds.iter() {
-                used_columns.extend(pred.used_columns());
+            for pred in preds {
+                pred.collect_used_columns(&mut used_columns);
             }
         }
         if let Some(prewhere) = &self.prewhere {
@@ -238,6 +266,21 @@ impl Scan {
 
         used_columns.extend(self.columns.iter());
         used_columns
+    }
+
+    /// Whether a predicate evaluated by this scan may depend on other input rows. Adding
+    /// predicates to the scan can then change which rows those predicates keep.
+    pub fn depends_on_other_rows(&self) -> bool {
+        self.push_down_predicates
+            .iter()
+            .chain(self.secure_predicates.iter())
+            .flatten()
+            .chain(
+                self.prewhere
+                    .iter()
+                    .flat_map(|prewhere| &prewhere.predicates),
+            )
+            .any(ScalarExpr::depends_on_other_rows)
     }
 
     pub fn has_secure_predicates_not_applied_by_prewhere(&self) -> bool {
@@ -258,23 +301,13 @@ impl Scan {
     }
 }
 
-fn derive_scan_ndv(ndv: Option<u64>, null_count: u64, num_rows: Option<u64>) -> NdvEstimate {
-    let max_non_null_count = num_rows
-        .map(|num_rows| num_rows.saturating_sub(null_count) as f64)
-        .unwrap_or(u64::MAX as f64);
-
-    match ndv {
-        Some(ndv) => NdvEstimate::exact(ndv as f64),
-        None => NdvEstimate::upper_bound(max_non_null_count),
-    }
-}
-
 impl PartialEq for Scan {
     fn eq(&self, other: &Self) -> bool {
         self.table_index == other.table_index
             && self.columns == other.columns
             && self.push_down_predicates == other.push_down_predicates
             && self.secure_predicates == other.secure_predicates
+            && self.runtime_filters == other.runtime_filters
     }
 }
 
@@ -288,6 +321,7 @@ impl std::hash::Hash for Scan {
         }
         self.push_down_predicates.hash(state);
         self.secure_predicates.hash(state);
+        self.runtime_filters.hash(state);
     }
 }
 
@@ -306,24 +340,11 @@ impl Operator for Scan {
             .iter()
             .flat_map(|prewhere| prewhere.predicates.iter());
 
-        let agg_index_pred_iter = self
-            .agg_index
-            .iter()
-            .flat_map(|agg_index| agg_index.predicates.iter());
-
-        let agg_index_selection_iter = self
-            .agg_index
-            .iter()
-            .flat_map(|agg_index| agg_index.selection.iter())
-            .map(|selection| &selection.scalar);
-
         // Chain all iterators together
         Box::new(
             push_down_iter
                 .chain(secure_predicates_iter)
-                .chain(prewhere_iter)
-                .chain(agg_index_pred_iter)
-                .chain(agg_index_selection_iter),
+                .chain(prewhere_iter),
         )
     }
 
@@ -341,13 +362,7 @@ impl Operator for Scan {
         }))
     }
 
-    fn derive_physical_prop(&self, _rel_expr: &RelExpr) -> Result<PhysicalProperty> {
-        Ok(PhysicalProperty {
-            distribution: Distribution::Random,
-        })
-    }
-
-    fn derive_stats(&self, _rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
+    fn derive_stats(&self, _rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
         let used_columns = self.used_columns();
 
         let num_rows = self
@@ -362,44 +377,15 @@ impl Operator for Scan {
             if !used_columns.contains(k) {
                 continue;
             }
-            if let Some(col_stat) = v {
-                let Some(min) = col_stat.min.clone() else {
-                    continue;
-                };
-                let Some(max) = col_stat.max.clone() else {
-                    continue;
-                };
-
-                let null_count = StatCount::exact(col_stat.null_count);
-                let ndv = derive_scan_ndv(col_stat.ndv, col_stat.null_count, num_rows);
-
-                let histogram = if let Some(histogram) = self.statistics.histograms.get(k)
-                    && histogram.is_some()
-                {
-                    histogram.clone()
-                } else {
-                    num_rows.and_then(|num_rows| {
-                        let num_rows = num_rows.saturating_sub(col_stat.null_count);
-                        if num_rows == 0 {
-                            return None;
-                        }
-                        let ndv = col_stat.ndv?;
-                        HistogramBuilder::from_ndv(
-                            ndv,
-                            num_rows,
-                            Some((min.clone(), max.clone())),
-                            DEFAULT_HISTOGRAM_BUCKETS,
-                        )
-                        .ok()
-                    })
-                };
-                column_stats.insert(*k, ColumnStat {
-                    min,
-                    max,
-                    ndv,
-                    null_count,
+            if let Some(scan_col_stat) = v {
+                let histogram = self.statistics.histograms.get(k).cloned().flatten();
+                if let Ok(Some(column_stat)) = scan_col_stat.basic.to_column_stat(
+                    num_rows,
                     histogram,
-                });
+                    scan_col_stat.histogram_spacing_unit,
+                ) {
+                    column_stats.insert(*k, column_stat);
+                }
             }
         }
         let mut output_top_n: TopNSet = self.statistics.top_n.clone();
@@ -412,6 +398,7 @@ impl Operator for Scan {
             .as_ref()
             .and_then(|stat| stat.num_rows);
 
+        let mut proven_empty = false;
         let cardinality = match (precise_cardinality, &self.prewhere) {
             (Some(precise_cardinality), Some(prewhere)) => {
                 // Derive cardinality
@@ -420,17 +407,26 @@ impl Operator for Scan {
                     StatCardinality::exact(precise_cardinality),
                 )
                 .with_top_n(std::mem::take(&mut output_top_n))
-                .with_count_min_sketch(std::mem::take(&mut output_count_min_sketch));
-                let cardinality = sb.apply(&prewhere.predicates)?;
-                column_stats = sb.into_column_stats();
+                .with_count_min_sketch(std::mem::take(&mut output_count_min_sketch))
+                .with_and_strategy(stat_ctx.filter_and_strategy);
+                let cardinality = sb.apply(&prewhere.predicates, &stat_ctx.function_context)?;
+                proven_empty = sb.is_proven_empty();
+                column_stats = if proven_empty {
+                    Default::default()
+                } else {
+                    sb.into_column_stats()
+                };
                 cardinality
             }
             (Some(precise_cardinality), None) => precise_cardinality as f64,
             (_, _) => 0.0,
         };
 
-        // If prewhere is not none, we can't get precise cardinality
-        let precise_cardinality = if self.prewhere.is_none() && self.sample.is_none() {
+        // If prewhere is not none, we can't get precise cardinality unless the
+        // prewhere is proven to return no rows.
+        let precise_cardinality = if proven_empty {
+            Some(0)
+        } else if self.prewhere.is_none() && self.sample.is_none() {
             precise_cardinality
         } else {
             None
@@ -445,22 +441,28 @@ impl Operator for Scan {
         // join ordering), then suppress column statistics to prevent data
         // leakage through statistical inference.
         if self.secure_predicates.is_some() {
+            // Emptiness proofs do not use column statistics, so publishing one
+            // does not leak them.
+            let mut proven_empty = precise_cardinality == Some(0);
             let cardinality = match &self.secure_predicates {
                 Some(preds) if !preds.is_empty() => {
                     let input_cardinality = precise_cardinality
                         .map(StatCardinality::exact)
                         .unwrap_or_else(|| StatCardinality::estimate(cardinality));
-                    SelectivityEstimator::new(column_stats, input_cardinality)
+                    let mut sb = SelectivityEstimator::new(column_stats, input_cardinality)
                         .with_top_n(output_top_n)
                         .with_count_min_sketch(output_count_min_sketch)
-                        .apply(preds)?
+                        .with_and_strategy(stat_ctx.filter_and_strategy);
+                    let cardinality = sb.apply(preds, &stat_ctx.function_context)?;
+                    proven_empty |= sb.is_proven_empty();
+                    cardinality
                 }
                 _ => cardinality,
             };
             return Ok(Arc::new(StatInfo {
                 cardinality,
                 statistics: OpStatistics {
-                    precise_cardinality: None,
+                    precise_cardinality: proven_empty.then_some(0),
                     column_stats: Default::default(),
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
@@ -477,6 +479,14 @@ impl Operator for Scan {
                 count_min_sketch: output_count_min_sketch,
             },
         }))
+    }
+}
+
+impl PhysicalOperator for Scan {
+    fn derive_physical_prop(&self, _rel_expr: &RelExpr) -> Result<PhysicalProperty> {
+        Ok(PhysicalProperty {
+            distribution: Distribution::Random,
+        })
     }
 
     // Won't be invoked at all, since `PhysicalScan` is leaf node
@@ -496,13 +506,20 @@ impl Operator for Scan {
 #[cfg(test)]
 mod tests {
     use databend_common_expression::Scalar;
-    use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::*;
+    use databend_common_statistics::Datum;
+    use databend_common_statistics::HistogramBuilder;
+    use databend_common_statistics::NdvEstimate;
     use databend_storages_common_table_meta::meta::ColumnTopNEntry;
 
     use super::*;
     use crate::optimizer::ir::RelExpr;
     use crate::optimizer::ir::SExpr;
     use crate::plans::RelOperator;
+
+    fn empty_column_statistics() -> BasicColumnStatistics {
+        BasicColumnStatistics::new(None, None, 0, 0, NdvEstimate::upper_bound(0.0), None).unwrap()
+    }
 
     #[test]
     fn test_derive_scan_preserves_bind_time_metadata() {
@@ -511,6 +528,34 @@ mod tests {
             columns: [Symbol::new(1), Symbol::new(2), Symbol::new(3)]
                 .into_iter()
                 .collect(),
+            statistics: Arc::new(Statistics {
+                column_stats: [
+                    (
+                        Symbol::new(1),
+                        Some(ScanColumnStatistics {
+                            basic: empty_column_statistics(),
+                            histogram_spacing_unit: Statistics::histogram_spacing_unit(
+                                &DataType::Timestamp,
+                            ),
+                            sum: None,
+                        }),
+                    ),
+                    (
+                        Symbol::new(2),
+                        Some(ScanColumnStatistics {
+                            basic: empty_column_statistics(),
+                            histogram_spacing_unit: Statistics::histogram_spacing_unit(
+                                &DataType::TimestampTz.wrap_nullable(),
+                            ),
+                            sum: None,
+                        }),
+                    ),
+                    (Symbol::new(3), None),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }),
             scan_id: 10,
             sample: Some(SampleConfig {
                 row_level: None,
@@ -557,7 +602,19 @@ mod tests {
         assert!(derived.limit.is_none());
         assert!(derived.order_by.is_none());
         assert!(derived.prewhere.is_none());
-        assert!(derived.agg_index.is_none());
+        assert!(derived.statistics.column_stats.is_empty());
+        let pruned =
+            original.prune_columns([Symbol::new(1), Symbol::new(3)].into_iter().collect(), None);
+        assert_eq!(pruned.statistics.column_stats.len(), 2);
+        assert_eq!(
+            pruned.statistics.column_stats[&Symbol::new(1)]
+                .as_ref()
+                .unwrap()
+                .histogram_spacing_unit,
+            86_400.0 * 1_000_000.0
+        );
+        assert!(pruned.statistics.column_stats[&Symbol::new(3)].is_none());
+        assert_eq!(Statistics::histogram_spacing_unit(&DataType::Date), 1.0);
     }
 
     #[test]
@@ -587,7 +644,10 @@ mod tests {
         };
         let s_expr = SExpr::create_leaf(RelOperator::Scan(scan.clone()));
         let rel_expr = RelExpr::with_s_expr(&s_expr);
-        let stats = scan.derive_stats(&rel_expr)?;
+        let stats = scan.derive_stats(
+            &rel_expr,
+            &StatContext::without_settings(Default::default()),
+        )?;
         assert!(stats.statistics.top_n.contains_key(&column));
         assert_eq!(stats.statistics.precise_cardinality, Some(100));
 
@@ -600,10 +660,76 @@ mod tests {
         };
         let sampled_s_expr = SExpr::create_leaf(RelOperator::Scan(sampled_scan.clone()));
         let sampled_rel_expr = RelExpr::with_s_expr(&sampled_s_expr);
-        let sampled_stats = sampled_scan.derive_stats(&sampled_rel_expr)?;
+        let sampled_stats = sampled_scan.derive_stats(
+            &sampled_rel_expr,
+            &StatContext::without_settings(Default::default()),
+        )?;
         assert!(sampled_stats.statistics.top_n.is_empty());
         assert_eq!(sampled_stats.statistics.precise_cardinality, None);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_derive_stats_passes_scan_inputs_to_column_stat() -> Result<()> {
+        // The provider row count is unknown, so only the scan's 3000 rows
+        // (20 NULL) can reduce the upper to 2980. An upper-only NDV cannot
+        // synthesize a histogram, so a histogram must be the supplied one.
+        let column = Symbol::new(1);
+        let basic = BasicColumnStatistics::new(
+            Some(Datum::Int(0)),
+            Some(Datum::Int(10_000)),
+            20,
+            24_000,
+            NdvEstimate::upper_bound(5000.0),
+            None,
+        )
+        .unwrap();
+        let histogram = HistogramBuilder::from_ndv(
+            12,
+            2980,
+            Some((Datum::Int(0), Datum::Int(10_000))),
+            32,
+            1.0,
+        )
+        .unwrap();
+        let scan = Scan {
+            columns: [column].into_iter().collect(),
+            statistics: Arc::new(Statistics {
+                table_stats: Some(TableStatistics {
+                    num_rows: Some(3000),
+                    ..Default::default()
+                }),
+                column_stats: [(
+                    column,
+                    Some(ScanColumnStatistics {
+                        basic,
+                        histogram_spacing_unit: 1.0,
+                        sum: None,
+                    }),
+                )]
+                .into_iter()
+                .collect(),
+                histograms: [(column, Some(histogram.clone()))].into_iter().collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let s_expr = SExpr::create_leaf(RelOperator::Scan(scan.clone()));
+        let stats = scan.derive_stats(
+            &RelExpr::with_s_expr(&s_expr),
+            &StatContext::without_settings(Default::default()),
+        )?;
+        let stat = &stats.statistics.column_stats[&column];
+        assert_eq!(stat.ndv(), NdvEstimate::upper_bound(2980.0));
+        let crate::optimizer::ir::ColumnStat::Int {
+            histogram: Some(actual),
+            ..
+        } = stat
+        else {
+            panic!("the supplied histogram must reach the column statistics");
+        };
+        assert_eq!(Histogram::Int(actual.clone()), histogram);
         Ok(())
     }
 }

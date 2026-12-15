@@ -26,13 +26,18 @@ use super::algorithm::HyperDp;
 use super::algorithm::JoinEdgeRef;
 use super::algorithm::JoinNode;
 use super::algorithm::JoinOrderModel;
+use crate::ColumnSet;
 use crate::IndexType;
-use crate::ScalarExpr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::cost::row_width::BASE_ROW_BYTES;
+use crate::optimizer::cost::row_width::combine_join_rows;
+use crate::optimizer::cost::row_width::estimate_row_width;
+use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::SExprVisitor;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics;
 use crate::optimizer::ir::VisitAction;
@@ -55,33 +60,75 @@ pub struct DPhpyOptimizer {
     table_index_map: HashMap<IndexType, RelationId>,
     // non-equi conditions
     filters: HashSet<Filter>,
+    // Top-down projected columns required above the current join cluster.
+    required_columns: Option<ColumnSet>,
+}
+
+#[derive(Clone)]
+struct DPhypNodeState {
+    s_expr: SExpr,
+    /// Per-relation excess projected row bytes beyond `BASE_ROW_BYTES` (`(row_bytes - 512).max(0)`).
+    /// Summing narrow (`<= 512 B`) base relations stays `0.0`, keeping standard multi-way star/snowflake
+    /// join plans (e.g. TPC-H / TPC-DS) identical while scaling wide VARIANT / wide-schema relations.
+    wide_excess_bytes: f64,
+    base_rows: Option<f64>,
+    precise_cardinality: Option<u64>,
+}
+
+struct BaseRelationCostMeta {
+    wide_excess_bytes: f64,
+    base_rows: Option<f64>,
+    precise_cardinality: Option<u64>,
 }
 
 struct DPhypJoinOrderModel<'a> {
     join_relations: &'a [JoinRelation],
-    join_conditions: &'a [(ScalarExpr, ScalarExpr)],
+    relation_meta: Vec<BaseRelationCostMeta>,
+    join_conditions: &'a [JoinEquiCondition],
+    stat_context: &'a StatContext,
 }
 
 impl DPhypJoinOrderModel<'_> {
+    fn effective_node_rows(node: &JoinNode<DPhypNodeState>) -> f64 {
+        let est = node.cardinality().max(0.0);
+        if est == 0.0
+            && node.state().precise_cardinality.is_none()
+            && let Some(b) = node.state().base_rows.filter(|&v| v > 0.0)
+        {
+            return (b * 0.01).max(1.0);
+        }
+        est
+    }
+
+    #[inline]
+    fn node_width_factor(wide_excess_bytes: f64) -> f64 {
+        if !wide_excess_bytes.is_finite() || wide_excess_bytes <= 0.0 {
+            1.0
+        } else {
+            1.0 + wide_excess_bytes / BASE_ROW_BYTES
+        }
+    }
+
+    fn node_build_weight(node: &JoinNode<DPhypNodeState>) -> f64 {
+        Self::effective_node_rows(node) * Self::node_width_factor(node.state().wide_excess_bytes)
+    }
+
     fn join_s_expr(
         &self,
-        left: &JoinNode<SExpr>,
-        right: &JoinNode<SExpr>,
+        left: &JoinNode<DPhypNodeState>,
+        right: &JoinNode<DPhypNodeState>,
         edge_refs: &[JoinEdgeRef],
     ) -> SExpr {
-        let left_expr = left.state().clone();
-        let right_expr = right.state().clone();
-        let mut left_conditions = Vec::with_capacity(edge_refs.len());
-        let mut right_conditions = Vec::with_capacity(edge_refs.len());
+        let left_expr = left.state().s_expr.clone();
+        let right_expr = right.state().s_expr.clone();
+        let mut conditions = Vec::with_capacity(edge_refs.len());
 
         for edge_ref in edge_refs {
-            let (mut left_condition, mut right_condition) =
-                self.join_conditions[edge_ref.id].clone();
+            let mut condition = self.join_conditions[edge_ref.id].clone();
             if edge_ref.reversed {
-                std::mem::swap(&mut left_condition, &mut right_condition);
+                std::mem::swap(&mut condition.left, &mut condition.right);
             }
-            left_conditions.push(left_condition);
-            right_conditions.push(right_condition);
+            conditions.push(condition);
         }
 
         let join_type = if edge_refs.is_empty() {
@@ -90,20 +137,16 @@ impl DPhypJoinOrderModel<'_> {
             JoinType::Inner
         };
         let rel_op = RelOperator::Join(Join {
-            equi_conditions: JoinEquiCondition::new_conditions(
-                left_conditions,
-                right_conditions,
-                vec![],
-            ),
+            equi_conditions: conditions,
             non_equi_conditions: vec![],
             join_type,
             marker_index: None,
             from_correlated_subquery: false,
-            need_hold_hash_table: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,
             spatial_join: None,
+            runtime_filters: vec![],
         });
 
         SExpr::create(
@@ -117,12 +160,18 @@ impl DPhypJoinOrderModel<'_> {
 }
 
 impl JoinOrderModel for DPhypJoinOrderModel<'_> {
-    type NodeState = SExpr;
+    type NodeState = DPhypNodeState;
 
     fn base_node(&self, relation: RelationId) -> Result<(f64, Self::NodeState)> {
+        let meta = &self.relation_meta[relation];
         Ok((
-            self.join_relations[relation].cardinality()?,
-            self.join_relations[relation].s_expr(),
+            self.join_relations[relation].cardinality(self.stat_context)?,
+            DPhypNodeState {
+                s_expr: self.join_relations[relation].s_expr(),
+                wide_excess_bytes: meta.wide_excess_bytes,
+                base_rows: meta.base_rows,
+                precise_cardinality: meta.precise_cardinality,
+            },
         ))
     }
 
@@ -133,10 +182,22 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         edge_refs: &[JoinEdgeRef],
     ) -> Result<(f64, Self::NodeState)> {
         let s_expr = self.join_s_expr(left, right, edge_refs);
-        let cardinality = RelExpr::with_s_expr(&s_expr)
-            .derive_cardinality()
-            .map(|stat| stat.cardinality)?;
-        Ok((cardinality, s_expr))
+        let stat = RelExpr::with_s_expr(&s_expr).derive_cardinality(self.stat_context)?;
+        let join_type = if edge_refs.is_empty() {
+            JoinType::Cross
+        } else {
+            JoinType::Inner
+        };
+        Ok((stat.cardinality, DPhypNodeState {
+            s_expr,
+            wide_excess_bytes: left.state().wide_excess_bytes + right.state().wide_excess_bytes,
+            base_rows: combine_join_rows(
+                join_type,
+                left.state().base_rows,
+                right.state().base_rows,
+            ),
+            precise_cardinality: stat.statistics.precise_cardinality,
+        }))
     }
 
     fn join_cost(
@@ -149,28 +210,60 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         if edge_refs.is_empty() {
             Ok(left.cardinality() * right.cardinality())
         } else {
-            Ok(cardinality + left.cost() + right.cost())
+            let out_wide_excess = left.state().wide_excess_bytes + right.state().wide_excess_bytes;
+            Ok(cardinality * Self::node_width_factor(out_wide_excess) + left.cost() + right.cost())
         }
+    }
+
+    fn should_flip_join_inputs(
+        &self,
+        left: &JoinNode<Self::NodeState>,
+        right: &JoinNode<Self::NodeState>,
+    ) -> bool {
+        Self::node_build_weight(left) < Self::node_build_weight(right)
     }
 }
 
 impl DPhpyOptimizer {
     pub fn new(opt_ctx: Arc<OptimizerContext>) -> Self {
+        let required_columns = opt_ctx.get_output_columns();
+        Self::new_with_required_columns(opt_ctx, required_columns)
+    }
+
+    fn new_with_required_columns(
+        opt_ctx: Arc<OptimizerContext>,
+        required_columns: Option<ColumnSet>,
+    ) -> Self {
         Self {
             opt_ctx,
             join_relations: vec![],
             table_index_map: Default::default(),
             filters: HashSet::new(),
+            required_columns,
         }
     }
 
     /// Process children of a node in parallel
     async fn new_children(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+        let (left_req, right_req) = if matches!(s_expr.plan(), RelOperator::Sequence(_)) {
+            (None, self.required_columns.clone())
+        } else {
+            let child_req = self.required_columns.as_ref().map(|req| {
+                s_expr
+                    .plan()
+                    .derive_children_required_columns(s_expr.children.len(), req)
+            });
+            (
+                child_req.as_ref().and_then(|v| v.first()).cloned(),
+                child_req.as_ref().and_then(|v| v.get(1)).cloned(),
+            )
+        };
+
         // Parallel process children: start a new dphyp for each child.
         let left_expr = s_expr.children[0].clone();
         let opt_ctx = self.opt_ctx.clone();
         let left_res = spawn(async move {
-            let mut dphyp = DPhpyOptimizer::new(opt_ctx.clone());
+            let mut dphyp = DPhpyOptimizer::new_with_required_columns(opt_ctx.clone(), left_req);
             (
                 dphyp.optimize_async(&left_expr).await,
                 dphyp.table_index_map,
@@ -180,7 +273,7 @@ impl DPhpyOptimizer {
         let right_expr = s_expr.children[1].clone();
         let opt_ctx = self.opt_ctx.clone();
         let right_res = spawn(async move {
-            let mut dphyp = DPhpyOptimizer::new(opt_ctx.clone());
+            let mut dphyp = DPhpyOptimizer::new_with_required_columns(opt_ctx.clone(), right_req);
             (
                 dphyp.optimize_async(&right_expr).await,
                 dphyp.table_index_map,
@@ -211,7 +304,7 @@ impl DPhpyOptimizer {
 
     /// Process a subquery expression
     async fn process_subquery(&mut self, s_expr: &SExpr) -> Result<(Arc<SExpr>, bool)> {
-        let mut dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut dphyp = DPhpyOptimizer::new_with_required_columns(self.opt_ctx.clone(), None);
         let new_s_expr = Arc::new(dphyp.optimize_async(s_expr).await?);
 
         // Merge `table_index_map` of subquery into current `table_index_map`.
@@ -257,6 +350,7 @@ impl DPhpyOptimizer {
                 | RelOperator::Aggregate(_)
                 | RelOperator::Sort(_)
                 | RelOperator::Limit(_)
+                | RelOperator::TopN(_)
                 | RelOperator::ProjectSet(_)
                 | RelOperator::Window(_)
                 | RelOperator::WindowGroup(_)
@@ -268,7 +362,7 @@ impl DPhpyOptimizer {
     async fn process_join_node(
         &mut self,
         s_expr: &SExpr,
-        join_conditions: &mut Vec<(ScalarExpr, ScalarExpr)>,
+        join_conditions: &mut Vec<JoinEquiCondition>,
     ) -> Result<(Arc<SExpr>, bool)> {
         let op = match s_expr.plan() {
             RelOperator::Join(op) => op,
@@ -303,7 +397,7 @@ impl DPhpyOptimizer {
                 break;
             }
 
-            join_conditions.push((condition.left.clone(), condition.right.clone()));
+            join_conditions.push(condition.clone());
         }
 
         // Add non-equi conditions to filters
@@ -347,15 +441,22 @@ impl DPhpyOptimizer {
     }
 
     async fn process_sequence_node(&mut self, s_expr: &SExpr) -> Result<(Arc<SExpr>, bool)> {
-        let mut left_dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut left_dphyp = DPhpyOptimizer::new_with_required_columns(self.opt_ctx.clone(), None);
         let left_expr = left_dphyp.optimize_async(s_expr.left_child()).await?;
 
         let mut cte_stats = HashMap::new();
-        Self::collect_materialized_cte_stats(&left_expr, &mut cte_stats)?;
+        Self::collect_materialized_cte_stats(
+            &left_expr,
+            &mut cte_stats,
+            self.opt_ctx.get_stat_context(),
+        )?;
         let (right_child, _) =
             Self::sync_materialized_cte_ref_stats(s_expr.right_child(), &cte_stats)?;
 
-        let mut right_dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut right_dphyp = DPhpyOptimizer::new_with_required_columns(
+            self.opt_ctx.clone(),
+            self.required_columns.clone(),
+        );
         let right_expr = right_dphyp.optimize_async(&right_child).await?;
 
         // Merge table_index_map from right child into current table_index_map
@@ -372,16 +473,18 @@ impl DPhpyOptimizer {
     fn collect_materialized_cte_stats(
         s_expr: &SExpr,
         cte_stats: &mut HashMap<String, Arc<StatInfo>>,
+        stat_context: &StatContext,
     ) -> Result<()> {
         struct StatsCollector<'a> {
             cte_stats: &'a mut HashMap<String, Arc<StatInfo>>,
+            stat_context: &'a StatContext,
         }
 
         impl SExprVisitor for StatsCollector<'_> {
             fn visit(&mut self, expr: &SExpr) -> Result<VisitAction> {
                 if let RelOperator::MaterializedCTE(cte) = expr.plan() {
-                    let stat_info =
-                        RelExpr::with_s_expr(expr.unary_child()).derive_cardinality()?;
+                    let stat_info = RelExpr::with_s_expr(expr.unary_child())
+                        .derive_cardinality(self.stat_context)?;
                     self.cte_stats.insert(cte.cte_name.clone(), stat_info);
                 }
 
@@ -389,7 +492,12 @@ impl DPhpyOptimizer {
             }
         }
 
-        s_expr.accept(&mut StatsCollector { cte_stats }).map(|_| ())
+        s_expr
+            .accept(&mut StatsCollector {
+                cte_stats,
+                stat_context,
+            })
+            .map(|_| ())
     }
 
     fn remap_materialized_cte_ref_stat_info(
@@ -463,12 +571,16 @@ impl DPhpyOptimizer {
         Ok((result, visitor.changed))
     }
 
-    fn sync_materialized_cte_ref_stats_in_sequences(s_expr: &SExpr) -> Result<(SExpr, bool)> {
-        struct InSequencesStatsSyncer {
+    fn sync_materialized_cte_ref_stats_in_sequences(
+        s_expr: &SExpr,
+        stat_context: &StatContext,
+    ) -> Result<(SExpr, bool)> {
+        struct InSequencesStatsSyncer<'a> {
             changed: bool,
+            stat_context: &'a StatContext,
         }
 
-        impl SExprVisitor for InSequencesStatsSyncer {
+        impl SExprVisitor for InSequencesStatsSyncer<'_> {
             fn visit(&mut self, expr: &SExpr) -> Result<VisitAction> {
                 if !matches!(expr.plan(), RelOperator::Sequence(_)) {
                     return Ok(VisitAction::Continue);
@@ -477,16 +589,24 @@ impl DPhpyOptimizer {
                 let (left_expr, left_changed) =
                     DPhpyOptimizer::sync_materialized_cte_ref_stats_in_sequences(
                         expr.left_child(),
+                        self.stat_context,
                     )?;
 
                 let mut cte_stats = HashMap::new();
-                DPhpyOptimizer::collect_materialized_cte_stats(&left_expr, &mut cte_stats)?;
+                DPhpyOptimizer::collect_materialized_cte_stats(
+                    &left_expr,
+                    &mut cte_stats,
+                    self.stat_context,
+                )?;
                 let (right_expr, right_synced) = DPhpyOptimizer::sync_materialized_cte_ref_stats(
                     expr.right_child(),
                     &cte_stats,
                 )?;
                 let (right_expr, right_changed) =
-                    DPhpyOptimizer::sync_materialized_cte_ref_stats_in_sequences(&right_expr)?;
+                    DPhpyOptimizer::sync_materialized_cte_ref_stats_in_sequences(
+                        &right_expr,
+                        self.stat_context,
+                    )?;
 
                 let changed = left_changed || right_synced || right_changed;
                 self.changed |= changed;
@@ -502,7 +622,10 @@ impl DPhpyOptimizer {
             }
         }
 
-        let mut visitor = InSequencesStatsSyncer { changed: false };
+        let mut visitor = InSequencesStatsSyncer {
+            changed: false,
+            stat_context,
+        };
         let result = s_expr
             .accept(&mut visitor)?
             .unwrap_or_else(|| s_expr.clone());
@@ -570,7 +693,7 @@ impl DPhpyOptimizer {
     async fn process_unary_node(
         &mut self,
         s_expr: &SExpr,
-        join_conditions: &mut Vec<(ScalarExpr, ScalarExpr)>,
+        join_conditions: &mut Vec<JoinEquiCondition>,
         join_child: bool,
         join_relation: Option<&SExpr>,
     ) -> Result<(Arc<SExpr>, bool)> {
@@ -591,6 +714,15 @@ impl DPhpyOptimizer {
             )
             .await?
         } else {
+            if matches!(s_expr.plan(), RelOperator::MaterializedCTE(_)) {
+                self.required_columns = None;
+            } else if let Some(req) = self.required_columns.take() {
+                self.required_columns = s_expr
+                    .plan()
+                    .derive_children_required_columns(1, &req)
+                    .into_iter()
+                    .next();
+            }
             self.get_base_relations(s_expr.unary_child(), join_conditions, false, None, false)
                 .await?
         };
@@ -610,7 +742,7 @@ impl DPhpyOptimizer {
     async fn get_base_relations(
         &mut self,
         s_expr: &SExpr,
-        join_conditions: &mut Vec<(ScalarExpr, ScalarExpr)>,
+        join_conditions: &mut Vec<JoinEquiCondition>,
         join_child: bool,
         join_relation: Option<&SExpr>,
         is_subquery: bool,
@@ -633,6 +765,7 @@ impl DPhpyOptimizer {
             | RelOperator::Aggregate(_)
             | RelOperator::Sort(_)
             | RelOperator::Limit(_)
+            | RelOperator::TopN(_)
             | RelOperator::EvalScalar(_)
             | RelOperator::Window(_)
             | RelOperator::WindowGroup(_)
@@ -644,10 +777,6 @@ impl DPhpyOptimizer {
             }
 
             RelOperator::UnionAll(_) => self.process_union_all_node(s_expr).await,
-
-            RelOperator::Exchange(_) => {
-                unreachable!()
-            }
 
             RelOperator::DummyTableScan(_)
             | RelOperator::ConstantTableScan(_)
@@ -666,12 +795,14 @@ impl DPhpyOptimizer {
     /// The output plan will have optimal join order theoretically
     pub async fn optimize_async(&mut self, s_expr: &SExpr) -> Result<SExpr> {
         if !self.opt_ctx.get_enable_dphyp() || !self.opt_ctx.get_enable_join_reorder() {
-            let (s_expr, _) = Self::sync_materialized_cte_ref_stats_in_sequences(s_expr)?;
+            let (s_expr, _) = Self::sync_materialized_cte_ref_stats_in_sequences(
+                s_expr,
+                self.opt_ctx.get_stat_context(),
+            )?;
             return Ok(s_expr);
         }
 
         // Firstly, we need to extract all join conditions and base tables
-        // `join_condition` is pair, left is left_condition, right is right_condition
         let mut join_conditions = vec![];
         let (s_expr, optimized) = self
             .get_base_relations(s_expr, &mut join_conditions, false, None, false)
@@ -679,52 +810,89 @@ impl DPhpyOptimizer {
 
         if !optimized {
             self.opt_ctx.set_flag("dphyp_optimized", false);
-            return Ok(s_expr.as_ref().clone());
+            return Ok(Arc::unwrap_or_clone(s_expr));
         }
 
         if self.join_relations.len() == 1 || join_conditions.is_empty() {
             self.opt_ctx.set_flag("dphyp_optimized", true);
-            return Ok(s_expr.as_ref().clone());
+            return Ok(Arc::unwrap_or_clone(s_expr));
+        }
+
+        let stat_context = self.opt_ctx.get_stat_context();
+        let cluster_required = self.required_columns.clone().map(|mut req| {
+            for condition in &join_conditions {
+                condition.left.collect_used_columns(&mut req);
+                condition.right.collect_used_columns(&mut req);
+            }
+            for filter in &self.filters {
+                for pred in &filter.predicates {
+                    pred.collect_used_columns(&mut req);
+                }
+            }
+            req
+        });
+        let mut relation_meta = Vec::with_capacity(self.join_relations.len());
+        for rel in &self.join_relations {
+            let rel_expr_node = rel.s_expr();
+            let rel_view = RelExpr::with_s_expr(&rel_expr_node);
+            let stat = rel_view.derive_cardinality(stat_context)?;
+            let prop = rel_view.derive_relational_prop()?;
+            let live_cols = if let Some(req) = &cluster_required {
+                let mut cols = prop.output_columns.clone();
+                cols.retain(|c| req.contains(c));
+                cols
+            } else {
+                prop.output_columns.clone()
+            };
+            let sum = summarize_s_expr(&rel_expr_node);
+            let width = estimate_row_width(&live_cols, Some(&stat), &sum);
+            relation_meta.push(BaseRelationCostMeta {
+                wide_excess_bytes: (width.row_bytes - BASE_ROW_BYTES).max(0.0),
+                base_rows: sum.base_rows,
+                precise_cardinality: stat.statistics.precise_cardinality,
+            });
         }
 
         let model = DPhypJoinOrderModel {
             join_relations: &self.join_relations,
+            relation_meta,
             join_conditions: &join_conditions,
+            stat_context,
         };
         let mut hyper_dp = HyperDp::new(self.join_relations.len(), &model);
 
         if !self.build_join_order_edges(&mut hyper_dp, &join_conditions)? {
             self.opt_ctx.set_flag("dphyp_optimized", false);
-            return Ok(s_expr.as_ref().clone());
+            return Ok(Arc::unwrap_or_clone(s_expr));
         }
 
-        if let Some(join_expr) = hyper_dp.find_best_order()? {
-            let join_expr = self.apply_filters(&join_expr)?;
+        if let Some(join_state) = hyper_dp.find_best_order()? {
+            let join_expr = self.apply_filters(&join_state.s_expr)?;
             let new_s_expr = Self::replace_join_expr(&join_expr, &s_expr)?;
             self.opt_ctx.set_flag("dphyp_optimized", true);
             Ok(new_s_expr)
         } else {
             // Maybe exist cross join, which make graph disconnected
             self.opt_ctx.set_flag("dphyp_optimized", false);
-            Ok(s_expr.as_ref().clone())
+            Ok(Arc::unwrap_or_clone(s_expr))
         }
     }
 
     fn build_join_order_edges(
         &self,
         hyper_dp: &mut HyperDp<'_, DPhypJoinOrderModel<'_>>,
-        join_conditions: &[(ScalarExpr, ScalarExpr)],
+        join_conditions: &[JoinEquiCondition],
     ) -> Result<bool> {
-        for (edge_id, (left_condition, right_condition)) in join_conditions.iter().enumerate() {
+        for (edge_id, condition) in join_conditions.iter().enumerate() {
             let mut left_relation_set = HashSet::new();
             let mut right_relation_set = HashSet::new();
 
-            let left_used_tables = left_condition.used_tables()?;
+            let left_used_tables = condition.left.used_tables()?;
             for table in left_used_tables.iter() {
                 left_relation_set.insert(self.table_index_map[table]);
             }
 
-            let right_used_tables = right_condition.used_tables()?;
+            let right_used_tables = condition.right.used_tables()?;
             for table in right_used_tables.iter() {
                 right_relation_set.insert(self.table_index_map[table]);
             }
@@ -883,8 +1051,8 @@ impl Optimizer for DPhpyOptimizer {
         "DPhpyOptimizer".to_string()
     }
 
-    async fn optimize(&mut self, s_expr: &SExpr) -> Result<SExpr> {
-        self.optimize_async(s_expr).await
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        self.optimize_async(&s_expr).await
     }
 }
 
@@ -902,7 +1070,7 @@ mod tests {
     use crate::plans::MaterializedCTERef;
     use crate::plans::Sequence;
 
-    fn bool_constant(value: bool) -> ScalarExpr {
+    fn bool_constant(value: bool) -> crate::ScalarExpr {
         ConstantExpr {
             span: None,
             value: Scalar::Boolean(value),
@@ -939,7 +1107,12 @@ mod tests {
         );
 
         let mut cte_stats = HashMap::new();
-        DPhpyOptimizer::collect_materialized_cte_stats(&producer, &mut cte_stats).unwrap();
+        DPhpyOptimizer::collect_materialized_cte_stats(
+            &producer,
+            &mut cte_stats,
+            &StatContext::without_settings(Default::default()),
+        )
+        .unwrap();
 
         let (optimized, changed) =
             DPhpyOptimizer::sync_materialized_cte_ref_stats(&query, &cte_stats).unwrap();
@@ -977,8 +1150,11 @@ mod tests {
         }));
         let root = SExpr::create_binary(Sequence, Arc::new(producer), Arc::new(consumer));
 
-        let (optimized, changed) =
-            DPhpyOptimizer::sync_materialized_cte_ref_stats_in_sequences(&root).unwrap();
+        let (optimized, changed) = DPhpyOptimizer::sync_materialized_cte_ref_stats_in_sequences(
+            &root,
+            &StatContext::without_settings(Default::default()),
+        )
+        .unwrap();
 
         assert!(changed);
         let consumer = optimized.child(1).unwrap();
@@ -1006,7 +1182,12 @@ mod tests {
         }));
 
         let mut cte_stats = HashMap::new();
-        DPhpyOptimizer::collect_materialized_cte_stats(&producer, &mut cte_stats).unwrap();
+        DPhpyOptimizer::collect_materialized_cte_stats(
+            &producer,
+            &mut cte_stats,
+            &StatContext::without_settings(Default::default()),
+        )
+        .unwrap();
 
         let (optimized, changed) =
             DPhpyOptimizer::sync_materialized_cte_ref_stats(&consumer, &cte_stats).unwrap();

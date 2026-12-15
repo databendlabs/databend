@@ -19,12 +19,13 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::traits::DataBlockSpill;
-use databend_common_pipeline_transforms::traits::SortSpiller;
-use databend_storages_common_cache::TempPath;
+use databend_common_storage::DataOperator;
+use databend_storages_common_cache::TempDirManager;
 use opendal::Operator;
 
 use super::Location;
@@ -34,6 +35,7 @@ use super::inner::*;
 use super::serialize::Layout;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
 
 #[derive(Clone)]
@@ -204,76 +206,57 @@ impl SpillAdapter for Arc<QueryContext> {
     }
 }
 
-pub struct SortAdapter {
-    ctx: Arc<QueryContext>,
-    local_files: Arc<RwLock<HashMap<TempPath, Layout>>>,
+/// Spiller for Hilbert recluster buffered input; spills through the query context so spilled
+/// files participate in the standard query-scoped cleanup and progress accounting.
+#[derive(Clone)]
+pub struct ReclusterSpiller {
+    inner: Arc<SpillerInner<Arc<QueryContext>>>,
     memory_settings: MemorySettings,
 }
 
-impl SpillAdapter for SortAdapter {
-    fn add_spill_file(&self, location: Location, layout: Layout, size: usize) {
-        match location {
-            Location::Remote(_) => {
-                // Remote spill files are tracked in QueryContext for cleanup
-                // and contribute to the total spill progress.
-                self.ctx.as_ref().incr_spill_progress(1, size);
-                self.ctx.as_ref().add_spill_file(location, layout);
-            }
-            Location::Local(temp_path) => {
-                // Local spill files are tracked only in-memory for sort, but
-                // should still be counted in SpillTotalStats so that progress
-                // reflects total (local + remote) spilled bytes/files.
-                self.ctx.as_ref().incr_spill_progress(1, size);
-                self.local_files.write().unwrap().insert(temp_path, layout);
-            }
-        }
+impl ReclusterSpiller {
+    pub fn create(ctx: Arc<QueryContext>) -> Result<Self> {
+        let settings = ctx.get_settings();
+        let disk_bytes_limit = GlobalConfig::instance().spill.sort_spill_bytes_limit();
+        let enable_dio = settings.get_enable_dio()?;
+        let disk_spill = TempDirManager::instance()
+            .get_disk_spill_dir(disk_bytes_limit, &ctx.get_exchange_query_id())
+            .map(|temp_dir| SpillerDiskConfig::new(temp_dir, enable_dio))
+            .transpose()?;
+        let config = SpillerConfig {
+            spiller_type: SpillerType::Recluster,
+            location_prefix: ctx.query_id_spill_prefix(),
+            disk_spill,
+            use_parquet: settings.get_spilling_file_format()?.is_parquet(),
+            writer_pool_bytes: settings
+                .get_spill_writer_memory_pool_size_mb()?
+                .saturating_mul(1024 * 1024),
+        };
+        let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
+        let inner = Arc::new(SpillerInner::new(
+            ctx,
+            DataOperator::instance().spill_operator(),
+            config,
+        )?);
+        Ok(Self {
+            inner,
+            memory_settings,
+        })
     }
 
-    fn get_spill_layout(&self, location: &Location) -> Option<Layout> {
-        match location {
-            Location::Remote(_) => self.ctx.as_ref().get_spill_layout(location),
-            Location::Local(temp_path) => self.local_files.read().unwrap().get(temp_path).cloned(),
-        }
+    pub fn memory_settings(&self) -> &MemorySettings {
+        &self.memory_settings
     }
 }
 
-#[derive(Clone)]
-pub struct SortSpillerImpl(Arc<SpillerInner<SortAdapter>>);
-
 #[async_trait::async_trait]
-impl SortSpiller for SortSpillerImpl {
-    async fn spill(&self, data_block: DataBlock) -> Result<Location> {
-        self.0.spill(vec![data_block]).await
+impl DataBlockSpill for ReclusterSpiller {
+    async fn merge_and_spill(&self, data_block: Vec<DataBlock>) -> Result<Location> {
+        self.inner.spill(data_block).await
     }
 
     async fn restore(&self, location: &Location) -> Result<DataBlock> {
-        self.0.read_spilled_file(location).await
-    }
-
-    fn remove_local_file(&self, local: &TempPath) {
-        SortSpillerImpl::remove_local_file(self, local);
-    }
-
-    fn memory_settings(&self) -> &MemorySettings {
-        &self.0.adapter.memory_settings
-    }
-}
-
-impl SortSpillerImpl {
-    pub fn new(ctx: Arc<QueryContext>, operator: Operator, config: SpillerConfig) -> Result<Self> {
-        Ok(SortSpillerImpl(Arc::new(SpillerInner::new(
-            SortAdapter {
-                memory_settings: MemorySettings::from_sort_settings(&ctx)?,
-                ctx,
-                local_files: Default::default(),
-            },
-            operator,
-            config,
-        )?)))
-    }
-
-    pub fn remove_local_file(&self, local: &TempPath) -> Option<Layout> {
-        self.0.adapter.local_files.write().unwrap().remove(local)
+        self.inner.read_spilled_file(location).await
     }
 }
 

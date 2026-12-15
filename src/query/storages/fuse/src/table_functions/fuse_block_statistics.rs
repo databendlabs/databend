@@ -33,6 +33,8 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::variant::cast_scalar_to_variant;
+use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SpatialStatistics;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -101,7 +103,7 @@ impl TableMetaFunc for FuseBlockStatistics {
         .max(1);
         'outer: for chunk in snapshot.segments.chunks(chunk_size) {
             let segments = segments_io
-                .read_segments::<SegmentInfo>(chunk, true)
+                .read_segments::<SegmentInfo>(chunk, CachePolicy::DEFAULT)
                 .await?;
             for segment in segments {
                 let segment = segment?;
@@ -113,10 +115,9 @@ impl TableMetaFunc for FuseBlockStatistics {
                         .spatial_stats
                         .as_ref()
                         .map(|stats| stats.iter().collect::<BTreeMap<_, _>>());
-                    let vector_stats = block
-                        .vector_stats
-                        .as_ref()
-                        .map(|stats| stats.iter().collect::<BTreeMap<_, _>>());
+                    let vector_stats = block.all_vector_column_statistics();
+                    let vector_stats = (!vector_stats.is_empty())
+                        .then(|| vector_stats.into_iter().collect::<BTreeMap<_, _>>());
 
                     for (column_id, column_stat) in col_stats {
                         let Ok(field) = schema.field_of_column_id(*column_id) else {
@@ -199,7 +200,7 @@ impl TableMetaFunc for FuseBlockStatistics {
 }
 
 fn build_column_statistics_variant(
-    column_stat: &databend_storages_common_table_meta::meta::ColumnStatistics,
+    column_stat: &ColumnStatistics,
     field_type: TableDataType,
     func_ctx: &FunctionContext,
 ) -> Vec<u8> {
@@ -308,7 +309,11 @@ fn build_vector_statistics_variant(
     build_variant(scalar, &data_type, func_ctx)
 }
 
-fn build_variant(scalar: Scalar, data_type: &TableDataType, func_ctx: &FunctionContext) -> Vec<u8> {
+pub(crate) fn build_variant(
+    scalar: Scalar,
+    data_type: &TableDataType,
+    func_ctx: &FunctionContext,
+) -> Vec<u8> {
     let mut buf = Vec::new();
     cast_scalar_to_variant(scalar.as_ref(), &func_ctx.tz, &mut buf, Some(data_type));
     buf

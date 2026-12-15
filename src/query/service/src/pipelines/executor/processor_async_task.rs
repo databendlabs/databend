@@ -21,7 +21,6 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
@@ -37,59 +36,16 @@ use petgraph::prelude::NodeIndex;
 use tokio::time::sleep;
 
 use crate::pipelines::executor::CompletedAsyncTask;
-use crate::pipelines::executor::QueriesExecutorTasksQueue;
 use crate::pipelines::executor::QueryExecutorTasksQueue;
 use crate::pipelines::executor::RunningGraph;
 use crate::pipelines::executor::WorkersCondvar;
 
 const TARGET_DUMP_GRAPH: &str = "databend::log::dump_graph";
 
-pub enum ExecutorTasksQueue {
-    QueryExecutorTasksQueue(Arc<QueryExecutorTasksQueue>),
-    QueriesExecutorTasksQueue(Arc<QueriesExecutorTasksQueue>),
-}
-
-impl ExecutorTasksQueue {
-    pub fn get_finished_notify(&self) -> Arc<WatchNotify> {
-        match &self {
-            ExecutorTasksQueue::QueryExecutorTasksQueue(executor) => executor.get_finished_notify(),
-            ExecutorTasksQueue::QueriesExecutorTasksQueue(executor) => {
-                executor.get_finished_notify()
-            }
-        }
-    }
-    pub fn active_workers(&self) -> usize {
-        match &self {
-            ExecutorTasksQueue::QueryExecutorTasksQueue(executor) => executor.active_workers(),
-            ExecutorTasksQueue::QueriesExecutorTasksQueue(executor) => executor.active_workers(),
-        }
-    }
-    pub fn is_finished(&self) -> bool {
-        match &self {
-            ExecutorTasksQueue::QueryExecutorTasksQueue(executor) => executor.is_finished(),
-            ExecutorTasksQueue::QueriesExecutorTasksQueue(executor) => executor.is_finished(),
-        }
-    }
-    pub fn completed_async_task(&self, condvar: Arc<WorkersCondvar>, task: CompletedAsyncTask) {
-        match &self {
-            ExecutorTasksQueue::QueryExecutorTasksQueue(executor) => {
-                executor.completed_async_task(condvar, task)
-            }
-            ExecutorTasksQueue::QueriesExecutorTasksQueue(executor) => {
-                executor.completed_async_task(condvar, task)
-            }
-        }
-    }
-
-    pub fn is_queries_executor(&self) -> bool {
-        matches!(self, ExecutorTasksQueue::QueriesExecutorTasksQueue(_))
-    }
-}
-
 pub struct ProcessorAsyncTask {
     worker_id: usize,
     processor_id: NodeIndex,
-    queue: Arc<ExecutorTasksQueue>,
+    queue: Arc<QueryExecutorTasksQueue>,
     workers_condvar: Arc<WorkersCondvar>,
     instant: Instant,
     last_nanos: usize,
@@ -102,16 +58,12 @@ impl ProcessorAsyncTask {
         query_id: Arc<String>,
         worker_id: usize,
         processor: ProcessorPtr,
-        queue: Arc<ExecutorTasksQueue>,
+        queue: Arc<QueryExecutorTasksQueue>,
         workers_condvar: Arc<WorkersCondvar>,
         graph: Arc<RunningGraph>,
         inner: Inner,
     ) -> ProcessorAsyncTask {
-        let finished_notify = if queue.is_queries_executor() {
-            graph.get_finished_notify()
-        } else {
-            queue.get_finished_notify()
-        };
+        let finished_notify = queue.get_finished_notify();
 
         let inner = async move {
             let left = Box::pin(inner);

@@ -16,19 +16,20 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
+use databend_common_config::default_server_memory_limit;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
-use once_cell::sync::OnceCell;
 
 use super::settings_getter_setter::SpillFileFormat;
 
-static DEFAULT_SETTINGS: OnceCell<Arc<DefaultSettings>> = OnceCell::new();
+static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
 #[allow(dead_code)]
@@ -130,7 +131,7 @@ impl DefaultSettings {
     pub fn instance() -> Result<Arc<DefaultSettings>> {
         Ok(Arc::clone(DEFAULT_SETTINGS.get_or_try_init(|| -> Result<Arc<DefaultSettings>> {
             let num_cpus = Self::num_cpus();
-            let max_memory_usage = Self::max_memory_usage()?;
+            let max_memory_usage = Self::max_memory_usage();
             let max_query_memory_usage = max_memory_usage / 2;
             let recluster_block_size = Self::recluster_block_size(max_memory_usage);
             let default_max_storage_io_requests = Self::storage_io_requests(num_cpus);
@@ -181,12 +182,26 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=256)),
                 }),
+                ("enable_experimental_clone_table", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enables experimental CREATE TABLE ... CLONE. Clone table data integrity and safety are not guaranteed in mixed-version deployments.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("max_vacuum_threads", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Sets the maximum number of threads to execute vacuum operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=3)),
+                }),
+                ("storage_delete_batch_size", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1000),
+                    desc: "Sets the number of object keys deleted per batch delete request (e.g. S3 DeleteObjects). Larger values reduce request count; defaults to the S3 batch limit of 1000.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=1000)),
                 }),
                 ("max_memory_usage", DefaultSettingValue {
                     value: UserSettingValue::UInt64(max_memory_usage),
@@ -245,13 +260,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
-                ("enable_group_by_column_first", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Resolve GROUP BY names to input columns before SELECT aliases. Disabled by default for compatibility.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("max_storage_io_requests", DefaultSettingValue {
                     value: UserSettingValue::UInt64(default_max_storage_io_requests),
                     desc: "Sets the maximum number of concurrent storage I/O requests.",
@@ -260,16 +268,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
                 ("storage_io_min_bytes_for_seek", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(48),
-                    desc: "Sets the minimum byte size of data that must be read from storage in a single I/O operation \
-                when seeking a new location in the data file.",
+                    value: UserSettingValue::UInt64(256 * 1024),
+                    desc: "Sets the maximum byte gap between two storage ranges that can be coalesced into a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512 * 1024),
-                    desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
+                    value: UserSettingValue::UInt64(8 * 1024 * 1024),
+                    desc: "Sets the maximum byte size of coalesced column ranges that can be read from storage in a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -280,6 +287,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("flight_query_leak_timeout_secs", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(180),
+                    desc: "Sets the maximum time in seconds a node waits after a distributed query environment is initialized for the coordinator to start the query. Once exceeded, the query is treated as leaked and cleaned up. Raise it when fragment preparation (e.g. lazy block pruning of a large DELETE across many nodes) takes longer than the default.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=u64::MAX)),
                 }),
                 ("flight_client_keep_alive_time_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -400,6 +414,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("allow_unsupported_ident_case_settings", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Set to 1 to allow unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0, which is not supported: its behavior is undefined and can change in any version.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("sql_dialect", DefaultSettingValue {
                     value: UserSettingValue::String("PostgreSQL".to_owned()),
                     desc: "Sets the SQL dialect. Available values include \"PostgreSQL\", \"MySQL\",  \"Experimental\", \"Prql\", and \"Hive\".",
@@ -456,6 +477,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("filter_and_strategy", DefaultSettingValue {
+                    value: UserSettingValue::String("independent".to_owned()),
+                    desc: "How estimated selectivities of AND-ed filter predicates are combined: independent (multiply estimates for predicates on distinct columns, min within a column) or min (narrowest single predicate, the historical behaviour).",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::String(vec!["independent".into(), "min".into()])),
+                }),
                 ("disable_join_reorder", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Disable join reorder optimization.",
@@ -469,6 +497,34 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("enable_top_n", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables the fused TopN algorithm for ORDER BY with LIMIT.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_aggregate_final_top_n", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Lets the final aggregation of a GROUP BY ordered by aggregate results with a LIMIT of at most max_push_down_limit output only the first rows of each hash table.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_heavy_hitter_aggregate", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Optimizes a local GROUP BY of one key ordered by COUNT(*) DESC with a LIMIT using bounded heavy-hitter counting: proven exact counts return after one pass, otherwise only candidate keys or, failing that, every row is aggregated. 0 disables it, 1 applies cost heuristics, 2 skips the cost heuristics.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=2)),
+                }),
+                ("enable_partitioned_count_distinct", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Counts the distinct values of one integer, Date, Timestamp or string column on a single node, in total or per group of integer, Date or Timestamp columns that pack into 64 bits, strings by their 128-bit hash, by routing the values and groups by their hash to buckets whose hash sets fit in the CPU cache, so that only the counts of the buckets are summed. Spills the routed values under the memory limits of the aggregation.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("join_spilling_memory_ratio", DefaultSettingValue {
                     value: UserSettingValue::UInt64(60),
@@ -489,7 +545,7 @@ impl DefaultSettings {
                     desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                    range: Some(SettingRange::Numeric(0..=16)),
                 }),
                 ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(512),
@@ -533,6 +589,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_mutation_in_place_update", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("max_cte_recursive_depth", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
                     desc: "Max recursive depth for recursive cte",
@@ -556,7 +619,7 @@ impl DefaultSettings {
                 }),
                 ("nested_loop_join_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10000),
-                    desc: "Set the threshold for use nested loop join. Setting it to 0 disable nested loop join.",
+                    desc: "Deprecated; retained for compatibility and has no effect.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -591,7 +654,7 @@ impl DefaultSettings {
                 }),
                 ("join_runtime_filter_selectivity_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10),
-                    desc: "Selectivity threshold (percentage) for bloom join runtime filters. Bloom filters are enabled when (build_rows / build_table_rows * 100) < threshold. Default 10 means 10%.",
+                    desc: "Initial bloom join runtime-filter threshold (percentage). Enable bloom if build rows are below this percentage of either known build-table rows or a single trusted probe target's table rows. Missing or zero denominators do not qualify. Default 10 means 10%; low-yield bloom may later be disabled by runtime sampling.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
@@ -646,8 +709,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("grouping_sets_to_union", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enables grouping sets to union.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_cascading_grouping_sets", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Builds hierarchical grouping sets from the closest available parent grouping.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -668,7 +738,7 @@ impl DefaultSettings {
                 }),
                 ("hide_options_in_show_create_table", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Hides table-relevant information, such as SNAPSHOT_LOCATION and STORAGE_FORMAT, at the end of the result of SHOW TABLE CREATE.",
+                    desc: "Hides table-relevant information, such as SNAPSHOT_LOCATION and STORAGE_FORMAT, at the end of SHOW CREATE TABLE and SHOW CREATE MATERIALIZED VIEW.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -807,6 +877,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::String(vec!["before_partial".into(), "before_merge".into()])),
                 }),
+                ("partial_aggregate_mode", DefaultSettingValue {
+                    value: UserSettingValue::String(String::from("auto")),
+                    desc: "Partial aggregation mode. 'auto' adapts per thread at runtime; 'bypass' forwards every row to the final aggregation.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::String(vec!["auto".into(), "bypass".into()])),
+                }),
                 ("lazy_read_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
                     desc: "Sets the maximum LIMIT in a query to enable lazy read optimization. Setting it to 0 disables the optimization.",
@@ -865,13 +942,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("deduplicate_label", DefaultSettingValue {
-                    value: UserSettingValue::String("".to_owned()),
-                    desc: "Sql duplicate label for deduplication.",
-                    mode: SettingMode::Write,
-                    scope: SettingScope::Both,
-                    range: None,
-                }),
                 ("enable_distributed_copy_into", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables distributed execution for the 'COPY INTO'.",
@@ -902,7 +972,7 @@ impl DefaultSettings {
                 }),
                 ("enable_distributed_compact", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "Enables distributed execution of table compaction.",
+                    desc: "Deprecated; retained for compatibility and has no effect.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -946,6 +1016,20 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_materialized_view_rewrite", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables rewriting queries to scan matching materialized views.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_partial_update_dual_write", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -972,7 +1056,7 @@ impl DefaultSettings {
                     desc: "The maximum number of segments that can be reclustered automatically triggered after write.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(2..=u64::MAX)),
+                    range: Some(SettingRange::Numeric(2..=128)),
                 }),
                 ("use_parquet2", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -1001,6 +1085,34 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_recluster_inverted_index_merge", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Reuse compatible inverted indexes during recluster.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_recluster_multiway_merge", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable streaming multiway merge for horizontal recluster MergeBlocks tasks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_range_recluster", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("recluster_depth_reduction", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Percentage of the overlap depth a recluster MergeBlocks task must still remove when it writes several ordered runs in parallel instead of one; 0 disables parallel runs.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=100)),
                 }),
                 ("recluster_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(12 * 60 * 60),
@@ -1042,7 +1154,7 @@ impl DefaultSettings {
                 }),
                 ("enable_distributed_recluster", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Enable distributed execution of table recluster.",
+                    desc: "Deprecated; retained for compatibility and has no effect.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1118,6 +1230,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
+                ("enable_encoded_columns", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental. Fuse scans keep columns in compact encoded forms (frame of reference for integers, Date, Timestamp and Decimal; dictionary, reusing the Parquet dictionary for String) in memory and in the column array cache. Intended for use with the deserialized column cache; without it, only the Parquet dictionaries of String columns are kept, as building the other encodings for a single use costs more than it saves.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("numeric_cast_option", DefaultSettingValue {
                     value: UserSettingValue::String("rounding".to_string()),
                     desc: "Set numeric cast mode as \"rounding\" or \"truncating\".",
@@ -1125,16 +1244,16 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::String(vec!["rounding".into(), "truncating".into()])),
                 }),
-                ("enable_experimental_rbac_check", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "experiment setting enable stage and udf privilege check(enable by default).",
+                ("enable_table_snapshot_stats", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable analyze table statistics for snapshots",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_table_snapshot_stats", DefaultSettingValue {
+                ("enable_table_schema_refresh", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "Enable analyze table statistics for snapshots",
+                    desc: "Refresh table schemas from storage when listing system.tables, system.columns, or system.statistics, and refresh system.tables statistics. This reflects changes invisible to the meta server (currently only read-only ATTACH tables). Disabled by default; refreshing an ATTACH table may require multiple storage requests.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1146,18 +1265,25 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_experimental_connection_privilege_check", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "experiment setting enable connection object privilege check(disable by default).",
+                (crate::ENABLE_EXPERIMENTAL_RBAC_CHECK, DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable stage and UDF privilege checks and object visibility filters.",
                     mode: SettingMode::Both,
-                    scope: SettingScope::Both,
+                    scope: SettingScope::Global,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_experimental_sequence_privilege_check", DefaultSettingValue {
+                (crate::ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK, DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "experiment setting enable sequence object privilege check(disable by default).",
+                    desc: "Enable Connection object privilege checks. At 0, retain legacy SUPER management and skip named Connection usage checks.",
                     mode: SettingMode::Both,
-                    scope: SettingScope::Both,
+                    scope: SettingScope::Global,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                (crate::ENABLE_EXPERIMENTAL_SEQUENCE_PRIVILEGE_CHECK, DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Enable Sequence object privilege checks. At 0, retain legacy SUPER management, list all sequences and skip nextval checks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Global,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_expand_roles", DefaultSettingValue {
@@ -1183,21 +1309,49 @@ impl DefaultSettings {
                 }),
                 ("hash_shuffle_rows_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(8192),
-                    desc: "Sets the max rows threshold for hash shuffle block partition stream.",
+                    desc: "Sets the target rows of the blocks a hash shuffle receiver outputs; smaller received blocks are concatenated. 0 disables the row limit.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("hash_shuffle_bytes_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(4 * 1024 * 1024),
-                    desc: "Sets the max bytes threshold for hash shuffle block partition stream.",
+                    desc: "Sets the target bytes of the blocks a hash shuffle receiver outputs; smaller received blocks are concatenated. 0 disables the byte limit.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                ("hash_shuffle_send_buffer_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(256 * 1024 * 1024),
+                    desc: "Sets the bytes all senders of one hash shuffle on a node may buffer; each sender sends all its partitions once it holds its share, and buffers up to its share again while they are sending. Each destination thread then gets about this value / (nodes x threads^2) bytes per send, so raise it on clusters with many nodes and threads: the memory of a node grows with it, but not with the number of nodes.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=u64::MAX)),
+                }),
+                ("exchange_frame_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1024 * 1024),
+                    desc: "Sets the maximum bytes of one network frame sent to a node by broadcast and hash shuffle exchanges, at most 4 MiB; up to 4 frames are in flight to a node. Frames are smaller when exchange_send_queue_bytes is shared by many nodes.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=u32::MAX as u64)),
+                }),
+                ("exchange_send_queue_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(64 * 1024 * 1024),
+                    desc: "Sets the bytes one broadcast or hash shuffle exchange may queue or have in flight for sending on a node.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=u32::MAX as u64)),
+                }),
+                ("exchange_recv_queue_bytes", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(64 * 1024 * 1024),
+                    desc: "Sets the bytes one broadcast or hash shuffle exchange may queue for receiving on a node, shared evenly by its sending nodes.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(1..=u32::MAX as u64)),
+                }),
                 ("enable_refresh_aggregating_index_after_write", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Refresh aggregating index after new data written",
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Deprecated: aggregating index refresh is disabled",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1230,9 +1384,23 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_timestamp_ntz", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: allow the TIMESTAMP_NTZ (wall-clock timestamp without timezone) type in casts and column definitions. Default: 0 (off).",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("disable_variant_check", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Disable variant check to allow insert invalid JSON values",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_parse_json_variant_reparse", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Re-serialize and re-parse VARIANT inputs of parse_json/try_parse_json to repair legacy invalid JSONB values. Set to 0 to return the VARIANT value as is.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1272,13 +1440,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
-                }),
-                ("use_legacy_query_executor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Fallback to legacy query executor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_decimal_sum_widening", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -1458,6 +1619,34 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_partition_cache_affinity", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Send each partition shuffled by hash to the node whose disk cache holds it from earlier queries, unless that node already has its share of the query's partitions. Off: partitions sorted by hash are cut into even slices, so a partition's node depends on the other partitions the query reads.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_segment_zone_map", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Maintain segment zone maps (per-segment min/max of every column) after each committed recluster round. Turn off to stop building them; existing zone maps stay usable. A table opts out with the table option enable_segment_zone_map = 0.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_segment_zone_map_pruning", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Use a table's segment zone map, if it has one, to skip segments before reading segment info. Turn off to read every segment as before.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("segment_zone_map_full_segment_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(50),
+                    desc: "Refresh a table's segment zone map after a recluster round once more than this many full segments are estimated to be missing from it.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
                 ("enable_prune_pipeline", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable pruning pipeline",
@@ -1485,6 +1674,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=10)),
+                }),
+                ("enable_flight_control_channel_reuse", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Reuses one connection per node for the setup requests of distributed queries, instead of opening a new connection for each request.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("network_policy", DefaultSettingValue {
                     value: UserSettingValue::String("".to_owned()),
@@ -1521,6 +1717,13 @@ impl DefaultSettings {
                     scope: SettingScope::Session,
                     range: None,
                 }),
+                ("enable_condition_cache", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_prune_cache", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the pruning result",
@@ -1528,19 +1731,26 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_proxy_bloom_pruning", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Enable bloom index pruning during PROXY lightweight route estimation. Disabled by default to keep routing cheap.",
+                ("vector_refine_factor", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(2),
+                    desc: "Refines limit * factor vector index candidates with the FP16 data of indexes created with refine = true. 0 disables refinement; 1 only reorders the results.",
                     mode: SettingMode::Both,
-                    scope: SettingScope::Session,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=16)),
                 }),
-                ("proxy_routing_model", DefaultSettingValue {
-                    value: UserSettingValue::String("statistics".to_string()),
-                    desc: "Controls how PROXY chooses a target table. 'statistics' estimates route cost with lightweight pruning; 'prefix' matches predicates against the target cluster key prefix.",
+                ("vector_search_ef", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
                     mode: SettingMode::Both,
-                    scope: SettingScope::Session,
-                    range: Some(SettingRange::String(vec!["statistics".into(), "prefix".into()])),
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("copy_dedup_full_path_by_default", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -1628,7 +1838,7 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
                 ("enable_experimental_virtual_column", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enables experimental virtual column",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
@@ -1650,10 +1860,10 @@ impl DefaultSettings {
                 }),
                 ("queries_queue_retry_timeout", DefaultSettingValue {
                     value: UserSettingValue::UInt64(5 * 60),
-                    desc: "The retry interval for query queue timeout. 0 if never retry.",
+                    desc: "Seconds that a query waits for a slot on one attempt, in a queue kept in meta-service such as a workload group queue, before it gives up its place and enters the queue again at the back. 0 means 365 days.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_experimental_new_join", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
@@ -1662,12 +1872,12 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("s3_storage_class", DefaultSettingValue {
+                ("experimental_s3_storage_class", DefaultSettingValue {
                     value: {
                         let storage_class = Self::extract_s3_storage_class_config(&global_conf).unwrap_or_default();
                         UserSettingValue::String(storage_class.to_string())
                     },
-                    desc: "Default s3 storage class",
+                    desc: "Experimental. S3 storage class used when writing new data of external fuse tables. Internal tables always follow the storage class of the server configuration.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::String(vec![S3StorageClass::Standard.to_string(), S3StorageClass::IntelligentTiering.to_string()])),
@@ -1692,13 +1902,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("force_aggregate_shuffle_mode", DefaultSettingValue {
-                    value: UserSettingValue::String(String::from("auto")),
-                    desc: "For testing only. Shuffle mode for aggregation. Options are 'auto', 'row', 'bucket'. Default is 'auto'.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::String(vec!["auto".into(),"row".into(), "bucket".into()])),
                 }),
             ]);
 
@@ -1770,16 +1973,13 @@ impl DefaultSettings {
         }
     }
 
-    fn max_memory_usage() -> Result<u64> {
-        let memory_info = sys_info::mem_info().map_err(ErrorCode::from_std_error)?;
-
-        Ok(match GlobalConfig::try_get_instance() {
-            None => 1024 * memory_info.total * 80 / 100,
-            Some(conf) => match conf.query.common.max_server_memory_usage {
-                0 => 1024 * memory_info.total * 80 / 100,
-                max_server_memory_usage => max_server_memory_usage,
-            },
-        })
+    /// The server memory limit, so that the spill thresholds derived from it stay below the
+    /// limit the allocator enforces.
+    fn max_memory_usage() -> u64 {
+        match GlobalConfig::try_get_instance() {
+            None => default_server_memory_limit(),
+            Some(conf) => conf.server_memory_limit(),
+        }
     }
 
     fn recluster_block_size(max_memory_usage: u64) -> u64 {

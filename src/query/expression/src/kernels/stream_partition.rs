@@ -18,14 +18,17 @@ use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_column::buffer::Buffer;
 use databend_common_column::types::Index;
+use databend_common_exception::Result;
 
 use crate::BlockEntry;
 use crate::Column;
 use crate::ColumnBuilder;
 use crate::DataBlock;
+use crate::Scalar;
 use crate::types::AnyType;
 use crate::types::ArrayColumn;
 use crate::types::BinaryColumn;
+use crate::types::DataType;
 use crate::types::DecimalColumn;
 use crate::types::DecimalColumnBuilder;
 use crate::types::NullableColumn;
@@ -43,9 +46,237 @@ use crate::types::string::StringColumnBuilder;
 use crate::with_decimal_type;
 use crate::with_number_mapped_type;
 
+/// Bytes a constant takes once it is copied into a builder, as
+/// `base + rows * per_64_rows / 64`.
+#[derive(Clone, Copy)]
+struct ExpandedSize {
+    base: usize,
+    per_64_rows: usize,
+}
+
+impl ExpandedSize {
+    fn measure(scalar: &Scalar, data_type: &DataType) -> Self {
+        let size = |rows| {
+            let mut builder = ColumnBuilder::with_capacity(data_type, rows);
+            copy_const(scalar, data_type, rows, &mut builder);
+            builder.memory_size()
+        };
+        let (size_64, size_128) = (size(64), size(128));
+        let per_64_rows = size_128.saturating_sub(size_64);
+        ExpandedSize {
+            base: size_64.saturating_sub(per_64_rows),
+            per_64_rows,
+        }
+    }
+
+    fn of(&self, rows: usize) -> usize {
+        self.base + rows * self.per_64_rows / 64
+    }
+}
+
+/// The rows of one column waiting in a partition. A column whose rows so far
+/// are all the same constant stays a constant instead of being copied.
+enum PendingColumn {
+    /// No rows. `data_type` and `capacity` are those of the next builder.
+    Empty {
+        data_type: DataType,
+        capacity: usize,
+    },
+    Const {
+        scalar: Scalar,
+        data_type: DataType,
+        rows: usize,
+        // Counted as if copied, so blocks are cut where they would be if the
+        // constant had been expanded.
+        size: ExpandedSize,
+    },
+    Builder(ColumnBuilder),
+}
+
+impl PendingColumn {
+    /// Add `rows` of a constant if they can stay constant: no rows yet, or
+    /// only rows of the same constant. Returns false otherwise.
+    fn try_push_const(
+        &mut self,
+        scalar: &Scalar,
+        data_type: &DataType,
+        rows: usize,
+        size: &mut impl FnMut() -> ExpandedSize,
+    ) -> bool {
+        match self {
+            PendingColumn::Empty {
+                data_type: expected,
+                ..
+            } if expected == data_type => {
+                *self = PendingColumn::Const {
+                    scalar: scalar.clone(),
+                    data_type: data_type.clone(),
+                    rows,
+                    size: size(),
+                };
+                true
+            }
+            PendingColumn::Const {
+                scalar: pending,
+                data_type: pending_type,
+                rows: pending_rows,
+                ..
+            } if pending == scalar
+                && pending_type == data_type
+                // SQL equality alone cannot prove that presentation offsets are identical.
+                && !data_type.contains_timestamp_tz() =>
+            {
+                *pending_rows += rows;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn push_column<I: Index>(&mut self, indices: &[I], column: &Column) {
+        copy_column(indices, column, self.builder(indices.len()));
+    }
+
+    /// Add every row of `column`, in order.
+    fn append_column(&mut self, column: &Column) {
+        let builder = self.builder(column.len());
+        if builder.data_type() == column.data_type() {
+            builder.append_column(column);
+        } else {
+            // Such as an `Array` column into an `EmptyArray` builder, which
+            // only `copy_column` turns into an `Array` builder.
+            let indices = (0..column.len() as u32).collect::<Vec<_>>();
+            copy_column(&indices, column, builder);
+        }
+    }
+
+    /// Add `rows` of a constant, kept a constant when it can be.
+    fn append_const(
+        &mut self,
+        scalar: &Scalar,
+        data_type: &DataType,
+        rows: usize,
+        size: &mut impl FnMut() -> ExpandedSize,
+    ) {
+        if !self.try_push_const(scalar, data_type, rows, size) {
+            let column = ColumnBuilder::repeat(&scalar.as_ref(), rows, data_type).build();
+            self.append_column(&column);
+        }
+    }
+
+    /// Turn the pending rows into a builder with room for `additional` more.
+    fn builder(&mut self, additional: usize) -> &mut ColumnBuilder {
+        match self {
+            PendingColumn::Empty {
+                data_type,
+                capacity,
+            } => {
+                let builder = ColumnBuilder::with_capacity(data_type, (*capacity).max(additional));
+                *self = PendingColumn::Builder(builder);
+            }
+            PendingColumn::Const {
+                scalar,
+                data_type,
+                rows,
+                ..
+            } => {
+                let mut builder = ColumnBuilder::with_capacity(data_type, *rows + additional);
+                copy_const(scalar, data_type, *rows, &mut builder);
+                *self = PendingColumn::Builder(builder);
+            }
+            PendingColumn::Builder(_) => {}
+        }
+        match self {
+            PendingColumn::Builder(builder) => builder,
+            _ => unreachable!(),
+        }
+    }
+
+    fn memory_size(&self) -> usize {
+        match self {
+            PendingColumn::Empty { .. } => 0,
+            PendingColumn::Const { rows, size, .. } => size.of(*rows),
+            PendingColumn::Builder(builder) => builder.memory_size(),
+        }
+    }
+
+    /// Take the pending rows. The next builder gets room for as many rows when
+    /// `keep_capacity` is set.
+    fn take(&mut self, keep_capacity: bool) -> BlockEntry {
+        let placeholder = PendingColumn::Empty {
+            data_type: DataType::Null,
+            capacity: 0,
+        };
+        let (entry, data_type, rows) = match std::mem::replace(self, placeholder) {
+            PendingColumn::Empty { data_type, .. } => {
+                let entry = ColumnBuilder::with_capacity(&data_type, 0).build().into();
+                (entry, data_type, 0)
+            }
+            PendingColumn::Const {
+                scalar,
+                data_type,
+                rows,
+                ..
+            } => {
+                let entry = BlockEntry::new_const_column(data_type.clone(), scalar, rows);
+                (entry, data_type, rows)
+            }
+            PendingColumn::Builder(builder) => {
+                let data_type = builder.data_type();
+                let rows = builder.len();
+                (builder.build().into(), data_type, rows)
+            }
+        };
+        *self = PendingColumn::Empty {
+            data_type,
+            capacity: if keep_capacity { rows } else { 0 },
+        };
+        entry
+    }
+}
+
+/// Copy `rows` of a constant into `to` row by row, as a column of the constant
+/// would be copied, so the builder ends up as if the constant had been expanded.
+fn copy_const(scalar: &Scalar, data_type: &DataType, rows: usize, to: &mut ColumnBuilder) {
+    let column = ColumnBuilder::repeat(&scalar.as_ref(), rows, data_type).build();
+    let indices = (0..rows as u32).collect::<Vec<_>>();
+    copy_column(&indices, &column, to);
+}
+
+/// The expanded size of the last constant seen in a column.
+type ConstSize = Option<(Scalar, DataType, ExpandedSize)>;
+
+fn cached_const_size(cache: &mut ConstSize, scalar: &Scalar, data_type: &DataType) -> ExpandedSize {
+    if let Some((s, t, size)) = cache.as_ref()
+        && s == scalar
+        && t == data_type
+    {
+        return *size;
+    }
+    let size = ExpandedSize::measure(scalar, data_type);
+    *cache = Some((scalar.clone(), data_type.clone(), size));
+    size
+}
+
 struct PartitionBlockBuilder {
     num_rows: usize,
-    columns_builder: Vec<ColumnBuilder>,
+    columns: Vec<PendingColumn>,
+}
+
+impl PartitionBlockBuilder {
+    fn memory_size(&self) -> usize {
+        self.columns.iter().map(PendingColumn::memory_size).sum()
+    }
+
+    fn take_block(&mut self, keep_capacity: bool) -> DataBlock {
+        let columns = self
+            .columns
+            .iter_mut()
+            .map(|column| column.take(keep_capacity))
+            .collect();
+        let num_rows = std::mem::take(&mut self.num_rows);
+        DataBlock::new(columns, num_rows)
+    }
 }
 
 pub struct BlockPartitionStream {
@@ -54,6 +285,9 @@ pub struct BlockPartitionStream {
     rows_threshold: usize,
     bytes_threshold: usize,
     partitions: Vec<PartitionBlockBuilder>,
+    // The expanded size of the last constant seen in each column, as the same
+    // constant usually comes in every block.
+    const_sizes: Vec<ConstSize>,
 }
 
 impl BlockPartitionStream {
@@ -76,6 +310,7 @@ impl BlockPartitionStream {
             bytes_threshold,
             initialize: false,
             partitions: vec![],
+            const_sizes: vec![],
         }
     }
 
@@ -84,91 +319,103 @@ impl BlockPartitionStream {
         indices: Vec<u64>,
         block: DataBlock,
         out_ready: bool,
-    ) -> Vec<(usize, DataBlock)> {
+    ) -> Result<Vec<(usize, DataBlock)>> {
         if block.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
+
+        let scatter_indices =
+            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size)?;
 
         if !self.initialize {
             self.initialize = true;
 
             self.partitions.reserve(self.scatter_size);
             for _ in 0..self.scatter_size {
-                let mut columns_builder = Vec::with_capacity(block.num_columns());
-
-                for column in block.columns() {
-                    let data_type = column.data_type();
-                    columns_builder.push(ColumnBuilder::with_capacity(&data_type, 0));
-                }
-
-                let block_builder = PartitionBlockBuilder {
+                let columns = block
+                    .columns()
+                    .iter()
+                    .map(|column| PendingColumn::Empty {
+                        data_type: column.data_type(),
+                        capacity: 0,
+                    })
+                    .collect();
+                self.partitions.push(PartitionBlockBuilder {
                     num_rows: 0,
-                    columns_builder,
-                };
-                self.partitions.push(block_builder);
+                    columns,
+                });
             }
+            self.const_sizes = vec![None; block.num_columns()];
         }
-
-        let columns = block
-            .take_columns()
-            .into_iter()
-            .map(|x| x.to_column())
-            .collect::<Vec<_>>();
-
-        let scatter_indices =
-            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size);
 
         for (partition_id, indices) in scatter_indices.iter().enumerate() {
             self.partitions[partition_id].num_rows += indices.len();
         }
 
-        for (column_idx, column) in columns.into_iter().enumerate() {
-            for (partition_id, indices) in scatter_indices.iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
+        for (column_idx, entry) in block.take_columns().into_iter().enumerate() {
+            match entry {
+                BlockEntry::Const(scalar, data_type, num_rows) => {
+                    let const_size = &mut self.const_sizes[column_idx];
+                    let mut size = || cached_const_size(const_size, &scalar, &data_type);
+                    // Expanded once for the partitions that already hold other
+                    // rows, as every block used to be.
+                    let mut expanded = None;
+                    for (partition_id, indices) in scatter_indices.iter().enumerate() {
+                        if indices.is_empty() {
+                            continue;
+                        }
+                        let column = &mut self.partitions[partition_id].columns[column_idx];
+                        if !column.try_push_const(&scalar, &data_type, indices.len(), &mut size) {
+                            let expanded = expanded.get_or_insert_with(|| {
+                                ColumnBuilder::repeat(&scalar.as_ref(), num_rows, &data_type)
+                                    .build()
+                            });
+                            column.push_column(indices, expanded);
+                        }
+                    }
                 }
-
-                let partition = &mut self.partitions[partition_id];
-                let column_builder = &mut partition.columns_builder[column_idx];
-                copy_column(indices, &column, column_builder);
+                BlockEntry::Column(column) => {
+                    for (partition_id, indices) in scatter_indices.iter().enumerate() {
+                        if indices.is_empty() {
+                            continue;
+                        }
+                        self.partitions[partition_id].columns[column_idx]
+                            .push_column(indices, &column);
+                    }
+                }
             }
-
-            drop(column);
         }
 
         if !out_ready {
-            return vec![];
+            return Ok(vec![]);
         }
 
         let mut ready_blocks = Vec::with_capacity(self.partitions.len());
         for (id, partition) in self.partitions.iter_mut().enumerate() {
-            let memory_size = partition
-                .columns_builder
-                .iter()
-                .map(|x| x.memory_size())
-                .sum::<usize>();
-
-            let rows = partition.num_rows;
-
-            if memory_size >= self.bytes_threshold || rows >= self.rows_threshold {
-                let mut columns = Vec::with_capacity(partition.columns_builder.len());
-                let columns_builder = std::mem::take(&mut partition.columns_builder);
-                partition.columns_builder.reserve(columns_builder.len());
-
-                for column_builder in columns_builder {
-                    let historical_size = column_builder.len();
-                    let data_type = column_builder.data_type();
-                    let new_builder = ColumnBuilder::with_capacity(&data_type, historical_size);
-                    partition.columns_builder.push(new_builder);
-                    columns.push(BlockEntry::from(column_builder.build()));
-                }
-
-                partition.num_rows = 0;
-                ready_blocks.push((id, DataBlock::new(columns, rows)));
+            if partition.memory_size() >= self.bytes_threshold
+                || partition.num_rows >= self.rows_threshold
+            {
+                ready_blocks.push((id, partition.take_block(true)));
             }
         }
 
-        ready_blocks
+        Ok(ready_blocks)
+    }
+
+    /// Bytes buffered in all partitions, with pending constants counted as if
+    /// they had been expanded.
+    pub fn memory_size(&self) -> usize {
+        self.partitions
+            .iter()
+            .map(PartitionBlockBuilder::memory_size)
+            .sum()
+    }
+
+    /// Drops every partition builder, including the capacity a flush reserves
+    /// for partitions that received no rows since. Call once the stream ends.
+    pub fn reset(&mut self) {
+        self.initialize = false;
+        self.partitions = vec![];
     }
 
     pub fn partition_ids(&self) -> Vec<usize> {
@@ -200,21 +447,7 @@ impl BlockPartitionStream {
                 continue;
             }
 
-            let mut columns = Vec::with_capacity(partition.columns_builder.len());
-            let columns_builder = std::mem::take(&mut partition.columns_builder);
-            partition.columns_builder.reserve(columns_builder.len());
-
-            for column_builder in columns_builder {
-                let historical_size = column_builder.len();
-                let data_type = column_builder.data_type();
-                let new_builder = ColumnBuilder::with_capacity(&data_type, historical_size);
-                partition.columns_builder.push(new_builder);
-                columns.push(BlockEntry::from(column_builder.build()));
-            }
-
-            let num_rows = partition.num_rows;
-            partition.num_rows = 0;
-            take_blocks.push((id, DataBlock::new(columns, num_rows)));
+            take_blocks.push((id, partition.take_block(true)));
         }
 
         take_blocks
@@ -227,29 +460,109 @@ impl BlockPartitionStream {
 
         let partition = &mut self.partitions[partition_id];
 
-        let num_rows = partition.num_rows;
-
-        if num_rows == 0 {
+        if partition.num_rows == 0 {
             return None;
         }
 
-        let mut columns = Vec::with_capacity(partition.columns_builder.len());
-        let columns_builder = std::mem::take(&mut partition.columns_builder);
-        partition.columns_builder.reserve(columns_builder.len());
+        Some(partition.take_block(false))
+    }
+}
 
-        for column_builder in columns_builder {
-            let data_type = column_builder.data_type();
-            let new_builder = ColumnBuilder::with_capacity(&data_type, 0);
-            partition.columns_builder.push(new_builder);
-            columns.push(BlockEntry::from(column_builder.build()));
+/// Concatenates blocks into blocks of `rows_threshold` rows or
+/// `bytes_threshold` bytes, whichever is reached first: a
+/// `BlockPartitionStream` with one partition, without row indices.
+///
+/// The rows of each block are appended to the column builders as it arrives,
+/// so the block, which can be a slice of a larger one, is not kept. A column
+/// that has been the same constant in every block so far stays a constant,
+/// counted as if expanded. Once a block is sent, the builders of the next one
+/// reserve as many rows.
+pub struct BlockConcatStream {
+    rows_threshold: usize,
+    bytes_threshold: usize,
+    pending: PartitionBlockBuilder,
+    const_sizes: Vec<ConstSize>,
+}
+
+impl BlockConcatStream {
+    pub fn create(rows_threshold: usize, bytes_threshold: usize) -> BlockConcatStream {
+        BlockConcatStream {
+            rows_threshold: if rows_threshold == 0 {
+                usize::MAX
+            } else {
+                rows_threshold
+            },
+            bytes_threshold: if bytes_threshold == 0 {
+                usize::MAX
+            } else {
+                bytes_threshold
+            },
+            pending: PartitionBlockBuilder {
+                num_rows: 0,
+                columns: vec![],
+            },
+            const_sizes: vec![],
+        }
+    }
+
+    /// Appends the rows of `block`, and returns the concatenated block once
+    /// it reaches a threshold.
+    pub fn push(&mut self, block: DataBlock) -> Option<DataBlock> {
+        if block.is_empty() {
+            return None;
         }
 
-        partition.num_rows = 0;
-        Some(DataBlock::new(columns, num_rows))
+        if self.pending.columns.is_empty() {
+            self.pending.columns = block
+                .columns()
+                .iter()
+                .map(|entry| PendingColumn::Empty {
+                    data_type: entry.data_type(),
+                    capacity: 0,
+                })
+                .collect();
+            self.const_sizes = vec![None; block.num_columns()];
+        }
+
+        let rows = block.num_rows();
+        self.pending.num_rows += rows;
+        let columns = self.pending.columns.iter_mut().zip(&mut self.const_sizes);
+        for ((column, const_size), entry) in columns.zip(block.take_columns()) {
+            match entry {
+                BlockEntry::Const(scalar, data_type, _) => {
+                    let mut size = || cached_const_size(const_size, &scalar, &data_type);
+                    column.append_const(&scalar, &data_type, rows, &mut size);
+                }
+                BlockEntry::Column(entry) => column.append_column(&entry),
+            }
+        }
+
+        if self.pending.num_rows >= self.rows_threshold
+            || self.pending.memory_size() >= self.bytes_threshold
+        {
+            return Some(self.pending.take_block(true));
+        }
+        None
+    }
+
+    /// Rows appended and not sent yet.
+    pub fn num_rows(&self) -> usize {
+        self.pending.num_rows
+    }
+
+    /// Returns the rows not sent yet. Call once the input ends.
+    pub fn finish(&mut self) -> Option<DataBlock> {
+        if self.pending.num_rows == 0 {
+            return None;
+        }
+        Some(self.pending.take_block(false))
     }
 }
 
 pub fn copy_column<I: Index>(indices: &[I], from: &Column, to: &mut ColumnBuilder) {
+    if let Column::Encoded(encoded) = from {
+        return copy_column(indices, &encoded.decode(), to);
+    }
     match to {
         ColumnBuilder::EmptyArray { len } => match from {
             Column::EmptyArray { .. } => *len += indices.len(),
@@ -390,7 +703,13 @@ pub fn copy_column<I: Index>(indices: &[I], from: &Column, to: &mut ColumnBuilde
             (ColumnBuilder::Interval(builder), Column::Interval(column)) => {
                 copy_primitive_type(builder, column, indices);
             }
+            (ColumnBuilder::TimestampTz(builder), Column::TimestampTz(column)) => {
+                copy_primitive_type(builder, column, indices);
+            }
             (ColumnBuilder::Timestamp(builder), Column::Timestamp(column)) => {
+                copy_primitive_type(builder, column, indices);
+            }
+            (ColumnBuilder::TimestampNtz(builder), Column::TimestampNtz(column)) => {
                 copy_primitive_type(builder, column, indices);
             }
             (ColumnBuilder::Bitmap(builder), Column::Bitmap(column)) => {
@@ -487,8 +806,8 @@ fn copy_nullable<I: Index>(
     from: &NullableColumn<AnyType>,
     indices: &[I],
 ) {
-    copy_boolean(&mut to.validity, &from.validity, indices);
-    copy_column(indices, &from.column, &mut to.builder)
+    copy_boolean(&mut to.validity, from.validity(), indices);
+    copy_column(indices, from.column(), &mut to.builder)
 }
 
 fn copy_opaque<I: Index>(indices: &[I], builder: &mut OpaqueColumnBuilder, column: &OpaqueColumn) {

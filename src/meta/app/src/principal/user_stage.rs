@@ -391,7 +391,7 @@ impl Display for FileFormatOptions {
                 )?;
                 write!(f, " QUOTE = '{}'", escape_string(&self.quote))?;
                 write!(f, " ESCAPE = '{}'", escape_string(&self.escape))?;
-                write!(f, " SKIP_HEADER = {}", &self.skip_header)?;
+                write!(f, " SKIP_HEADER = {}", self.skip_header)?;
                 write!(f, " NAN_DISPLAY = '{}'", escape_string(&self.nan_display))?;
             }
             StageFileFormatType::Text => {
@@ -500,6 +500,12 @@ impl StageInfo {
     pub fn with_allow_credential_chain(mut self, allow: bool) -> StageInfo {
         self.allow_credential_chain = allow;
         self
+    }
+
+    /// Whether `name` can be used as one directory component of a stage prefix,
+    /// e.g. a user name that backs the user stage `@~`.
+    pub fn is_valid_prefix_name(name: &str) -> bool {
+        !(name.is_empty() || name == "." || name == ".." || name.contains('/'))
     }
 
     /// Get the prefix of stage.

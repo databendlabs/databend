@@ -13,13 +13,10 @@
 // limitations under the License.
 
 use std::fmt::Debug;
-use std::ops::BitAnd;
-use std::ops::BitOr;
-use std::ops::Not;
 use std::sync::Arc;
 
 use databend_common_column::bitmap::Bitmap;
-use databend_common_column::bitmap::MutableBitmap;
+use smallvec::SmallVec;
 
 use super::EvalContext;
 use super::Function;
@@ -30,16 +27,15 @@ use super::FunctionFactoryClosure;
 use super::ScalarFunction;
 use super::ScalarFunctionDomain;
 use crate::Column;
+use crate::ColumnBuilder;
 use crate::Domain;
 use crate::FunctionDomain;
 use crate::FunctionSignature;
 use crate::Scalar;
 use crate::Value;
-use crate::function_stat::DeriveStat;
 use crate::function_stat::ScalarFunctionStat;
 use crate::types::AnyType;
 use crate::types::DataType;
-use crate::types::NullableColumn;
 use crate::types::NullableType;
 use crate::types::ValueType;
 use crate::types::nullable::NullableDomain;
@@ -70,10 +66,14 @@ impl ScalarFunction for Box<dyn ScalarFunction> {
     fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
         (**self).eval(args, ctx)
     }
+
+    fn accepts_encoded_args(&self) -> bool {
+        (**self).accepts_encoded_args()
+    }
 }
 
 impl ScalarFunctionDomain for FunctionDomain<AnyType> {
-    fn domain_eval(&self, ctx: &FunctionContext, domains: &[Domain]) -> FunctionDomain<AnyType> {
+    fn domain_eval(&self, _ctx: &FunctionContext, _domains: &[Domain]) -> FunctionDomain<AnyType> {
         self.clone()
     }
 }
@@ -120,6 +120,7 @@ impl Function {
                 .all(|ty| !ty.is_nullable_or_null())
         );
 
+        let return_type = signature.return_type.clone();
         let signature = FunctionSignature {
             name: signature.name.clone(),
             args_type: signature
@@ -133,16 +134,15 @@ impl Function {
         Function {
             signature,
             eval: FunctionEval::Scalar {
-                calc_domain: Box::new(PassthroughNullableDomain(calc_domain)),
-                eval: Box::new(PassthroughNullable(eval)),
+                calc_domain: Box::new(PassthroughNullableDomain(calc_domain, return_type.clone())),
+                eval: Box::new(PassthroughNullable(eval, return_type)),
                 derive_stat,
             },
         }
     }
 
+    /// Convert evaluation errors to NULL, preserving any NULLs in the original result.
     pub fn error_to_null(self) -> Self {
-        debug_assert!(!self.signature.return_type.is_nullable_or_null());
-
         let mut signature = self.signature;
         let return_type = signature.return_type.wrap_nullable();
         signature.return_type = return_type.clone();
@@ -152,6 +152,9 @@ impl Function {
         let new_calc_domain = Box::new(move |ctx: &FunctionContext, domains: &[Domain]| {
             let domain = calc_domain.domain_eval(ctx, domains);
             match domain {
+                FunctionDomain::Domain(domain @ Domain::Nullable(_)) => {
+                    FunctionDomain::Domain(domain)
+                }
                 FunctionDomain::Domain(domain) => {
                     let new_domain = NullableDomain {
                         has_null: false,
@@ -163,25 +166,31 @@ impl Function {
                     ))
                 }
                 FunctionDomain::Full | FunctionDomain::MayThrow => FunctionDomain::Full,
+                // A row that fails is NULL, and the others keep their domain.
+                FunctionDomain::MayThrowDomain(domain) => {
+                    let value = match domain {
+                        Domain::Nullable(domain) => domain.value,
+                        domain => Some(Box::new(domain)),
+                    };
+                    let new_domain = NullableDomain {
+                        has_null: true,
+                        value,
+                    };
+                    FunctionDomain::Domain(NullableType::<AnyType>::upcast_domain_with_type(
+                        new_domain,
+                        &return_type,
+                    ))
+                }
             }
         });
         let new_eval = Box::new(move |val: &[Value<AnyType>], ctx: &mut EvalContext| {
-            let num_rows = ctx.num_rows;
             let output = eval.eval(val, ctx);
-            if let Some((validity, _)) = ctx.errors.take() {
-                match output {
-                    Value::Scalar(_) => Value::Scalar(Scalar::Null),
-                    Value::Column(column) => {
-                        Value::Column(NullableColumn::new_column(column, validity.into()))
-                    }
-                }
-            } else {
-                match output {
-                    Value::Scalar(scalar) => Value::Scalar(scalar),
-                    Value::Column(column) => Value::Column(NullableColumn::new_column(
-                        column,
-                        Bitmap::new_constant(true, num_rows),
-                    )),
+            // An error of the whole call is not scoped to the active rows: it turns every row
+            // into NULL, and an inactive row may hold any value.
+            match (output, ctx.errors.take()) {
+                (Value::Scalar(_), Some(_)) => Value::Scalar(Scalar::Null),
+                (output, errors) => {
+                    output.wrap_nullable(errors.map(|errors| errors.into_validity(ctx.num_rows)))
                 }
             }
         });
@@ -197,7 +206,7 @@ impl Function {
     }
 }
 
-pub struct PassthroughNullableDomain<T>(pub T);
+pub struct PassthroughNullableDomain<T>(pub T, pub DataType);
 
 impl<T> ScalarFunctionDomain for PassthroughNullableDomain<T>
 where T: ScalarFunctionDomain
@@ -224,7 +233,7 @@ where T: ScalarFunctionDomain
             }
         }
 
-        self.0.domain_eval(ctx, &args_domain).map(|result_domain| {
+        expand_full(self.0.domain_eval(ctx, &args_domain), &self.1).map(|result_domain| {
             let (result_has_null, result_domain) = match result_domain {
                 Domain::Nullable(NullableDomain { has_null, value }) => (has_null, value),
                 domain => (false, Some(Box::new(domain))),
@@ -237,72 +246,75 @@ where T: ScalarFunctionDomain
     }
 }
 
-pub struct PassthroughNullable<T>(pub T);
+/// `Full` as the full domain of `return_type`, so that the nullable variant is NULL only where an
+/// argument is NULL.
+fn expand_full(domain: FunctionDomain<AnyType>, return_type: &DataType) -> FunctionDomain<AnyType> {
+    match domain {
+        FunctionDomain::Full if !return_type.has_generic() => {
+            FunctionDomain::Domain(Domain::full(return_type))
+        }
+        domain => domain,
+    }
+}
+
+/// The nullable variant of the function `T`, whose return type is `DataType`: the call runs for
+/// the rows where no argument is NULL, and the result is NULL where an argument is.
+pub struct PassthroughNullable<T>(pub T, pub DataType);
 
 impl<T> ScalarFunction for PassthroughNullable<T>
 where T: ScalarFunction
 {
     fn eval<'a>(&self, args: &[Value<AnyType>], ctx: &mut EvalContext<'a>) -> Value<AnyType> {
-        type T = NullableType<AnyType>;
-        type Result = AnyType;
-
-        let mut bitmap: Option<MutableBitmap> = None;
-        let mut nonull_args: Vec<Value<Result>> = Vec::with_capacity(args.len());
-
-        let mut len = 1;
+        // The validity of the column arguments, `None` if all arguments are scalars. The bitmap
+        // of the first column is shared, and a second column ANDs into a new one.
+        let mut args_validity: Option<Bitmap> = None;
+        let mut nonull_args: SmallVec<[Value<AnyType>; 4]> = SmallVec::with_capacity(args.len());
         for arg in args {
-            let arg = arg.try_downcast::<T>().unwrap();
             match arg {
-                Value::Scalar(None) => return Value::Scalar(Scalar::Null),
-                Value::Scalar(Some(s)) => {
-                    nonull_args.push(Value::Scalar(s.clone()));
+                Value::Scalar(Scalar::Null) => return Value::Scalar(Scalar::Null),
+                Value::Scalar(scalar) => nonull_args.push(Value::Scalar(scalar.clone())),
+                Value::Column(Column::Nullable(column)) => {
+                    nonull_args.push(Value::Column(column.column().clone()));
+                    let validity = column.validity();
+                    args_validity = Some(match args_validity {
+                        Some(merged) => &merged & validity,
+                        None => validity.clone(),
+                    });
                 }
-                Value::Column(v) => {
-                    len = v.len();
-                    nonull_args.push(Value::Column(v.column.clone()));
-                    bitmap = match bitmap {
-                        Some(m) => Some(m.bitand(&v.validity)),
-                        None => Some(v.validity.clone().make_mut()),
-                    };
+                Value::Column(column) => {
+                    unreachable!("nullable variant expects nullable columns, got {column:?}")
                 }
             }
         }
 
-        let bitmap = match bitmap {
-            Some(bitmap) => bitmap.freeze(),
-            None => Bitmap::new_trued(len),
+        // A call on scalars keeps its value as a scalar for every row, as the caller reads only
+        // its active rows (see `passthrough_output` of the vectorized wrappers).
+        let Some(args_validity) = args_validity else {
+            return match self.0.eval(&nonull_args, ctx) {
+                Value::Column(column) => Value::Column(column.wrap_nullable(None)),
+                scalar => scalar,
+            };
         };
-        if bitmap.null_count() > 0 {
-            ctx.validity = ctx.validity.as_ref().map(|validity| validity & &bitmap);
-        }
-        let results = self.0.eval(&nonull_args, ctx);
-        if let Some((error_bitmap, _)) = ctx.errors.as_mut() {
-            // If the original value is NULL, we can ignore the error.
-            let res = error_bitmap.clone().bitor(&bitmap.not());
-            if res.null_count() == 0 {
-                ctx.errors = None;
-            } else {
-                *error_bitmap = res;
+        let validity = match &ctx.validity {
+            Some(validity) => validity & &args_validity,
+            None => args_validity,
+        };
+        // The call runs for the rows that are not NULL. `validity` stays narrowed to them, so
+        // that the driver of the call scopes its errors to them.
+        ctx.validity = Some(validity.clone());
+        match self.0.eval(&nonull_args, ctx) {
+            Value::Column(column) => Value::Column(column.wrap_nullable(Some(validity))),
+            Value::Scalar(scalar) if scalar.is_null() || validity.null_count() == 0 => {
+                Value::Scalar(scalar)
             }
-        }
-
-        match results {
-            Value::Scalar(s) => {
-                if bitmap.get(0).unwrap() {
-                    Value::Scalar(s)
-                } else {
-                    Value::Scalar(Scalar::Null)
-                }
-            }
-            Value::Column(column) => {
-                let result = match column {
-                    Column::Nullable(box nullable_column) => NullableColumn::new_column(
-                        nullable_column.column,
-                        nullable_column.validity.bitand(&bitmap),
-                    ),
-                    _ => NullableColumn::new_column(column, bitmap),
-                };
-                Value::Column(result)
+            Value::Scalar(_) if validity.true_count() == 0 => Value::Scalar(Scalar::Null),
+            // The column takes the declared return type, as the type of the scalar may not be
+            // inferred from its value, e.g. an empty array.
+            Value::Scalar(scalar) => {
+                let data_type = self.1.remove_generics(ctx.generics);
+                let column =
+                    ColumnBuilder::repeat(&scalar.as_ref(), validity.len(), &data_type).build();
+                Value::Column(column.wrap_nullable(Some(validity)))
             }
         }
     }
@@ -311,7 +323,7 @@ where T: ScalarFunction
 pub struct ImplByEvaluator(pub &'static str);
 
 impl ScalarFunction for ImplByEvaluator {
-    fn eval(&self, args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
+    fn eval(&self, _args: &[Value<AnyType>], _ctx: &mut EvalContext) -> Value<AnyType> {
         unreachable!("`{}` should be handled by the `Evaluator`", self.0)
     }
 }
@@ -339,7 +351,7 @@ impl FunctionFactoryHelper {
             fixed_arg_count: Some(1),
             passthrough_nullable: true,
             create: Box::new(move |params, args: &[DataType]| match args {
-                [DataType::Nullable(box arg0)] => {
+                [DataType::Nullable(deref!(arg0))] => {
                     create(params, arg0).map(|func| Arc::new(func.passthrough_nullable()))
                 }
                 [arg0] => create(params, arg0).map(Arc::new),

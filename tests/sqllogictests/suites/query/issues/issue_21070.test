@@ -1,0 +1,177 @@
+# A TIMESTAMP or TIMESTAMP_TZ inside a VARIANT used to be rendered as 9999-12-30 22:00:00 when it was
+# later than that instant, the upper bound of jiff::Timestamp. Every text rendering of a VARIANT shares
+# the jsonb formatter: query results, ::STRING, and NDJSON/CSV unloads.
+# Plain TIMESTAMP text has no offset and is read back in the session time zone, so round trips use UTC.
+# Use STRING output for boundary timestamps to avoid the client's narrower Jiff range.
+
+statement ok
+SET timezone = 'UTC'
+
+query TTT
+SELECT to_variant('9999-12-30 21:59:59'::TIMESTAMP),
+       to_variant('9999-12-30 22:00:00'::TIMESTAMP),
+       to_variant('9999-12-30 22:00:01'::TIMESTAMP)
+----
+"9999-12-30 21:59:59.000000"	"9999-12-30 22:00:00.000000"	"9999-12-30 22:00:01.000000"
+
+query TTT
+SELECT to_variant('9999-12-31 12:00:00'::TIMESTAMP)::STRING,
+       to_variant('9999-12-31 23:59:59'::TIMESTAMP)::STRING,
+       to_variant('9999-12-31 23:59:59.999999'::TIMESTAMP)::STRING
+----
+"9999-12-31 12:00:00.000000"	"9999-12-31 23:59:59.000000"	"9999-12-31 23:59:59.999999"
+
+query TT
+SELECT to_variant('0000-12-31 00:00:00'::TIMESTAMP)::STRING,
+       to_variant('0001-01-01 00:00:00'::TIMESTAMP)::STRING
+----
+"0000-12-31 00:00:00.000000"	"0001-01-01 00:00:00.000000"
+
+query TT
+SELECT to_variant(to_timestamp_tz('9999-12-31 23:59:59.999999 +0000'))::STRING,
+       to_variant(to_timestamp_tz('9999-12-30 22:00:01 +0000'))::STRING
+----
+"9999-12-31 23:59:59.999999 +0000"	"9999-12-30 22:00:01.000000 +0000"
+
+# Nested values use the same formatter.
+query T
+SELECT object_construct('a', ['9999-12-31 23:59:59'::TIMESTAMP], 'b', to_timestamp_tz('9999-12-31 23:59:59 +0000'))
+----
+{"a":["9999-12-31 23:59:59.000000"],"b":"9999-12-31 23:59:59.000000 +0000"}
+
+statement ok
+CREATE OR REPLACE TABLE issue_21070_history(id INT, doc VARIANT)
+
+statement ok
+INSERT INTO issue_21070_history
+SELECT 1, object_construct('name', 'current row',
+                           'valid_from', '2024-01-01 00:00:00'::TIMESTAMP,
+                           'valid_to', '9999-12-31 23:59:59'::TIMESTAMP)
+
+statement ok
+INSERT INTO issue_21070_history
+SELECT 2, object_construct('name', 'noon', 'valid_to', '9999-12-31 12:00:00'::TIMESTAMP)
+
+statement ok
+INSERT INTO issue_21070_history
+SELECT 3, object_construct('name', 'max', 'valid_to', '9999-12-31 23:59:59.999999'::TIMESTAMP,
+                           'valid_to_tz', to_timestamp_tz('9999-12-31 23:59:59.999999 +0000'))
+
+query IT
+SELECT id, to_string(doc:valid_to::TIMESTAMP) FROM issue_21070_history ORDER BY id
+----
+1 9999-12-31 23:59:59.000000
+2 9999-12-31 12:00:00.000000
+3 9999-12-31 23:59:59.999999
+
+query IT
+SELECT id, doc FROM issue_21070_history ORDER BY id
+----
+1 {"name":"current row","valid_from":"2024-01-01 00:00:00.000000","valid_to":"9999-12-31 23:59:59.000000"}
+2 {"name":"noon","valid_to":"9999-12-31 12:00:00.000000"}
+3 {"name":"max","valid_to":"9999-12-31 23:59:59.999999","valid_to_tz":"9999-12-31 23:59:59.999999 +0000"}
+
+query IT
+SELECT id, doc::STRING FROM issue_21070_history ORDER BY id
+----
+1 {"name":"current row","valid_from":"2024-01-01 00:00:00.000000","valid_to":"9999-12-31 23:59:59.000000"}
+2 {"name":"noon","valid_to":"9999-12-31 12:00:00.000000"}
+3 {"name":"max","valid_to":"9999-12-31 23:59:59.999999","valid_to_tz":"9999-12-31 23:59:59.999999 +0000"}
+
+statement ok
+CREATE OR REPLACE STAGE issue_21070_stage
+
+statement ok
+REMOVE @issue_21070_stage
+
+statement ok
+CREATE OR REPLACE TABLE issue_21070_reloaded(id INT, doc VARIANT)
+
+statement ok
+COPY INTO @issue_21070_stage/ndjson/ FROM issue_21070_history
+FILE_FORMAT = (TYPE = NDJSON COMPRESSION = NONE)
+
+statement ok
+COPY INTO issue_21070_reloaded FROM @issue_21070_stage/ndjson/
+FILE_FORMAT = (TYPE = NDJSON)
+
+query IT
+SELECT id, doc FROM issue_21070_reloaded ORDER BY id
+----
+1 {"name":"current row","valid_from":"2024-01-01 00:00:00.000000","valid_to":"9999-12-31 23:59:59.000000"}
+2 {"name":"noon","valid_to":"9999-12-31 12:00:00.000000"}
+3 {"name":"max","valid_to":"9999-12-31 23:59:59.999999","valid_to_tz":"9999-12-31 23:59:59.999999 +0000"}
+
+query IIII
+SELECT count(*),
+       count_if(a.doc:valid_to::TIMESTAMP = b.doc:valid_to::TIMESTAMP),
+       count_if(a.doc:valid_to::TIMESTAMP >= '9999-12-31 00:00:00'),
+       count_if(to_string(a.doc:valid_to_tz::TIMESTAMP_TZ) = '9999-12-31 23:59:59.999999 +0000')
+FROM issue_21070_reloaded a JOIN issue_21070_history b ON a.id = b.id
+----
+3 3 3 1
+
+statement ok
+TRUNCATE TABLE issue_21070_reloaded
+
+statement ok
+COPY INTO @issue_21070_stage/csv/ FROM issue_21070_history
+FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE)
+
+statement ok
+COPY INTO issue_21070_reloaded FROM @issue_21070_stage/csv/
+FILE_FORMAT = (TYPE = CSV)
+
+query IT
+SELECT id, doc FROM issue_21070_reloaded ORDER BY id
+----
+1 {"name":"current row","valid_from":"2024-01-01 00:00:00.000000","valid_to":"9999-12-31 23:59:59.000000"}
+2 {"name":"noon","valid_to":"9999-12-31 12:00:00.000000"}
+3 {"name":"max","valid_to":"9999-12-31 23:59:59.999999","valid_to_tz":"9999-12-31 23:59:59.999999 +0000"}
+
+query IIII
+SELECT count(*),
+       count_if(a.doc:valid_to::TIMESTAMP = b.doc:valid_to::TIMESTAMP),
+       count_if(a.doc:valid_to::TIMESTAMP >= '9999-12-31 00:00:00'),
+       count_if(to_string(a.doc:valid_to_tz::TIMESTAMP_TZ) = '9999-12-31 23:59:59.999999 +0000')
+FROM issue_21070_reloaded a JOIN issue_21070_history b ON a.id = b.id
+----
+3 3 3 1
+
+# TIMESTAMP_TZ keeps its own offset and renders the same local time as to_string.
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query TT
+SELECT to_variant(to_timestamp_tz('9999-12-31 23:59:59.999999 +0800'))::STRING,
+       to_string(to_timestamp_tz('9999-12-31 23:59:59.999999 +0800'))
+----
+"9999-12-31 23:59:59.999999 +0800"	9999-12-31 23:59:59.999999 +0800
+
+# 9999-12-30 22:00:01 UTC was rendered as 9999-12-31 06:00:00 +0800.
+query TT
+SELECT to_variant(to_timestamp_tz('9999-12-31 06:00:01 +0800'))::STRING,
+       to_string(to_timestamp_tz('9999-12-31 06:00:01 +0800'))
+----
+"9999-12-31 06:00:01.000000 +0800"	9999-12-31 06:00:01.000000 +0800
+
+statement ok
+SET timezone = 'America/Los_Angeles'
+
+query TT
+SELECT to_variant(to_timestamp_tz('9999-12-31 15:59:59.999999 -0800'))::STRING,
+       to_string(to_timestamp_tz('9999-12-31 15:59:59.999999 -0800'))
+----
+"9999-12-31 15:59:59.999999 -0800"	9999-12-31 15:59:59.999999 -0800
+
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+DROP STAGE issue_21070_stage
+
+statement ok
+DROP TABLE issue_21070_reloaded
+
+statement ok
+DROP TABLE issue_21070_history

@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -43,7 +44,6 @@ use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -69,16 +69,18 @@ use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::NumberDataType;
 use databend_common_io::prelude::InputFormatSettings;
 use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_license::license::Feature;
-use databend_common_license::license::LicenseInfo;
+use databend_common_license::license::LicenseClaims;
 use databend_common_license::license_manager::LicenseManager;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::*;
@@ -94,10 +96,11 @@ use databend_common_sql::Planner;
 use databend_common_sql::normalize_identifier;
 use databend_common_sql::optimize;
 use databend_common_sql::optimizer::OptimizerContext;
+use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::Plan;
-use databend_common_sql::resolve_type_name;
 use databend_common_statistics::Datum;
 use databend_common_statistics::Histogram;
+use databend_common_statistics::NdvEstimate;
 use databend_common_storage::DataOperator;
 use databend_common_storage::FileStatus;
 use databend_common_storage::StageFileInfo;
@@ -111,7 +114,6 @@ use databend_meta_client::RpcClientConf;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
-use databend_meta_runtime::DatabendRuntime;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_session::TxnManager;
 use databend_storages_common_session::TxnManagerRef;
@@ -120,7 +122,6 @@ use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::ChangeType;
-use jwt_simple::claims::JWTClaims;
 
 use crate::ReplayInput;
 use crate::ReplayRowAccessPolicy;
@@ -146,14 +147,17 @@ thread_local! {
 }
 
 pub fn init_testing_globals() {
+    init_testing_globals_with_config(InnerConfig::default());
+}
+
+pub fn init_testing_globals_with_config(config: InnerConfig) {
     #[cfg(debug_assertions)]
     {
         INIT_TESTING_GLOBALS.with(|init| {
             init.call_once(|| {
                 let thread_name = std::thread::current().name().unwrap().to_string();
                 GlobalInstance::init_testing(&thread_name);
-                GlobalConfig::init(&InnerConfig::default(), &TEST_BUILD_INFO)
-                    .expect("init global config");
+                GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
                 LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
                 SecurityPolicyCacheManager::init().unwrap();
             });
@@ -165,8 +169,7 @@ pub fn init_testing_globals() {
         static INIT_GLOBALS: std::sync::Once = std::sync::Once::new();
         INIT_GLOBALS.call_once(|| {
             GlobalInstance::init_production();
-            GlobalConfig::init(&InnerConfig::default(), &TEST_BUILD_INFO)
-                .expect("init global config");
+            GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
             LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
             SecurityPolicyCacheManager::init().expect("init security policy cache manager");
         });
@@ -193,7 +196,7 @@ impl LicenseManager for LiteLicenseManager {
         feature.verify_default("Need Commercial License".to_string())
     }
 
-    fn parse_license(&self, _raw: &str) -> Result<JWTClaims<LicenseInfo>> {
+    fn parse_license(&self, _raw: &str) -> Result<LicenseClaims> {
         Err(ErrorCode::LicenceDenied(
             "Need Commercial License".to_string(),
         ))
@@ -254,6 +257,18 @@ impl DummyCatalog {
             .insert((database.to_string(), table.name().to_string()), table);
     }
 
+    fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn clear_tables(&self) {
         self.tables.write().unwrap().clear();
     }
@@ -262,6 +277,7 @@ impl DummyCatalog {
 #[derive(Debug, Clone)]
 struct FakeTable {
     table_info: TableInfo,
+    stream_source_table_info: Option<TableInfo>,
     warehouse_distribution: bool,
     table_stats: Option<TableStatistics>,
     column_stats: HashMap<ColumnId, BasicColumnStatistics>,
@@ -299,7 +315,7 @@ impl ColumnStatisticsProvider for FakeColumnStatisticsProvider {
         }
         self.column_stats
             .get(&column_id)
-            .map(|stats| stats.in_memory_size / num_rows)
+            .map(|stats| stats.in_memory_size() / num_rows)
     }
 
     fn histogram(&self, column_id: ColumnId) -> Option<Histogram> {
@@ -325,6 +341,10 @@ impl Table for FakeTable {
         &self.table_info
     }
 
+    fn stream_source_table_info(&self) -> Option<&TableInfo> {
+        self.stream_source_table_info.as_ref()
+    }
+
     fn distribution_level(&self) -> DistributionLevel {
         if self.warehouse_distribution {
             DistributionLevel::Cluster
@@ -344,6 +364,25 @@ impl Table for FakeTable {
 
     fn has_exact_total_row_count(&self) -> bool {
         true
+    }
+
+    async fn generate_changes_query(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        database_name: &str,
+        table_name: &str,
+        _with_options: &str,
+    ) -> Result<String> {
+        if self.stream_source_table_info.is_none() {
+            return Err(ErrorCode::Unimplemented(format!(
+                "change query is not supported for test table {database_name}.{table_name}"
+            )));
+        }
+
+        let quote = ctx.get_settings().get_sql_dialect()?.default_ident_quote();
+        Ok(format!(
+            "SELECT * FROM {quote}{database_name}{quote}.{quote}{table_name}{quote} AS _change_append$ffffffff"
+        ))
     }
 
     async fn table_statistics(
@@ -413,22 +452,6 @@ impl Catalog for DummyCatalog {
 
     async fn undrop_database(&self, _req: UndropDatabaseReq) -> Result<UndropDatabaseReply> {
         unsupported("catalog::undrop_database")
-    }
-
-    async fn create_index(&self, _req: CreateIndexReq) -> Result<CreateIndexReply> {
-        unsupported("catalog::create_index")
-    }
-
-    async fn drop_index(&self, _req: DropIndexReq) -> Result<()> {
-        unsupported("catalog::drop_index")
-    }
-
-    async fn get_index(&self, _req: GetIndexReq) -> Result<GetIndexReply> {
-        unsupported("catalog::get_index")
-    }
-
-    async fn update_index(&self, _req: UpdateIndexReq) -> Result<UpdateIndexReply> {
-        unsupported("catalog::update_index")
     }
 
     async fn rename_database(&self, _req: RenameDatabaseReq) -> Result<RenameDatabaseReply> {
@@ -648,6 +671,14 @@ impl Catalog for DummyCatalog {
         Ok(None)
     }
 
+    async fn get_mv_definition(
+        &self,
+        _tenant: &Tenant,
+        _mv_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>> {
+        unsupported("catalog::get_mv_definition")
+    }
+
     async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
         unsupported("catalog::create_dictionary")
     }
@@ -721,7 +752,6 @@ pub struct LiteTableContext {
     copy_state: CopyState,
     fragment_id: FragmentId,
     mutation_state: MutationState,
-    merge_into_join: RwLock<MergeIntoJoin>,
     read_block_thresholds: ReadBlockThresholdsState,
     result_cache_state: ResultCacheState,
     variables: RwLock<HashMap<String, Scalar>>,
@@ -730,6 +760,7 @@ pub struct LiteTableContext {
     queued_duration: RwLock<Duration>,
     next_table_id: AtomicU64,
     license_key: RwLock<String>,
+    query_specific_values: QuerySpecificValues,
 }
 
 impl LiteTableContext {
@@ -760,6 +791,13 @@ impl LiteTableContext {
         }
 
         Ok(())
+    }
+
+    pub fn stat_context(&self) -> Result<StatContext> {
+        Ok(StatContext::new(
+            self.get_function_context()?,
+            &self.get_settings(),
+        ))
     }
 
     pub fn configure_for_optimizer_case(&self, auto_stats: bool) -> Result<()> {
@@ -878,6 +916,7 @@ impl LiteTableContext {
                 catalog_info: self.default_catalog.info(),
                 db_type: DatabaseType::NormalDB,
             },
+            stream_source_table_info: None,
             warehouse_distribution,
             table_stats,
             column_stats,
@@ -906,7 +945,7 @@ impl LiteTableContext {
             rpc_conf.timeout = Some(Duration::from_millis(1));
             let catalog_manager = Arc::new(CatalogManager {
                 meta: MetaStoreProvider::new(rpc_conf)
-                    .create_meta_store::<DatabendRuntime>()
+                    .create_default_meta_store()
                     .await
                     .map_err(|err| ErrorCode::Internal(err.to_string()))?,
                 default_catalog: default_catalog_dyn,
@@ -962,7 +1001,6 @@ impl LiteTableContext {
             copy_state: Default::default(),
             fragment_id: Default::default(),
             mutation_state: Default::default(),
-            merge_into_join: RwLock::new(MergeIntoJoin::default()),
             read_block_thresholds: Default::default(),
             result_cache_state: Default::default(),
             variables: RwLock::new(HashMap::new()),
@@ -971,6 +1009,7 @@ impl LiteTableContext {
             queued_duration: RwLock::new(Duration::default()),
             next_table_id: AtomicU64::new(1),
             license_key: RwLock::new(String::new()),
+            query_specific_values: QuerySpecificValues::tracked(),
         });
         ctx.reset_user_api_state().await?;
         Ok(ctx)
@@ -1094,8 +1133,82 @@ impl LiteTableContext {
     }
 
     fn register_replay_view(&self, view: &ReplayView) -> Result<()> {
+        self.register_view(view, Arc::new(TableSchema::new(vec![])))
+    }
+
+    pub async fn register_view_sql(
+        self: &Arc<Self>,
+        database: &str,
+        view_name: &str,
+        query: &str,
+    ) -> Result<()> {
+        let plan = self.bind_sql(query).await?;
+        let Plan::Query { bind_context, .. } = plan else {
+            return unsupported("lite sql harness view registration from non-query SQL");
+        };
+        if bind_context.columns.is_empty() {
+            return unsupported("lite sql harness view registration from empty query output");
+        }
+
+        self.register_view(
+            &ReplayView {
+                catalog: self.current_catalog.clone(),
+                database: database.to_string(),
+                view: view_name.to_string(),
+                query: query.to_string(),
+                query_namespace: Some((self.current_catalog.clone(), database.to_string())),
+            },
+            // Production View TableMeta stores the query but no schema. Keep the harness aligned
+            // so lineage tests cannot accidentally depend on persisted view fields.
+            Arc::new(TableSchema::default()),
+        )
+    }
+
+    pub async fn register_lineage_stream(
+        self: &Arc<Self>,
+        database: &str,
+        stream_name: &str,
+        source_table_name: &str,
+    ) -> Result<()> {
+        let source = self
+            .get_table(&self.current_catalog, database, source_table_name)
+            .await?;
+        let table_id = self.next_table_id.fetch_add(1, Ordering::Relaxed);
+        let table = Arc::new(FakeTable {
+            table_info: TableInfo {
+                ident: TableIdent::new(table_id, 0),
+                desc: format!("'{database}'.'{stream_name}'"),
+                name: stream_name.to_string(),
+                meta: TableMeta {
+                    schema: source.schema(),
+                    engine: "STREAM".to_string(),
+                    ..Default::default()
+                },
+                catalog_info: self.default_catalog.info(),
+                db_type: DatabaseType::NormalDB,
+            },
+            stream_source_table_info: Some(source.get_table_info().clone()),
+            warehouse_distribution: false,
+            table_stats: None,
+            column_stats: HashMap::new(),
+            histograms: HashMap::new(),
+            top_n: HashMap::new(),
+            count_min_sketch: HashMap::new(),
+        });
+        self.default_catalog.insert_table(database, table);
+        Ok(())
+    }
+
+    fn register_view(&self, view: &ReplayView, schema: Arc<TableSchema>) -> Result<()> {
         let mut options = BTreeMap::new();
         options.insert(LITE_VIEW_QUERY_KEY.to_string(), view.query.clone());
+        if let Some((catalog, database)) = &view.query_namespace {
+            use databend_storages_common_table_meta::table::OPT_KEY_QUERY_CATALOG;
+            use databend_storages_common_table_meta::table::OPT_KEY_QUERY_DATABASE;
+
+            options.insert(OPT_KEY_QUERY_CATALOG.to_string(), catalog.clone());
+            options.insert(OPT_KEY_QUERY_DATABASE.to_string(), database.clone());
+        }
 
         let table_id = self.next_table_id.fetch_add(1, Ordering::Relaxed);
         let table = Arc::new(FakeTable {
@@ -1104,7 +1217,7 @@ impl LiteTableContext {
                 desc: format!("'{}'.'{}'", view.database, view.view),
                 name: view.view.clone(),
                 meta: TableMeta {
-                    schema: Arc::new(TableSchema::new(vec![])),
+                    schema,
                     engine: LITE_VIEW_ENGINE.to_string(),
                     options,
                     ..Default::default()
@@ -1112,6 +1225,7 @@ impl LiteTableContext {
                 catalog_info: self.default_catalog.info(),
                 db_type: DatabaseType::NormalDB,
             },
+            stream_source_table_info: None,
             warehouse_distribution: false,
             table_stats: None,
             column_stats: HashMap::new(),
@@ -1194,8 +1308,9 @@ impl LiteTableContext {
 
     pub async fn register_udf(self: &Arc<Self>, udf: UserDefinedFunction) -> Result<()> {
         UserApiProvider::instance()
-            .add_udf(&self.tenant, udf, &CreateOption::CreateOrReplace)
-            .await
+            .add_udf_with_owner(&self.tenant, udf, true, None)
+            .await?;
+        Ok(())
     }
 
     pub async fn register_table_sql(self: &Arc<Self>, sql: &str) -> Result<()> {
@@ -1222,8 +1337,14 @@ impl LiteTableContext {
                 match binder.bind(&extras.statement).await? {
                     Plan::CreateUDF(plan) => {
                         UserApiProvider::instance()
-                            .add_udf(&self.tenant, plan.udf.clone(), &plan.create_option)
-                            .await
+                            .add_udf_with_owner(
+                                &self.tenant,
+                                plan.udf.clone(),
+                                plan.create_option.is_overriding(),
+                                None,
+                            )
+                            .await?;
+                        Ok(())
                     }
                     _ => unreachable!("create udf statement must bind to create udf plan"),
                 }
@@ -1282,6 +1403,11 @@ impl LiteTableContext {
                             "lite sql harness DDL registration from CREATE TABLE LIKE",
                         );
                     }
+                    Some(CreateTableSource::Clone { .. }) => {
+                        return unsupported(
+                            "lite sql harness DDL registration from CREATE TABLE CLONE",
+                        );
+                    }
                     None => {
                         let lowered = sql.to_ascii_lowercase();
                         if lowered.contains(" from numbers(") {
@@ -1316,13 +1442,15 @@ impl LiteTableContext {
 
                                     column_stats.insert(
                                         column_name.to_string(),
-                                        BasicColumnStatistics {
-                                            min: Some(Datum::UInt(0)),
-                                            max: Some(Datum::UInt(num_rows.saturating_sub(1))),
-                                            ndv: Some(num_rows),
-                                            null_count: 0,
-                                            in_memory_size: num_rows.saturating_mul(8),
-                                        },
+                                        BasicColumnStatistics::new(
+                                            Some(Datum::UInt(0)),
+                                            Some(Datum::UInt(num_rows.saturating_sub(1))),
+                                            0,
+                                            num_rows.saturating_mul(8),
+                                            NdvEstimate::exact(num_rows as f64),
+                                            Some(num_rows),
+                                        )
+                                        .map_err(ErrorCode::Internal)?,
                                     );
                                 }
                             }
@@ -1347,7 +1475,14 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                if matches!(stmt.engine, Some(Engine::Fuse)) {
+                    self.default_catalog
+                        .set_table_engine(&database, &table_name, "FUSE");
+                }
+                Ok(())
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }
@@ -1357,6 +1492,7 @@ impl LiteTableContext {
         let planner = Planner::new(self.clone());
         let extras = planner.parse_sql(sql)?;
         let metadata = Metadata::default_ref();
+        databend_common_sql::apply_statement_settings(self.clone(), &extras.statement)?;
         let name_resolution_ctx = NameResolutionContext::try_from(self.get_settings().as_ref())?;
         let binder = databend_common_sql::Binder::new(
             self.clone(),
@@ -1373,7 +1509,7 @@ impl LiteTableContext {
             _ => Metadata::default_ref(),
         };
         let settings = self.get_settings();
-        let opt_ctx = OptimizerContext::new(self.clone(), metadata)
+        let opt_ctx = OptimizerContext::new(self.clone(), metadata, self.get_function_context()?)
             .with_settings(&settings)?
             .set_enable_distributed_optimization(true)
             .clone();
@@ -1436,7 +1572,10 @@ impl TableContextSession for LiteTableContext {
 
 impl TableContextSettings for LiteTableContext {
     fn get_function_context(&self) -> Result<FunctionContext> {
-        Ok(FunctionContext::default())
+        Ok(FunctionContext {
+            query_specific_values: self.query_specific_values.clone(),
+            ..Default::default()
+        })
     }
 
     fn get_settings(&self) -> Arc<Settings> {
@@ -1457,6 +1596,8 @@ impl TableContextSettings for LiteTableContext {
         self.shared_settings.clone()
     }
 }
+
+impl TableContextCachePolicy for LiteTableContext {}
 
 impl TableContextLicense for LiteTableContext {
     fn get_license_key(&self) -> String {
@@ -1633,34 +1774,6 @@ impl TableContextCte for LiteTableContext {
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
         Ok(())
     }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        unimplemented!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        unsupported("table_ctx::drop_recursive_cte_temp_table")
-    }
-}
-
-impl TableContextMergeInto for LiteTableContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        *self.merge_into_join.write().unwrap() = join;
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let join = self.merge_into_join.read().unwrap();
-        MergeIntoJoin {
-            merge_into_join_type: join.merge_into_join_type.clone(),
-            is_distributed: join.is_distributed,
-            target_tbl_idx: join.target_tbl_idx,
-        }
-    }
 }
 
 impl TableContextQueryIdentity for LiteTableContext {
@@ -1787,26 +1900,14 @@ impl TableContextTableAccess for LiteTableContext {
             .await
     }
 
-    async fn get_table_with_branch(
-        &self,
-        catalog: &str,
-        database: &str,
-        table: &str,
-        _branch: Option<&str>,
-    ) -> Result<Arc<dyn Table>> {
-        self.get_table(catalog, database, table).await
-    }
-
     async fn resolve_data_source(
         &self,
         catalog: &str,
         database: &str,
         table: &str,
-        branch: Option<&str>,
         _max_batch_size: Option<u64>,
     ) -> Result<Arc<dyn Table>> {
-        self.get_table_with_branch(catalog, database, table, branch)
-            .await
+        self.get_table(catalog, database, table).await
     }
 
     async fn acquire_table_lock(
@@ -1814,6 +1915,15 @@ impl TableContextTableAccess for LiteTableContext {
         _catalog_name: &str,
         _db_name: &str,
         _tbl_name: &str,
+        _lock_opt: &LockTableOption,
+    ) -> Result<Option<Arc<LockGuard>>> {
+        Ok(None)
+    }
+
+    async fn acquire_table_lock_by_id(
+        self: Arc<Self>,
+        _catalog_name: &str,
+        _table_id: u64,
         _lock_opt: &LockTableOption,
     ) -> Result<Option<Arc<LockGuard>>> {
         Ok(None)
@@ -1924,12 +2034,6 @@ impl TableContextPartitionStats for LiteTableContext {
         Ok(())
     }
 
-    fn get_can_scan_from_agg_index(&self) -> bool {
-        false
-    }
-
-    fn set_can_scan_from_agg_index(&self, _enable: bool) {}
-
     fn get_enable_sort_spill(&self) -> bool {
         false
     }
@@ -1964,7 +2068,10 @@ impl TableContextRuntimeFilter for LiteTableContext {
         vec![]
     }
 
-    fn get_bloom_runtime_filter_with_id(&self, _id: usize) -> Vec<(String, RuntimeBloomFilter)> {
+    fn get_bloom_runtime_filter_with_id(
+        &self,
+        _id: usize,
+    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
         vec![]
     }
 
@@ -2209,7 +2316,8 @@ $$
 
         let raw_plan = ctx.bind_sql("SELECT a FROM t").await?;
         let optimized_plan = ctx.optimize_plan(raw_plan).await?;
-        let formatted = optimized_plan.format_indent(FormatOptions::default())?;
+        let formatted =
+            optimized_plan.format_indent(FormatOptions::default(), &ctx.stat_context()?)?;
         assert!(
             formatted.contains("ROW ACCESS POLICY APPLIED"),
             "formatted plan:\n{formatted}"
@@ -2228,6 +2336,7 @@ $$
                 database: "default".to_string(),
                 view: "v".to_string(),
                 query: "SELECT a FROM default.t".to_string(),
+                query_namespace: None,
             }],
             udfs: vec![],
             table_stats: HashMap::from([(0, crate::ReplayTable {
@@ -2251,14 +2360,16 @@ $$
             SELECT a FROM c UNION ALL SELECT a FROM c
         "#;
         let raw_plan = ctx.bind_sql(sql).await?;
-        let raw_formatted = raw_plan.format_indent(FormatOptions::default())?;
+        let raw_formatted =
+            raw_plan.format_indent(FormatOptions::default(), &ctx.stat_context()?)?;
         assert!(
             raw_formatted.contains("MaterializedCTE"),
             "formatted plan:\n{raw_formatted}"
         );
 
         let optimized_plan = ctx.optimize_plan(raw_plan).await?;
-        let optimized = optimized_plan.format_indent(FormatOptions::default())?;
+        let optimized =
+            optimized_plan.format_indent(FormatOptions::default(), &ctx.stat_context()?)?;
         assert!(
             optimized.contains("Scan") && optimized.contains("default.t"),
             "formatted plan:\n{optimized}"

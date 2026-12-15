@@ -177,7 +177,7 @@ impl From<serde_json::Error> for ErrorCode {
 
 impl From<std::convert::Infallible> for ErrorCode {
     fn from(v: std::convert::Infallible) -> Self {
-        ErrorCode::from_std_error(v)
+        match v {}
     }
 }
 
@@ -203,11 +203,12 @@ impl From<std::io::Error> for ErrorCode {
     fn from(error: std::io::Error) -> Self {
         use std::io::ErrorKind;
 
-        let msg = format!("{} ({})", error.kind(), &error);
+        let msg = format!("{} ({})", error.kind(), error);
 
         match error.kind() {
             ErrorKind::NotFound => ErrorCode::StorageNotFound(msg),
             ErrorKind::PermissionDenied => ErrorCode::StoragePermissionDenied(msg),
+            ErrorKind::OutOfMemory => ErrorCode::MemoryExceedsLimit(msg),
             _ => ErrorCode::StorageOther(msg),
         }
     }
@@ -392,7 +393,13 @@ impl From<tonic::Status> for ErrorCode {
                     .set_span(serialized_error.span),
                 }
             }
-            _ => ErrorCode::Unimplemented(status.to_string()),
+            // tonic reports transport failures of an established channel as
+            // UNAVAILABLE: a connect error while reconnecting, a connection reset,
+            // or an expired keep-alive PING. None of these is an application error.
+            tonic::Code::Unavailable => ErrorCode::CannotConnectNode(status.to_string()),
+            tonic::Code::Unimplemented => ErrorCode::Unimplemented(status.to_string()),
+            // Other RPC failures do not imply a missing feature or a retryable connection loss.
+            _ => ErrorCode::Internal(status.to_string()),
         }
     }
 }
@@ -416,7 +423,7 @@ impl From<ErrorCode> for tonic::Status {
                 // To distinguish from that, we use Code::Unknown here
                 tonic::Status::with_details(
                     tonic::Code::Unknown,
-                    serialized_error.message.clone(),
+                    serialized_error.message,
                     serialized_error_json.into(),
                 )
             }
@@ -450,11 +457,5 @@ impl From<tokio::task::JoinError> for ErrorCode {
         } else {
             ErrorCode::TokioError("Tokio task is cancelled")
         }
-    }
-}
-
-impl From<!> for ErrorCode {
-    fn from(_: !) -> Self {
-        unreachable!()
     }
 }

@@ -58,6 +58,15 @@ impl Walk for CreateTableSource {
                 database,
                 table,
             } => try_walk!((catalog, database, table).walk(visitor)),
+            CreateTableSource::Clone {
+                catalog,
+                database,
+                table,
+                travel_point,
+            } => {
+                try_walk!((catalog, database, table).walk(visitor));
+                try_walk!(travel_point.walk(visitor));
+            }
         }
         Ok(VisitControl::Continue)
     }
@@ -102,6 +111,15 @@ impl WalkMut for CreateTableSource {
                 database,
                 table,
             } => try_walk!((catalog, database, table).walk_mut(visitor)),
+            CreateTableSource::Clone {
+                catalog,
+                database,
+                table,
+                travel_point,
+            } => {
+                try_walk!((catalog, database, table).walk_mut(visitor));
+                try_walk!(travel_point.walk_mut(visitor));
+            }
         }
         Ok(VisitControl::Continue)
     }
@@ -149,6 +167,9 @@ impl Walk for CreateTableStmt {
         if let Some(cluster_by) = &self.cluster_by {
             try_walk!(cluster_by.walk(visitor));
         }
+        if let Some(ttl) = &self.ttl {
+            try_walk!(ttl.walk(visitor));
+        }
         if let Some(partitions) = &self.partition_by {
             for expr in partitions {
                 try_walk!(expr.walk(visitor));
@@ -173,6 +194,9 @@ impl WalkMut for CreateTableStmt {
         if let Some(cluster_by) = &mut self.cluster_by {
             try_walk!(cluster_by.walk_mut(visitor));
         }
+        if let Some(ttl) = &mut self.ttl {
+            try_walk!(ttl.walk_mut(visitor));
+        }
         if let Some(partitions) = &mut self.partition_by {
             for expr in partitions {
                 try_walk!(expr.walk_mut(visitor));
@@ -185,13 +209,46 @@ impl WalkMut for CreateTableStmt {
     }
 }
 
-impl Walk for AlterTableStmt {
+impl Walk for CreateMaterializedViewStmt {
     fn walk<V: Visitor + ?Sized>(
         &self,
         visitor: &mut V,
     ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!(self.table_reference.walk(visitor));
-        match &self.action {
+        try_walk!((&self.catalog, &self.database, &self.view).walk(visitor));
+        for column in &self.columns {
+            try_walk!(column.walk(visitor));
+        }
+        if let Some(cluster_by) = &self.cluster_by {
+            try_walk!(cluster_by.walk(visitor));
+        }
+        try_walk!(self.query.walk(visitor));
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl WalkMut for CreateMaterializedViewStmt {
+    fn walk_mut<V: VisitorMut + ?Sized>(
+        &mut self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        try_walk!((&mut self.catalog, &mut self.database, &mut self.view).walk_mut(visitor));
+        for column in &mut self.columns {
+            try_walk!(column.walk_mut(visitor));
+        }
+        if let Some(cluster_by) = &mut self.cluster_by {
+            try_walk!(cluster_by.walk_mut(visitor));
+        }
+        try_walk!(self.query.walk_mut(visitor));
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl Walk for AlterTableAction {
+    fn walk<V: Visitor + ?Sized>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        match self {
             AlterTableAction::RenameTable { new_table }
             | AlterTableAction::SwapWith {
                 target_table: new_table,
@@ -201,9 +258,6 @@ impl Walk for AlterTableStmt {
             }
             | AlterTableAction::DropRowAccessPolicy { policy: new_table }
             | AlterTableAction::DropColumn { column: new_table }
-            | AlterTableAction::DropTableBranch {
-                branch_name: new_table,
-            }
             | AlterTableAction::DropTableTag {
                 tag_name: new_table,
             } => {
@@ -223,13 +277,19 @@ impl Walk for AlterTableStmt {
                 try_walk!(new_column.walk(visitor));
             }
             AlterTableAction::ModifyTableComment { .. }
+            | AlterTableAction::DropTablePartitionKey
             | AlterTableAction::DropTableClusterKey
+            | AlterTableAction::RemoveTableTtl
+            | AlterTableAction::MaterializeTableTtl
             | AlterTableAction::RefreshTableCache
             | AlterTableAction::SetOptions { .. }
             | AlterTableAction::ModifyConnection { .. }
             | AlterTableAction::DropAllRowAccessPolicies => {}
+            AlterTableAction::SetTableTtl { ttl } => {
+                try_walk!(ttl.walk(visitor));
+            }
             AlterTableAction::ModifyColumn { action } => match action {
-                ModifyColumnAction::SetMaskingPolicy(column, _, using_columns) => {
+                ModifyColumnAction::SetMaskingPolicy(column, _, using_columns, _) => {
                     try_walk!(column.walk(visitor));
                     if let Some(using_columns) = using_columns {
                         for ident in using_columns {
@@ -264,9 +324,9 @@ impl Walk for AlterTableStmt {
             AlterTableAction::AlterTableClusterKey { cluster_by } => {
                 try_walk!(cluster_by.walk(visitor));
             }
-            AlterTableAction::ReclusterTable { selection, .. } => {
-                if let Some(selection) = selection {
-                    try_walk!(selection.walk(visitor));
+            AlterTableAction::AlterTablePartitionBy { partition_by } => {
+                for expr in partition_by {
+                    try_walk!(expr.walk(visitor));
                 }
             }
             AlterTableAction::FlashbackTo { point } => {
@@ -277,8 +337,7 @@ impl Walk for AlterTableStmt {
                     try_walk!(target.walk(visitor));
                 }
             }
-            AlterTableAction::CreateTableBranch { spec }
-            | AlterTableAction::CreateTableTag { spec } => {
+            AlterTableAction::CreateTableTag { spec } => {
                 try_walk!(spec.name.walk(visitor));
                 if let Some(travel_point) = &spec.travel_point {
                     try_walk!(travel_point.walk(visitor));
@@ -289,13 +348,12 @@ impl Walk for AlterTableStmt {
     }
 }
 
-impl WalkMut for AlterTableStmt {
+impl WalkMut for AlterTableAction {
     fn walk_mut<V: VisitorMut + ?Sized>(
         &mut self,
         visitor: &mut V,
     ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!(self.table_reference.walk_mut(visitor));
-        match &mut self.action {
+        match self {
             AlterTableAction::RenameTable { new_table }
             | AlterTableAction::SwapWith {
                 target_table: new_table,
@@ -305,9 +363,6 @@ impl WalkMut for AlterTableStmt {
             }
             | AlterTableAction::DropRowAccessPolicy { policy: new_table }
             | AlterTableAction::DropColumn { column: new_table }
-            | AlterTableAction::DropTableBranch {
-                branch_name: new_table,
-            }
             | AlterTableAction::DropTableTag {
                 tag_name: new_table,
             } => {
@@ -327,13 +382,19 @@ impl WalkMut for AlterTableStmt {
                 try_walk!(new_column.walk_mut(visitor));
             }
             AlterTableAction::ModifyTableComment { .. }
+            | AlterTableAction::DropTablePartitionKey
             | AlterTableAction::DropTableClusterKey
+            | AlterTableAction::RemoveTableTtl
+            | AlterTableAction::MaterializeTableTtl
             | AlterTableAction::RefreshTableCache
             | AlterTableAction::SetOptions { .. }
             | AlterTableAction::ModifyConnection { .. }
             | AlterTableAction::DropAllRowAccessPolicies => {}
+            AlterTableAction::SetTableTtl { ttl } => {
+                try_walk!(ttl.walk_mut(visitor));
+            }
             AlterTableAction::ModifyColumn { action } => match action {
-                ModifyColumnAction::SetMaskingPolicy(column, _, using_columns) => {
+                ModifyColumnAction::SetMaskingPolicy(column, _, using_columns, _) => {
                     try_walk!(column.walk_mut(visitor));
                     if let Some(using_columns) = using_columns {
                         for ident in using_columns {
@@ -368,9 +429,9 @@ impl WalkMut for AlterTableStmt {
             AlterTableAction::AlterTableClusterKey { cluster_by } => {
                 try_walk!(cluster_by.walk_mut(visitor));
             }
-            AlterTableAction::ReclusterTable { selection, .. } => {
-                if let Some(selection) = selection {
-                    try_walk!(selection.walk_mut(visitor));
+            AlterTableAction::AlterTablePartitionBy { partition_by } => {
+                for expr in partition_by {
+                    try_walk!(expr.walk_mut(visitor));
                 }
             }
             AlterTableAction::FlashbackTo { point } => {
@@ -381,14 +442,35 @@ impl WalkMut for AlterTableStmt {
                     try_walk!(target.walk_mut(visitor));
                 }
             }
-            AlterTableAction::CreateTableBranch { spec }
-            | AlterTableAction::CreateTableTag { spec } => {
+            AlterTableAction::CreateTableTag { spec } => {
                 try_walk!(spec.name.walk_mut(visitor));
                 if let Some(travel_point) = &mut spec.travel_point {
                     try_walk!(travel_point.walk_mut(visitor));
                 }
             }
         }
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl Walk for AlterTableStmt {
+    fn walk<V: Visitor + ?Sized>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        try_walk!(self.table_reference.walk(visitor));
+        try_walk!(self.action.walk(visitor));
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl WalkMut for AlterTableStmt {
+    fn walk_mut<V: VisitorMut + ?Sized>(
+        &mut self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        try_walk!(self.table_reference.walk_mut(visitor));
+        try_walk!(self.action.walk_mut(visitor));
         Ok(VisitControl::Continue)
     }
 }
@@ -496,26 +578,6 @@ impl WalkMut for CreateDynamicTableStmt {
     }
 }
 
-impl Walk for RefreshIndexStmt {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!(self.index.walk(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for RefreshIndexStmt {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!(self.index.walk_mut(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
 impl Walk for RefreshTableIndexStmt {
     fn walk<V: Visitor + ?Sized>(
         &self,
@@ -556,42 +618,6 @@ impl WalkMut for OptimizeTableStmt {
     ) -> Result<VisitControl<V::Break>, V::Error> {
         try_walk!((&mut self.catalog, &mut self.database, &mut self.table).walk_mut(visitor));
         try_walk!(self.action.walk_mut(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl Walk for VacuumTableOption {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        _visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for VacuumTableOption {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        _visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl Walk for VacuumDropTableOption {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        _visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for VacuumDropTableOption {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        _visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
         Ok(VisitControl::Continue)
     }
 }

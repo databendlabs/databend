@@ -35,6 +35,8 @@ for seq in $(echo "select name from show_sequences();" | bendsql_connect_root); 
   echo "drop sequence if exists \`$seq\`;" | bendsql_connect_root
 done
 
+trap 'bendsql_connect_root_null --query="UNSET GLOBAL enable_experimental_sequence_privilege_check"' EXIT
+
 echo "=== OLD LOGIC: user has super privileges can operator all sequences with enable_experimental_sequence_privilege_check=0 ==="
 echo "=== TEST USER A WITH SUPER PRIVILEGES ==="
 run_root_sql "
@@ -47,15 +49,15 @@ drop role if exists role2;
 drop user if exists a;
 drop user if exists b;
 drop user if exists c;
-create user a identified by '123' with default_role='role_a';
-create user b identified by '123' with default_role='role_b';
-create user c identified by '123' with default_role='role_c';
 drop role if exists role_a;
 drop role if exists role_b;
 drop role if exists role_c;
 create role if not exists role_a;
 create role if not exists role_b;
 create role if not exists role_c;
+create user a identified by '123' with default_role='role_a';
+create user b identified by '123' with default_role='role_b';
+create user c identified by '123' with default_role='role_c';
 grant role role_a to a;
 grant role role_b to b;
 grant role role_c to c;

@@ -30,7 +30,9 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use log::info;
 
+use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::RuntimeFilterLocalBuilder;
+use crate::pipelines::processors::transforms::new_hash_join::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::new_hash_join::join::FinishedJoin;
 use crate::pipelines::processors::transforms::new_hash_join::join::Join;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
@@ -47,12 +49,15 @@ pub struct TransformHashJoin {
     stage_sync_barrier: Arc<Barrier>,
     projection: BTreeSet<usize>,
     rf_desc: Arc<RuntimeFiltersDesc>,
+    broadcast_right_sync: Option<(Arc<BroadcastRightSyncDesc>, Arc<BasicHashJoinState>)>,
     runtime_filter_builder: Option<RuntimeFilterLocalBuilder>,
+    deferred_rf_globalization: bool,
     instant: Instant,
     _p: PhantomPinned,
 }
 
 impl TransformHashJoin {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         build_port: Arc<InputPort>,
         probe_port: Arc<InputPort>,
@@ -61,14 +66,9 @@ impl TransformHashJoin {
         stage_sync_barrier: Arc<Barrier>,
         projection: BTreeSet<usize>,
         rf_desc: Arc<RuntimeFiltersDesc>,
+        broadcast_right_sync: Option<(Arc<BroadcastRightSyncDesc>, Arc<BasicHashJoinState>)>,
     ) -> Result<ProcessorPtr> {
-        let runtime_filter_builder = RuntimeFilterLocalBuilder::try_create(
-            &rf_desc.func_ctx,
-            rf_desc.filters_desc.clone(),
-            rf_desc.inlist_threshold,
-            rf_desc.bloom_threshold,
-            rf_desc.min_max_threshold,
-        )?;
+        let runtime_filter_builder = rf_desc.create_local_builder()?;
 
         Ok(ProcessorPtr::create(Box::new(TransformHashJoin {
             build_port,
@@ -76,10 +76,12 @@ impl TransformHashJoin {
             joined_port,
             join,
             rf_desc,
+            broadcast_right_sync,
             projection,
             stage_sync_barrier,
             joined_data: None,
             runtime_filter_builder,
+            deferred_rf_globalization: false,
             stage: Stage::Build(BuildState {
                 finished: false,
                 build_data: None,
@@ -111,10 +113,15 @@ impl Processor for TransformHashJoin {
                 let mut finished = FinishedJoin::create();
                 std::mem::swap(&mut finished, &mut self.join);
                 drop(finished);
+                self.runtime_filter_builder = None;
 
                 if self.stage_sync_barrier.reduce_quorum(1) {
                     self.rf_desc.close_broadcast();
+                    if let Some((sync_desc, basic_state)) = &self.broadcast_right_sync {
+                        sync_desc.flush_local_and_close_broadcast(basic_state);
+                    }
                 }
+                self.broadcast_right_sync = None;
             }
 
             return Ok(Event::Finished);
@@ -158,6 +165,9 @@ impl Processor for TransformHashJoin {
                 };
 
                 if !data_block.is_empty() {
+                    // Runtime filters see every build row before the join may spill it, so
+                    // they stay complete whether this join ends up in memory or grace mode.
+                    self.rf_desc.add_build_rows(data_block.num_rows());
                     if let Some(builder) = self.runtime_filter_builder.as_mut() {
                         builder.add_block(&data_block)?;
                     }
@@ -224,31 +234,23 @@ impl Processor for TransformHashJoin {
         self.stage = match &mut self.stage {
             Stage::Build(_) => {
                 if let Some(builder) = self.runtime_filter_builder.take() {
-                    let spill_happened = self.join.is_spill_happened();
-                    // Disable runtime filters once spilling occurs to avoid partial-build filters
-                    // being globalized across the cluster, which can prune valid probe rows.
-                    let packet = builder.finish(spill_happened)?;
-                    self.join.add_runtime_filter_packet(packet);
+                    let packet = builder.finish(false)?;
+                    self.rf_desc.add_packet(packet);
                 }
 
                 let rf_build_elapsed = self.instant.elapsed() - elapsed;
                 let _wait_res = self.stage_sync_barrier.wait().await;
                 let before_wait = self.instant.elapsed();
 
-                if wait_res.is_leader() {
-                    let spilled = self.join.is_spill_happened();
-                    let packet = self.join.build_runtime_filter()?;
-                    info!(
-                        "spilled: {}, globalize runtime filter: total {}, disable_all_due_to_spill: {}",
-                        spilled,
-                        packet.packets.as_ref().map_or(0, |p| p.len()),
-                        packet.disable_all_due_to_spill
-                    );
-
-                    self.rf_desc.globalization(packet).await?;
+                if self.rf_desc.should_defer_globalization_for_exact() {
+                    self.deferred_rf_globalization = true;
+                } else {
+                    if wait_res.is_leader() {
+                        info!("HashJoin build stage finished");
+                        self.rf_desc.globalization(false).await?;
+                    }
+                    let _wait_res = self.stage_sync_barrier.wait().await;
                 }
-
-                let _wait_res = self.stage_sync_barrier.wait().await;
                 let wait_rf_elapsed = self.instant.elapsed() - before_wait;
 
                 log::info!(
@@ -262,6 +264,13 @@ impl Processor for TransformHashJoin {
                 Stage::BuildFinal(BuildFinalState::new())
             }
             Stage::BuildFinal(_) => {
+                if self.deferred_rf_globalization {
+                    self.deferred_rf_globalization = false;
+                    if wait_res.is_leader() {
+                        self.rf_desc.globalization(true).await?;
+                    }
+                    let _wait_res = self.stage_sync_barrier.wait().await;
+                }
                 let wait_elapsed = self.instant.elapsed() - elapsed;
                 log::info!(
                     "HashJoin build final stage, sync work elapsed: {:?}, wait elapsed: {:?}",
@@ -270,9 +279,30 @@ impl Processor for TransformHashJoin {
                 );
 
                 self.instant = Instant::now();
-                Stage::Probe(ProbeState::new())
+                if self.rf_desc.build_side_empty() && self.join.can_skip_probe() {
+                    if wait_res.is_leader()
+                        && let Some((sync_desc, _)) = &self.broadcast_right_sync
+                    {
+                        sync_desc.close_broadcast();
+                    }
+                    self.probe_port.finish();
+                    self.joined_port.finish();
+
+                    self.join = FinishedJoin::create();
+                    self.broadcast_right_sync = None;
+
+                    Stage::Finished
+                } else {
+                    Stage::Probe(ProbeState::new())
+                }
             }
             Stage::Probe(_) => {
+                if let Some((sync_desc, basic_state)) = &self.broadcast_right_sync {
+                    if wait_res.is_leader() {
+                        sync_desc.sync_scan_map(basic_state).await?;
+                    }
+                    let _ = self.stage_sync_barrier.wait().await;
+                }
                 let wait_elapsed = self.instant.elapsed() - elapsed;
                 log::info!(
                     "HashJoin probe stage, sync work elapsed: {:?}, wait elapsed: {:?}",
@@ -297,6 +327,7 @@ impl Processor for TransformHashJoin {
                     let mut finished = FinishedJoin::create();
                     std::mem::swap(&mut finished, &mut self.join);
                     drop(finished);
+                    self.broadcast_right_sync = None;
 
                     Stage::Finished
                 }

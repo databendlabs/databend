@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_statistics::BorrowedHistogram;
+use databend_common_statistics::ColumnStat;
 use databend_common_statistics::Histogram;
 pub use databend_common_statistics::NdvEstimate;
 pub use databend_common_statistics::StatCardinality;
@@ -21,7 +23,6 @@ pub use databend_common_statistics::StatEstimate;
 use crate::Domain;
 use crate::Scalar;
 use crate::types::DataType;
-use crate::types::boolean::BooleanDomain;
 use crate::types::nullable::NullableDomain;
 
 #[derive(Debug, Clone)]
@@ -106,7 +107,42 @@ impl<D> StatDistribution<D> {
 }
 
 impl<'a> ArgStat<'a> {
-    pub fn histogram(&self) -> Option<&'a Histogram> {
+    /// Adapt the shared column-statistics model to a logical expression domain.
+    /// Bounds, NDV and histogram interpretation already happened in that model.
+    pub fn from_column_stat(stat: &'a ColumnStat, data_type: &DataType) -> Result<Self, String> {
+        if let ColumnStat::AllNull { null_count } = stat {
+            if !matches!(data_type, DataType::Null | DataType::Nullable(_)) {
+                return Err(format!(
+                    "all-NULL statistics require a nullable data type, got {data_type:?}"
+                ));
+            }
+            return Ok(Self {
+                domain: Domain::Nullable(NullableDomain {
+                    has_null: true,
+                    value: None,
+                }),
+                ndv: stat.ndv(),
+                null_count: *null_count,
+                distribution: BorrowedDistribution::Unknown,
+            });
+        }
+        let null_count = stat.null_count();
+        let distribution = stat
+            .histogram()
+            .map(BorrowedDistribution::Histogram)
+            .unwrap_or(BorrowedDistribution::Unknown);
+        let bounds = stat
+            .bounds()
+            .ok_or_else(|| "all-NULL statistics do not have value bounds".to_string())?;
+        Ok(Self {
+            domain: Domain::from_bounds(data_type, bounds, null_count.upper() > 0.0)?,
+            ndv: stat.ndv(),
+            null_count,
+            distribution,
+        })
+    }
+
+    pub fn histogram(&self) -> Option<BorrowedHistogram<'a>> {
         self.distribution.as_histogram()
     }
 
@@ -146,12 +182,12 @@ pub struct StatArgs<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum BorrowedDistribution<'a> {
     Unknown,
-    Histogram(&'a Histogram),
+    Histogram(BorrowedHistogram<'a>),
     Boolean(BooleanDistribution),
 }
 
 impl<'a> BorrowedDistribution<'a> {
-    pub fn as_histogram(&self) -> Option<&'a Histogram> {
+    pub fn as_histogram(&self) -> Option<BorrowedHistogram<'a>> {
         match self {
             BorrowedDistribution::Histogram(histogram) => Some(*histogram),
             BorrowedDistribution::Unknown | BorrowedDistribution::Boolean(_) => None,
@@ -191,7 +227,9 @@ impl OwnedDistribution {
     pub fn as_borrowed_distribution(&self) -> BorrowedDistribution<'_> {
         match self {
             OwnedDistribution::Unknown => BorrowedDistribution::Unknown,
-            OwnedDistribution::Histogram(histogram) => BorrowedDistribution::Histogram(histogram),
+            OwnedDistribution::Histogram(histogram) => {
+                BorrowedDistribution::Histogram(BorrowedHistogram::from(histogram))
+            }
             OwnedDistribution::Boolean(distribution) => {
                 BorrowedDistribution::Boolean(*distribution)
             }
@@ -204,7 +242,7 @@ impl<'a> DistributionInvariant for BorrowedDistribution<'a> {
         match self {
             BorrowedDistribution::Unknown => Ok(()),
             BorrowedDistribution::Histogram(histogram) => {
-                check_histogram_distribution(stat, histogram)
+                check_histogram_distribution(stat, *histogram)
             }
             BorrowedDistribution::Boolean(distribution) => {
                 check_boolean_distribution(stat, distribution)
@@ -218,7 +256,7 @@ impl DistributionInvariant for OwnedDistribution {
         match self {
             OwnedDistribution::Unknown => Ok(()),
             OwnedDistribution::Histogram(histogram) => {
-                check_histogram_distribution(stat, histogram)
+                check_histogram_distribution(stat, BorrowedHistogram::from(histogram))
             }
             OwnedDistribution::Boolean(distribution) => {
                 check_boolean_distribution(stat, distribution)
@@ -229,7 +267,7 @@ impl DistributionInvariant for OwnedDistribution {
 
 fn check_histogram_distribution<D>(
     stat: &StatDistribution<D>,
-    histogram: &Histogram,
+    histogram: BorrowedHistogram<'_>,
 ) -> Result<(), String> {
     let num_values = histogram.num_values();
     if !num_values.is_finite() || num_values < 0.0 {
@@ -258,7 +296,7 @@ fn check_boolean_distribution<D>(
     let valid_domain = match &stat.domain {
         Domain::Boolean(_) => true,
         Domain::Nullable(NullableDomain {
-            value: Some(box Domain::Boolean(_)),
+            value: Some(deref!(Domain::Boolean(_))),
             ..
         }) => true,
         Domain::Nullable(NullableDomain { value: None, .. }) => {
@@ -292,6 +330,50 @@ mod tests {
     use crate::types::number::SimpleDomain;
 
     #[test]
+    fn test_shared_column_stat_adapter_preserves_estimates() {
+        let column = databend_common_statistics::BasicColumnStatistics::new(
+            Some(databend_common_statistics::Datum::Int(0)),
+            Some(databend_common_statistics::Datum::Int(99)),
+            20,
+            800,
+            NdvEstimate::new(12.0, 15.0),
+            Some(100),
+        )
+        .unwrap()
+        .to_column_stat(Some(100), None, 1.0)
+        .unwrap()
+        .unwrap();
+        let data_type = DataType::Number(crate::types::NumberDataType::Int64).wrap_nullable();
+        let adapted = ArgStat::from_column_stat(&column, &data_type).unwrap();
+        assert_eq!(adapted.ndv, column.ndv());
+        assert_eq!(adapted.null_count, column.null_count());
+        let histogram_rows = adapted.histogram().map(|histogram| histogram.num_values());
+        assert!((histogram_rows.unwrap() - 80.0).abs() < 1e-9);
+        adapted
+            .check_consistency_with_type(Some(&data_type))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_all_null_column_adapter_requires_nullable_type() {
+        let column = ColumnStat::AllNull {
+            null_count: StatCount::exact(3),
+        };
+        let data_type = DataType::Number(crate::types::NumberDataType::Int64);
+        assert!(ArgStat::from_column_stat(&column, &data_type).is_err());
+        let adapted = ArgStat::from_column_stat(&column, &data_type.wrap_nullable()).unwrap();
+        assert_eq!(adapted.ndv, NdvEstimate::exact(0.0));
+        assert_eq!(adapted.null_count, StatCount::exact(3));
+        assert!(matches!(
+            adapted.domain,
+            Domain::Nullable(NullableDomain {
+                value: None,
+                has_null: true
+            })
+        ));
+    }
+
+    #[test]
     fn test_empty_histogram_requires_non_null_value_domain() {
         let stat = ReturnStat {
             domain: Domain::Nullable(NullableDomain {
@@ -300,10 +382,7 @@ mod tests {
             }),
             ndv: NdvEstimate::exact(0.0),
             null_count: StatCount::exact(10),
-            distribution: OwnedDistribution::Histogram(Histogram::Int(TypedHistogram::new(
-                vec![],
-                true,
-            ))),
+            distribution: OwnedDistribution::Histogram(Histogram::Int(TypedHistogram::new(vec![]))),
         };
 
         let err = stat.check_consistency().unwrap_err();

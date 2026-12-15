@@ -14,10 +14,12 @@
 
 mod bind;
 mod delete;
+mod in_place_update;
 mod merge;
 mod mutation_expression;
+mod source_lazy;
 mod update;
 
 pub use bind::MutationStrategy;
 pub use bind::MutationType;
-pub use mutation_expression::target_probe;
+pub use in_place_update::stored_computed_fields;

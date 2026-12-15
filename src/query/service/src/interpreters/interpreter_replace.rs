@@ -47,8 +47,7 @@ use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterPtr;
 use crate::interpreters::SelectInterpreter;
-use crate::interpreters::common::check_deduplicate_label;
-use crate::interpreters::common::dml_build_update_stream_req;
+use crate::interpreters::common::build_update_stream_reqs;
 #[cfg(feature = "storage-stage")]
 use crate::interpreters::interpreter_copy_into_table::CopyIntoTableInterpreter;
 use crate::physical_plans::CommitSink;
@@ -92,49 +91,44 @@ impl Interpreter for ReplaceInterpreter {
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        if check_deduplicate_label(self.ctx.clone()).await? {
-            return Ok(PipelineBuildResult::create());
-        }
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            self.check_on_conflicts()?;
 
-        self.check_on_conflicts()?;
+            // replace
+            let (physical_plan, purge_info) = self.build_physical_plan().await?;
+            let mut pipeline =
+                build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
 
-        // replace
-        let (physical_plan, purge_info) = self.build_physical_plan().await?;
-        let mut pipeline =
-            build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
-        let lock_guard = self
-            .plan
-            .lock_guard
-            .as_ref()
-            .and_then(|holder| holder.try_take());
-        pipeline.main_pipeline.add_lock_guard(lock_guard);
+            // purge
+            if let Some((files, stage_info, options)) = purge_info {
+                PipelineBuilder::set_purge_files_on_finished(
+                    self.ctx.clone(),
+                    files.into_iter().map(|v| v.path).collect(),
+                    &options,
+                    stage_info,
+                    &mut pipeline.main_pipeline,
+                )?;
+            }
 
-        // purge
-        if let Some((files, stage_info, options)) = purge_info {
-            PipelineBuilder::set_purge_files_on_finished(
-                self.ctx.clone(),
-                files.into_iter().map(|v| v.path).collect(),
-                &options,
-                stage_info,
-                &mut pipeline.main_pipeline,
-            )?;
-        }
+            // Execute hook. The table lock acquired by the binder is handed over to the hook
+            // chain, which keeps it for the main pipeline and the compact hook and releases it
+            // before analyze.
+            {
+                let hook_operator = HookOperator::create(
+                    self.ctx.clone(),
+                    self.plan.catalog.clone(),
+                    self.plan.database.clone(),
+                    self.plan.table.clone(),
+                    MutationKind::Replace,
+                    LockTableOption::NoLock,
+                )
+                .with_lock_guard(self.plan.lock_guard.clone());
+                hook_operator.execute(&mut pipeline.main_pipeline).await;
+            }
 
-        // Execute hook.
-        {
-            let hook_operator = HookOperator::create(
-                self.ctx.clone(),
-                self.plan.catalog.clone(),
-                self.plan.database.clone(),
-                self.plan.table.clone(),
-                MutationKind::Replace,
-                LockTableOption::NoLock,
-            );
-            hook_operator.execute(&mut pipeline.main_pipeline).await;
-        }
-
-        Ok(pipeline)
+            Ok(pipeline)
+        })
     }
 }
 
@@ -151,7 +145,13 @@ impl ReplaceInterpreter {
             .get_table(&plan.catalog, &plan.database, &plan.table)
             .await?;
 
-        // check mutability
+        self.ctx.update_query_lineage_target_id(
+            &plan.catalog,
+            &plan.database,
+            &plan.table,
+            table.get_table_info().ident.table_id,
+        );
+
         table.check_mutable()?;
 
         let schema = table.schema();
@@ -253,7 +253,9 @@ impl ReplaceInterpreter {
                 ));
             }
             let delete_column_name = delete_column_binding.unwrap().column_name.clone();
-            let filter = cast_expr_to_non_null_boolean(scalar.as_field_index_expr()?)?;
+            let filter = cast_expr_to_non_null_boolean(
+                scalar.as_expr_with(&|col| col.index.as_field_index())?,
+            )?;
 
             let filter = filter.as_remote_expr();
 
@@ -303,7 +305,13 @@ impl ReplaceInterpreter {
             .ctx
             .get_settings()
             .get_replace_into_bloom_pruning_max_column_number()?;
-        let bloom_filter_column_indexes = if table.cluster_key_meta().is_some() {
+        // Only the partitioned path computes the input hashes needed for bloom pruning.
+        let bloom_filter_column_indexes = if table.cluster_key_meta().is_some()
+            && self
+                .ctx
+                .get_settings()
+                .get_enable_replace_into_partitioning()?
+        {
             fuse_table
                 .choose_bloom_filter_columns(
                     self.ctx.clone(),
@@ -367,10 +375,10 @@ impl ReplaceInterpreter {
                 merge_meta: false,
             },
             update_stream_meta: update_stream_meta.clone(),
-            deduplicated_label: unsafe { self.ctx.get_settings().get_deduplicate_label()? },
             table_meta_timestamps,
             recluster_info: None,
             meta: PhysicalPlanMeta::new("CommitSink"),
+            expected_ttl: None,
         });
 
         root.adjust_plan_id(&mut 0);
@@ -474,12 +482,12 @@ impl ReplaceInterpreter {
             v => unreachable!("Input plan must be Query, but it's {}", v),
         };
 
-        let update_stream_meta = dml_build_update_stream_req(self.ctx.clone()).await?;
+        let update_stream_meta = build_update_stream_reqs(&self.ctx, false).await?;
 
         let select_interpreter = SelectInterpreter::try_create(
             ctx.clone(),
             *(bind_context.clone()),
-            *s_expr.clone(),
+            s_expr.planned()?.clone(),
             metadata.clone(),
             formatted_ast.clone(),
             false,

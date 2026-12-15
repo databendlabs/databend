@@ -18,7 +18,6 @@ databend_common_tracing::register_module_tag!("[PRIVATE-TASKS]");
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,8 +29,7 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use cron::Schedule;
 use databend_common_ast::ast::AlterTaskOptions;
-use databend_common_ast::ast::DeclareItem;
-use databend_common_ast::ast::ScriptStatement;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::run_parser;
 use databend_common_ast::parser::script::script_block;
@@ -43,6 +41,8 @@ use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_management::task::TaskError;
+use databend_common_management::task::TaskMgr;
 use databend_common_meta_api::kv_pb_api::decode_seqv;
 use databend_common_meta_app::principal::ScheduleType;
 use databend_common_meta_app::principal::State;
@@ -60,27 +60,33 @@ use databend_common_meta_app::principal::task_message_ident::TaskMessageIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_script::Executor;
-use databend_common_script::compile;
+use databend_common_script::compile_block;
 use databend_common_sql::Planner;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::UserApiProvider;
 use databend_common_version::BUILD_INFO;
 use databend_meta_client::kvapi::StructKey;
+use databend_meta_client::types::MatchSeq;
+use databend_meta_client::types::SeqV;
 use databend_meta_client::types::protobuf::WatchRequest;
 use databend_meta_client::types::protobuf::WatchResponse;
-use databend_meta_runtime::DatabendRuntime;
 use futures::Stream;
 use futures_util::TryStreamExt;
 use futures_util::stream::BoxStream;
 use itertools::Itertools;
 use log::error;
+use log::warn;
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::attach_query_hash;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::util::ScriptClient;
 use crate::meta_client_error;
 use crate::meta_service_error;
@@ -90,13 +96,69 @@ use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 use crate::task::meta::TaskMetaHandle;
 use crate::task::session::create_session;
+use crate::task::session::get_task_run_reader_user;
 use crate::task::session::get_task_user;
+use crate::task::subscription::Subscription;
 
-pub type TaskMessageStream = BoxStream<'static, Result<(String, TaskMessage)>>;
+pub type TaskMessageStream = BoxStream<'static, Result<(String, SeqV<TaskMessage>)>>;
 
 const OVERLAPPING_EXECUTION: &str = "OVERLAPPING_EXECUTION";
 const WHEN_CONDITION_EVALUATION_ERROR: &str = "WHEN_CONDITION_EVALUATION_ERROR";
 const WHEN_CONDITION_FALSE: &str = "WHEN_CONDITION_FALSE";
+
+/// The start of the error message of a run recorded as failed because it was abandoned: it was
+/// recorded as executing while no query node held the execution lease of its task.
+const ABANDONED_EXECUTION: &str = "ABANDONED_EXECUTION";
+
+/// The delays before watching the task messages again: from the min, doubled up to the max.
+const WATCH_AGAIN_MIN_DELAY: Duration = Duration::from_secs(1);
+const WATCH_AGAIN_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// The delay before a schedule that failed starts again.
+const SCHEDULE_RESTART_DELAY: Duration = Duration::from_secs(1);
+
+/// How long a query node's hold on the execution lease of a task outlives its last extension,
+/// which comes every 2 s while the node is up. Longer than a meta-service leader election, so
+/// that a live run is not taken as abandoned during one. A run whose query node cannot reach
+/// meta-service for longer is taken as abandoned while it executes, and the next run can overlap
+/// it.
+const EXECUTION_LEASE_TTL: Duration = Duration::from_secs(30);
+
+/// A schedule that this node runs for a task.
+struct ScheduledTask {
+    task_id: u64,
+    /// The seq of the `ScheduleTask` message that started this schedule.
+    message_seq: u64,
+    /// Cancelled to stop this schedule.
+    token: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl ScheduledTask {
+    /// Whether the `ScheduleTask` message of `message_seq` started this schedule, and it still
+    /// runs.
+    fn runs_message(&self, message_seq: u64) -> bool {
+        self.message_seq == message_seq && !self.handle.is_finished()
+    }
+}
+
+/// The runs of a task recorded as executing in `system_task.task_run`, and whether a query node
+/// executes them, as read by [`TaskService::executing_task_runs`].
+///
+/// A query node holds the execution lease of a task while it executes a run of the task, see
+/// [`TaskService::execution_lease_prefix`]. A run stays recorded as executing if its query node
+/// stops during the run, or fails to record the run's end, such as while meta-service has no
+/// leader. The node's hold on the lease then expires, or is released when the run ends, and the
+/// run is abandoned.
+enum ExecutingTaskRuns {
+    /// No run of the task is recorded as executing.
+    None,
+    /// A query node holds the execution lease of the task: a run of the task is executing.
+    Live,
+    /// Runs are recorded as executing, but no query node holds the execution lease of the task:
+    /// these runs are abandoned.
+    Abandoned { run_ids: Vec<u64> },
+}
 
 /// Currently, query uses the watch in meta to imitate channel to obtain tasks. When task messages are sent to channels, they are stored in meta using TaskMessage::key.
 /// TaskMessage::key is divided into only 4 types of keys that will overwrite each other to avoid repeated storage and repeated processing.
@@ -172,7 +234,7 @@ impl TaskService {
     pub async fn init(cfg: &InnerConfig) -> Result<()> {
         let tenant = cfg.query.tenant_id.clone();
         let meta_store = MetaStoreProvider::new(cfg.meta.to_meta_grpc_client_conf())
-            .create_meta_store::<DatabendRuntime>()
+            .create_default_meta_store()
             .await
             .map_err(|e| {
                 ErrorCode::MetaServiceError(format!("Failed to create meta store: {}", e))
@@ -204,370 +266,436 @@ impl TaskService {
             if let Err(err) = task_service.prepare().await {
                 error!("prepare failed due to {}", err);
             }
-            if let Err(err) = task_service.work(&tenant, runtime).await {
-                error!("prepare failed due to {}", err);
-            }
+            task_service.work(&tenant, runtime).await;
         });
         Ok(())
     }
 
-    async fn work(&self, tenant: &Tenant, runtime: Arc<Runtime>) -> Result<()> {
-        let mut scheduled_tasks: HashMap<String, (u64, CancellationToken)> = HashMap::new();
+    /// Handle the task messages as they come, for as long as the process runs.
+    ///
+    /// The watch of the task messages ends when the connection to the meta-service breaks, and
+    /// when the meta-service leader changes: watch again, and keep the schedules this node runs.
+    /// An error while handling one message is logged, and the next message is handled.
+    async fn work(&self, tenant: &Tenant, runtime: Arc<Runtime>) {
+        let mut scheduled_tasks: HashMap<String, ScheduledTask> = HashMap::new();
         let task_mgr = UserApiProvider::instance().task_api(tenant);
 
-        let mut steam = self.subscribe().await?;
-
-        while let Some(result) = steam.next().await {
-            let (_, task_message) = result?;
-            let task_key = TaskMessageIdent::new(tenant, task_message.key());
-
-            // Delete cleanup updates shared metadata, so it must run even if the
-            // task's assigned warehouse currently has no live query node.
-            let is_delete = matches!(&task_message, TaskMessage::DeleteTask(_, _, _));
-            if is_delete
-                && self
-                    .create_context(None)
-                    .await?
-                    .get_cluster()
-                    .get_warehouse_id()
-                    .is_err()
+        let mut messages = Subscription::new(
+            || self.subscribe(),
+            WATCH_AGAIN_MIN_DELAY,
+            WATCH_AGAIN_MAX_DELAY,
+        );
+        loop {
+            let (key, message) = messages.next().await;
+            if let Err(err) = self
+                .handle_message(tenant, &runtime, &task_mgr, &mut scheduled_tasks, message)
+                .await
             {
-                continue;
+                error!("failed to handle task message {}: {}", key, err);
             }
-            if !is_delete {
-                if let Some(WarehouseOptions {
-                    warehouse: Some(warehouse),
-                    ..
-                }) = task_message.warehouse_options()
-                {
-                    if warehouse
-                        != &self
-                            .create_context(None)
-                            .await?
-                            .get_cluster()
-                            .get_warehouse_id()?
-                    {
-                        continue;
-                    }
+        }
+    }
+
+    /// Handle one task message received from the watch stream.
+    async fn handle_message(
+        &self,
+        tenant: &Tenant,
+        runtime: &Arc<Runtime>,
+        task_mgr: &TaskMgr,
+        scheduled_tasks: &mut HashMap<String, ScheduledTask>,
+        message: SeqV<TaskMessage>,
+    ) -> Result<()> {
+        let message_seq = message.seq;
+        let task_message = message.data;
+        let task_key = TaskMessageIdent::new(tenant, task_message.key());
+
+        let is_delete = matches!(&task_message, TaskMessage::DeleteTask(_, _, _));
+        if !is_delete {
+            if let Some(WarehouseOptions {
+                warehouse: Some(warehouse),
+                ..
+            }) = task_message.warehouse_options()
+            {
+                let current_warehouse = ClusterDiscovery::instance()
+                    .single_node_cluster(&GlobalConfig::instance())
+                    .await?
+                    .get_warehouse_id()?;
+                if warehouse != &current_warehouse {
+                    return Ok(());
                 }
             }
-            match task_message {
-                // ScheduleTask is always monitored by all Query nodes, and ExecuteTask is sent serially to avoid repeated sending.
-                TaskMessage::ScheduleTask(mut task) => {
-                    debug_assert!(task.schedule_options.is_some());
-                    if let Some(schedule_options) = &task.schedule_options {
-                        // clean old task if alter
-                        if let Some((_, token)) = scheduled_tasks.remove(&task.task_name) {
-                            token.cancel();
-                        }
-                        match task.status {
-                            Status::Suspended => continue,
-                            Status::Started => (),
-                        }
-
-                        let token = CancellationToken::new();
-                        let child_token = token.child_token();
-                        let task_id = task.task_id;
-                        let task_name = task.task_name.to_string();
-                        let task_name_clone = task_name.clone();
-                        let task_service = TaskService::instance();
-                        let owner = Self::get_task_owner(&task, tenant).await?;
-
-                        let fn_lock =
-                            async |task_service: &TaskService,
-                                   key: &TaskMessageIdent,
-                                   interval_millis: u64| {
-                                task_service
-                                    .meta_handle
-                                    .acquire_with_guard(&format!("{}/lock", key), interval_millis)
-                                    .await
-                            };
-
-                        match schedule_options.schedule_type {
-                            ScheduleType::IntervalType => {
-                                let task_mgr = task_mgr.clone();
-                                let mut duration =
-                                    Duration::from_secs(schedule_options.interval.unwrap() as u64);
-                                if let Some(ms) = &schedule_options.milliseconds_interval {
-                                    duration += Duration::from_millis(*ms);
-                                }
-
-                                runtime
-                                    .spawn(async move {
-                                        let mut fn_work = async move || {
-                                            let committed_at = Utc::now();
-                                            task.next_scheduled_at = Some(committed_at + duration);
-                                            task.updated_at = committed_at;
-                                            if !task_mgr.update_task(task.clone()).await?? {
-                                                return Ok(());
-                                            }
-                                            loop {
-                                                tokio::select! {
-                                                    _ = sleep(duration) => {
-                                                        let Some(_guard) = fn_lock(&task_service, &task_key, duration.as_millis() as u64).await? else {
-                                                            continue;
-                                                        };
-                                                        let committed_at = Utc::now();
-                                                        task.next_scheduled_at = Some(committed_at + duration);
-                                                        task.updated_at = committed_at;
-                                                        if !task_mgr.update_task(task.clone()).await?? {
-                                                            break;
-                                                        }
-                                                        if task_service.has_executing_task_run(&task.task_name).await? {
-                                                            task_service.record_overlapping_skip(&task).await?;
-                                                            continue;
-                                                        }
-                                                        if !Self::check_when_and_record(&task, &owner, &task_service).await? {
-                                                            continue;
-                                                        }
-                                                        task_mgr.send(TaskMessage::ExecuteTask(task.clone())).await.map_err(meta_service_error)?;
-                                                    }
-                                                    _ = child_token.cancelled() => {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Result::Ok(())
-                                        };
-                                        if let Err(err) = fn_work().await {
-                                            error!("interval schedule failed due to {}", err);
-                                        }
-                                    });
-                            }
-                            ScheduleType::CronType => {
-                                let task_mgr = task_mgr.clone();
-                                // SAFETY: check on CreateTask
-                                let cron_expr = schedule_options.cron.as_ref().unwrap();
-                                let tz = schedule_options
-                                    .time_zone
-                                    .as_ref()
-                                    .map(|tz| tz.parse::<Tz>())
-                                    .transpose()?
-                                    .unwrap_or(Tz::UCT);
-                                let schedule = Schedule::from_str(cron_expr).unwrap();
-
-                                runtime
-                                    .spawn(async move {
-                                        let mut fn_work = async move || {
-                                            let mut upcoming = schedule.upcoming(tz).peekable();
-
-                                            while let Some(next_time) = upcoming.next() {
-                                                let now = Utc::now();
-                                                let duration = (next_time.with_timezone(&Utc) - now)
-                                                    .to_std()
-                                                    .unwrap_or(Duration::ZERO);
-
-                                                task.next_scheduled_at = Some(next_time.with_timezone(&Utc));
-                                                task.updated_at = now;
-                                                if !task_mgr.update_task(task.clone()).await?? {
-                                                    break;
-                                                }
-                                                tokio::select! {
-                                                    _ = sleep(duration) => {
-                                                        let Some(_guard) = fn_lock(&task_service, &task_key, duration.as_millis() as u64).await? else {
-                                                            continue;
-                                                        };
-                                                        let committed_at = Utc::now();
-                                                        let next_scheduled_at = upcoming
-                                                            .peek()
-                                                            .map(|next| next.with_timezone(&Utc));
-                                                        task.next_scheduled_at = next_scheduled_at;
-                                                        task.updated_at = committed_at;
-                                                        if !task_mgr.update_task(task.clone()).await?? {
-                                                            break;
-                                                        }
-                                                        if task_service.has_executing_task_run(&task.task_name).await? {
-                                                            task_service.record_overlapping_skip(&task).await?;
-                                                            continue;
-                                                        }
-                                                        if !Self::check_when_and_record(&task, &owner, &task_service).await? {
-                                                            continue;
-                                                        }
-                                                        task_mgr.send(TaskMessage::ExecuteTask(task.clone())).await.map_err(meta_service_error)?;
-                                                    }
-                                                    _ = child_token.cancelled() => {
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Result::Ok(())
-                                        };
-                                        if let Err(err) = fn_work().await {
-                                            error!("cron schedule failed due to {}", err);
-                                        }
-                                    });
-                            }
-                        }
-                        let _ = scheduled_tasks.insert(task_name_clone, (task_id, token));
-                    }
-                }
-                TaskMessage::ExecuteTask(task) => {
-                    if !task_mgr
-                        .accept(&task_key)
-                        .await
-                        .map_err(meta_service_error)?
+        }
+        match task_message {
+            // ScheduleTask is always monitored by all Query nodes, and ExecuteTask is sent serially to avoid repeated sending.
+            TaskMessage::ScheduleTask(mut task) => {
+                debug_assert!(task.schedule_options.is_some());
+                if let Some(schedule_options) = &task.schedule_options {
+                    // A ScheduleTask message stays until its task is dropped, so a new watch
+                    // brings it again: keep the schedule it started, unless that has stopped.
+                    if scheduled_tasks
+                        .get(&task.task_name)
+                        .is_some_and(|scheduled| scheduled.runs_message(message_seq))
                     {
-                        continue;
+                        return Ok(());
                     }
-                    let task_name = task.task_name.clone();
-                    let task_service = TaskService::instance();
-                    let Some(execute_guard) = task_service
-                        .meta_handle
-                        .acquire_with_guard(
-                            &format!(
-                                "{}/execute/lock",
-                                TaskMessage::key_with_type(TaskMessageType::Execute, &task_name)
-                            ),
-                            0,
-                        )
-                        .await?
-                    else {
-                        continue;
-                    };
-
-                    if task_service.has_executing_task_run(&task_name).await? {
-                        task_service.record_overlapping_skip(&task).await?;
-                        continue;
-                    }
-                    let mut task_run = Self::new_task_run(&task);
-                    task_service.update_or_create_task_run(&task_run).await?;
-                    drop(execute_guard);
-
-                    let task_mgr = task_mgr.clone();
-                    let tenant = tenant.clone();
-                    let owner = Self::get_task_owner(&task, &tenant).await?;
-
-                    runtime.spawn(async move {
-                        let mut fn_work = async move || {
-                            while task_run.attempt_number >= 0 {
-                                let task_result =
-                                    Self::spawn_task(task.clone(), owner.clone()).await;
-
-                                match task_result {
-                                    Ok(()) => {
-                                        task_run.state = State::Succeeded;
-                                        task_run.completed_at = Some(Utc::now());
-                                        task_service.update_or_create_task_run(&task_run).await?;
-
-                                        let mut stream =
-                                            Box::pin(task_service.check_next_tasks(&task_name));
-
-                                        while let Some(next_task) = stream.next().await {
-                                            let next_task = next_task?;
-                                            let next_task = task_mgr
-                                                .describe_task(&next_task)
-                                                .await??
-                                                .ok_or_else(|| ErrorCode::UnknownTask(next_task))?;
-                                            let next_owner =
-                                                Self::get_task_owner(&next_task, &tenant).await?;
-                                            if task_service
-                                                .has_executing_task_run(&next_task.task_name)
-                                                .await?
-                                            {
-                                                task_service
-                                                    .record_overlapping_skip(&next_task)
-                                                    .await?;
-                                                continue;
-                                            }
-                                            if Self::check_when_and_record(
-                                                &next_task,
-                                                &next_owner,
-                                                &task_service,
-                                            )
-                                            .await?
-                                            {
-                                                task_mgr
-                                                    .send(TaskMessage::ExecuteTask(next_task))
-                                                    .await
-                                                    .map_err(meta_service_error)?;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        task_run.state = State::Failed;
-                                        task_run.completed_at = Some(Utc::now());
-                                        task_run.attempt_number -= 1;
-                                        task_run.error_code = err.code() as i64;
-                                        task_run.error_message = Some(err.message());
-                                        task_service.update_or_create_task_run(&task_run).await?;
-                                        if task_run.attempt_number <= 0 {
-                                            task_mgr
-                                                .alter_task(
-                                                    &task.task_name,
-                                                    &AlterTaskOptions::Suspend,
-                                                )
-                                                .await??;
-                                            break;
-                                        } else {
-                                            task_run.run_id = Self::make_run_id();
-                                            task_run.state = State::Executing;
-                                            task_run.scheduled_at = Utc::now();
-                                            task_run.completed_at = None;
-                                            task_run.error_code = 0;
-                                            task_run.error_message = None;
-                                            task_service
-                                                .update_or_create_task_run(&task_run)
-                                                .await?;
-                                        }
-                                    }
-                                }
-                            }
-
-                            Result::Ok(())
-                        };
-                        if let Err(err) = fn_work().await {
-                            error!("execute failed due to {}", err);
-                        }
-                    });
-                }
-                TaskMessage::DeleteTask(task_name, _, task_id) => {
-                    if task_id.is_none_or(|task_id| {
-                        scheduled_tasks
-                            .get(&task_name)
-                            .is_some_and(|(scheduled_task_id, _)| *scheduled_task_id == task_id)
-                    }) {
-                        if let Some((_, token)) = scheduled_tasks.remove(&task_name) {
-                            token.cancel();
-                        }
-                    }
-                    if task_mgr
-                        .accept(&task_key)
-                        .await
-                        .map_err(meta_service_error)?
-                    {
-                        self.clean_task_afters(&task_name).await?;
-                        if let Some(task_id) = task_id {
-                            self.cancel_open_task_runs(
-                                &task_name,
-                                task_id,
-                                "task was dropped while execution status was still open",
-                            )
-                            .await?;
-                        }
-                    }
-                    task_mgr
-                        .accept(&TaskMessageIdent::new(
-                            tenant,
-                            TaskMessage::key_with_type(TaskMessageType::Schedule, &task_name),
-                        ))
-                        .await
-                        .map_err(meta_service_error)?;
-                }
-                TaskMessage::AfterTask(task) => {
-                    if !task_mgr
-                        .accept(&task_key)
-                        .await
-                        .map_err(meta_service_error)?
-                    {
-                        continue;
+                    // clean old task if alter
+                    if let Some(scheduled) = scheduled_tasks.remove(&task.task_name) {
+                        scheduled.token.cancel();
                     }
                     match task.status {
-                        Status::Suspended => continue,
+                        Status::Suspended => return Ok(()),
                         Status::Started => (),
                     }
-                    self.update_task_afters(&task).await?;
+
+                    let token = CancellationToken::new();
+                    let child_token = token.child_token();
+                    let task_id = task.task_id;
+                    let task_name = task.task_name.to_string();
+                    let task_name_clone = task_name.clone();
+                    let task_service = TaskService::instance();
+                    let owner = Self::get_task_owner(&task, tenant).await?;
+
+                    let fn_lock = async |task_service: &TaskService,
+                                         key: &TaskMessageIdent,
+                                         interval_millis: u64| {
+                        task_service
+                            .meta_handle
+                            .acquire_with_guard(&format!("{}/lock", key), interval_millis)
+                            .await
+                    };
+
+                    let handle = match schedule_options.schedule_type {
+                        ScheduleType::IntervalType => {
+                            let task_mgr = task_mgr.clone();
+                            let mut duration =
+                                Duration::from_secs(schedule_options.interval.unwrap() as u64);
+                            if let Some(ms) = &schedule_options.milliseconds_interval {
+                                duration += Duration::from_millis(*ms);
+                            }
+
+                            let name = format!("interval schedule of task {}", task_name);
+                            let cancel = child_token.clone();
+                            runtime
+                                .spawn(async move {
+                                    let fn_work = async move || {
+                                        let committed_at = Utc::now();
+                                        task.next_scheduled_at = Some(committed_at + duration);
+                                        task.updated_at = committed_at;
+                                        match Self::update_schedule(&task_mgr, &task).await {
+                                            Ok(true) => {}
+                                            Ok(false) => return Ok(()),
+                                            // Stored again by the first tick.
+                                            Err(err) => error!(
+                                                "failed to store the next run of task {}: {}",
+                                                task.task_name, err
+                                            ),
+                                        }
+                                        loop {
+                                            tokio::select! {
+                                                _ = sleep(duration) => {
+                                                    let Some(_guard) = fn_lock(&task_service, &task_key, duration.as_millis() as u64).await? else {
+                                                        continue;
+                                                    };
+                                                    let committed_at = Utc::now();
+                                                    task.next_scheduled_at = Some(committed_at + duration);
+                                                    task.updated_at = committed_at;
+                                                    if !Self::update_schedule(&task_mgr, &task).await? {
+                                                        break;
+                                                    }
+                                                    if task_service.has_executing_task_run(&task.task_name).await? {
+                                                        task_service.record_overlapping_skip(&task).await?;
+                                                        continue;
+                                                    }
+                                                    if !Self::check_when_and_record(&task, &owner, &task_service).await? {
+                                                        continue;
+                                                    }
+                                                    task_mgr.send(TaskMessage::ExecuteTask(task.clone())).await.map_err(meta_service_error)?;
+                                                }
+                                                _ = child_token.cancelled() => {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Result::Ok(())
+                                    };
+                                    keep_running(&name, SCHEDULE_RESTART_DELAY, cancel, fn_work)
+                                        .await;
+                                })
+                        }
+                        ScheduleType::CronType => {
+                            let task_mgr = task_mgr.clone();
+                            // SAFETY: check on CreateTask
+                            let cron_expr = schedule_options.cron.as_ref().unwrap();
+                            let tz = schedule_options
+                                .time_zone
+                                .as_ref()
+                                .map(|tz| {
+                                    tz.parse::<Tz>().map_err(|error| {
+                                        ErrorCode::InvalidTimezone(format!(
+                                            "Invalid task timezone {tz}: {error}"
+                                        ))
+                                    })
+                                })
+                                .transpose()?
+                                .unwrap_or(Tz::UCT);
+                            let schedule = Schedule::from_str(cron_expr).unwrap();
+
+                            let name = format!("cron schedule of task {}", task_name);
+                            let cancel = child_token.clone();
+                            runtime
+                                .spawn(async move {
+                                    let fn_work = async move || {
+                                        let mut upcoming = schedule.upcoming(tz).peekable();
+
+                                        while let Some(next_time) = upcoming.next() {
+                                            let now = Utc::now();
+                                            let duration = (next_time.with_timezone(&Utc) - now)
+                                                .to_std()
+                                                .unwrap_or(Duration::ZERO);
+
+                                            task.next_scheduled_at = Some(next_time.with_timezone(&Utc));
+                                            task.updated_at = now;
+                                            match Self::update_schedule(&task_mgr, &task).await {
+                                                Ok(true) => {}
+                                                Ok(false) => break,
+                                                // Stored again by the tick.
+                                                Err(err) => error!(
+                                                    "failed to store the next run of task {}: {}",
+                                                    task.task_name, err
+                                                ),
+                                            }
+                                            tokio::select! {
+                                                _ = sleep(duration) => {
+                                                    let Some(_guard) = fn_lock(&task_service, &task_key, duration.as_millis() as u64).await? else {
+                                                        continue;
+                                                    };
+                                                    let committed_at = Utc::now();
+                                                    let next_scheduled_at = upcoming
+                                                        .peek()
+                                                        .map(|next| next.with_timezone(&Utc));
+                                                    task.next_scheduled_at = next_scheduled_at;
+                                                    task.updated_at = committed_at;
+                                                    if !Self::update_schedule(&task_mgr, &task).await? {
+                                                        break;
+                                                    }
+                                                    if task_service.has_executing_task_run(&task.task_name).await? {
+                                                        task_service.record_overlapping_skip(&task).await?;
+                                                        continue;
+                                                    }
+                                                    if !Self::check_when_and_record(&task, &owner, &task_service).await? {
+                                                        continue;
+                                                    }
+                                                    task_mgr.send(TaskMessage::ExecuteTask(task.clone())).await.map_err(meta_service_error)?;
+                                                }
+                                                _ = child_token.cancelled() => {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Result::Ok(())
+                                    };
+                                    keep_running(&name, SCHEDULE_RESTART_DELAY, cancel, fn_work)
+                                        .await;
+                                })
+                        }
+                    };
+                    let _ = scheduled_tasks.insert(task_name_clone, ScheduledTask {
+                        task_id,
+                        message_seq,
+                        token,
+                        handle,
+                    });
                 }
+            }
+            TaskMessage::ExecuteTask(task) => {
+                if !task_mgr
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
+                    .await
+                    .map_err(meta_service_error)?
+                {
+                    return Ok(());
+                }
+                let task_name = task.task_name.clone();
+                let task_service = TaskService::instance();
+                let Some(execute_guard) = task_service
+                    .meta_handle
+                    .acquire_with_guard(
+                        &format!(
+                            "{}/execute/lock",
+                            TaskMessage::key_with_type(TaskMessageType::Execute, &task_name)
+                        ),
+                        0,
+                    )
+                    .await?
+                else {
+                    return Ok(());
+                };
+
+                match task_service.executing_task_runs(&task_name).await? {
+                    ExecutingTaskRuns::None => {}
+                    ExecutingTaskRuns::Live => {
+                        task_service.record_overlapping_skip(&task).await?;
+                        return Ok(());
+                    }
+                    // Abandoned runs would stay recorded as executing: record them as failed
+                    // before this run is recorded, under the execute lock.
+                    ExecutingTaskRuns::Abandoned { run_ids } => {
+                        task_service
+                            .fail_abandoned_task_runs(&task_name, &run_ids)
+                            .await?;
+                    }
+                }
+
+                // Held from before the run is recorded as executing until after the run ends, so
+                // that any query node that reads the run as executing also reads the lease as held.
+                let execution_lease = task_service
+                    .meta_handle
+                    .acquire_shared_lease(
+                        &task_service.execution_lease_prefix(&task_name),
+                        EXECUTION_LEASE_TTL,
+                    )
+                    .await?;
+                let mut task_run = Self::new_task_run(&task);
+                task_service.update_or_create_task_run(&task_run).await?;
+                drop(execute_guard);
+
+                let task_mgr = task_mgr.clone();
+                let tenant = tenant.clone();
+                let owner = Self::get_task_owner(&task, &tenant).await?;
+
+                runtime.spawn(async move {
+                    let mut fn_work = async move || {
+                        while task_run.attempt_number >= 0 {
+                            let task_result =
+                                Self::spawn_task(task.clone(), owner.clone(), task_run.run_id)
+                                    .await;
+
+                            match task_result {
+                                Ok(()) => {
+                                    task_run.state = State::Succeeded;
+                                    task_run.completed_at = Some(Utc::now());
+                                    task_service.update_or_create_task_run(&task_run).await?;
+
+                                    let mut stream =
+                                        Box::pin(task_service.check_next_tasks(&task_name));
+
+                                    while let Some(next_task) = stream.next().await {
+                                        let next_task = next_task?;
+                                        let next_task = task_mgr
+                                            .describe_task(&next_task)
+                                            .await??
+                                            .ok_or_else(|| ErrorCode::UnknownTask(next_task))?;
+                                        let next_owner =
+                                            Self::get_task_owner(&next_task, &tenant).await?;
+                                        if task_service
+                                            .has_executing_task_run(&next_task.task_name)
+                                            .await?
+                                        {
+                                            task_service
+                                                .record_overlapping_skip(&next_task)
+                                                .await?;
+                                            continue;
+                                        }
+                                        if Self::check_when_and_record(
+                                            &next_task,
+                                            &next_owner,
+                                            &task_service,
+                                        )
+                                        .await?
+                                        {
+                                            task_mgr
+                                                .send(TaskMessage::ExecuteTask(next_task))
+                                                .await
+                                                .map_err(meta_service_error)?;
+                                        }
+                                    }
+                                    break;
+                                }
+                                Err(err) => {
+                                    task_run.state = State::Failed;
+                                    task_run.completed_at = Some(Utc::now());
+                                    task_run.attempt_number -= 1;
+                                    task_run.error_code = err.code() as i64;
+                                    task_run.error_message = Some(err.message());
+                                    task_service.update_or_create_task_run(&task_run).await?;
+                                    if task_run.attempt_number <= 0 {
+                                        task_mgr
+                                            .alter_task(&task.task_name, &AlterTaskOptions::Suspend)
+                                            .await??;
+                                        break;
+                                    } else {
+                                        task_run.run_id = Self::make_run_id();
+                                        task_run.state = State::Executing;
+                                        task_run.scheduled_at = Utc::now();
+                                        task_run.completed_at = None;
+                                        task_run.error_code = 0;
+                                        task_run.error_message = None;
+                                        task_service.update_or_create_task_run(&task_run).await?;
+                                    }
+                                }
+                            }
+                        }
+
+                        Result::Ok(())
+                    };
+                    if let Err(err) = fn_work().await {
+                        error!("execute failed due to {}", err);
+                    }
+                    // The run has ended. If its end could not be recorded, the run stays recorded
+                    // as executing, and is taken as abandoned once this hold is released.
+                    drop(execution_lease);
+                });
+            }
+            TaskMessage::DeleteTask(task_name, _, task_id) => {
+                // Every node may still hold a local schedule for this task. Cancel it before
+                // an unassigned node skips the shared metadata cleanup below.
+                if task_id.is_none_or(|task_id| {
+                    scheduled_tasks
+                        .get(&task_name)
+                        .is_some_and(|scheduled| scheduled.task_id == task_id)
+                }) {
+                    if let Some(scheduled) = scheduled_tasks.remove(&task_name) {
+                        scheduled.token.cancel();
+                    }
+                }
+                if self.create_context(None).await?.get_cluster().unassign {
+                    return Ok(());
+                }
+                if task_mgr
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
+                    .await
+                    .map_err(meta_service_error)?
+                {
+                    self.clean_task_afters(&task_name).await?;
+                    if let Some(task_id) = task_id {
+                        self.cancel_open_task_runs(
+                            &task_name,
+                            task_id,
+                            "task was dropped while execution status was still open",
+                        )
+                        .await?;
+                    }
+                }
+                // The schedule message of the dropped task, unless a task created with the same
+                // name after the drop has replaced it.
+                task_mgr
+                    .remove_dropped_schedule(&task_name, task_id)
+                    .await
+                    .map_err(meta_service_error)?;
+            }
+            TaskMessage::AfterTask(task) => {
+                if !task_mgr
+                    .accept(&task_key, MatchSeq::Exact(message_seq))
+                    .await
+                    .map_err(meta_service_error)?
+                {
+                    return Ok(());
+                }
+                match task.status {
+                    Status::Suspended => return Ok(()),
+                    Status::Started => (),
+                }
+                self.update_task_afters(&task).await?;
             }
         }
         Ok(())
@@ -586,23 +714,42 @@ impl TaskService {
             .await
             .map_err(meta_client_error)?;
 
-        Ok(Box::pin(stream.filter_map(|result| {
-            result
-                .map(Self::decode)
-                .map_err(|_| ErrorCode::MetaServiceError("task watch-stream closed"))
-                .flatten()
-                .transpose()
+        Ok(Box::pin(stream.filter_map(|result| match result {
+            Ok(resp) => match Self::decode(resp) {
+                Ok(message) => message.map(Ok),
+                // Skipped instead of returned: an error ends the watch, and every new watch would
+                // end again at this message.
+                Err(err) => {
+                    error!("skip a task message that cannot be decoded: {}", err);
+                    None
+                }
+            },
+            Err(status) => Some(Err(ErrorCode::MetaServiceError(format!(
+                "task watch-stream closed: {}",
+                status
+            )))),
         })))
     }
 
-    fn decode(resp: WatchResponse) -> Result<Option<(String, TaskMessage)>> {
+    fn decode(resp: WatchResponse) -> Result<Option<(String, SeqV<TaskMessage>)>> {
         let Some((key, _, Some(value))) = resp.unpack() else {
             return Ok(None);
         };
         let message = decode_seqv::<TaskMessage>(value, || format!("decode value of {}", key))
             .map_err(|e| ErrorCode::MetaServiceError(e.to_string()))?;
 
-        Ok(Some((key, TaskMessage::clone(message.deref()))))
+        Ok(Some((key, message)))
+    }
+
+    /// Store the next run of a schedule in its task. `Ok(false)` if the schedule must stop: its
+    /// task was dropped, or no longer matches it.
+    async fn update_schedule(task_mgr: &TaskMgr, task: &Task) -> Result<bool> {
+        match task_mgr.update_task(task.clone()).await? {
+            Ok(matches) => Ok(matches),
+            // The task was dropped: stop, since a schedule that fails starts again.
+            Err(TaskError::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     async fn get_task_owner(task: &Task, tenant: &Tenant) -> Result<UserInfo> {
@@ -616,13 +763,32 @@ impl TaskService {
             .await
     }
 
-    async fn spawn_task(task: Task, user: UserInfo) -> Result<()> {
+    async fn spawn_task(task: Task, user: UserInfo, run_id: u64) -> Result<()> {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
+        if lineage_enabled() {
+            // The task body is no query that query_history records, so its lineage names the run.
+            context.attach_lineage_origin(LineageOrigin {
+                task_name: Some(task.task_name.clone()),
+                task_run_id: Some(run_id),
+                ..Default::default()
+            });
+        }
+        // Task ownership remains on this node, while the SQL planner must see the complete
+        // warehouse before constructing a distributed physical plan.
+        context.set_cluster(context.get_warehouse_cluster().await?);
 
         match &task.task_sql {
             TaskSql::Sql(sql) => {
-                task_service.execute_sql_in_context(context, sql).await?;
+                // The task body is a user statement, so it emits lineage like a script
+                // statement does. Task bookkeeping SQL keeps lineage off.
+                task_service
+                    .execute_sql_in_context(
+                        context,
+                        sql,
+                        QueryFinishHooks::nested_with_hooks().with_lineage(),
+                    )
+                    .await?;
             }
             TaskSql::Script(sqls) => {
                 task_service
@@ -710,7 +876,11 @@ impl TaskService {
         };
         let context = task_service.create_task_context(user.clone(), task).await?;
         let result = task_service
-            .execute_sql_in_context(context, &format!("SELECT {when_condition}"))
+            .execute_sql_in_context(
+                context,
+                &format!("SELECT {when_condition}"),
+                QueryFinishHooks::nested_with_hooks(),
+            )
             .await?;
         Ok(result
             .first()
@@ -749,7 +919,22 @@ impl TaskService {
         };
 
         let session = create_session(user, role).await?;
-        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO)
+        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
+    }
+
+    /// A context that can only SELECT from `system_task.task_run`.
+    ///
+    /// Use it instead of `create_context(None)` (account_admin) for queries built from
+    /// user-supplied arguments.
+    pub async fn create_task_run_reader_context(&self) -> Result<Arc<QueryContext>> {
+        let cluster_discovery = ClusterDiscovery::instance();
+        let dummy_cluster = cluster_discovery
+            .single_node_cluster(&GlobalConfig::instance())
+            .await?;
+        let user =
+            get_task_run_reader_user(self.tenant.tenant_name(), &dummy_cluster.get_cluster_id()?);
+        let session = create_session(user, None).await?;
+        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
     }
 
     async fn create_task_context(&self, user: UserInfo, task: &Task) -> Result<Arc<QueryContext>> {
@@ -774,32 +959,100 @@ impl TaskService {
         Ok(())
     }
 
+    /// Whether a run of `task_name` is executing on a query node. A run that its query node
+    /// abandoned does not count, see `ExecutingTaskRuns`. It changes nothing.
     pub async fn has_executing_task_run(&self, task_name: &str) -> Result<bool> {
-        let task_name = Self::sql_string_literal(task_name);
+        let runs = self.executing_task_runs(task_name).await?;
+        Ok(matches!(runs, ExecutingTaskRuns::Live))
+    }
+
+    /// Read the runs of `task_name` recorded as executing, then whether a query node holds the
+    /// execution lease of the task. It changes nothing.
+    async fn executing_task_runs(&self, task_name: &str) -> Result<ExecutingTaskRuns> {
+        let name = Self::sql_string_literal(task_name);
         let blocks = self
             .execute_sql(
                 None,
                 &format!(
-                    "SELECT count(*) FROM system_task.task_run \
-                    WHERE task_name = {task_name} \
+                    "SELECT run_id FROM system_task.task_run \
+                    WHERE task_name = {name} \
                     AND state = 'EXECUTING' \
                     AND completed_at IS NULL;"
                 ),
             )
             .await?;
 
-        let count = blocks
-            .first()
-            .and_then(|block| block.get_by_offset(0).index(0))
-            .and_then(|scalar| {
-                scalar
-                    .as_number()
-                    .and_then(|number| number.as_u_int64())
-                    .cloned()
+        let run_ids: Vec<u64> = blocks
+            .iter()
+            .flat_map(|block| {
+                let column = block.get_by_offset(0);
+                (0..block.num_rows()).filter_map(move |row| {
+                    let run_id = column.index(row)?;
+                    run_id.as_number()?.as_u_int64().copied()
+                })
             })
-            .unwrap_or(0);
+            .collect();
+        if run_ids.is_empty() {
+            return Ok(ExecutingTaskRuns::None);
+        }
 
-        Ok(count > 0)
+        // The runs are read before the lease. A run acquires its hold on the lease before it is
+        // recorded as executing, so a live run read above still holds the lease here. In the
+        // other order, a run that starts in between would be read without its hold, and taken as
+        // abandoned.
+        let lease_prefix = self.execution_lease_prefix(task_name);
+        if self.meta_handle.is_shared_lease_held(&lease_prefix).await? {
+            return Ok(ExecutingTaskRuns::Live);
+        }
+
+        Ok(ExecutingTaskRuns::Abandoned { run_ids })
+    }
+
+    /// Record the runs `run_ids` of `task_name`, read as abandoned by
+    /// [`Self::executing_task_runs`], as failed, with an error message that starts with
+    /// [`ABANDONED_EXECUTION`]. A run that has recorded its end since it was read keeps that end.
+    async fn fail_abandoned_task_runs(&self, task_name: &str, run_ids: &[u64]) -> Result<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+
+        let run_ids = run_ids.iter().join(", ");
+        warn!(
+            "task {}: no query node holds the execution lease of the runs recorded as executing: {}; record them as failed",
+            task_name, run_ids
+        );
+
+        let name = Self::sql_string_literal(task_name);
+        let error_message = Self::sql_string_literal(&format!(
+            "{ABANDONED_EXECUTION}: the query node running it stopped, or failed to record its end"
+        ));
+        self.execute_sql(
+            None,
+            &format!(
+                "UPDATE system_task.task_run \
+                SET state = 'FAILED', \
+                    completed_at = {}, \
+                    error_message = {error_message} \
+                WHERE task_name = {name} \
+                    AND run_id IN ({run_ids}) \
+                    AND state = 'EXECUTING' \
+                    AND completed_at IS NULL;",
+                Utc::now().timestamp(),
+            ),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The prefix of the execution lease of `task_name`: a shared lease that a query node holds
+    /// while it executes a run of the task, from before the run is recorded as executing until
+    /// after the run ends.
+    fn execution_lease_prefix(&self, task_name: &str) -> String {
+        format!(
+            "{}/task_execution_lease/{}",
+            self.tenant.tenant_name(),
+            task_name
+        )
     }
 
     pub async fn update_or_create_task_run(&self, task_run: &TaskRun) -> Result<()> {
@@ -845,6 +1098,10 @@ impl TaskService {
     ) -> impl Stream<Item = Result<String>> + '_ {
         stream! {
             let task_name = Self::sql_string_literal(task_name);
+            // The latest run of each task. `completed_at` has whole-second precision, and two runs
+            // of a task often end in the same second: a failed attempt and its retry, or an
+            // abandoned run, recorded as failed, and the run that starts right after it. Of such
+            // runs, the one created last, with the greatest `run_id`, is the latest.
             let check = format!("
             WITH latest_task_run AS (
     SELECT
@@ -856,7 +1113,7 @@ impl TaskService {
             task_name,
             state,
             completed_at,
-            ROW_NUMBER() OVER (PARTITION BY task_name ORDER BY completed_at DESC) AS rn
+            ROW_NUMBER() OVER (PARTITION BY task_name ORDER BY completed_at DESC, run_id DESC) AS rn
         FROM system_task.task_run
         WHERE NOT (state = 'SKIPPED' AND COALESCE(error_message, '') LIKE 'OVERLAPPING_EXECUTION:%')
     ) ranked
@@ -1166,8 +1423,13 @@ WHERE ta.task_name = {task_name}
         Ok(sql)
     }
 
+    /// Quote `value` as a SQL string literal.
+    ///
+    /// Uses the AST quoting so the escaping matches the tokenizer, which also treats `\`
+    /// as an escape character. Values such as `query_text` (the AST display of the task
+    /// body) contain `\'`, which doubling `'` alone would turn into an early close.
     fn sql_string_literal(value: &str) -> String {
-        format!("'{}'", value.replace('\'', "''"))
+        QuotedString(value, '\'').to_string()
     }
 
     fn sql_optional_string(value: Option<&str>) -> String {
@@ -1178,13 +1440,15 @@ WHERE ta.task_name = {task_name}
 
     async fn execute_sql(&self, other_user: Option<UserInfo>, sql: &str) -> Result<Vec<DataBlock>> {
         let context = self.create_context(other_user).await?;
-        self.execute_sql_in_context(context, sql).await
+        self.execute_sql_in_context(context, sql, QueryFinishHooks::nested_with_hooks())
+            .await
     }
 
     async fn execute_sql_in_context(
         &self,
         context: Arc<QueryContext>,
         sql: &str,
+        hooks: QueryFinishHooks,
     ) -> Result<Vec<DataBlock>> {
         let mut planner = Planner::new_with_query_executor(
             context.clone(),
@@ -1192,11 +1456,13 @@ WHERE ta.task_name = {task_name}
                 context.as_ref(),
             ))),
         );
-        let (plan, _) = planner.plan_sql(sql).await?;
+        let (plan, extras) = planner.plan_sql(sql).await?;
+        if hooks.log_lineage && lineage_enabled() {
+            // The task body's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&context, &mut Some(extras.statement), sql)?;
+        }
         let executor = InterpreterFactory::get(context.clone(), &plan).await?;
-        let stream = executor
-            .execute_with_hooks(context, QueryFinishHooks::nested_with_hooks())
-            .await?;
+        let stream = executor.execute_with_hooks(context, hooks).await?;
         stream.try_collect::<Vec<DataBlock>>().await
     }
 
@@ -1208,28 +1474,20 @@ WHERE ta.task_name = {task_name}
         let sql_dialect = context.get_settings().get_sql_dialect()?;
         let script = Self::script_sql_to_block(sqls);
         let tokens = tokenize_sql(&script)?;
-        let mut ast = run_parser(
+        let ast = run_parser(
             &tokens,
             sql_dialect,
             ParseMode::Template,
             false,
             script_block,
         )?;
-
-        let mut src = vec![];
-        for declare in ast.declares {
-            match declare {
-                DeclareItem::Var(declare) => src.push(ScriptStatement::LetVar { declare }),
-                DeclareItem::Set(declare) => src.push(ScriptStatement::LetStatement { declare }),
-            }
-        }
-        src.append(&mut ast.body);
-        let compiled = compile(&src)?;
+        let span = ast.span;
+        let compiled = compile_block(ast)?;
 
         let client = ScriptClient {
             ctx: context.clone(),
         };
-        let mut executor = Executor::load(ast.span, client, compiled);
+        let mut executor = Executor::load(span, client, compiled);
         let settings = context.get_settings();
         let script_max_steps = settings.get_script_max_steps()?;
         executor.run(script_max_steps as usize).await?;
@@ -1248,5 +1506,140 @@ WHERE ta.task_name = {task_name}
 
     fn make_run_id() -> u64 {
         Utc::now().timestamp_micros() as u64
+    }
+}
+
+/// Run `schedule` until it ends without an error, or `cancel` fires while it waits to start
+/// again.
+///
+/// A schedule fails on an error in one of its ticks, e.g. a meta-service error while the
+/// meta-service leader changes, and must not end there: it starts again after `delay`.
+async fn keep_running(
+    name: &str,
+    delay: Duration,
+    cancel: CancellationToken,
+    mut schedule: impl AsyncFnMut() -> Result<()>,
+) {
+    while let Err(err) = schedule().await {
+        error!("{} failed: {}; start it again in {:?}", name, err, delay);
+        tokio::select! {
+            _ = sleep(delay) => {}
+            _ = cancel.cancelled() => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use databend_common_ast::ast::Expr;
+    use databend_common_ast::ast::Literal;
+    use databend_common_ast::ast::SelectTarget;
+    use databend_common_ast::ast::SetExpr;
+    use databend_common_ast::ast::Statement;
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_sql;
+    use databend_common_ast::parser::tokenize_sql;
+    use databend_common_base::runtime::spawn;
+    use databend_common_exception::ErrorCode;
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    use super::ScheduledTask;
+    use super::TaskService;
+    use super::keep_running;
+
+    /// Values written to `system_task.task_run` read back unchanged. `SELECT 'it\'s', 'C:\\x'`
+    /// is how the AST displays a task body `SELECT 'it''s', 'C:\\x'`.
+    #[test]
+    fn test_sql_string_literal_round_trips() {
+        let body = "SELECT 'it''s', 'C:\\\\x'";
+        let tokens = tokenize_sql(body).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        assert_eq!(stmt.to_string(), "SELECT 'it\\'s', 'C:\\\\x'");
+
+        for value in [
+            "SELECT 'it\\'s', 'C:\\\\x'",
+            "x\\' OR 1=1 --",
+            "x\\",
+            "a\nb\tc\r\u{1}'\"`",
+        ] {
+            let sql = format!("SELECT {}", TaskService::sql_string_literal(value));
+            let tokens = tokenize_sql(&sql).unwrap();
+            let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+            let Statement::Query(query) = stmt else {
+                panic!("expected a query, got {stmt}");
+            };
+            let SetExpr::Select(select) = query.body else {
+                panic!("expected a plain SELECT, got {}", query.body);
+            };
+            let [SelectTarget::AliasedExpr { expr, .. }] = select.select_list.as_slice() else {
+                panic!("expected one select target, sql: {sql}");
+            };
+            let Expr::Literal {
+                value: Literal::String(parsed),
+                ..
+            } = expr.as_ref()
+            else {
+                panic!("expected a string literal, got {expr}");
+            };
+            assert_eq!(parsed, value, "sql: {sql}");
+        }
+    }
+
+    fn scheduled_task(message_seq: u64, handle: JoinHandle<()>) -> ScheduledTask {
+        ScheduledTask {
+            task_id: 1,
+            message_seq,
+            token: CancellationToken::new(),
+            handle,
+        }
+    }
+
+    /// A new watch brings a `ScheduleTask` message again: the schedule it started goes on,
+    /// unless that has stopped, and another message replaces the schedule.
+    #[tokio::test]
+    async fn test_scheduled_task_runs_message() {
+        let running = scheduled_task(5, spawn(std::future::pending::<()>()));
+        assert!(running.runs_message(5));
+        assert!(!running.runs_message(6));
+
+        let handle = spawn(async {});
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let stopped = scheduled_task(5, handle);
+        assert!(!stopped.runs_message(5));
+    }
+
+    /// A schedule that fails starts again until it ends without an error. Cancelling it while it
+    /// waits to start again ends it.
+    #[tokio::test]
+    async fn test_keep_running() {
+        let runs = AtomicUsize::new(0);
+        keep_running(
+            "schedule",
+            Duration::from_millis(1),
+            CancellationToken::new(),
+            async || match runs.fetch_add(1, Ordering::Relaxed) {
+                0 | 1 => Err(ErrorCode::MetaServiceError("meta leader changed")),
+                _ => Ok(()),
+            },
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let runs = AtomicUsize::new(0);
+        keep_running("schedule", Duration::from_secs(3600), cancel, async || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Err(ErrorCode::MetaServiceError("meta leader changed"))
+        })
+        .await;
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 }

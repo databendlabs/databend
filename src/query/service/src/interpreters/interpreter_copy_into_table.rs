@@ -67,8 +67,8 @@ use log::info;
 use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::SelectInterpreter;
-use crate::interpreters::common::check_deduplicate_label;
-use crate::interpreters::common::dml_build_update_stream_req;
+use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::physical_plans::CopyIntoTable;
 use crate::physical_plans::CopyIntoTableSource;
 use crate::physical_plans::Exchange;
@@ -216,12 +216,12 @@ impl CopyIntoTableInterpreter {
             v => unreachable!("Input plan must be Query, but it's {}", v),
         };
 
-        let update_stream_meta = dml_build_update_stream_req(self.ctx.clone()).await?;
+        let update_stream_meta = build_update_stream_reqs(&self.ctx, false).await?;
 
         let select_interpreter = SelectInterpreter::try_create(
             self.ctx.clone(),
             *(bind_context.clone()),
-            *s_expr.clone(),
+            s_expr.planned()?.clone(),
             metadata.clone(),
             formatted_ast.clone(),
             false,
@@ -243,6 +243,11 @@ impl CopyIntoTableInterpreter {
     )> {
         let mut new_schema = None;
         let mut update_stream_meta_reqs = vec![];
+        // Partition planning of the source reads it to keep each file in one part for
+        // SORTED_BY_CLUSTER_KEY.
+        self.ctx
+            .copy_state()
+            .set_file_sort_keys(plan.stage_table_info.file_sort_keys.clone());
         let (source, project_columns) = if let Some(ref query) = plan.query {
             let query = if plan.enable_distributed {
                 query.remove_exchange_for_select()
@@ -418,6 +423,7 @@ impl CopyIntoTableInterpreter {
                     let new_fields: Vec<_> = new_fields.into_iter().sorted().collect();
                     for (_, f) in new_fields {
                         let mut tf: TableField = (&f).try_into()?;
+                        is_valid_column(tf.name())?;
                         tf.data_type = tf.data_type.wrap_nullable();
                         if let Some(exprs) = &mut stage_table_info.default_exprs {
                             exprs.push(RemoteDefaultExpr::RemoteExpr(RemoteExpr::Constant {
@@ -572,6 +578,7 @@ impl CopyIntoTableInterpreter {
                 let new_fields = new_fields.into_iter().sorted_by(|a, b| a.0.cmp(&b.0));
                 let new_fields_count = new_fields.len();
                 for (_, mut field) in new_fields {
+                    is_valid_column(field.name())?;
                     field.data_type = field.data_type.wrap_nullable();
                     if let Some(exprs) = &mut stage_table_info.default_exprs {
                         exprs.push(RemoteDefaultExpr::RemoteExpr(RemoteExpr::Constant {
@@ -802,7 +809,7 @@ impl CopyIntoTableInterpreter {
                 files.push(entry.key().clone());
                 rows_loaded.push(status.num_rows_loaded as i32);
                 errors_seen.push(err.num_errors as i32);
-                first_error.push(Some(err.first_error.error.to_string().clone()));
+                first_error.push(Some(err.first_error.error.to_string()));
                 first_error_line.push(Some(err.first_error.line as i32 + 1));
             } else if return_all {
                 files.push(entry.key().clone());
@@ -830,7 +837,6 @@ impl CopyIntoTableInterpreter {
         files_to_copy: Vec<StageFileInfo>,
         duplicated_files_detected: Vec<String>,
         update_stream_meta: Vec<UpdateStreamMetaReq>,
-        deduplicated_label: Option<String>,
         path_prefix: Option<String>,
         table_meta_timestamps: TableMetaTimestamps,
         new_schema: Option<TableSchemaRef>,
@@ -881,7 +887,6 @@ impl CopyIntoTableInterpreter {
                 update_stream_meta,
                 plan.write_mode.is_overwrite(),
                 prev_snapshot_id,
-                deduplicated_label,
                 table_meta_timestamps,
             )?;
         }
@@ -960,88 +965,93 @@ impl Interpreter for CopyIntoTableInterpreter {
 
     #[fastrace::trace]
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        debug!("ctx.id" = self.ctx.get_id().as_str(); "copy_into_table_interpreter_execute_v2");
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            debug!("ctx.id" = self.ctx.get_id().as_str(); "copy_into_table_interpreter_execute_v2");
 
-        if check_deduplicate_label(self.ctx.clone()).await? {
-            return Ok(PipelineBuildResult::create());
-        }
+            let plan = &self.plan;
+            let to_table = self
+                .ctx
+                .get_table(
+                    plan.catalog_info.catalog_name(),
+                    &plan.database_name,
+                    &plan.table_name,
+                )
+                .await?;
 
-        let plan = &self.plan;
-        let to_table = self
-            .ctx
-            .get_table(
+            self.ctx.update_query_lineage_target_id(
                 plan.catalog_info.catalog_name(),
                 &plan.database_name,
                 &plan.table_name,
-            )
-            .await?;
-
-        to_table.check_mutable()?;
-
-        if self.plan.no_file_to_copy {
-            info!("no file to copy");
-            return self.on_no_files_to_copy().await;
-        }
-
-        let snapshot = FuseTable::try_from_table(to_table.as_ref())?
-            .read_table_snapshot()
-            .await?;
-        let table_meta_timestamps = self
-            .ctx
-            .get_table_meta_timestamps(to_table.as_ref(), snapshot)?;
-
-        let (physical_plan, update_stream_meta, new_schema) = self
-            .build_physical_plan(
-                to_table.get_table_info().clone(),
-                &self.plan,
-                table_meta_timestamps,
-            )
-            .await?;
-
-        let mut build_res =
-            build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
-
-        // Build commit insertion pipeline.
-        {
-            let files_to_copy = self
-                .plan
-                .stage_table_info
-                .files_to_copy
-                .clone()
-                .unwrap_or_default();
-
-            let duplicated_files_detected =
-                self.plan.stage_table_info.duplicated_files_detected.clone();
-
-            self.commit_insertion(
-                &mut build_res.main_pipeline,
-                &self.plan,
-                files_to_copy,
-                duplicated_files_detected,
-                update_stream_meta,
-                unsafe { self.ctx.get_settings().get_deduplicate_label()? },
-                self.plan.path_prefix.clone(),
-                table_meta_timestamps,
-                new_schema,
-            )
-            .await?;
-        }
-
-        // Execute hook.
-        {
-            let hook_operator = HookOperator::create(
-                self.ctx.clone(),
-                self.plan.catalog_info.catalog_name().to_string(),
-                self.plan.database_name.to_string(),
-                self.plan.table_name.to_string(),
-                MutationKind::Insert,
-                LockTableOption::LockNoRetry,
+                to_table.get_table_info().ident.table_id,
             );
-            hook_operator.execute(&mut build_res.main_pipeline).await;
-        }
 
-        Ok(build_res)
+            to_table.check_mutable()?;
+
+            if self.plan.no_file_to_copy {
+                self.ctx.attach_query_lineage(None);
+                info!("no file to copy");
+                return self.on_no_files_to_copy().await;
+            }
+
+            let snapshot = FuseTable::try_from_table(to_table.as_ref())?
+                .read_table_snapshot()
+                .await?;
+            let table_meta_timestamps = self
+                .ctx
+                .get_table_meta_timestamps(to_table.as_ref(), snapshot)?;
+
+            let (physical_plan, update_stream_meta, new_schema) = self
+                .build_physical_plan(
+                    to_table.get_table_info().clone(),
+                    &self.plan,
+                    table_meta_timestamps,
+                )
+                .await?;
+
+            let mut build_res =
+                build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
+
+            // Build commit insertion pipeline.
+            {
+                let files_to_copy = self
+                    .plan
+                    .stage_table_info
+                    .files_to_copy
+                    .clone()
+                    .unwrap_or_default();
+
+                let duplicated_files_detected =
+                    self.plan.stage_table_info.duplicated_files_detected.clone();
+
+                self.commit_insertion(
+                    &mut build_res.main_pipeline,
+                    &self.plan,
+                    files_to_copy,
+                    duplicated_files_detected,
+                    update_stream_meta,
+                    self.plan.path_prefix.clone(),
+                    table_meta_timestamps,
+                    new_schema,
+                )
+                .await?;
+            }
+
+            // Execute hook.
+            {
+                let hook_operator = HookOperator::create(
+                    self.ctx.clone(),
+                    self.plan.catalog_info.catalog_name().to_string(),
+                    self.plan.database_name.to_string(),
+                    self.plan.table_name.to_string(),
+                    MutationKind::Insert,
+                    LockTableOption::LockNoRetry,
+                );
+                hook_operator.execute(&mut build_res.main_pipeline).await;
+            }
+
+            Ok(build_res)
+        })
     }
 
     fn inject_result(&self) -> Result<SendableDataBlockStream> {

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::IoStatsSnapshot;
 pub use databend_common_component::BroadcastRegistry;
 pub use databend_common_component::CopyState;
 pub use databend_common_component::FragmentId;
@@ -30,9 +31,11 @@ use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_settings::Settings;
 use databend_common_storage::StageFileInfo;
-use databend_common_storage::StorageMetrics;
+use databend_common_users::GrantObjectVisibilityChecker;
+use databend_common_users::Object;
 
 mod authorization;
+mod cache_policy;
 mod execution;
 mod materialization;
 mod partitions;
@@ -45,6 +48,7 @@ mod table_access;
 mod table_management;
 
 pub use authorization::TableContextAuthorization;
+pub use cache_policy::TableContextCachePolicy;
 pub use databend_common_component::BroadcastChannel;
 pub use execution::TableContextPerf;
 pub use execution::TableContextProgress;
@@ -54,7 +58,6 @@ pub use materialization::TableContextCte;
 pub use materialization::TableContextStream;
 pub use partitions::TableContextPartitionStats;
 pub use query::TableContextLicense;
-pub use query::TableContextMergeInto;
 pub use query::TableContextQueryIdentity;
 pub use query::TableContextQueryInfo;
 pub use query::TableContextQueryProfile;
@@ -81,11 +84,11 @@ pub mod prelude {
     pub use super::SegmentLocationsState;
     pub use super::TableContext;
     pub use super::TableContextAuthorization;
+    pub use super::TableContextCachePolicy;
     pub use super::TableContextCluster;
     pub use super::TableContextCopy;
     pub use super::TableContextCte;
     pub use super::TableContextLicense;
-    pub use super::TableContextMergeInto;
     pub use super::TableContextPartitionStats;
     pub use super::TableContextPerf;
     pub use super::TableContextProgress;
@@ -114,6 +117,8 @@ pub struct ProcessInfo {
     pub id: String,
     pub typ: String,
     pub state: ProcessInfoState,
+    /// The tenant of the session, which bounds who may see it in `system.processes`.
+    pub tenant: String,
     pub database: String,
     pub user: Option<UserInfo>,
     pub settings: Arc<Settings>,
@@ -121,7 +126,8 @@ pub struct ProcessInfo {
     pub session_extra_info: Option<String>,
     pub memory_usage: i64,
     /// storage metrics for persisted data reading.
-    pub data_metrics: Option<StorageMetrics>,
+    /// Object-storage IO of the running query (local node plus remote nodes).
+    pub data_metrics: Option<IoStatsSnapshot>,
     pub scan_progress_value: Option<ProgressValues>,
     pub write_progress_value: Option<ProgressValues>,
     pub spill_progress_value: Option<ProgressValues>,
@@ -166,11 +172,11 @@ pub struct FilteredCopyFiles {
 #[async_trait::async_trait]
 pub trait TableContext:
     TableContextAuthorization
+    + TableContextCachePolicy
     + TableContextCluster
     + TableContextCopy
     + TableContextCte
     + TableContextLicense
-    + TableContextMergeInto
     + TableContextPartitionStats
     + TableContextPerf
     + TableContextProgress
@@ -206,6 +212,32 @@ pub trait TableContext:
     fn result_cache_state(&self) -> &ResultCacheState;
 
     fn written_segment_locations(&self) -> &SegmentLocationsState;
+
+    /// The internal history stage must not bypass authorization in compatibility mode.
+    fn should_check_stage_privilege(&self, stage_name: &str) -> Result<bool> {
+        Ok(self.get_settings().get_enable_experimental_rbac_check()?
+            || stage_name.eq_ignore_ascii_case(
+                &databend_common_config::GlobalConfig::instance()
+                    .log
+                    .history
+                    .stage_name,
+            ))
+    }
+
+    /// Returns the checker for using or listing sequences when sequence object checks
+    /// are enabled, or `None` in legacy mode.
+    async fn sequence_usage_checker(&self) -> Result<Option<Arc<GrantObjectVisibilityChecker>>> {
+        if self
+            .get_settings()
+            .get_enable_experimental_sequence_privilege_check()?
+        {
+            return self
+                .get_visibility_checker(false, Object::Sequence)
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
 
     fn as_any(&self) -> &dyn Any;
 }

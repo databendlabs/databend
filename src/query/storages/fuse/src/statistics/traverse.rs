@@ -39,7 +39,8 @@ pub fn traverse_values_dfs(columns: &[BlockEntry], fields: &[TableField]) -> Tra
                 traverse_scalar_recursive(s, data_type, &mut next_column_id, &mut leaves)?;
             }
             BlockEntry::Column(c) => {
-                traverse_column_recursive(c, &c.data_type(), &mut next_column_id, &mut leaves)?;
+                let data_type = DataType::from(field.data_type());
+                traverse_column_recursive(c, &data_type, &mut next_column_id, &mut leaves)?;
             }
         }
     }
@@ -56,7 +57,7 @@ fn traverse_column_recursive(
         DataType::Tuple(inner_types) => {
             let inner_columns = if data_type.is_nullable() {
                 let nullable_column = column.as_nullable().unwrap();
-                nullable_column.column.as_tuple().unwrap()
+                nullable_column.column().as_tuple().unwrap()
             } else {
                 column.as_tuple().unwrap()
             };
@@ -67,7 +68,7 @@ fn traverse_column_recursive(
         DataType::Array(inner_type) => {
             let array_column = if data_type.is_nullable() {
                 let nullable_column = column.as_nullable().unwrap();
-                nullable_column.column.as_array().unwrap()
+                nullable_column.column().as_array().unwrap()
             } else {
                 column.as_array().unwrap()
             };
@@ -82,7 +83,7 @@ fn traverse_column_recursive(
             DataType::Tuple(inner_types) => {
                 let map_column = if data_type.is_nullable() {
                     let nullable_column = column.as_nullable().unwrap();
-                    nullable_column.column.as_map().unwrap()
+                    nullable_column.column().as_map().unwrap()
                 } else {
                     column.as_map().unwrap()
                 };
@@ -105,6 +106,14 @@ fn traverse_column_recursive(
             }
             _ => unreachable!(),
         },
+        DataType::AggregateState(state) => {
+            let state_type = if data_type.is_nullable() {
+                state.physical_type().wrap_nullable()
+            } else {
+                state.physical_type().clone()
+            };
+            traverse_column_recursive(column, &state_type, next_column_id, leaves)?;
+        }
         _ => {
             if RangeIndex::supported_type(data_type) {
                 leaves.push((
@@ -164,6 +173,14 @@ fn traverse_scalar_recursive(
             }
             _ => unreachable!(),
         },
+        DataType::AggregateState(state) => {
+            let state_type = if data_type.is_nullable() {
+                state.physical_type().wrap_nullable()
+            } else {
+                state.physical_type().clone()
+            };
+            traverse_scalar_recursive(scalar, &state_type, next_column_id, leaves)?;
+        }
         _ => {
             // Ignore the range index does not supported type.
             if RangeIndex::supported_type(data_type) {

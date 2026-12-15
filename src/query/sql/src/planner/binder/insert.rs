@@ -28,7 +28,6 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_meta_app::principal::FileFormatOptionsReader;
-use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_storage::StageFilesInfo;
 
 use super::util::TableIdentifier;
@@ -37,6 +36,7 @@ use crate::DefaultExprBinder;
 use crate::binder::Binder;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
+use crate::binder::parse_file_format;
 use crate::binder::validate_stage_files_path_traversal;
 use crate::normalize_identifier;
 use crate::plans::CopyIntoTableMode;
@@ -46,7 +46,18 @@ use crate::plans::InsertValue;
 use crate::plans::Plan;
 use crate::plans::StreamingLoadPlan;
 
-pub const STAGE_PLACEHOLDER: &str = "_databend_load";
+pub(super) const LEGACY_STREAMING_LOAD_PLACEHOLDER: &str = "_databend_load";
+
+pub(super) fn is_streaming_load_placeholder(name: &str) -> bool {
+    matches!(name, "_streaming_load" | LEGACY_STREAMING_LOAD_PLACEHOLDER)
+}
+
+pub(super) fn streaming_load_placeholder_error(name: &str) -> ErrorCode {
+    ErrorCode::BadArguments(format!(
+        "placeholder @{name} is only supported in INSERT ... FROM via /v1/streaming_load"
+    ))
+}
+
 impl Binder {
     pub fn schema_project(
         &self,
@@ -114,21 +125,15 @@ impl Binder {
         self.init_cte(bind_context, with)?;
 
         let table_identifier = TableIdentifier::new_with_ref(self, table, &None);
-        let (catalog_name, database_name, table_name, branch_name) = (
+        let (catalog_name, database_name, table_name) = (
             table_identifier.catalog_name(),
             table_identifier.database_name(),
             table_identifier.table_name(),
-            table_identifier.branch_name(),
         );
 
         let table = self
             .ctx
-            .get_table_with_branch(
-                &catalog_name,
-                &database_name,
-                &table_name,
-                branch_name.as_deref(),
-            )
+            .get_table(&catalog_name, &database_name, &table_name)
             .await
             .map_err(|err| table_identifier.not_found_suggest_error(err))?;
 
@@ -161,13 +166,6 @@ impl Binder {
                 let values_str = rest_str.trim_end_matches(';').trim_start().to_owned();
                 match self.ctx.get_stage_attachment() {
                     Some(attachment) => {
-                        // TODO(zhyass): Support INSERT INTO table branch FROM stage.
-                        // Planned to be implemented in the next PR.
-                        if branch_name.is_some() {
-                            return Err(ErrorCode::Unimplemented(
-                                "Insert into branch from stage is not supported yet",
-                            ));
-                        }
                         return self
                             .bind_copy_from_attachment(
                                 bind_context,
@@ -200,22 +198,12 @@ impl Binder {
                 location,
             } => {
                 let settings = self.ctx.get_settings();
-                let file_format_params = FileFormatParams::try_from_reader(
-                    FileFormatOptionsReader::from_ast(&format_options),
-                    false,
-                )?;
-                if matches!(file_format_params, FileFormatParams::Lance(_)) {
-                    return Err(ErrorCode::IllegalFileFormat(
-                        "LANCE file format is only supported in COPY INTO <location>".to_string(),
-                    ));
-                }
+                let file_format_params =
+                    parse_file_format(FileFormatOptionsReader::from_ast(&format_options))?;
                 match location.as_str() {
-                    STAGE_PLACEHOLDER => {
-                        if self.ctx.get_session_type() != SessionType::HTTPStreamingLoad {
-                            return Err(ErrorCode::BadArguments(
-                                "placeholder @_databend_upload in query handler: should be used in streaming_load handler or replaced in client.",
-                            ));
-                        }
+                    name if is_streaming_load_placeholder(name)
+                        && self.ctx.get_session_type() == SessionType::HTTPStreamingLoad =>
+                    {
                         let (required_source_schema, values_consts) = if let Some(value) = value {
                             self.prepared_values(value, &required_values_schema, settings)
                                 .await?
@@ -246,24 +234,24 @@ impl Binder {
                             required_source_schema,
                         }))
                     }
+                    LEGACY_STREAMING_LOAD_PLACEHOLDER => {
+                        Err(streaming_load_placeholder_error(&location))
+                    }
+                    // A stage named _streaming_load may already exist from before it was reserved.
                     loc => {
-                        // TODO(zhyass): Support INSERT INTO table branch FROM stage.
-                        // Planned to be implemented in the next PR.
-                        if branch_name.is_some() {
-                            return Err(ErrorCode::Unimplemented(
-                                "Insert into branch from stage is not supported yet",
-                            ));
-                        }
-                        let (mut stage_info, path) = StageResolver::from_table_context(
+                        let (stage_info, path) = StageResolver::from_table_context(
                             self.ctx.clone(),
                             databend_common_users::UserApiProvider::instance(),
                             databend_common_config::GlobalConfig::instance()
                                 .storage
                                 .allow_insecure,
                         )?
-                        .resolve_stage_location(loc, StagePathAccess::Read)
+                        .resolve_data_stage_location(
+                            loc,
+                            StagePathAccess::Read,
+                            Some(file_format_params),
+                        )
                         .await?;
-                        stage_info.file_format_params = file_format_params;
 
                         let files_info = StageFilesInfo {
                             path,
@@ -295,6 +283,7 @@ impl Binder {
                                 CopyIntoTableMode::Insert {
                                     overwrite: *overwrite,
                                 },
+                                false,
                             )
                             .await;
                     }
@@ -306,11 +295,14 @@ impl Binder {
             catalog: catalog_name,
             database: database_name,
             table: table_name,
-            branch: branch_name,
             schema: required_values_schema,
             overwrite: *overwrite,
             source: input_source?,
             table_info: None,
+            lineage_target_table_id: (table.get_table_info().catalog_info.catalog_type()
+                == databend_common_meta_app::schema::CatalogType::Default)
+                .then_some(table.get_table_info().ident.table_id),
+            lineage_target_catalog_type: table.get_table_info().catalog_info.catalog_type(),
         };
 
         Ok(Plan::Insert(Box::new(plan)))

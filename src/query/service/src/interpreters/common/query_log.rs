@@ -17,8 +17,9 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use databend_common_ast::parser::SqlSecrets;
+use databend_common_ast::parser::mask_sql_secrets;
 use databend_common_base::runtime::IoStatsSnapshot;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::PruningStatistics;
@@ -49,32 +50,27 @@ use crate::sessions::convert_query_log_timestamp;
 
 pub struct InterpreterQueryLog;
 
-fn error_fields<C>(log_type: LogType, err: Option<ErrorCode<C>>) -> (LogType, i32, String, String) {
+fn error_fields<C>(
+    log_type: LogType,
+    err: Option<ErrorCode<C>>,
+    secrets: &SqlSecrets,
+) -> (LogType, i32, String, String) {
     match err {
         None => (log_type, 0, "".to_string(), "".to_string()),
         Some(e) => {
-            if e.code() == ErrorCode::ABORTED_QUERY {
-                (
-                    LogType::Aborted,
-                    e.code().into(),
-                    e.to_string(),
-                    e.backtrace_str(),
-                )
-            } else if e.code() == ErrorCode::ABORTED_QUERY {
-                (
-                    LogType::Closed,
-                    e.code().into(),
-                    e.to_string(),
-                    e.backtrace_str(),
-                )
-            } else {
-                (
-                    LogType::Error,
-                    e.code().into(),
-                    e.to_string(),
-                    e.backtrace_str(),
-                )
-            }
+            let log_type = match e.code() {
+                _ if e.is_abort() => LogType::Aborted,
+                ErrorCode::CLOSED_QUERY => LogType::Closed,
+                _ => LogType::Error,
+            };
+
+            (
+                log_type,
+                e.code().into(),
+                // Error prose and SQL excerpts may quote hidden values.
+                mask_sql_secrets(&secrets.scrub(&e.to_string())),
+                e.backtrace_str(),
+            )
         }
     }
 }
@@ -171,7 +167,7 @@ impl InterpreterQueryLog {
         // Stats.
         let event_time = convert_query_log_timestamp(now);
         let event_date = (event_time / (24 * 3_600_000_000)) as i32;
-        let query_start_time = convert_query_log_timestamp(ctx.get_created_time());
+        let query_start_time = convert_query_log_timestamp(ctx.get_query_created_time());
         let query_queued_duration_ms = ctx.get_query_queued_duration().as_millis() as i64;
 
         let written_rows = 0u64;
@@ -223,7 +219,7 @@ impl InterpreterQueryLog {
 
         // Error
         let (log_type, exception_code, exception_text, stack_trace) =
-            error_fields(LogType::Start, err);
+            error_fields(LogType::Start, err, &ctx.query_secrets());
         let log_type_name = log_type.as_string();
 
         // Transaction.
@@ -336,20 +332,23 @@ impl InterpreterQueryLog {
         // Stats.
         let event_time = convert_query_log_timestamp(now);
         let event_date = (event_time / (24 * 3_600_000_000)) as i32;
-        let query_start_time = convert_query_log_timestamp(ctx.get_created_time());
+        let query_start_time = convert_query_log_timestamp(ctx.get_query_created_time());
         let query_duration_ms = ctx.get_query_duration_ms();
         let query_queued_duration_ms = ctx.get_query_queued_duration().as_millis() as i64;
+        // Read the IO counter once so that the `*_io_bytes*` columns and
+        // `resource_usage` describe the same IoStatsSnapshot.
+        let io_stats = ctx.get_io_stats();
         let data_metrics = ctx.get_data_metrics();
 
         let written_rows = ctx.get_write_progress_value().rows as u64;
         let written_bytes = ctx.get_write_progress_value().bytes as u64;
-        let written_io_bytes = data_metrics.get_write_bytes() as u64;
-        let written_io_bytes_cost_ms = data_metrics.get_write_bytes_cost();
+        let written_io_bytes = io_stats.write_bytes;
+        let written_io_bytes_cost_ms = io_stats.write_duration_ms;
 
         let scan_rows = ctx.get_scan_progress_value().rows as u64;
         let scan_bytes = ctx.get_scan_progress_value().bytes as u64;
-        let scan_io_bytes = data_metrics.get_read_bytes() as u64;
-        let scan_io_bytes_cost_ms = data_metrics.get_read_bytes_cost();
+        let scan_io_bytes = io_stats.read_bytes;
+        let scan_io_bytes_cost_ms = io_stats.read_duration_ms;
 
         let scan_partitions = data_metrics.get_partitions_scanned();
         let total_partitions = data_metrics.get_partitions_total();
@@ -404,7 +403,7 @@ impl InterpreterQueryLog {
 
         // Error
         let (log_type, exception_code, exception_text, stack_trace) =
-            error_fields(LogType::Finish, err);
+            error_fields(LogType::Finish, err, &ctx.query_secrets());
         let log_type_name = log_type.as_string();
 
         // Transaction.
@@ -416,10 +415,6 @@ impl InterpreterQueryLog {
 
         let peek_memory_usage = ctx.get_node_peek_memory_usage();
         let extra = pruning_stats_query_log_extra(&ctx.get_pruned_partitions_stats())?;
-        let mut io_stats = ctx.get_io_stats();
-        if let Some(stats) = ThreadTracker::io_stats() {
-            io_stats.merge(&stats.snapshot());
-        }
         let resource_usage = resource_usage_query_log(io_stats, query_profiles);
 
         Self::write_log(QueryLogElement {
@@ -519,6 +514,41 @@ mod tests {
             metrics: BTreeMap::new(),
             errors: vec![],
         }
+    }
+
+    #[test]
+    fn query_stop_reasons_are_logged_with_their_original_code() {
+        for (err, is_aborted) in [
+            (ErrorCode::aborting(), true),
+            (ErrorCode::AbortedSession("session killed"), true),
+            (ErrorCode::QueryKilled("Query canceled by KILL"), true),
+            (ErrorCode::QueryTimeout("execution limit"), true),
+            (ErrorCode::QueryCanceledByClient("client cancel"), true),
+            (ErrorCode::QueryResultTimeout("result expired"), true),
+            (ErrorCode::QueryKilledForMemory("memory contention"), true),
+            (ErrorCode::ServerShutdown("shutting down"), true),
+            (ErrorCode::MemoryExceedsLimit("query memory limit"), false),
+        ] {
+            let (log_type, code, message, _) =
+                error_fields(LogType::Finish, Some(err.clone()), &SqlSecrets::default());
+            assert_eq!(matches!(log_type, LogType::Aborted), is_aborted);
+            assert_eq!(code, i32::from(err.code()));
+            assert!(message.contains(&err.message()));
+        }
+    }
+
+    #[test]
+    fn error_fields_scrubs_query_secrets() {
+        let err = ErrorCode::SyntaxException(
+            "can't parse script\n2 | IDENTIFIED\n3 | BY 'exception_secret'\n4 | invalid",
+        );
+        let mut secrets = SqlSecrets::default();
+        secrets.push("exception_secret");
+        let (log_type, code, message, _) = error_fields(LogType::Finish, Some(err), &secrets);
+        assert!(matches!(log_type, LogType::Error));
+        assert_eq!(code, i32::from(ErrorCode::SYNTAX_EXCEPTION));
+        assert!(!message.contains("exception_secret"), "{message}");
+        assert!(message.contains("4 | invalid"), "{message}");
     }
 
     #[test]

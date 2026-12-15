@@ -24,6 +24,7 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Indirection;
+use databend_common_ast::ast::LambdaArgument;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::SelectTarget;
 use databend_common_ast::parser::parse_expr;
@@ -34,10 +35,7 @@ use databend_common_ast::visit::WalkMut;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
-use databend_common_expression::Constant;
-use databend_common_expression::ConstantFolder;
 use databend_common_expression::Scalar;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_users::UserApiProvider;
@@ -48,13 +46,20 @@ use databend_enterprise_data_mask_feature::get_datamask_handler;
 use itertools::Itertools;
 
 use super::AggregateInfo;
+use super::grouped_select::SelectItemForms;
+use super::grouped_select::SelectItems;
+use super::select_clauses::SelectClauses;
+use super::select_clauses::SelectItemSource;
+use crate::ColumnEntry;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::TypeChecker;
 use crate::WindowChecker;
+use crate::binder::AliasLookup;
+use crate::binder::AliasTable;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
-use crate::binder::aggregate_prepass::collect_function_names;
+use crate::binder::missing_masking_policy_hint;
 use crate::binder::select::SelectItem;
 use crate::binder::select::SelectList;
 use crate::binder::window::WindowInfo;
@@ -63,8 +68,8 @@ use crate::optimizer::ir::SExpr;
 use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
 use crate::planner::binder::ColumnBinding;
+use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::scalar::ScalarBinder;
-use crate::planner::semantic::GroupingChecker;
 use crate::planner::semantic::compare_table_name;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
@@ -78,6 +83,9 @@ use crate::plans::VisitorMut as _;
 struct RemoveIdentifierQuote;
 
 impl VisitorMut for RemoveIdentifierQuote {
+    type Error = !;
+    type Break = ();
+
     fn visit_identifier(&mut self, ident: &mut Identifier) -> std::result::Result<VisitControl, !> {
         if !ident.is_hole() && !ident.is_variable() {
             ident.quote = None;
@@ -85,6 +93,14 @@ impl VisitorMut for RemoveIdentifierQuote {
         }
         Ok(VisitControl::Continue)
     }
+}
+
+/// A column that `*` expands to: its name, the expression it binds to, which
+/// is not the column itself for a computed or masked column, and the column.
+pub(super) struct StarColumn {
+    pub(super) alias: String,
+    pub(super) scalar: ScalarExpr,
+    pub(super) column: Symbol,
 }
 
 pub struct SelectInfo {
@@ -134,7 +150,7 @@ impl SelectInfo {
                 .iter_mut()
                 .find(|column| column.index == item.index)
             {
-                column.data_type = Box::new(item.scalar.data_type()?);
+                column.data_type = Box::new(item.scalar.data_type().into_owned());
             }
         }
 
@@ -192,25 +208,14 @@ impl SelectInfo {
 }
 
 impl Binder {
-    fn use_grouping_projection(bind_context: &BindContext) -> bool {
-        bind_context.in_grouping
-            || bind_context.aggregate_info.has_group_items()
-            || bind_context.aggregate_info.has_aggregate_calls()
-    }
-
     pub(super) fn prepare_select_output_scalar(
         &self,
         bind_context: &BindContext,
         scalar: &ScalarExpr,
     ) -> Result<ScalarExpr> {
         let mut scalar = scalar.clone();
-        if Self::use_grouping_projection(bind_context) {
-            let mut grouping_checker = GroupingChecker::new(bind_context, None);
-            grouping_checker.visit(&mut scalar)?;
-        } else {
-            let mut window_checker = WindowChecker::new(bind_context);
-            window_checker.visit(&mut scalar)?;
-        }
+        let mut window_checker = WindowChecker::new(bind_context);
+        window_checker.visit(&mut scalar)?;
         Ok(scalar)
     }
 
@@ -245,35 +250,38 @@ impl Binder {
         window_info: &WindowInfo,
         item: &SelectItem<'_>,
     ) -> Result<ColumnBinding> {
-        // This item is a grouping sets item, its data type should be nullable.
-        let is_grouping_sets_item = agg_info.is_grouping_sets_item(&item.scalar);
-
-        let mut column_binding = match &item.scalar {
+        // A key of grouping sets is bound to its nullable output; an item that
+        // equals the input of a key without being bound to it, e.g. a
+        // constant, is evaluated after the aggregate and keeps its type.
+        let column_binding = match &item.scalar {
             ScalarExpr::BoundColumnRef(column_ref) => {
                 let mut column_binding = column_ref.column.clone();
-                // We should apply alias for the ColumnBinding, since it comes from table
+                // A virtual column explicitly projected by the SELECT list must be visible.
+                // Generated hidden CTE outputs are marked invisible separately at the CTE
+                // boundary. Preserve the original visibility for every other column kind.
                 column_binding.column_name = item.alias.clone();
+                if matches!(
+                    self.metadata.read().column(column_binding.index),
+                    ColumnEntry::VirtualColumn(_)
+                ) {
+                    column_binding.visibility = Visibility::Visible;
+                }
                 column_binding
             }
-            ScalarExpr::AggregateFunction(agg) => {
-                debug_assert!(!is_grouping_sets_item);
-                agg_info
-                    .lookup_aggregate_function_column(agg, &item.alias)
-                    .unwrap()
-            }
+            ScalarExpr::AggregateFunction(agg) => agg_info
+                .lookup_aggregate_function_column(agg, &item.alias)
+                .unwrap(),
             ScalarExpr::UDAFCall(udaf) => {
-                debug_assert!(!is_grouping_sets_item);
                 agg_info.lookup_udaf_call_column(udaf, &item.alias).unwrap()
             }
             ScalarExpr::WindowFunction(win) => {
                 find_replaced_window_function(window_info, win, &item.alias).unwrap()
             }
-            _ => self.create_derived_column_binding(item.alias.clone(), item.scalar.data_type()?),
+            _ => self.create_derived_column_binding(
+                item.alias.clone(),
+                item.scalar.data_type().into_owned(),
+            ),
         };
-
-        if is_grouping_sets_item {
-            column_binding.data_type = Box::new(column_binding.data_type.wrap_nullable());
-        }
 
         Ok(column_binding)
     }
@@ -310,7 +318,7 @@ impl Binder {
             };
             let projection_item = self.prepare_select_output_item(bind_context, &source_item)?;
             let mut column_binding = column_binding;
-            column_binding.data_type = Box::new(projection_item.scalar.data_type()?);
+            column_binding.data_type = Box::new(projection_item.scalar.data_type().into_owned());
             source_scalars.insert(source_item.index, source_item);
             projection_scalars.insert(projection_item.index, projection_item);
             columns.push(column_binding);
@@ -336,129 +344,110 @@ impl Binder {
         bind_context.columns = plan.output_columns;
         Ok(new_expr)
     }
-    /// Normalize select list into a BindContext.
-    /// There are three kinds of select target:
-    ///
-    ///   * Qualified name, e.g. `SELECT t.a FROM t`
-    ///   * Qualified name with wildcard, e.g. `SELECT t.* FROM t, t1`
-    ///   * Qualified name with exclude, e.g. `SELECT t.* EXCLUDE (c1, c2) FROM t, t1`
-    ///   * Scalar expression or aggregate expression, e.g. `SELECT COUNT(*)+1 AS count FROM t`
-    ///
-    /// For qualified names, we just resolve it with the input `BindContext`. If successful, we
-    /// will get a `ColumnBinding` and the `expr` field is left `None`.
-    ///
-    /// The qualified names with wildcard will be expanded into qualified names for resolution.
-    /// For example, `SELECT * FROM t` may be expanded into `SELECT t.a, t.b FROM t`.
-    ///
-    /// For scalar expressions and aggregate expressions, we will register new columns for
-    /// them in `Metadata`. And notice that, the semantic of aggregate expressions won't be checked
-    /// in this function.
+
+    /// Bind a SELECT list that is not part of a SELECT statement, e.g. the
+    /// select list of a COPY transform. It is lowered and bound like the
+    /// SELECT list of a query without aggregates, see
+    /// [`Self::bind_select_list`].
     pub fn normalize_select_list<'a>(
         &mut self,
         input_context: &mut BindContext,
         select_list: &'a [SelectTarget],
     ) -> Result<SelectList<'a>> {
+        let clauses = self.lower_select_clauses(input_context, SelectClauses {
+            select_list,
+            ..Default::default()
+        })?;
+        let mut forms = SelectItemForms::new(&clauses);
+        self.bind_select_list(input_context, &clauses, &mut forms)
+    }
+
+    /// Bind the SELECT items collected in `clauses` by `lower_select_clauses`.
+    ///
+    /// In a grouped query the list is bound after the keys are known, within
+    /// the grouping scope, so that every expression over a key binds to the
+    /// key output; `forms` holds the pre-aggregate forms that GROUP BY and
+    /// WHERE refer to, see `grouped_select.rs`. Without a grouping scope the
+    /// items are bound as they are, and no item has a pre-aggregate form.
+    pub(crate) fn bind_select_list<'a>(
+        &mut self,
+        input_context: &mut BindContext,
+        clauses: &SelectClauseExprs<'a>,
+        forms: &mut SelectItemForms,
+    ) -> Result<SelectList<'a>> {
         input_context.expr_context = ExprContext::SelectClause;
 
+        let grouped = input_context.grouping_key_scope.is_some();
+        let mut pre_group = SelectItems::new(clauses, forms);
+        let select_item_keys = input_context.aggregate_info.select_item_keys().to_vec();
         let mut output = SelectList::default();
-        let mut prev_aliases = Vec::new();
+        // The bound items before the current one by position, and the
+        // positions of those whose aliases later items see, so that an alias
+        // resolves to the pre-aggregate form of its item where needed.
+        let mut prev_items = Vec::with_capacity(clauses.len());
+        let mut prev_expr_positions = Vec::new();
 
-        for select_target in select_list {
-            match select_target {
-                SelectTarget::StarColumns {
-                    qualified: names,
-                    column_filter,
-                } => {
-                    if names.len() > 3 || names.is_empty() {
-                        return Err(ErrorCode::SemanticError("Unsupported indirection type"));
-                    }
-
-                    let span = match names.last() {
-                        Some(Indirection::Star(span)) => *span,
-                        _ => None,
-                    };
-
-                    self.resolve_star_columns(
-                        span,
-                        input_context,
-                        select_target,
-                        names.as_slice(),
-                        column_filter,
-                        &mut output,
-                    )?;
+        for position in 0..clauses.len() {
+            let item = clauses.item(position);
+            // An item that GROUP BY refers to by position or alias is the key.
+            let is_key = select_item_keys.contains(&position);
+            let scalar = match &item.source {
+                SelectItemSource::Star { scalar, column } if grouped => {
+                    bind_grouped_star_item(input_context, scalar, *column, is_key)?
                 }
-                SelectTarget::AliasedExpr { expr, alias } => {
-                    let used_functions =
-                        collect_function_names(&self.name_resolution_ctx, expr.as_ref());
-                    let mut scalar_binder = ScalarBinder::new(
-                        input_context,
-                        self.ctx.clone(),
-                        &self.name_resolution_ctx,
-                        self.metadata.clone(),
-                        &prev_aliases,
-                    );
-                    let (bound_expr, _) = scalar_binder.bind(expr)?;
-
-                    fn get_expr_name(
-                        expr: &Expr,
-                        alias: &Option<Identifier>,
-                        name_resolution_ctx: &NameResolutionContext,
-                    ) -> String {
-                        match (expr, alias) {
-                            (
-                                Expr::ColumnRef {
-                                    column:
-                                        ColumnRef {
-                                            column: ColumnID::Name(column),
-                                            ..
-                                        },
-                                    ..
-                                },
-                                None,
-                            ) => normalize_identifier(column, name_resolution_ctx).name,
-                            (
-                                Expr::Cast {
-                                    expr: internal_expr,
-                                    ..
-                                },
-                                None,
-                            ) => get_expr_name(internal_expr.as_ref(), &None, name_resolution_ctx),
-                            (_, Some(alias)) => {
-                                normalize_identifier(alias, name_resolution_ctx).name
-                            }
-                            _ => {
-                                let mut expr = expr.clone();
-                                let mut remove_quote_visitor = RemoveIdentifierQuote;
-                                expr.walk_mut(&mut remove_quote_visitor).unwrap();
-                                format!("{:#}", expr)
-                            }
+                SelectItemSource::Star { scalar, .. } => scalar.clone(),
+                SelectItemSource::Expr { expr, .. } => {
+                    let key = is_key
+                        .then(|| pre_group.bound_form(position))
+                        .flatten()
+                        .and_then(|form| {
+                            input_context
+                                .aggregate_info
+                                .lookup_grouping_key_output(&form)
+                        });
+                    if let Some(column) = key {
+                        BoundColumnRef {
+                            span: expr.span(),
+                            column,
                         }
+                        .into()
+                    } else {
+                        let mut type_checker = TypeChecker::try_create_with_aliases(
+                            input_context,
+                            self.ctx.clone(),
+                            &self.name_resolution_ctx,
+                            self.metadata.clone(),
+                            AliasLookup::new(
+                                AliasTable::Bound(&prev_items),
+                                Some(&prev_expr_positions),
+                            ),
+                            false,
+                        )?;
+                        type_checker.set_select_items(pre_group.reborrow());
+                        type_checker.resolve_select_item(position)?.0
                     }
-
-                    // If alias is not specified, we will generate a name for the scalar expression.
-                    let expr_name = get_expr_name(expr.as_ref(), alias, &self.name_resolution_ctx);
-
-                    prev_aliases.push((expr_name.clone(), bound_expr.clone()));
-
-                    output.items.push(SelectItem {
-                        select_target,
-                        scalar: bound_expr,
-                        alias: expr_name,
-                        used_functions,
-                    });
                 }
+            };
+
+            prev_items.push((item.alias.clone(), scalar.clone()));
+            if matches!(item.source, SelectItemSource::Expr { .. }) {
+                prev_expr_positions.push(position);
             }
+            output.items.push(SelectItem {
+                select_target: clauses.target(position),
+                scalar,
+                alias: item.alias.clone(),
+            });
         }
         Ok(output)
     }
 
-    fn build_select_item<'a>(
+    fn build_star_column(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         column_binding: ColumnBinding,
-    ) -> Result<SelectItem<'a>> {
+    ) -> Result<StarColumn> {
         let scalar = match column_binding.virtual_expr {
             Some(virtual_expr) => {
                 let mut input_context = input_context.clone();
@@ -505,22 +494,20 @@ impl Binder {
             }
         };
 
-        Ok(SelectItem {
-            select_target,
+        Ok(StarColumn {
+            alias: column_binding.column_name,
             scalar,
-            alias: column_binding.column_name.clone(),
-            used_functions: Default::default(),
+            column: column_binding.index,
         })
     }
 
-    fn resolve_star_columns<'a>(
+    pub(super) fn resolve_star_columns(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         names: &[Indirection],
         column_filter: &Option<ColumnFilter>,
-        output: &mut SelectList<'a>,
+        output: &mut Vec<StarColumn>,
     ) -> Result<()> {
         let excludes = column_filter.as_ref().and_then(|c| c.get_excludes());
         let mut to_exclude_columns = HashSet::new();
@@ -608,13 +595,7 @@ impl Binder {
                 column_ids.push(column_binding.index);
                 column_names.push(column_binding.column_name.clone())
             } else {
-                let item = self.build_select_item(
-                    span,
-                    input_context,
-                    select_target,
-                    column_binding.clone(),
-                )?;
-                output.items.push(item);
+                output.push(self.build_star_column(span, input_context, column_binding.clone())?);
                 adds += 1;
             }
         }
@@ -665,7 +646,7 @@ impl Binder {
                 func: FunctionCall {
                     name: Identifier::from_name(span, "array_apply"),
                     args: vec![input_array],
-                    lambda: lambda.cloned(),
+                    lambda: lambda.cloned().map(LambdaArgument::Lambda),
                     distinct: false,
                     params: vec![],
                     order_by: vec![],
@@ -684,15 +665,8 @@ impl Binder {
                 true,
             )?;
             let (scalar, _) = *type_checker.resolve(&expr)?;
-            let expr = scalar.as_expr()?;
-            let (new_expr, _) =
-                ConstantFolder::fold(&expr, &self.ctx.get_function_context()?, &BUILTIN_FUNCTIONS);
-
-            match new_expr {
-                databend_common_expression::Expr::Constant(Constant {
-                    scalar: Scalar::Array(Column::Boolean(bitmap)),
-                    ..
-                }) => {
+            match scalar.constant_value(&self.ctx.get_function_context()?) {
+                Some((Scalar::Array(Column::Boolean(bitmap)), _)) => {
                     let mut new_column_idx = Vec::new();
                     for (index, val) in bitmap.iter().enumerate() {
                         if val {
@@ -707,16 +681,14 @@ impl Binder {
                         .iter()
                         .filter(|x| new_column_idx.contains(&x.index))
                     {
-                        let item = self.build_select_item(
+                        output.push(self.build_star_column(
                             span,
                             input_context,
-                            select_target,
                             column_binding.clone(),
-                        )?;
-                        output.items.push(item);
+                        )?);
                     }
                 }
-                _ => {
+                new_expr => {
                     return Err(ErrorCode::SemanticError(format!(
                         "Column lambda expression must be constant folded: {:?}",
                         new_expr
@@ -781,6 +753,13 @@ impl Binder {
                             table_schema,
                             column_binding.database_name.clone(),
                             column_binding.table_name.clone(),
+                            missing_masking_policy_hint(
+                                self.dialect,
+                                table_entry.database(),
+                                table_entry.name(),
+                                &column_binding.column_name,
+                                policy_info.policy_id,
+                            ),
                         )
                     }),
                 None => None,
@@ -788,10 +767,11 @@ impl Binder {
         };
 
         // If no masking policy, return None
-        let (policy_id, using_columns, table_schema, database, table) = match policy_data {
-            Some(data) => data,
-            None => return Ok(None),
-        };
+        let (policy_id, using_columns, table_schema, database, table, missing_policy_hint) =
+            match policy_data {
+                Some(data) => data,
+                None => return Ok(None),
+            };
 
         // Fetch the masking policy via cache (sync fast path, async fallback)
         let tenant = self.ctx.get_tenant();
@@ -815,10 +795,16 @@ impl Binder {
                 })
             },
         ).map_err(|err| {
-            ErrorCode::UnknownMaskPolicy(format!(
+            let policy_missing = err.code() == ErrorCode::UNKNOWN_MASK_POLICY;
+            let err = ErrorCode::UnknownMaskPolicy(format!(
                 "Failed to load masking policy (id: {}) for column '{}': {}. Query denied to prevent potential data leakage. Please verify the policy still exists and meta service is available",
                 policy_id, column_binding.column_name, err
-            ))
+            ));
+            if policy_missing {
+                err.add_message_back(&missing_policy_hint)
+            } else {
+                err
+            }
         })?;
 
         // Create parameter mapping: each parameter maps to a column reference
@@ -890,4 +876,87 @@ impl Binder {
         let (scalar, _data_type) = *type_checker.resolve(&replaced_expr)?;
         Ok(Some(scalar))
     }
+}
+
+/// The name of a SELECT item: its alias, or a name derived from the expression.
+pub(super) fn select_item_name(
+    expr: &Expr,
+    alias: &Option<Identifier>,
+    name_resolution_ctx: &NameResolutionContext,
+) -> String {
+    match (expr, alias) {
+        (
+            Expr::ColumnRef {
+                column:
+                    ColumnRef {
+                        column: ColumnID::Name(column),
+                        ..
+                    },
+                ..
+            },
+            None,
+        ) => normalize_identifier(column, name_resolution_ctx).name,
+        (
+            Expr::Cast {
+                expr: internal_expr,
+                ..
+            },
+            None,
+        ) => select_item_name(internal_expr.as_ref(), &None, name_resolution_ctx),
+        (_, Some(alias)) => normalize_identifier(alias, name_resolution_ctx).name,
+        _ => {
+            let mut expr = expr.clone();
+            let mut remove_quote_visitor = RemoveIdentifierQuote;
+            expr.walk_mut(&mut remove_quote_visitor).unwrap();
+            format!("{:#}", expr)
+        }
+    }
+}
+
+/// Bind a column expanded from `*` in a grouped SELECT, the column `column`
+/// bound to `scalar`. It is built without the type checker, which matches the
+/// other items to keys: a key binds to the key output, as does a column that
+/// is a key of grouping sets, or whose expression is an ordinary key, and any
+/// other column must be a key output.
+fn bind_grouped_star_item(
+    input_context: &BindContext,
+    scalar: &ScalarExpr,
+    column: Symbol,
+    is_key: bool,
+) -> Result<ScalarExpr> {
+    let mut scalar = scalar.clone();
+    let aggregate_info = &input_context.aggregate_info;
+    let key_identities = input_context
+        .grouping_key_scope
+        .as_ref()
+        .and_then(|scope| scope.key_identities.as_ref());
+    let output = if is_key {
+        aggregate_info.lookup_grouping_key_output(&scalar)
+    } else if let Some(identities) = key_identities {
+        identities
+            .column_key(column)
+            .and_then(|key| aggregate_info.grouping_sets_key_output(key))
+    } else if !scalar.used_columns().is_empty() {
+        aggregate_info.lookup_grouping_key_output(&scalar)
+    } else {
+        None
+    };
+    if let Some(column) = output {
+        scalar = BoundColumnRef {
+            span: scalar.span(),
+            column,
+        }
+        .into();
+    }
+    let used_columns = scalar.used_columns();
+    if let Some(column) = input_context.columns.iter().find(|column| {
+        used_columns.contains(&column.index) && !aggregate_info.is_grouping_key_output(column.index)
+    }) {
+        return Err(ErrorCode::SemanticError(format!(
+            "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+            column.column_name,
+        ))
+        .set_span(scalar.span()));
+    }
+    Ok(scalar)
 }

@@ -14,15 +14,16 @@
 
 use std::sync::Arc;
 
+use chrono_tz::Tz;
 use databend_common_ast::ast::Expr as AExpr;
+use databend_common_ast::ast::Literal;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ConstantFolder;
-use databend_common_expression::DataBlock;
+use databend_common_expression::Constant;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -34,7 +35,11 @@ use databend_common_expression::Symbol;
 use databend_common_expression::TableField;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::date::string_to_date;
+use databend_common_expression::types::timestamp::string_to_timestamp;
+use databend_common_expression::types::timestamp_tz::string_to_timestamp_tz;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_io::datetime::parse_standard_timestamp;
 use databend_common_meta_app::principal::AutoIncrementKey;
 use databend_meta_client::types::MetaId;
 use parking_lot::RwLock;
@@ -65,7 +70,6 @@ pub struct DefaultExprBinder {
     metadata: MetadataRef,
 
     rewriter: DefaultValueRewriter,
-    dummy_block: DataBlock,
     func_ctx: FunctionContext,
 }
 
@@ -91,7 +95,6 @@ impl DefaultExprBinder {
         let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
         let metadata = Arc::new(RwLock::new(Metadata::default()));
 
-        let dummy_block = DataBlock::new(vec![], 1);
         let func_ctx = ctx.get_function_context()?;
         let rewriter = DefaultValueRewriter::new();
 
@@ -103,7 +106,6 @@ impl DefaultExprBinder {
             name_resolution_ctx,
             metadata,
             rewriter,
-            dummy_block,
             func_ctx,
         })
     }
@@ -114,7 +116,7 @@ impl DefaultExprBinder {
     }
 
     fn evaluator(&self) -> Evaluator<'_> {
-        Evaluator::new(&self.dummy_block, &self.func_ctx, &BUILTIN_FUNCTIONS)
+        Evaluator::new_constant(&self.func_ctx, &BUILTIN_FUNCTIONS)
     }
 
     pub fn parse_default_expr_to_string(
@@ -124,7 +126,8 @@ impl DefaultExprBinder {
     ) -> Result<(String, bool, bool)> {
         let data_field: DataField = field.into();
         let (scalar_expr, data_type) = self.bind(ast)?;
-        let (evaluable, is_nextval) = scalar_expr.default_value_evaluable();
+        let evaluable = scalar_expr.is_compile_time_evaluable();
+        let is_nextval = scalar_expr.contains_nextval();
         // The nextval can not work with other expressions.
         if !evaluable || (is_nextval && !matches!(scalar_expr, ScalarExpr::AsyncFunctionCall(_))) {
             return Err(ErrorCode::SemanticError(format!(
@@ -151,17 +154,23 @@ impl DefaultExprBinder {
         } else {
             scalar_expr
         };
-        let expr = scalar_expr.as_expr()?;
         let (expr, is_deterministic) = if is_nextval {
-            (expr, false)
-        } else if expr.is_deterministic(&BUILTIN_FUNCTIONS) {
-            let (fold_to_constant, _) =
-                ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
-            (fold_to_constant, true)
+            (scalar_expr.as_expr()?, false)
+        } else if scalar_expr.is_deterministic() {
+            let expr = match scalar_expr.constant_value(&self.func_ctx) {
+                Some((scalar, data_type)) => Constant {
+                    span: scalar_expr.span(),
+                    scalar,
+                    data_type,
+                }
+                .into(),
+                None => scalar_expr.as_expr()?,
+            };
+            (expr, true)
         } else {
-            (expr, false)
+            (scalar_expr.as_expr()?, false)
         };
-        Ok((expr.sql_display(), is_deterministic, is_nextval))
+        Ok((expr.to_sql_string(), is_deterministic, is_nextval))
     }
 
     pub fn parse(&mut self, default_expr: &str) -> Result<AExpr> {
@@ -204,13 +213,7 @@ impl DefaultExprBinder {
                     e
                 )
             })?;
-            let (scalar_expr, data_type) = self.bind_impl(&ast, true)?;
-            let dest_type = field.data_type();
-            if data_type != *dest_type {
-                Ok(wrap_cast(&scalar_expr, dest_type))
-            } else {
-                Ok(scalar_expr)
-            }
+            self.bind_default(&ast, field.data_type())
         } else if let (Some(table_id), Some(auto_increment_expr)) =
             (&self.auto_increment_table_id, field.auto_increment_expr())
         {
@@ -236,11 +239,41 @@ impl DefaultExprBinder {
         }
     }
 
+    fn bind_default(&mut self, ast: &AExpr, dest_type: &DataType) -> Result<ScalarExpr> {
+        let (scalar_expr, data_type) = self.bind_impl(ast, true)?;
+        if data_type != *dest_type {
+            Ok(wrap_cast(&scalar_expr, dest_type))
+        } else {
+            Ok(scalar_expr)
+        }
+    }
+
     pub fn get_scalar(&mut self, field: &TableField) -> Result<Scalar> {
         let data_field: DataField = field.into();
-        let mut scalar_expr = self.parse_and_bind(&data_field)?;
+        let scalar_expr = self.parse_and_bind(&data_field)?;
+        self.eval_default(scalar_expr, field)
+    }
+
+    /// The value of the default expression of `field` if every session reads the same
+    /// value, or `None`. DDL stores a folded default as a literal, and a timestamp literal
+    /// with an explicit offset since #21319. Other stored forms are not inspected: binding
+    /// folds them in the session context, so their value cannot be shown to be the same.
+    pub fn get_session_independent_scalar(&mut self, field: &TableField) -> Result<Option<Scalar>> {
+        let Some(default_expr) = field.default_expr() else {
+            return Ok(None);
+        };
+        let data_type = DataType::from(field.data_type());
+        let ast = self.parse(default_expr)?;
+        if !is_session_independent_literal(&ast, &data_type) {
+            return Ok(None);
+        }
+        let scalar_expr = self.bind_default(&ast, &data_type)?;
+        self.eval_default(scalar_expr, field).map(Some)
+    }
+
+    fn eval_default(&mut self, mut scalar_expr: ScalarExpr, field: &TableField) -> Result<Scalar> {
         self.rewriter.visit(&mut scalar_expr)?;
-        let expr = scalar_expr.as_field_index_expr()?;
+        let expr = scalar_expr.as_expr_with(&|col| col.index.as_field_index())?;
         let result = self.evaluator().run(&expr)?;
         match result {
             databend_common_expression::Value::Scalar(s) => Ok(s),
@@ -263,9 +296,7 @@ impl DefaultExprBinder {
     ) -> Result<databend_common_expression::Expr> {
         let scalar_expr = self.parse_and_bind(field)?;
 
-        scalar_expr
-            .as_expr()?
-            .project_column_ref(|col| schema.index_of(&col.index.to_string()))
+        scalar_expr.try_as_expr_with(&|col| schema.index_of(&col.index.to_string()))
     }
 
     pub fn prepare_default_values(
@@ -284,15 +315,14 @@ impl DefaultExprBinder {
                     AsyncFunctionArgument::DictGetFunction(_) => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }
-                    AsyncFunctionArgument::ReadFile(_) => {
+                    AsyncFunctionArgument::Sleep | AsyncFunctionArgument::ReadFile(_) => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }
                 };
                 RemoteDefaultExpr::Sequence(name)
             } else {
                 let expr = scalar_expr
-                    .as_expr()?
-                    .project_column_ref(|col| data_schema.index_of(&col.index.to_string()))?;
+                    .try_as_expr_with(&|col| data_schema.index_of(&col.index.to_string()))?;
                 RemoteDefaultExpr::RemoteExpr(expr.as_remote_expr())
             };
             values.push(expr);
@@ -333,7 +363,7 @@ impl DefaultExprBinder {
                     output_column: Symbol::DUMMY_COLUMN,
                     arg_indices: vec![],
                     data_type: async_func.return_type.clone(),
-                    func_arg: async_func.func_arg.clone(),
+                    func_arg: async_func.func_arg,
                 });
                 async_fields.push(f.clone());
                 async_fields_no_cast.push(DataField::new(
@@ -345,15 +375,61 @@ impl DefaultExprBinder {
         if async_func_descs.is_empty() {
             Ok(None)
         } else {
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields_no_cast);
             let schema_no_cast = Arc::new(DataSchema::new(fields));
 
-            let mut fields = input_schema.fields().to_vec();
+            let mut fields = input_schema.fields().clone();
             fields.extend_from_slice(&async_fields);
             let schema = Arc::new(DataSchema::new(fields));
             Ok(Some((async_func_descs, schema, schema_no_cast)))
         }
+    }
+}
+
+/// Whether `expr`, a literal or a tuple of literals, is read as a value of `data_type`
+/// without the session context.
+fn is_session_independent_literal(expr: &AExpr, data_type: &DataType) -> bool {
+    let data_type = data_type.remove_nullable_ref();
+    match (expr, data_type) {
+        (AExpr::Literal { value, .. }, _) => is_session_independent_value(value, data_type),
+        (AExpr::Tuple { exprs, .. }, DataType::Tuple(types)) => {
+            exprs.len() == types.len()
+                && (exprs.iter().zip(types))
+                    .all(|(expr, ty)| is_session_independent_literal(expr, ty))
+        }
+        _ => false,
+    }
+}
+
+/// The casts of a literal that read the session context are left out: rounding a
+/// fraction to an integer or to a smaller scale follows `rounding_mode`, and text that
+/// the standard date and timestamp parser rejects falls back to parsers that follow the
+/// session settings. A timestamp without an offset is read in the session time zone.
+/// The parser folds a negative number into its literal, an integer into a decimal of
+/// scale 0.
+fn is_session_independent_value(value: &Literal, data_type: &DataType) -> bool {
+    let has_offset = |text: &str| {
+        parse_standard_timestamp(text.as_bytes())
+            .is_some_and(|parsed| parsed.is_ok_and(|ts| ts.provided_offset.is_some()))
+    };
+    // Any zone: the values accepted below do not depend on it.
+    let tz = Tz::UTC;
+    match (value, data_type) {
+        (Literal::Null, _) => true,
+        (Literal::UInt64(_), DataType::Number(_) | DataType::Decimal(_)) => true,
+        (Literal::Float64(_), DataType::Number(ty)) => ty.is_float(),
+        (Literal::Decimal256 { scale, .. }, DataType::Number(ty)) => ty.is_float() || *scale == 0,
+        (Literal::Decimal256 { scale, .. }, DataType::Decimal(ty)) => *scale <= ty.scale(),
+        (Literal::String(_), DataType::String | DataType::TimestampNtz) => true,
+        (Literal::String(text), DataType::Date) => string_to_date(text, &tz).is_ok(),
+        (Literal::String(text), DataType::Timestamp) => {
+            has_offset(text) && string_to_timestamp(text, &tz).is_ok()
+        }
+        (Literal::String(text), DataType::TimestampTz) => {
+            has_offset(text) && string_to_timestamp_tz(text.as_bytes(), || &tz).is_ok()
+        }
+        _ => false,
     }
 }
 

@@ -24,6 +24,7 @@ use thiserror::Error;
 use crate::ErrorFrame;
 use crate::StackTrace;
 use crate::exception_backtrace::capture;
+use crate::redact::redact_url_secrets;
 use crate::span::Span;
 use crate::span::pretty_print_error;
 
@@ -47,16 +48,31 @@ impl<C> ErrorCode<C> {
         self.code
     }
 
+    /// Whether the query was stopped by an external decision or is propagating a stop.
+    pub fn is_abort(&self) -> bool {
+        const ABORT_CODE_RANGE: std::ops::RangeInclusive<u16> = 1150..=1169;
+        matches!(
+            self.code(),
+            ErrorCode::ABORTED_SESSION | ErrorCode::ABORTED_QUERY
+        ) || ABORT_CODE_RANGE.contains(&self.code())
+    }
+
+    /// Only the propagation marker is lower priority than a concrete failure.
+    pub fn is_abort_propagation(&self) -> bool {
+        self.code() == ErrorCode::ABORTED_QUERY
+    }
+
     pub fn name(&self) -> String {
         self.name.clone()
     }
 
     pub fn display_text(&self) -> String {
-        if let Some(cause) = &self.cause {
+        let text = if let Some(cause) = &self.cause {
             format!("{}\n{:?}", self.display_text, cause)
         } else {
             self.display_text.clone()
-        }
+        };
+        redact_url_secrets(&text).into_owned()
     }
 
     pub fn message(&self) -> String {
@@ -64,12 +80,12 @@ impl<C> ErrorCode<C> {
         if self.detail.is_empty() {
             msg
         } else {
-            format!("{}\n{}", msg, self.detail)
+            format!("{}\n{}", msg, self.detail())
         }
     }
 
     pub fn detail(&self) -> String {
-        self.detail.clone()
+        redact_url_secrets(&self.detail).into_owned()
     }
 
     #[must_use]
@@ -143,7 +159,7 @@ impl<C> ErrorCode<C> {
     }
 
     pub fn backtrace_str(&self) -> String {
-        format!("{:?}", &self.backtrace)
+        format!("{:?}", self.backtrace)
     }
 
     pub fn stacks(&self) -> &[ErrorFrame] {
@@ -173,7 +189,7 @@ impl<C> Debug for ErrorCode<C> {
                 f,
                 "\n\n<Backtrace disabled by default. Please use RUST_BACKTRACE=1 to enable> "
             ),
-            false => write!(f, "\n\n{:?}", &self.backtrace),
+            false => write!(f, "\n\n{:?}", self.backtrace),
         }
     }
 }
@@ -262,9 +278,7 @@ impl<C> ErrorCode<C> {
 
 impl ErrorCode {
     pub fn aborting() -> Self {
-        ErrorCode::AbortedQuery(
-            "Aborted query, because the server is shutting down or the query was killed.",
-        )
+        ErrorCode::AbortedQuery("Query execution was interrupted")
     }
 }
 

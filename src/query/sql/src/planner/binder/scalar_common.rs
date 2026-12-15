@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 
+use crate::ColumnSet;
 use crate::optimizer::ir::RelationalProperty;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
@@ -33,12 +34,12 @@ use crate::plans::walk_expr;
 pub const GROUPING_FUNC_NAME: &str = "grouping";
 pub const GROUPING_ID_COLUMN_NAME: &str = "_grouping_id";
 
-// Visitor that find Expressions that match a particular predicate
+// Visitor that collects references to expressions that match a predicate.
 pub struct Finder<'a, F>
 where F: Fn(&ScalarExpr) -> bool
 {
     find_fn: &'a F,
-    scalars: Vec<ScalarExpr>,
+    scalars: Vec<&'a ScalarExpr>,
 }
 
 impl<'a, F> Finder<'a, F>
@@ -51,7 +52,7 @@ where F: Fn(&ScalarExpr) -> bool
         }
     }
 
-    pub fn scalars(&self) -> &[ScalarExpr] {
+    pub fn scalars(&self) -> &[&'a ScalarExpr] {
         &self.scalars
     }
 
@@ -69,10 +70,51 @@ where F: Fn(&ScalarExpr) -> bool
 {
     fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
         if (self.find_fn)(expr) {
-            if !(self.scalars.contains(expr)) {
-                self.scalars.push((*expr).clone())
-            }
+            self.scalars.push(expr);
             // stop recursing down this expr once we find a match
+        } else {
+            walk_expr(self, expr)?;
+        }
+        Ok(())
+    }
+}
+
+/// Visitor that checks whether any expression matches a predicate.
+pub struct Any<'a, F>
+where F: Fn(&ScalarExpr) -> bool
+{
+    find_fn: &'a F,
+    result: bool,
+}
+
+impl<'a, F> Any<'a, F>
+where F: Fn(&ScalarExpr) -> bool
+{
+    pub fn new(find_fn: &'a F) -> Self {
+        Self {
+            find_fn,
+            result: false,
+        }
+    }
+
+    pub fn result(&self) -> bool {
+        self.result
+    }
+
+    pub fn reset(&mut self) {
+        self.result = false;
+    }
+}
+
+impl<'a, F> Visitor<'a> for Any<'_, F>
+where F: Fn(&ScalarExpr) -> bool
+{
+    fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
+        if self.result {
+            return Ok(());
+        }
+        if (self.find_fn)(expr) {
+            self.result = true;
         } else {
             walk_expr(self, expr)?;
         }
@@ -109,9 +151,9 @@ pub fn reject_grouping_functions<'a>(
     clause_name: &str,
 ) -> Result<()> {
     for scalar in scalars {
-        let mut grouping_finder = Finder::new(&is_grouping_function);
-        grouping_finder.visit(scalar)?;
-        if let Some(ScalarExpr::FunctionCall(func)) = grouping_finder.scalars().first() {
+        let mut finder = Finder::new(&is_grouping_function);
+        finder.visit(scalar)?;
+        if let Some(ScalarExpr::FunctionCall(func)) = finder.scalars().first().copied() {
             return Err(grouping_clause_error(func, clause_name));
         }
     }
@@ -119,86 +161,53 @@ pub fn reject_grouping_functions<'a>(
     Ok(())
 }
 
-pub fn split_conjunctions(scalar: &ScalarExpr) -> Vec<ScalarExpr> {
-    let mut predicates = Vec::new();
+#[inline]
+fn conjunctions_with<T>(
+    scalar: T,
+    mut expand: impl FnMut(T, &mut Vec<T>) -> Option<T>,
+) -> impl Iterator<Item = T> {
     let mut stack = vec![scalar];
 
-    while let Some(scalar) = stack.pop() {
-        match scalar {
-            ScalarExpr::FunctionCall(func)
-                if matches!(func.func_name.as_str(), "and" | "and_filters") =>
-            {
-                stack.extend(func.arguments.iter().rev());
-            }
-            _ => {
-                predicates.push(scalar.clone());
+    std::iter::from_fn(move || {
+        loop {
+            let scalar = stack.pop()?;
+            if let Some(scalar) = expand(scalar, &mut stack) {
+                return Some(scalar);
             }
         }
-    }
-
-    predicates
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bool_constant(value: bool) -> ScalarExpr {
-        ScalarExpr::ConstantExpr(ConstantExpr {
-            span: None,
-            value: Scalar::Boolean(value),
-        })
-    }
-
-    fn and(lhs: ScalarExpr, rhs: ScalarExpr) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and".to_string(),
-            params: vec![],
-            arguments: vec![lhs, rhs],
-        })
-    }
-
-    #[test]
-    fn test_split_conjunctions_handles_deep_and_chain() {
-        let mut expr = bool_constant(true);
-        for _ in 0..1024 {
-            expr = and(expr, bool_constant(true));
-        }
-
-        let predicates = split_conjunctions(&expr);
-        assert_eq!(predicates.len(), 1025);
-    }
-
-    #[test]
-    fn test_split_conjunctions_handles_and_filters() {
-        let expr = ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: "and_filters".to_string(),
-            params: vec![],
-            arguments: vec![
-                bool_constant(true),
-                and(bool_constant(true), bool_constant(true)),
-                bool_constant(false),
-            ],
-        });
-
-        let predicates = split_conjunctions(&expr);
-        assert_eq!(predicates.len(), 4);
-    }
+fn is_conjunction(func: &FunctionCall) -> bool {
+    matches!(func.func_name.as_str(), "and" | "and_filters")
 }
 
-pub fn split_equivalent_predicate(scalar: &ScalarExpr) -> Option<(ScalarExpr, ScalarExpr)> {
-    match scalar {
-        ScalarExpr::FunctionCall(func) if func.func_name == "eq" => {
-            Some((func.arguments[0].clone(), func.arguments[1].clone()))
+pub fn conjunctions(scalar: &ScalarExpr) -> impl Iterator<Item = &ScalarExpr> {
+    conjunctions_with(scalar, |scalar, stack| match scalar {
+        ScalarExpr::FunctionCall(func) if is_conjunction(func) => {
+            stack.extend(func.arguments.iter().rev());
+            None
         }
-        _ => None,
-    }
+        _ => Some(scalar),
+    })
+}
+
+pub fn into_conjunctions(scalar: ScalarExpr) -> impl Iterator<Item = ScalarExpr> {
+    conjunctions_with(scalar, |scalar, stack| match scalar {
+        ScalarExpr::FunctionCall(func) if is_conjunction(&func) => {
+            stack.extend(func.arguments.into_iter().rev());
+            None
+        }
+        _ => Some(scalar),
+    })
 }
 
 pub fn satisfied_by(scalar: &ScalarExpr, prop: &RelationalProperty) -> bool {
-    scalar.used_columns().is_subset(&prop.output_columns) && !scalar.used_columns().is_empty()
+    satisfied_by_columns(&scalar.used_columns(), prop)
+}
+
+fn satisfied_by_columns(columns: &ColumnSet, prop: &RelationalProperty) -> bool {
+    !columns.is_empty() && columns.is_subset(&prop.output_columns)
 }
 
 /// Helper to determine join condition type from a scalar expression.
@@ -222,22 +231,14 @@ pub enum JoinPredicate<'a> {
     Other(&'a ScalarExpr),
 }
 
-fn fold_or_arguments(iter: impl Iterator<Item = ScalarExpr>) -> ScalarExpr {
-    iter.fold(
+fn fold_or_arguments(mut iter: impl Iterator<Item = ScalarExpr>) -> Result<ScalarExpr> {
+    iter.try_fold(
         ConstantExpr {
             span: None,
             value: Scalar::Boolean(false),
         }
         .into(),
-        |acc, arg| {
-            FunctionCall {
-                span: None,
-                func_name: "or".to_string(),
-                params: vec![],
-                arguments: vec![acc, arg],
-            }
-            .into()
-        },
+        |acc, arg| Ok(FunctionCall::new(None, "or", vec![], vec![acc, arg])?.into()),
     )
 }
 
@@ -247,15 +248,16 @@ impl<'a> JoinPredicate<'a> {
         left_prop: &RelationalProperty,
         right_prop: &RelationalProperty,
     ) -> Self {
-        if scalar.used_columns().is_empty() {
+        let used_columns = scalar.used_columns();
+        if used_columns.is_empty() {
             return Self::ALL(scalar);
         }
 
-        if satisfied_by(scalar, left_prop) {
+        if satisfied_by_columns(&used_columns, left_prop) {
             return Self::Left(scalar);
         }
 
-        if satisfied_by(scalar, right_prop) {
+        if satisfied_by_columns(&used_columns, right_prop) {
             return Self::Right(scalar);
         }
 
@@ -265,17 +267,25 @@ impl<'a> JoinPredicate<'a> {
                 let mut right_exprs = Vec::new();
 
                 for expr in func.arguments.iter() {
-                    if satisfied_by(expr, left_prop) {
+                    let used_columns = expr.used_columns();
+                    if satisfied_by_columns(&used_columns, left_prop) {
                         left_exprs.push(expr.clone());
-                    } else if satisfied_by(expr, right_prop) {
+                    } else if satisfied_by_columns(&used_columns, right_prop) {
                         right_exprs.push(expr.clone());
                     } else {
                         return Self::Other(scalar);
                     }
                 }
+                // A side that cannot be folded keeps the predicate whole.
+                let (Ok(left), Ok(right)) = (
+                    fold_or_arguments(left_exprs.into_iter()),
+                    fold_or_arguments(right_exprs.into_iter()),
+                ) else {
+                    return Self::Other(scalar);
+                };
                 return Self::Both {
-                    left: Box::new(Cow::Owned(fold_or_arguments(left_exprs.into_iter()))),
-                    right: Box::new(Cow::Owned(fold_or_arguments(right_exprs.into_iter()))),
+                    left: Box::new(Cow::Owned(left)),
+                    right: Box::new(Cow::Owned(right)),
                     is_equal_op: false,
                 };
             }
@@ -291,8 +301,12 @@ impl<'a> JoinPredicate<'a> {
                 let is_equal_op = func.func_name.as_str() == "eq";
                 let left = &func.arguments[0];
                 let right = &func.arguments[1];
+                let left_used_columns = left.used_columns();
+                let right_used_columns = right.used_columns();
 
-                if satisfied_by(left, left_prop) && satisfied_by(right, right_prop) {
+                if satisfied_by_columns(&left_used_columns, left_prop)
+                    && satisfied_by_columns(&right_used_columns, right_prop)
+                {
                     return Self::Both {
                         left: Box::new(Cow::Borrowed(left)),
                         right: Box::new(Cow::Borrowed(right)),
@@ -300,7 +314,9 @@ impl<'a> JoinPredicate<'a> {
                     };
                 }
 
-                if satisfied_by(right, left_prop) && satisfied_by(left, right_prop) {
+                if satisfied_by_columns(&right_used_columns, left_prop)
+                    && satisfied_by_columns(&left_used_columns, right_prop)
+                {
                     return Self::Both {
                         left: Box::new(Cow::Borrowed(right)),
                         right: Box::new(Cow::Borrowed(left)),
@@ -329,11 +345,15 @@ pub fn contain_subquery(scalar: &ScalarExpr) -> bool {
     }
 }
 
-/// check if the scalar could be constructed by the columns
+/// check if the scalar could be constructed by the columns and constants, using at least one
+/// of the columns (a constant alone is not pruned), and is deterministic (`a + rand()` is not
+/// determined by `a`). The columns it uses must group by their values: grouping equates values
+/// that functions can tell apart for some types, e.g. `+0.0` and `-0.0` of a float for `atan2`.
 pub fn prune_by_children(scalar: &ScalarExpr, columns: &HashSet<ScalarExpr>) -> bool {
     struct PruneVisitor<'a> {
         columns: &'a HashSet<ScalarExpr>,
         can_prune: bool,
+        uses_columns: bool,
     }
 
     impl<'a> PruneVisitor<'a> {
@@ -341,6 +361,7 @@ pub fn prune_by_children(scalar: &ScalarExpr, columns: &HashSet<ScalarExpr>) -> 
             Self {
                 columns,
                 can_prune: true,
+                uses_columns: false,
             }
         }
     }
@@ -348,6 +369,8 @@ pub fn prune_by_children(scalar: &ScalarExpr, columns: &HashSet<ScalarExpr>) -> 
     impl<'a> Visitor<'a> for PruneVisitor<'a> {
         fn visit(&mut self, expr: &'a ScalarExpr) -> Result<()> {
             if self.columns.contains(expr) {
+                self.can_prune &= expr.data_type().groups_by_exact_value();
+                self.uses_columns = true;
                 return Ok(());
             }
 
@@ -363,17 +386,12 @@ pub fn prune_by_children(scalar: &ScalarExpr, columns: &HashSet<ScalarExpr>) -> 
             self.can_prune = false;
             Ok(())
         }
-
-        fn visit_constant(&mut self, _constant: &'a crate::plans::ConstantExpr) -> Result<()> {
-            self.can_prune = false;
-            Ok(())
-        }
     }
 
     let mut visitor = PruneVisitor::new(columns);
     visitor.visit(scalar).unwrap();
 
-    visitor.can_prune
+    visitor.can_prune && visitor.uses_columns && scalar.is_deterministic()
 }
 
 /// Wrap a cast expression with given target type
@@ -397,5 +415,99 @@ pub fn wrap_nullable(scalar: ScalarExpr, source_type: &DataType) -> ScalarExpr {
             argument: Box::new(scalar),
             target_type: Box::new(target_type),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bool_constant(value: bool) -> ScalarExpr {
+        ScalarExpr::ConstantExpr(ConstantExpr {
+            span: None,
+            value: Scalar::Boolean(value),
+        })
+    }
+
+    fn and(lhs: ScalarExpr, rhs: ScalarExpr) -> ScalarExpr {
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and".to_string(), vec![], vec![lhs, rhs]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_conjunctions_handles_deep_and_chain() {
+        let mut expr = bool_constant(true);
+        for _ in 0..1024 {
+            expr = and(expr, bool_constant(true));
+        }
+
+        assert_eq!(conjunctions(&expr).count(), 1025);
+    }
+
+    #[test]
+    fn test_conjunctions_handles_and_filters() {
+        let expr = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "and_filters".to_string(), vec![], vec![
+                bool_constant(true),
+                and(bool_constant(true), bool_constant(true)),
+                bool_constant(false),
+            ])
+            .unwrap(),
+        );
+
+        assert_eq!(conjunctions(&expr).count(), 4);
+        assert_eq!(into_conjunctions(expr).count(), 4);
+    }
+
+    #[test]
+    fn test_finder_borrows_matches() {
+        let expr = and(
+            bool_constant(false),
+            and(bool_constant(false), bool_constant(true)),
+        );
+        let ScalarExpr::FunctionCall(function) = &expr else {
+            unreachable!();
+        };
+        let expected = &function.arguments[0];
+
+        let predicate = |scalar: &ScalarExpr| {
+            matches!(
+                scalar,
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    value: Scalar::Boolean(false),
+                    ..
+                })
+            )
+        };
+        let mut finder = Finder::new(&predicate);
+        finder.visit(&expr).unwrap();
+        let found = finder.scalars()[0];
+
+        assert!(std::ptr::eq(found, expected));
+    }
+
+    #[test]
+    fn test_any_stops_after_first_match() {
+        let expr = and(
+            bool_constant(false),
+            and(bool_constant(false), bool_constant(true)),
+        );
+        let visits = std::cell::Cell::new(0);
+        let predicate = |scalar: &ScalarExpr| {
+            visits.set(visits.get() + 1);
+            matches!(
+                scalar,
+                ScalarExpr::ConstantExpr(ConstantExpr {
+                    value: Scalar::Boolean(false),
+                    ..
+                })
+            )
+        };
+        let mut any = Any::new(&predicate);
+        any.visit(&expr).unwrap();
+
+        assert!(any.result());
+        assert_eq!(visits.get(), 2);
     }
 }

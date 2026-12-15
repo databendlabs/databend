@@ -30,11 +30,14 @@ use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant::TenantQuota;
+use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::StorageConfig;
+use databend_common_storage::auto_detect_storage_params;
 use databend_common_tracing::Config as LogConfig;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::RpcClientConf;
 use databend_meta_client::RpcClientTlsConfig;
+use databend_meta_client::Secret;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -43,6 +46,7 @@ pub use super::config::CacheStorageTypeConfig;
 use super::config::Config;
 pub use super::config::DiskCacheConfig;
 pub use super::config::DiskCacheKeyReloadPolicy;
+pub use super::config::LineageConfig;
 pub use super::config::MetaConfig;
 use super::config::QueryConfig as OuterQueryConfig;
 pub use super::config::TaskConfig;
@@ -56,6 +60,8 @@ use crate::BuiltInConfig;
 pub struct InnerConfig {
     // Query engine config.
     pub query: QueryConfig,
+
+    pub lineage: LineageConfig,
 
     pub log: LogConfig,
 
@@ -94,7 +100,8 @@ impl InnerConfig {
         cfg.query.node_secret = GlobalUniq::unique();
 
         // Handle auto detect for storage params.
-        cfg.storage.params = cfg.storage.params.auto_detect().await?;
+        cfg.storage.params =
+            auto_detect_storage_params(cfg.storage.params, EndpointPolicyScope::Trusted).await?;
 
         // Set default allow_credential_chain to true for config storage params.
         if let StorageParams::S3(s3) = &mut cfg.storage.params
@@ -121,6 +128,16 @@ impl InnerConfig {
         Config::load_with_config_file("")?.try_into()
     }
 
+    /// The server memory limit in bytes: `max_server_memory_usage`, or when that is 0,
+    /// [`default_server_memory_limit`]. The allocator limit, the cache pools and the
+    /// `max_memory_usage` setting, from which the spill thresholds derive, all use it.
+    pub fn server_memory_limit(&self) -> u64 {
+        match self.query.common.max_server_memory_usage {
+            0 => default_server_memory_limit(),
+            limit => limit,
+        }
+    }
+
     pub fn tls_query_cli_enabled(&self) -> bool {
         !self
             .query
@@ -137,11 +154,6 @@ impl InnerConfig {
     pub fn tls_meta_cli_enabled(&self) -> bool {
         !self.meta.rpc_tls_meta_server_root_ca_cert.is_empty()
             && !self.meta.rpc_tls_meta_service_domain_name.is_empty()
-    }
-
-    pub fn flight_sql_tls_server_enabled(&self) -> bool {
-        !self.query.common.flight_sql_tls_server_key.is_empty()
-            && !self.query.common.flight_sql_tls_server_cert.is_empty()
     }
 
     pub fn tls_rpc_server_enabled(&self) -> bool {
@@ -163,10 +175,21 @@ impl InnerConfig {
     }
 }
 
+/// 80% of the memory of the machine, or of the cgroup the process runs in.
+pub fn default_server_memory_limit() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let total = system
+        .cgroup_limits()
+        .map_or(system.total_memory(), |limits| limits.total_memory);
+    total / 10 * 8
+}
+
 impl Debug for InnerConfig {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         f.debug_struct("InnerConfig")
             .field("query", &self.query.sanitize())
+            .field("lineage", &self.lineage)
             .field("log", &self.log)
             .field("meta", &self.meta)
             .field("storage", &self.storage)
@@ -293,7 +316,7 @@ impl MetaConfig {
             embedded_dir,
             endpoints: self.endpoints.clone(),
             username: self.username.clone(),
-            password: self.password.clone(),
+            password: Secret::new(self.password.clone()),
             tls_conf: if self.is_tls_enabled() {
                 Some(self.to_rpc_client_tls_config())
             } else {

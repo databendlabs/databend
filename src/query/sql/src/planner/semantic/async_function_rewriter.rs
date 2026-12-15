@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
 
@@ -46,6 +47,9 @@ pub(crate) struct AsyncFunctionRewriter {
     /// Mapping: (async function display name) -> (derived index)
     /// This is used to reuse already generated derived columns
     async_functions_index_map: HashMap<String, Symbol>,
+    /// Display names of async functions evaluated below an aggregate that
+    /// does not output their columns, so they cannot be reused above it.
+    evaluated_before_aggregate: HashSet<String>,
 }
 
 impl AsyncFunctionRewriter {
@@ -56,6 +60,7 @@ impl AsyncFunctionRewriter {
             async_functions: Default::default(),
             async_functions_map: Default::default(),
             async_functions_index_map: Default::default(),
+            evaluated_before_aggregate: Default::default(),
         }
     }
 
@@ -67,7 +72,7 @@ impl AsyncFunctionRewriter {
             for child in s_expr.children.iter() {
                 children.push(Arc::new(self.rewrite(child)?));
             }
-            s_expr.children = children;
+            s_expr = s_expr.replace_children(children);
         }
 
         // Rewrite async function and its arguments as derived column.
@@ -101,7 +106,7 @@ impl AsyncFunctionRewriter {
                         self.visit(condition)?;
                     }
                     if let Some(update) = matched_evaluator.update.as_mut() {
-                        for (_, scalar) in update.iter_mut() {
+                        for scalar in update.values_mut() {
                             self.visit(scalar)?;
                         }
                     }
@@ -109,6 +114,30 @@ impl AsyncFunctionRewriter {
                 let child_expr = self.create_async_func_expr(s_expr.children[0].clone());
                 let new_expr = SExpr::create_unary(Arc::new(plan.into()), child_expr);
                 Ok(new_expr)
+            }
+            RelOperator::Aggregate(plan) => {
+                // An async function column computed below the aggregate is
+                // only visible above it if the aggregate outputs it, as an
+                // ordinary group key does. A key of grouping sets has an
+                // output of its own.
+                let outputs = plan
+                    .group_items
+                    .iter()
+                    .chain(&plan.aggregate_functions)
+                    .map(|item| item.index)
+                    .collect::<HashSet<_>>();
+                let hidden = self
+                    .async_functions_map
+                    .iter()
+                    .filter(|(_, column)| !outputs.contains(&column.column.index))
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                for name in hidden {
+                    self.async_functions_map.remove(&name);
+                    self.async_functions_index_map.remove(&name);
+                    self.evaluated_before_aggregate.insert(name);
+                }
+                Ok(s_expr)
             }
             _ => Ok(s_expr),
         }
@@ -159,6 +188,18 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
     }
 
     fn visit_async_function_call(&mut self, async_func: &'a mut AsyncFunctionCall) -> Result<()> {
+        // Evaluating it again after the aggregate would give another value
+        // than below it, while calls of the same name share one value.
+        if self
+            .evaluated_before_aggregate
+            .contains(&async_func.display_name)
+        {
+            return Err(ErrorCode::SemanticError(format!(
+                "async function {} is used both before and after aggregation, which is not supported; to read a GROUP BY key on it, refer to the key by alias or position",
+                async_func.display_name
+            ))
+            .set_span(async_func.span));
+        }
         if self
             .async_functions_map
             .contains_key(&async_func.display_name)
@@ -171,17 +212,18 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
             let new_column_ref = if let ScalarExpr::BoundColumnRef(column_ref) = &arg {
                 column_ref.clone()
             } else {
-                let name = format!("{}_arg_{}", &async_func.display_name, i);
+                let name = format!("{}_arg_{}", async_func.display_name, i);
+                let data_type = arg.data_type().into_owned();
                 let index = self
                     .metadata
                     .write()
-                    .add_derived_column(name.clone(), arg.data_type()?);
+                    .add_derived_column(name.clone(), data_type.clone());
 
                 // Generate a ColumnBinding for each argument of async function
                 let column = ColumnBindingBuilder::new(
                     name,
                     index,
-                    Box::new(arg.data_type()?),
+                    Box::new(data_type),
                     Visibility::Visible,
                 )
                 .build();

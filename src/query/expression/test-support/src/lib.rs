@@ -27,7 +27,7 @@ use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_base::base::OrderedFloat;
-use databend_common_expression::ConstantFolder;
+use databend_common_expression::FoldRules;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::RawExpr;
@@ -79,39 +79,25 @@ macro_rules! with_weekday_mapped_name {
 
 macro_rules! transform_interval_add_sub {
     ($span: expr, $columns: expr, $builtin_functions: expr, $op: expr, $unit: expr, $date: expr, $interval: expr) => {
-        if $op == BinaryOperator::Plus {
-            with_interval_mapped_name!(|INTERVAL| match $unit {
-                IntervalKind::INTERVAL => RawExpr::FunctionCall {
-                    span: $span,
-                    name: concat!("add_", INTERVAL, "s").to_string(),
-                    params: vec![],
-                    args: vec![
-                        transform_expr(*$date, $columns, $builtin_functions),
-                        transform_expr(*$interval, $columns, $builtin_functions),
-                    ],
-                },
-                kind => {
-                    unimplemented!("{kind:?} is not supported for interval")
-                }
-            })
-        } else if $op == BinaryOperator::Minus {
-            with_interval_mapped_name!(|INTERVAL| match $unit {
-                IntervalKind::INTERVAL => RawExpr::FunctionCall {
-                    span: $span,
-                    name: concat!("subtract_", INTERVAL, "s").to_string(),
-                    params: vec![],
-                    args: vec![
-                        transform_expr(*$date, $columns, $builtin_functions),
-                        transform_expr(*$interval, $columns, $builtin_functions),
-                    ],
-                },
-                kind => {
-                    unimplemented!("{kind:?} is not supported for interval")
-                }
-            })
-        } else {
-            unimplemented!("operator {} is not supported for interval", $op)
-        }
+        with_interval_mapped_name!(|INTERVAL| match $unit {
+            IntervalKind::INTERVAL => RawExpr::FunctionCall {
+                span: $span,
+                name: $op.to_func_name(),
+                params: vec![],
+                args: vec![
+                    transform_expr(*$date, $columns, $builtin_functions),
+                    RawExpr::FunctionCall {
+                        span: $span,
+                        name: concat!("to_", INTERVAL, "s").to_string(),
+                        params: vec![],
+                        args: vec![transform_expr(*$interval, $columns, $builtin_functions,)],
+                    },
+                ],
+            },
+            kind => {
+                unimplemented!("{kind:?} is not supported for interval")
+            }
+        })
     };
 }
 
@@ -185,10 +171,9 @@ fn transform_expr(
                 .into_iter()
                 .map(|param| {
                     let raw_expr = transform_expr(param, &[], builtin_functions);
-                    let expr = type_check::check(&raw_expr, builtin_functions).unwrap();
-                    let (expr, _) =
-                        ConstantFolder::fold(&expr, &FunctionContext::default(), builtin_functions);
-                    expr.into_constant().unwrap().scalar
+                    let expr = type_check::check(raw_expr, builtin_functions).unwrap();
+                    FoldRules::eval_constant(&FunctionContext::default(), builtin_functions, &expr)
+                        .unwrap()
                 })
                 .collect(),
         },
@@ -563,11 +548,12 @@ fn transform_expr(
                 span,
                 name: "time_slice".to_string(),
                 params: vec![],
+                // The order the binder lowers to (lower_time_slice_expr).
                 args: vec![
                     transform_expr(*date, columns, builtin_functions),
                     transform_expr(slice_length, columns, builtin_functions),
-                    transform_expr(unit, columns, builtin_functions),
                     transform_expr(start_or_end, columns, builtin_functions),
+                    transform_expr(unit, columns, builtin_functions),
                 ],
             }
         }
@@ -718,6 +704,7 @@ fn transform_data_type(target_type: databend_common_ast::ast::TypeName) -> DataT
         databend_common_ast::ast::TypeName::NotNull(inner_type) => transform_data_type(*inner_type),
         databend_common_ast::ast::TypeName::StageLocation => DataType::StageLocation,
         databend_common_ast::ast::TypeName::TimestampTz => DataType::TimestampTz,
+        databend_common_ast::ast::TypeName::TimestampNtz => DataType::TimestampNtz,
     }
 }
 

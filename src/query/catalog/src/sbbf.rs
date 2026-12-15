@@ -74,13 +74,27 @@
 //! [bf-formulae]: http://tfk.mit.edu/pdf/bloom.pdf
 
 use core::simd::Simd;
+#[cfg(not(target_arch = "x86_64"))]
 use core::simd::cmp::SimdPartialEq;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::__m256i;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_mm256_mullo_epi32;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_mm256_set1_epi32;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_mm256_sllv_epi32;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_mm256_srli_epi32;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::_mm256_testc_si256;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::runtime::Runtime;
+use databend_common_expression::types::MutableBitmap;
 
 /// Salt values as defined in the [spec](https://github.com/apache/parquet-format/blob/master/BloomFilter.md#technical-approach).
 const SALT: [u32; 8] = [
@@ -140,10 +154,49 @@ impl Block {
     }
 
     /// Returns true when every bit that is set in the result of mask is also set in the block.
+    ///
+    /// Tests all eight words at once, with no data-dependent branch. On aarch64 this is several
+    /// times faster than testing the words one by one, whose early exit mispredicts at the word
+    /// fill of runtime filters (about half the bits set).
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline]
     fn check(&self, hash: u32) -> bool {
         let mask = Self::mask_simd(hash);
-        let block_vec = U32x8::from_array(self.0);
-        (block_vec & mask).simd_ne(U32x8::splat(0)).all()
+        (U32x8::from_array(self.0) & mask)
+            .simd_ne(U32x8::splat(0))
+            .all()
+    }
+
+    /// Returns true when every bit that is set in the result of mask is also set in the block.
+    ///
+    /// x86_64 builds target SSE4.2, which has no per-lane variable shift, so the SIMD form
+    /// compiles to scalar lane code there. Batches use `check_hash_batch_avx2` when available.
+    #[cfg(target_arch = "x86_64")]
+    fn check(&self, hash: u32) -> bool {
+        for (slot, salt) in self.0.iter().zip(SALT) {
+            let bit_index = hash.wrapping_mul(salt) >> 27;
+            if slot & (1 << bit_index) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns the bitwise OR of two blocks.
+    #[inline]
+    fn union(&self, other: &Block) -> Block {
+        Block(std::array::from_fn(|i| self.0[i] | other.0[i]))
+    }
+
+    /// Probability that a uniformly random hash which maps to this block is reported as present.
+    ///
+    /// A check tests one bit per word, and the bit position in each word is uniform over 32 bits.
+    #[inline]
+    fn fpp(&self) -> f64 {
+        self.0
+            .iter()
+            .map(|word| word.count_ones() as f64 / u32::BITS as f64)
+            .product()
     }
 
     #[inline(always)]
@@ -275,12 +328,43 @@ impl Sbbf {
         self.0[block_index].check(hash as u32)
     }
 
-    /// Check a batch of hashes. The callback is triggered for each matching hash index.
-    pub fn check_hash_batch<F>(&self, hashes: &[u64], mut on_match: F)
+    /// Check a batch of hashes. Bit `i` of the result is set when `hashes[i]` may be in the filter.
+    pub fn check_hash_batch(&self, hashes: &[u64]) -> MutableBitmap {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut bitmap = MutableBitmap::from_len_zeroed(hashes.len());
+            // SAFETY: AVX2 support was checked before entering the target-feature function.
+            unsafe { self.check_hash_batch_avx2(hashes, &mut |index| bitmap.set(index, true)) };
+            return bitmap;
+        }
+
+        // Packs 64 results per word without a branch on the result.
+        MutableBitmap::from_trusted_len_iter(hashes.iter().map(|&hash| self.check_hash(hash)))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn check_hash_batch_avx2<F>(&self, hashes: &[u64], on_match: &mut F)
     where F: FnMut(usize) {
+        // SAFETY: the pointer covers all eight salt values and read_unaligned handles alignment.
+        let salts = unsafe { SALT.as_ptr().cast::<__m256i>().read_unaligned() };
+        let ones = _mm256_set1_epi32(1);
+
         for (idx, &hash) in hashes.iter().enumerate() {
             let block_index = self.hash_to_block_index(hash);
-            if self.0[block_index].check(hash as u32) {
+            let hash = _mm256_set1_epi32(hash as u32 as i32);
+            let bit_indices = _mm256_srli_epi32::<27>(_mm256_mullo_epi32(hash, salts));
+            let mask = _mm256_sllv_epi32(ones, bit_indices);
+            // SAFETY: the pointer covers the complete block and read_unaligned handles alignment.
+            let block = unsafe {
+                self.0[block_index]
+                    .0
+                    .as_ptr()
+                    .cast::<__m256i>()
+                    .read_unaligned()
+            };
+
+            if _mm256_testc_si256(block, mask) != 0 {
                 on_match(idx);
             }
         }
@@ -299,6 +383,60 @@ impl Sbbf {
             for i in 0..8 {
                 self_block[i] |= other_block[i];
             }
+        }
+    }
+
+    /// Shrink the filter in place while its estimated FPP stays within `target_fpp`.
+    ///
+    /// The filter is sized from an upper bound of inserted items. When many inserted hashes are
+    /// duplicates, most blocks stay sparse and the filter is larger than it needs to be. Folding
+    /// halves the number of blocks one level at a time, until the next level would exceed
+    /// `target_fpp` or only one block remains. Freed memory is returned to the allocator.
+    ///
+    /// ## Why adjacent blocks
+    ///
+    /// The block index is `((hash >> 32) * num_blocks) >> 32`. When `num_blocks` is halved, the
+    /// new index is `floor(old_index / 2)`, so blocks `2i` and `2i + 1` merge into block `i`.
+    /// The result is bit-for-bit equal to a filter of half the size with the same hashes inserted.
+    ///
+    /// ## Correctness
+    ///
+    /// Folding only ORs blocks together, so every bit set before folding is still set after it.
+    /// Folding never introduces false negatives.
+    ///
+    /// ## FPP estimate
+    ///
+    /// Before each level is applied, the FPP of the candidate result is computed as the mean of
+    /// `prod_w(popcount(w) / 32)` over all candidate blocks. This is the expected FPP for
+    /// uniformly random probe hashes. An estimate from the average fill rate alone is lower
+    /// than this value when blocks are unevenly loaded, and can fold past the target.
+    pub fn fold_to_target_fpp(&mut self, target_fpp: f64) {
+        let mut len = self.0.len();
+        // Halving preserves block indices only when every level divides evenly.
+        if !len.is_power_of_two() {
+            return;
+        }
+
+        while len >= 2 {
+            let half = len / 2;
+            let estimated_fpp = (0..half)
+                .map(|i| self.0[2 * i].union(&self.0[2 * i + 1]).fpp())
+                .sum::<f64>()
+                / half as f64;
+            if estimated_fpp > target_fpp {
+                break;
+            }
+
+            // Writing index `i` only reads indices `2i` and `2i + 1`, which are not yet overwritten.
+            for i in 0..half {
+                self.0[i] = self.0[2 * i].union(&self.0[2 * i + 1]);
+            }
+            len = half;
+        }
+
+        if len < self.0.len() {
+            self.0.truncate(len);
+            self.0.shrink_to_fit();
         }
     }
 
@@ -410,6 +548,13 @@ impl SbbfAtomic {
 mod tests {
     use super::*;
 
+    fn mix_hash(mut value: u64) -> u64 {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
     #[test]
     fn test_mask_set_quick_check() {
         for i in 0..1_000_000 {
@@ -441,9 +586,89 @@ mod tests {
         let mut sbbf = Sbbf(vec![Block::ZERO; 1_000]);
         let hashes: Vec<u64> = (0..10_000).collect();
         sbbf.insert_hash_batch(&hashes);
-        let mut matched = 0;
-        sbbf.check_hash_batch(&hashes, |_| matched += 1);
-        assert_eq!(matched, hashes.len());
+        let bitmap = sbbf.check_hash_batch(&hashes);
+        assert_eq!(bitmap.len(), hashes.len());
+        assert_eq!(bitmap.null_count(), 0);
+    }
+
+    #[test]
+    fn test_block_check_tests_every_word() {
+        let mut populated = Block::ZERO;
+        for hash in (0..64).map(mix_hash) {
+            populated.insert(hash as u32);
+        }
+        // One word left empty: every hash must be rejected.
+        let mut one_empty_word = Block([u32::MAX; 8]);
+        one_empty_word[5] = 0;
+
+        for block in [Block::ZERO, Block([u32::MAX; 8]), populated, one_empty_word] {
+            for hash in (0..100_000).map(|i| mix_hash(i) as u32) {
+                let mask = Block::mask(hash);
+                let expected = (0..8).all(|i| block[i] & mask[i] != 0);
+                assert_eq!(block.check(hash), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sbbf_batch_check_matches_scalar() {
+        let inserted = (0..10_000).map(mix_hash).collect::<Vec<_>>();
+        let mut sbbf = Sbbf::new_with_ndv_fpp(inserted.len() as u64, 0.01).unwrap();
+        sbbf.insert_hash_batch(&inserted);
+
+        let probes = (0..100_000)
+            .map(|index| {
+                if index % 4 == 0 {
+                    inserted[index % inserted.len()]
+                } else {
+                    mix_hash((index + 100_000) as u64)
+                }
+            })
+            .collect::<Vec<_>>();
+        // Lengths around the 64-row packing word.
+        for len in [0, 1, 7, 8, 63, 64, 65, 129, probes.len()] {
+            let probes = &probes[..len];
+            let expected = probes
+                .iter()
+                .map(|&hash| sbbf.check_hash(hash))
+                .collect::<Vec<_>>();
+            let bitmap = sbbf.check_hash_batch(probes);
+            assert_eq!(bitmap.len(), len);
+            assert_eq!(bitmap.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(
+                bitmap.null_count(),
+                expected.iter().filter(|hit| !**hit).count()
+            );
+        }
+        assert!(probes.iter().step_by(4).all(|&hash| sbbf.check_hash(hash)));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_sbbf_avx2_check_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let mut populated = Block::ZERO;
+        for hash in (0..64).map(mix_hash) {
+            populated.insert(hash as u32);
+        }
+
+        for block in [Block::ZERO, Block([u32::MAX; 8]), populated] {
+            let sbbf = Sbbf(vec![block]);
+            let hashes = (0..100_000).map(mix_hash).collect::<Vec<_>>();
+            let expected = hashes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &hash)| sbbf.check_hash(hash).then_some(index))
+                .collect::<Vec<_>>();
+            let mut actual = Vec::new();
+            // SAFETY: AVX2 support was checked before calling the target-feature function.
+            unsafe { sbbf.check_hash_batch_avx2(&hashes, &mut |index| actual.push(index)) };
+
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -485,6 +710,112 @@ mod tests {
         for hash in &hashes {
             assert_eq!(serial.check_hash(*hash), atomic.check_hash(*hash));
         }
+    }
+
+    fn blocks(sbbf: &Sbbf) -> Vec<[u32; 8]> {
+        sbbf.0.iter().map(|block| block.0).collect()
+    }
+
+    fn measured_fpp(sbbf: &Sbbf, num_probes: u64) -> f64 {
+        // Probe values are disjoint from inserted values, and mix_hash is a bijection.
+        let false_positives = (0..num_probes)
+            .filter(|i| sbbf.check_hash(mix_hash((1 << 40) + i)))
+            .count();
+        false_positives as f64 / num_probes as f64
+    }
+
+    #[test]
+    fn test_sbbf_fold_has_no_false_negative() {
+        let hashes = (0..10_000).map(mix_hash).collect::<Vec<_>>();
+        let mut sbbf = Sbbf::new_with_ndv_fpp(3_000_000, 0.01).unwrap();
+        sbbf.insert_hash_batch(&hashes);
+        sbbf.fold_to_target_fpp(0.01);
+
+        assert!(sbbf.0.len() < 131_072);
+        assert!(hashes.iter().all(|hash| sbbf.check_hash(*hash)));
+    }
+
+    #[test]
+    fn test_sbbf_fold_equals_rebuild_at_folded_size() {
+        let hashes = (0..500).map(mix_hash).collect::<Vec<_>>();
+        let mut folded = Sbbf::new_with_num_of_bytes(1024 * size_of::<Block>());
+        folded.insert_hash_batch(&hashes);
+        folded.fold_to_target_fpp(0.01);
+        assert!(folded.0.len() < 1024);
+
+        let mut rebuilt = Sbbf::new_with_num_of_bytes(folded.0.len() * size_of::<Block>());
+        rebuilt.insert_hash_batch(&hashes);
+
+        assert_eq!(blocks(&folded), blocks(&rebuilt));
+    }
+
+    #[test]
+    fn test_sbbf_fold_keeps_measured_fpp_within_target() {
+        for ndv in [1_000, 10_000, 100_000, 1_000_000] {
+            let mut sbbf = Sbbf::new_with_ndv_fpp(3_000_000, 0.01).unwrap();
+            let original_blocks = sbbf.0.len();
+            for i in 0..ndv {
+                sbbf.insert_hash(mix_hash(i));
+            }
+            sbbf.fold_to_target_fpp(0.01);
+
+            assert!(sbbf.0.len() < original_blocks, "ndv {ndv} did not fold");
+            let fpp = measured_fpp(&sbbf, 200_000);
+            assert!(fpp < 0.012, "ndv {ndv} measured fpp {fpp}");
+        }
+    }
+
+    #[test]
+    fn test_sbbf_fold_keeps_fully_loaded_filter() {
+        // 216_647 items fill 8192 blocks to the sizing formula's limit with no rounding slack.
+        let mut sbbf = Sbbf::new_with_num_of_bytes(8192 * size_of::<Block>());
+        for i in 0..216_647 {
+            sbbf.insert_hash(mix_hash(i));
+        }
+        let before = blocks(&sbbf);
+        sbbf.fold_to_target_fpp(0.01);
+
+        assert_eq!(blocks(&sbbf), before);
+    }
+
+    #[test]
+    fn test_sbbf_fold_empty_filter_to_one_block() {
+        let mut sbbf = Sbbf::new_with_ndv_fpp(3_000_000, 0.01).unwrap();
+        sbbf.fold_to_target_fpp(0.01);
+
+        assert_eq!(sbbf.0.len(), 1);
+        assert!(!sbbf.check_hash(mix_hash(1)));
+    }
+
+    #[test]
+    fn test_sbbf_fold_releases_memory() {
+        let mut sbbf = Sbbf::new_with_ndv_fpp(3_000_000, 0.01).unwrap();
+        for i in 0..1_000 {
+            sbbf.insert_hash(mix_hash(i));
+        }
+        sbbf.fold_to_target_fpp(0.01);
+
+        assert_eq!(
+            sbbf.estimated_memory_size(),
+            sbbf.0.len() * size_of::<Block>()
+        );
+    }
+
+    #[test]
+    fn test_sbbf_atomic_fold_matches_serial_fold() {
+        let hashes = (0..5_000).map(mix_hash).collect::<Vec<_>>();
+
+        let mut serial = Sbbf::new_with_ndv_fpp(100_000, 0.01).unwrap();
+        serial.insert_hash_batch(&hashes);
+        serial.fold_to_target_fpp(0.01);
+
+        let mut atomic = SbbfAtomic::new_with_ndv_fpp(100_000, 0.01)
+            .unwrap()
+            .insert_hash_batch_parallel(hashes, 8)
+            .finish();
+        atomic.fold_to_target_fpp(0.01);
+
+        assert_eq!(blocks(&atomic), blocks(&serial));
     }
 
     #[test]

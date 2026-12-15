@@ -48,10 +48,10 @@ impl<'a> ProjectedBlock<'a> {
         }
     }
 
-    pub fn slice<I>(&self, index: I) -> ProjectedBlock<'_>
+    pub fn slice<I>(&self, index: I) -> ProjectedBlock<'a>
     where I: SliceIndex<[usize], Output = [usize]> + SliceIndex<[BlockEntry], Output = [BlockEntry]>
     {
-        match &self.map {
+        match self.map {
             Some(map) => Self {
                 map: Some(&map[index]),
                 entries: self.entries,
@@ -162,7 +162,7 @@ mod tests {
     fn test_input_columns() {
         let strings = (0..10).map(|i: i32| i.to_string()).collect::<Vec<String>>();
         let nums = (0..10).collect::<Vec<_>>();
-        let bools = (0..10).map(|i: usize| i % 2 == 0).collect();
+        let bools: Vec<_> = (0..10).map(|i: usize| i % 2 == 0).collect();
 
         let columns = vec![
             StringType::from_data(strings),

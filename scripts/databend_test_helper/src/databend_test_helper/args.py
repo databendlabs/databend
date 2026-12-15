@@ -148,8 +148,6 @@ class QueryArgs:
     http_handler_port: Optional[int] = None
     mysql_handler_host: Optional[str] = None
     mysql_handler_port: Optional[int] = None
-    flight_sql_handler_host: Optional[str] = None
-    flight_sql_handler_port: Optional[int] = None
 
     # Cluster configuration
     tenant_id: Optional[str] = None
@@ -192,10 +190,6 @@ class QueryArgs:
             query_config["mysql_handler_host"] = self.mysql_handler_host
         if self.mysql_handler_port is not None:
             query_config["mysql_handler_port"] = self.mysql_handler_port
-        if self.flight_sql_handler_host is not None:
-            query_config["flight_sql_handler_host"] = self.flight_sql_handler_host
-        if self.flight_sql_handler_port is not None:
-            query_config["flight_sql_handler_port"] = self.flight_sql_handler_port
         if self.tenant_id is not None:
             query_config["tenant_id"] = self.tenant_id
         if self.cluster_id is not None:
@@ -263,12 +257,6 @@ class QueryArgs:
             cli_args.extend(["--mysql-handler-host", self.mysql_handler_host])
         if self.mysql_handler_port is not None:
             cli_args.extend(["--mysql-handler-port", str(self.mysql_handler_port)])
-        if self.flight_sql_handler_host is not None:
-            cli_args.extend(["--flight-sql-handler-host", self.flight_sql_handler_host])
-        if self.flight_sql_handler_port is not None:
-            cli_args.extend(
-                ["--flight-sql-handler-port", str(self.flight_sql_handler_port)]
-            )
 
         if self.tenant_id is not None:
             cli_args.extend(["--tenant-id", self.tenant_id])

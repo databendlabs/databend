@@ -15,7 +15,8 @@
 mod async_crash_me;
 mod billing_usage_daily;
 mod copy_history;
-mod fuse_vacuum2;
+pub(crate) mod fuse_vacuum2;
+mod get_lineage;
 #[cfg(feature = "storage-stage")]
 pub(crate) mod infer_schema;
 mod inspect_parquet;
@@ -27,6 +28,7 @@ mod policy_references;
 mod private_task_cancel;
 #[cfg(feature = "task-support")]
 mod private_task_history;
+mod send_notification;
 mod show_grants;
 mod show_roles;
 mod show_sequences;
@@ -36,17 +38,20 @@ mod sync_crash_me;
 mod system;
 mod table_function;
 mod table_function_factory;
+mod table_visibility;
 mod tag_references;
 mod temporary_tables_table;
 mod udf_table;
 
 pub use billing_usage_daily::BillingUsageDailyTable;
 pub use copy_history::CopyHistoryTable;
+pub use get_lineage::GetLineageTable;
+pub(crate) use get_lineage::LineageEdgeReader;
+pub(crate) use get_lineage::RawLineageEdge;
 pub use numbers::NumbersPartInfo;
 pub use numbers::NumbersTable;
 pub use numbers::generate_numbers_parts;
 pub use others::LicenseInfoTable;
-pub use others::TenantQuotaTable;
 pub use policy_references::PolicyReferencesTable;
 #[cfg(feature = "task-support")]
 pub use private_task_cancel::PrivateTaskCancelTable;

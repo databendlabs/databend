@@ -14,7 +14,6 @@
 
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::Constant;
-use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
@@ -32,7 +31,6 @@ enum DefaultExpr {
 }
 
 pub struct DefaultExprEvaluator {
-    block: DataBlock,
     schema: TableSchemaRef,
     func_ctx: FunctionContext,
     default_exprs: Vec<DefaultExpr>,
@@ -50,7 +48,7 @@ impl DefaultExprEvaluator {
                 RemoteDefaultExpr::RemoteExpr(remote_expr) => {
                     let expr = remote_expr.as_expr(&BUILTIN_FUNCTIONS);
                     if let Expr::Constant(Constant { scalar, .. }) = expr {
-                        default_exprs.push(DefaultExpr::Constant(scalar.clone()));
+                        default_exprs.push(DefaultExpr::Constant(scalar));
                     } else {
                         default_exprs.push(DefaultExpr::Expr(expr));
                     }
@@ -60,7 +58,6 @@ impl DefaultExprEvaluator {
         }
         Self {
             default_exprs,
-            block: DataBlock::new(vec![], 1),
             func_ctx,
             schema,
         }
@@ -74,7 +71,7 @@ impl DefaultExprEvaluator {
         match &self.default_exprs[column_index] {
             DefaultExpr::Constant(s) => column_builder.push(s.as_ref()),
             DefaultExpr::Expr(expr) => {
-                let evaluator = Evaluator::new(&self.block, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                let evaluator = Evaluator::new_constant(&self.func_ctx, &BUILTIN_FUNCTIONS);
                 let value = evaluator
                     .run(expr)
                     .map_err(|e| FileParseError::Unexpected {

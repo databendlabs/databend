@@ -1,0 +1,15 @@
+query I
+SELECT count(*) FROM system.settings WHERE name = 'use_legacy_query_executor'
+----
+0
+
+statement error Unknown variable.*use_legacy_query_executor
+SET use_legacy_query_executor = 1
+
+statement error SET PRIORITY is no longer supported
+SET PRIORITY HIGH 'former-query-id'
+
+query I
+SELECT sum(number) FROM numbers_mt(1000)
+----
+499500

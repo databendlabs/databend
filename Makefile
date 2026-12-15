@@ -16,20 +16,43 @@ lint:
 	# Check unused deps(make setup to install)
 	cargo machete
 	# Check typos(make setup to install)
-	typos
+	typos --config .config/typos.toml
 	# Cargo.toml file formatter(make setup to install)
-	taplo fmt
+	taplo fmt --config .config/taplo.toml
+	# Keep OpenSSL / aws-lc out of the dependency graph
+	./scripts/ci/ci-check-tls-backend.sh
+	# Enforce Rust test module layout, ColumnId casts, stateless naming, optimizer rule patterns, and doc links
+	python3 ./scripts/ci/ci-check-test-module-layout.py
+	python3 ./scripts/ci/ci-check-column-id-casts.py
+	python3 ./scripts/ci/ci-check-stateless-naming.py
+	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-runtime-usage.py
+	python3 ./scripts/ci/ci-check-doc-links.py
 	# Python file formatter(make setup to install)
 	# ruff format tests/
 	# Bash file formatter(make setup to install)
 	shfmt -l -w scripts/*
 
+lint-fast:
+	cargo fmt --all -- --check
+	typos --config .config/typos.toml
+	taplo fmt --config .config/taplo.toml --check
+	./scripts/ci/ci-check-tls-backend.sh
+	python3 ./scripts/ci/ci-check-test-module-layout.py
+	python3 ./scripts/ci/ci-check-column-id-casts.py
+	python3 ./scripts/ci/ci-check-stateless-naming.py
+	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-runtime-usage.py
+	python3 ./scripts/ci/ci-check-doc-links.py
+	python3 ./scripts/ci/test_ci_linters.py
+	python3 ./.github/scripts/test_check_pr_quality.py
+
 lint-yaml:
-	yamllint -f auto .
+	yamllint -c .config/yamllint.yml -f auto .
 
 check-license:
-	docker run -it --rm -v $(CURDIR):/github/workspace ghcr.io/korandoru/hawkeye-native:v2 check --config licenserc.toml && \
-	docker run -it --rm -v $(CURDIR):/github/workspace ghcr.io/korandoru/hawkeye-native:v2 check --config licenserc-ee.toml
+	docker run -it --rm -v $(CURDIR):/github/workspace ghcr.io/korandoru/hawkeye-native:v2 check --config .config/licenserc.toml && \
+	docker run -it --rm -v $(CURDIR):/github/workspace ghcr.io/korandoru/hawkeye-native:v2 check --config .config/licenserc-ee.toml
 
 run: build-release
 	BUILD_PROFILE=release bash ./scripts/ci/deploy/databend-query-standalone.sh
@@ -91,7 +114,9 @@ metactl-test:
 	python ./tests/metactl/test-metactl-restore-new-cluster.py
 
 meta-bench: build-release
-	bash ./scripts/benchmark/run-meta-benchmark.sh 10 1000
+	python3 ./scripts/benchmark/meta/meta-cluster-bench.py \
+		--node-bin ./target/release --node-count 3 \
+		--workload-clients 10 --workload-ops 1000
 
 test: unit-test stateless-test sqllogic-test metactl-test
 
@@ -109,11 +134,11 @@ clean:
 	rm -f ./nohup.out ./tests/suites/0_stateless/*.stdout-e
 	rm -rf ./_meta*/ ./_logs*/ ./src/query/service_logs*/ ./src/meta/service/_logs*/ ./stateless_test_data/
 	rm -rf ./src/common/base/_logs*/ ./src/meta/raft-store/_logs*/ ./src/meta/sled-store/_logs*/
-	rm -rf ./.databend ./query/service/.databend ./meta/service/.databend
+	rm -rf ./.databend ./src/query/service/.databend ./src/meta/service/.databend ./src/query/ee/.databend
 
 genproto:
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/task.proto
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/notification.proto
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/timestamp.proto
 
-.PHONY: setup test run build fmt lint clean docs heaptrack-meta heaptrack-query
+.PHONY: setup test run build fmt lint lint-fast clean docs heaptrack-meta heaptrack-query

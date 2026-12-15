@@ -106,6 +106,7 @@ async fn handle(
     };
     let create_query = ShowCreateTableInterpreter::show_create_query(
         catalog.as_ref(),
+        &tenant,
         db.name(),
         tbl.as_ref(),
         &settings,
@@ -128,7 +129,7 @@ async fn handle(
         table: Some(TableDetail {
             name: tbl.name().to_string(),
             database: db.name().to_string(),
-            catalog: catalog.name().to_string(),
+            catalog: catalog.name(),
             engine: info.meta.engine.clone(),
             create_time: info.meta.created_on,
             num_rows: info.meta.statistics.number_of_rows,

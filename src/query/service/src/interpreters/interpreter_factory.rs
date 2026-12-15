@@ -16,19 +16,18 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::ExplainKind;
 use databend_common_catalog::lock::LockTableOption;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_sql::binder::ExplainConfig;
-use databend_common_sql::plans::Mutation;
 use log::error;
+use log::warn;
 
 use super::interpreter_catalog_create::CreateCatalogInterpreter;
 use super::interpreter_catalog_show_create::ShowCreateCatalogInterpreter;
 use super::interpreter_dictionary_create::CreateDictionaryInterpreter;
 use super::interpreter_dictionary_drop::DropDictionaryInterpreter;
 use super::interpreter_dictionary_show_create::ShowCreateDictionaryInterpreter;
-use super::interpreter_index_create::CreateIndexInterpreter;
-use super::interpreter_index_drop::DropIndexInterpreter;
 use super::interpreter_mutation::MutationInterpreter;
 use super::interpreter_table_index_create::CreateTableIndexInterpreter;
 use super::interpreter_table_index_drop::DropTableIndexInterpreter;
@@ -59,6 +58,7 @@ use crate::interpreters::interpreter_connection_create::CreateConnectionInterpre
 use crate::interpreters::interpreter_connection_desc::DescConnectionInterpreter;
 use crate::interpreters::interpreter_connection_drop::DropConnectionInterpreter;
 use crate::interpreters::interpreter_connection_show::ShowConnectionsInterpreter;
+use crate::interpreters::interpreter_connection_show_create::ShowCreateConnectionInterpreter;
 #[cfg(feature = "storage-stage")]
 use crate::interpreters::interpreter_copy_into_location::CopyIntoLocationInterpreter;
 #[cfg(feature = "storage-stage")]
@@ -68,6 +68,7 @@ use crate::interpreters::interpreter_create_workload_group::CreateWorkloadGroupI
 use crate::interpreters::interpreter_drop_warehouse_cluster::DropWarehouseClusterInterpreter;
 use crate::interpreters::interpreter_drop_warehouses::DropWarehouseInterpreter;
 use crate::interpreters::interpreter_drop_workload_group::DropWorkloadGroupInterpreter;
+use crate::interpreters::interpreter_external_access::ExternalAccessInterpreter;
 use crate::interpreters::interpreter_file_format_create::CreateFileFormatInterpreter;
 use crate::interpreters::interpreter_file_format_drop::DropFileFormatInterpreter;
 use crate::interpreters::interpreter_file_format_show::ShowFileFormatsInterpreter;
@@ -91,7 +92,6 @@ use crate::interpreters::interpreter_row_access_policy_create::CreateRowAccessPo
 use crate::interpreters::interpreter_row_access_policy_desc::DescRowAccessPolicyInterpreter;
 use crate::interpreters::interpreter_row_access_policy_drop::DropRowAccessPolicyInterpreter;
 use crate::interpreters::interpreter_sequence_desc::DescSequenceInterpreter;
-use crate::interpreters::interpreter_set_priority::SetPriorityInterpreter;
 use crate::interpreters::interpreter_set_workload_group_quotas::SetWorkloadGroupQuotasInterpreter;
 use crate::interpreters::interpreter_show_online_nodes::ShowOnlineNodesInterpreter;
 use crate::interpreters::interpreter_show_warehouses::ShowWarehousesInterpreter;
@@ -99,8 +99,6 @@ use crate::interpreters::interpreter_show_workload_groups::ShowWorkloadGroupsInt
 use crate::interpreters::interpreter_suspend_warehouse::SuspendWarehouseInterpreter;
 use crate::interpreters::interpreter_system_action::SystemActionInterpreter;
 use crate::interpreters::interpreter_table_add_constraint::AddTableConstraintInterpreter;
-use crate::interpreters::interpreter_table_branch_create::CreateTableBranchInterpreter;
-use crate::interpreters::interpreter_table_branch_drop::DropTableBranchInterpreter;
 use crate::interpreters::interpreter_table_create::CreateTableInterpreter;
 use crate::interpreters::interpreter_table_drop_constraint::DropTableConstraintInterpreter;
 use crate::interpreters::interpreter_table_revert::RevertTableInterpreter;
@@ -153,9 +151,23 @@ impl InterpreterFactory {
                 error!("Access.denied(v2): {:?}", e);
             }
         })?;
-        let mut access_logger = AccessLogger::create(ctx.clone());
+        let mut access_logger = AccessLogger::create(&ctx);
         access_logger.log(plan);
         access_logger.output();
+
+        if lineage_enabled() {
+            // The planner captures lineage from the bound plan; this reads that snapshot rather
+            // than re-deriving it from the optimized plan.
+            match plan.query_lineage() {
+                Ok(lineage) => ctx.attach_query_lineage(lineage),
+                Err(err) => {
+                    warn!("Failed to extract query lineage: {:?}", err);
+                    ctx.attach_query_lineage(None);
+                }
+            }
+        } else {
+            ctx.attach_query_lineage(None);
+        }
         Self::get_warehouses_interpreter(ctx, plan, Self::get_inner)
     }
 
@@ -165,67 +177,63 @@ impl InterpreterFactory {
         other: impl FnOnce(Arc<QueryContext>, &Plan) -> Result<InterpreterPtr>,
     ) -> Result<InterpreterPtr> {
         match plan {
-            Plan::ShowWarehouses => Ok(Arc::new(ShowWarehousesInterpreter::try_create(
-                ctx.clone(),
-            )?)),
-            Plan::ShowWorkers => Ok(Arc::new(ShowWorkersInterpreter::try_create(ctx.clone())?)),
-            Plan::ShowOnlineNodes => Ok(Arc::new(ShowOnlineNodesInterpreter::try_create(
-                ctx.clone(),
-            )?)),
+            Plan::ShowWarehouses => Ok(Arc::new(ShowWarehousesInterpreter::try_create(ctx)?)),
+            Plan::ShowWorkers => Ok(Arc::new(ShowWorkersInterpreter::try_create(ctx)?)),
+            Plan::ShowOnlineNodes => Ok(Arc::new(ShowOnlineNodesInterpreter::try_create(ctx)?)),
             Plan::UseWarehouse(v) => Ok(Arc::new(UseWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::CreateWarehouse(v) => Ok(Arc::new(CreateWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::CreateWorker(v) => Ok(Arc::new(CreateWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::DropWarehouse(v) => Ok(Arc::new(DropWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::DropWorker(v) => Ok(Arc::new(DropWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::ResumeWarehouse(v) => Ok(Arc::new(ResumeWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::SuspendWarehouse(v) => Ok(Arc::new(SuspendWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::RenameWarehouse(v) => Ok(Arc::new(RenameWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::AlterWorker(v) => Ok(Arc::new(AlterWorkerInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::InspectWarehouse(v) => Ok(Arc::new(InspectWarehouseInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *v.clone(),
             )?)),
             Plan::AddWarehouseCluster(v) => Ok(Arc::new(
-                AddWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                AddWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::DropWarehouseCluster(v) => Ok(Arc::new(
-                DropWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                DropWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::RenameWarehouseCluster(v) => Ok(Arc::new(
-                RenameWarehouseClusterInterpreter::try_create(ctx.clone(), *v.clone())?,
+                RenameWarehouseClusterInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::AssignWarehouseNodes(v) => Ok(Arc::new(
-                AssignWarehouseNodesInterpreter::try_create(ctx.clone(), *v.clone())?,
+                AssignWarehouseNodesInterpreter::try_create(ctx, *v.clone())?,
             )),
             Plan::UnassignWarehouseNodes(v) => Ok(Arc::new(
-                UnassignWarehouseNodesInterpreter::try_create(ctx.clone(), *v.clone())?,
+                UnassignWarehouseNodesInterpreter::try_create(ctx, *v.clone())?,
             )),
             // We allow the execution of SET statements because this could be SET GLOBAL enterprise_license.
             Plan::Set(set_variable) => Ok(Arc::new(SetInterpreter::try_create(
@@ -268,7 +276,7 @@ impl InterpreterFactory {
             } => Ok(Arc::new(SelectInterpreter::try_create(
                 ctx,
                 *bind_context.clone(),
-                *s_expr.clone(),
+                s_expr.planned()?.clone(),
                 metadata.clone(),
                 formatted_ast.clone(),
                 *ignore_result,
@@ -351,6 +359,9 @@ impl InterpreterFactory {
             Plan::CreateDatabase(create_database) => Ok(Arc::new(
                 CreateDatabaseInterpreter::try_create(ctx, *create_database.clone())?,
             )),
+            Plan::CreateDatabaseFromShare(create_database) => Ok(Arc::new(
+                CreateDatabaseFromShareInterpreter::try_create(ctx, *create_database.clone())?,
+            )),
             Plan::DropDatabase(drop_database) => Ok(Arc::new(DropDatabaseInterpreter::try_create(
                 ctx,
                 *drop_database.clone(),
@@ -363,6 +374,34 @@ impl InterpreterFactory {
             Plan::RenameDatabase(rename_database) => Ok(Arc::new(
                 RenameDatabaseInterpreter::try_create(ctx, *rename_database.clone())?,
             )),
+            Plan::CreateShare(plan) => Ok(Arc::new(CreateShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::DropShare(plan) => Ok(Arc::new(DropShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::AlterShare(plan) => Ok(Arc::new(AlterShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::GrantShare(plan) => Ok(Arc::new(GrantShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::RevokeShare(plan) => Ok(Arc::new(RevokeShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::ShowShares(plan) => Ok(Arc::new(ShowSharesInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
+            Plan::DescShare(plan) => Ok(Arc::new(DescShareInterpreter::try_create(
+                ctx,
+                *plan.clone(),
+            )?)),
 
             // Tables
             Plan::ShowCreateTable(show_create_table) => Ok(Arc::new(
@@ -426,8 +465,23 @@ impl InterpreterFactory {
             Plan::AlterTableClusterKey(alter_table_cluster_key) => Ok(Arc::new(
                 AlterTableClusterKeyInterpreter::try_create(ctx, *alter_table_cluster_key.clone())?,
             )),
+            Plan::AlterTablePartitionBy(alter_table_partition_by) => {
+                Ok(Arc::new(AlterTablePartitionByInterpreter::try_create(
+                    ctx,
+                    *alter_table_partition_by.clone(),
+                )?))
+            }
+            Plan::DropTablePartitionKey(drop_table_partition_key) => {
+                Ok(Arc::new(DropTablePartitionKeyInterpreter::try_create(
+                    ctx,
+                    *drop_table_partition_key.clone(),
+                )?))
+            }
             Plan::DropTableClusterKey(drop_table_cluster_key) => Ok(Arc::new(
                 DropTableClusterKeyInterpreter::try_create(ctx, *drop_table_cluster_key.clone())?,
+            )),
+            Plan::AlterTableTtl(alter_table_ttl) => Ok(Arc::new(
+                AlterTableTtlInterpreter::try_create(ctx, *alter_table_ttl.clone())?,
             )),
             Plan::RefreshTableCache(refresh_table_cache) => Ok(Arc::new(
                 RefreshTableCacheInterpreter::try_create(ctx, *refresh_table_cache.clone())?,
@@ -435,29 +489,32 @@ impl InterpreterFactory {
             Plan::ReclusterTable(recluster) => Ok(Arc::new(ReclusterTableInterpreter::try_create(
                 ctx,
                 *recluster.clone(),
-                LockTableOption::LockWithRetry,
+                true,
             )?)),
             Plan::TruncateTable(truncate_table) => Ok(Arc::new(
                 TruncateTableInterpreter::try_create(ctx, *truncate_table.clone())?,
             )),
-            Plan::OptimizePurge(purge) => Ok(Arc::new(OptimizePurgeInterpreter::try_create(
-                ctx,
-                *purge.clone(),
-            )?)),
             Plan::OptimizeCompactSegment(compact_segment) => Ok(Arc::new(
                 OptimizeCompactSegmentInterpreter::try_create(ctx, *compact_segment.clone())?,
             )),
-            Plan::OptimizeCompactBlock { s_expr, need_purge } => {
+            Plan::OptimizeCompactBlock { s_expr } => {
                 Ok(Arc::new(OptimizeCompactBlockInterpreter::try_create(
                     ctx,
                     *s_expr.clone(),
                     LockTableOption::LockWithRetry,
-                    *need_purge,
                 )?))
             }
             Plan::VacuumTable(vacuum_table) => Ok(Arc::new(VacuumTableInterpreter::try_create(
                 ctx,
                 *vacuum_table.clone(),
+            )?)),
+            Plan::VacuumTables(vacuum_tables) => Ok(Arc::new(VacuumTablesInterpreter::try_create(
+                ctx,
+                *vacuum_tables.clone(),
+            )?)),
+            Plan::VacuumAll(vacuum_all) => Ok(Arc::new(VacuumAllInterpreter::try_create(
+                ctx,
+                *vacuum_all.clone(),
             )?)),
             Plan::VacuumDropTable(vacuum_drop_table) => Ok(Arc::new(
                 VacuumDropTablesInterpreter::try_create(ctx, *vacuum_drop_table.clone())?,
@@ -482,15 +539,7 @@ impl InterpreterFactory {
             Plan::DropAllTableRowAccessPolicies(p) => Ok(Arc::new(
                 DropAllTableRowAccessPoliciesInterpreter::try_create(ctx, *p.clone())?,
             )),
-            Plan::CreateTableBranch(p) => Ok(Arc::new(CreateTableBranchInterpreter::try_create(
-                ctx,
-                *p.clone(),
-            )?)),
             Plan::CreateTableTag(p) => Ok(Arc::new(CreateTableTagInterpreter::try_create(
-                ctx,
-                *p.clone(),
-            )?)),
-            Plan::DropTableBranch(p) => Ok(Arc::new(DropTableBranchInterpreter::try_create(
                 ctx,
                 *p.clone(),
             )?)),
@@ -516,6 +565,23 @@ impl InterpreterFactory {
                 ctx,
                 *describe_view.clone(),
             )?)),
+            Plan::RefreshLineage(refresh_lineage) => Ok(Arc::new(
+                RefreshLineageInterpreter::try_create(ctx, *refresh_lineage.clone())?,
+            )),
+
+            // Materialized Views
+            Plan::CreateMaterializedView(create_view) => Ok(Arc::new(
+                CreateMaterializedViewInterpreter::try_create(ctx, *create_view.clone())?,
+            )),
+            Plan::DropMaterializedView(drop_view) => Ok(Arc::new(
+                DropMaterializedViewInterpreter::try_create(ctx, *drop_view.clone())?,
+            )),
+            Plan::RefreshMaterializedView(refresh_view) => Ok(Arc::new(
+                RefreshMaterializedViewInterpreter::try_create(ctx, *refresh_view.clone())?,
+            )),
+            Plan::ShowCreateMaterializedView(plan) => Ok(Arc::new(
+                ShowCreateMaterializedViewInterpreter::try_create(ctx, *plan.clone())?,
+            )),
 
             // Streams
             Plan::CreateStream(create_stream) => Ok(Arc::new(CreateStreamInterpreter::try_create(
@@ -527,22 +593,15 @@ impl InterpreterFactory {
                 *drop_stream.clone(),
             )?)),
 
-            // dynamic tables
-            Plan::CreateDynamicTable(_) => Err(ErrorCode::Unimplemented("todo")),
+            // Dynamic Tables
+            Plan::CreateDynamicTable(dynamic_table) => Ok(Arc::new(
+                CreateDynamicTableInterpreter::try_create(ctx, *dynamic_table.clone())?,
+            )),
+            Plan::RefreshDynamicTable(dynamic_table) => Ok(Arc::new(
+                RefreshDynamicTableInterpreter::try_create(ctx, *dynamic_table.clone())?,
+            )),
 
             // Indexes
-            Plan::CreateIndex(index) => Ok(Arc::new(CreateIndexInterpreter::try_create(
-                ctx,
-                *index.clone(),
-            )?)),
-            Plan::DropIndex(index) => Ok(Arc::new(DropIndexInterpreter::try_create(
-                ctx,
-                *index.clone(),
-            )?)),
-            Plan::RefreshIndex(index) => Ok(Arc::new(RefreshIndexInterpreter::try_create(
-                ctx,
-                *index.clone(),
-            )?)),
             Plan::CreateTableIndex(index) => Ok(Arc::new(CreateTableIndexInterpreter::try_create(
                 ctx,
                 *index.clone(),
@@ -587,10 +646,10 @@ impl InterpreterFactory {
 
             Plan::Replace(replace) => ReplaceInterpreter::try_create(ctx, *replace.clone()),
             Plan::DataMutation { s_expr, schema, .. } => {
-                let mutation: Mutation = s_expr.plan().clone().try_into()?;
+                let mutation = s_expr.mutation()?;
                 Ok(Arc::new(MutationInterpreter::try_create(
                     ctx,
-                    *s_expr.clone(),
+                    s_expr.planned()?.clone(),
                     schema.clone(),
                     mutation.metadata.clone(),
                 )?))
@@ -643,19 +702,19 @@ impl InterpreterFactory {
             )),
             Plan::ShowFileFormats(_) => Ok(Arc::new(ShowFileFormatsInterpreter::try_create(ctx)?)),
             Plan::CreateTag(plan) => Ok(Arc::new(CreateTagInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::DropTag(plan) => Ok(Arc::new(DropTagInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::SetObjectTags(plan) => Ok(Arc::new(SetObjectTagsInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
             Plan::UnsetObjectTags(plan) => Ok(Arc::new(UnsetObjectTagsInterpreter::try_create(
-                ctx.clone(),
+                ctx,
                 *plan.clone(),
             )?)),
 
@@ -817,6 +876,10 @@ impl InterpreterFactory {
             #[cfg(not(feature = "task-support"))]
             Plan::ShowTasks(_) => Err(task_support_disabled("SHOW TASKS")),
 
+            Plan::ExternalAccess(stmt) => Ok(Arc::new(ExternalAccessInterpreter::new(
+                ctx,
+                stmt.as_ref().clone(),
+            ))),
             Plan::CreateConnection(p) => Ok(Arc::new(CreateConnectionInterpreter::try_create(
                 ctx,
                 *p.clone(),
@@ -829,6 +892,9 @@ impl InterpreterFactory {
                 ctx,
                 *p.clone(),
             )?)),
+            Plan::ShowCreateConnection(p) => Ok(Arc::new(
+                ShowCreateConnectionInterpreter::try_create(ctx, *p.clone())?,
+            )),
             Plan::ShowConnections(_) => Ok(Arc::new(ShowConnectionsInterpreter::try_create(ctx)?)),
             Plan::Begin => Ok(Arc::new(BeginInterpreter::try_create(ctx)?)),
             Plan::Commit => Ok(Arc::new(CommitInterpreter::try_create(ctx)?)),
@@ -865,10 +931,6 @@ impl InterpreterFactory {
                 *p.clone(),
             )?)),
             Plan::DescSequence(p) => Ok(Arc::new(DescSequenceInterpreter::try_create(
-                ctx,
-                *p.clone(),
-            )?)),
-            Plan::SetPriority(p) => Ok(Arc::new(SetPriorityInterpreter::try_create(
                 ctx,
                 *p.clone(),
             )?)),
@@ -936,4 +998,8 @@ impl InterpreterFactory {
             ))),
         }
     }
+}
+
+fn lineage_enabled() -> bool {
+    GlobalConfig::instance().lineage.enabled()
 }

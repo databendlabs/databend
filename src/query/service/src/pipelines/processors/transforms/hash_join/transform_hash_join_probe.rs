@@ -34,11 +34,6 @@ use crate::pipelines::processors::transforms::hash_join::HashJoinSpiller;
 use crate::pipelines::processors::transforms::hash_join::ProbeState;
 use crate::pipelines::processors::transforms::hash_join::transform_hash_join_build::HashTableType;
 
-enum FinalScanType {
-    HashJoin,
-    MergeInto,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Step {
     Sync(SyncStep),
@@ -50,7 +45,7 @@ pub enum Step {
 pub enum SyncStep {
     // Probe the hash table.
     Probe,
-    // Final scan for right-related join or merge into.
+    // Final scan for outer and mark joins.
     FinalScan,
 }
 
@@ -93,10 +88,6 @@ pub struct TransformHashJoinProbe {
     // 2. Restored: the hash table is restored from the spilled data.
     // 3. Empty: the hash table is empty.
     hash_table_type: HashTableType,
-    // There are two types of final scan:
-    // 1. HashJoin: the final scan for right-related join type.
-    // 2. MergeInto: the final scan for merge into.
-    final_scan_type: FinalScanType,
 
     // States for various steps.
     // Whether spill has happened.
@@ -109,7 +100,7 @@ pub struct TransformHashJoinProbe {
     // Spill related states.
     // The spiller is used to spill/restore data blocks.
     spiller: HashJoinSpiller,
-    // The next partition id to restore.
+    // The partition of the restored hash table, as sent by the build side.
     partition_id_to_restore: usize,
 
     step: Step,
@@ -169,7 +160,6 @@ impl TransformHashJoinProbe {
             probe_state,
             max_block_size,
             hash_table_type: HashTableType::Empty,
-            final_scan_type: FinalScanType::HashJoin,
             is_spill_happened: false,
             is_build_finished: false,
             is_final_scan_finished: false,
@@ -190,12 +180,12 @@ impl TransformHashJoinProbe {
                 Event::Finished
             }
         };
-        self.step = step.clone();
+        self.step = step;
         Ok(event)
     }
 
     fn probe(&mut self) -> Result<Event> {
-        if self.output_port.is_finished() {
+        if self.output_port.is_finished() && !self.is_spill_happened {
             if self.need_final_scan() {
                 return self.next_step(Step::Async(AsyncStep::WaitProbe));
             } else {
@@ -203,18 +193,35 @@ impl TransformHashJoinProbe {
             }
         }
 
-        if !self.output_port.can_push() {
-            self.input_port.set_not_need_data();
-            return Ok(Event::NeedConsume);
-        }
+        if self.output_port.is_finished() {
+            // Spilled probes must still consume their input and join every round's
+            // barrier, even when downstream no longer needs this worker's output.
+            self.output_data_blocks.clear();
+            // The rest of a pending probe would only produce discarded output.
+            if !self.probe_mutates_build_side() {
+                self.probe_state.pending = None;
+            }
+        } else {
+            if !self.output_port.can_push() {
+                self.input_port.set_not_need_data();
+                return Ok(Event::NeedConsume);
+            }
 
-        if let Some(data_block) = self.output_data_block() {
-            self.output_port.push_data(Ok(data_block));
-            return Ok(Event::NeedConsume);
+            if let Some(data_block) = self.output_data_block() {
+                self.output_port.push_data(Ok(data_block));
+                return Ok(Event::NeedConsume);
+            }
         }
 
         if !self.data_blocks_need_to_spill.is_empty() {
             return self.next_step(Step::Async(AsyncStep::Spill));
+        }
+
+        if self.has_queued_probe() {
+            // One input may produce many output batches. Finish queued work
+            // before pulling more input, rather than growing the queue.
+            self.input_port.set_not_need_data();
+            return self.next_step(Step::Sync(SyncStep::Probe));
         }
 
         if self.input_port.has_data() {
@@ -226,10 +233,7 @@ impl TransformHashJoinProbe {
             return self.next_step(Step::Async(AsyncStep::Spill));
         }
 
-        if self.probe_state.process_state.is_some()
-            || !self.input_data_blocks.is_empty()
-            || !self.unspilled_data_blocks_need_to_probe.is_empty()
-        {
+        if self.has_queued_probe() {
             return self.next_step(Step::Sync(SyncStep::Probe));
         }
 
@@ -243,12 +247,22 @@ impl TransformHashJoinProbe {
             return self.next_step(Step::Sync(SyncStep::Probe));
         }
 
+        // Every build round must see every probe file before its chunks can
+        // be released. A closed all-pairs output can skip the remaining replay:
+        // it does not update build-side state, but still joins the round barrier.
+        if matches!(self.hash_table_type, HashTableType::Restored(_))
+            && self.join_probe_state.hash_join_state.probes_all_pairs()
+            && !self.output_port.is_finished()
+            && self.spiller.has_next_restore_file()
+        {
+            return self.next_step(Step::Async(AsyncStep::Restore));
+        }
+
         // If there are no data blocks to probe, go to the final scan.
-        if let Some(final_scan_type) = self.final_scan_type() {
+        if self.join_probe_state.hash_join_state.need_final_scan() {
             // If spill does not happen or spill happened but it is not the first round,
             // go to the final scan.
             if !self.is_spill_happened || !self.is_first_round() {
-                self.final_scan_type = final_scan_type;
                 return self.next_step(Step::Async(AsyncStep::WaitProbe));
             }
         }
@@ -258,6 +272,12 @@ impl TransformHashJoinProbe {
 
     fn final_scan(&mut self) -> Result<Event> {
         if self.output_port.is_finished() {
+            if self.is_spill_happened {
+                // Leave shared scan tasks to peers that still need output, but
+                // participate in the next spill round with them.
+                self.output_data_blocks.clear();
+                return self.next_round();
+            }
             return self.next_step(Step::Finish);
         }
 
@@ -282,7 +302,10 @@ impl TransformHashJoinProbe {
         if self.is_build_finished() {
             match self.hash_table_type {
                 HashTableType::FirstRound => self.probe(),
-                HashTableType::Restored => self.next_step(Step::Async(AsyncStep::Restore)),
+                HashTableType::Restored(partition_id) => {
+                    self.partition_id_to_restore = partition_id;
+                    self.next_step(Step::Async(AsyncStep::Restore))
+                }
                 HashTableType::Empty => {
                     if self.can_fast_return() {
                         self.next_step(Step::Finish)
@@ -318,13 +341,7 @@ impl Processor for TransformHashJoinProbe {
             },
             Step::Async(step) => match step {
                 AsyncStep::WaitBuild | AsyncStep::NextRound => self.wait_build(),
-                AsyncStep::WaitProbe => {
-                    if self.output_port.is_finished() {
-                        self.next_step(Step::Finish)
-                    } else {
-                        self.final_scan()
-                    }
-                }
+                AsyncStep::WaitProbe => self.final_scan(),
                 AsyncStep::Spill | AsyncStep::Restore => self.probe(),
             },
             Step::Finish => self.next_step(Step::Finish),
@@ -334,7 +351,7 @@ impl Processor for TransformHashJoinProbe {
     fn process(&mut self) -> Result<()> {
         match self.step {
             Step::Sync(SyncStep::Probe) => {
-                if self.probe_state.process_state.is_some() {
+                if self.probe_state.pending.is_some() {
                     return self.next_probe();
                 }
                 match self.hash_table_type {
@@ -348,7 +365,7 @@ impl Processor for TransformHashJoinProbe {
                             self.probe_hash_table(data_block)?;
                         }
                     }
-                    HashTableType::Restored => {
+                    HashTableType::Restored(_) => {
                         if let Some(data_block) = self.restored_data_blocks.pop_front() {
                             self.probe_hash_table(data_block)?;
                         }
@@ -358,22 +375,9 @@ impl Processor for TransformHashJoinProbe {
                 Ok(())
             }
             Step::Sync(SyncStep::FinalScan) => {
-                match self.final_scan_type {
-                    FinalScanType::HashJoin => {
-                        if let Some(task) = self.join_probe_state.final_scan_task() {
-                            self.fill_rows(task)?;
-                            return Ok(());
-                        }
-                    }
-                    FinalScanType::MergeInto => {
-                        if let Some(item) = self
-                            .join_probe_state
-                            .final_merge_into_partial_unmodified_scan_task()
-                        {
-                            self.final_merge_into_partial_unmodified_scan(item)?;
-                            return Ok(());
-                        }
-                    }
+                if let Some(task) = self.join_probe_state.final_scan_task() {
+                    self.fill_rows(task)?;
+                    return Ok(());
                 }
                 // No more task, final scan finished.
                 self.is_final_scan_finished = true;
@@ -400,15 +404,7 @@ impl Processor for TransformHashJoinProbe {
                 self.is_build_finished = true;
             }
             Step::Async(AsyncStep::WaitProbe) => {
-                match self.final_scan_type {
-                    FinalScanType::HashJoin => {
-                        self.join_probe_state.probe_done()?;
-                    }
-                    FinalScanType::MergeInto => {
-                        self.join_probe_state
-                            .probe_merge_into_partial_modified_done()?;
-                    }
-                }
+                self.join_probe_state.probe_done()?;
                 self.join_probe_state.barrier.wait().await;
             }
             Step::Async(AsyncStep::Spill) => {
@@ -467,6 +463,10 @@ impl TransformHashJoinProbe {
     // Probe the hash table.
     pub(crate) fn probe_hash_table(&mut self, block: DataBlock) -> Result<()> {
         self.probe_state.clear();
+        if self.output_port.is_finished() && !self.probe_mutates_build_side() {
+            // Spilled rounds still consume input, but its output is discarded.
+            return Ok(());
+        }
         let data_blocks = self.join_probe_state.probe(block, &mut self.probe_state)?;
         if !data_blocks.is_empty() {
             self.output_data_blocks.extend(data_blocks);
@@ -501,6 +501,18 @@ impl TransformHashJoinProbe {
         self.is_spill_happened
     }
 
+    fn has_queued_probe(&self) -> bool {
+        self.probe_state.pending.is_some()
+            || !self.input_data_blocks.is_empty()
+            || !self.unspilled_data_blocks_need_to_probe.is_empty()
+    }
+
+    fn probe_mutates_build_side(&self) -> bool {
+        self.join_probe_state
+            .hash_join_state
+            .probe_mutates_build_side()
+    }
+
     fn need_final_scan(&self) -> bool {
         self.join_probe_state.hash_join_state.need_final_scan()
     }
@@ -508,7 +520,7 @@ impl TransformHashJoinProbe {
     fn finish_build(&self) -> Result<()> {
         let old_count = self
             .join_probe_state
-            .wait_probe_counter
+            .unfinished_counter
             .fetch_sub(1, Ordering::AcqRel);
         if old_count == 1 {
             self.join_probe_state
@@ -524,6 +536,11 @@ impl TransformHashJoinProbe {
             self.join_probe_state.hash_join_state.reset();
             let hashtable = unsafe { &mut *self.join_probe_state.hash_join_state.hash_table.get() };
             *hashtable = HashJoinHashTable::Null;
+            self.join_probe_state
+                .hash_join_state
+                .raw_entry_spaces
+                .lock()
+                .clear();
         }
         Ok(())
     }
@@ -561,20 +578,6 @@ impl TransformHashJoinProbe {
             if let Some(remain) = remain_block {
                 data_blocks.push_back(remain);
             }
-        }
-    }
-
-    fn final_scan_type(&self) -> Option<FinalScanType> {
-        if self.join_probe_state.hash_join_state.need_final_scan() {
-            Some(FinalScanType::HashJoin)
-        } else if self
-            .join_probe_state
-            .hash_join_state
-            .merge_into_need_target_partial_modified_scan()
-        {
-            Some(FinalScanType::MergeInto)
-        } else {
-            None
         }
     }
 
@@ -620,12 +623,10 @@ impl TransformHashJoinProbe {
                 .continue_build_watcher
                 .send(true)
                 .map_err(|_| ErrorCode::TokioError("continue_build_watcher channel is closed"))?;
+            // The build side may run its next round from here on, so the
+            // partition to restore comes with the build notification instead
+            // of `HashJoinState::partition_id`.
         }
-        self.partition_id_to_restore = self
-            .join_probe_state
-            .hash_join_state
-            .partition_id
-            .load(Ordering::Acquire);
         Ok(())
     }
 

@@ -66,12 +66,12 @@ impl SelectExprBuilder {
         SelectExprBuilder {
             not_function: funcs
                 .iter()
-                .find(|(id, func)| func.signature.return_type.is_boolean())
+                .find(|(_id, func)| func.signature.return_type.is_boolean())
                 .unwrap()
                 .clone(),
             nullable_not_function: funcs
                 .iter()
-                .find(|(id, func)| func.signature.return_type.is_nullable())
+                .find(|(_id, func)| func.signature.return_type.is_nullable())
                 .unwrap()
                 .clone(),
         }
@@ -85,7 +85,7 @@ impl SelectExprBuilder {
     pub fn build_select_expr(&mut self, expr: &Expr, not: bool) -> SelectExprBuildResult {
         match expr {
             Expr::FunctionCall(FunctionCall {
-                id,
+                id: _,
                 function,
                 args,
                 generics,
@@ -166,18 +166,18 @@ impl SelectExprBuilder {
                             }
                         }
                         "like" => {
+                            // LIKE is not commutative: only a constant RHS can be compiled
+                            // as a pattern. A column-valued pattern needs the evaluator.
                             let (column, column_data_type, scalar) = match (&args[0], &args[1]) {
                                 (
                                     Expr::ColumnRef(ColumnRef { data_type, .. }),
                                     Expr::Constant(Constant { scalar, .. }),
-                                ) if matches!(data_type, DataType::String | DataType::Nullable(box DataType::String)) => {
+                                ) if matches!(
+                                    data_type,
+                                    DataType::String | DataType::Nullable(deref!(DataType::String))
+                                ) =>
+                                {
                                     (&args[0], data_type, scalar)
-                                }
-                                (
-                                    Expr::Constant(Constant { scalar, .. }),
-                                    Expr::ColumnRef(ColumnRef { data_type, .. }),
-                                ) if matches!(data_type, DataType::String | DataType::Nullable(box DataType::String)) => {
-                                    (&args[1], data_type, scalar)
                                 }
                                 _ => {
                                     return SelectExprBuildResult::new(SelectExpr::Others(
@@ -194,7 +194,10 @@ impl SelectExprBuilder {
                                 _ => None,
                             });
                             let can_reorder = Self::can_reorder(column);
-                            let is_string = matches!(column_data_type, DataType::String | DataType::Nullable(box DataType::String));
+                            let is_string = matches!(
+                                column_data_type,
+                                DataType::String | DataType::Nullable(deref!(DataType::String))
+                            );
 
                             match (scalar, is_string) {
                                 (Scalar::String(like_str), true) => {
@@ -207,7 +210,7 @@ impl SelectExprBuilder {
                                         .unwrap_or(like_str.to_string())
                                         .into();
                                     let like_pattern: LikePattern<'static> =
-                                        generate_like_pattern(Cow::Owned(pattern), 0);
+                                        generate_like_pattern(Cow::Owned(pattern));
 
                                     SelectExprBuildResult::new(SelectExpr::Like((
                                         column.clone(),
@@ -228,14 +231,19 @@ impl SelectExprBuilder {
                     }
                 }
             }
-            Expr::ColumnRef(ColumnRef { id, data_type, .. }) if matches!(data_type, DataType::Boolean | DataType::Nullable(box DataType::Boolean)) => {
+            Expr::ColumnRef(ColumnRef { id, data_type, .. })
+                if matches!(
+                    data_type,
+                    DataType::Boolean | DataType::Nullable(deref!(DataType::Boolean))
+                ) =>
+            {
                 SelectExprBuildResult::new(SelectExpr::BooleanColumn((*id, data_type.clone())))
                     .can_push_down_not(false)
             }
             Expr::Constant(Constant {
                 scalar,
                 data_type:
-                    data_type @ (DataType::Boolean | DataType::Nullable(box DataType::Boolean)),
+                    data_type @ (DataType::Boolean | DataType::Nullable(deref!(DataType::Boolean))),
                 ..
             }) => {
                 let scalar = if not {
@@ -279,7 +287,10 @@ impl SelectExprBuilder {
 
     fn other_select_expr(&self, expr: &Expr, not: bool) -> SelectExprBuildResult {
         let can_push_down_not = !not
-            || matches!(expr.data_type_remove_generics(), DataType::Boolean | DataType::Nullable(box DataType::Boolean));
+            || matches!(
+                expr.data_type_remove_generics(),
+                DataType::Boolean | DataType::Nullable(deref!(DataType::Boolean))
+            );
 
         let expr = SelectExpr::Others(if not && can_push_down_not {
             self.wrap_not(expr.clone())

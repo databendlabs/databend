@@ -12,37 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use databend_common_ast::Span;
 use log::error;
 
-use crate::ColumnBuilder;
 use crate::ColumnIndex;
-use crate::EvalContext;
 use crate::FunctionContext;
-use crate::FunctionDomain;
 use crate::FunctionEval;
 use crate::FunctionRegistry;
 use crate::Scalar;
-use crate::Value;
-use crate::block::DataBlock;
-use crate::evaluator::Evaluator;
+use crate::ScalarRef;
 use crate::expression::Cast;
-use crate::expression::ColumnRef;
 use crate::expression::Constant;
 use crate::expression::Expr;
 use crate::expression::FunctionCall;
 use crate::expression::LambdaFunctionCall;
 use crate::property::Domain;
 use crate::type_check::check_function;
-use crate::type_check::get_simple_cast_function;
+use crate::types::ArgType;
 use crate::types::DataType;
-use crate::types::boolean::BooleanDomain;
-use crate::types::nullable::NullableDomain;
-use crate::types::number::NumberScalar;
+use crate::types::NullableType;
+use crate::types::NumberDataType;
+use crate::types::NumberType;
+use crate::types::ReturnType;
+use crate::with_integer_mapped_type;
 
-const MAX_FUNCTION_ARGS_TO_FOLD: usize = 4096;
+mod fold_rules;
+mod monotonicity;
+mod range_constraint;
+
+pub use fold_rules::FilterDomain;
+pub use fold_rules::FoldRules;
+pub use fold_rules::IfPruning;
+pub use range_constraint::RangeConstraint;
 
 pub struct ConstantFolder<'a, Index: ColumnIndex> {
     input_domains: &'a HashMap<Index, Domain>,
@@ -50,14 +54,334 @@ pub struct ConstantFolder<'a, Index: ColumnIndex> {
     fn_registry: &'a FunctionRegistry,
 }
 
+enum FoldResult<'e, Index: ColumnIndex> {
+    Unchanged(Cow<'e, Expr<Index>>),
+    Changed(Expr<Index>),
+}
+
+impl<'e, Index: ColumnIndex> FoldResult<'e, Index> {
+    fn as_ref(&self) -> &Expr<Index> {
+        match self {
+            FoldResult::Unchanged(expr) => expr.as_ref(),
+            FoldResult::Changed(expr) => expr,
+        }
+    }
+
+    fn is_changed(&self) -> bool {
+        matches!(self, FoldResult::Changed(_))
+    }
+
+    fn into_expr(self) -> Expr<Index> {
+        match self {
+            FoldResult::Unchanged(expr) => expr.into_owned(),
+            FoldResult::Changed(expr) => expr,
+        }
+    }
+}
+
+enum ExprArgs<'e, Index: ColumnIndex> {
+    Borrowed(std::slice::Iter<'e, Expr<Index>>),
+    Owned(std::vec::IntoIter<Expr<Index>>),
+}
+
+impl<'e, Index: ColumnIndex> Iterator for ExprArgs<'e, Index> {
+    type Item = Cow<'e, Expr<Index>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ExprArgs::Borrowed(args) => args.next().map(Cow::Borrowed),
+            ExprArgs::Owned(args) => args.next().map(Cow::Owned),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            ExprArgs::Borrowed(args) => args.size_hint(),
+            ExprArgs::Owned(args) => args.size_hint(),
+        }
+    }
+}
+
+impl<Index: ColumnIndex> ExactSizeIterator for ExprArgs<'_, Index> {}
+
+enum FunctionNode<'e, Index: ColumnIndex> {
+    Borrowed {
+        expr: &'e Expr<Index>,
+        call: &'e FunctionCall<Index>,
+    },
+    Owned(FunctionCall<Index>),
+}
+
+impl<'e, Index: ColumnIndex> FunctionNode<'e, Index> {
+    fn call(&self) -> &FunctionCall<Index> {
+        match self {
+            FunctionNode::Borrowed { call, .. } => call,
+            FunctionNode::Owned(call) => call,
+        }
+    }
+
+    fn args_len(&self) -> usize {
+        self.call().args.len()
+    }
+
+    fn into_args(self) -> (Self, ExprArgs<'e, Index>) {
+        match self {
+            FunctionNode::Borrowed { expr, call } => (
+                FunctionNode::Borrowed { expr, call },
+                ExprArgs::Borrowed(call.args.iter()),
+            ),
+            FunctionNode::Owned(mut call) => {
+                let args = ExprArgs::Owned(std::mem::take(&mut call.args).into_iter());
+                (FunctionNode::Owned(call), args)
+            }
+        }
+    }
+
+    fn into_cow(self) -> Cow<'e, Expr<Index>> {
+        match self {
+            FunctionNode::Borrowed { expr, .. } => Cow::Borrowed(expr),
+            FunctionNode::Owned(call) => Cow::Owned(Expr::FunctionCall(call)),
+        }
+    }
+}
+
+enum LambdaNode<'e, Index: ColumnIndex> {
+    Borrowed {
+        expr: &'e Expr<Index>,
+        call: &'e LambdaFunctionCall<Index>,
+    },
+    Owned(LambdaFunctionCall<Index>),
+}
+
+impl<'e, Index: ColumnIndex> LambdaNode<'e, Index> {
+    fn args_len(&self) -> usize {
+        match self {
+            LambdaNode::Borrowed { call, .. } => call.args.len(),
+            LambdaNode::Owned(call) => call.args.len(),
+        }
+    }
+
+    fn into_args(self) -> (Self, ExprArgs<'e, Index>) {
+        match self {
+            LambdaNode::Borrowed { expr, call } => (
+                LambdaNode::Borrowed { expr, call },
+                ExprArgs::Borrowed(call.args.iter()),
+            ),
+            LambdaNode::Owned(mut call) => {
+                let args = ExprArgs::Owned(std::mem::take(&mut call.args).into_iter());
+                (LambdaNode::Owned(call), args)
+            }
+        }
+    }
+
+    fn into_cow(self) -> Cow<'e, Expr<Index>> {
+        match self {
+            LambdaNode::Borrowed { expr, .. } => Cow::Borrowed(expr),
+            LambdaNode::Owned(call) => Cow::Owned(Expr::LambdaFunctionCall(call)),
+        }
+    }
+}
+
+/// A function or lambda call whose arguments are folded one by one.
+trait CallNode<'e, Index: ColumnIndex>: Sized {
+    /// The call itself, when it is borrowed and can be kept as it is.
+    fn borrowed_expr(&self) -> Option<&'e Expr<Index>>;
+
+    /// The call over `args`.
+    fn finish(self, args: impl IntoIterator<Item = Expr<Index>>) -> Expr<Index>;
+
+    fn finish_fold(self, args: Vec<FoldResult<'e, Index>>, changed: bool) -> FoldResult<'e, Index> {
+        if !changed && let Some(expr) = self.borrowed_expr() {
+            return FoldResult::Unchanged(Cow::Borrowed(expr));
+        }
+        let expr = self.finish(args.into_iter().map(FoldResult::into_expr));
+        if changed {
+            FoldResult::Changed(expr)
+        } else {
+            FoldResult::Unchanged(Cow::Owned(expr))
+        }
+    }
+}
+
+impl<'e, Index: ColumnIndex> CallNode<'e, Index> for FunctionNode<'e, Index> {
+    fn finish(self, args: impl IntoIterator<Item = Expr<Index>>) -> Expr<Index> {
+        let args = args.into_iter().collect();
+        match self {
+            FunctionNode::Borrowed { call, .. } => Expr::FunctionCall(FunctionCall {
+                span: call.span,
+                id: call.id.clone(),
+                function: call.function.clone(),
+                generics: call.generics.clone(),
+                args,
+                return_type: call.return_type.clone(),
+            }),
+            FunctionNode::Owned(mut call) => {
+                call.args = args;
+                Expr::FunctionCall(call)
+            }
+        }
+    }
+
+    fn borrowed_expr(&self) -> Option<&'e Expr<Index>> {
+        match self {
+            FunctionNode::Borrowed { expr, .. } => Some(expr),
+            FunctionNode::Owned(_) => None,
+        }
+    }
+}
+
+impl<'e, Index: ColumnIndex> CallNode<'e, Index> for LambdaNode<'e, Index> {
+    fn finish(self, args: impl IntoIterator<Item = Expr<Index>>) -> Expr<Index> {
+        let args = args.into_iter().collect();
+        match self {
+            LambdaNode::Borrowed { call, .. } => Expr::LambdaFunctionCall(LambdaFunctionCall {
+                span: call.span,
+                name: call.name.clone(),
+                args,
+                lambda_expr: call.lambda_expr.clone(),
+                lambda_display: call.lambda_display.clone(),
+                return_type: call.return_type.clone(),
+            }),
+            LambdaNode::Owned(mut call) => {
+                call.args = args;
+                Expr::LambdaFunctionCall(call)
+            }
+        }
+    }
+
+    fn borrowed_expr(&self) -> Option<&'e Expr<Index>> {
+        match self {
+            LambdaNode::Borrowed { expr, .. } => Some(expr),
+            LambdaNode::Owned(_) => None,
+        }
+    }
+}
+
+enum CastNode<'e, Index: ColumnIndex> {
+    Borrowed(&'e Expr<Index>),
+    Owned {
+        span: Span,
+        is_try: bool,
+        dest_type: DataType,
+    },
+}
+
+impl<'e, Index: ColumnIndex> CastNode<'e, Index> {
+    fn parts(&self) -> (Span, bool, &DataType) {
+        match self {
+            CastNode::Borrowed(Expr::Cast(cast)) => (cast.span, cast.is_try, &cast.dest_type),
+            CastNode::Owned {
+                span,
+                is_try,
+                dest_type,
+            } => (*span, *is_try, dest_type),
+            CastNode::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    fn finish(self, expr: Expr<Index>) -> Expr<Index> {
+        match self {
+            CastNode::Borrowed(Expr::Cast(cast)) => Expr::Cast(Cast {
+                span: cast.span,
+                is_try: cast.is_try,
+                expr: Box::new(expr),
+                dest_type: cast.dest_type.clone(),
+            }),
+            CastNode::Owned {
+                span,
+                is_try,
+                dest_type,
+            } => Expr::Cast(Cast {
+                span,
+                is_try,
+                expr: Box::new(expr),
+                dest_type,
+            }),
+            CastNode::Borrowed(_) => unreachable!(),
+        }
+    }
+
+    fn borrowed_expr(&self) -> Option<&'e Expr<Index>> {
+        match self {
+            CastNode::Borrowed(expr) => Some(expr),
+            CastNode::Owned { .. } => None,
+        }
+    }
+
+    fn finish_fold(self, expr: FoldResult<'e, Index>, changed: bool) -> FoldResult<'e, Index> {
+        if changed {
+            return FoldResult::Changed(self.finish(expr.into_expr()));
+        }
+
+        match self {
+            CastNode::Borrowed(expr) => FoldResult::Unchanged(Cow::Borrowed(expr)),
+            CastNode::Owned {
+                span,
+                is_try,
+                dest_type,
+            } => FoldResult::Unchanged(Cow::Owned(Expr::Cast(Cast {
+                span,
+                is_try,
+                expr: Box::new(expr.into_expr()),
+                dest_type,
+            }))),
+        }
+    }
+}
+
+enum FoldNode<'e, Index: ColumnIndex> {
+    Constant(Cow<'e, Expr<Index>>),
+    ColumnRef(Cow<'e, Expr<Index>>),
+    Cast(CastNode<'e, Index>, Cow<'e, Expr<Index>>),
+    FunctionCall(FunctionNode<'e, Index>),
+    LambdaFunctionCall(LambdaNode<'e, Index>),
+}
+
+impl<'e, Index: ColumnIndex> FoldNode<'e, Index> {
+    fn from_cow(expr: Cow<'e, Expr<Index>>) -> Self {
+        match expr {
+            Cow::Borrowed(expr @ Expr::Constant(_)) => FoldNode::Constant(Cow::Borrowed(expr)),
+            Cow::Owned(expr @ Expr::Constant(_)) => FoldNode::Constant(Cow::Owned(expr)),
+            Cow::Borrowed(expr @ Expr::ColumnRef(_)) => FoldNode::ColumnRef(Cow::Borrowed(expr)),
+            Cow::Owned(expr @ Expr::ColumnRef(_)) => FoldNode::ColumnRef(Cow::Owned(expr)),
+            Cow::Borrowed(expr @ Expr::Cast(cast)) => {
+                FoldNode::Cast(CastNode::Borrowed(expr), Cow::Borrowed(cast.expr.as_ref()))
+            }
+            Cow::Owned(Expr::Cast(cast)) => FoldNode::Cast(
+                CastNode::Owned {
+                    span: cast.span,
+                    is_try: cast.is_try,
+                    dest_type: cast.dest_type,
+                },
+                Cow::Owned(*cast.expr),
+            ),
+            Cow::Borrowed(expr @ Expr::FunctionCall(call)) => {
+                FoldNode::FunctionCall(FunctionNode::Borrowed { expr, call })
+            }
+            Cow::Owned(Expr::FunctionCall(call)) => {
+                FoldNode::FunctionCall(FunctionNode::Owned(call))
+            }
+            Cow::Borrowed(expr @ Expr::LambdaFunctionCall(call)) => {
+                FoldNode::LambdaFunctionCall(LambdaNode::Borrowed { expr, call })
+            }
+            Cow::Owned(Expr::LambdaFunctionCall(call)) => {
+                FoldNode::LambdaFunctionCall(LambdaNode::Owned(call))
+            }
+        }
+    }
+}
+
 impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
-    /// Fold a single expression, returning the new expression and the domain of the new expression.
-    pub fn fold(
-        expr: &Expr<Index>,
+    /// Fold a single expression, returning the new expression and its domain.
+    ///
+    /// A borrowed input remains borrowed when folding does not rewrite it. An owned input is
+    /// consumed and rebuilt by moving its unchanged subtrees whenever possible.
+    pub fn fold<'e>(
+        expr: Cow<'e, Expr<Index>>,
         func_ctx: &'a FunctionContext,
         fn_registry: &'a FunctionRegistry,
-    ) -> (Expr<Index>, Option<Domain>) {
-        let input_domains = Self::full_input_domains(expr);
+    ) -> (Cow<'e, Expr<Index>>, Option<Domain>) {
+        let input_domains = Self::full_input_domains(expr.as_ref());
 
         let folder = ConstantFolder {
             input_domains: &input_domains,
@@ -68,14 +392,19 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
         folder.fold_to_stable(expr)
     }
 
-    /// Fold a single expression with columns' domain, and then return the new expression and the
-    /// domain of the new expression.
-    pub fn fold_with_domain(
-        expr: &Expr<Index>,
+    /// Fold a single expression with columns' domains, returning the new expression and its domain.
+    ///
+    /// A borrowed input remains borrowed when folding does not rewrite it. An owned input is
+    /// consumed and rebuilt by moving its unchanged subtrees whenever possible.
+    ///
+    /// `input_domains` must contain every referenced column and conservatively include every value
+    /// each column can take in the executions covered by this analysis.
+    pub fn fold_with_domain<'e>(
+        expr: Cow<'e, Expr<Index>>,
         input_domains: &'a HashMap<Index, Domain>,
         func_ctx: &'a FunctionContext,
         fn_registry: &'a FunctionRegistry,
-    ) -> (Expr<Index>, Option<Domain>) {
+    ) -> (Cow<'e, Expr<Index>>, Option<Domain>) {
         let folder = ConstantFolder {
             input_domains,
             func_ctx,
@@ -97,918 +426,511 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
 
     /// Running `fold_once()` for only one time may not reach the simplest form of expression,
     /// therefore we need to call it repeatedly until the expression becomes stable.
-    fn fold_to_stable(&self, expr: &Expr<Index>) -> (Expr<Index>, Option<Domain>) {
+    fn fold_to_stable<'e>(
+        &self,
+        mut expr: Cow<'e, Expr<Index>>,
+    ) -> (Cow<'e, Expr<Index>>, Option<Domain>) {
         const MAX_ITERATIONS: usize = 1024;
 
-        let mut old_expr = expr.clone();
-        let mut old_domain = None;
+        let mut domain = None;
         for _ in 0..MAX_ITERATIONS {
-            let (new_expr, new_domain) = self.fold_once(&old_expr);
-
-            if new_expr == old_expr {
-                return (new_expr, new_domain);
+            let (result, new_domain) = self.fold_once(expr);
+            match result {
+                FoldResult::Unchanged(current) => return (current, new_domain),
+                FoldResult::Changed(replacement) => expr = Cow::Owned(replacement),
             }
-            old_expr = new_expr;
-            old_domain = new_domain;
+            domain = new_domain;
         }
 
         error!("maximum iterations reached while folding expression");
 
-        (old_expr, old_domain)
+        (expr, domain)
     }
 
     /// Fold expression by one step, specifically, by reducing expression by domain calculation and then
     /// folding the function calls whose all arguments are constants.
+    fn fold_once<'e>(&self, expr: Cow<'e, Expr<Index>>) -> (FoldResult<'e, Index>, Option<Domain>) {
+        let (result, domain) = self.fold_node(expr);
+        // A node folded to a constant has the domain of its value, which its parent can use in
+        // the same pass instead of the next one.
+        let domain = domain.or_else(|| {
+            let constant = result.as_ref().as_constant()?;
+            Some(constant.scalar.as_ref().domain(&constant.data_type))
+        });
+        (result, domain)
+    }
+
     #[recursive::recursive]
-    fn fold_once(&self, expr: &Expr<Index>) -> (Expr<Index>, Option<Domain>) {
-        let (new_expr, domain) = match expr {
-            Expr::Constant(Constant {
-                scalar, data_type, ..
-            }) => (expr.clone(), Some(scalar.as_ref().domain(data_type))),
-            Expr::ColumnRef(ColumnRef {
-                span,
-                id,
-                data_type,
-                ..
-            }) => {
-                let domain = &self.input_domains[id];
-                let expr = domain
-                    .as_singleton()
-                    .map(|scalar| {
-                        Expr::Constant(Constant {
-                            span: *span,
-                            scalar,
-                            data_type: data_type.clone(),
-                        })
-                    })
-                    .unwrap_or_else(|| expr.clone());
-                (expr, Some(domain.clone()))
-            }
-            Expr::Cast(Cast {
-                span,
-                is_try,
-                expr,
-                dest_type,
-            }) => {
-                let (inner_expr, inner_domain) = self.fold_once(expr);
-
-                let new_domain = if *is_try {
-                    inner_domain.and_then(|inner_domain| {
-                        self.calculate_try_cast(*span, expr.data_type(), dest_type, &inner_domain)
-                    })
-                } else {
-                    inner_domain.and_then(|inner_domain| {
-                        self.calculate_cast(*span, expr.data_type(), dest_type, &inner_domain)
-                    })
+    fn fold_node<'e>(&self, expr: Cow<'e, Expr<Index>>) -> (FoldResult<'e, Index>, Option<Domain>) {
+        let data_type = expr.data_type().clone();
+        let (result, domain) = match FoldNode::from_cow(expr) {
+            FoldNode::Constant(expr) => {
+                let Expr::Constant(constant) = expr.as_ref() else {
+                    unreachable!()
                 };
+                let domain = constant.scalar.as_ref().domain(&constant.data_type);
+                (FoldResult::Unchanged(expr), Some(domain))
+            }
+            FoldNode::ColumnRef(expr) => {
+                let Expr::ColumnRef(column_ref) = expr.as_ref() else {
+                    unreachable!()
+                };
+                let domain = &self.input_domains[&column_ref.id];
+                if let Some(scalar) = domain.as_singleton() {
+                    (
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span: column_ref.span,
+                            scalar,
+                            data_type: column_ref.data_type.clone(),
+                        })),
+                        Some(domain.clone()),
+                    )
+                } else {
+                    (FoldResult::Unchanged(expr), Some(domain.clone()))
+                }
+            }
+            FoldNode::Cast(node, expr) => {
+                let (span, is_try, dest_type) = node.parts();
+                let src_type = expr.data_type().clone();
+                let (inner_result, inner_domain) = self.fold_once(expr);
+                let inner_changed = inner_result.is_changed();
 
-                let cast_expr = Expr::Cast(Cast {
-                    span: *span,
-                    is_try: *is_try,
-                    expr: Box::new(inner_expr.clone()),
-                    dest_type: dest_type.clone(),
+                // A constant converts by running the cast once, which also decides whether it
+                // fails; a cast that fails is left for runtime and has no domain.
+                if inner_result.as_ref().as_constant().is_some() {
+                    let cast_expr = if !inner_changed && let Some(cast_expr) = node.borrowed_expr()
+                    {
+                        Cow::Borrowed(cast_expr)
+                    } else {
+                        Cow::Owned(node.finish(inner_result.into_expr()))
+                    };
+                    let (cast_expr, folded) = self.try_fold_constant_expr(cast_expr);
+                    let result = if folded || inner_changed {
+                        FoldResult::Changed(cast_expr.into_owned())
+                    } else {
+                        FoldResult::Unchanged(cast_expr)
+                    };
+                    return (result, None);
+                }
+
+                let new_domain = inner_domain.and_then(|inner_domain| {
+                    FoldRules::cast_domain(
+                        self.func_ctx,
+                        self.fn_registry,
+                        &src_type,
+                        dest_type,
+                        is_try,
+                        &inner_domain,
+                    )
                 });
 
-                if inner_expr.as_constant().is_some() {
-                    let block = DataBlock::empty_with_rows(1);
-                    let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-                    // Since we know the expression is constant, it'll be safe to change its column index type.
-                    let cast_expr = cast_expr.project_column_ref(|_| unreachable!()).unwrap();
-                    if let Ok(Value::Scalar(scalar)) = evaluator.run(&cast_expr) {
+                if let Some(scalar) = new_domain.as_ref().and_then(Domain::as_singleton) {
+                    (
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span,
+                            scalar,
+                            data_type: dest_type.clone(),
+                        })),
+                        new_domain,
+                    )
+                } else {
+                    (node.finish_fold(inner_result, inner_changed), new_domain)
+                }
+            }
+            FoldNode::FunctionCall(node)
+                if matches!(
+                    node.call().function.signature.name.as_str(),
+                    "and_filters" | "or_filters"
+                ) =>
+            {
+                let call = node.call();
+                let is_or = call.function.signature.name.starts_with("or_");
+                let span = call.span;
+
+                if node.args_len() > FoldRules::MAX_FUNCTION_ARGS_TO_FOLD {
+                    return (FoldResult::Unchanged(node.into_cow()), None);
+                }
+                let (node, args) = node.into_args();
+
+                let mut changed = false;
+                let mut args_expr = Vec::with_capacity(args.len());
+                let mut filter = FilterDomain::new(is_or);
+
+                for arg in args {
+                    let (arg, domain) = self.fold_once(arg);
+                    changed |= arg.is_changed();
+                    // A temporary hack to make `and_filters` shortcut on false.
+                    // TODO(andylokandy): make it a rule in the optimizer.
+                    //
+                    // Known issue: the arguments before the constant are dropped with their errors,
+                    // e.g. `and_filters(CAST(s AS Int32) > 0, false)` folds to `false`, while a row
+                    // with `s = 'abc'` fails without folding. Kept as before; the shortcut on a
+                    // domain below is safe, since an argument that may fail has no domain.
+                    if let Expr::Constant(Constant { scalar, .. }) = arg.as_ref()
+                        && filter.is_absorbing(scalar)
+                    {
                         return (
-                            Expr::Constant(Constant {
-                                span: *span,
-                                scalar,
-                                data_type: dest_type.clone(),
-                            }),
+                            FoldResult::Changed(Expr::Constant(Constant {
+                                span,
+                                scalar: Scalar::Boolean(filter.absorbing_value()),
+                                data_type: DataType::Boolean,
+                            })),
                             None,
                         );
                     }
-                }
+                    args_expr.push(arg);
 
-                (
-                    new_domain
-                        .as_ref()
-                        .and_then(Domain::as_singleton)
-                        .map(|scalar| {
-                            Expr::Constant(Constant {
-                                span: *span,
-                                scalar,
-                                data_type: dest_type.clone(),
-                            })
-                        })
-                        .unwrap_or(cast_expr),
-                    new_domain,
-                )
-            }
-            Expr::FunctionCall(FunctionCall {
-                span,
-                id,
-                function,
-                generics,
-                args,
-                return_type,
-            }) if matches!(
-                function.signature.name.as_str(),
-                "and_filters" | "or_filters"
-            ) =>
-            {
-                let is_or = function.signature.name.starts_with("or_");
-
-                if args.len() > MAX_FUNCTION_ARGS_TO_FOLD {
-                    return (expr.clone(), None);
-                }
-
-                let mut args_expr = Vec::new();
-                let mut result_domain = Some(BooleanDomain {
-                    has_true: true,
-                    has_false: true,
-                });
-
-                for arg in args {
-                    let (expr, domain) = self.fold_once(arg);
-                    // A temporary hack to make `and_filters` shortcut on false.
-                    // TODO(andylokandy): make it a rule in the optimizer.
-                    if let Expr::Constant(Constant {
-                        scalar: Scalar::Boolean(result),
-                        ..
-                    }) = &expr
-                    {
-                        if is_or == *result {
-                            return (
-                                Expr::Constant(Constant {
-                                    span: *span,
-                                    scalar: Scalar::Boolean(is_or),
-                                    data_type: DataType::Boolean,
-                                }),
-                                None,
-                            );
-                        }
-                    }
-                    args_expr.push(expr);
-
-                    result_domain = result_domain.zip(domain).map(|(func_domain, domain)| {
-                        let (domain_has_true, domain_has_false) = match &domain {
-                            Domain::Boolean(boolean_domain) => {
-                                (boolean_domain.has_true, boolean_domain.has_false)
-                            }
-                            Domain::Nullable(nullable_domain) => match &nullable_domain.value {
-                                Some(inner_domain) => {
-                                    let boolean_domain = inner_domain.as_boolean().unwrap();
-                                    (
-                                        boolean_domain.has_true,
-                                        nullable_domain.has_null || boolean_domain.has_false,
-                                    )
-                                }
-                                None => (false, true),
-                            },
-                            _ => unreachable!(),
-                        };
-                        let (has_true, has_false) = if is_or {
-                            (
-                                func_domain.has_true || domain_has_true,
-                                func_domain.has_false && domain_has_false,
-                            )
-                        } else {
-                            (
-                                func_domain.has_true && domain_has_true,
-                                func_domain.has_false || domain_has_false,
-                            )
-                        };
-                        BooleanDomain {
-                            has_true,
-                            has_false,
-                        }
-                    });
-
-                    if let Some(Scalar::Boolean(result)) = result_domain
-                        .as_ref()
-                        .and_then(|domain| Domain::Boolean(*domain).as_singleton())
-                    {
-                        if is_or == result {
-                            return (
-                                Expr::Constant(Constant {
-                                    span: *span,
-                                    scalar: Scalar::Boolean(result),
-                                    data_type: DataType::Boolean,
-                                }),
-                                None,
-                            );
-                        }
+                    filter.add(domain);
+                    if filter.singleton() == Some(filter.absorbing_value()) {
+                        return (
+                            FoldResult::Changed(Expr::Constant(Constant {
+                                span,
+                                scalar: Scalar::Boolean(filter.absorbing_value()),
+                                data_type: DataType::Boolean,
+                            })),
+                            None,
+                        );
                     }
                 }
 
                 // Check for mutually exclusive ranges in AND filters
-                if !is_or && args_expr.len() >= 2 {
-                    if let Some(is_mutually_exclusive) =
-                        self.check_mutually_exclusive_ranges(&args_expr)
-                    {
-                        if is_mutually_exclusive {
-                            return (
-                                Expr::Constant(Constant {
-                                    span: *span,
-                                    scalar: Scalar::Boolean(false),
-                                    data_type: DataType::Boolean,
-                                }),
-                                None,
-                            );
-                        }
-                    }
-                }
-
-                if let Some(scalar) = result_domain
-                    .as_ref()
-                    .and_then(|domain| Domain::Boolean(*domain).as_singleton())
+                if !is_or
+                    && args_expr.len() >= 2
+                    && self.check_mutually_exclusive_ranges(&args_expr)
                 {
                     return (
-                        Expr::Constant(Constant {
-                            span: *span,
-                            scalar,
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span,
+                            scalar: Scalar::Boolean(false),
                             data_type: DataType::Boolean,
-                        }),
+                        })),
                         None,
                     );
                 }
 
-                let all_args_is_scalar = args_expr.iter().all(|arg| arg.as_constant().is_some());
-
-                let func_expr = Expr::FunctionCall(FunctionCall {
-                    span: *span,
-                    id: id.clone(),
-                    function: function.clone(),
-                    generics: generics.clone(),
-                    args: args_expr,
-                    return_type: return_type.clone(),
-                });
-
-                if all_args_is_scalar {
-                    let block = DataBlock::empty_with_rows(1);
-                    let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-                    // Since we know the expression is constant, it'll be safe to change its column index type.
-                    let func_expr = func_expr.project_column_ref(|_| unreachable!()).unwrap();
-                    if let Ok(Value::Scalar(scalar)) = evaluator.run(&func_expr) {
-                        return (
-                            Expr::Constant(Constant {
-                                span: *span,
-                                scalar,
-                                data_type: return_type.clone(),
-                            }),
-                            None,
-                        );
-                    }
+                if let Some(result) = filter.singleton() {
+                    return (
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span,
+                            scalar: Scalar::Boolean(result),
+                            data_type: DataType::Boolean,
+                        })),
+                        None,
+                    );
                 }
 
-                (func_expr, result_domain.map(Domain::Boolean))
+                self.finish_call(
+                    node,
+                    args_expr,
+                    changed,
+                    filter.domain().map(Domain::Boolean),
+                )
             }
-            Expr::FunctionCall(FunctionCall {
-                span,
-                id,
-                function,
-                generics,
-                args,
-                return_type,
-            }) => {
-                if args.len() > MAX_FUNCTION_ARGS_TO_FOLD {
-                    return (expr.clone(), None);
+            FoldNode::FunctionCall(node) => {
+                if node.args_len() > FoldRules::MAX_FUNCTION_ARGS_TO_FOLD {
+                    return (FoldResult::Unchanged(node.into_cow()), None);
                 }
+                let (node, args) = node.into_args();
 
-                let (mut args_expr, mut args_domain) = (
-                    Vec::with_capacity(args.len()),
-                    Some(Vec::with_capacity(args.len())),
-                );
+                let mut changed = false;
+                let mut args_expr = Vec::with_capacity(args.len());
+                let mut args_domain = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (expr, domain) = self.fold_once(arg);
-                    args_expr.push(expr);
-                    args_domain = args_domain.zip(domain).map(|(mut domains, domain)| {
-                        domains.push(domain);
-                        domains
-                    });
+                    let (arg, domain) = self.fold_once(arg);
+                    changed |= arg.is_changed();
+                    args_expr.push(arg);
+                    args_domain.push(domain);
                 }
 
-                if function.signature.name == "if" {
+                let call = node.call();
+
+                if call.function.signature.name == "if" {
                     if args_expr.len() < 3 || args_expr.len().is_multiple_of(2) {
-                        return (
-                            Expr::FunctionCall(FunctionCall {
-                                span: *span,
-                                id: id.clone(),
-                                function: function.clone(),
-                                generics: generics.clone(),
-                                args: args_expr,
-                                return_type: return_type.clone(),
-                            }),
-                            None,
-                        );
+                        let result = node.finish_fold(args_expr, changed);
+                        return (result, None);
                     }
 
-                    let mut simplified_args = Vec::with_capacity(args_expr.len());
-                    let mut found_true_branch = false;
-                    for cond_idx in (0..args_expr.len() - 1).step_by(2) {
-                        match args_expr[cond_idx].as_constant().map(|c| &c.scalar) {
-                            Some(Scalar::Boolean(true)) => {
-                                if simplified_args.is_empty() {
-                                    return (args_expr[cond_idx + 1].clone(), None);
-                                }
-                                simplified_args.push(args_expr[cond_idx + 1].clone());
-                                found_true_branch = true;
-                                break;
-                            }
-                            Some(Scalar::Boolean(false) | Scalar::Null) => {}
-                            _ => {
-                                simplified_args.push(args_expr[cond_idx].clone());
-                                simplified_args.push(args_expr[cond_idx + 1].clone());
-                            }
+                    let pruning = FoldRules::if_pruning(args_expr.len(), |index| {
+                        args_expr[index].as_ref().as_constant().map(|c| &c.scalar)
+                    });
+                    match pruning {
+                        IfPruning::Unchanged => {}
+                        IfPruning::Select(index) => {
+                            return (
+                                FoldResult::Changed(args_expr.swap_remove(index).into_expr()),
+                                args_domain.swap_remove(index),
+                            );
                         }
-                    }
-
-                    if simplified_args.is_empty() {
-                        return (args_expr.last().unwrap().clone(), None);
-                    }
-                    if !found_true_branch {
-                        simplified_args.push(args_expr.last().unwrap().clone());
-                    }
-                    if simplified_args.len() != args_expr.len() {
-                        if let Ok(func_expr) = check_function(
-                            *span,
-                            "if",
-                            id.params(),
-                            &simplified_args,
-                            self.fn_registry,
-                        ) {
-                            return (func_expr, None);
+                        IfPruning::Keep(simplified_indices) => {
+                            let mut original_args =
+                                args_expr.into_iter().map(Some).collect::<Vec<_>>();
+                            let simplified_args = simplified_indices
+                                .iter()
+                                .map(|&index| original_args[index].take().unwrap().into_expr())
+                                .collect::<Vec<_>>();
+                            match check_function(
+                                call.span,
+                                "if",
+                                call.id.params(),
+                                simplified_args.clone(),
+                                self.fn_registry,
+                            ) {
+                                Ok(Expr::FunctionCall(mut call)) => {
+                                    call.args = simplified_args;
+                                    return (FoldResult::Changed(Expr::FunctionCall(call)), None);
+                                }
+                                Ok(func_expr) => return (FoldResult::Changed(func_expr), None),
+                                Err(_) => {
+                                    for (index, arg) in
+                                        simplified_indices.into_iter().zip(simplified_args)
+                                    {
+                                        original_args[index] =
+                                            Some(FoldResult::Unchanged(Cow::Owned(arg)));
+                                    }
+                                    args_expr =
+                                        original_args.into_iter().map(Option::unwrap).collect();
+                                }
+                            }
                         }
                     }
                 }
-
-                let all_args_is_scalar = args_expr.iter().all(|arg| arg.as_constant().is_some());
-                let is_monotonicity = self
-                    .fn_registry
-                    .properties
-                    .get(&function.signature.name)
-                    .map(|p| {
-                        args_expr.len() == 1
-                            && (p.monotonicity
-                                || p.monotonicity_by_type.contains(args_expr[0].data_type()))
-                    })
-                    .unwrap_or_default();
 
                 // Check for mutually exclusive ranges in AND function
-                if function.signature.name == "and"
+                if call.function.signature.name == "and"
                     && args_expr.len() >= 2
                     && args_expr
                         .iter()
-                        .all(|arg| !arg.data_type().is_nullable_or_null())
+                        .all(|arg| !arg.as_ref().data_type().is_nullable_or_null())
+                    && self.check_mutually_exclusive_ranges(&args_expr)
                 {
-                    if let Some(is_mutually_exclusive) =
-                        self.check_mutually_exclusive_ranges(&args_expr)
-                    {
-                        if is_mutually_exclusive {
-                            return (
-                                Expr::Constant(Constant {
-                                    span: *span,
-                                    scalar: Scalar::Boolean(false),
-                                    data_type: DataType::Boolean,
-                                }),
-                                None,
-                            );
-                        }
-                    }
+                    return (
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span: call.span,
+                            scalar: Scalar::Boolean(false),
+                            data_type: DataType::Boolean,
+                        })),
+                        None,
+                    );
                 }
 
-                let func_expr = Expr::FunctionCall(FunctionCall {
-                    span: *span,
-                    id: id.clone(),
-                    function: function.clone(),
-                    generics: generics.clone(),
-                    args: args_expr,
-                    return_type: return_type.clone(),
-                });
+                if call.function.signature.name == "contains"
+                    && let Some(rewritten) =
+                        self.try_rewrite_contains_int_cast_to_string(call, &args_expr)
+                {
+                    let (folded, domain) = self.fold_once(Cow::Owned(rewritten));
+                    return (FoldResult::Changed(folded.into_expr()), domain);
+                }
 
-                let (calc_domain, eval) = match &function.eval {
-                    FunctionEval::Scalar {
-                        calc_domain, eval, ..
-                    } => (calc_domain, eval),
-                    FunctionEval::SRF { .. } => {
-                        return (func_expr, None);
-                    }
-                };
+                if matches!(call.function.eval, FunctionEval::SRF { .. }) {
+                    let result = node.finish_fold(args_expr, changed);
+                    return (result, None);
+                }
 
+                let args_domain = args_domain.into_iter().collect::<Option<Vec<_>>>();
                 let func_domain = args_domain.and_then(|domains: Vec<Domain>| {
-                    let res = calc_domain.domain_eval(self.func_ctx, &domains);
-                    match (res, is_monotonicity) {
-                        (FunctionDomain::MayThrow | FunctionDomain::Full, true) => {
-                            let domain = domains.first().unwrap();
-                            if args[0].data_type().is_nullable_or_null() {
-                                return None;
-                            }
-
-                            let (min, max) = domain.to_minmax();
-                            if min.is_null() || max.is_null() {
-                                return None;
-                            }
-
-                            {
-                                let mut ctx = EvalContext {
-                                    generics,
-                                    num_rows: 2,
-                                    validity: None,
-                                    errors: None,
-                                    func_ctx: self.func_ctx,
-                                    suppress_error: false,
-                                    strict_eval: true,
-                                };
-                                let mut builder =
-                                    ColumnBuilder::with_capacity(args[0].data_type(), 2);
-                                builder.push(min.as_ref());
-                                builder.push(max.as_ref());
-
-                                let input = Value::Column(builder.build());
-                                let result = eval.eval(&[input], &mut ctx);
-
-                                if result.is_scalar() {
-                                    None
-                                } else {
-                                    // if error happens, domain maybe incorrect
-                                    // min, max: String("2024-09-02 00:00") String("2024-09-02 00:0�")
-                                    // to_date(s) > to_date('2024-01-1')
-                                    let col = result.as_column().unwrap();
-                                    let d = if ctx.has_error(0) || ctx.has_error(1) {
-                                        let (full_min, full_max) =
-                                            Domain::full(return_type).to_minmax();
-                                        if full_min.is_null() || full_max.is_null() {
-                                            return None;
-                                        }
-
-                                        let mut builder =
-                                            ColumnBuilder::with_capacity(return_type, 2);
-
-                                        for (i, (v, f)) in
-                                            col.iter().zip([full_min, full_max].iter()).enumerate()
-                                        {
-                                            if ctx.has_error(i) {
-                                                builder.push(f.as_ref());
-                                            } else {
-                                                builder.push(v);
-                                            }
-                                        }
-                                        builder.build().domain()
-                                    } else {
-                                        result.as_column().unwrap().domain()
-                                    };
-                                    Some(d)
-                                }
-                            }
-                        }
-                        (FunctionDomain::MayThrow, _) => None,
-                        (FunctionDomain::Full, _) => Some(Domain::full(return_type)),
-                        (FunctionDomain::Domain(domain), _) => Some(domain),
-                    }
+                    FoldRules::function_domain(
+                        self.func_ctx,
+                        self.fn_registry,
+                        &call.function,
+                        &call.generics,
+                        &call.return_type,
+                        args_expr.first().map(|arg| arg.as_ref().data_type()),
+                        &domains,
+                    )
                 });
 
                 if let Some(scalar) = func_domain.as_ref().and_then(Domain::as_singleton) {
                     return (
-                        Expr::Constant(Constant {
-                            span: *span,
+                        FoldResult::Changed(Expr::Constant(Constant {
+                            span: call.span,
                             scalar,
-                            data_type: return_type.clone(),
-                        }),
+                            data_type: call.return_type.clone(),
+                        })),
                         None,
                     );
                 }
 
+                let is_grouping = call.function.signature.name == "grouping";
+
                 // `grouping` is a placeholder before the aggregate rewriter rewrites it to
                 // `grouping<...>(_grouping_id)`. Folding it here can reach the dummy
                 // implementation and panic on invalid queries.
-                if function.signature.name == "grouping" {
-                    return (func_expr, func_domain);
+                if is_grouping {
+                    let result = node.finish_fold(args_expr, changed);
+                    return (result, func_domain);
                 }
 
-                if all_args_is_scalar {
-                    let block = DataBlock::empty_with_rows(1);
-                    let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-                    // Since we know the expression is constant, it'll be safe to change its column index type.
-                    let func_expr = func_expr.project_column_ref(|_| unreachable!()).unwrap();
-                    if let Ok(Value::Scalar(scalar)) = evaluator.run(&func_expr) {
-                        return (
-                            Expr::Constant(Constant {
-                                span: *span,
-                                scalar,
-                                data_type: return_type.clone(),
-                            }),
-                            None,
-                        );
-                    }
-                }
-
-                (func_expr, func_domain)
+                self.finish_call(node, args_expr, changed, func_domain)
             }
-            Expr::LambdaFunctionCall(LambdaFunctionCall {
-                span,
-                name,
-                args,
-                lambda_expr,
-                lambda_display,
-                return_type,
-            }) => {
-                if args.len() > MAX_FUNCTION_ARGS_TO_FOLD {
-                    return (expr.clone(), None);
+            FoldNode::LambdaFunctionCall(node) => {
+                if node.args_len() > FoldRules::MAX_FUNCTION_ARGS_TO_FOLD {
+                    return (FoldResult::Unchanged(node.into_cow()), None);
                 }
+                let (node, args) = node.into_args();
 
+                let mut changed = false;
                 let mut args_expr = Vec::with_capacity(args.len());
                 for arg in args {
-                    let (expr, _) = self.fold_once(arg);
-                    args_expr.push(expr);
+                    let (arg, _) = self.fold_once(arg);
+                    changed |= arg.is_changed();
+                    args_expr.push(arg);
                 }
-                let all_args_is_scalar = args_expr.iter().all(|arg| arg.as_constant().is_some());
-
-                let func_expr = Expr::LambdaFunctionCall(LambdaFunctionCall {
-                    span: *span,
-                    name: name.clone(),
-                    args: args_expr,
-                    lambda_expr: lambda_expr.clone(),
-                    lambda_display: lambda_display.clone(),
-                    return_type: return_type.clone(),
-                });
-
-                if all_args_is_scalar {
-                    let block = DataBlock::empty_with_rows(1);
-                    let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-                    // Since we know the expression is constant, it'll be safe to change its column index type.
-                    let func_expr = func_expr.project_column_ref(|_| unreachable!()).unwrap();
-                    if let Ok(Value::Scalar(scalar)) = evaluator.run(&func_expr) {
-                        return (
-                            Expr::Constant(Constant {
-                                span: *span,
-                                scalar,
-                                data_type: return_type.clone(),
-                            }),
-                            None,
-                        );
-                    }
-                }
-                (func_expr, None)
+                self.finish_call(node, args_expr, changed, None)
             }
         };
 
-        debug_assert_eq!(expr.data_type(), new_expr.data_type());
-
-        (new_expr, domain)
-    }
-
-    fn calculate_cast(
-        &self,
-        span: Span,
-        src_type: &DataType,
-        dest_type: &DataType,
-        domain: &Domain,
-    ) -> Option<Domain> {
-        if src_type == dest_type {
-            return Some(domain.clone());
-        }
-
-        if let Some(cast_fn) = get_simple_cast_function(false, src_type, dest_type) {
-            if let Some(new_domain) =
-                self.calculate_simple_cast(span, src_type, dest_type, domain, &cast_fn)
-            {
-                return new_domain;
-            }
-        }
-
-        match (src_type, dest_type) {
-            (DataType::Null, DataType::Nullable(_)) => Some(domain.clone()),
-            (DataType::Nullable(inner_src_ty), DataType::Nullable(inner_dest_ty)) => {
-                let domain = domain.as_nullable().unwrap();
-                let value = match &domain.value {
-                    Some(value) => Some(Box::new(self.calculate_cast(
-                        span,
-                        inner_src_ty,
-                        inner_dest_ty,
-                        value,
-                    )?)),
-                    None => None,
-                };
-                Some(Domain::Nullable(NullableDomain {
-                    has_null: domain.has_null,
-                    value,
-                }))
-            }
-            (_, DataType::Nullable(inner_dest_ty)) => Some(Domain::Nullable(NullableDomain {
-                has_null: false,
-                value: Some(Box::new(self.calculate_cast(
-                    span,
-                    src_type,
-                    inner_dest_ty,
-                    domain,
-                )?)),
-            })),
-
-            (DataType::EmptyArray, DataType::Array(_)) => Some(domain.clone()),
-            (DataType::Array(inner_src_ty), DataType::Array(inner_dest_ty)) => {
-                let inner_domain = match domain.as_array().unwrap() {
-                    Some(inner_domain) => Some(Box::new(self.calculate_cast(
-                        span,
-                        inner_src_ty,
-                        inner_dest_ty,
-                        inner_domain,
-                    )?)),
-                    None => None,
-                };
-                Some(Domain::Array(inner_domain))
-            }
-
-            (DataType::Tuple(fields_src_ty), DataType::Tuple(fields_dest_ty))
-                if fields_src_ty.len() == fields_dest_ty.len() =>
-            {
-                Some(Domain::Tuple(
-                    domain
-                        .as_tuple()
-                        .unwrap()
-                        .iter()
-                        .zip(fields_src_ty)
-                        .zip(fields_dest_ty)
-                        .map(|((field_domain, src_ty), dest_ty)| {
-                            self.calculate_cast(span, src_ty, dest_ty, field_domain)
-                        })
-                        .collect::<Option<Vec<_>>>()?,
-                ))
-            }
-
-            _ => None,
-        }
-    }
-
-    fn calculate_try_cast(
-        &self,
-        span: Span,
-        src_type: &DataType,
-        dest_type: &DataType,
-        domain: &Domain,
-    ) -> Option<Domain> {
-        if src_type == dest_type {
-            return Some(domain.clone());
-        }
-
-        // The dest_type of `TRY_CAST` must be `Nullable`, which is guaranteed by the type checker.
-        let inner_dest_type = &**dest_type.as_nullable().unwrap();
-
-        if let Some(cast_fn) = get_simple_cast_function(true, src_type, inner_dest_type) {
-            if let Some(new_domain) =
-                self.calculate_simple_cast(span, src_type, dest_type, domain, &cast_fn)
-            {
-                return new_domain;
-            }
-        }
-
-        match (src_type, inner_dest_type) {
-            (DataType::Null, _) => Some(domain.clone()),
-            (DataType::Nullable(inner_src_ty), _) => {
-                let nullable_domain = domain.as_nullable().unwrap();
-                match &nullable_domain.value {
-                    Some(value) => {
-                        let new_domain = self
-                            .calculate_try_cast(span, inner_src_ty, dest_type, value)?
-                            .into_nullable()
-                            .unwrap();
-                        Some(Domain::Nullable(NullableDomain {
-                            has_null: nullable_domain.has_null || new_domain.has_null,
-                            value: new_domain.value,
-                        }))
-                    }
-                    None => Some(domain.clone()),
-                }
-            }
-            (src_ty, inner_dest_ty) if src_ty == inner_dest_ty => {
-                Some(Domain::Nullable(NullableDomain {
-                    has_null: false,
-                    value: Some(Box::new(domain.clone())),
-                }))
-            }
-
-            (DataType::EmptyArray, DataType::Array(_)) => Some(Domain::Nullable(NullableDomain {
-                has_null: false,
-                value: Some(Box::new(domain.clone())),
-            })),
-            (DataType::Array(inner_src_ty), DataType::Array(inner_dest_ty)) => {
-                let inner_domain = match domain.as_array().unwrap() {
-                    Some(inner_domain) => Some(Box::new(self.calculate_try_cast(
-                        span,
-                        inner_src_ty,
-                        inner_dest_ty,
-                        inner_domain,
-                    )?)),
-                    None => None,
-                };
-                Some(Domain::Nullable(NullableDomain {
-                    has_null: false,
-                    value: Some(Box::new(Domain::Array(inner_domain))),
-                }))
-            }
-
-            (DataType::Tuple(fields_src_ty), DataType::Tuple(fields_dest_ty))
-                if fields_src_ty.len() == fields_dest_ty.len() =>
-            {
-                let fields_domain = domain.as_tuple().unwrap();
-                let new_fields_domain = fields_domain
-                    .iter()
-                    .zip(fields_src_ty)
-                    .zip(fields_dest_ty)
-                    .map(|((domain, src_ty), dest_ty)| {
-                        self.calculate_try_cast(span, src_ty, dest_ty, domain)
-                    })
-                    .collect::<Option<_>>()?;
-                Some(Domain::Tuple(new_fields_domain))
-            }
-
-            _ => None,
-        }
-    }
-
-    fn calculate_simple_cast(
-        &self,
-        span: Span,
-        src_type: &DataType,
-        dest_type: &DataType,
-        domain: &Domain,
-        cast_fn: &str,
-    ) -> Option<Option<Domain>> {
-        let expr = Expr::ColumnRef(ColumnRef {
-            span,
-            id: 0,
-            data_type: src_type.clone(),
-            display_name: String::new(),
-        });
-
-        let params = if let DataType::Decimal(ty) = dest_type {
-            vec![
-                Scalar::Number(NumberScalar::Int64(ty.precision() as _)),
-                Scalar::Number(NumberScalar::Int64(ty.scale() as _)),
-            ]
-        } else {
-            vec![]
+        let result_type = match &result {
+            FoldResult::Unchanged(expr) => expr.data_type(),
+            FoldResult::Changed(expr) => expr.data_type(),
         };
-        let cast_expr = check_function(span, cast_fn, &params, &[expr], self.fn_registry).ok()?;
+        debug_assert_eq!(&data_type, result_type);
 
-        if cast_expr.data_type() != dest_type {
+        (result, domain)
+    }
+
+    /// Rewrite `contains(const_string_array, CAST(int_expr AS STRING))` into
+    /// `contains(const_int_array, int_expr)`, keeping only canonical integer strings
+    /// (`parsed.to_string() == raw`) and preserving `NULL` semantics.
+    fn try_rewrite_contains_int_cast_to_string<'e>(
+        &self,
+        call: &FunctionCall<Index>,
+        args_expr: &[FoldResult<'e, Index>],
+    ) -> Option<Expr<Index>> {
+        let [haystack, needle] = args_expr else {
+            return None;
+        };
+        let (
+            Expr::Constant(Constant {
+                span: arr_span,
+                scalar: Scalar::Array(arr_col),
+                data_type: arr_ty,
+            }),
+            Expr::Cast(Cast {
+                is_try: false,
+                expr: inner,
+                dest_type,
+                ..
+            }),
+        ) = (haystack.as_ref(), needle.as_ref())
+        else {
+            return None;
+        };
+        let (DataType::Array(elem_ty), DataType::Number(num_ty)) = (
+            arr_ty.remove_nullable(),
+            inner.data_type().remove_nullable(),
+        ) else {
+            return None;
+        };
+        if elem_ty.remove_nullable() != DataType::String
+            || dest_type.remove_nullable() != DataType::String
+            || !num_ty.is_integer()
+        {
             return None;
         }
 
-        let (_, output_domain) = ConstantFolder::fold_with_domain(
-            &cast_expr,
-            &[(0, domain.clone())].into_iter().collect(),
-            self.func_ctx,
-            self.fn_registry,
-        );
-
-        Some(output_domain)
-    }
-
-    /// Check if AND expressions contain mutually exclusive range conditions
-    /// Returns Some(true) if the expressions are mutually exclusive (should return false)
-    /// Returns Some(false) if they are not mutually exclusive
-    /// Returns None if analysis is inconclusive
-    fn check_mutually_exclusive_ranges(&self, args: &[Expr<Index>]) -> Option<bool> {
-        // Track constraints for each column
-        let mut column_constraints: HashMap<Index, Vec<RangeConstraint<Index>>> = HashMap::new();
-
-        // Extract constraints from each expression
-        for arg in args {
-            if let Some(constraint) = RangeConstraint::try_from_expr(arg) {
-                column_constraints
-                    .entry(constraint.column_id.clone())
-                    .or_default()
-                    .push(constraint);
-            }
-        }
-
-        // Check for mutually exclusive constraints on each column
-        for (_column_id, constraints) in column_constraints {
-            if constraints.len() < 2 {
-                continue;
-            }
-
-            // Check all pairs of constraints for mutual exclusion
-            for i in 0..constraints.len() {
-                for j in (i + 1)..constraints.len() {
-                    if self.are_constraints_mutually_exclusive(&constraints[i], &constraints[j]) {
-                        return Some(true); // Found mutually exclusive constraints
+        let elem_nullable = elem_ty.is_nullable();
+        let new_arr_col = with_integer_mapped_type!(|NUM_TYPE| match num_ty {
+            NumberDataType::NUM_TYPE => {
+                type N = NumberType<NUM_TYPE>;
+                let mut items = Vec::with_capacity(arr_col.len());
+                for item in arr_col.iter() {
+                    match item {
+                        ScalarRef::Null if elem_nullable => items.push(None),
+                        ScalarRef::String(s) => items.extend(
+                            s.parse::<NUM_TYPE>()
+                                .ok()
+                                .filter(|v| v.to_string() == s)
+                                .map(Some),
+                        ),
+                        _ => return None,
                     }
                 }
+                if elem_nullable {
+                    NullableType::<N>::upcast_column(NullableType::<N>::column_from_iter(
+                        items.into_iter(),
+                        &[],
+                    ))
+                } else {
+                    N::upcast_column(items.into_iter().flatten().collect::<Vec<_>>().into())
+                }
             }
+            _ => return None,
+        });
 
-            if self.are_combined_constraints_mutually_exclusive(&constraints) {
-                return Some(true);
-            }
+        let mut ty = DataType::Number(num_ty);
+        if elem_nullable {
+            ty = ty.wrap_nullable();
         }
-
-        None // No conclusive mutual exclusion found
+        let mut new_arr_ty = DataType::Array(Box::new(ty));
+        if arr_ty.is_nullable() {
+            new_arr_ty = new_arr_ty.wrap_nullable();
+        }
+        let new_arr = Expr::Constant(Constant {
+            span: *arr_span,
+            scalar: Scalar::Array(new_arr_col),
+            data_type: new_arr_ty,
+        });
+        let rewritten = check_function(
+            call.span,
+            "contains",
+            call.id.params(),
+            vec![new_arr, (**inner).clone()],
+            self.fn_registry,
+        )
+        .ok()?;
+        (rewritten.data_type() == &call.return_type).then_some(rewritten)
     }
 
-    /// Check if two range constraints are mutually exclusive
-    pub fn are_constraints_mutually_exclusive(
+    /// Rebuilds a call over its folded arguments, with `domain` as its domain. A call whose
+    /// arguments are all constants is evaluated; one that fails is left for runtime.
+    fn finish_call<'e>(
         &self,
-        c1: &RangeConstraint<Index>,
-        c2: &RangeConstraint<Index>,
-    ) -> bool {
-        // Only check constraints on the same column with the same data type
-        if c1.column_id != c2.column_id || c1.data_type != c2.data_type {
-            return false;
+        node: impl CallNode<'e, Index>,
+        args: Vec<FoldResult<'e, Index>>,
+        changed: bool,
+        domain: Option<Domain>,
+    ) -> (FoldResult<'e, Index>, Option<Domain>) {
+        if !args.iter().all(|arg| arg.as_ref().as_constant().is_some()) {
+            return (node.finish_fold(args, changed), domain);
         }
-
-        // Check for patterns like: x > a AND x < b where a >= b
-        // or x >= a AND x < b where a >= b
-        // or x > a AND x <= b where a >= b
-        // or x >= a AND x <= b where a > b
-        match (c1.operator.as_str(), c2.operator.as_str()) {
-            ("gt", "lt") => c1.constant >= c2.constant,
-            ("lt", "gt") => c2.constant >= c1.constant,
-            ("gt", "lte") => c1.constant >= c2.constant,
-            ("lte", "gt") => c2.constant >= c1.constant,
-            ("gte", "lt") => c1.constant >= c2.constant,
-            ("lt", "gte") => c2.constant >= c1.constant,
-            ("gte", "lte") => c1.constant > c2.constant,
-            ("lte", "gte") => c2.constant > c1.constant,
-            ("eq", "gt") => {
-                // x = a AND x > b where a <= b
-                c1.constant <= c2.constant
-            }
-            ("gt", "eq") => {
-                // x > a AND x = b where b <= a
-                c2.constant <= c1.constant
-            }
-            ("eq", "gte") => {
-                // x = a AND x >= b where a < b
-                c1.constant < c2.constant
-            }
-            ("gte", "eq") => {
-                // x >= a AND x = b where b < a
-                c2.constant < c1.constant
-            }
-            ("eq", "lt") => {
-                // x = a AND x < b where a >= b
-                c1.constant >= c2.constant
-            }
-            ("lt", "eq") => {
-                // x < a AND x = b where b >= a
-                c2.constant >= c1.constant
-            }
-            ("eq", "lte") => {
-                // x = a AND x <= b where a > b
-                c1.constant > c2.constant
-            }
-            ("lte", "eq") => {
-                // x <= a AND x = b where b > a
-                c2.constant > c1.constant
-            }
-            ("eq", "eq") => {
-                // x = a AND x = b where a != b
-                c1.constant != c2.constant
-            }
-            ("eq", "noteq") => {
-                // x = a AND x != b where a == b
-                c1.constant == c2.constant
-            }
-            ("noteq", "eq") => {
-                // x != a AND x = b where a == b
-                c1.constant == c2.constant
-            }
-            _ => false,
-        }
-    }
-
-    fn are_combined_constraints_mutually_exclusive(
-        &self,
-        constraints: &[RangeConstraint<Index>],
-    ) -> bool {
-        let mut lower = None;
-        let mut upper = None;
-        let mut not_eq_constants = Vec::new();
-
-        for constraint in constraints {
-            match constraint.operator.as_str() {
-                "gt" => tighten_lower_bound(&mut lower, &constraint.constant, false),
-                "gte" => tighten_lower_bound(&mut lower, &constraint.constant, true),
-                "lt" => tighten_upper_bound(&mut upper, &constraint.constant, false),
-                "lte" => tighten_upper_bound(&mut upper, &constraint.constant, true),
-                "noteq" => not_eq_constants.push(&constraint.constant),
-                _ => {}
-            }
-        }
-
-        let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) = (&lower, &upper)
-        else {
-            return false;
+        let expr = if !changed && let Some(expr) = node.borrowed_expr() {
+            Cow::Borrowed(expr)
+        } else {
+            Cow::Owned(node.finish(args.into_iter().map(FoldResult::into_expr)))
         };
+        let (expr, folded) = self.try_fold_constant_expr(expr);
+        if folded {
+            return (FoldResult::Changed(expr.into_owned()), None);
+        }
+        let result = if changed {
+            FoldResult::Changed(expr.into_owned())
+        } else {
+            FoldResult::Unchanged(expr)
+        };
+        (result, domain)
+    }
 
-        if lower > upper {
-            return true;
-        }
-        if lower != upper {
-            return false;
-        }
-        if !lower_inclusive || !upper_inclusive {
-            return true;
-        }
-
-        not_eq_constants.contains(&lower)
+    fn try_fold_constant_expr<'e>(
+        &self,
+        expr: Cow<'e, Expr<Index>>,
+    ) -> (Cow<'e, Expr<Index>>, bool) {
+        let Some(scalar) = FoldRules::eval_constant(self.func_ctx, self.fn_registry, expr.as_ref())
+        else {
+            return (expr, false);
+        };
+        let span = expr.span();
+        let data_type = match expr {
+            Cow::Borrowed(expr) => expr.data_type().clone(),
+            Cow::Owned(expr) => expr.into_data_type(),
+        };
+        (
+            Cow::Owned(Expr::Constant(Constant {
+                span,
+                scalar,
+                data_type,
+            })),
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -1025,85 +947,64 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
     }
 }
 
-fn tighten_lower_bound(bound: &mut Option<(Scalar, bool)>, constant: &Scalar, inclusive: bool) {
-    let should_update = bound.as_ref().is_none_or(|(current, current_inclusive)| {
-        constant > current || (constant == current && !inclusive && *current_inclusive)
-    });
-    if should_update {
-        *bound = Some((constant.clone(), inclusive));
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FunctionDomain;
+    use crate::expression::ColumnRef;
+    use crate::types::ArgType;
+    use crate::types::Int64Type;
+    use crate::types::NumberDataType;
+    use crate::types::NumberScalar;
+    use crate::types::SimpleDomain;
 
-fn tighten_upper_bound(bound: &mut Option<(Scalar, bool)>, constant: &Scalar, inclusive: bool) {
-    let should_update = bound.as_ref().is_none_or(|(current, current_inclusive)| {
-        constant < current || (constant == current && !inclusive && *current_inclusive)
-    });
-    if should_update {
-        *bound = Some((constant.clone(), inclusive));
-    }
-}
-
-/// Represents a range constraint extracted from a comparison expression
-#[derive(Debug, Clone)]
-pub struct RangeConstraint<Index> {
-    pub column_id: Index,
-    pub data_type: DataType,
-    pub operator: String, // "gt", "gte", "lt", "lte", "eq"
-    pub constant: Scalar,
-    pub is_flipped: bool, // true if original was constant op column
-}
-
-impl<Index: ColumnIndex> RangeConstraint<Index> {
-    /// Extracts a normalized column-to-constant comparison. Comparisons with
-    /// the constant on the left are flipped so the column is always the lhs.
-    pub fn try_from_expr(expr: &Expr<Index>) -> Option<Self> {
-        let Expr::FunctionCall(call) = expr else {
-            return None;
-        };
-        Self::try_from_function_call(call)
-    }
-
-    pub fn try_from_function_call(call: &FunctionCall<Index>) -> Option<Self> {
-        let FunctionCall { function, args, .. } = call;
-        if args.len() != 2 {
-            return None;
-        }
-
-        let op = function.signature.name.as_str();
-        if !matches!(op, "gt" | "gte" | "lt" | "lte" | "eq" | "noteq") {
-            return None;
-        }
-
-        if let (Some(column_ref), Some(constant)) = (args[0].as_column_ref(), args[1].as_constant())
-        {
-            return Some(Self {
-                column_id: column_ref.id.clone(),
-                data_type: column_ref.data_type.clone(),
-                operator: op.to_string(),
-                constant: constant.scalar.clone(),
-                is_flipped: false,
-            });
-        }
-
-        let (Some(constant), Some(column_ref)) = (args[0].as_constant(), args[1].as_column_ref())
-        else {
-            return None;
-        };
-        let operator = match op {
-            "gt" => "lt",
-            "gte" => "lte",
-            "lt" => "gt",
-            "lte" => "gte",
-            "eq" => "eq",
-            "noteq" => "noteq",
-            _ => unreachable!(),
-        };
-        Some(Self {
-            column_id: column_ref.id.clone(),
-            data_type: column_ref.data_type.clone(),
-            operator: operator.to_string(),
-            constant: constant.scalar.clone(),
-            is_flipped: true,
+    fn int64(value: i64) -> Expr<usize> {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number(NumberScalar::Int64(value)),
+            data_type: Int64Type::data_type(),
         })
+    }
+
+    /// A call folded to a constant has a domain in the same pass, so its parent has one too.
+    #[test]
+    fn test_folded_call_keeps_its_domain() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_2_arg::<Int64Type, Int64Type, Int64Type, _>(
+            "plus",
+            |_, a, b| {
+                FunctionDomain::Domain(SimpleDomain {
+                    min: a.min + b.min,
+                    max: a.max + b.max,
+                })
+            },
+            |a, b, _| a + b,
+        );
+        let x = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0_usize,
+            data_type: DataType::Number(NumberDataType::Int64),
+            display_name: "x".to_string(),
+        });
+        let inner = check_function(None, "plus", &[], vec![int64(1), int64(2)], &registry).unwrap();
+        let expr = check_function(None, "plus", &[], vec![inner, x], &registry).unwrap();
+        let domains = HashMap::from([(
+            0,
+            Domain::Number(crate::types::number::NumberDomain::Int64(SimpleDomain {
+                min: 0,
+                max: 10,
+            })),
+        )]);
+        let func_ctx = FunctionContext::default();
+        let folder = ConstantFolder::new_for_test(&domains, &func_ctx, &registry);
+
+        let (result, domain) = folder.fold_once(Cow::Borrowed(&expr));
+        assert!(result.is_changed());
+        assert_eq!(
+            domain,
+            Some(Domain::Number(crate::types::number::NumberDomain::Int64(
+                SimpleDomain { min: 3, max: 13 }
+            )))
+        );
     }
 }

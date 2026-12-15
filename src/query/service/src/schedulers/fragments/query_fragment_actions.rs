@@ -35,9 +35,9 @@ use crate::servers::flight::v1::packets::QueryFragment;
 use crate::servers::flight::v1::packets::QueryFragments;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextAuthorization;
+use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPerf;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryInfo;
 use crate::sessions::TableContextSettings;
 
@@ -184,7 +184,7 @@ impl QueryFragmentsActions {
         let mut query_fragments = HashMap::new();
         for (executor, fragments) in self.get_executors_fragments() {
             query_fragments.insert(executor, QueryFragments {
-                query_id: self.ctx.get_id(),
+                query_id: self.ctx.get_exchange_query_id(),
                 fragments,
             });
         }
@@ -200,8 +200,9 @@ impl QueryFragmentsActions {
         self.statistics_connections(&mut builder)?;
 
         Ok(QueryEnv {
+            query_created_time: self.ctx.get_query_created_time(),
             workload_group,
-            query_id: self.ctx.get_id(),
+            query_id: self.ctx.get_exchange_query_id(),
             cluster: self.ctx.get_cluster(),
             settings: self.ctx.get_settings(),
 
@@ -214,6 +215,8 @@ impl QueryFragmentsActions {
                 .get_create_query_flight_client_with_current_rt()?,
             perf_config: self.ctx.get_perf_config(),
             user: self.ctx.get_current_user()?,
+            audit_role_name: self.ctx.audit_role_name(),
+            cache_policy: self.ctx.cache_policy(),
         })
     }
 
@@ -222,7 +225,8 @@ impl QueryFragmentsActions {
         let mut execute_partial_query_packets = HashMap::with_capacity(nodes_info.len());
 
         for node_id in nodes_info.keys() {
-            execute_partial_query_packets.insert(node_id.to_string(), self.ctx.get_id());
+            execute_partial_query_packets
+                .insert(node_id.to_string(), self.ctx.get_exchange_query_id());
         }
 
         Ok(execute_partial_query_packets)

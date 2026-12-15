@@ -10,7 +10,7 @@ SET force_join_data_spill = 1;
 statement ok
 set disable_join_reorder = 1;
 
-query I
+query II
 select
     c_custkey, count(o_orderkey) as c_count
 from
@@ -40,7 +40,7 @@ order by c_custkey
 NULL 1499843
 
 
-query I
+query II
 select
     c_custkey, count(o_orderkey) as c_count
 from
@@ -76,7 +76,7 @@ order by c_custkey
 20 0
 
 #left semi
-query II
+query I
 select
     c_custkey
 from
@@ -139,7 +139,7 @@ order by c_custkey
 
 # tpch queries contain left join
 #Q13
-query I
+query II
 select
     c_count,
     count(*) as custdist

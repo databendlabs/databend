@@ -88,7 +88,7 @@ CommitSink
                             ├── read size: < 1 KiB
                             ├── partitions total: 1
                             ├── partitions scanned: 1
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                             ├── push downs: [filters: [], limit: NONE]
                             └── estimated rows: 1.00
 
@@ -105,7 +105,7 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.t1
     └── MutationManipulate
-        ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), a (#0), t1.a (#1))]
+        ├── matched update: [condition: None, update set a = a (#0)]
         ├── unmatched insert: [condition: None, insert into (a) values(a (#0))]
         └── HashJoin
             ├── output columns: [t1.a (#1), t1._row_id (#2), t2.a (#0)]
@@ -114,7 +114,9 @@ CommitSink
             ├── probe keys: []
             ├── keys is null equal: []
             ├── filters: [t1.a (#1) > t.a (#0)]
-            ├── estimated rows: 15.00
+            ├── build join filters:
+            │   └── filter id:0, build key:t.a (#0), probe targets:[t1.a (#1)@scan1], filter type:min_max, op:>
+            ├── estimated rows: 7.00
             ├── TableScan(Build)
             │   ├── table: default.default.t2
             │   ├── scan id: 0
@@ -123,7 +125,7 @@ CommitSink
             │   ├── read size: < 1 KiB
             │   ├── partitions total: 1
             │   ├── partitions scanned: 1
-            │   ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 1.00
             └── TableScan(Probe)
@@ -134,8 +136,9 @@ CommitSink
                 ├── read size: < 1 KiB
                 ├── partitions total: 3
                 ├── partitions scanned: 3
-                ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 15.00
 
 ## check there is no add row_number.
@@ -146,7 +149,7 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.t1
     └── MutationManipulate
-        ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), a (#0), t1.a (#1))]
+        ├── matched update: [condition: None, update set a = a (#0)]
         ├── unmatched insert: [condition: None, insert into (a) values(a (#0))]
         └── HashJoin
             ├── output columns: [t1.a (#1), t1._row_id (#2), t2.a (#0)]
@@ -155,7 +158,9 @@ CommitSink
             ├── probe keys: []
             ├── keys is null equal: []
             ├── filters: [t1.a (#1) < t2.a (#0)]
-            ├── estimated rows: 15.00
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#1)@scan1], filter type:min_max, op:<
+            ├── estimated rows: 7.00
             ├── TableScan(Build)
             │   ├── table: default.default.t2
             │   ├── scan id: 0
@@ -164,7 +169,7 @@ CommitSink
             │   ├── read size: < 1 KiB
             │   ├── partitions total: 1
             │   ├── partitions scanned: 1
-            │   ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            │   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 1.00
             └── TableScan(Probe)
@@ -175,8 +180,9 @@ CommitSink
                 ├── read size: < 1 KiB
                 ├── partitions total: 3
                 ├── partitions scanned: 3
-                ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 3 to 3 cost: <slt:ignore>>, blocks: <range pruning: 3 to 3 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 15.00
 
 query II
@@ -247,7 +253,7 @@ CommitSink
     └── DataMutation
         ├── target table: default.default.t1
         └── MutationManipulate
-            ├── matched update: [condition: None, update set a = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(a (#0) AS Int32 NULL), t1.a (#1))]
+            ├── matched update: [condition: None, update set a = CAST(a (#0) AS Int32 NULL)]
             ├── unmatched insert: [condition: None, insert into (a) values(CAST(a (#0) AS Int32 NULL))]
             └── Exchange
                 ├── output columns: [t1.a (#1), t1._row_id (#2), stage._$1 (#0)]
@@ -259,6 +265,8 @@ CommitSink
                     ├── probe keys: [CAST(t1.a (#1) AS Decimal(38, 5) NULL)]
                     ├── keys is null equal: [false]
                     ├── filters: []
+                    ├── build join filters(distributed):
+                    │   └── filter id:0, build key:CAST(t2.a (#0) AS Decimal(38, 5) NULL), probe targets:[CAST(t1.a (#1) AS Decimal(38, 5) NULL)@scan1], filter type:inlist,min_max
                     ├── estimated rows: 0.00
                     ├── Exchange(Build)
                     │   ├── output columns: [stage._$1 (#0)]
@@ -267,7 +275,7 @@ CommitSink
                     │       ├── table: default.system.stage
                     │       ├── scan id: 0
                     │       ├── output columns: [_$1 (#0)]
-                    │       ├── read rows: 6
+                    │       ├── read rows: 12
                     │       ├── read size: < 1 KiB
                     │       ├── partitions total: 1
                     │       ├── partitions scanned: 1
@@ -284,8 +292,9 @@ CommitSink
                             ├── read size: < 1 KiB
                             ├── partitions total: 1
                             ├── partitions scanned: 1
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, decompress cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                             ├── push downs: [filters: [], limit: NONE]
+                            ├── apply join filters: [#0]
                             └── estimated rows: 2.00
 
 query II

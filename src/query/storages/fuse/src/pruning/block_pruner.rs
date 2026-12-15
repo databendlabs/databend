@@ -19,20 +19,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_catalog::plan::block_id_in_segment;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
-use databend_common_expression::types::F32;
 use databend_common_metrics::storage::*;
 use databend_storages_common_pruner::BlockMetaIndex;
+use databend_storages_common_pruner::IndexMatches;
+use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::RangeIndexInput;
+use databend_storages_common_pruner::RangeResult;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use futures_util::future;
+use databend_storages_common_table_meta::meta::column_oriented_segment::BlockReadInfo;
 use log::debug;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::SegmentLocation;
+use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
 use crate::pruning::RuntimeStatsPruner;
@@ -51,6 +53,7 @@ impl BlockPruner {
         &self,
         segment_location: SegmentLocation,
         block_metas: Arc<Vec<Arc<BlockMeta>>>,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         // Apply internal column pruning.
         let block_meta_indexes = self.internal_column_pruning(&block_metas);
@@ -62,11 +65,23 @@ impl BlockPruner {
             || self.pruning_ctx.virtual_column_pruner.is_some()
         {
             // async pruning with bloom index, inverted index or virtual columns.
-            self.block_pruning(segment_location, block_metas, block_meta_indexes, None)
-                .await
+            self.block_pruning(
+                segment_location,
+                block_metas,
+                block_meta_indexes,
+                projected_virtual_schema,
+                None,
+            )
+            .await
         } else {
             // sync pruning without a bloom index, inverted index and virtual columns.
-            self.block_pruning_sync(segment_location, block_metas, block_meta_indexes, None)
+            self.block_pruning_sync(
+                segment_location,
+                block_metas,
+                block_meta_indexes,
+                projected_virtual_schema,
+                None,
+            )
         }
     }
 
@@ -83,7 +98,6 @@ impl BlockPruner {
             return Ok(block_metas);
         }
 
-        let pruning_runtime = &self.pruning_ctx.pruning_runtime;
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
         let pruning_ctx = self.pruning_ctx.clone();
 
@@ -108,6 +122,7 @@ impl BlockPruner {
                             block_meta.clone(),
                             block_meta.row_count,
                             true,
+                            None,
                         )
                         .await?;
 
@@ -122,18 +137,13 @@ impl BlockPruner {
 
         let start = Instant::now();
 
-        let join_handlers = pruning_runtime
-            .try_spawn_batch_with_owned_semaphore(pruning_semaphore.clone(), pruning_tasks)
-            .await?;
-
-        let joint = future::try_join_all(join_handlers)
-            .await
-            .map_err(|e| ErrorCode::StorageOther(format!("block pruning failure, {}", e)))?;
-
-        let result = joint
+        let result = self
+            .pruning_ctx
+            .run_tasks(pruning_semaphore.clone(), pruning_tasks)
+            .await?
             .into_iter()
-            .filter_map(|prune_result| prune_result.transpose())
-            .collect::<Result<Vec<_>>>()?;
+            .flatten()
+            .collect::<Vec<_>>();
 
         let elapsed = start.elapsed().as_millis() as u64;
         metrics_inc_pruning_milliseconds(elapsed);
@@ -171,20 +181,20 @@ impl BlockPruner {
         segment_location: SegmentLocation,
         block_metas: Arc<Vec<Arc<BlockMeta>>>,
         block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
-        let pruning_runtime = &self.pruning_ctx.pruning_runtime;
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
-        let range_pruner = self.pruning_ctx.range_pruner.clone();
         let pruning_ctx = self.pruning_ctx.clone();
+        let virtual_predicate_refs = self.pruning_ctx.virtual_predicate_refs.clone();
 
         let mut block_meta_indexes = block_meta_indexes.into_iter();
         let pruning_tasks = std::iter::from_fn(|| {
             // check limit speculatively
-            if limit_pruner.exceeded() {
+            if limit_pruner.exceeded() || pruning_ctx.check_aborting().is_err() {
                 return None;
             }
 
@@ -206,12 +216,19 @@ impl BlockPruner {
 
                 let mut prune_result =
                     BlockPruneResult::new(block_idx, block_meta.location.0.clone());
-                let block_meta = block_meta.clone();
                 let row_count = block_meta.row_count;
-                let range_input = RangeIndexInput::from_block_meta(block_meta.as_ref());
-                prune_result.keep = pruning_cost.measure(PruningCostKind::BlocksRange, || {
-                    range_pruner.should_keep(&range_input, Some(&block_meta.col_metas))
+                let range_input = RangeIndexInput::from_block_meta(
+                    block_meta.as_ref(),
+                    projected_virtual_schema.as_deref(),
+                    virtual_predicate_refs.as_deref(),
+                );
+                let range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
+                    evaluate_range(&pruning_ctx, &range_input, &block_meta)
                 });
+                drop(range_input);
+                prune_result.keep = range.filters != RangeResult::Drop;
+                prune_result.filters_all_true = range.filters == RangeResult::KeepAll;
+                prune_result.prewhere_all_true = range.prewhere_all_true;
                 if prune_result.keep {
                     // Perf.
                     {
@@ -231,6 +248,7 @@ impl BlockPruner {
                 if prune_result.keep {
                     // not pruned by block zone map index,
                     let pruning_ctx = pruning_ctx.clone();
+                    let projected_virtual_schema = projected_virtual_schema.clone();
                     let v: BlockPruningFuture = Box::new(move |permit: OwnedSemaphorePermit| {
                         Box::pin(async move {
                             let _permit = permit;
@@ -240,6 +258,7 @@ impl BlockPruner {
                                 block_meta,
                                 row_count,
                                 false,
+                                projected_virtual_schema,
                             )
                             .await
                         })
@@ -259,18 +278,14 @@ impl BlockPruner {
 
         let start = Instant::now();
 
-        let join_handlers = pruning_runtime
-            .try_spawn_batch_with_owned_semaphore(pruning_semaphore.clone(), pruning_tasks)
+        let joint = self
+            .pruning_ctx
+            .run_tasks(pruning_semaphore.clone(), pruning_tasks)
             .await?;
-
-        let joint = future::try_join_all(join_handlers)
-            .await
-            .map_err(|e| ErrorCode::StorageOther(format!("block pruning failure, {}", e)))?;
 
         let mut result = Vec::with_capacity(joint.len());
         let block_num = block_metas.len();
         for prune_result in joint {
-            let prune_result = prune_result?;
             if prune_result.keep {
                 let block = block_metas[prune_result.block_idx].clone();
 
@@ -285,10 +300,10 @@ impl BlockPruner {
                         block_location: prune_result.block_location.clone(),
                         segment_location: segment_location.location.0.clone(),
                         snapshot_location: segment_location.snapshot_loc.clone(),
-                        matched_rows: prune_result.matched_rows.clone(),
-                        matched_scores: prune_result.matched_scores.clone(),
-                        vector_scores: None,
+                        inverted_index_matches: prune_result.inverted_index_matches,
+                        vector_index_matches: None,
                         virtual_block_meta: prune_result.virtual_block_meta.clone(),
+                        prewhere_all_true: prune_result.prewhere_all_true,
                     },
                     block,
                 ))
@@ -311,10 +326,12 @@ impl BlockPruner {
         block_meta: Arc<BlockMeta>,
         row_count: u64,
         limit_before_bloom: bool,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
     ) -> Result<BlockPruneResult> {
         if !prune_result.keep {
             return Ok(prune_result);
         }
+        pruning_ctx.check_aborting()?;
 
         let pruning_stats = pruning_ctx.pruning_stats.clone();
         let pruning_cost = pruning_ctx.pruning_cost.clone();
@@ -328,25 +345,31 @@ impl BlockPruner {
             prune_result.keep = limit_pruner.within_limit(row_count);
         }
 
+        // The Bloom and spatial indexes keep a block where the statistics show the filters true
+        // for every row: they are not read for it.
+        let filters_all_true = prune_result.filters_all_true;
         if prune_result.keep {
             if let Some(bloom_pruner) = bloom_pruner {
                 metrics_inc_blocks_bloom_pruning_before(1);
                 metrics_inc_bytes_block_bloom_pruning_before(block_meta.block_size);
                 pruning_stats.set_blocks_bloom_pruning_before(1);
 
-                let column_ids = block_meta.col_metas.keys().cloned().collect::<Vec<_>>();
-                let keep_by_bloom = pruning_cost
-                    .measure_async(
-                        PruningCostKind::BlocksBloom,
-                        bloom_pruner.should_keep(
-                            &block_meta.bloom_filter_index_location,
-                            block_meta.bloom_filter_index_size,
-                            &block_meta.col_stats,
-                            column_ids,
-                            &block_meta.as_ref().into(),
-                        ),
-                    )
-                    .await;
+                let keep_by_bloom = filters_all_true || {
+                    let index_files = BloomIndexFile::of_block(&block_meta);
+                    // The rebuild reads the block as a single data file.
+                    let rebuild_from =
+                        (!block_meta.is_split()).then(|| BlockReadInfo::from(block_meta.as_ref()));
+                    pruning_cost
+                        .measure_async(
+                            PruningCostKind::BlocksBloom,
+                            bloom_pruner.should_keep(
+                                &index_files,
+                                &block_meta.col_stats,
+                                rebuild_from.as_ref(),
+                            ),
+                        )
+                        .await
+                };
                 prune_result.keep = if limit_before_bloom {
                     keep_by_bloom
                 } else {
@@ -369,19 +392,18 @@ impl BlockPruner {
                 metrics_inc_bytes_block_inverted_index_pruning_before(block_meta.block_size);
                 pruning_stats.set_blocks_inverted_index_pruning_before(1);
 
-                let matched_rows = pruning_cost
+                prune_result.inverted_index_matches = pruning_cost
                     .measure_async(
                         PruningCostKind::BlocksInverted,
-                        inverted_index_pruner.should_keep(&block_meta.location.0, row_count),
+                        inverted_index_pruner.should_keep(
+                            &block_meta.location.0,
+                            block_meta.inverted_index_metas.as_deref(),
+                            row_count,
+                        ),
                     )
                     .await?;
 
-                if let Some((rows, scores)) = matched_rows {
-                    prune_result.matched_rows = Some(rows);
-                    prune_result.matched_scores = scores;
-                } else {
-                    prune_result.keep = false;
-                }
+                prune_result.keep = prune_result.inverted_index_matches.is_some();
 
                 if prune_result.keep {
                     metrics_inc_blocks_inverted_index_pruning_after(1);
@@ -400,15 +422,21 @@ impl BlockPruner {
                 metrics_inc_bytes_block_spatial_index_pruning_before(block_meta.block_size);
                 pruning_stats.set_blocks_spatial_index_pruning_before(1);
 
-                let start = Instant::now();
-                let should_prune = pruning_cost
-                    .measure_async(
-                        PruningCostKind::BlocksSpatial,
-                        spatial_index_pruner.should_prune(&block_meta),
-                    )
-                    .await?;
-                let elapsed = start.elapsed();
-                metrics_inc_block_spatial_index_pruning_milliseconds(elapsed.as_millis() as u64);
+                let should_prune = !filters_all_true
+                    && {
+                        let start = Instant::now();
+                        let should_prune = pruning_cost
+                            .measure_async(
+                                PruningCostKind::BlocksSpatial,
+                                spatial_index_pruner.should_prune(&block_meta),
+                            )
+                            .await?;
+                        let elapsed = start.elapsed();
+                        metrics_inc_block_spatial_index_pruning_milliseconds(
+                            elapsed.as_millis() as u64
+                        );
+                        should_prune
+                    };
                 prune_result.keep = !should_prune;
 
                 if prune_result.keep {
@@ -422,7 +450,10 @@ impl BlockPruner {
         if prune_result.keep {
             if let Some(virtual_column_pruner) = virtual_column_pruner {
                 prune_result.virtual_block_meta = virtual_column_pruner
-                    .prune_virtual_columns(&block_meta.virtual_block_meta)
+                    .prune_virtual_columns(
+                        &block_meta.virtual_block_meta,
+                        projected_virtual_schema.as_deref(),
+                    )
                     .await?;
             }
         }
@@ -435,12 +466,12 @@ impl BlockPruner {
         segment_location: SegmentLocation,
         block_metas: Arc<Vec<Arc<BlockMeta>>>,
         block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
+        projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
-        let range_pruner = self.pruning_ctx.range_pruner.clone();
 
         let start = Instant::now();
 
@@ -460,11 +491,16 @@ impl BlockPruner {
                 break;
             }
             let row_count = block_meta.row_count;
-            let range_input = RangeIndexInput::from_block_meta(block_meta.as_ref());
-            let keep_by_range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
-                range_pruner.should_keep(&range_input, Some(&block_meta.col_metas))
+            let range_input = RangeIndexInput::from_block_meta(
+                block_meta.as_ref(),
+                projected_virtual_schema.as_deref(),
+                self.pruning_ctx.virtual_predicate_refs.as_deref(),
+            );
+            let range = pruning_cost.measure(PruningCostKind::BlocksRange, || {
+                evaluate_range(&self.pruning_ctx, &range_input, &block_meta)
             });
-            if keep_by_range && limit_pruner.within_limit(row_count) {
+            drop(range_input);
+            if range.filters != RangeResult::Drop && limit_pruner.within_limit(row_count) {
                 // Perf.
                 {
                     metrics_inc_blocks_range_pruning_after(1);
@@ -488,10 +524,10 @@ impl BlockPruner {
                         block_location: block_meta.as_ref().location.0.clone(),
                         segment_location: segment_location.location.0.clone(),
                         snapshot_location: segment_location.snapshot_loc.clone(),
-                        matched_rows: None,
-                        matched_scores: None,
-                        vector_scores: None,
+                        inverted_index_matches: None,
+                        vector_index_matches: None,
                         virtual_block_meta: None,
+                        prewhere_all_true: range.prewhere_all_true,
                     },
                     block_meta.clone(),
                 ))
@@ -519,13 +555,14 @@ struct BlockPruneResult {
     keep: bool,
     // the page ranges should be kept in the block
     range: Option<Range<usize>>,
-    // the matched rows in the block (aligned with `matched_scores` when present)
-    // only used by inverted index search
-    matched_rows: Option<Vec<usize>>,
-    // optional scores for the matched rows
-    matched_scores: Option<Vec<F32>>,
+    // the rows matched by the inverted index
+    inverted_index_matches: Option<IndexMatches>,
     // the optional block meta of virtual columns
     virtual_block_meta: Option<VirtualBlockMetaIndex>,
+    // whether the statistics of the block show the pushed-down filters true for every row
+    filters_all_true: bool,
+    // see `BlockMetaIndex::prewhere_all_true`
+    prewhere_all_true: bool,
 }
 
 impl BlockPruneResult {
@@ -535,9 +572,10 @@ impl BlockPruneResult {
             block_location,
             keep: false,
             range: None,
-            matched_rows: None,
-            matched_scores: None,
+            inverted_index_matches: None,
             virtual_block_meta: None,
+            filters_all_true: false,
+            prewhere_all_true: false,
         }
     }
 
@@ -547,17 +585,40 @@ impl BlockPruneResult {
             block_location: block_meta_index.block_location.clone(),
             keep: true,
             range: block_meta_index.range.clone(),
-            matched_rows: block_meta_index.matched_rows.clone(),
-            matched_scores: block_meta_index.matched_scores.clone(),
+            inverted_index_matches: block_meta_index.inverted_index_matches.clone(),
             virtual_block_meta: block_meta_index.virtual_block_meta.clone(),
+            filters_all_true: false,
+            prewhere_all_true: block_meta_index.prewhere_all_true,
         }
     }
 
     fn apply_to_block_meta_index(self, mut block_meta_index: BlockMetaIndex) -> BlockMetaIndex {
         block_meta_index.range = self.range;
-        block_meta_index.matched_rows = self.matched_rows;
-        block_meta_index.matched_scores = self.matched_scores;
+        block_meta_index.inverted_index_matches = self.inverted_index_matches;
         block_meta_index.virtual_block_meta = self.virtual_block_meta;
         block_meta_index
+    }
+}
+
+/// What the statistics of a block show of the pushed-down filters and the prewhere filter.
+struct BlockRange {
+    filters: RangeResult,
+    prewhere_all_true: bool,
+}
+
+fn evaluate_range(
+    pruning_ctx: &PruningContext,
+    input: &RangeIndexInput,
+    block_meta: &BlockMeta,
+) -> BlockRange {
+    let metas = block_meta.column_metas();
+    let filters = pruning_ctx.range_pruner.evaluate(input, Some(&metas));
+    let prewhere_all_true = pruning_ctx
+        .prewhere_all_true
+        .as_ref()
+        .is_some_and(|prewhere| prewhere.evaluate(filters, input, Some(&metas)));
+    BlockRange {
+        filters,
+        prewhere_all_true,
     }
 }

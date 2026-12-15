@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use educe::Educe;
 use nom::Parser;
+use nom::branch::permutation;
 use nom_rule::rule;
 
 use super::sequence::sequence;
@@ -95,6 +96,28 @@ fn match_ident_text(text: &'static str) -> impl FnMut(Input) -> IResult<()> {
             )))
         }
     }
+}
+
+pub fn cluster_type(i: Input) -> IResult<ClusterType> {
+    alt((
+        value(ClusterType::Linear, rule! { LINEAR }),
+        value(ClusterType::Hilbert, rule! { HILBERT }),
+    ))
+    .parse(i)
+}
+
+/// Parse a cluster key together with its physical clustering type.
+pub fn cluster_option(i: Input) -> IResult<ClusterOption> {
+    map(
+        rule! {
+            #cluster_type? ~ "(" ~ #comma_separated_list1(expr) ~ ")"
+        },
+        |(cluster_type, _, cluster_exprs, _)| ClusterOption {
+            cluster_type: cluster_type.unwrap_or(ClusterType::Linear),
+            cluster_exprs,
+        },
+    )
+    .parse(i)
 }
 
 pub fn statement_body(i: Input) -> IResult<Statement> {
@@ -913,6 +936,117 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    let show_shares = map(
+        rule! { SHOW ~ SHARES ~ #show_options? },
+        |(_, _, show_options)| Statement::ShowShares(ShowSharesStmt { show_options }),
+    );
+
+    let desc_share = map(
+        rule! {
+            ( DESC | DESCRIBE ) ~ SHARE ~ #share_ref
+        },
+        |(_, _, name)| Statement::DescShare(DescShareStmt { name }),
+    );
+
+    let create_share = map_res(
+        rule! {
+            CREATE
+            ~ ( OR ~ ^REPLACE )?
+            ~ SHARE
+            ~ ( IF ~ ^NOT ~ ^EXISTS )?
+            ~ #ident
+            ~ ( CONNECTION ~ ^"=" ~ ^#ident )?
+            ~ ( COMMENT ~ ^"=" ~ ^#literal_string )?
+        },
+        |(_, opt_or_replace, _, opt_if_not_exists, name, connection, comment)| {
+            let create_option =
+                parse_create_option(opt_or_replace.is_some(), opt_if_not_exists.is_some())?;
+            Ok::<_, nom::Err<ErrorKind>>(Statement::CreateShare(CreateShareStmt {
+                create_option,
+                name,
+                connection: connection.map(|(_, _, connection)| connection),
+                comment: comment.map(|(_, _, comment)| comment),
+            }))
+        },
+    );
+
+    let drop_share = map(
+        rule! {
+            DROP ~ SHARE ~ ( IF ~ ^EXISTS )? ~ #ident
+        },
+        |(_, _, opt_if_exists, name)| {
+            Statement::DropShare(DropShareStmt {
+                if_exists: opt_if_exists.is_some(),
+                name,
+            })
+        },
+    );
+
+    let alter_share_add_remove = map(
+        rule! {
+            ALTER ~ SHARE ~ ( IF ~ ^EXISTS )? ~ #ident ~ #alter_add_share_accounts ~ #share_accounts
+        },
+        |(_, _, opt_if_exists, name, add, accounts)| {
+            let action = if add {
+                AlterShareAction::AddAccounts { accounts }
+            } else {
+                AlterShareAction::RemoveAccounts { accounts }
+            };
+            Statement::AlterShare(AlterShareStmt {
+                if_exists: opt_if_exists.is_some(),
+                name,
+                action,
+            })
+        },
+    );
+
+    let alter_share_set = map(
+        rule! {
+            ALTER ~ SHARE ~ ( IF ~ ^EXISTS )? ~ #ident ~ SET
+            ~ #share_accounts?
+            ~ ( CONNECTION ~ ^"=" ~ ^#ident )?
+            ~ ( COMMENT ~ ^"=" ~ ^#literal_string )?
+        },
+        |(_, _, opt_if_exists, name, _, accounts, connection, comment)| {
+            Statement::AlterShare(AlterShareStmt {
+                if_exists: opt_if_exists.is_some(),
+                name,
+                action: AlterShareAction::Set {
+                    accounts,
+                    connection: connection.map(|(_, _, connection)| connection),
+                    comment: comment.map(|(_, _, comment)| comment),
+                },
+            })
+        },
+    );
+    let alter_share = alt((alter_share_add_remove, alter_share_set));
+
+    let grant_share = map(
+        rule! {
+            GRANT ~ #priv_share_type ~ ON ~ #share_grant_object ~ TO ~ SHARE ~ #ident
+        },
+        |(_, privilege, _, object, _, _, share)| {
+            Statement::GrantShare(GrantShareStmt {
+                privilege,
+                object,
+                share,
+            })
+        },
+    );
+
+    let revoke_share = map(
+        rule! {
+            REVOKE ~ #priv_share_type ~ ON ~ #share_grant_object ~ FROM ~ SHARE ~ #ident
+        },
+        |(_, privilege, _, object, _, _, share)| {
+            Statement::RevokeShare(RevokeShareStmt {
+                privilege,
+                object,
+                share,
+            })
+        },
+    );
+
     let create_database = map_res(
         rule! {
             CREATE
@@ -920,13 +1054,24 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             ~ ( DATABASE | SCHEMA )
             ~ ( IF ~ ^NOT ~ ^EXISTS )?
             ~ #database_ref
+            ~ ( FROM ~ ^SHARE ~ ^#share_ref )?
             ~ ( ENGINE ~ ^"=" ~ ^#database_engine )?
             ~ ( OPTIONS ~ ^"(" ~ ^#sql_property_list ~ ^")" )?
         },
-        |(_, opt_or_replace, _, opt_if_not_exists, database, engine_opt, options_opt)| {
+        |(
+            _,
+            opt_or_replace,
+            _,
+            opt_if_not_exists,
+            database,
+            share_opt,
+            engine_opt,
+            options_opt,
+        )| {
             let create_option =
                 parse_create_option(opt_or_replace.is_some(), opt_if_not_exists.is_some())?;
 
+            let from_share = share_opt.map(|(_, _, share)| share);
             let engine = engine_opt.map(|(_, _, engine)| engine);
             let options = options_opt
                 .map(|(_, _, options, _)| options)
@@ -935,6 +1080,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             let statement = Statement::CreateDatabase(CreateDatabaseStmt {
                 create_option,
                 database,
+                from_share,
                 engine,
                 options,
             });
@@ -1145,7 +1291,8 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             ~ ( #engine )?
             ~ ( #uri_location )?
             ~ #create_table_partition_by?
-            ~ ( CLUSTER ~ ^BY ~ LINEAR? ~ ^"(" ~ ^#comma_separated_list1(expr) ~ ^")" )?
+            ~ ( CLUSTER ~ ^BY ~ ^#cluster_option )?
+            ~ ( TTL ~ ^#expr )?
             ~ ( #table_option )?
             ~ ( PROPERTIES ~  #connection_options )?
             ~ ( AS ~ ^#query )?
@@ -1162,6 +1309,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             uri_location,
             opt_partition_by,
             opt_cluster_by,
+            opt_ttl,
             opt_table_options,
             opt_table_properties,
             opt_as_query,
@@ -1186,9 +1334,8 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 source,
                 engine,
                 uri_location,
-                cluster_by: opt_cluster_by.map(|(_, _, _, _, exprs, _)| ClusterOption {
-                    cluster_exprs: exprs,
-                }),
+                cluster_by: opt_cluster_by.map(|(_, _, cluster_by)| cluster_by),
+                ttl: opt_ttl.map(|(_, ttl)| ttl),
                 table_options,
                 partition_by,
                 table_properties: opt_table_properties.map(|(_, properties)| properties),
@@ -1223,18 +1370,27 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             })
         },
     );
-    let alter_table = map(
-        rule! {
-            ALTER ~ TABLE ~ ( IF ~ ^EXISTS )? ~ #table_reference_only_with_branch ~ #alter_table_action
-        },
-        |(_, _, opt_if_exists, table_reference, action)| {
-            Statement::AlterTable(AlterTableStmt {
-                if_exists: opt_if_exists.is_some(),
-                table_reference,
-                action,
-            })
-        },
-    );
+    let alter_table = alt((
+        // Deprecated RECLUSTER syntax directly produces the canonical OPTIMIZE AST.
+        map(
+            rule! {
+                ALTER ~ TABLE ~ ( IF ~ ^EXISTS )? ~ #recluster_table
+            },
+            |(_, _, _, stmt)| Statement::OptimizeTable(stmt),
+        ),
+        map(
+            rule! {
+                ALTER ~ TABLE ~ ( IF ~ ^EXISTS )? ~ #table_reference_only ~ #alter_table_action
+            },
+            |(_, _, opt_if_exists, table_reference, action)| {
+                Statement::AlterTable(AlterTableStmt {
+                    if_exists: opt_if_exists.is_some(),
+                    table_reference,
+                    action,
+                })
+            },
+        ),
+    ));
     let rename_table = map(
         rule! {
             RENAME ~ TABLE ~ ( IF ~ ^EXISTS )? ~ #dot_separated_idents_1_to_3 ~ TO ~ #dot_separated_idents_1_to_3
@@ -1270,20 +1426,30 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             })
         },
     );
-    let optimize_table = map(
-        rule! {
-            OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #optimize_table_action ~ ( LIMIT ~ #literal_u64 )?
-        },
-        |(_, _, (catalog, database, table), action, opt_limit)| {
-            Statement::OptimizeTable(OptimizeTableStmt {
-                catalog,
-                database,
-                table,
-                action,
-                limit: opt_limit.map(|(_, limit)| limit),
-            })
-        },
-    );
+    let optimize_table = alt((
+        map(
+            rule! {
+                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_2 ~ PURGE
+            },
+            |(_, _, (database, table), _)| {
+                Statement::VacuumTable(VacuumTableStmt { database, table })
+            },
+        ),
+        map(
+            rule! {
+                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #optimize_table_action ~ ( LIMIT ~ #literal_u64 )?
+            },
+            |(_, _, (catalog, database, table), action, opt_limit)| {
+                Statement::OptimizeTable(OptimizeTableStmt {
+                    catalog,
+                    database,
+                    table,
+                    action,
+                    limit: opt_limit.map(|(_, limit)| limit),
+                })
+            },
+        ),
+    ));
     let vacuum_temp_files = map(
         rule! {
             VACUUM ~ TEMPORARY ~ FILES ~ (RETAIN ~ #literal_duration)? ~ (LIMIT ~ #literal_u64)?
@@ -1297,30 +1463,42 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let vacuum_table = map(
         rule! {
-            VACUUM ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #vacuum_table_option
+            VACUUM ~ TABLE ~ #dot_separated_idents_1_to_2
         },
-        |(_, _, (catalog, database, table), option)| {
-            Statement::VacuumTable(VacuumTableStmt {
-                catalog,
-                database,
-                table,
-                option,
+        |(_, _, (database, table))| Statement::VacuumTable(VacuumTableStmt { database, table }),
+    );
+    let vacuum_tables = map(
+        rule! {
+            VACUUM ~ TABLES ~ (FROM ~ ^#ident)?
+        },
+        |(_, _, database)| {
+            Statement::VacuumTables(VacuumTablesStmt {
+                database: database.map(|(_, database)| database),
             })
         },
     );
+    let vacuum_all = value(Statement::VacuumAll(VacuumAllStmt), rule! { VACUUM ~ ALL });
     let vacuum_drop_table = map(
         rule! {
-            VACUUM ~ DROP ~ TABLE ~ (FROM ~ ^#dot_separated_idents_1_to_2)? ~ #vacuum_drop_table_option
+            VACUUM ~ DROP ~ TABLE ~ (FROM ~ ^#ident)? ~ (LIMIT ~ #literal_u64)?
         },
-        |(_, _, _, database_option, option)| {
-            let (catalog, database) = database_option.map_or_else(
-                || (None, None),
-                |(_, catalog_database)| (catalog_database.0, Some(catalog_database.1)),
-            );
+        // `LIMIT` is accepted for compatibility with clients that still send the
+        // legacy `VACUUM DROP TABLE [FROM db] LIMIT n` syntax; the value is ignored.
+        |(_, _, _, database_option, _limit)| {
             Statement::VacuumDropTable(VacuumDropTableStmt {
-                catalog,
-                database,
-                option,
+                database: database_option.map(|(_, database)| database),
+            })
+        },
+    );
+    let dropped_keyword = match_ident_text("DROPPED");
+    let objects_keyword = match_ident_text("OBJECTS");
+    let vacuum_dropped_objects = map(
+        rule! {
+            VACUUM ~ #dropped_keyword ~ #objects_keyword ~ (FROM ~ ^#ident)?
+        },
+        |(_, _, _, database_option)| {
+            Statement::VacuumDropTable(VacuumDropTableStmt {
+                database: database_option.map(|(_, database)| database),
             })
         },
     );
@@ -1613,49 +1791,145 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
-    let create_index = map_res(
+    let create_materialized_view = map_res(
         rule! {
-            CREATE
-            ~ ( OR ~ ^REPLACE )?
-            ~ ASYNC?
-            ~ AGGREGATING ~ INDEX
-            ~ ( IF ~ ^NOT ~ ^EXISTS )?
-            ~ #ident
+            CREATE ~ ( OR ~ ^REPLACE )? ~ MATERIALIZED ~ ^VIEW ~ ( IF ~ ^NOT ~ ^EXISTS )?
+            ~ #dot_separated_idents_1_to_3
+            ~ ( "(" ~ #comma_separated_list1(ident) ~ ")" )?
+            ~ ( CLUSTER ~ ^BY ~ ^#cluster_option )?
+            ~ ( COMMENT ~ ^"=" ~ ^#literal_string )?
+            ~ (#table_option)?
             ~ AS ~ #query
         },
-        |(_, opt_or_replace, opt_async, _, _, opt_if_not_exists, index_name, _, query)| {
+        |(
+            _,
+            opt_or_replace,
+            _,
+            _,
+            opt_if_not_exists,
+            (catalog, database, view),
+            opt_columns,
+            opt_cluster_by,
+            opt_comment,
+            opt_table_options,
+            _,
+            query,
+        )| {
             let create_option =
                 parse_create_option(opt_or_replace.is_some(), opt_if_not_exists.is_some())?;
-            Ok(Statement::CreateIndex(CreateIndexStmt {
-                index_type: TableIndexType::Aggregating,
-                create_option,
-                index_name,
-                query: Box::new(query),
-                sync_creation: opt_async.is_none(),
-            }))
+            Ok(Statement::CreateMaterializedView(
+                CreateMaterializedViewStmt {
+                    create_option,
+                    catalog,
+                    database,
+                    view,
+                    columns: opt_columns
+                        .map(|(_, columns, _)| columns)
+                        .unwrap_or_default(),
+                    cluster_by: opt_cluster_by.map(|(_, _, cluster_by)| cluster_by),
+                    comment: opt_comment.map(|(_, _, comment)| comment),
+                    table_options: opt_table_options.unwrap_or_default(),
+                    query: Box::new(query),
+                },
+            ))
         },
     );
-
-    let drop_index = map(
+    let alter_materialized_view = alt((
+        // Keep ALTER MATERIALIZED VIEW ... RECLUSTER as the same compatibility alias.
+        map(
+            rule! {
+                ALTER ~ MATERIALIZED ~ ^VIEW ~ #recluster_table
+            },
+            |(_, _, _, stmt)| Statement::OptimizeTable(stmt),
+        ),
+        map(
+            rule! {
+                ALTER ~ MATERIALIZED ~ ^VIEW ~ #dot_separated_idents_1_to_3 ~ #alter_table_action
+            },
+            |(_, _, _, (catalog, database, view), action)| {
+                Statement::AlterMaterializedView(AlterMaterializedViewStmt {
+                    catalog,
+                    database,
+                    view,
+                    action,
+                })
+            },
+        ),
+    ));
+    let drop_materialized_view = map(
         rule! {
-            DROP ~ AGGREGATING ~ INDEX ~ ( IF ~ ^EXISTS )? ~ #ident
+            DROP ~ MATERIALIZED ~ ^VIEW ~ ( IF ~ ^EXISTS )? ~ #dot_separated_idents_1_to_3
         },
-        |(_, _, _, opt_if_exists, index)| {
-            Statement::DropIndex(DropIndexStmt {
+        |(_, _, _, opt_if_exists, (catalog, database, view))| {
+            Statement::DropMaterializedView(DropMaterializedViewStmt {
                 if_exists: opt_if_exists.is_some(),
-                index,
+                catalog,
+                database,
+                view,
             })
         },
     );
-
-    let refresh_index = map(
+    let refresh_materialized_view = map(
         rule! {
-            REFRESH ~ AGGREGATING ~ INDEX ~ #ident ~ ( LIMIT ~ #literal_u64 )?
+            REFRESH ~ MATERIALIZED ~ ^VIEW ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
         },
-        |(_, _, _, index, opt_limit)| {
-            Statement::RefreshIndex(RefreshIndexStmt {
-                index,
-                limit: opt_limit.map(|(_, limit)| limit),
+        |(_, _, _, (catalog, database, view), limit)| {
+            Statement::RefreshMaterializedView(RefreshMaterializedViewStmt {
+                catalog,
+                database,
+                view,
+                limit: limit.map(|(_, value)| value),
+            })
+        },
+    );
+    let refresh_dynamic_table = map(
+        rule! {
+            REFRESH ~ DYNAMIC ~ TABLE ~ #dot_separated_idents_1_to_3
+        },
+        |(_, _, _, (catalog, database, table))| {
+            Statement::RefreshDynamicTable(RefreshDynamicTableStmt {
+                catalog,
+                database,
+                table,
+            })
+        },
+    );
+    let refresh_lineage = map(
+        rule! {
+            REFRESH ~ LINEAGE ~ ^FOR ~ ^ALL ~ ^VIEWS ~ ( DRY ~ ^RUN )?
+        },
+        |(_, _, _, _, _, dry_run)| {
+            Statement::RefreshLineage(RefreshLineageStmt {
+                dry_run: dry_run.is_some(),
+            })
+        },
+    );
+    let show_create_materialized_view = map(
+        rule! {
+            SHOW ~ CREATE ~ MATERIALIZED ~ ^VIEW ~ #dot_separated_idents_1_to_3
+        },
+        |(_, _, _, _, (catalog, database, view))| {
+            Statement::ShowCreateMaterializedView(ShowCreateMaterializedViewStmt {
+                catalog,
+                database,
+                view,
+            })
+        },
+    );
+    let show_materialized_views = map(
+        rule! {
+            SHOW ~ MATERIALIZED ~ ^VIEWS ~ ( ( FROM | IN ) ~ #dot_separated_idents_1_to_2 )? ~ #show_limit?
+        },
+        |(_, _, _, ctl_db, limit)| {
+            let (catalog, database) = match ctl_db {
+                Some((_, (Some(c), d))) => (Some(c), Some(d)),
+                Some((_, (None, d))) => (None, Some(d)),
+                _ => (None, None),
+            };
+            Statement::ShowMaterializedViews(ShowMaterializedViewsStmt {
+                catalog,
+                database,
+                limit,
             })
         },
     );
@@ -1968,7 +2242,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let revoke = map(
         rule! {
-            REVOKE ~ #grant_source ~ FROM ~ #grant_option
+            REVOKE ~ #revoke_source ~ FROM ~ #grant_option
         },
         |(_, source, _, grant_option)| {
             Statement::Revoke(RevokeStmt {
@@ -2207,6 +2481,86 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    let network_rule_options = permutation((
+        map(rule! { TYPE ~ "=" ~ #ident }, |(_, _, rule_type)| rule_type),
+        map(rule! { MODE ~ "=" ~ #ident }, |(_, _, mode)| mode),
+        map(
+            rule! { VALUE_LIST ~ "=" ~ "(" ~ #comma_separated_list1(literal_string) ~ ")" },
+            |(_, _, _, values, _)| values,
+        ),
+    ));
+    let create_network_rule = map_res(
+        rule! { CREATE ~ (OR ~ REPLACE)? ~ NETWORK ~ RULE ~ (IF ~ NOT ~ EXISTS)? ~ #ident ~ #network_rule_options },
+        |(_, replace, _, _, exists, name, (rule_type, mode, values))| {
+            Ok(Statement::ExternalAccess(
+                ExternalAccessStmt::CreateNetworkRule {
+                    name,
+                    create_option: parse_create_option(replace.is_some(), exists.is_some())?,
+                    rule_type,
+                    mode,
+                    values,
+                },
+            ))
+        },
+    );
+    let alter_network_rule = map(
+        rule! { ALTER ~ NETWORK ~ RULE ~ (IF ~ EXISTS)? ~ #ident ~ SET ~ VALUE_LIST ~ "=" ~ "(" ~ #comma_separated_list1(literal_string) ~ ")" },
+        |(_, _, _, exists, name, _, _, _, _, values, _)| {
+            Statement::ExternalAccess(ExternalAccessStmt::AlterNetworkRule {
+                name,
+                if_exists: exists.is_some(),
+                values,
+            })
+        },
+    );
+    let drop_network_rule = map(
+        rule! { DROP ~ NETWORK ~ RULE ~ (IF ~ EXISTS)? ~ #ident },
+        |(_, _, _, exists, name)| {
+            Statement::ExternalAccess(ExternalAccessStmt::DropNetworkRule {
+                name,
+                if_exists: exists.is_some(),
+            })
+        },
+    );
+    let create_external_access = map_res(
+        rule! { CREATE ~ (OR ~ REPLACE)? ~ EXTERNAL ~ ACCESS ~ INTEGRATION ~ (IF ~ NOT ~ EXISTS)? ~ #ident ~ #external_access_options },
+        |(_, replace, _, _, _, exists, name, (rules, enabled))| {
+            let (Some(rules), Some(enabled)) = (rules, enabled) else {
+                return Err(nom::Err::Failure(ErrorKind::other(
+                    "Expected ALLOWED_NETWORK_RULES and ENABLED",
+                )));
+            };
+            Ok(Statement::ExternalAccess(
+                ExternalAccessStmt::CreateIntegration {
+                    name,
+                    create_option: parse_create_option(replace.is_some(), exists.is_some())?,
+                    rules,
+                    enabled,
+                },
+            ))
+        },
+    );
+    let alter_external_access = map(
+        rule! { ALTER ~ EXTERNAL ~ ACCESS ~ INTEGRATION ~ (IF ~ EXISTS)? ~ #ident ~ SET ~ #external_access_options },
+        |(_, _, _, _, exists, name, _, (rules, enabled))| {
+            Statement::ExternalAccess(ExternalAccessStmt::AlterIntegration {
+                name,
+                if_exists: exists.is_some(),
+                rules,
+                enabled,
+            })
+        },
+    );
+    let drop_external_access = map(
+        rule! { DROP ~ (EXTERNAL ~ ACCESS)? ~ INTEGRATION ~ (IF ~ EXISTS)? ~ #ident },
+        |(_, _, _, exists, name)| {
+            Statement::ExternalAccess(ExternalAccessStmt::DropIntegration {
+                name,
+                if_exists: exists.is_some(),
+            })
+        },
+    );
+
     // connections
     let connection_opt = connection_opt("=");
     let create_connection = map_res(
@@ -2257,6 +2611,13 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         |(_, _, name)| Statement::DescribeConnection(DescribeConnectionStmt { name }),
     );
 
+    let show_create_connection = map(
+        rule! {
+            SHOW ~ CREATE ~ CONNECTION ~ #ident
+        },
+        |(_, _, _, name)| Statement::ShowCreateConnection(ShowCreateConnectionStmt { name }),
+    );
+
     let show_connections = map(
         rule! {
             SHOW ~ CONNECTIONS
@@ -2283,18 +2644,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         |(_, name, _, args, _)| Statement::Call(CallStmt { name, args }),
     );
 
-    let vacuum_temporary_tables = map(
-        rule! {
-            VACUUM ~ TEMPORARY ~ TABLES ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, _, _, opt_limit)| {
-            Statement::Call(CallStmt {
-                name: Identifier::from_name(None, "fuse_vacuum_temporary_table"),
-                args: opt_limit.map(|v| v.1.to_string()).into_iter().collect(),
-            })
-        },
-    );
-
     let presign = map(
         rule! {
             PRESIGN ~ ( #presign_action )?
@@ -2305,7 +2654,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             let mut presign_stmt = PresignStmt {
                 action: action.unwrap_or_default(),
                 location,
-                expire: Duration::from_secs(3600),
+                expire: None,
                 content_type: None,
             };
             for opt in opts {
@@ -2613,6 +2962,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             ~ TYPE ~ "=" ~ #ident
             ~ ENABLED ~ "=" ~ #literal_bool
             ~ #notification_webhook_clause?
+            ~ ( WEBHOOK_BODY_TEMPLATE ~ ^"=" ~ ^#literal_string )?
             ~ ( (COMMENT | COMMENTS) ~ ^"=" ~ ^#literal_string )?
         },
         |(
@@ -2628,6 +2978,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             _,
             enabled,
             webhook,
+            body_template,
             comment,
         )| {
             Statement::CreateNotification(CreateNotificationStmt {
@@ -2636,6 +2987,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 notification_type: notification_type.to_string(),
                 enabled,
                 webhook_opts: webhook,
+                webhook_body_template: body_template.map(|(_, _, template)| template),
                 comments: comment.map(|(_, _, comments)| comments),
             })
         },
@@ -2903,6 +3255,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 | #show_databases : "`SHOW [FULL] DATABASES [(FROM | IN) <catalog>] [<show_limit>]`"
                 | #show_drop_databases : "`SHOW DROP DATABASES [FROM <database>] [<show_limit>]`"
                 | #show_create_database : "`SHOW CREATE DATABASE <database>`"
+                | #show_shares : "`SHOW SHARES [LIKE '<pattern>'] [LIMIT <rows>]`"
             )
             | (
                 #show_tables : "`SHOW [FULL] TABLES [FROM <database>] [<show_limit>]`"
@@ -2913,6 +3266,8 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 | #show_tables_status : "`SHOW TABLES STATUS [FROM <database>] [<show_limit>]`"
                 | #show_drop_tables_status : "`SHOW DROP TABLES [FROM <database>]`"
                 | #show_views : "`SHOW [FULL] VIEWS [FROM <database>] [<show_limit>]`"
+                | #show_materialized_views : "`SHOW MATERIALIZED VIEWS [FROM [<catalog>.]<database>] [<show_limit>]`"
+                | #show_create_materialized_view : "`SHOW CREATE MATERIALIZED VIEW [<database>.]<view>`"
                 | #show_virtual_columns : "`SHOW VIRTUAL COLUMNS FROM <table> [FROM|IN <catalog>.<database>] [<show_limit>]`"
             )
             | (
@@ -2923,6 +3278,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 | #show_roles : "`SHOW ROLES`"
                 | #show_grants : "`SHOW GRANTS {FOR  { ROLE <role_name> | USER <user> }] | ON {DATABASE <db_name> | TABLE <db_name>.<table_name>} }`"
                 | #show_connections: "`SHOW CONNECTIONS`"
+                | #show_create_connection: "`SHOW CREATE CONNECTION <connection_name>`"
                 | #show_file_formats: "`SHOW FILE FORMATS`"
                 | #show_network_policies: "`SHOW NETWORK POLICIES`"
                 | #show_password_policies: "`SHOW PASSWORD POLICIES [<show_options>]`"
@@ -2967,14 +3323,16 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ABORT | ROLLBACK => rule!(#abort).parse(i),
         TRUNCATE => rule!(#truncate_table : "`TRUNCATE TABLE [<database>.]<table>`"
             ).parse(i),
-        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE [<database>.]<table> (ALL | PURGE | COMPACT [SEGMENT])`"
+        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
             ).parse(i),
         VACUUM => rule!(
-            #vacuum_temp_files : "VACUUM TEMPORARY FILES [RETAIN number SECONDS|DAYS] [LIMIT number]"
-            | #vacuum_table : "`VACUUM TABLE [<database>.]<table> [RETAIN number HOURS] [DRY RUN | DRY RUN SUMMARY]`"
-            | #vacuum_drop_table : "`VACUUM DROP TABLE [FROM [<catalog>.]<database>] [RETAIN number HOURS] [DRY RUN | DRY RUN SUMMARY]`"
+            #vacuum_all : "`VACUUM ALL`"
+            | #vacuum_temp_files : "VACUUM TEMPORARY FILES [RETAIN number SECONDS|DAYS] [LIMIT number]"
+            | #vacuum_tables : "`VACUUM TABLES [FROM <database>]`"
+            | #vacuum_table : "`VACUUM TABLE [<database>.]<table>`"
+            | #vacuum_drop_table : "`VACUUM DROP TABLE [FROM <database>]`"
+            | #vacuum_dropped_objects : "`VACUUM DROPPED OBJECTS [FROM <database>]`"
             | #vacuum_virtual_column : "`VACUUM VIRTUAL COLUMN FROM [<database>.]<table>`"
-            | #vacuum_temporary_tables
         ).parse(i),
         ANALYZE => rule!(#analyze_table : "`ANALYZE TABLE [<database>.]<table>`"
             ).parse(i),
@@ -2987,7 +3345,9 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ATTACH => rule!(#attach_table : "`ATTACH TABLE [<database>.]<table> <uri>`"
             ).parse(i),
         REFRESH => rule!(
-            #refresh_index: "`REFRESH <index_type> INDEX <index> [LIMIT <limit>]`"
+            #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
+            | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
+            | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
         ).parse(i),
@@ -2995,7 +3355,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             ).parse(i),
         REMOVE => rule!(#remove_stage: "`REMOVE @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),
-        PRESIGN => rule!(#presign: "`PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = 3600]`"
+        PRESIGN => rule!(#presign: "`PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = <seconds>]`"
             ).parse(i),
         CALL => rule!(
             #call: "`CALL <procedure_name>(<parameter>, ...)`"
@@ -3006,10 +3366,13 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #execute_immediate : "`EXECUTE IMMEDIATE $$ <script> $$`"
         ).parse(i),
         GRANT => rule!(
-            #grant : "`GRANT { ROLE <role_name> | schemaObjectPrivileges | ALL [ PRIVILEGES ] ON <privileges_level> } TO { [ROLE <role_name>] | [USER] <user> }`"
+            #grant_share : "`GRANT { USAGE ON DATABASE <db> | SELECT ON TABLE [<db>.]<table> } TO SHARE <share>`"
+            | #grant : "`GRANT { ROLE <role_name> | schemaObjectPrivileges | ALL [ PRIVILEGES ] ON <privileges_level> } TO { [ROLE <role_name>] | [USER] <user> }`"
             | #grant_ownership : "GRANT OWNERSHIP ON <privileges_level> TO ROLE <role_name>"
         ).parse(i),
-        REVOKE => rule!(#revoke : "`REVOKE { ROLE <role_name> | schemaObjectPrivileges | ALL [ PRIVILEGES ] ON <privileges_level> } FROM { [ROLE <role_name>] | [USER] <user> }`"
+        REVOKE => rule!(
+            #revoke_share : "`REVOKE { USAGE ON DATABASE <db> | SELECT ON TABLE [<db>.]<table> } FROM SHARE <share>`"
+            | #revoke : "`REVOKE { ROLE <role_name> | schemaObjectPrivileges | ALL [ PRIVILEGES ] ON <privileges_level> } FROM { [ROLE <role_name>] | [USER] <user> }`"
             ).parse(i),
         COMMENT => rule!(#comment).parse(i),
         DESC | DESCRIBE => rule!(
@@ -3026,6 +3389,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #desc_connection: "`DESC | DESCRIBE CONNECTION  <connection_name>`"
             | #describe_procedure : "`DESC PROCEDURE <procedure_name>()`"
             | #describe_stream : "`DESCRIBE STREAM [<database>.]<stream>`"
+            | #desc_share : "`DESC[RIBE] SHARE [<provider_tenant>.]<share>`"
             | #describe_table : "`DESCRIBE [<database>.]<table>`"
             | #sequence
         ).parse(i),
@@ -3045,11 +3409,12 @@ AS
                 | #create_warehouse: "`CREATE WAREHOUSE <warehouse> [(ASSIGN <node_size> NODES [FROM <node_group>] [, ...])] WITH [warehouse_size = <warehouse_size>]`"
                 | #create_worker: "`CREATE WORKER [IF NOT EXISTS] <name> [WITH <key>=<value> [, ...]]`"
                 | #create_workload_group: "`CREATE WORKLOAD GROUP [IF NOT EXISTS] <name> WITH [<workload_group_quotas>]`"
-                | #create_database : "`CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] <database> [ENGINE = <engine>]`"
+                | #create_share : "`CREATE [OR REPLACE] SHARE [IF NOT EXISTS] <name> [CONNECTION = <connection>] [COMMENT = '<string_literal>']`"
+                | #create_database : "`CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] <database> [FROM SHARE <provider>.<share>] [ENGINE = <engine>]`"
                 | #create_table : "`CREATE [OR REPLACE] TABLE [IF NOT EXISTS] [<database>.]<table> [<source>] [<table_options>]`"
                 | #create_dictionary : "`CREATE [OR REPLACE] DICTIONARY [IF NOT EXISTS] <dictionary_name> [(<column>, ...)] PRIMARY KEY [<primary_key>, ...] SOURCE (<source_name> ([<source_options>])) [COMMENT <comment>] `"
                 | #create_view : "`CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] AS SELECT ...`"
-                | #create_index: "`CREATE [OR REPLACE] AGGREGATING INDEX [IF NOT EXISTS] <index> AS SELECT ...`"
+                | #create_materialized_view : "`CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] [CLUSTER BY [LINEAR] (...)] [COMMENT = '<string_literal>'] AS SELECT ...`"
                 | #create_table_index: "`CREATE [OR REPLACE] <index_type> INDEX [IF NOT EXISTS] <index> ON [<database>.]<table>(<column>, ...)`"
             )
             | (
@@ -3069,6 +3434,8 @@ AS
     ENABLED = <bool>
     [ WEBHOOK = ( url = <string_literal>, method = <string_literal>, authorization_header = <string_literal> ) ]
     [ COMMENT = '<string_literal>' ]`"
+                | #create_network_rule: "CREATE NETWORK RULE"
+                | #create_external_access: "CREATE EXTERNAL ACCESS INTEGRATION"
                 | #create_connection: "`CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] <connection_name> STORAGE_TYPE = <type> <storage_configs>`"
                 | #create_row_access : "`CREATE ROW ACCESS POLICY [ IF NOT EXISTS ] <name> AS ( <arg_name> <arg_type> [ , ... ] ) RETURNS BOOLEAN -> <body> [ COMMENT = '<string_literal>' ]`"
                 | #create_user : "`CREATE [OR REPLACE] USER [IF NOT EXISTS] '<username>' IDENTIFIED [WITH <auth_type>] [BY <password>] [WITH <user_option>, ...]`"
@@ -3093,11 +3460,12 @@ AS
                 | #drop_worker: "`DROP WORKER [IF EXISTS] <name>`"
                 | #drop_warehouse_cluster: "`ALTER WAREHOUSE <warehouse> DROP CLUSTER <cluster>`"
                 | #drop_workload_group: "`DROP WORKLOAD GROUP [ IF EXISTS ] <name>`"
+                | #drop_share : "`DROP SHARE [IF EXISTS] <name>`"
                 | #drop_database : "`DROP DATABASE [IF EXISTS] <database>`"
                 | #drop_table : "`DROP TABLE [IF EXISTS] [<database>.]<table>`"
                 | #drop_dictionary : "`DROP DICTIONARY [IF EXISTS] <dictionary_name>`"
                 | #drop_view : "`DROP VIEW [IF EXISTS] [<database>.]<view>`"
-                | #drop_index: "`DROP <index_type> INDEX [IF EXISTS] <index>`"
+                | #drop_materialized_view : "`DROP MATERIALIZED VIEW [IF EXISTS] [<database>.]<view>`"
                 | #drop_table_index: "`DROP <index_type> INDEX [IF EXISTS] <index> ON [<database>.]<table>`"
             )
             | (
@@ -3106,6 +3474,8 @@ AS
                 | #drop_file_format: "`DROP FILE FORMAT  [ IF EXISTS ] <format_name>`"
                 | #drop_pipe : "`DROP PIPE [ IF EXISTS ] <name>`"
                 | #drop_notification : "`DROP NOTIFICATION INTEGRATION [ IF EXISTS ] <name>`"
+                | #drop_network_rule: "DROP NETWORK RULE"
+                | #drop_external_access: "DROP EXTERNAL ACCESS INTEGRATION"
                 | #drop_connection: "`DROP CONNECTION [IF EXISTS] <connection_name>`"
                 | #drop_row_access : "`DROP ROW ACCESS POLICY [ IF EXISTS ] <name>`"
                 | #drop_user : "`DROP USER [IF EXISTS] '<username>'`"
@@ -3134,7 +3504,11 @@ AS
             | #alter_object_tags: "`ALTER {DATABASE | TABLE | STAGE | USER | ROLE | CONNECTION | VIEW | STREAM | FUNCTION | PROCEDURE} ... SET TAG <name> = '<value>' [, ...] | UNSET TAG <name> [, ...]`"
             | #alter_stage : "`ALTER STAGE [IF EXISTS] <name> SET <option> [, ...] | UNSET <option> [, ...]`"
             | #alter_database : "`ALTER DATABASE [IF EXISTS] <action>`"
-            | #alter_table : "`ALTER TABLE [<database>.]<table> <action>`"
+            | (
+                #alter_materialized_view : "`ALTER MATERIALIZED VIEW [<database>.]<view> {CLUSTER BY (...) | DROP CLUSTER KEY | RECLUSTER [FINAL] [LIMIT <limit>] | SET OPTIONS (...) | UNSET OPTIONS ... | COMMENT = '<string_literal>'}`"
+                | #alter_share : "`ALTER SHARE [IF EXISTS] <name> { ADD | REMOVE } ACCOUNTS = <tenant> [, ...] | SET [ACCOUNTS = <tenant> [, ...]] [CONNECTION = <connection>] [COMMENT = '<string_literal>']`"
+                | #alter_table : "`ALTER TABLE [<database>.]<table> <action>`"
+            )
             | #alter_view : "`ALTER VIEW [<database>.]<view> [(<column>, ...)] AS SELECT ...`"
             | #alter_user : "`ALTER USER ('<username>' | USER()) [IDENTIFIED [WITH <auth_type>] [BY <password>]] [WITH <user_option>, ...]`"
             | #alter_role : "`ALTER ROLE [IF EXISTS] <role_name> SET COMMENT = '<string_literal>' | UNSET COMMENT`"
@@ -3142,7 +3516,11 @@ AS
             | #alter_network_policy: "`ALTER NETWORK POLICY [IF EXISTS] name SET [ALLOWED_IP_LIST = ('ip1' [, 'ip2'])] [BLOCKED_IP_LIST = ('ip1' [, 'ip2'])] [COMMENT = '<string_literal>']`"
             | #alter_password_policy: "`ALTER PASSWORD POLICY [IF EXISTS] name SET [PASSWORD_MIN_LENGTH = <u64_literal>] ... [COMMENT = '<string_literal>']`"
             | #alter_pipe : "`ALTER PIPE [ IF EXISTS ] <name> SET <option> = <value>` | REFRESH <option> = <value>`"
-            | #alter_notification : "`ALTER NOTIFICATION INTEGRATION [ IF EXISTS ] <name> SET <option> = <value>`"
+            | (
+                #alter_network_rule: "ALTER NETWORK RULE"
+                | #alter_external_access: "ALTER EXTERNAL ACCESS INTEGRATION"
+                | #alter_notification : "`ALTER NOTIFICATION INTEGRATION [ IF EXISTS ] <name> SET <option> = <value>`"
+            )
         ).parse(i),
         RENAME => rule!(
             #rename_warehouse: "`RENAME WAREHOUSE <warehouse> TO <new_warehouse>`"
@@ -3167,6 +3545,34 @@ pub fn statement(i: Input) -> IResult<StatementWithFormat> {
             format: opt_format.map(|(_, format)| format.name),
         },
     )
+    .parse(i)
+}
+
+fn external_access_options(i: Input) -> IResult<(Option<Vec<Identifier>>, Option<bool>)> {
+    let rules = map(
+        rule! { ALLOWED_NETWORK_RULES ~ "=" ~ "(" ~ #comma_separated_list1(ident) ~ ")" },
+        |(_, _, _, rules, _)| (Some(rules), None),
+    );
+    let enabled = map(
+        rule! { ENABLED ~ "=" ~ #literal_bool },
+        |(_, _, enabled)| (None, Some(enabled)),
+    );
+    map_res(rule! { (#rules | #enabled)+ }, |options| {
+        let mut rules = None;
+        let mut enabled = None;
+        for (new_rules, new_enabled) in options {
+            if (rules.is_some() && new_rules.is_some())
+                || (enabled.is_some() && new_enabled.is_some())
+            {
+                return Err(nom::Err::Failure(ErrorKind::other(
+                    "Duplicate external access integration option",
+                )));
+            }
+            rules = rules.or(new_rules);
+            enabled = enabled.or(new_enabled);
+        }
+        Ok((rules, enabled))
+    })
     .parse(i)
 }
 
@@ -3846,6 +4252,13 @@ pub fn role_name(i: Input) -> IResult<String> {
 }
 
 pub fn grant_source(i: Input) -> IResult<AccountMgrSource> {
+    let materialized_view_select = map(
+        rule! { SELECT ~ ON ~ MATERIALIZED ~ VIEW ~ #materialized_view_grant_level },
+        |(_, _, _, _, level)| AccountMgrSource::Privs {
+            privileges: vec![UserPrivilegeType::Select],
+            level,
+        },
+    );
     let role = map(
         rule! {
             ROLE ~ #role_name
@@ -3866,6 +4279,20 @@ pub fn grant_source(i: Input) -> IResult<AccountMgrSource> {
         |(_, _, _, level)| AccountMgrSource::ALL { level },
     );
 
+    let integration_all_privs = map(
+        rule! { ALL ~ PRIVILEGES? ~ ON ~ INTEGRATION ~ #ident },
+        |(_, _, _, _, name)| AccountMgrSource::Privs {
+            privileges: vec![UserPrivilegeType::Usage],
+            level: AccountMgrLevel::Integration(name),
+        },
+    );
+    let integration_privs = map(
+        rule! { USAGE ~ ON ~ INTEGRATION ~ #ident },
+        |(_, _, _, name)| AccountMgrSource::Privs {
+            privileges: vec![UserPrivilegeType::Usage],
+            level: AccountMgrLevel::Integration(name),
+        },
+    );
     let udf_privs = map(
         rule! {
             USAGE ~ ON ~ UDF ~ #ident
@@ -4024,9 +4451,12 @@ pub fn grant_source(i: Input) -> IResult<AccountMgrSource> {
 
     rule!(
         #role : "ROLE <role_name>"
+        | #materialized_view_select : "SELECT ON MATERIALIZED VIEW [<database>.]<view>"
         | #warehouse_all_privs: "ALL [ PRIVILEGES ] ON WAREHOUSE <warehouse_name>"
         | #connection_all_privs: "ALL [ PRIVILEGES ] ON CONNECTION <connection_name>"
         | #seq_all_privs: "ALL [ PRIVILEGES ] ON SEQUENCE <seq_name>"
+        | #integration_all_privs: "ALL [ PRIVILEGES ] ON INTEGRATION <name>"
+        | #integration_privs: "USAGE ON INTEGRATION <name>"
         | #udf_privs: "USAGE ON UDF <udf_name>"
         | #warehouse_privs: "USAGE ON WAREHOUSE <warehouse_name>"
         | #connection_privs: "ACCESS CONNECTION ON CONNECTION <connection_name>"
@@ -4045,6 +4475,25 @@ pub fn grant_source(i: Input) -> IResult<AccountMgrSource> {
     .parse(i)
 }
 
+fn materialized_view_grant_level(i: Input) -> IResult<AccountMgrLevel> {
+    map_res(grant_level, |level| match level {
+        AccountMgrLevel::Table(database, table) => {
+            Ok(AccountMgrLevel::MaterializedView(database, table))
+        }
+        _ => Err(nom::Err::Error(ErrorKind::other(
+            "expected a materialized view name, not a wildcard or another object type",
+        ))),
+    })(i)
+}
+
+fn revoke_source(i: Input) -> IResult<AccountMgrSource> {
+    let materialized_view_all = map(
+        rule! { ALL ~ PRIVILEGES? ~ ON ~ MATERIALIZED ~ VIEW ~ #materialized_view_grant_level },
+        |(_, _, _, _, _, level)| AccountMgrSource::ALL { level },
+    );
+    rule!(#materialized_view_all | #grant_source).parse(i)
+}
+
 pub fn priv_type(i: Input) -> IResult<UserPrivilegeType> {
     let usage = value(UserPrivilegeType::Usage, rule! { USAGE });
     let select = value(UserPrivilegeType::Select, rule! { SELECT });
@@ -4053,6 +4502,7 @@ pub fn priv_type(i: Input) -> IResult<UserPrivilegeType> {
     let delete = value(UserPrivilegeType::Delete, rule! { DELETE });
     let alter = value(UserPrivilegeType::Alter, rule! { ALTER });
     let super_priv = value(UserPrivilegeType::Super, rule! { SUPER });
+    let attach_table = value(UserPrivilegeType::AttachTable, rule! { ATTACH ~ TABLE });
     let create_user = value(UserPrivilegeType::CreateUser, rule! { CREATE ~ USER });
     let create_database = value(
         UserPrivilegeType::CreateDatabase,
@@ -4120,6 +4570,7 @@ pub fn priv_type(i: Input) -> IResult<UserPrivilegeType> {
             | #delete
             | #alter
             | #super_priv
+            | #attach_table
             | #create_user
             | #create_database
             | #create_warehouse
@@ -4163,6 +4614,36 @@ pub fn priv_share_type(i: Input) -> IResult<ShareGrantObjectPrivilege> {
         value(
             ShareGrantObjectPrivilege::ReferenceUsage,
             rule! { REFERENCE_USAGE },
+        ),
+    ))
+    .parse(i)
+}
+
+pub fn share_ref(i: Input) -> IResult<ShareRef> {
+    map(rule! { #dot_separated_idents_1_to_2 }, |(tenant, share)| {
+        ShareRef { tenant, share }
+    })
+    .parse(i)
+}
+
+pub fn share_accounts(i: Input) -> IResult<Vec<Identifier>> {
+    map(
+        rule! {
+            ACCOUNTS ~ ^"=" ~ ^#comma_separated_list1(ident)
+        },
+        |(_, _, accounts)| accounts,
+    )
+    .parse(i)
+}
+
+pub fn share_grant_object(i: Input) -> IResult<ShareGrantObjectName> {
+    alt((
+        map(rule! { DATABASE ~ #ident }, |(_, database)| {
+            ShareGrantObjectName::Database(database)
+        }),
+        map(
+            rule! { TABLE ~ #dot_separated_idents_1_to_2 },
+            |(_, (database, table))| ShareGrantObjectName::Table(database, table),
         ),
     ))
     .parse(i)
@@ -4512,10 +4993,22 @@ pub fn create_table_source(i: Input) -> IResult<CreateTableSource> {
             table,
         },
     );
+    let clone = map(
+        rule! {
+            CLONE ~ #dot_separated_idents_1_to_3 ~ (AT ~ ^#travel_point)?
+        },
+        |(_, (catalog, database, table), travel_point)| CreateTableSource::Clone {
+            catalog,
+            database,
+            table,
+            travel_point: travel_point.map(|(_, point)| point),
+        },
+    );
 
     rule!(
         #columns
         | #like
+        | #clone
     )
     .parse(i)
 }
@@ -4800,16 +5293,28 @@ pub fn modify_column_comment(i: Input) -> IResult<ColumnComment> {
 
 pub fn modify_column_action(i: Input) -> IResult<ModifyColumnAction> {
     // Parse: <column> SET MASKING POLICY <policy_name> [USING (masked_col_name, cond_col_1, ...)]
-    let set_mask_policy = map(
+    let set_mask_policy = map_res(
         rule! {
             #ident ~ SET ~ MASKING ~ POLICY ~ #ident ~ (USING ~ "(" ~ #comma_separated_list1(ident) ~ ")")?
+                ~ (OPTIONS ~ "(" ~ #ident ~ "=" ~ #literal_bool ~ ")")?
         },
-        |(column, _, _, _, mask_name, opt_using)| {
-            ModifyColumnAction::SetMaskingPolicy(
+        |(column, _, _, _, mask_name, opt_using, options)| {
+            let where_use_unmasked_value = if let Some((_, _, name, _, value, _)) = options {
+                if !name.name.eq_ignore_ascii_case("where_use_unmasked_value") {
+                    return Err(nom::Err::Error(ErrorKind::Other(
+                        "Unknown masking policy option".to_string(),
+                    )));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            Ok(ModifyColumnAction::SetMaskingPolicy(
                 column,
                 mask_name.to_string(),
                 opt_using.map(|(_, _, using_columns, _)| using_columns),
-            )
+                where_use_unmasked_value,
+            ))
         },
     );
 
@@ -4955,11 +5460,23 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
     );
     let alter_table_cluster_key = map(
         rule! {
-            CLUSTER ~ ^BY ~ LINEAR? ~ ^"(" ~ ^#comma_separated_list1(expr) ~ ^")"
+            CLUSTER ~ ^BY ~ ^#cluster_option
         },
-        |(_, _, _, _, cluster_exprs, _)| AlterTableAction::AlterTableClusterKey {
-            cluster_by: ClusterOption { cluster_exprs },
+        |(_, _, cluster_by)| AlterTableAction::AlterTableClusterKey { cluster_by },
+    );
+
+    let alter_table_partition_by = map(
+        rule! {
+            PARTITION ~ ^BY ~ ^"(" ~ ^#comma_separated_list1(expr) ~ ^")"
         },
+        |(_, _, _, partition_by, _)| AlterTableAction::AlterTablePartitionBy { partition_by },
+    );
+
+    let drop_table_partition_key = map(
+        rule! {
+            DROP ~ PARTITION ~ KEY
+        },
+        |(_, _, _)| AlterTableAction::DropTablePartitionKey,
     );
 
     let drop_table_cluster_key = map(
@@ -4969,15 +5486,25 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
         |(_, _, _)| AlterTableAction::DropTableClusterKey,
     );
 
-    let recluster_table = map(
+    let set_table_ttl = map(
         rule! {
-            RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ #literal_u64 )?
+            SET ~ TTL ~ ^#expr
         },
-        |(_, opt_is_final, opt_selection, opt_limit)| AlterTableAction::ReclusterTable {
-            is_final: opt_is_final.is_some(),
-            selection: opt_selection.map(|(_, selection)| selection),
-            limit: opt_limit.map(|(_, limit)| limit),
+        |(_, _, ttl)| AlterTableAction::SetTableTtl { ttl },
+    );
+
+    let remove_table_ttl = map(
+        rule! {
+            REMOVE ~ TTL
         },
+        |(_, _)| AlterTableAction::RemoveTableTtl,
+    );
+
+    let materialize_table_ttl = map(
+        rule! {
+            MATERIALIZE ~ TTL
+        },
+        |(_, _)| AlterTableAction::MaterializeTableTtl,
     );
 
     let revert_table = map(
@@ -5017,19 +5544,6 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
         },
     );
 
-    let create_table_branch = map(
-        rule! {
-            CREATE ~ BRANCH ~ #ident ~ ( AT ~ ^#travel_point )? ~ (RETAIN ~ #literal_duration)?
-        },
-        |(_, _, name, opt_travel_point, retain)| AlterTableAction::CreateTableBranch {
-            spec: CreateTableRefSpec {
-                name,
-                travel_point: opt_travel_point.map(|(_, point)| point),
-                retain: retain.map(|(_, retain)| retain),
-            },
-        },
-    );
-
     let create_table_tag = map(
         rule! {
             CREATE ~ TAG ~ #ident ~ ( AT ~ ^#travel_point )? ~ (RETAIN ~ #literal_duration)?
@@ -5043,13 +5557,6 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
         },
     );
 
-    let drop_table_branch = map(
-        rule! {
-            DROP ~ BRANCH ~ #ident
-        },
-        |(_, _, branch_name)| AlterTableAction::DropTableBranch { branch_name },
-    );
-
     let drop_table_tag = map(
         rule! {
             DROP ~ TAG ~ #ident
@@ -5059,10 +5566,10 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
 
     // The action list is split to avoid the trait bound limit in `alt(...)`.
     let alter_table_action_primary = rule!(
-        #create_table_branch
-            | #create_table_tag
-            | #drop_table_branch
+        #create_table_tag
             | #drop_table_tag
+            | #alter_table_partition_by
+            | #drop_table_partition_key
             | #alter_table_cluster_key
             | #drop_table_cluster_key
             | #drop_constraint
@@ -5073,13 +5580,15 @@ pub fn alter_table_action(i: Input) -> IResult<AlterTableAction> {
             | #add_column
             | #drop_column
             | #modify_column
-            | #recluster_table
             | #revert_table
             | #set_table_options
     );
 
     let alter_table_action_secondary = rule!(
         #unset_table_options
+            | #set_table_ttl
+            | #remove_table_ttl
+            | #materialize_table_ttl
             | #refresh_cache
             | #modify_table_connection
             | #drop_all_row_access_polices
@@ -5199,18 +5708,44 @@ pub fn add_column_option(i: Input) -> IResult<AddColumnOption> {
     .parse(i)
 }
 
+fn recluster_table(i: Input) -> IResult<OptimizeTableStmt> {
+    map(
+        rule! {
+            #dot_separated_idents_1_to_3 ~ #recluster_clause ~ ( LIMIT ~ #literal_u64 )?
+        },
+        |((catalog, database, table), (is_final, selection), opt_limit)| OptimizeTableStmt {
+            catalog,
+            database,
+            table,
+            action: OptimizeTableAction::Recluster {
+                is_final,
+                selection: selection.map(Box::new),
+            },
+            limit: opt_limit.map(|(_, limit)| limit),
+        },
+    )
+    .parse(i)
+}
+
+fn recluster_clause(i: Input) -> IResult<(bool, Option<Expr>)> {
+    map(
+        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? },
+        |(_, is_final, selection)| (is_final.is_some(), selection.map(|(_, expr)| expr)),
+    )
+    .parse(i)
+}
+
 pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
     alt((
-        value(OptimizeTableAction::All, rule! { ALL }),
-        map(
-            rule! { PURGE ~ (BEFORE ~ ^#travel_point)? },
-            |(_, opt_travel_point)| OptimizeTableAction::Purge {
-                before: opt_travel_point.map(|(_, p)| p),
-            },
-        ),
         map(rule! { COMPACT ~ SEGMENT? }, |(_, opt_segment)| {
             OptimizeTableAction::Compact {
                 target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
+            }
+        }),
+        map(recluster_clause, |(is_final, selection)| {
+            OptimizeTableAction::Recluster {
+                is_final,
+                selection: selection.map(Box::new),
             }
         }),
     ))
@@ -5239,41 +5774,11 @@ pub fn literal_duration(i: Input) -> IResult<Duration> {
     .parse(i)
 }
 
-pub fn vacuum_drop_table_option(i: Input) -> IResult<VacuumDropTableOption> {
-    alt((map(
-        rule! {
-            (DRY ~ ^RUN ~ SUMMARY?)? ~ (LIMIT ~ #literal_u64)?
-        },
-        |(opt_dry_run, opt_limit)| VacuumDropTableOption {
-            dry_run: opt_dry_run.map(|dry_run| dry_run.2.is_some()),
-            limit: opt_limit.map(|(_, limit)| limit as usize),
-        },
-    ),))
-    .parse(i)
-}
-
-pub fn vacuum_table_option(i: Input) -> IResult<VacuumTableOption> {
-    alt((map(
-        rule! {
-            (DRY ~ ^RUN ~ SUMMARY?)?
-        },
-        |opt_dry_run| VacuumTableOption {
-            dry_run: opt_dry_run.map(|dry_run| dry_run.2.is_some()),
-        },
-    ),))
-    .parse(i)
-}
-
 pub fn task_sql_block(i: Input) -> IResult<TaskSql> {
-    let single_statement = map(
-        rule! {
-            #statement
-        },
-        |stmt| {
-            let sql = format!("{}", stmt.stmt);
-            TaskSql::SingleStatement(sql)
-        },
-    );
+    // Leave the semicolon and end-of-input check to the enclosing statement parser.
+    let single_statement = map(statement_body, |stmt| {
+        TaskSql::SingleStatement(stmt.to_string())
+    });
     let task_block = map(
         rule! {
             BEGIN
@@ -5288,7 +5793,8 @@ pub fn task_sql_block(i: Input) -> IResult<TaskSql> {
             TaskSql::ScriptBlock(sql)
         },
     );
-    alt((single_statement, task_block)).parse(i)
+    // Try the block first because BEGIN also parses as a transaction statement.
+    alt((task_block, single_statement)).parse(i)
 }
 
 pub fn alter_task_option(i: Input) -> IResult<AlterTaskOptions> {
@@ -5470,7 +5976,7 @@ pub fn warehouse_cluster_option(i: Input) -> IResult<BTreeMap<String, String>> {
     );
     map(comma_separated_list1(option), |opts| {
         opts.into_iter()
-            .map(|(k, v)| (k.name.to_lowercase(), v.clone()))
+            .map(|(k, v)| (k.name.to_lowercase(), v))
             .collect()
     })
     .parse(i)
@@ -5675,7 +6181,7 @@ pub fn set_table_option(i: Input) -> IResult<BTreeMap<String, String>> {
 
     map(comma_separated_list1(option), |opts| {
         opts.into_iter()
-            .map(|(k, v)| (k.name.to_lowercase(), v.clone()))
+            .map(|(k, v)| (k.name.to_lowercase(), v))
             .collect()
     })
     .parse(i)
@@ -5683,9 +6189,12 @@ pub fn set_table_option(i: Input) -> IResult<BTreeMap<String, String>> {
 
 pub fn option_to_string(i: Input) -> IResult<String> {
     let bool_to_string = |i| map(literal_bool, |v| v.to_string()).parse(i);
+    let float_to_string =
+        |i| map(rule! { LiteralFloat }, |token| token.text().to_string()).parse(i);
 
     rule!(
         #bool_to_string
+        | #float_to_string
         | #parameter_to_string
     )
     .parse(i)
@@ -5699,9 +6208,7 @@ pub fn engine(i: Input) -> IResult<Engine> {
         value(Engine::View, rule! { VIEW }),
         value(Engine::Random, rule! { RANDOM }),
         value(Engine::Iceberg, rule! { ICEBERG }),
-        value(Engine::Delta, rule! { DELTA }),
         value(Engine::Paimon, rule! { PAIMON }),
-        value(Engine::Proxy, rule! { PROXY }),
     ));
 
     map(
@@ -6083,6 +6590,7 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
             ~ HANDLER ~ ^"=" ~ ^#literal_string
             ~ ( HEADERS ~ ^"=" ~ "(" ~ #comma_separated_list0(udf_header) ~ ")" )?
             ~ #udf_script_or_address
+            ~ (EXTERNAL_ACCESS_INTEGRATIONS ~ "=" ~ "(" ~ #comma_separated_list1(ident) ~ ")")?
         },
         |(
             arg_types,
@@ -6098,9 +6606,13 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
             handler,
             headers,
             address_or_code,
+            external_access_integrations,
         )| {
             if address_or_code.1 {
                 Ok(UDFDefinition::UDFScript {
+                    external_access_integrations: external_access_integrations
+                        .map(|(_, _, _, names, _)| names)
+                        .unwrap_or_default(),
                     arg_types,
                     return_type,
                     code: address_or_code.0,
@@ -6119,6 +6631,9 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
                 })
             } else {
                 Ok(UDFDefinition::UDFServer {
+                    external_access_integrations: external_access_integrations
+                        .map(|(_, _, _, names, _)| names)
+                        .unwrap_or_default(),
                     arg_types,
                     return_type,
                     address: address_or_code.0,
@@ -6189,6 +6704,7 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
             ~ ( PACKAGES ~ ^"=" ~ "(" ~ #comma_separated_list0(literal_string) ~ ")" )?
             ~ ( HEADERS ~ ^"=" ~ "(" ~ #comma_separated_list0(udf_header) ~ ")" )?
             ~ #udf_script_or_address
+            ~ (EXTERNAL_ACCESS_INTEGRATIONS ~ "=" ~ "(" ~ #comma_separated_list1(ident) ~ ")")?
         },
         |(
             arg_types,
@@ -6204,9 +6720,13 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
             packages,
             headers,
             address_or_code,
+            external_access_integrations,
         )| {
             if address_or_code.1 {
                 Ok(UDFDefinition::UDAFScript {
+                    external_access_integrations: external_access_integrations
+                        .map(|(_, _, _, names, _)| names)
+                        .unwrap_or_default(),
                     arg_types,
                     state_fields: state_types,
                     return_type,
@@ -6223,6 +6743,11 @@ pub fn udf_definition(i: Input) -> IResult<UDFDefinition> {
                     runtime_version: "".to_string(),
                 })
             } else {
+                if external_access_integrations.is_some() {
+                    return Err(nom::Err::Failure(ErrorKind::other(
+                        "Remote aggregate UDF integrations are not supported",
+                    )));
+                }
                 Ok(UDFDefinition::UDAFServer {
                     arg_types,
                     state_fields: state_types,
@@ -6615,19 +7140,19 @@ pub fn notification_webhook_options(i: Input) -> IResult<NotificationWebhookOpti
         rule! {
             URL ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("url".to_string(), v.to_string()),
+        |(_, _, v)| ("url".to_string(), v),
     );
     let method_option = map(
         rule! {
             METHOD ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("method".to_string(), v.to_string()),
+        |(_, _, v)| ("method".to_string(), v),
     );
     let auth_option = map(
         rule! {
             AUTHORIZATION_HEADER ~ "=" ~ #literal_string
         },
-        |(_, _, v)| ("authorization_header".to_string(), v.to_string()),
+        |(_, _, v)| ("authorization_header".to_string(), v),
     );
 
     map(
@@ -6669,6 +7194,16 @@ pub fn alter_notification_options(i: Input) -> IResult<AlterNotificationOptions>
             AlterNotificationOptions::Set(AlterNotificationSetOptions::webhook_opts(webhook))
         },
     );
+    let webhook_body_template = map(
+        rule! {
+            SET ~ WEBHOOK_BODY_TEMPLATE ~ ^"=" ~ ^#literal_string
+        },
+        |(_, _, _, template)| {
+            AlterNotificationOptions::Set(AlterNotificationSetOptions::webhook_body_template(
+                template,
+            ))
+        },
+    );
     let comment = map(
         rule! {
             SET ~ (COMMENT | COMMENTS) ~ ^"=" ~ #literal_string
@@ -6677,11 +7212,23 @@ pub fn alter_notification_options(i: Input) -> IResult<AlterNotificationOptions>
             AlterNotificationOptions::Set(AlterNotificationSetOptions::comments(comment))
         },
     );
+    let unset_webhook_body_template = map(
+        rule! {
+            UNSET ~ WEBHOOK_BODY_TEMPLATE
+        },
+        |(_, _)| {
+            AlterNotificationOptions::Unset(AlterNotificationUnsetOptions {
+                webhook_body_template: true,
+            })
+        },
+    );
     map(
         rule! {
             #enabled
             | #webhook
+            | #webhook_body_template
             | #comment
+            | #unset_webhook_body_template
         },
         |opts| opts,
     )

@@ -12,38 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::sync::LazyLock;
-use std::time::Duration;
-use std::time::Instant;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use log::warn;
-use parking_lot::RwLock;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::time::timeout;
-
-const DEFAULT_DETECT_REGION_TIMEOUT_SEC: u64 = 10;
-const REGION_CACHE_TTL: Duration = Duration::from_secs(3600);
-const REGION_CACHE_MAX_ENTRIES: usize = 1024;
-
-type RegionCache = LazyLock<RwLock<HashMap<(String, String), (String, Instant)>>>;
-
-/// Cache for S3 region detection results.
-///
-/// Key: (endpoint, bucket) — a bucket name alone is not unique because the same
-/// name can exist on different S3-compatible endpoints (AWS, MinIO, OSS, etc.).
-///
-/// Uses `RwLock<HashMap>` rather than a concurrent map because writes are rare
-/// (only on first access to a new bucket or after TTL expiry) while reads are
-/// frequent. Under this workload the uncontended read-lock path is effectively
-/// free, and write-side contention is negligible.
-pub(crate) static REGION_CACHE: RegionCache = LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Storage params which contains the detailed storage info.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,48 +184,6 @@ impl StorageParams {
         }
     }
 
-    /// auto_detect is used to do auto detect for some storage params under async context.
-    ///
-    /// - This action should be taken before storage params been passed out.
-    pub async fn auto_detect(self) -> Result<Self> {
-        let sp = match self {
-            StorageParams::S3(mut s3) if s3.region.is_empty() => {
-                let endpoint = normalize_s3_endpoint(&s3.endpoint_url);
-                let cache_key = (endpoint.clone(), s3.bucket.clone());
-
-                if let Some(cached) = get_cached_region(&cache_key) {
-                    s3.region = cached;
-                } else {
-                    s3.region = match timeout(
-                        Duration::from_secs(DEFAULT_DETECT_REGION_TIMEOUT_SEC),
-                        opendal::services::S3::detect_region(&endpoint, &s3.bucket),
-                    )
-                    .await
-                    {
-                        Ok(v) => v.unwrap_or_default(),
-                        Err(_) => {
-                            warn!(
-                                "detect region timeout ({}s) for endpoint={}, bucket={}, \
-                                 will rely on downstream fallback",
-                                DEFAULT_DETECT_REGION_TIMEOUT_SEC, endpoint, s3.bucket
-                            );
-                            String::new()
-                        }
-                    };
-
-                    if !s3.region.is_empty() {
-                        insert_cached_region(cache_key, s3.region.clone());
-                    }
-                }
-
-                StorageParams::S3(s3)
-            }
-            v => v,
-        };
-
-        Ok(sp)
-    }
-
     /// Apply the update from another StorageParams.
     ///
     /// Only specific storage params like `credential` can be updated.
@@ -259,11 +193,13 @@ impl StorageParams {
                 s1.account_name = s2.account_name;
                 s1.account_key = s2.account_key;
                 s1.network_config = s2.network_config;
+                s1.allow_credential_chain = s2.allow_credential_chain;
                 Ok(Self::Azblob(s1))
             }
             (StorageParams::Gcs(mut s1), StorageParams::Gcs(s2)) => {
                 s1.credential = s2.credential;
                 s1.network_config = s2.network_config;
+                s1.allow_credential_chain = s2.allow_credential_chain;
                 Ok(Self::Gcs(s1))
             }
             (StorageParams::S3(mut s1), StorageParams::S3(s2)) => {
@@ -278,9 +214,17 @@ impl StorageParams {
                 s1.allow_credential_chain = s2.allow_credential_chain;
                 Ok(Self::S3(s1))
             }
+            (StorageParams::Oss(mut current), StorageParams::Oss(update)) => {
+                // Keep the table's location; the update may have a placeholder bucket and root.
+                current.access_key_id = update.access_key_id;
+                current.access_key_secret = update.access_key_secret;
+                current.role_arn = update.role_arn;
+                current.network_config = update.network_config;
+                Ok(Self::Oss(current))
+            }
             (s1, s2) => Err(ErrorCode::StorageOther(format!(
                 "Cannot apply update from {:?} to {:?}",
-                &s1, &s2
+                s1, s2
             ))),
         }
     }
@@ -425,6 +369,63 @@ impl StorageParams {
         }
     }
 
+    /// Return a clone that retains the storage location but removes credentials
+    /// and user-provided encryption key material.
+    ///
+    /// This is suitable for persisting a provider table location in data-share
+    /// metadata. A share connection supplies the credentials at query time.
+    pub fn without_credentials(&self) -> Self {
+        let mut params = self.clone();
+        match &mut params {
+            StorageParams::Azblob(cfg) => {
+                cfg.account_name.clear();
+                cfg.account_key.clear();
+                cfg.allow_credential_chain = None;
+            }
+            StorageParams::Ftp(cfg) => {
+                cfg.username.clear();
+                cfg.password.clear();
+            }
+            StorageParams::Gcs(cfg) => {
+                cfg.credential.clear();
+                cfg.allow_credential_chain = None;
+            }
+            StorageParams::Obs(cfg) => {
+                cfg.access_key_id.clear();
+                cfg.secret_access_key.clear();
+            }
+            StorageParams::Oss(cfg) => {
+                cfg.access_key_id.clear();
+                cfg.access_key_secret.clear();
+                cfg.role_arn.clear();
+                cfg.server_side_encryption.clear();
+                cfg.server_side_encryption_key_id.clear();
+            }
+            StorageParams::S3(cfg) => {
+                cfg.access_key_id.clear();
+                cfg.secret_access_key.clear();
+                cfg.security_token.clear();
+                cfg.master_key.clear();
+                cfg.role_arn.clear();
+                cfg.external_id.clear();
+                cfg.disable_credential_loader = false;
+                cfg.allow_credential_chain = None;
+            }
+            StorageParams::Webhdfs(cfg) => cfg.delegation.clear(),
+            StorageParams::Cos(cfg) => {
+                cfg.secret_id.clear();
+                cfg.secret_key.clear();
+            }
+            StorageParams::Huggingface(cfg) => cfg.token.clear(),
+            StorageParams::Fs(_)
+            | StorageParams::Hdfs(_)
+            | StorageParams::Http(_)
+            | StorageParams::Ipfs(_)
+            | StorageParams::Memory => {}
+        }
+        params
+    }
+
     /// Return true if this storage params has any user-provided encryption key material.
     pub fn has_encryption_key(&self) -> bool {
         match self {
@@ -486,7 +487,7 @@ impl Display for StorageParams {
                     v.bucket,
                     v.root,
                     v.endpoint_url,
-                    &mask_string(&v.access_key_id, 3),
+                    mask_string(&v.access_key_id, 3),
                     v.role_arn,
                 )
             }
@@ -544,38 +545,6 @@ fn ensure_path_prefix(path: &str) -> String {
     }
 }
 
-pub(crate) fn normalize_s3_endpoint(endpoint_url: &str) -> String {
-    let endpoint = endpoint_url.trim_end_matches('/');
-    if endpoint.starts_with("http") {
-        endpoint.to_string()
-    } else {
-        format!("https://{}", endpoint)
-    }
-}
-
-pub(crate) fn get_cached_region(key: &(String, String)) -> Option<String> {
-    let cache = REGION_CACHE.read();
-    if let Some((region, ts)) = cache.get(key)
-        && ts.elapsed() < REGION_CACHE_TTL
-    {
-        return Some(region.clone());
-    }
-    None
-}
-
-pub(crate) fn insert_cached_region(key: (String, String), region: String) {
-    let mut cache = REGION_CACHE.write();
-    // Evict expired entries when hitting the capacity limit to prevent
-    // unbounded growth (e.g. from crafted bucket names).
-    if cache.len() >= REGION_CACHE_MAX_ENTRIES {
-        cache.retain(|_, (_, ts)| ts.elapsed() < REGION_CACHE_TTL);
-    }
-    // If still at capacity after eviction, skip caching this entry.
-    if cache.len() < REGION_CACHE_MAX_ENTRIES {
-        cache.insert(key, (region, Instant::now()));
-    }
-}
-
 fn render_http_url(cfg: &StorageHttpConfig) -> String {
     let endpoint = cfg.endpoint_url.trim_end_matches('/');
     if cfg.paths.len() <= 1 {
@@ -607,6 +576,12 @@ pub struct StorageAzblobConfig {
     pub account_name: String,
     pub account_key: String,
     pub root: String,
+    /// Runtime-only override for whether ambient credential chains are allowed.
+    ///
+    /// This value is never serialized/persisted and is only used when building
+    /// operators in the current process.
+    #[serde(skip)]
+    pub allow_credential_chain: Option<bool>,
     pub network_config: Option<StorageNetworkParams>,
 }
 
@@ -618,6 +593,7 @@ impl Debug for StorageAzblobConfig {
             .field("root", &self.root)
             .field("account_name", &self.account_name)
             .field("account_key", &mask_string(&self.account_key, 3))
+            .field("allow_credential_chain", &self.allow_credential_chain)
             .finish()
     }
 }
@@ -680,6 +656,12 @@ pub struct StorageGcsConfig {
     pub bucket: String,
     pub root: String,
     pub credential: String,
+    /// Runtime-only override for whether ambient credential chains are allowed.
+    ///
+    /// This value is never serialized/persisted and is only used when building
+    /// operators in the current process.
+    #[serde(skip)]
+    pub allow_credential_chain: Option<bool>,
     pub network_config: Option<StorageNetworkParams>,
 }
 
@@ -690,6 +672,7 @@ impl Default for StorageGcsConfig {
             bucket: String::new(),
             root: String::new(),
             credential: String::new(),
+            allow_credential_chain: None,
             network_config: Default::default(),
         }
     }
@@ -702,6 +685,7 @@ impl Debug for StorageGcsConfig {
             .field("bucket", &self.bucket)
             .field("root", &self.root)
             .field("credential", &mask_string(&self.credential, 3))
+            .field("allow_credential_chain", &self.allow_credential_chain)
             .finish()
     }
 }
@@ -1061,4 +1045,100 @@ pub struct StorageNetworkParams {
     pub connect_timeout: u64,
     pub pool_max_idle_per_host: usize,
     pub max_concurrent_io_requests: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_oss_update_preserves_storage_location() {
+        let current = StorageOssConfig {
+            endpoint_url: "https://oss.example.com".to_string(),
+            presign_endpoint_url: "https://oss-public.example.com".to_string(),
+            bucket: "table-bucket".to_string(),
+            root: "/table-prefix/".to_string(),
+            access_key_id: "old-key".to_string(),
+            access_key_secret: "old-secret".to_string(),
+            role_arn: "old-role".to_string(),
+            server_side_encryption: "KMS".to_string(),
+            server_side_encryption_key_id: "table-kms-key".to_string(),
+            network_config: Some(StorageNetworkParams {
+                connect_timeout: 5,
+                ..Default::default()
+            }),
+        };
+        let update = StorageOssConfig {
+            endpoint_url: "https://other-oss.example.com".to_string(),
+            bucket: "test".to_string(),
+            root: "/".to_string(),
+            access_key_id: "new-key".to_string(),
+            access_key_secret: "new-secret".to_string(),
+            role_arn: "new-role".to_string(),
+            ..Default::default()
+        };
+
+        // SQL currently supplies None. Match S3's replacement semantics for both cases.
+        for network_config in [
+            None,
+            Some(StorageNetworkParams {
+                connect_timeout: 10,
+                ..Default::default()
+            }),
+        ] {
+            let result = StorageParams::Oss(current.clone())
+                .apply_update(StorageParams::Oss(StorageOssConfig {
+                    network_config: network_config.clone(),
+                    ..update.clone()
+                }))
+                .unwrap();
+            assert_eq!(
+                result,
+                StorageParams::Oss(StorageOssConfig {
+                    access_key_id: update.access_key_id.clone(),
+                    access_key_secret: update.access_key_secret.clone(),
+                    role_arn: update.role_arn.clone(),
+                    network_config,
+                    ..current.clone()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn without_credentials_preserves_s3_location() {
+        let params = StorageParams::S3(StorageS3Config {
+            endpoint_url: "http://provider.example:9000".to_string(),
+            region: "provider-region".to_string(),
+            bucket: "provider-bucket".to_string(),
+            root: "provider/root".to_string(),
+            enable_virtual_host_style: true,
+            access_key_id: "provider-key".to_string(),
+            secret_access_key: "provider-secret".to_string(),
+            security_token: "provider-token".to_string(),
+            master_key: "provider-master-key".to_string(),
+            role_arn: "provider-role".to_string(),
+            external_id: "provider-external-id".to_string(),
+            disable_credential_loader: true,
+            allow_credential_chain: Some(true),
+            ..Default::default()
+        });
+
+        let StorageParams::S3(location) = params.without_credentials() else {
+            unreachable!("S3 params must remain S3");
+        };
+        assert_eq!("http://provider.example:9000", location.endpoint_url);
+        assert_eq!("provider-region", location.region);
+        assert_eq!("provider-bucket", location.bucket);
+        assert_eq!("provider/root", location.root);
+        assert!(location.enable_virtual_host_style);
+        assert!(location.access_key_id.is_empty());
+        assert!(location.secret_access_key.is_empty());
+        assert!(location.security_token.is_empty());
+        assert!(location.master_key.is_empty());
+        assert!(location.role_arn.is_empty());
+        assert!(location.external_id.is_empty());
+        assert!(!location.disable_credential_loader);
+        assert_eq!(None, location.allow_credential_chain);
+    }
 }

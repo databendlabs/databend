@@ -16,6 +16,8 @@
 mod decorrelate;
 mod flatten_plan;
 mod flatten_scalar;
+mod row_value;
+mod scalar_aggregate;
 mod subquery_decorrelator;
 
 use std::collections::HashMap;
@@ -23,10 +25,14 @@ use std::collections::HashMap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Symbol;
+pub(crate) use scalar_aggregate::ScalarAggregateMatch;
+pub(crate) use scalar_aggregate::function_call;
+pub(crate) use scalar_aggregate::match_scalar_aggregate;
 pub use subquery_decorrelator::FlattenInfo;
 pub use subquery_decorrelator::SubqueryDecorrelatorOptimizer;
 pub use subquery_decorrelator::UnnestResult;
 
+use crate::ColumnSet;
 use crate::optimizer::ir::SExpr;
 
 type FlattenPlanResult = (SExpr, DerivedColumnScope);
@@ -63,6 +69,27 @@ impl DerivedColumnScope {
         }
     }
 
+    /// The scope without the mappings to `targets`.
+    fn without_targets(&self, targets: &ColumnSet) -> Self {
+        Self {
+            inherited: self
+                .snapshot()
+                .into_iter()
+                .filter(|(_, new)| !targets.contains(new))
+                .collect(),
+            local: HashMap::new(),
+        }
+    }
+
+    /// Restores the mappings of `scope` to `targets` for columns this scope doesn't resolve.
+    fn restore_targets(&mut self, scope: &Self, targets: &ColumnSet) {
+        for (old, new) in scope.snapshot() {
+            if targets.contains(&new) && self.resolve(old).is_none() {
+                self.local.insert(old, new);
+            }
+        }
+    }
+
     fn record(&mut self, old: Symbol, new: Symbol) {
         self.local.insert(old, new);
     }
@@ -78,6 +105,21 @@ impl DerivedColumnScope {
         self.resolve(old).unwrap_or(old)
     }
 
+    // TODO: an outer column of an enclosing query that only a doubly nested
+    // subquery reads, e.g. `t.a` in `SELECT (SELECT (SELECT t.a + 1)) FROM t`,
+    // is not derived and fails here. Subqueries are decorrelated bottom-up,
+    // and `try_rewrite_subquery` takes a subquery with any outer column as
+    // correlated to the input it is in, so the innermost one is flattened
+    // against the middle query's input, which does not produce `t.a`.
+    //
+    // Correlating only the outer columns of the current input, and joining
+    // the subquery with the others left as outer columns, is not enough on
+    // its own: the binder outputs `SELECT t.a` as `t.a (#0) AS (#0)`, so once
+    // joined, the subquery looks like it produces `#0`, `#0` is no longer an
+    // outer column of the middle query, and the enclosing query takes it as
+    // uncorrelated, e.g. `SELECT (SELECT max(n) FROM u WHERE n > (SELECT
+    // t.a)) FROM t`. The binder would have to output an outer column of a
+    // subquery as a column of its own.
     pub(crate) fn must_resolve(&self, old: Symbol) -> Result<Symbol> {
         self.resolve(old)
             .ok_or_else(|| ErrorCode::Internal(format!("Missing derived column {old}")))

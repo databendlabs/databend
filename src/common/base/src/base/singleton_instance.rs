@@ -13,21 +13,21 @@
 // limitations under the License.
 
 use std::fmt::Debug;
+use std::sync::OnceLock;
 
-use once_cell::sync::OnceCell;
 use state::TypeMap;
 
 /// SINGLETON_TYPE is the global singleton type.
-static SINGLETON_TYPE: OnceCell<SingletonType> = OnceCell::new();
+static SINGLETON_TYPE: OnceLock<SingletonType> = OnceLock::new();
 
 /// GLOBAL is a static type that holding all global data.
-static GLOBAL: OnceCell<TypeMap![Send + Sync]> = OnceCell::new();
+static GLOBAL: OnceLock<TypeMap![Send + Sync]> = OnceLock::new();
 
 #[cfg(debug_assertions)]
 /// LOCAL is a static type that holding all global data only for local tests.
-static LOCAL: OnceCell<
+static LOCAL: OnceLock<
     parking_lot::RwLock<std::collections::HashMap<String, TypeMap![Send + Sync]>>,
-> = OnceCell::new();
+> = OnceLock::new();
 
 /// Singleton is a wrapper enum for `Container![Send + Sync]`.
 ///
@@ -59,6 +59,19 @@ impl SingletonType {
                     .unwrap_or_else(|| panic!("thread {thread_name} is not initiated. If test is passed, please ignore this panic, it's expected. Otherwise, test must have been set up incorrectly, please check your test code again."))
                     .get();
                 v.clone()
+            }
+        }
+    }
+
+    /// The value of type `T`, `None` if it is not set.
+    fn try_get<T: Clone + 'static>(&self) -> Option<T> {
+        match self {
+            SingletonType::Production => GLOBAL.get()?.try_get::<T>().cloned(),
+            #[cfg(debug_assertions)]
+            SingletonType::Testing => {
+                let thread = std::thread::current();
+                let guard = LOCAL.get()?.read();
+                guard.get(thread.name()?)?.try_get::<T>().cloned()
             }
         }
     }
@@ -141,8 +154,10 @@ impl GlobalInstance {
             .get()
     }
 
+    /// Get data from global data registry, `None` if the registry is not
+    /// initiated or the data is not set.
     pub fn try_get<T: Clone + 'static>() -> Option<T> {
-        SINGLETON_TYPE.get().map(|v| v.get())
+        SINGLETON_TYPE.get()?.try_get()
     }
 
     /// Set data into global data registry.

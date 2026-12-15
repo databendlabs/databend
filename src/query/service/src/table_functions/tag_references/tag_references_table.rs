@@ -19,6 +19,7 @@ use databend_common_ast::parser::parse_database_ref;
 use databend_common_ast::parser::parse_procedure_ref;
 use databend_common_ast::parser::parse_table_ref;
 use databend_common_ast::parser::parse_udf_ref;
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -67,6 +68,7 @@ use databend_common_users::UserApiProvider;
 
 use crate::meta_service_error;
 use crate::sessions::TableContext;
+use crate::table_functions::table_visibility::check_table_visible;
 
 const TAG_REFERENCES_FUNC: &str = "tag_references";
 const TAG_REFERENCES_ENGINE: &str = "TAG_REFERENCES";
@@ -150,7 +152,7 @@ impl Table for TagReferencesTable {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(
             |output| {
@@ -264,21 +266,16 @@ async fn collect_tag_references(
             let db_id = db.get_db_info().database_id.db_id;
             let table = catalog.get_table(&tenant, &db_name, &table_name).await?;
             let table_id = table.get_table_info().ident.table_id;
-            // Check table visibility
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &table_name,
                 db_id,
+                &table_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on table '{}' for user '{}'",
-                    table_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "table",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),
@@ -293,7 +290,7 @@ async fn collect_tag_references(
                 .get_stage(&tenant, stage_name)
                 .await?;
             // Check stage visibility
-            if ctx.get_settings().get_enable_experimental_rbac_check()? {
+            if ctx.should_check_stage_privilege(&stage_info.stage_name)? {
                 let visibility_checker = ctx.get_visibility_checker(false, Object::Stage).await?;
                 let is_visible = stage_info.is_temporary
                     || visibility_checker.check_stage_visibility(&stage_info.stage_name)
@@ -381,7 +378,6 @@ async fn collect_tag_references(
         }
         "CONNECTION" => {
             let conn_name = object_name.trim();
-            // Check connection visibility
             if ctx
                 .get_settings()
                 .get_enable_experimental_connection_privilege_check()?
@@ -397,10 +393,10 @@ async fn collect_tag_references(
                     )));
                 }
             }
-            // Validate connection exists
-            UserApiProvider::instance()
+            let connection = UserApiProvider::instance()
                 .get_connection(&tenant, conn_name)
                 .await?;
+            ctx.record_connection_access(&connection.name);
             (
                 TaggableObject::Connection {
                     name: conn_name.to_string(),
@@ -423,20 +419,16 @@ async fn collect_tag_references(
                 )));
             }
             let table_id = table.get_table_info().ident.table_id;
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &view_name,
                 db_id,
+                &view_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on view '{}' for user '{}'",
-                    view_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "view",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),
@@ -457,20 +449,16 @@ async fn collect_tag_references(
                 )));
             }
             let table_id = table.get_table_info().ident.table_id;
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &stream_name,
                 db_id,
+                &stream_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on stream '{}' for user '{}'",
-                    stream_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "stream",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),
@@ -531,7 +519,7 @@ async fn collect_tag_references(
                     .args_type
                     .iter()
                     .map(|t| {
-                        databend_common_sql::resolve_type_name(t, true).map(|dt| {
+                        databend_common_expression::resolve_type_name(t, true).map(|dt| {
                             databend_common_expression::types::DataType::from(&dt).to_string()
                         })
                     })
@@ -604,7 +592,7 @@ async fn collect_tag_references(
     let obj_names: Vec<String> = vec![obj_name; len];
     let domains: Vec<String> = vec![domain_upper; len];
 
-    for (tag, name_opt) in tags.iter().zip(tag_names_result.into_iter()) {
+    for (tag, name_opt) in tags.iter().zip(tag_names_result) {
         let name = name_opt
             .ok_or_else(|| ErrorCode::UnknownTag(format!("Unknown tag_id: {}", tag.tag_id)))?
             .data

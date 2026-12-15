@@ -45,6 +45,7 @@ use databend_common_exception::Result;
 use log::debug;
 
 use crate::BindContext;
+use crate::CteResolution;
 use crate::NameResolutionContext;
 use crate::SelectBuilder;
 use crate::binder::Binder;
@@ -131,7 +132,6 @@ impl Binder {
             .with_column("database")
             .with_column("table")
             .with_column("source_column")
-            .with_column("virtual_column_id")
             .with_column("virtual_column_name")
             .with_column("virtual_column_type");
 
@@ -321,6 +321,7 @@ impl Binder {
             requirements: HashMap::new(),
             next_id: 0,
             name_resolution_ctx: self.name_resolution_ctx.clone(),
+            cte_resolution: self.definition_scope.cte_resolution(),
         };
 
         for (consumer_index, consumer_cte) in with.ctes.iter_mut().enumerate() {
@@ -501,6 +502,7 @@ impl Binder {
             aliases: HashMap::new(),
             source_count: 0,
             name_resolution_ctx,
+            cte_resolution: rewriter.cte_resolution,
         };
         if select.from.walk(&mut alias_collector).is_err() || alias_collector.aliases.is_empty() {
             return false;
@@ -528,9 +530,13 @@ struct MaterializedCteAliasCollector<'a> {
     aliases: HashMap<String, String>,
     source_count: usize,
     name_resolution_ctx: NameResolutionContext,
+    cte_resolution: CteResolution,
 }
 
 impl Visitor for MaterializedCteAliasCollector<'_> {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -539,7 +545,11 @@ impl Visitor for MaterializedCteAliasCollector<'_> {
             TableReference::Table { table, alias, .. } => {
                 self.source_count += 1;
                 let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
-                if self.cte_names.contains(&table_name) {
+                if self
+                    .cte_resolution
+                    .may_reference_cte(table.database.is_some())
+                    && self.cte_names.contains(&table_name)
+                {
                     let alias_name = alias
                         .as_ref()
                         .map(|alias| {
@@ -585,6 +595,9 @@ struct MaterializedCteSourceChecker {
 }
 
 impl Visitor for MaterializedCteSourceChecker {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -616,9 +629,13 @@ struct MaterializedCteVirtualColumnRewriter {
     requirements: HashMap<String, BTreeMap<String, MaterializedCteRequirement>>,
     next_id: usize,
     name_resolution_ctx: NameResolutionContext,
+    cte_resolution: CteResolution,
 }
 
 impl VisitorMut for MaterializedCteVirtualColumnRewriter {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
         if is_nested_query_expr(expr) {
             return Ok(VisitControl::SkipChildren);
@@ -672,7 +689,7 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
             span: expr.span(),
             column: ColumnRef {
                 database: None,
-                table: column.table.clone(),
+                table: column.table,
                 column: ColumnID::Name(Identifier::from_name(None, output_column)),
             },
         };

@@ -13,18 +13,22 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::InternalColumn;
+use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
@@ -40,12 +44,11 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddInternalColumns;
@@ -59,7 +62,6 @@ use databend_common_sql::Metadata;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::TableInternalColumn;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::VirtualColumn;
 use databend_common_sql::binder::INTERNAL_COLUMN_FACTORY;
 use databend_common_sql::evaluator::BlockOperator;
@@ -67,7 +69,6 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::need_reserve_block_info;
 use rand::distributions::Bernoulli;
 use rand::distributions::Distribution;
 use rand::thread_rng;
@@ -86,6 +87,20 @@ use crate::pipelines::PipelineBuilder;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableFactory;
+
+fn should_use_distributed_block_meta_shuffle(
+    enable_distributed_pruning: bool,
+    enable_prune_pipeline: bool,
+    is_multi_node: bool,
+    partitions: &Partitions,
+    is_fuse: bool,
+) -> bool {
+    enable_distributed_pruning
+        && enable_prune_pipeline
+        && is_multi_node
+        && is_fuse
+        && partitions.partitions_type() == PartInfoType::LazyLevel
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TableScan {
@@ -203,35 +218,48 @@ impl IPhysicalPlan for TableScan {
             builder.ctx.clone(),
             &self.source,
             &mut builder.main_pipeline,
-            true,
+            CachePolicy::DEFAULT,
         )?;
 
-        // Fill internal columns if needed.
-        if let Some(internal_columns) = &self.internal_column {
-            builder
-                .main_pipeline
-                .add_transformer(|| TransformAddInternalColumns::new(internal_columns.clone()));
-        }
-
-        let schema = self.source.schema();
-        let mut projection = self
-            .name_mapping
-            .keys()
-            .map(|name| schema.index_of(name.as_str()))
-            .collect::<Result<Vec<usize>>>()?;
-        projection.sort();
-
-        // if projection is sequential, no need to add projection
-        if projection != (0..schema.fields().len()).collect::<Vec<usize>>() {
-            let ops = vec![BlockOperator::Project { projection }];
-            let num_input_columns = schema.num_fields();
-            builder.main_pipeline.add_transformer(|| {
-                CompoundBlockOperator::new(ops.clone(), builder.func_ctx.clone(), num_input_columns)
-            });
-        }
-
-        Ok(())
+        build_scan_output_pipeline(
+            builder,
+            &self.source,
+            &self.name_mapping,
+            &self.internal_column,
+        )
     }
+}
+
+pub(crate) fn build_scan_output_pipeline(
+    builder: &mut PipelineBuilder,
+    source: &DataSourcePlan,
+    name_mapping: &BTreeMap<String, String>,
+    internal_column: &Option<BTreeMap<FieldIndex, InternalColumn>>,
+) -> Result<()> {
+    let schema = source.schema();
+    // Fill internal columns if needed.
+    if let Some(internal_columns) = internal_column {
+        builder.main_pipeline.add_transformer(|| {
+            TransformAddInternalColumns::new(internal_columns.clone(), schema.clone())
+        });
+    }
+
+    let mut projection = name_mapping
+        .keys()
+        .map(|name| schema.index_of(name.as_str()))
+        .collect::<Result<Vec<usize>>>()?;
+    projection.sort();
+
+    // if projection is sequential, no need to add projection
+    if projection != (0..schema.fields().len()).collect::<Vec<usize>>() {
+        let ops = vec![BlockOperator::Project { projection }];
+        let num_input_columns = schema.num_fields();
+        builder.main_pipeline.add_transformer(|| {
+            CompoundBlockOperator::new(ops.clone(), builder.func_ctx.clone(), num_input_columns)
+        });
+    }
+
+    Ok(())
 }
 
 impl TableScan {
@@ -307,7 +335,6 @@ impl PhysicalPlanBuilder {
                 let read_guard = self.metadata.read();
                 let virtual_column_id_set = read_guard
                     .virtual_columns_by_table_index(scan.table_index)
-                    .iter()
                     .map(|column| column.index())
                     .collect::<HashSet<_>>();
                 for required_column_id in required_column_ids {
@@ -325,7 +352,7 @@ impl PhysicalPlanBuilder {
             // on tenant_id would fail when the query only selects id.
             if let Some(secure_preds) = &scan.secure_predicates {
                 for pred in secure_preds {
-                    used = used.union(&pred.used_columns()).cloned().collect();
+                    pred.collect_used_columns(&mut used);
                 }
             }
 
@@ -391,10 +418,10 @@ impl PhysicalPlanBuilder {
                 // if there is a prewhere optimization,
                 // we can prune `PhysicalScan`'s output schema.
                 if prewhere.output_columns.contains(index) {
-                    name_mapping.insert(column.name().to_string(), index.to_string());
+                    name_mapping.insert(column.name(), index.to_string());
                 }
             } else {
-                name_mapping.insert(column.name().to_string(), index.to_string());
+                name_mapping.insert(column.name(), index.to_string());
             }
         }
 
@@ -450,11 +477,10 @@ impl PhysicalPlanBuilder {
             let secure_preds = scan.secure_predicates.as_deref().unwrap_or_default();
             let mut serialized: Vec<String> = Vec::with_capacity(secure_preds.len());
             for pred in secure_preds {
-                let expr = pred
-                    .as_raw_expr()
-                    .type_check(&metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))?;
-                let (folded, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                let expr =
+                    pred.type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?;
+                let (folded, _) =
+                    ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 let remote = folded.as_remote_expr();
                 serialized.push(serde_json::to_string(&remote).map_err(|e| {
                     ErrorCode::Internal(format!(
@@ -509,24 +535,33 @@ impl PhysicalPlanBuilder {
         }
         source.table_index = scan.table_index;
         source.scan_id = scan.scan_id;
-        source.block_meta_options.reserve_block_index =
-            need_reserve_block_info(self.ctx.clone(), scan.table_index).0;
-        if let Some(agg_index) = &scan.agg_index {
-            let source_schema = source.schema();
-            let push_down = source.push_downs.as_mut().unwrap();
-            let output_fields = TableScan::output_fields(source_schema, &name_mapping)?;
-            let agg_index = Self::build_agg_index(agg_index, &output_fields)?;
-            push_down.agg_index = Some(agg_index);
-        }
         let internal_column = if project_internal_columns.is_empty() {
             None
         } else {
             Some(project_internal_columns)
         };
 
-        if scan.is_lazy_table {
+        if scan.is_lazy_table
+            || self
+                .metadata
+                .read()
+                .row_id_index_by_table_index(scan.table_index)
+                .is_some()
+        {
             let mut metadata = self.metadata.write();
             metadata.set_table_source(scan.table_index, source.clone());
+        }
+
+        let use_distributed_block_meta_shuffle = should_use_distributed_block_meta_shuffle(
+            self.ctx.get_settings().get_enable_distributed_pruning()?,
+            self.ctx.get_settings().get_enable_prune_pipeline()?,
+            !self.ctx.get_cluster().is_empty(),
+            &source.parts,
+            FuseTable::try_from_table(table.as_ref()).is_ok(),
+        );
+
+        if use_distributed_block_meta_shuffle {
+            self.distributed_fuse_pruning_scans.insert(scan.scan_id);
         }
 
         let mut plan = TableScan::create(
@@ -561,15 +596,15 @@ impl PhysicalPlanBuilder {
                 let predicates = secure_preds
                     .iter()
                     .map(|scalar| {
-                        let expr = scalar
-                            .as_raw_expr()
-                            .type_check(&metadata)?
-                            .project_column_ref(|col| {
-                                input_schema.index_of(&col.index.to_string())
-                            })?;
+                        let expr = scalar.type_check_with_metadata(&metadata, &|col| {
+                            input_schema.index_of(&col.index.to_string())
+                        })?;
                         let expr = cast_expr_to_non_null_boolean(expr)?;
-                        let (expr, _) =
-                            ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                        let (expr, _) = ConstantFolder::fold(
+                            Cow::Owned(expr),
+                            &self.func_ctx,
+                            &BUILTIN_FUNCTIONS,
+                        );
                         Ok(expr.as_remote_expr())
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -632,33 +667,7 @@ impl PhysicalPlanBuilder {
         //   creates a new snapshot, so snapshot_location uniquely identifies table state
         // - snapshot_loc() is synchronous (reads from table metadata, no storage I/O)
         //   vs read_table_snapshot() which would need to fetch and deserialize the snapshot file
-        let settings = self.ctx.get_settings();
-        if settings.get_enable_query_result_cache()? && !dummy_scan.source_table_indexes.is_empty()
-        {
-            let metadata = self.metadata.read();
-            for &idx in &dummy_scan.source_table_indexes {
-                let source_table = metadata.table(idx).table();
-
-                // Check if the source table supports result caching at all.
-                if !source_table.result_can_be_cached() {
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-
-                // Record a cache invalidation ID for DummyTableScan's source tables.
-                // Only FuseTable provides query_result_cache_id; for other table engines
-                // we conservatively disable caching to avoid returning stale results.
-                if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
-                    self.ctx
-                        .result_cache_state()
-                        .add_partitions_sha(fuse_table.query_result_cache_id());
-                } else {
-                    // Non-FuseTable (system table, memory table, etc.), disable caching.
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-            }
-        }
+        self.register_folded_source_tables(&dummy_scan.source_table_indexes)?;
 
         let source = table
             .read_plan(self.ctx.clone(), None, None, false, self.dry_run)
@@ -674,6 +683,29 @@ impl PhysicalPlanBuilder {
             }),
             None,
         ))
+    }
+
+    pub(crate) fn register_folded_source_tables(&self, indexes: &[IndexType]) -> Result<()> {
+        if indexes.is_empty() || !self.ctx.get_settings().get_enable_query_result_cache()? {
+            return Ok(());
+        }
+        let metadata = self.metadata.read();
+        for &idx in indexes {
+            let source_table = metadata.table(idx).table();
+            if !source_table.result_can_be_cached() {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+            if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
+                self.ctx
+                    .result_cache_state()
+                    .add_partitions_sha(fuse_table.query_result_cache_id());
+            } else {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn push_downs(
@@ -761,27 +793,20 @@ impl PhysicalPlanBuilder {
                     true,
                 );
 
-                let predicate = prewhere
-                    .predicates
-                    .iter()
-                    .cloned()
-                    .reduce(|lhs, rhs| {
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "and_filters".to_string(),
-                            params: vec![],
-                            arguments: vec![lhs, rhs],
-                        })
-                    })
+                let mut predicates = prewhere.predicates.iter().cloned();
+                let first = predicates
+                    .next()
                     .expect("there should be at least one predicate in prewhere");
+                let predicate = predicates.try_fold(first, |lhs, rhs| -> Result<ScalarExpr> {
+                    Ok(FunctionCall::new(None, "and_filters", vec![], vec![lhs, rhs])?.into())
+                })?;
 
                 let filter = cast_expr_to_non_null_boolean(
                     predicate
-                        .as_raw_expr()
-                        .type_check(&metadata)?
-                        .project_column_ref(|col| Ok(col.column_name.clone()))?,
+                        .type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?,
                 )?;
-                let (filter, _) = ConstantFolder::fold(&filter, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                let (filter, _) =
+                    ConstantFolder::fold(Cow::Owned(filter), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 let filter = filter.as_remote_expr();
                 let virtual_column_ids =
                     self.build_prewhere_virtual_column_ids(&prewhere.prewhere_columns);
@@ -815,9 +840,12 @@ impl PhysicalPlanBuilder {
                             internal_column.column_name().to_owned(),
                             internal_column.data_type(),
                         ),
-                        ColumnEntry::VirtualColumn(_) | ColumnEntry::DerivedColumn(_) => {
-                            return None;
-                        }
+                        ColumnEntry::VirtualColumn(VirtualColumn {
+                            column_name,
+                            data_type,
+                            ..
+                        }) => (column_name.clone(), DataType::from(data_type)),
+                        ColumnEntry::DerivedColumn(_) => return None,
                     };
 
                     // sort item is already a column
@@ -843,7 +871,12 @@ impl PhysicalPlanBuilder {
             }
         }
 
-        let virtual_column = self.build_virtual_column(virtual_columns)?;
+        let virtual_column = self.build_virtual_column(
+            virtual_columns,
+            table_schema,
+            output_columns.as_ref().unwrap_or(&projection),
+            prewhere_info.as_ref(),
+        )?;
 
         Ok(PushDownInfo {
             projection: Some(projection),
@@ -855,13 +888,14 @@ impl PhysicalPlanBuilder {
             order_by,
             virtual_column,
             lazy_materialization: !metadata.lazy_columns().is_empty(),
-            agg_index: None,
             change_type: scan.change_type.clone(),
             inverted_index: scan.inverted_index.clone(),
             vector_index: scan.vector_index.clone(),
             sample: scan.sample.clone(),
             read_partitions_pruning_mode: Default::default(),
             secure_filters,
+            // Set by the plan above the scan, see `EvalScalar`.
+            length_only_columns: vec![],
         })
     }
 
@@ -876,26 +910,20 @@ impl PhysicalPlanBuilder {
 
         let predicates = predicates
             .iter()
-            .map(|p| {
-                p.as_raw_expr()
-                    .type_check(metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))
-            })
+            .map(|p| p.type_check_with_metadata(metadata, &|col| Ok(col.column_name.clone())))
             .collect::<Result<Vec<_>>>()?;
 
         let expr = predicates
             .into_iter()
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
-            })?
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
             .unwrap();
 
         let expr = cast_expr_to_non_null_boolean(expr)?;
-        let (expr, _) = ConstantFolder::fold(&expr, &self.func_ctx, &BUILTIN_FUNCTIONS);
+        let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
+        let expr = expr.into_owned();
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
-        let inverted_filter =
-            check_function(None, "not", &[], &[expr.clone()], &BUILTIN_FUNCTIONS)?;
+        let inverted_filter = local_fn!("not").call(vec![expr.clone()])?;
 
         Ok((
             Some(Filters {
@@ -911,7 +939,7 @@ impl PhysicalPlanBuilder {
         for index in indices.iter() {
             if let ColumnEntry::VirtualColumn(virtual_column) = self.metadata.read().column(*index)
             {
-                virtual_column_ids.push(virtual_column.column_id);
+                virtual_column_ids.push(virtual_column.query_column_id);
             }
         }
         if !virtual_column_ids.is_empty() {
@@ -924,6 +952,9 @@ impl PhysicalPlanBuilder {
     fn build_virtual_column(
         &self,
         virtual_columns: BTreeMap<Symbol, VirtualColumn>,
+        table_schema: &TableSchema,
+        output_columns: &Projection,
+        prewhere_info: Option<&PrewhereInfo>,
     ) -> Result<Option<VirtualColumnInfo>> {
         if virtual_columns.is_empty() {
             return Ok(None);
@@ -933,89 +964,46 @@ impl PhysicalPlanBuilder {
 
         for (_, virtual_column) in virtual_columns.into_iter() {
             source_column_ids.insert(virtual_column.source_column_id);
-            let target_type = virtual_column.data_type.remove_nullable();
-            let cast_func_name = if target_type != TableDataType::Variant {
-                Some(format!("to_{}", target_type.to_string().to_lowercase()))
-            } else {
-                None
-            };
-
             let virtual_column_field = VirtualColumnField {
                 source_column_id: virtual_column.source_column_id,
                 source_name: virtual_column.source_column_name.clone(),
-                column_id: virtual_column.column_id,
+                query_column_id: virtual_column.query_column_id,
                 name: virtual_column.column_name.clone(),
                 key_paths: virtual_column.key_paths.clone(),
-                cast_func_name,
                 data_type: Box::new(virtual_column.data_type.clone()),
+                is_try: virtual_column.is_try,
             };
             virtual_column_fields.push(virtual_column_field);
         }
 
+        // A source column can be skipped only when the scan does not need its own
+        // values: it is neither an output column nor used by prewhere. This is a
+        // query-level property, so compute it once here instead of per block.
+        // The read output schema follows the same rule as `read_plan`: prewhere
+        // output columns take precedence over scan output columns.
+        let output_schema = match prewhere_info {
+            Some(prewhere) => prewhere.output_columns.project_schema(table_schema),
+            None => output_columns.project_schema(table_schema),
+        };
+        let prewhere_schema =
+            prewhere_info.map(|prewhere| prewhere.prewhere_columns.project_schema(table_schema));
+        let ignorable_source_column_ids = source_column_ids
+            .iter()
+            .copied()
+            .filter(|column_id| {
+                output_schema.is_column_deleted(*column_id)
+                    && prewhere_schema
+                        .as_ref()
+                        .is_none_or(|schema| schema.is_column_deleted(*column_id))
+            })
+            .collect();
+
         let virtual_column_info = VirtualColumnInfo {
             source_column_ids,
+            ignorable_source_column_ids,
             virtual_column_fields,
         };
         Ok(Some(virtual_column_info))
-    }
-
-    pub fn build_agg_index(
-        agg: &databend_common_sql::plans::AggIndexInfo,
-        source_fields: &[DataField],
-    ) -> Result<databend_common_catalog::plan::AggIndexInfo> {
-        // Build projection
-        let used_columns = agg.used_columns();
-        let mut col_indices = Vec::with_capacity(used_columns.len());
-        for index in used_columns.iter() {
-            col_indices.push(agg.schema.index_of(&index.to_string())?);
-        }
-        let projection = Projection::Columns(col_indices);
-        let output_schema = projection.project_schema(&agg.schema);
-
-        let predicate = agg.predicates.iter().cloned().reduce(|lhs, rhs| {
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "and".to_string(),
-                params: vec![],
-                arguments: vec![lhs, rhs],
-            })
-        });
-        let filter = predicate
-            .map(|pred| -> Result<_> {
-                Ok(cast_expr_to_non_null_boolean(
-                    pred.as_expr()?
-                        .project_column_ref(|col| output_schema.index_of(&col.index.to_string()))?,
-                )?
-                .as_remote_expr())
-            })
-            .transpose()?;
-        let selection = agg
-            .selection
-            .iter()
-            .map(|sel| {
-                let offset = source_fields
-                    .iter()
-                    .position(|f| sel.index.to_string() == f.name().as_str());
-                Ok((
-                    sel.scalar
-                        .as_expr()?
-                        .project_column_ref(|col| output_schema.index_of(&col.index.to_string()))?
-                        .as_remote_expr(),
-                    offset,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(databend_common_catalog::plan::AggIndexInfo {
-            index_id: agg.index_id,
-            filter,
-            selection,
-            schema: agg.schema.clone(),
-            actual_table_field_len: source_fields.len(),
-            is_agg: agg.is_agg,
-            projection,
-            num_agg_funcs: agg.num_agg_funcs,
-        })
     }
 
     pub fn build_projection<'a>(

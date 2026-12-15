@@ -16,7 +16,6 @@ BUILD_PROFILE = os.getenv("BUILD_PROFILE", "debug")
 MYSQL_PORT = 13317
 HTTP_PORT = 18017
 FLIGHT_PORT = 19017
-FLIGHT_SQL_PORT = 18917
 ADMIN_PORT = 18087
 METRIC_PORT = 17087
 META_GRPC_PORT = 19191
@@ -60,9 +59,6 @@ def write_config():
             http_handler_host = "0.0.0.0"
             http_handler_port = {HTTP_PORT}
 
-            flight_sql_handler_host = "0.0.0.0"
-            flight_sql_handler_port = {FLIGHT_SQL_PORT}
-
             tenant_id = "{TEST_NAME}"
             cluster_id = "{TEST_NAME}"
             warehouse_id = "{TEST_NAME}"
@@ -73,6 +69,11 @@ def write_config():
 
             table_hook_mode = "async"
             table_hook_async_max_concurrency = 1
+
+            # Exact compacted block counts depend on append completion order.
+            # Keep the private node single-threaded without disabling async hooks.
+            [query.settings]
+            max_threads = 1
 
             [[query.users]]
             name = "root"

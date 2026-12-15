@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use databend_common_catalog::session_type::SessionType;
 use databend_common_exception::ErrorCode;
+use databend_common_meta_app::tenant::Tenant;
 use http::StatusCode;
 use log::warn;
 use poem::FromRequest;
@@ -31,21 +32,29 @@ use crate::servers::http::middleware::session_header::ClientSessionType;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::servers::http::v1::HttpSessionConf;
+use crate::servers::http::v1::query::CredentialBinding;
+use crate::servers::http::v1::query::HttpQuery;
 use crate::sessions::BuildInfoRef;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::SessionManager;
-use crate::sessions::TableContextSettings;
 
 #[derive(Clone)]
 pub struct HttpQueryContext {
     pub session: Arc<Session>,
+    /// Snapshot before request-body settings can change the execution tenant.
+    pub(crate) authenticated_tenant: Tenant,
+    /// Bound during HTTP authentication, before the context reaches a handler.
+    pub(crate) authenticated_query: Option<Arc<HttpQuery>>,
+    /// Set for submissions only; retained by the created query.
+    pub(crate) credential_binding: Option<CredentialBinding>,
+    /// Authorized by a credential binding instead of ordinary authentication.
+    pub(crate) authorized_by_binding: bool,
     pub credential: Credential,
     pub query_id: String,
     pub is_query_id_from_client: bool,
     pub node_id: String,
     pub expected_node_id: Option<String>,
-    pub deduplicate_label: Option<String>,
     pub user_agent: Option<String>,
     pub trace_parent: Option<String>,
     pub opentelemetry_baggage: Option<Vec<(String, String)>>,
@@ -65,7 +74,7 @@ pub struct HttpQueryContext {
 impl HttpQueryContext {
     pub fn upgrade_session(&self, session_type: SessionType) -> Result<Arc<Session>, poem::Error> {
         SessionManager::instance()
-            .try_upgrade_session(self.session.clone(), session_type.clone())
+            .try_upgrade_session(self.session.clone(), session_type)
             .map_err(|err| {
                 poem::Error::from_string(err.message(), poem::http::StatusCode::TOO_MANY_REQUESTS)
             })?;
@@ -79,10 +88,6 @@ impl HttpQueryContext {
         result.extend([
             ("query_id".to_string(), self.query_id.clone()),
             ("node_id".to_string(), self.node_id.clone()),
-            (
-                "deduplicate_label".to_string(),
-                self.deduplicate_label.clone().unwrap_or_default(),
-            ),
             (
                 "user_agent".to_string(),
                 self.user_agent.clone().unwrap_or_default(),
@@ -117,7 +122,50 @@ impl HttpQueryContext {
         Ok(())
     }
 
+    pub(crate) fn authorize_query(&self) -> poem::Result<()> {
+        if let Some(query) = &self.authenticated_query {
+            self.check_node_id(&query.id)?;
+            query.check_owner(self)?;
+        }
+        Ok(())
+    }
+
+    /// Fetch the current query only if it is the object authorized by middleware.
+    /// Keeping the authenticated Arc alive also prevents pointer-address reuse.
+    pub(crate) fn get_query(&self, query_id: &str) -> poem::Result<Option<Arc<HttpQuery>>> {
+        let query = HttpQueryManager::instance().get_query(query_id);
+        if let Some(query) = &query {
+            self.check_query_access(query)?;
+        }
+        Ok(query)
+    }
+
+    pub(crate) fn check_query_access(&self, query: &Arc<HttpQuery>) -> poem::Result<()> {
+        // Do not operate on a query inserted after the middleware authorization snapshot.
+        if self.authenticated_query.is_none() {
+            return Err(poem::Error::from_string(
+                format!("Query ID {} not found on node {}", query.id, self.node_id),
+                StatusCode::NOT_FOUND,
+            ));
+        }
+        if !self
+            .authenticated_query
+            .as_ref()
+            .is_some_and(|authenticated| Arc::ptr_eq(authenticated, query))
+        {
+            return Err(poem::Error::from_string(
+                "Query identity mismatch",
+                StatusCode::UNAUTHORIZED,
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn try_refresh_worksheet_session(&self) -> databend_common_exception::Result<()> {
+        // A bound follow-up must not extend session or temporary-table lifetimes.
+        if self.authorized_by_binding {
+            return Ok(());
+        }
         if let Some(client_session) = self.client_session.as_ref() {
             if client_session.typ == ClientSessionType::IDOnly {
                 ClientSessionManager::instance()
@@ -186,14 +234,6 @@ impl HttpQueryContext {
 
         let ctx = session.create_query_context(self.version).await?;
 
-        // Deduplicate label is used on the DML queries which may be retried by the client.
-        // It can be used to avoid the duplicated execution of the DML queries.
-        let deduplicate_label = &self.deduplicate_label;
-        if let Some(label) = deduplicate_label {
-            unsafe {
-                ctx.get_settings().set_deduplicate_label(label.clone())?;
-            }
-        }
         if let Some(ua) = user_agent {
             ctx.set_ua(ua.clone());
         }

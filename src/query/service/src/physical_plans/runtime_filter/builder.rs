@@ -12,46 +12,49 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::ConstantFolder;
+use databend_common_expression::DataSchemaRef;
+use databend_common_expression::Domain;
+use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::FunctionDomain;
+use databend_common_expression::FunctionEval;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::conversion::classify_conversion;
+use databend_common_expression::type_check::check_cast;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::IndexType;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::plans::AggregateMode;
 use databend_common_sql::plans::Exchange;
 use databend_common_sql::plans::Join;
-use databend_common_sql::plans::JoinEquiCondition;
 use databend_common_sql::plans::JoinType;
-use databend_common_sql::plans::RelOperator;
+use databend_common_sql::plans::PhysicalRelOperator;
+use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
+use databend_common_sql::plans::Scan;
+use databend_common_sql::plans::is_min_max_runtime_filter_type;
+use databend_common_sql::plans::range_runtime_filter_common_type;
 
 use super::types::PhysicalRuntimeFilter;
 use super::types::PhysicalRuntimeFilters;
+use super::types::resolve_runtime_filter_probe_expr;
 use crate::sessions::TableContext;
-
-/// Type alias for probe keys with runtime filter information
-/// Contains: (RemoteExpr, scan_id, table_index, column_idx, is_null_equal)
-type ProbeKeysWithRuntimeFilter = Vec<Option<(RemoteExpr<String>, usize, usize, Symbol, bool)>>;
 
 /// Check if a data type is supported for bloom filter
 ///
 /// Currently supports: numbers and strings
 pub fn is_type_supported_for_bloom_filter(data_type: &DataType) -> bool {
     data_type.is_number() || data_type.is_string()
-}
-
-/// Check if a data type is supported for min-max filter
-///
-/// Currently supports: numbers, dates, and strings
-pub fn is_type_supported_for_min_max_filter(data_type: &DataType) -> bool {
-    data_type.is_number() || data_type.is_date() || data_type.is_string()
 }
 
 /// Check if the join type is supported for runtime filter
@@ -70,31 +73,33 @@ pub fn supported_join_type_for_runtime_filter(join_type: &JoinType) -> bool {
     )
 }
 
-/// Build runtime filters for a join operation
+/// Build the runtime filters planned for a join.
 ///
-/// This is the legacy method that creates one runtime filter per probe key.
-/// For equivalence class propagation, use the enhanced version in physical_hash_join.rs
+/// The optimizer records the runtime filters on the join and pushes each
+/// filter to the scans of the probe side (see `RuntimeFilterOptimizer`). This
+/// function keeps the filters that the chosen physical plan can execute, and
+/// the scan targets that the scan can evaluate.
 ///
 /// # Arguments
 /// * `ctx` - Table context
 /// * `metadata` - Metadata reference
 /// * `join` - Join plan
-/// * `s_expr` - SExpr for the join
-/// * `build_keys` - Build side keys
-/// * `probe_keys` - Probe side keys with scan_id, table_index, and column_idx
+/// * `s_expr` - PExpr for the join
+/// * `build_keys` - Build side keys, cast to the common type of each equi condition
 ///
 /// # Returns
 /// Collection of runtime filters to be applied
+#[allow(clippy::too_many_arguments)]
 pub async fn build_runtime_filter(
     ctx: Arc<dyn TableContext>,
     metadata: &MetadataRef,
     join: &Join,
-    s_expr: &SExpr,
+    s_expr: &PExpr,
+    probe_schema: &DataSchemaRef,
+    build_schema: &DataSchemaRef,
     build_keys: &[RemoteExpr],
-    probe_keys: ProbeKeysWithRuntimeFilter,
-    build_table_indexes: Vec<Option<IndexType>>,
 ) -> Result<PhysicalRuntimeFilters> {
-    if !ctx.get_settings().get_enable_join_runtime_filter()? {
+    if join.runtime_filters.is_empty() || !ctx.get_settings().get_enable_join_runtime_filter()? {
         return Ok(Default::default());
     }
 
@@ -116,252 +121,681 @@ pub async fn build_runtime_filter(
         return Ok(Default::default());
     }
 
+    let func_ctx = ctx.get_function_context()?;
+    // Only scans below the probe side may wait for the filters of this join.
+    let mut scan_targets = HashMap::new();
+    collect_scan_runtime_filters(s_expr.probe_side_child(), &mut scan_targets);
+
     let mut filters = Vec::new();
-
-    let probe_side = s_expr.probe_side_child();
-
-    // Process each probe key that has runtime filter information
-    for (
-        build_key,
-        probe_key,
-        scan_id,
-        _table_index,
-        column_idx,
-        is_null_equal,
-        build_table_index,
-    ) in build_keys
-        .iter()
-        .zip(probe_keys.into_iter())
-        .zip(build_table_indexes.into_iter())
-        .filter_map(|((b, p), table_idx)| {
-            p.map(|(p, scan_id, table_index, column_idx, is_null_equal)| {
-                (
-                    b,
-                    p,
-                    scan_id,
-                    table_index,
-                    column_idx,
-                    is_null_equal,
-                    table_idx,
-                )
-            })
-        })
-    {
-        if !supported_probe_key_for_runtime_filter(&probe_key) {
+    for runtime_filter in join.runtime_filters.iter() {
+        let Some(targets) = scan_targets.get(&runtime_filter.id) else {
+            continue;
+        };
+        let (build_key_index, build_key, target_type, is_range) =
+            if runtime_filter.op == RuntimeFilterOp::Eq {
+                let Some(index) = join.equi_conditions.iter().position(|condition| {
+                    !condition.is_null_equal
+                        && condition.canonical_keys()
+                            == (&runtime_filter.probe_key, &runtime_filter.build_key)
+                }) else {
+                    continue;
+                };
+                let build_key = build_keys[index].clone();
+                let target_type = build_key.as_expr(&BUILTIN_FUNCTIONS).data_type().clone();
+                (Some(index), build_key, target_type, false)
+            } else {
+                let Ok(left_expr) = runtime_filter
+                    .probe_key
+                    .type_check_in(probe_schema.as_ref())
+                else {
+                    continue;
+                };
+                let Ok(right_expr) = runtime_filter
+                    .build_key
+                    .type_check_in(build_schema.as_ref())
+                else {
+                    continue;
+                };
+                let Some(common_ty) = range_runtime_filter_common_type(
+                    runtime_filter.op,
+                    left_expr.data_type(),
+                    right_expr.data_type(),
+                ) else {
+                    continue;
+                };
+                let Ok(right_expr) = check_cast(
+                    right_expr.span(),
+                    false,
+                    right_expr,
+                    &common_ty,
+                    &BUILTIN_FUNCTIONS,
+                ) else {
+                    continue;
+                };
+                let (right_expr, _) =
+                    ConstantFolder::fold(Cow::Owned(right_expr), &func_ctx, &BUILTIN_FUNCTIONS);
+                (None, right_expr.as_remote_expr(), common_ty, true)
+            };
+        // A range filter removes rows that fail the comparison, which a scalar subquery's
+        // cardinality check must still see. With the scalar side probed (`RightSingle`) it
+        // would prune the scalar rows themselves, so skip it. With the scalar side built
+        // (`LeftSingle`) it is only applied once the build is known to have one row, see
+        // `single_row_build`. Equality filters are safe: they only remove rows with no match.
+        if is_range && join.single_to_inner == Some(JoinType::RightSingle) {
             continue;
         }
 
-        let probe_targets =
-            find_probe_targets(metadata, probe_side, &probe_key, scan_id, column_idx)?;
+        let mut probe_targets = Vec::new();
+        // The scan-side key of each kept target, in the order of `probe_targets`.
+        let mut probe_target_keys = Vec::new();
+        for (scan_probe_key, scan_id) in targets {
+            let Some(probe_key) = resolve_runtime_filter_probe_expr(metadata, scan_probe_key)?
+            else {
+                continue;
+            };
+            let Some(probe_key) =
+                normalize_probe_target(&probe_key.as_remote_expr(), &target_type, &func_ctx)?
+            else {
+                continue;
+            };
+            if supported_probe_key_for_runtime_filter(&probe_key, &func_ctx)
+                && push_unique_target(&mut probe_targets, probe_key, *scan_id)
+            {
+                probe_target_keys.push((scan_probe_key, *scan_id));
+            }
+        }
+        if probe_targets.is_empty() {
+            continue;
+        }
 
-        let build_table_rows =
-            get_build_table_rows(ctx.clone(), metadata, build_table_index).await?;
-
-        let data_type = build_key
-            .as_expr(&BUILTIN_FUNCTIONS)
-            .data_type()
-            .remove_nullable();
+        let build_table_index = resolve_runtime_filter_build_table_index(
+            metadata,
+            build_side,
+            &runtime_filter.build_key,
+        );
+        let build_table_rows = get_table_rows(ctx.clone(), metadata, build_table_index).await?;
+        let probe_table_index = resolve_probe_table_index(
+            metadata,
+            s_expr.probe_side_child(),
+            &runtime_filter.probe_key,
+            &probe_target_keys,
+        );
+        let probe_table_rows = get_table_rows(ctx.clone(), metadata, probe_table_index).await?;
+        let data_type = target_type.remove_nullable();
         let id = metadata.write().next_runtime_filter_id();
-
-        let enable_bloom_runtime_filter =
-            !is_null_equal && is_type_supported_for_bloom_filter(&data_type);
-
-        let enable_min_max_runtime_filter =
-            !is_null_equal && is_type_supported_for_min_max_filter(&data_type);
-
-        let enable_inlist_runtime_filter = !is_null_equal;
-
-        // Create and add the runtime filter
-        let runtime_filter = PhysicalRuntimeFilter {
+        filters.push(PhysicalRuntimeFilter {
             id,
-            build_key: build_key.clone(),
+            op: runtime_filter.op,
+            build_key_index,
+            single_row_build: is_range && join.single_to_inner == Some(JoinType::LeftSingle),
+            build_key,
             probe_targets,
             build_table_rows,
-            enable_bloom_runtime_filter,
-            enable_inlist_runtime_filter,
-            enable_min_max_runtime_filter,
-        };
-        filters.push(runtime_filter);
+            probe_table_rows,
+            enable_bloom_runtime_filter: !is_range
+                && is_type_supported_for_bloom_filter(&data_type),
+            enable_inlist_runtime_filter: !is_range,
+            enable_min_max_runtime_filter: is_min_max_runtime_filter_type(&data_type),
+        });
     }
 
     Ok(PhysicalRuntimeFilters { filters })
 }
 
-async fn get_build_table_rows(
+/// Collect the runtime filters that reached scans, as (probe key, scan id) per filter.
+#[recursive::recursive]
+fn collect_scan_runtime_filters(
+    s_expr: &PExpr,
+    targets: &mut HashMap<usize, Vec<(ScalarExpr, usize)>>,
+) {
+    if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
+        for runtime_filter in scan.runtime_filters.iter() {
+            targets
+                .entry(runtime_filter.id)
+                .or_default()
+                .push((runtime_filter.probe_key.clone(), scan.scan_id));
+        }
+    }
+    for child in s_expr.children() {
+        collect_scan_runtime_filters(child, targets);
+    }
+}
+
+/// Resolve statistics for the bloom selectivity estimate, not permission to push
+/// a probe predicate through an operator. Keep the existing single-base-column
+/// expression behavior; derived keys must be direct MIN/MAX results.
+fn resolve_runtime_filter_build_table_index(
+    metadata: &MetadataRef,
+    build_side: &PExpr,
+    build_key: &ScalarExpr,
+) -> Option<IndexType> {
+    let columns = build_key.used_columns();
+    if columns.len() != 1 {
+        return None;
+    }
+    let column = *columns.iter().next()?;
+    if let ColumnEntry::BaseTableColumn(base) = metadata.read().column(column) {
+        return Some(base.table_index);
+    }
+    let ScalarExpr::BoundColumnRef(_) = build_key else {
+        return None;
+    };
+    min_max_output_table_index(metadata, build_side, column)
+}
+
+#[recursive::recursive]
+fn min_max_output_table_index(
+    metadata: &MetadataRef,
+    expr: &PExpr,
+    column: Symbol,
+) -> Option<IndexType> {
+    match expr.plan() {
+        PhysicalRelOperator::Aggregate(physical) => {
+            // A Partial output is an aggregate state, not a MIN/MAX value. Main
+            // clones the same logical arguments into Final and Partial; Final
+            // arguments still name pre-Partial columns, not state columns.
+            if physical.mode != AggregateMode::Final || physical.aggregate.grouping_sets.is_some() {
+                return None;
+            }
+            let item = physical
+                .aggregate
+                .aggregate_functions
+                .iter()
+                .find(|item| item.index == column)?;
+            let ScalarExpr::AggregateFunction(function) = &item.scalar else {
+                return None;
+            };
+            if !matches!(function.func_name.as_str(), "min" | "max")
+                || function.distinct
+                || !function.params.is_empty()
+                || !function.sort_descs.is_empty()
+                || function.args.len() != 1
+            {
+                return None;
+            }
+            let ScalarExpr::BoundColumnRef(source) = &function.args[0] else {
+                return None;
+            };
+            // MIN/MAX may add nullability (empty/all-NULL groups), but do not
+            // change the underlying value type. Do not mistake state types for
+            // value types or require nullable and non-nullable types to match.
+            if function.return_type.remove_nullable() != source.column.data_type.remove_nullable() {
+                return None;
+            }
+            let input = expr.unary_child();
+            let partial = match input.plan() {
+                PhysicalRelOperator::Exchange(_) => input.unary_child(),
+                _ => input,
+            };
+            let PhysicalRelOperator::Aggregate(partial_agg) = partial.plan() else {
+                return None;
+            };
+            if partial_agg.mode != AggregateMode::Partial
+                || partial_agg.aggregate.grouping_sets.is_some()
+                || !partial_agg
+                    .aggregate
+                    .aggregate_functions
+                    .iter()
+                    .any(|partial_item| partial_item == item)
+            {
+                return None;
+            }
+            direct_scan_table_index(metadata, partial.unary_child(), source.column.index)
+        }
+        PhysicalRelOperator::EvalScalar(eval) => {
+            let column = match eval.items.iter().find(|item| item.index == column) {
+                Some(item) => match &item.scalar {
+                    ScalarExpr::BoundColumnRef(source) => source.column.index,
+                    _ => return None,
+                },
+                None => column,
+            };
+            min_max_output_table_index(metadata, expr.unary_child(), column)
+        }
+        PhysicalRelOperator::Filter(_)
+        | PhysicalRelOperator::Sort(_)
+        | PhysicalRelOperator::Limit(_)
+        | PhysicalRelOperator::Exchange(_) => {
+            min_max_output_table_index(metadata, expr.unary_child(), column)
+        }
+        _ => None,
+    }
+}
+
+/// Require one actual scan and an unchanged column path to it. Metadata alone
+/// is insufficient: a derived/CTE output is not a base column, and even a base
+/// symbol must belong to this scan's table and output columns. Joins (including
+/// self joins), shared CTEs, nested aggregates and unknown operators are barriers.
+#[recursive::recursive]
+fn direct_scan_table_index(
+    metadata: &MetadataRef,
+    expr: &PExpr,
+    column: Symbol,
+) -> Option<IndexType> {
+    match expr.plan() {
+        PhysicalRelOperator::Scan(scan) => match metadata.read().column(column) {
+            ColumnEntry::BaseTableColumn(base)
+                if base.table_index == scan.table_index && scan.columns.contains(&column) =>
+            {
+                Some(scan.table_index)
+            }
+            _ => None,
+        },
+        PhysicalRelOperator::EvalScalar(eval) => {
+            let column = match eval.items.iter().find(|item| item.index == column) {
+                Some(item) => match &item.scalar {
+                    ScalarExpr::BoundColumnRef(source) => source.column.index,
+                    _ => return None,
+                },
+                None => column,
+            };
+            direct_scan_table_index(metadata, expr.unary_child(), column)
+        }
+        PhysicalRelOperator::Filter(_)
+        | PhysicalRelOperator::Sort(_)
+        | PhysicalRelOperator::Limit(_)
+        | PhysicalRelOperator::Exchange(_) => {
+            direct_scan_table_index(metadata, expr.unary_child(), column)
+        }
+        _ => None,
+    }
+}
+
+// Only a filter with one scan target, on the probe key's own base column, may
+// supply the probe denominator. Do not reuse the probe key's table statistics
+// for a target pushed to another column or scan, and do not impose any new
+// restriction on the existing build-statistics path.
+fn resolve_probe_table_index(
+    metadata: &MetadataRef,
+    probe_side: &PExpr,
+    probe_key: &ScalarExpr,
+    targets: &[(&ScalarExpr, usize)],
+) -> Option<IndexType> {
+    let [(target_key, target_scan_id)] = targets else {
+        return None;
+    };
+    let columns = probe_key.used_columns();
+    if columns.len() != 1 || target_key.used_columns() != columns {
+        return None;
+    }
+    let column = *columns.iter().next()?;
+    let metadata = metadata.read();
+    if metadata.base_column_scan_id(column) != Some(*target_scan_id) {
+        return None;
+    }
+    let ColumnEntry::BaseTableColumn(base) = metadata.column(column) else {
+        return None;
+    };
+    let scan = find_scan(probe_side, *target_scan_id)?;
+    (scan.table_index == base.table_index && scan.columns.contains(&column))
+        .then_some(scan.table_index)
+}
+
+#[recursive::recursive]
+fn find_scan(expr: &PExpr, scan_id: usize) -> Option<&Scan> {
+    if let PhysicalRelOperator::Scan(scan) = expr.plan() {
+        if scan.scan_id == scan_id {
+            return Some(scan);
+        }
+    }
+    expr.children().find_map(|child| find_scan(child, scan_id))
+}
+
+async fn get_table_rows(
     ctx: Arc<dyn TableContext>,
     metadata: &MetadataRef,
-    build_table_index: Option<IndexType>,
+    table_index: Option<IndexType>,
 ) -> Result<Option<u64>> {
-    if let Some(table_index) = build_table_index {
-        let table = {
-            let metadata_read = metadata.read();
-            metadata_read.table(table_index).table().clone()
-        };
+    let Some(table_index) = table_index else {
+        return Ok(None);
+    };
+    let table = metadata.read().table(table_index).table().clone();
 
-        let table_stats = table.table_statistics(ctx, false, None).await?;
-        return Ok(table_stats.and_then(|s| s.num_rows));
+    // A change scan needs its ChangeType to define the row set. This
+    // denominator is optional: do not request whole-table statistics for
+    // CHANGES/stream sources or turn their absence into a planning error.
+    if table.has_changes_source() {
+        return Ok(None);
     }
-
-    Ok(None)
+    let table_stats = table.table_statistics(ctx, false, None).await?;
+    Ok(table_stats.and_then(|s| s.num_rows))
 }
 
-fn find_probe_targets(
-    metadata: &MetadataRef,
-    s_expr: &SExpr,
+fn supported_probe_key_for_runtime_filter(
     probe_key: &RemoteExpr<String>,
-    probe_scan_id: usize,
-    probe_key_col_idx: Symbol,
-) -> Result<Vec<(RemoteExpr<String>, usize)>> {
-    let mut uf = UnionFind::new();
-    let mut column_to_remote: HashMap<Symbol, (RemoteExpr<String>, usize)> = HashMap::new();
-    column_to_remote.insert(probe_key_col_idx, (probe_key.clone(), probe_scan_id));
-
-    let equi_conditions = collect_equi_conditions(s_expr)?;
-    for cond in equi_conditions {
-        if let (
-            Some((left_remote, left_scan_id, left_idx)),
-            Some((right_remote, right_scan_id, right_idx)),
-        ) = (
-            scalar_to_remote_expr(metadata, &cond.left)?,
-            scalar_to_remote_expr(metadata, &cond.right)?,
-        ) {
-            uf.union(left_idx, right_idx);
-            column_to_remote.insert(left_idx, (left_remote, left_scan_id));
-            column_to_remote.insert(right_idx, (right_remote, right_scan_id));
-        }
-    }
-
-    let equiv_class = uf.get_equivalence_class(probe_key_col_idx);
-
-    let mut result = Vec::new();
-    for idx in equiv_class {
-        if let Some((remote_expr, scan_id)) = column_to_remote.get(&idx) {
-            result.push((remote_expr.clone(), *scan_id));
-        }
-    }
-
-    Ok(result)
+    func_ctx: &FunctionContext,
+) -> bool {
+    let expr = probe_key.as_expr(&BUILTIN_FUNCTIONS);
+    expr.column_refs().len() == 1
+        && expr.is_deterministic(&BUILTIN_FUNCTIONS)
+        && safe_expression_domain(&expr, func_ctx).is_some()
 }
 
-fn collect_equi_conditions(s_expr: &SExpr) -> Result<Vec<JoinEquiCondition>> {
-    let mut conditions = Vec::new();
-
-    if let RelOperator::Join(join) = s_expr.plan() {
-        if matches!(join.join_type, JoinType::Inner) {
-            conditions.extend(join.equi_conditions.clone());
+fn safe_expression_domain(expr: &Expr<String>, func_ctx: &FunctionContext) -> Option<Domain> {
+    match expr {
+        Expr::Constant(constant) => Some(constant.scalar.as_ref().domain(&constant.data_type)),
+        Expr::ColumnRef(column) => Some(Domain::full(&column.data_type)),
+        Expr::Cast(cast) => {
+            safe_expression_domain(&cast.expr, func_ctx)?;
+            if !cast.is_try
+                && !classify_conversion(cast.expr.data_type(), &cast.dest_type)
+                    .is_lossless_injective()
+            {
+                return None;
+            }
+            Some(Domain::full(&cast.dest_type))
         }
+        Expr::FunctionCall(call) => {
+            let domains = call
+                .args
+                .iter()
+                .map(|arg| safe_expression_domain(arg, func_ctx))
+                .collect::<Option<Vec<_>>>()?;
+            let FunctionEval::Scalar { calc_domain, .. } = &call.function.eval else {
+                return None;
+            };
+            match calc_domain.domain_eval(func_ctx, &domains) {
+                FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) => None,
+                FunctionDomain::Full => Some(Domain::full(&call.return_type)),
+                FunctionDomain::Domain(domain) => Some(domain),
+            }
+        }
+        Expr::LambdaFunctionCall(_) => None,
     }
-
-    for child in s_expr.children() {
-        conditions.extend(collect_equi_conditions(child)?);
-    }
-
-    Ok(conditions)
 }
 
-fn scalar_to_remote_expr(
-    metadata: &MetadataRef,
-    scalar: &ScalarExpr,
-) -> Result<Option<(RemoteExpr<String>, usize, Symbol)>> {
-    let used_columns = scalar.used_columns();
-    if used_columns.len() != 1 {
+fn normalize_probe_target(
+    target: &RemoteExpr<String>,
+    target_type: &DataType,
+    func_ctx: &FunctionContext,
+) -> Result<Option<RemoteExpr<String>>> {
+    let expr = target.as_expr(&BUILTIN_FUNCTIONS);
+    if !classify_conversion(expr.data_type(), target_type).is_lossless_injective() {
         return Ok(None);
     }
-
-    let column_idx = *used_columns.iter().next().unwrap();
-    if !matches!(
-        metadata.read().column(column_idx),
-        ColumnEntry::BaseTableColumn(_)
-    ) {
-        return Ok(None);
-    }
-
-    let Some(scan_id) = metadata.read().base_column_scan_id(column_idx) else {
-        return Ok(None);
-    };
-
-    let remote_expr = {
-        let md = metadata.read();
-        scalar
-            .as_raw_expr()
-            .type_check(&*md)?
-            .project_column_ref(|col| {
-                let entry = md.column(col.index);
-                if let ColumnEntry::BaseTableColumn(base_col) = entry {
-                    if base_col.path_indices.is_none() {
-                        let table = md.table(base_col.table_index);
-                        let schema = table.table().schema_with_stream();
-                        if let Ok(field) = schema.field_of_column_id(base_col.column_id) {
-                            return Ok(field.name().clone());
-                        }
-                    }
-                    return Ok(base_col.column_name.clone());
-                }
-                Ok(col.column_name.clone())
-            })?
-            .as_remote_expr()
-    };
-
-    if supported_probe_key_for_runtime_filter(&remote_expr) {
-        return Ok(Some((remote_expr, scan_id, column_idx)));
-    }
-
-    Ok(None)
+    let expr = check_cast(expr.span(), false, expr, target_type, &BUILTIN_FUNCTIONS)?;
+    let expr = databend_common_expression::ConstantFolder::fold(
+        Cow::Owned(expr),
+        func_ctx,
+        &BUILTIN_FUNCTIONS,
+    )
+    .0;
+    Ok(Some(expr.as_remote_expr()))
 }
 
-fn supported_probe_key_for_runtime_filter(probe_key: &RemoteExpr<String>) -> bool {
-    match probe_key {
-        RemoteExpr::ColumnRef { .. } => true,
-        // Support simple cast that only changes nullability, e.g. CAST(col AS Nullable(T)).
-        RemoteExpr::Cast {
-            expr, dest_type, ..
-        } => matches!(
-            expr.as_ref(),
-            RemoteExpr::ColumnRef { data_type, .. } if &dest_type.remove_nullable() == data_type
-        ),
-        _ => false,
+/// Push a target unless it is already present. Returns whether it was pushed.
+fn push_unique_target(
+    targets: &mut Vec<(RemoteExpr<String>, usize)>,
+    expr: RemoteExpr<String>,
+    scan_id: usize,
+) -> bool {
+    if targets
+        .iter()
+        .any(|(target, target_scan_id)| target == &expr && *target_scan_id == scan_id)
+    {
+        return false;
     }
+    targets.push((expr, scan_id));
+    true
 }
 
-struct UnionFind {
-    parent: HashMap<Symbol, Symbol>,
-}
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::Expr;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::LambdaFunctionCall;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::type_check::check_cast;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
+    use databend_common_functions::BUILTIN_FUNCTIONS;
 
-impl UnionFind {
-    fn new() -> Self {
-        Self {
-            parent: HashMap::new(),
-        }
+    use super::supported_probe_key_for_runtime_filter;
+
+    fn column(name: &str, data_type: DataType) -> Expr<String> {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: name.to_string(),
+            data_type,
+            display_name: name.to_string(),
+        })
     }
 
-    fn find(&mut self, x: Symbol) -> Symbol {
-        if !self.parent.contains_key(&x) {
-            self.parent.insert(x, x);
-            return x;
-        }
-
-        let parent = *self.parent.get(&x).unwrap();
-        if parent != x {
-            let root = self.find(parent);
-            self.parent.insert(x, root);
-        }
-        *self.parent.get(&x).unwrap()
+    fn int32(value: i32) -> Expr<String> {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Number(NumberScalar::Int32(value)),
+            data_type: DataType::Number(NumberDataType::Int32),
+        })
     }
 
-    fn union(&mut self, x: Symbol, y: Symbol) {
-        let root_x = self.find(x);
-        let root_y = self.find(y);
-        if root_x != root_y {
-            self.parent.insert(root_x, root_y);
-        }
+    fn string(value: &str) -> Expr<String> {
+        Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::String(value.to_string()),
+            data_type: DataType::String,
+        })
     }
 
-    fn get_equivalence_class(&mut self, x: Symbol) -> Vec<Symbol> {
-        let root = self.find(x);
-        let all_keys: Vec<_> = self.parent.keys().copied().collect();
-        all_keys
-            .into_iter()
-            .filter(|&k| self.find(k) == root)
-            .collect()
+    fn supported(expr: Expr<String>) -> bool {
+        supported_probe_key_for_runtime_filter(&expr.as_remote_expr(), &FunctionContext::default())
+    }
+
+    #[test]
+    fn test_safe_single_column_probe_expressions() {
+        let int16 = DataType::Number(NumberDataType::Int16);
+        let int32_type = DataType::Number(NumberDataType::Int32);
+        let int64 = DataType::Number(NumberDataType::Int64);
+
+        let widened = check_cast(
+            None,
+            false,
+            column("a", int16),
+            &int32_type,
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        let nested = check_cast(None, false, widened, &int64, &BUILTIN_FUNCTIONS).unwrap();
+        assert!(supported(nested));
+
+        let plus = check_function(
+            None,
+            "plus",
+            &[],
+            vec![column("a", int32_type.clone()), int32(10)],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(supported(plus));
+
+        let repeated_column = check_function(
+            None,
+            "plus",
+            &[],
+            vec![
+                column("a", int32_type.clone()),
+                column("a", int32_type.clone()),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(supported(repeated_column));
+
+        let replace = check_function(
+            None,
+            "replace",
+            &[],
+            vec![column("s", DataType::String), string("a"), string("b")],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(supported(replace));
+
+        let try_cast = check_cast(
+            None,
+            true,
+            column("s", DataType::String),
+            &int64,
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(supported(try_cast));
+    }
+
+    #[test]
+    fn test_unsafe_probe_expressions_are_rejected() {
+        let int32_type = DataType::Number(NumberDataType::Int32);
+        let int64 = DataType::Number(NumberDataType::Int64);
+
+        let value_dependent_cast = check_cast(
+            None,
+            false,
+            column("s", DataType::String),
+            &int64,
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(!supported(value_dependent_cast));
+
+        let multiple_columns = check_function(
+            None,
+            "plus",
+            &[],
+            vec![
+                column("a", int32_type.clone()),
+                column("b", int32_type.clone()),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(!supported(multiple_columns));
+
+        let may_throw = check_function(
+            None,
+            "divide",
+            &[],
+            vec![column("a", int32_type), int32(1)],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(!supported(may_throw));
+
+        let nondeterministic = check_function(
+            None,
+            "rand",
+            &[],
+            vec![column("a", DataType::Number(NumberDataType::UInt64))],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(!supported(nondeterministic));
+
+        let srf = check_function(
+            None,
+            "generate_series",
+            &[],
+            vec![
+                column("a", DataType::Number(NumberDataType::Int64)),
+                int32(10),
+            ],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap();
+        assert!(!supported(srf));
+
+        let lambda = Expr::LambdaFunctionCall(LambdaFunctionCall {
+            span: None,
+            name: "test_lambda".to_string(),
+            args: vec![column("a", DataType::Number(NumberDataType::Int64))],
+            lambda_expr: Box::new(Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int32(1)),
+                data_type: DataType::Number(NumberDataType::Int32),
+            })),
+            lambda_display: "x -> 1".to_string(),
+            return_type: DataType::Number(NumberDataType::Int64),
+        });
+        assert!(!supported(lambda));
+    }
+
+    #[test]
+    fn test_probe_statistics_only_for_the_confirmed_target_scan() {
+        use databend_common_expression::TableDataType;
+        use databend_common_sql::ColumnBindingBuilder;
+        use databend_common_sql::Metadata;
+        use databend_common_sql::Symbol;
+        use databend_common_sql::Visibility;
+        use databend_common_sql::optimizer::ir::PExpr;
+        use databend_common_sql::plans::BoundColumnRef;
+        use databend_common_sql::plans::Join;
+        use databend_common_sql::plans::ScalarExpr;
+        use databend_common_sql::plans::Scan;
+        use parking_lot::RwLock;
+
+        let mut metadata = Metadata::default();
+        let source = metadata.add_base_table_column(
+            "a".into(),
+            TableDataType::Number(NumberDataType::Int32),
+            3,
+            None,
+            0,
+            None,
+            None,
+        );
+        let other = metadata.add_base_table_column(
+            "b".into(),
+            TableDataType::Number(NumberDataType::Int32),
+            3,
+            None,
+            1,
+            None,
+            None,
+        );
+        metadata
+            .add_base_column_scan_id(std::collections::HashMap::from([(source, 7), (other, 7)]));
+        let derived = metadata.add_derived_column("d".into(), DataType::Boolean);
+        let metadata = std::sync::Arc::new(RwLock::new(metadata));
+        let column_ref = |index: Symbol| {
+            ScalarExpr::BoundColumnRef(BoundColumnRef {
+                span: None,
+                column: ColumnBindingBuilder::new(
+                    index.to_string(),
+                    index,
+                    Box::new(DataType::Number(NumberDataType::Int32)),
+                    Visibility::Visible,
+                )
+                .build(),
+            })
+        };
+        let scan = |scan_id, table_index| {
+            PExpr::create_leaf(Scan {
+                scan_id,
+                table_index,
+                columns: [source, other].into_iter().collect(),
+                ..Default::default()
+            })
+        };
+        let key = column_ref(source);
+        let resolve = |plan: &PExpr, targets: &[(&ScalarExpr, usize)]| {
+            super::resolve_probe_table_index(&metadata, plan, &key, targets)
+        };
+        assert_eq!(resolve(&scan(7, 3), &[(&key, 7)]), Some(3));
+        assert_eq!(resolve(&scan(8, 3), &[(&key, 7)]), None);
+        assert_eq!(resolve(&scan(7, 4), &[(&key, 7)]), None);
+        assert_eq!(resolve(&scan(7, 3), &[(&key, 8)]), None);
+        assert_eq!(resolve(&scan(7, 3), &[(&key, 7), (&key, 8)]), None);
+        // A target pushed to another column does not use the key's statistics.
+        assert_eq!(resolve(&scan(7, 3), &[(&column_ref(other), 7)]), None);
+        let joined = PExpr::create_binary(Join::default(), scan(7, 3), scan(8, 4));
+        assert_eq!(resolve(&joined, &[(&key, 7)]), Some(3)); // No whole-side single-scan guard.
+        let derived = column_ref(derived);
+        assert_eq!(
+            super::resolve_probe_table_index(&metadata, &scan(7, 3), &derived, &[(&derived, 7)]),
+            None
+        );
     }
 }

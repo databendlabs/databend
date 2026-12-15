@@ -12,6 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -176,7 +177,8 @@ async fn test_segment_info_size() -> anyhow::Result<()> {
         scenario, pid, base_memory_usage
     );
 
-    let cache = InMemoryLruCache::with_items_capacity(String::from(""), cache_number);
+    // Holds the values the way a cache would; the old LRU no longer accepts this type.
+    let mut cache = Vec::with_capacity(cache_number);
     {
         for _ in 0..cache_number {
             let uuid = Uuid::new_v4();
@@ -187,10 +189,10 @@ async fn test_segment_info_size() -> anyhow::Result<()> {
                 .collect::<Vec<_>>();
             let statistics = segment_info.summary.clone();
             let segment_info = SegmentInfo::new(block_metas, statistics);
-            cache.insert(
+            cache.push((
                 format!("{}", uuid.simple()),
                 CompactSegmentInfo::try_from(segment_info)?,
-            );
+            ));
         }
     }
     show_memory_usage("SegmentInfoCache", base_memory_usage, cache_number);
@@ -222,11 +224,12 @@ async fn test_segment_raw_bytes_size() -> anyhow::Result<()> {
         scenario, pid, base_memory_usage
     );
 
-    let cache = InMemoryLruCache::with_items_capacity(String::from(""), cache_number);
+    // Holds the values the way a cache would; the old LRU no longer accepts this type.
+    let mut cache = Vec::with_capacity(cache_number);
 
     for _ in 0..cache_number {
         let uuid = Uuid::new_v4();
-        cache.insert(format!("{}", uuid.simple()), segment_info_bytes.clone());
+        cache.push((format!("{}", uuid.simple()), segment_info_bytes.clone()));
     }
 
     show_memory_usage(
@@ -263,11 +266,12 @@ async fn test_segment_raw_repr_bytes_size() -> anyhow::Result<()> {
         scenario, pid, base_memory_usage
     );
 
-    let cache = InMemoryLruCache::with_items_capacity(String::from(""), cache_number);
+    // Holds the values the way a cache would; the old LRU no longer accepts this type.
+    let mut cache = Vec::with_capacity(cache_number);
 
     for _ in 0..cache_number {
         let uuid = Uuid::new_v4();
-        cache.insert(format!("{}", uuid.simple()), segment_raw.clone());
+        cache.push((format!("{}", uuid.simple()), segment_raw.clone()));
     }
     show_memory_usage(
         "SegmentInfoCache (compact repr)",
@@ -331,17 +335,23 @@ fn build_test_segment_info(
         col_stats: col_stats.clone(),
         col_metas,
         cluster_stats: None,
+        partition_stats: None,
         location: block_location,
         bloom_filter_index_location: Some(location_gen.block_bloom_index_location(&block_uuid)),
         bloom_filter_index_size: 0,
         inverted_index_size: None,
+        inverted_index_metas: None,
         ngram_filter_index_size: None,
         vector_index_size: None,
         vector_index_location: None,
+        vector_index_metas: None,
         spatial_index_size: None,
         spatial_index_location: None,
         spatial_stats: None,
         vector_stats: None,
+        packed_vector_stats: None,
+        virtual_path_statistics: None,
+        column_groups: Vec::new(),
         virtual_block_meta: None,
         compression: Compression::Lz4,
         create_on: Some(Utc::now()),
@@ -368,7 +378,9 @@ fn build_test_segment_info(
         virtual_col_stats: None,
         spatial_stats: None,
         cluster_stats: None,
+        partition_stats: None,
         virtual_block_count: None,
+        virtual_segment_schema: None,
         additional_stats_meta: None,
     };
 
@@ -403,7 +415,7 @@ async fn setup() -> databend_common_exception::Result<ParquetMetaData> {
     let operator = Operator::new(opendal::services::Memory::default())?.finish();
     let loc_generator = TableMetaLocationGenerator::new("/".to_owned());
     let col_stats =
-        gen_columns_statistics(&block, None, &schema, &std::collections::BTreeMap::new())?;
+        gen_columns_statistics(&block, None, &schema, &BTreeMap::new(), HashMap::new())?;
     let block_writer = BlockWriter::new(
         &operator,
         &loc_generator,

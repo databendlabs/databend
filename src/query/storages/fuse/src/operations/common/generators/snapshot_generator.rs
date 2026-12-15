@@ -17,10 +17,9 @@ use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_session::TxnManagerRef;
-use databend_storages_common_table_meta::meta::ClusterKey;
+use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::info;
@@ -42,18 +41,25 @@ pub trait SnapshotGenerator {
         (0, 0)
     }
 
-    async fn fill_default_values(
-        &mut self,
-        _schema: &TableSchema,
-        _snapshot: &Option<Arc<TableSnapshot>>,
-    ) -> Result<()> {
+    fn skip_auto_vacuum(&self) -> bool {
+        false
+    }
+
+    /// Validates refreshed table metadata before retrying a commit (e.g. rejects concurrent index DDL).
+    fn validate_commit(&self, _table_info: &TableInfo) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns true if rebasing against `previous` leaves no effective segment mutations
+    /// to publish (e.g. every refreshed segment was concurrently replaced or removed).
+    fn is_noop_against(&self, _previous: &Option<Arc<TableSnapshot>>) -> bool {
+        false
     }
 
     fn generate_new_snapshot(
         &self,
         table_info: &TableInfo,
-        cluster_key_meta: Option<ClusterKey>,
+        cluster_key_info: Option<ClusterKeyInfo>,
         previous: Option<Arc<TableSnapshot>>,
         txn_mgr: TxnManagerRef,
         table_meta_timestamps: TableMetaTimestamps,
@@ -61,7 +67,7 @@ pub trait SnapshotGenerator {
     ) -> Result<TableSnapshot> {
         let mut snapshot = self.do_generate_new_snapshot(
             table_info,
-            cluster_key_meta,
+            cluster_key_info,
             &previous,
             table_meta_timestamps,
             table_stats_gen,
@@ -75,7 +81,7 @@ pub trait SnapshotGenerator {
     fn do_generate_new_snapshot(
         &self,
         table_info: &TableInfo,
-        cluster_key_meta: Option<ClusterKey>,
+        cluster_key_info: Option<ClusterKeyInfo>,
         previous: &Option<Arc<TableSnapshot>>,
         table_meta_timestamps: TableMetaTimestamps,
         table_stats_gen: TableStatsGenerator,

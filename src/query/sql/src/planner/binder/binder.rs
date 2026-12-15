@@ -19,8 +19,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono_tz::Tz;
-use databend_common_ast::ast::Hint;
+use databend_common_ast::ast::ExternalAccessStmt;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Settings;
 use databend_common_ast::ast::Statement;
@@ -29,27 +28,24 @@ use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::catalog::CatalogManager;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Constant;
-use databend_common_expression::ConstantFolder;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionKind;
 use databend_common_expression::SEARCH_MATCHED_COLUMN_ID;
 use databend_common_expression::SEARCH_SCORE_COLUMN_ID;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_meta_app::principal::FileFormatOptionsReader;
-use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_meta_app::principal::StageFileFormatType;
+use databend_common_meta_app::schema::MVInfo;
 use databend_storages_common_table_meta::table::is_stream_name;
-use log::warn;
 
-use super::Finder;
+use super::Any;
 use crate::BindContext;
 use crate::ColumnBinding;
+use crate::DefinitionScope;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
 use crate::ScalarExpr;
@@ -57,9 +53,9 @@ use crate::TypeChecker;
 use crate::Visibility;
 use crate::binder::ColumnBindingBuilder;
 use crate::binder::bind_query::ExpressionScanContext;
+use crate::binder::parse_file_format;
 use crate::binder::show::get_show_options;
 use crate::binder::util::illegal_ident_name;
-use crate::binder::wrap_cast;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::ScanRequiredColumns;
@@ -76,11 +72,15 @@ use crate::plans::DropUserPlan;
 use crate::plans::Plan;
 use crate::plans::RewriteKind;
 use crate::plans::ShowConnectionsPlan;
+use crate::plans::ShowCreateConnectionPlan;
 use crate::plans::ShowFileFormatsPlan;
 use crate::plans::ShowPublicKeysPlan;
 use crate::plans::UseCatalogPlan;
 use crate::plans::UseDatabasePlan;
 use crate::plans::Visitor;
+
+/// The valid materialized views of source tables, by catalog name and source table id.
+pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<Vec<MVInfo>>>;
 
 /// Binder is responsible to transform AST of a query into a canonical logical SExpr.
 ///
@@ -99,14 +99,63 @@ pub struct Binder {
     /// The `ExpressionScanContext` is used to store the information of
     /// expression scan and hash join build cache.
     pub expression_scan_context: ExpressionScanContext,
-    /// Name of the recursive CTE whose recursive branch is currently being bound.
-    /// Only that CTE should treat self references as `RecursiveCteScan`.
-    pub bind_recursive_cte: Option<String>,
     pub m_cte_table_name: HashMap<String, String>,
+    /// Binder-local table instances that take precedence over catalog resolution.
+    pub pre_resolved_tables: HashMap<(String, String, String), Arc<dyn Table>>,
+    /// Materialized-view bindings of source tables already read while planning this statement,
+    /// which the materialized-view rewrite uses instead of reading them again.
+    pub(crate) pre_resolved_mv_bindings: MVSourceBindings,
+
+    /// Where the SQL being bound was written. Authoritative: `BindContext` only
+    /// carries a copy for binders created without access to this one.
+    pub(crate) definition_scope: DefinitionScope,
 
     pub enable_result_cache: bool,
 
+    pub enable_materialized_view_rewrite: bool,
+
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
+}
+
+/// Rejects `unquoted_ident_case_sensitive = 1` with `quoted_ident_case_sensitive = 0`.
+///
+/// In that combination a quoted identifier is matched less strictly than an unquoted
+/// one: `DIV` names `DIV`, but `"DIV"` names `div`. No other database works this way,
+/// and SQL text that code writes from resolved names cannot always be read back as the
+/// same names, so the combination is not supported. Statements that inspect or change
+/// settings still run, so that a session can leave the combination.
+pub(crate) fn check_supported_ident_case_settings(
+    ctx: &dyn TableContext,
+    stmt: &Statement,
+) -> Result<()> {
+    if is_settings_statement(stmt) {
+        return Ok(());
+    }
+    let settings = ctx.get_settings();
+    if settings.get_unquoted_ident_case_sensitive()?
+        && !settings.get_quoted_ident_case_sensitive()?
+        && !settings.get_allow_unsupported_ident_case_settings()?
+    {
+        return Err(ErrorCode::InvalidArgument(
+            "unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 is not \
+             supported: a quoted identifier would be matched less strictly than an unquoted \
+             one. Migrate by hand: choose a supported combination of these settings, and \
+             rename the objects that cannot be named with it. Setting \
+             allow_unsupported_ident_case_settings = 1 skips this check, but the behavior is \
+             then undefined, with no guarantee across versions.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_settings_statement(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::SetStmt { .. }
+        | Statement::UnSetStmt { .. }
+        | Statement::ShowSettings { .. } => true,
+        Statement::StatementWithSettings { stmt, .. } => is_settings_statement(stmt),
+        _ => false,
+    }
 }
 
 impl Binder {
@@ -121,6 +170,10 @@ impl Binder {
             .get_settings()
             .get_enable_query_result_cache()
             .unwrap_or_default();
+        let enable_materialized_view_rewrite = ctx
+            .get_settings()
+            .get_enable_materialized_view_rewrite()
+            .unwrap_or(true);
         Binder {
             ctx,
             dialect,
@@ -128,11 +181,40 @@ impl Binder {
             name_resolution_ctx,
             metadata,
             expression_scan_context: ExpressionScanContext::new(),
-            bind_recursive_cte: None,
             m_cte_table_name: HashMap::new(),
+            pre_resolved_tables: HashMap::new(),
+            pre_resolved_mv_bindings: MVSourceBindings::new(),
+            definition_scope: DefinitionScope::session(),
             enable_result_cache,
+            enable_materialized_view_rewrite,
             subquery_executor: None,
         }
+    }
+
+    pub fn with_definition_scope(mut self, scope: DefinitionScope) -> Self {
+        self.definition_scope = scope;
+        self
+    }
+
+    /// Checks that `bind_context` carries this binder's definition scope. A
+    /// mismatch means some `BindContext` was built without copying it, and binders
+    /// created from that context (e.g. for scalar subqueries) would fall back to
+    /// another scope.
+    pub(crate) fn debug_assert_definition_scope(&self, bind_context: &BindContext) {
+        debug_assert_eq!(
+            bind_context.definition_scope, self.definition_scope,
+            "BindContext definition scope diverged from the binder's"
+        );
+    }
+
+    pub fn with_materialized_view_rewrite(mut self, enable: bool) -> Self {
+        self.enable_materialized_view_rewrite = enable;
+        self
+    }
+
+    pub(crate) fn with_pre_resolved_mv_bindings(mut self, bindings: MVSourceBindings) -> Self {
+        self.pre_resolved_mv_bindings = bindings;
+        self
     }
 
     pub fn with_subquery_executor(
@@ -146,12 +228,16 @@ impl Binder {
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn bind(mut self, stmt: &Statement) -> Result<Plan> {
+        check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
         let start = Instant::now();
         self.ctx
             .set_status_info("[SQL-BINDER] Binding SQL statement");
         let mut bind_context = BindContext::new();
         let plan = self.bind_statement(&mut bind_context, stmt).await?;
-        self.bind_query_index(&mut bind_context, &plan).await?;
+        if self.enable_materialized_view_rewrite {
+            self.bind_query_materialized_views(&mut bind_context, &plan)
+                .await?;
+        }
         self.ctx.set_status_info(&format!(
             "[SQL-BINDER] Statement binding completed, execution time: {:?}",
             start.elapsed()
@@ -171,13 +257,17 @@ impl Binder {
 
                 // Remove unused cache columns and join conditions and construct ExpressionScan's child.
                 (s_expr, _) = self.construct_expression_scan(&s_expr, self.metadata.clone())?;
-                let formatted_ast = if self.ctx.get_settings().get_enable_query_result_cache()? {
+                // A stored definition scope can change the meaning of identical SQL
+                // text, so do not share ordinary result-cache keys.
+                let formatted_ast = if self.definition_scope.is_session()
+                    && self.ctx.get_settings().get_enable_query_result_cache()?
+                {
                     Some(stmt.to_string())
                 } else {
                     None
                 };
                 Plan::Query {
-                    s_expr: Box::new(s_expr),
+                    s_expr: Box::new(s_expr.into()),
                     metadata: self.metadata.clone(),
                     bind_context: Box::new(bind_context),
                     rewrite_kind: None,
@@ -186,9 +276,12 @@ impl Binder {
                 }
             }
 
-            Statement::StatementWithSettings { settings, stmt } => {
-                self.bind_statement_settings(bind_context, settings, stmt)
-                    .await?
+            Statement::StatementWithSettings { settings: _, stmt } => {
+                if let deref!(Statement::StatementWithSettings { .. }) = stmt {
+                    return Err(ErrorCode::SyntaxException("Invalid statement"));
+                } else {
+                    self.bind_statement(bind_context, stmt).await?
+                }
             }
 
             Statement::Explain {
@@ -235,27 +328,9 @@ impl Binder {
                     .await?
             }
 
-            Statement::CopyIntoTable(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve COPY optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_copy_into_table(bind_context, stmt).await?
-            }
+            Statement::CopyIntoTable(stmt) => self.bind_copy_into_table(bind_context, stmt).await?,
 
             Statement::CopyIntoLocation(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve COPY optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
                 self.bind_copy_into_location(bind_context, stmt).await?
             }
 
@@ -299,6 +374,13 @@ impl Binder {
             Statement::DropDatabase(stmt) => self.bind_drop_database(stmt).await?,
             Statement::UndropDatabase(stmt) => self.bind_undrop_database(stmt).await?,
             Statement::AlterDatabase(stmt) => self.bind_alter_database(stmt).await?,
+            Statement::CreateShare(stmt) => self.bind_create_share(stmt).await?,
+            Statement::DropShare(stmt) => self.bind_drop_share(stmt).await?,
+            Statement::AlterShare(stmt) => self.bind_alter_share(stmt).await?,
+            Statement::GrantShare(stmt) => self.bind_grant_share(stmt).await?,
+            Statement::RevokeShare(stmt) => self.bind_revoke_share(stmt).await?,
+            Statement::ShowShares(stmt) => self.bind_show_shares(stmt).await?,
+            Statement::DescShare(stmt) => self.bind_desc_share(stmt).await?,
             Statement::UseDatabase { database } => {
                 let database = normalize_identifier(database, &self.name_resolution_ctx).name;
                 Plan::UseDatabase(Box::new(UseDatabasePlan { database }))
@@ -327,6 +409,8 @@ impl Binder {
             Statement::TruncateTable(stmt) => self.bind_truncate_table(stmt).await?,
             Statement::OptimizeTable(stmt) => self.bind_optimize_table(bind_context, stmt).await?,
             Statement::VacuumTable(stmt) => self.bind_vacuum_table(bind_context, stmt).await?,
+            Statement::VacuumTables(stmt) => self.bind_vacuum_tables(bind_context, stmt).await?,
+            Statement::VacuumAll(stmt) => self.bind_vacuum_all(bind_context, stmt).await?,
             Statement::VacuumDropTable(stmt) => {
                 self.bind_vacuum_drop_table(bind_context, stmt).await?
             }
@@ -349,11 +433,27 @@ impl Binder {
             Statement::DropView(stmt) => self.bind_drop_view(stmt).await?,
             Statement::ShowViews(stmt) => self.bind_show_views(bind_context, stmt).await?,
             Statement::DescribeView(stmt) => self.bind_describe_view(stmt).await?,
+            Statement::RefreshLineage(stmt) => self.bind_refresh_lineage(stmt),
+            Statement::CreateMaterializedView(stmt) => {
+                self.bind_create_materialized_view(stmt).await?
+            }
+            Statement::AlterMaterializedView(stmt) => {
+                self.bind_alter_materialized_view(stmt).await?
+            }
+            Statement::DropMaterializedView(stmt) => self.bind_drop_materialized_view(stmt).await?,
+            Statement::RefreshMaterializedView(stmt) => {
+                self.bind_refresh_materialized_view(stmt).await?
+            }
+            Statement::ShowCreateMaterializedView(stmt) => {
+                self.bind_show_create_materialized_view(bind_context, stmt)
+                    .await?
+            }
+            Statement::ShowMaterializedViews(stmt) => {
+                self.bind_show_materialized_views(bind_context, stmt)
+                    .await?
+            }
 
             // Indexes
-            Statement::CreateIndex(stmt) => self.bind_create_index(bind_context, stmt).await?,
-            Statement::DropIndex(stmt) => self.bind_drop_index(stmt).await?,
-            Statement::RefreshIndex(stmt) => self.bind_refresh_index(bind_context, stmt).await?,
             Statement::CreateTableIndex(stmt) => {
                 self.bind_create_table_index(bind_context, stmt).await?
             }
@@ -501,64 +601,14 @@ impl Binder {
             Statement::RemoveStage { location, pattern } => {
                 self.bind_remove_stage(location, pattern).await?
             }
-            Statement::Insert(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "In INSERT resolve optimize hints {:?} failed, err: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_insert(bind_context, stmt).await?
-            }
+            Statement::Insert(stmt) => self.bind_insert(bind_context, stmt).await?,
             Statement::InsertMultiTable(stmt) => {
                 self.bind_insert_multi_table(bind_context, stmt).await?
             }
-            Statement::Replace(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve REPLACE optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_replace(bind_context, stmt).await?
-            }
-            Statement::MergeInto(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve MERGE optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_merge_into(bind_context, stmt).await?
-            }
-            Statement::Delete(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve DELETE optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_delete(bind_context, stmt).await?
-            }
-            Statement::Update(stmt) => {
-                if let Some(hints) = &stmt.hints {
-                    if let Some(e) = self.opt_hints_set_var(bind_context, hints).err() {
-                        warn!(
-                            "[SQL-BINDER] Failed to resolve UPDATE optimize hints {:?}, error: {:?}",
-                            hints, e
-                        );
-                    }
-                }
-                self.bind_update(bind_context, stmt).await?
-            }
+            Statement::Replace(stmt) => self.bind_replace(bind_context, stmt).await?,
+            Statement::MergeInto(stmt) => self.bind_merge_into(bind_context, stmt).await?,
+            Statement::Delete(stmt) => self.bind_delete(bind_context, stmt, None).await?,
+            Statement::Update(stmt) => self.bind_update(bind_context, stmt).await?,
 
             // Permissions
             Statement::Grant(stmt) => self.bind_grant(stmt).await?,
@@ -588,15 +638,11 @@ impl Binder {
                         "[SQL-BINDER] File format '{name}' is reserved and cannot be used"
                     )));
                 }
-                let file_format_params = FileFormatParams::try_from_reader(
-                    FileFormatOptionsReader::from_ast(file_format_options),
-                    false,
+                let file_format_params = parse_file_format(
+                    databend_common_meta_app::principal::FileFormatOptionsReader::from_ast(
+                        file_format_options,
+                    ),
                 )?;
-                if matches!(file_format_params, FileFormatParams::Lance(_)) {
-                    return Err(ErrorCode::IllegalFileFormat(
-                        "LANCE file format is only supported in COPY INTO <location>".to_string(),
-                    ));
-                }
                 Plan::CreateFileFormat(Box::new(CreateFileFormatPlan {
                     create_option: create_option.clone().into(),
                     name: name.clone(),
@@ -612,6 +658,30 @@ impl Binder {
             Statement::ShowFileFormats => Plan::ShowFileFormats(Box::new(ShowFileFormatsPlan {})),
 
             // Connections
+            Statement::ExternalAccess(stmt) => {
+                use ExternalAccessStmt::*;
+                let mut stmt = stmt.clone();
+                let name = match &mut stmt {
+                    CreateNetworkRule { name, .. }
+                    | AlterNetworkRule { name, .. }
+                    | DropNetworkRule { name, .. }
+                    | CreateIntegration { name, .. }
+                    | AlterIntegration { name, .. }
+                    | DropIntegration { name, .. } => name,
+                };
+                *name = self.normalize_identifier(name);
+                let rules = match &mut stmt {
+                    CreateIntegration { rules, .. } => Some(rules),
+                    AlterIntegration { rules, .. } => rules.as_mut(),
+                    _ => None,
+                };
+                if let Some(rules) = rules {
+                    for rule in rules {
+                        *rule = self.normalize_identifier(rule);
+                    }
+                }
+                Plan::ExternalAccess(Box::new(stmt))
+            }
             Statement::CreateConnection(stmt) => self.bind_create_connection(stmt).await?,
             Statement::DropConnection(stmt) => Plan::DropConnection(Box::new(DropConnectionPlan {
                 if_exists: stmt.if_exists,
@@ -619,6 +689,11 @@ impl Binder {
             })),
             Statement::DescribeConnection(stmt) => {
                 Plan::DescConnection(Box::new(DescConnectionPlan {
+                    name: stmt.name.to_string(),
+                }))
+            }
+            Statement::ShowCreateConnection(stmt) => {
+                Plan::ShowCreateConnection(Box::new(ShowCreateConnectionPlan {
                     name: stmt.name.to_string(),
                 }))
             }
@@ -751,6 +826,19 @@ impl Binder {
 
             // Dynamic Table
             Statement::CreateDynamicTable(stmt) => self.bind_create_dynamic_table(stmt).await?,
+            Statement::RefreshDynamicTable(stmt) => {
+                let (catalog, database, table) = self.normalize_object_identifier_triple(
+                    &stmt.catalog,
+                    &stmt.database,
+                    &stmt.table,
+                );
+                Plan::RefreshDynamicTable(Box::new(crate::plans::RefreshDynamicTablePlan {
+                    tenant: self.ctx.get_tenant(),
+                    catalog,
+                    database,
+                    table,
+                }))
+            }
 
             Statement::CreatePipe(_) => {
                 todo!()
@@ -778,10 +866,11 @@ impl Binder {
             Statement::Commit => Plan::Commit,
             Statement::Abort => Plan::Abort,
             Statement::ExecuteImmediate(stmt) => self.bind_execute_immediate(stmt).await?,
-            Statement::SetPriority {
-                priority,
-                object_id,
-            } => self.bind_set_priority(priority, object_id).await?,
+            Statement::SetPriority { .. } => {
+                return Err(ErrorCode::Unimplemented(
+                    "SET PRIORITY is no longer supported",
+                ));
+            }
             Statement::System(stmt) => self.bind_system(stmt).await?,
             Statement::CreateProcedure(stmt) => {
                 if self
@@ -919,58 +1008,6 @@ impl Binder {
         Ok(scalar)
     }
 
-    pub(crate) fn opt_hints_set_var(
-        &mut self,
-        bind_context: &mut BindContext,
-        hints: &Hint,
-    ) -> Result<()> {
-        let mut type_checker = TypeChecker::try_create(
-            bind_context,
-            self.ctx.clone(),
-            &self.name_resolution_ctx,
-            self.metadata.clone(),
-            &[],
-            false,
-        )?;
-        let mut hint_settings: HashMap<String, String> = HashMap::new();
-        for hint in &hints.hints_list {
-            let variable = &hint.name.name;
-            let (scalar, _) = *type_checker.resolve(&hint.expr)?;
-
-            let scalar = wrap_cast(&scalar, &DataType::String);
-            let expr = scalar.as_expr()?;
-
-            let (new_expr, _) =
-                ConstantFolder::fold(&expr, &self.ctx.get_function_context()?, &BUILTIN_FUNCTIONS);
-            match new_expr {
-                Expr::Constant(Constant { scalar, .. }) => {
-                    let value = scalar.into_string().unwrap();
-                    if variable.to_lowercase().as_str() == "timezone" {
-                        let tz = value.trim_matches(|c| c == '\'' || c == '\"');
-                        tz.parse::<Tz>().map_err(|_| {
-                            ErrorCode::InvalidTimezone(format!("Invalid Timezone: {:?}", value))
-                        })?;
-                    }
-                    hint_settings.entry(variable.to_string()).or_insert(value);
-                }
-                _ => {
-                    warn!(
-                        "[SQL-BINDER] Failed to fold hint {:?}: value must be a constant",
-                        hint
-                    );
-                }
-            }
-        }
-
-        self.ctx
-            .get_shared_settings()
-            .set_batch_settings(&hint_settings, true)
-    }
-
-    pub fn set_bind_recursive_cte(&mut self, val: Option<String>) {
-        self.bind_recursive_cte = val;
-    }
-
     pub fn recursive_cte_column_type(data_type: &DataType) -> DataType {
         match data_type {
             DataType::Number(NumberDataType::UInt8)
@@ -1077,9 +1114,9 @@ impl Binder {
                     | ScalarExpr::AsyncFunctionCall(_)
             ) || scalar.is_aggregate()
         };
-        let mut finder = Finder::new(&f);
-        finder.visit(scalar)?;
-        Ok(finder.scalars().is_empty())
+        let mut any = Any::new(&f);
+        any.visit(scalar)?;
+        Ok(!any.result())
     }
 
     pub(crate) fn check_allowed_scalar_expr_with_subquery_for_copy_table(
@@ -1098,9 +1135,9 @@ impl Binder {
                 .unwrap_or(true),
             _ => false,
         };
-        let mut finder = Finder::new(&f);
-        finder.visit(scalar)?;
-        Ok(finder.scalars().is_empty())
+        let mut any = Any::new(&f);
+        any.visit(scalar)?;
+        Ok(!any.result())
     }
 
     pub(crate) fn add_bound_columns_into_expr(

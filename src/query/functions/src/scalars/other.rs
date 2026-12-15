@@ -15,11 +15,11 @@
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use databend_common_base::base::OrderedFloat;
 use databend_common_base::base::convert_byte_size;
 use databend_common_base::base::convert_number_size;
+use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::Domain;
 use databend_common_expression::EvalContext;
@@ -30,11 +30,15 @@ use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionProperty;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_1_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -51,17 +55,14 @@ use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::boolean::BooleanDomain;
-use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::Float32Type;
 use databend_common_expression::types::number::Float64Type;
 use databend_common_expression::types::number::Int64Type;
-use databend_common_expression::types::number::UInt8Type;
 use databend_common_expression::types::number::UInt32Type;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_io::number::FmtCacheEntry;
 use rand::Rng;
 use rand::SeedableRng;
@@ -119,37 +120,6 @@ pub fn register(registry: &mut FunctionRegistry) {
         ))
         .register();
 
-    registry.register_1_arg_core::<Float64Type, UInt8Type, _, _>(
-        "sleep",
-        |_, _| FunctionDomain::MayThrow,
-        |a, ctx| {
-            if let Some(val) = a.as_scalar() {
-                let duration =
-                    Duration::try_from_secs_f64((*val).into()).map_err(|x| x.to_string());
-                match duration {
-                    Ok(duration) => {
-                        // Note!!!: Don't increase the sleep time to a large value, it'll block the thread.
-                        if duration.gt(&Duration::from_secs(3)) {
-                            let err = format!(
-                                "The maximum sleep time is 3 seconds. Requested: {:?}",
-                                duration
-                            );
-                            ctx.set_error(0, err);
-                        } else {
-                            std::thread::sleep(duration);
-                        }
-                    }
-                    Err(e) => {
-                        ctx.set_error(0, e);
-                    }
-                }
-            } else {
-                ctx.set_error(0, "Must be constant value");
-            }
-            Value::Scalar(0_u8)
-        },
-    );
-
     registry
         .scalar_builder("rand")
         .function()
@@ -190,6 +160,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .scalar_builder("typeof")
         .function()
         .typed_1_arg::<GenericType<0>, StringType>()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(|_, ctx| Value::Scalar(ctx.generics[0].sql_name()))
         .register();
 
@@ -214,6 +185,28 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
     registry.register_function_factory("ignore", ignore);
 
+    // Planner-only marker for a join runtime filter on its probe key. The optimizer moves it
+    // with ordinary filter push-down rules and removes it before physical planning. If it is
+    // ever evaluated, keeping every row preserves the query result.
+    let runtime_filter = FunctionFactory::Closure(Box::new(|params, args_type: &[DataType]| {
+        if params.len() != 1 || params[0].get_i64().is_none() || args_type.len() != 1 {
+            return None;
+        }
+        Some(Arc::new(Function {
+            signature: FunctionSignature {
+                name: "__runtime_filter".to_string(),
+                args_type: vec![DataType::Generic(0)],
+                return_type: DataType::Boolean,
+            },
+            eval: FunctionEval::Scalar {
+                calc_domain: Box::new(FunctionDomain::Full),
+                eval: scalar_evaluator(|_, _| Value::Scalar(Scalar::Boolean(true))),
+                derive_stat: None,
+            },
+        }))
+    }));
+    registry.register_function_factory("__runtime_filter", runtime_filter);
+
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",
         |_, domain| {
@@ -225,22 +218,22 @@ pub fn register(registry: &mut FunctionRegistry) {
         },
         |val, ctx| match val {
             Value::Scalar(None) => Value::Scalar(Scalar::default_value(&ctx.generics[0])),
-            Value::Scalar(Some(scalar)) => Value::Scalar(scalar.to_owned()),
-            Value::Column(NullableColumn { column, .. }) => Value::Column(column),
+            Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
+            Value::Column(column) => Value::Column(column.destructure().0),
         },
     );
 
     registry.register_1_arg_core::<NullType, NullType, _, _>(
         "to_nullable",
         |_, _| FunctionDomain::Domain(()),
-        |val, _| val.to_owned(),
+        |val, _| val,
     );
 
     registry
         .register_1_arg_core::<NullableType<GenericType<0>>, NullableType<GenericType<0>>, _, _>(
             "to_nullable",
             |_, domain| FunctionDomain::Domain(domain.clone()),
-            |val, _| val.to_owned(),
+            |val, _| val,
         );
 
     registry.register_0_arg_core::<StringType, _>(
@@ -285,17 +278,10 @@ fn register_inet_aton(registry: &mut FunctionRegistry) {
     );
 
     fn eval_inet_aton(val: Value<StringType>, ctx: &mut EvalContext) -> Value<UInt32Type> {
-        vectorize_with_builder_1_arg::<StringType, UInt32Type>(|addr_str, output, ctx| {
-            match addr_str.parse::<Ipv4Addr>() {
-                Ok(addr) => {
-                    let addr_binary = u32::from(addr);
-                    output.push(addr_binary);
-                }
-                Err(err) => {
-                    ctx.set_error(output.len(), err.to_string());
-                    output.push(0);
-                }
-            }
+        try_vectorize_with_builder_1_arg::<StringType, UInt32Type, _>(|addr_str, output, _| {
+            let addr = addr_str.parse::<Ipv4Addr>();
+            output.push(addr.as_ref().map_or(0, |addr| u32::from(*addr)));
+            addr.map(|_| ())
         })(val, ctx)
     }
 }
@@ -317,21 +303,15 @@ fn register_inet_ntoa(registry: &mut FunctionRegistry) {
     );
 
     fn eval_inet_ntoa(val: Value<Int64Type>, ctx: &mut EvalContext) -> Value<StringType> {
-        vectorize_with_builder_1_arg::<Int64Type, StringType>(|val, output, ctx| {
-            match num_traits::cast::cast::<i64, u32>(val) {
-                Some(val) => {
-                    let addr_str = Ipv4Addr::from(val.to_be_bytes()).to_string();
-                    output.put_and_commit(addr_str);
-                }
-                None => {
-                    ctx.set_error(
-                        output.len(),
-                        format!("Failed to parse '{}' into a IPV4 address", val),
-                    );
-                    output.commit_row();
-                }
-            }
-        })(val, ctx)
+        try_vectorize_with_row_builder_1_arg::<Int64Type, StringType, String>(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
+                let addr = num_traits::cast::cast::<i64, u32>(val)
+                    .ok_or_else(|| format!("Failed to parse '{}' into a IPV4 address", val))?;
+                output.put_str(&Ipv4Addr::from(addr.to_be_bytes()).to_string());
+                Ok(())
+            },
+        )(val, ctx)
     }
 }
 
@@ -371,6 +351,14 @@ macro_rules! register_simple_domain_type_run_diff {
 }
 
 fn register_run_diff(registry: &mut FunctionRegistry) {
+    // Its value depends on preceding rows and block boundaries, not just the
+    // current row's argument. Do not move filters below it or cache its value.
+    registry.properties.insert(
+        "running_difference".to_string(),
+        FunctionProperty::default()
+            .non_deterministic()
+            .depends_on_other_rows(),
+    );
     register_simple_domain_type_run_diff!(registry, NumberType<i64>, NumberType<i64>, i64, 0);
     register_simple_domain_type_run_diff!(registry, DateType, NumberType<i32>, i32, 0);
     register_simple_domain_type_run_diff!(registry, TimestampType, NumberType<i64>, i64, 0);
@@ -447,91 +435,50 @@ fn register_num_to_char(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<Int64Type, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<Int64Type, StringType, StringType>(
-            |value, fmt, builder, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(builder.len())
-                {
-                    builder.commit_row();
-                    return;
-                }
-
-                // TODO: We should cache FmtCacheEntry
-                match fmt
-                    .parse::<FmtCacheEntry>()
-                    .and_then(|entry| entry.process_i64(value))
-                {
-                    Ok(s) => {
-                        builder.put_and_commit(s);
-                    }
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.commit_row()
-                    }
-                }
-            },
-        ),
+        |value, fmt, ctx| number_to_char::<Int64Type>(value, fmt, ctx, FmtCacheEntry::process_i64),
     );
 
     registry.register_passthrough_nullable_2_arg::<Float32Type, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<Float32Type, StringType, StringType>(
-            |value, fmt, builder, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(builder.len())
-                {
-                    builder.commit_row();
-                    return;
-                }
-
-                // TODO: We should cache FmtCacheEntry
-                match fmt
-                    .parse::<FmtCacheEntry>()
-                    .and_then(|entry| entry.process_f32(*value))
-                {
-                    Ok(s) => {
-                        builder.put_str(&s);
-                        builder.commit_row()
-                    }
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.commit_row()
-                    }
-                }
-            },
-        ),
+        |value, fmt, ctx| {
+            number_to_char::<Float32Type>(value, fmt, ctx, |entry, value| entry.process_f32(*value))
+        },
     );
 
     registry.register_passthrough_nullable_2_arg::<Float64Type, StringType, StringType, _, _>(
         "to_string",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<Float64Type, StringType, StringType>(
-            |value, fmt, builder, ctx| {
-                if let Some(validity) = &ctx.validity
-                    && !validity.get_bit(builder.len())
-                {
-                    builder.commit_row();
-                    return;
-                }
-
-                // TODO: We should cache FmtCacheEntry
-                match fmt
-                    .parse::<FmtCacheEntry>()
-                    .and_then(|entry| entry.process_f64(*value))
-                {
-                    Ok(s) => {
-                        builder.put_str(&s);
-                        builder.commit_row()
-                    }
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.commit_row()
-                    }
-                }
-            },
-        ),
+        |value, fmt, ctx| {
+            number_to_char::<Float64Type>(value, fmt, ctx, |entry, value| entry.process_f64(*value))
+        },
     );
+}
+
+fn number_to_char<I: AccessType>(
+    value: Value<I>,
+    fmt: Value<StringType>,
+    ctx: &mut EvalContext,
+    process: impl Fn(&FmtCacheEntry, I::ScalarRef<'_>) -> Result<String> + Copy + Send + Sync,
+) -> Value<StringType> {
+    // Cache both successful parses and errors for this evaluation only. Errors must
+    // still be reported per valid row to preserve NULL and short-circuit semantics.
+    let cached = fmt.as_scalar().map(|fmt| fmt.parse::<FmtCacheEntry>());
+    try_vectorize_with_row_builder_2_arg::<I, StringType, StringType, _>(
+        PartialEvalPolicy::SkipInactiveRows,
+        |value, fmt, builder, _| {
+            let result = match &cached {
+                Some(entry) => entry
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|entry| process(entry, value)),
+                None => fmt
+                    .parse::<FmtCacheEntry>()
+                    .and_then(|entry| process(&entry, value)),
+            };
+            result.map(|s| builder.put_str(&s))
+        },
+    )(value, fmt, ctx)
 }
 
 /// Compute `grouping` by `grouping_id` and `cols`.

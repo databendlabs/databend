@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use databend_common_exception::Result;
 use databend_common_expression::ConstantFolder;
@@ -22,14 +23,14 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sinks::AsyncSinker;
+use databend_common_pipeline::sinks::Sinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::optimizer::ir::Distribution;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
-use databend_common_sql::optimizer::ir::SExpr;
+use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::Exchange;
 use databend_common_sql::plans::SpatialJoinCandidate;
 
@@ -157,7 +158,7 @@ impl PhysicalSpatialJoin {
 
         build_res.main_pipeline.resize(1, true)?;
         build_res.main_pipeline.add_sink(|input| {
-            Ok(ProcessorPtr::create(AsyncSinker::create(
+            Ok(ProcessorPtr::create(Sinker::create(
                 input,
                 TransformSpatialJoinBuild::create(state.clone()),
             )))
@@ -175,17 +176,18 @@ impl PhysicalPlanBuilder {
     pub async fn try_build_spatial_join(
         &mut self,
         candidate: SpatialJoinCandidate,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         required: ColumnSet,
         left_required: ColumnSet,
         right_required: ColumnSet,
     ) -> Result<Option<PhysicalPlan>> {
         let max_build_rows = self.ctx.get_settings().get_spatial_join_max_build_rows()? as f64;
-        let left_card = RelExpr::with_s_expr(s_expr.left_child())
-            .derive_cardinality()?
+        let stat_ctx = StatContext::new(self.func_ctx.clone(), &self.ctx.get_settings());
+        let left_card = RelExpr::with_p_expr(s_expr.left_child())
+            .derive_cardinality(&stat_ctx)?
             .cardinality;
-        let right_card = RelExpr::with_s_expr(s_expr.right_child())
-            .derive_cardinality()?
+        let right_card = RelExpr::with_p_expr(s_expr.right_child())
+            .derive_cardinality(&stat_ctx)?
             .cardinality;
         let smaller_side = if left_card < right_card {
             SpatialBuildSide::Left
@@ -198,14 +200,12 @@ impl PhysicalPlanBuilder {
         let build_side = if is_cluster {
             let left_exchange = s_expr.left_child().get_data_distribution()?;
             let right_exchange = s_expr.right_child().get_data_distribution()?;
-            let left_distribution = RelExpr::with_s_expr(s_expr.left_child())
+            let left_distribution = RelExpr::with_p_expr(s_expr.left_child())
                 .derive_physical_prop()?
-                .distribution
-                .clone();
-            let right_distribution = RelExpr::with_s_expr(s_expr.right_child())
+                .distribution;
+            let right_distribution = RelExpr::with_p_expr(s_expr.right_child())
                 .derive_physical_prop()?
-                .distribution
-                .clone();
+                .distribution;
             let is_merge = |distribution: &Option<Exchange>| {
                 matches!(distribution, Some(Exchange::Merge | Exchange::MergeSort))
             };
@@ -306,10 +306,8 @@ fn remote_expr_for_schema(
     schema: &DataSchemaRef,
     func_ctx: &FunctionContext,
 ) -> Result<RemoteExpr> {
-    let expr = scalar
-        .type_check(schema.as_ref())?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?;
-    let (expr, _) = ConstantFolder::fold(&expr, func_ctx, &BUILTIN_FUNCTIONS);
+    let expr = scalar.type_check_in(schema.as_ref())?;
+    let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
     Ok(expr.as_remote_expr())
 }
 

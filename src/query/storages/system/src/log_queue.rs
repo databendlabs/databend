@@ -17,7 +17,9 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -40,7 +42,6 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::SyncSource;
 use databend_common_pipeline::sources::SyncSourcer;
-use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
 
 use crate::table::SystemTablePart;
@@ -72,8 +73,8 @@ pub struct SystemLogQueue<Event: SystemLogElement> {
     pub data: Arc<RwLock<Data<Event>>>,
 }
 
-static INSTANCES_MAP: OnceCell<RwLock<HashMap<TypeId, Box<dyn Any + 'static + Send + Sync>>>> =
-    OnceCell::new();
+static INSTANCES_MAP: OnceLock<RwLock<HashMap<TypeId, Box<dyn Any + 'static + Send + Sync>>>> =
+    OnceLock::new();
 
 impl<Event: SystemLogElement + 'static> SystemLogQueue<Event> {
     pub fn init(max_rows: usize) {
@@ -85,18 +86,15 @@ impl<Event: SystemLogElement + 'static> SystemLogQueue<Event> {
     }
 
     pub fn instance() -> Result<Arc<SystemLogQueue<Event>>> {
-        unsafe {
-            match INSTANCES_MAP
-                .get_unchecked()
-                .read()
-                .get(&TypeId::of::<Self>())
-            {
-                None => Err(ErrorCode::Internal("")),
-                Some(instance) => instance
-                    .downcast_ref::<Arc<Self>>()
-                    .cloned()
-                    .ok_or_else(|| ErrorCode::Internal("")),
-            }
+        let Some(instances_map) = INSTANCES_MAP.get() else {
+            return Err(ErrorCode::Internal(""));
+        };
+        match instances_map.read().get(&TypeId::of::<Self>()) {
+            None => Err(ErrorCode::Internal("")),
+            Some(instance) => instance
+                .downcast_ref::<Arc<Self>>()
+                .cloned()
+                .ok_or_else(|| ErrorCode::Internal("")),
         }
     }
 
@@ -184,7 +182,7 @@ impl<Event: SystemLogElement + 'static> Table for SystemLogTable<Event> {
         ctx: Arc<dyn TableContext>,
         _: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         let schema = Event::schema();
         let mut mutable_columns: Vec<ColumnBuilder> = Vec::with_capacity(schema.num_fields());

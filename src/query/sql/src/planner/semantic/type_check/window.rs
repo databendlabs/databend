@@ -22,15 +22,11 @@ use databend_common_ast::ast::WindowFrameUnits;
 use databend_common_ast::ast::WindowSpec;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ConstantFolder;
 use databend_common_expression::Expr as EExpr;
 use databend_common_expression::Scalar;
-use databend_common_expression::expr;
-use databend_common_expression::type_check::check_number;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::GENERAL_WINDOW_FUNCTIONS;
 use databend_common_functions::RANK_WINDOW_FUNCTIONS;
 use smallvec::SmallVec;
@@ -81,6 +77,20 @@ pub(super) struct CoreWindowFrame {
     end_bound: CoreWindowFrameBound,
 }
 
+impl CoreWindowFrame {
+    /// The offset expressions of the bounds.
+    pub(super) fn exprs(&self) -> impl Iterator<Item = CoreExprId> + '_ {
+        [&self.start_bound, &self.end_bound]
+            .into_iter()
+            .filter_map(|bound| match bound {
+                CoreWindowFrameBound::CurrentRow => None,
+                CoreWindowFrameBound::Preceding(expr) | CoreWindowFrameBound::Following(expr) => {
+                    *expr
+                }
+            })
+    }
+}
+
 pub(super) enum CoreWindowFrameBound {
     CurrentRow,
     Preceding(Option<CoreExprId>),
@@ -95,7 +105,7 @@ impl<'a> CoreExprArena<'a> {
         func_name: &str,
         func: &'a ASTFunctionCall,
     ) -> Result<Option<CoreExprId>> {
-        if func.lambda.is_some() {
+        if func.has_explicit_lambda() {
             return Ok(None);
         }
         let func_name = Ascii::new(func_name);
@@ -136,16 +146,6 @@ impl<'a> CoreExprArena<'a> {
             order_by,
             window,
         })))
-    }
-
-    pub(super) fn ensure_window_not_in_lambda(&self, span: Span, has_window: bool) -> Result<()> {
-        if self.in_lambda_function && has_window {
-            return Err(ErrorCode::SemanticError(
-                "window functions can not be used in lambda function".to_string(),
-            )
-            .set_span(span));
-        }
-        Ok(())
     }
 
     pub(super) fn ensure_window_function_call(
@@ -262,7 +262,8 @@ where A: TypeCheckAdapter
         display_name: &str,
         window: &CoreWindow<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let aggregate_arena = CoreExprArena::new(self.func_ctx.week_start as u64);
+        let aggregate_arena =
+            CoreExprArena::new(self.func_ctx.week_start as u64, self.name_resolution_ctx);
         let params = SmallVec::new();
         let args = SmallVec::new();
         let order_by = SmallVec::new();
@@ -359,7 +360,10 @@ where A: TypeCheckAdapter
         window: &CoreWindow<'_>,
         func: WindowFuncType,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        if self.bind_context.expr_context == ExprContext::InSetReturningFunction {
+        if matches!(
+            self.bind_context.expr_context,
+            ExprContext::InSetReturningFunction { .. }
+        ) {
             return Err(ErrorCode::SemanticError(
                 "window functions cannot be used as set-returning function arguments".to_string(),
             )
@@ -401,13 +405,15 @@ where A: TypeCheckAdapter
                     .clone();
                 let mut named_arena = self.core_expr_arena();
                 let named_spec = named_arena.lower_window_spec(&spec)?;
-                return self.resolve_window_spec(
-                    &named_arena,
-                    span,
-                    display_name,
-                    &named_spec,
-                    func,
-                );
+                return self.with_own_grouping_key_memo(|type_checker| {
+                    type_checker.resolve_window_spec(
+                        &named_arena,
+                        span,
+                        display_name,
+                        &named_spec,
+                        func,
+                    )
+                });
             }
         };
         self.resolve_window_spec(arena, span, display_name, spec, func)
@@ -431,13 +437,13 @@ where A: TypeCheckAdapter
         self.in_window_function = true;
         let mut partitions = Vec::with_capacity(spec.partition_by.len());
         for p in &spec.partition_by {
-            let box (part, _part_type) = self.resolve_core(arena, *p)?;
+            let deref!((part, _part_type)) = self.resolve_core(arena, *p)?;
             partitions.push(part);
         }
 
         let mut order_by = Vec::with_capacity(spec.order_by.len());
         for o in &spec.order_by {
-            let box (order, _) = self.resolve_core(arena, o.expr)?;
+            let deref!((order, _)) = self.resolve_core(arena, o.expr)?;
 
             if matches!(order, ScalarExpr::ConstantExpr(_)) {
                 continue;
@@ -556,15 +562,13 @@ where A: TypeCheckAdapter
         match bound {
             CoreWindowFrameBound::Following(Some(expr))
             | CoreWindowFrameBound::Preceding(Some(expr)) => {
-                let box (expr, _) = self.resolve_core(arena, *expr)?;
-                let (expr, _) =
-                    ConstantFolder::fold(&expr.as_expr()?, &self.func_ctx, &BUILTIN_FUNCTIONS);
-                match expr.into_constant() {
-                    Ok(expr::Constant { scalar, .. }) => Ok(Some(scalar)),
-                    Err(expr) => Err(ErrorCode::SemanticError(
+                let offset = self.resolve_core_bound(arena, *expr)?;
+                match self.bound_constant_value(&offset.scalar, &offset.facts) {
+                    Some((scalar, _)) => Ok(Some(scalar)),
+                    None => Err(ErrorCode::SemanticError(
                         "Only constant is allowed in RANGE offset".to_string(),
                     )
-                    .set_span(expr.span())),
+                    .set_span(offset.scalar.span())),
                 }
             }
             _ => Ok(None),
@@ -696,14 +700,8 @@ where A: TypeCheckAdapter
         }
 
         let offset = if args.len() >= 2 {
-            let off = args[1].as_expr()?;
-            match off {
-                EExpr::Constant(_) => Some(check_number::<i64, _>(
-                    off.span(),
-                    &self.func_ctx,
-                    &off,
-                    &BUILTIN_FUNCTIONS,
-                )?),
+            match args[1].as_expr()? {
+                EExpr::Constant(_) => Some(self.constant_number::<i64>(args[1].span(), &args[1])?),
                 _ => {
                     return Err(ErrorCode::InvalidArgument(format!(
                         "The second argument to the function {:?} must be a constant",
@@ -795,14 +793,8 @@ where A: TypeCheckAdapter
                     ));
                 }
                 let return_type = arg_types[0].wrap_nullable();
-                let n_expr = args[1].as_expr()?;
-                let n = match n_expr {
-                    EExpr::Constant(_) => check_number::<u64, _>(
-                        n_expr.span(),
-                        &self.func_ctx,
-                        &n_expr,
-                        &BUILTIN_FUNCTIONS,
-                    )?,
+                let n = match args[1].as_expr()? {
+                    EExpr::Constant(_) => self.constant_number::<u64>(args[1].span(), &args[1])?,
                     _ => {
                         return Err(ErrorCode::InvalidArgument(
                             "The count of `nth_value` must be constant positive integer",
@@ -834,12 +826,9 @@ where A: TypeCheckAdapter
                 "Function ntile can only take one argument".to_string(),
             ));
         }
-        let n_expr = args[0].as_expr()?;
         let return_type = DataType::Number(NumberDataType::UInt64);
-        let n = match n_expr {
-            EExpr::Constant(_) => {
-                check_number::<u64, _>(n_expr.span(), &self.func_ctx, &n_expr, &BUILTIN_FUNCTIONS)?
-            }
+        let n = match args[0].as_expr()? {
+            EExpr::Constant(_) => self.constant_number::<u64>(args[0].span(), &args[0])?,
             _ => {
                 return Err(ErrorCode::InvalidArgument(
                     "The argument of `ntile` must be constant".to_string(),

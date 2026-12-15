@@ -26,6 +26,7 @@ use serde::Serialize;
 use super::super::v2;
 use super::super::v3;
 use crate::meta::FormatVersion;
+use crate::meta::Location;
 use crate::meta::MetaEncoding;
 use crate::meta::Statistics;
 use crate::meta::Versioned;
@@ -65,6 +66,12 @@ pub struct SegmentInfo {
 }
 
 impl SegmentInfo {
+    /// The version of a segment with a block that is not legacy readable, a split block whose
+    /// legacy fields do not describe its data. Its layout is that of version 4. Binaries before
+    /// v1.2.964 do not know `column_groups`, and binaries up to v1.2.971 do not know this
+    /// version, so they fail to read the segment instead of reading wrong data.
+    pub const SPLIT_BLOCKS_VERSION: FormatVersion = 5;
+
     pub fn new(blocks: Vec<Arc<BlockMeta>>, summary: Statistics) -> Self {
         assert!(
             blocks.len() <= MAX_SEGMENT_BLOCK_NUMBER,
@@ -74,10 +81,23 @@ impl SegmentInfo {
         );
 
         Self {
-            format_version: SegmentInfo::VERSION,
+            format_version: Self::version_of(&blocks),
             blocks,
             summary,
         }
+    }
+
+    /// The version a segment of `blocks` is written as.
+    pub fn version_of(blocks: &[Arc<BlockMeta>]) -> FormatVersion {
+        match blocks.iter().all(|block| block.is_legacy_readable()) {
+            true => SegmentInfo::VERSION,
+            false => Self::SPLIT_BLOCKS_VERSION,
+        }
+    }
+
+    /// The location of this segment written at `path`, with the version it is written as.
+    pub fn location(&self, path: String) -> Location {
+        (path, Self::version_of(&self.blocks))
     }
 
     // Total block bytes of this segment.
@@ -159,7 +179,8 @@ impl SegmentInfo {
         let summary = encode(&encoding, &self.summary)?;
         let summary_compress = compress(&compression, summary)?;
 
-        let data_size = self.format_version.to_le_bytes().len()
+        let format_version = Self::version_of(&self.blocks);
+        let data_size = format_version.to_le_bytes().len()
             + 2
             + blocks_compress.len().to_le_bytes().len()
             + blocks_compress.len()
@@ -167,7 +188,7 @@ impl SegmentInfo {
             + summary_compress.len();
         let mut buf = Vec::with_capacity(data_size);
 
-        buf.extend_from_slice(&self.format_version.to_le_bytes());
+        buf.extend_from_slice(&format_version.to_le_bytes());
         buf.push(encoding as u8);
         buf.push(compression as u8);
         buf.extend_from_slice(&blocks_compress.len().to_le_bytes());
@@ -279,7 +300,13 @@ where
             .collect());
     }
 
-    read_and_deserialize(reader, size, encoding, compression)
+    let blocks: Vec<Arc<BlockMeta>> = read_and_deserialize(reader, size, encoding, compression)?;
+    // A reader stitches the columns of a split block from its groups. Reject a split block that
+    // breaks the invariants this relies on before any reader sees it.
+    for block in &blocks {
+        block.check_column_groups()?;
+    }
+    Ok(blocks)
 }
 
 fn read_statistics<R>(
@@ -363,6 +390,7 @@ mod tests {
     use crate::meta::ColumnMeta;
     use crate::meta::ColumnStatistics;
     use crate::meta::Compression;
+    use crate::meta::PartitionStatistics;
 
     #[allow(dead_code)]
     #[derive(Serialize)]
@@ -546,17 +574,25 @@ mod tests {
             col_stats: block_col_stats,
             col_metas,
             cluster_stats: None,
+            partition_stats: Some(PartitionStatistics::new(0, vec![Scalar::String(
+                "partition-a".to_string(),
+            )])),
             location: ("block.parquet".to_string(), 0),
             bloom_filter_index_location: None,
             bloom_filter_index_size: 0,
             inverted_index_size: None,
+            inverted_index_metas: None,
             ngram_filter_index_size: None,
             vector_index_size: None,
             vector_index_location: None,
+            vector_index_metas: None,
             spatial_index_size: None,
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
+            virtual_path_statistics: None,
+            column_groups: Vec::new(),
             virtual_block_meta: None,
             compression: Compression::None,
             create_on: None,
@@ -570,6 +606,9 @@ mod tests {
             compressed_byte_size: 16,
             index_size: 0,
             col_stats: summary_col_stats,
+            partition_stats: Some(PartitionStatistics::new(0, vec![Scalar::String(
+                "partition-a".to_string(),
+            )])),
             ..Default::default()
         })
     }
@@ -586,8 +625,10 @@ mod tests {
             Scalar::String("aaa".to_string())
         );
         assert_eq!(segment.blocks.len(), 1);
+        assert!(segment.summary.partition_stats.is_none());
 
         let block = &segment.blocks[0];
+        assert!(block.partition_stats.is_none());
         assert_eq!(block.row_count, 3);
         assert_eq!(block.location.0, "block.parquet");
         assert!(block.col_metas[&1].as_parquet().is_some());
@@ -636,6 +677,14 @@ mod tests {
         );
 
         assert_eq!(segment.blocks.len(), 1);
+        assert_eq!(
+            segment.summary.partition_stats.as_ref().unwrap().values,
+            vec![Scalar::String("partition-a".to_string())]
+        );
+        assert_eq!(
+            segment.blocks[0].partition_stats.as_ref().unwrap().values,
+            vec![Scalar::String("partition-a".to_string())]
+        );
         assert_eq!(
             segment.blocks[0].col_stats[&3].max,
             Scalar::Decimal(DecimalScalar::Decimal64(

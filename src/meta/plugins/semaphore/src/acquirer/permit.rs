@@ -120,7 +120,7 @@ impl Permit {
             is_removed_tx,
         );
 
-        DatabendRuntime::spawn(fu, Some(format!("{}-WatchRemove", acquirer_name.clone())));
+        DatabendRuntime::spawn(fu, Some(format!("{}-WatchRemove", acquirer_name)));
 
         Permit {
             acquirer_name,

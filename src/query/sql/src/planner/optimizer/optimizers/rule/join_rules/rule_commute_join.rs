@@ -16,9 +16,14 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
+use crate::optimizer::cost::row_width::build_weight;
+use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::StatContext;
+use crate::optimizer::ir::StatInfo;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -32,18 +37,77 @@ fn contains_recursive_cte(expr: &SExpr) -> bool {
         || expr.children().any(contains_recursive_cte)
 }
 
+fn should_commute(
+    join_type: JoinType,
+    left: &StatInfo,
+    right: &StatInfo,
+    left_weight: f64,
+    right_weight: f64,
+) -> bool {
+    if left_weight < right_weight {
+        return matches!(
+            join_type,
+            JoinType::Inner
+                | JoinType::Cross
+                | JoinType::Left
+                | JoinType::Right
+                | JoinType::LeftSingle
+                | JoinType::RightSingle
+                | JoinType::LeftSemi
+                | JoinType::RightSemi
+                | JoinType::LeftAnti
+                | JoinType::RightAnti
+                | JoinType::LeftMark
+                | JoinType::RightMark
+        );
+    }
+
+    if left_weight != right_weight {
+        return false;
+    }
+
+    if left.cardinality == 0.0
+        && right.cardinality == 0.0
+        && matches!(join_type, JoinType::Left | JoinType::Right)
+    {
+        let left_proven_empty = left.statistics.precise_cardinality == Some(0);
+        let right_proven_empty = right.statistics.precise_cardinality == Some(0);
+        if left_proven_empty != right_proven_empty {
+            // The right child is the hash build side. Prefer the input that is
+            // proven empty over one whose zero cardinality is only estimated.
+            return left_proven_empty;
+        }
+    }
+
+    matches!(
+        join_type,
+        JoinType::Right | JoinType::RightSingle | JoinType::RightSemi | JoinType::RightAnti
+    )
+}
+
 /// Rule to apply commutativity of join operator.
 /// Since we will always use the right child as build side, this
 /// rule will help us measure which child is the better one.
 pub struct RuleCommuteJoin {
     id: RuleID,
     matchers: Vec<Matcher>,
+    stat_context: StatContext,
+    parent_required: Option<ColumnSet>,
 }
 
 impl RuleCommuteJoin {
-    pub fn new() -> Self {
+    pub fn new(stat_context: StatContext) -> Self {
+        Self::new_with_required_columns(stat_context, None)
+    }
+
+    pub fn new_with_required_columns(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+    ) -> Self {
         Self {
             id: RuleID::CommuteJoin,
+            stat_context,
+            parent_required,
 
             // LogicalJoin
             // | \
@@ -79,33 +143,32 @@ impl Rule for RuleCommuteJoin {
 
         let left_rel_expr = RelExpr::with_s_expr(left_child);
         let right_rel_expr = RelExpr::with_s_expr(right_child);
-        let left_card = left_rel_expr.derive_cardinality()?.cardinality;
-        let right_card = right_rel_expr.derive_cardinality()?.cardinality;
-
-        let need_commute = if left_card < right_card {
-            matches!(
-                join.join_type,
-                JoinType::Inner
-                    | JoinType::Cross
-                    | JoinType::Left
-                    | JoinType::Right
-                    | JoinType::LeftSingle
-                    | JoinType::RightSingle
-                    | JoinType::LeftSemi
-                    | JoinType::RightSemi
-                    | JoinType::LeftAnti
-                    | JoinType::RightAnti
-                    | JoinType::LeftMark
-                    | JoinType::RightMark
-            )
-        } else if left_card == right_card {
-            matches!(
-                join.join_type,
-                JoinType::Right | JoinType::RightSingle | JoinType::RightSemi | JoinType::RightAnti
-            )
+        let left_stat = left_rel_expr.derive_cardinality(&self.stat_context)?;
+        let right_stat = right_rel_expr.derive_cardinality(&self.stat_context)?;
+        let left_prop = left_rel_expr.derive_relational_prop()?;
+        let right_prop = right_rel_expr.derive_relational_prop()?;
+        let (left_cols, right_cols) = if let Some(parent_req) = &self.parent_required {
+            let (mut lreq, mut rreq) = join.derive_children_required_columns(parent_req);
+            lreq.retain(|c| left_prop.output_columns.contains(c));
+            rreq.retain(|c| right_prop.output_columns.contains(c));
+            (lreq, rreq)
         } else {
-            false
+            (
+                left_prop.output_columns.clone(),
+                right_prop.output_columns.clone(),
+            )
         };
+        let left_sum = summarize_s_expr(left_child);
+        let right_sum = summarize_s_expr(right_child);
+        let left_weight = build_weight(&left_stat, &left_cols, &left_sum);
+        let right_weight = build_weight(&right_stat, &right_cols, &right_sum);
+        let need_commute = should_commute(
+            join.join_type,
+            &left_stat,
+            &right_stat,
+            left_weight,
+            right_weight,
+        );
         if need_commute {
             // Swap the join conditions side
             for condition in join.equi_conditions.iter_mut() {
@@ -113,6 +176,8 @@ impl Rule for RuleCommuteJoin {
                     (condition.right.clone(), condition.left.clone());
             }
             join.join_type = join.join_type.opposite();
+            // Runtime filters are built from the old build side.
+            join.runtime_filters.clear();
             join.single_to_inner = join.single_to_inner.map(|join_type| join_type.opposite());
             let mut result = SExpr::create_binary(
                 Arc::new(join.into()),
@@ -127,11 +192,5 @@ impl Rule for RuleCommuteJoin {
 
     fn matchers(&self) -> &[Matcher] {
         &self.matchers
-    }
-}
-
-impl Default for RuleCommuteJoin {
-    fn default() -> Self {
-        Self::new()
     }
 }

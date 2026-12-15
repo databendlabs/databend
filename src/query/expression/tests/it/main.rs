@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![feature(box_patterns)]
-#![feature(try_blocks)]
+#![allow(incomplete_features)]
+#![feature(deref_patterns)]
 
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
@@ -24,25 +24,36 @@ use databend_common_expression::types::NumberDataType;
 extern crate core;
 
 mod aggregate;
+mod aggregate_group_keys;
 mod arrow;
 mod block;
 mod block_thresholds;
 mod block_vec;
+mod cast_plan;
 mod common;
 mod constant_folder;
 mod conversion;
 mod decimal;
 mod display;
+mod encoded;
 mod evaluator;
 mod fill_field_default_value;
+mod filter_executor;
+mod fold_rules;
+mod function_factory;
 mod group_by;
+mod group_hash;
 mod hilbert;
 mod kernel;
 mod meta_scalar;
+mod nullable_input;
 
+mod scalar_hash;
 mod schema;
 mod serde;
 mod sort;
+mod stream_partition;
+mod topk;
 mod types;
 
 mod like_pattern_escape;

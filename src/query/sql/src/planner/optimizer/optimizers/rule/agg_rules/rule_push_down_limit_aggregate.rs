@@ -23,14 +23,18 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
+use crate::optimizer::optimizers::rule::scan_order::push_down_scan_order;
 use crate::plans::Aggregate;
 use crate::plans::Limit;
 use crate::plans::Operator;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
+use crate::plans::ScalarItem;
 use crate::plans::Sort;
 use crate::plans::SortItem;
+use crate::plans::TopN;
 
-/// Input:  Limit | Sort
+/// Input:  Limit | Sort | TopN
 ///           \
 ///          Aggregate
 ///             \
@@ -44,17 +48,22 @@ use crate::plans::SortItem;
 pub struct RulePushDownRankLimitAggregate {
     matchers: Vec<Matcher>,
     max_limit: usize,
+    // Whether ordering by aggregate results also pushes the limit down, see `apply_sort`.
+    enable_final_top_n: bool,
 }
 
 impl RulePushDownRankLimitAggregate {
-    pub fn new(max_limit: usize) -> Self {
+    pub fn new(max_limit: usize, enable_final_top_n: bool) -> Self {
         Self {
             matchers: vec![
                 match_op!(Limit -> Aggregate -> *),
                 match_op!(Sort -> Aggregate -> *),
                 match_op!(Sort -> EvalScalar -> Aggregate -> *),
+                match_op!(TopN -> Aggregate -> *),
+                match_op!(TopN -> EvalScalar -> Aggregate -> *),
             ],
             max_limit,
+            enable_final_top_n,
         }
     }
 
@@ -76,42 +85,38 @@ impl RulePushDownRankLimitAggregate {
         let agg = s_expr.unary_child();
         let mut agg_limit: Aggregate = agg.plan().clone().try_into()?;
 
+        // The rank limit drops rows of the groups that rank after `count`, so only the first
+        // `count` groups by all the group keys are whole. With aggregate functions, the sort
+        // injected below must pick exactly those, which it cannot do with a key it cannot
+        // sort by. Without any, a group that lost rows is still the same group.
+        let sortable = |item: &ScalarItem| is_sortable(&item.scalar.data_type());
+        if !agg_limit.aggregate_functions.is_empty() && !agg_limit.group_items.iter().all(sortable)
+        {
+            return Ok(());
+        }
+
+        let sort_item = |item: &ScalarItem| SortItem {
+            index: item.index,
+            asc: true,
+            nulls_first: false,
+        };
+        let rank_items = agg_limit
+            .group_items
+            .iter()
+            .map(sort_item)
+            .collect::<Vec<_>>();
         let sort_items = agg_limit
             .group_items
             .iter()
-            .map(|g| SortItem {
-                index: g.index,
-                asc: true,
-                nulls_first: false,
-            })
+            .filter(|item| sortable(item))
+            .map(sort_item)
             .collect::<Vec<_>>();
-        agg_limit.rank_limit = Some((sort_items, count));
+        // The scans below can prune by the runtime rank-limit boundary on the first key.
+        let aggregate_input = push_down_scan_order(agg.unary_child(), &rank_items)
+            .map_or_else(|| agg.unary_child_arc(), Arc::new);
+        agg_limit.rank_limit = Some((rank_items, count));
 
-        let mut sort_items = Vec::new();
-        for item in &agg_limit.group_items {
-            match item.scalar.data_type()?.remove_nullable() {
-                DataType::Null
-                | DataType::Boolean
-                | DataType::Number(_)
-                | DataType::Decimal(_)
-                | DataType::Timestamp
-                | DataType::TimestampTz
-                | DataType::Interval
-                | DataType::Date
-                | DataType::Binary
-                | DataType::String
-                | DataType::Variant => {}
-                _ => continue,
-            }
-
-            sort_items.push(SortItem {
-                index: item.index,
-                asc: true,
-                nulls_first: false,
-            });
-        }
-
-        let agg = agg.unary_child_arc().ref_build_unary(agg_limit);
+        let agg = aggregate_input.ref_build_unary(agg_limit);
         let mut result = if sort_items.is_empty() {
             s_expr.replace_children(vec![Arc::new(agg)])
         } else {
@@ -134,7 +139,14 @@ impl RulePushDownRankLimitAggregate {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let sort: Sort = s_expr.plan().clone().try_into()?;
+        let (order_items, order_limit): (Vec<SortItem>, Option<usize>) = match s_expr.plan() {
+            RelOperator::Sort(sort) => (sort.items.clone(), sort.limit),
+            RelOperator::TopN(top_n) => {
+                let top_n: TopN = top_n.clone();
+                (top_n.items.clone(), Some(top_n.candidate_count()))
+            }
+            _ => return Ok(()),
+        };
         let mut has_eval_scalar = false;
         let agg_limit_expr = match s_expr.child(0)?.plan().rel_op() {
             RelOp::Aggregate => s_expr.child(0)?,
@@ -145,43 +157,82 @@ impl RulePushDownRankLimitAggregate {
             _ => return Ok(()),
         };
 
-        let Some(limit) = sort.limit else {
+        let Some(limit) = order_limit else {
             return Ok(());
         };
 
         let mut agg_limit: Aggregate = agg_limit_expr.plan().clone().try_into()?;
 
-        let is_order_subset = sort
-            .items
+        let is_order_subset = order_items
             .iter()
             .all(|k| agg_limit.group_items.iter().any(|g| g.index == k.index));
-        if !is_order_subset {
+        // Ordered by aggregate results too: only the final aggregation can rank the groups, and
+        // it keeps the first `limit` rows while producing them, so `limit` must be small.
+        let is_order_output = self.enable_final_top_n
+            && limit <= self.max_limit
+            && !agg_limit.group_items.is_empty()
+            && agg_limit.grouping_sets.is_none()
+            && order_items.iter().all(|k| {
+                agg_limit.group_items.iter().any(|g| g.index == k.index)
+                    || agg_limit
+                        .aggregate_functions
+                        .iter()
+                        .any(|f| f.index == k.index)
+            });
+        if !is_order_subset && !is_order_output {
             return Ok(());
         }
 
-        let mut sort_items = Vec::with_capacity(agg_limit.group_items.len());
-        let mut not_found_sort_items = vec![];
-        for i in 0..agg_limit.group_items.len() {
-            let group_item = &agg_limit.group_items[i];
-            if let Some(sort_item) = sort.items.iter().find(|k| k.index == group_item.index) {
-                sort_items.push(SortItem {
-                    index: group_item.index,
-                    asc: sort_item.asc,
-                    nulls_first: sort_item.nulls_first,
-                });
-            } else {
-                not_found_sort_items.push(SortItem {
-                    index: group_item.index,
-                    asc: true,
-                    nulls_first: false,
-                });
+        // The rank limit must follow the ORDER BY key order, then append the remaining
+        // group keys so that each rank identifies exactly one group. A repeated ORDER BY
+        // column is redundant after its first occurrence, so keep only the first one.
+        let mut sort_items: Vec<SortItem> = Vec::with_capacity(agg_limit.group_items.len());
+        for order_item in &order_items {
+            if !sort_items.iter().any(|k| k.index == order_item.index) {
+                sort_items.push(order_item.clone());
             }
         }
-        sort_items.extend(not_found_sort_items);
+        let ordered = sort_items.len();
+        // Ordered by group keys only, the rank limit drops rows of the groups that rank after
+        // `limit` before they are aggregated, so only the first `limit` groups by all the rank
+        // keys are whole. With aggregate functions, the operator above must pick exactly those:
+        // it breaks the ties of the ORDER BY keys by the group keys appended to the rank limit.
+        // Without any, a group that lost rows is still the same group.
+        let break_ties = is_order_subset && !agg_limit.aggregate_functions.is_empty();
+        for group_item in &agg_limit.group_items {
+            if sort_items.iter().any(|k| k.index == group_item.index) {
+                continue;
+            }
+            if break_ties && !is_sortable(&group_item.scalar.data_type()) {
+                return Ok(());
+            }
+            sort_items.push(SortItem {
+                index: group_item.index,
+                asc: true,
+                nulls_first: false,
+            });
+        }
 
-        agg_limit.rank_limit = Some((sort_items, limit));
+        let mut order_plan = s_expr.plan().clone();
+        if break_ties {
+            let tie_breakers = sort_items[ordered..].iter().cloned();
+            match &mut order_plan {
+                RelOperator::Sort(sort) => sort.items.extend(tie_breakers),
+                RelOperator::TopN(top_n) => top_n.items.extend(tie_breakers),
+                _ => {}
+            }
+        }
 
-        let agg = agg_limit_expr.unary_child_arc().ref_build_unary(agg_limit);
+        agg_limit.rank_limit = Some((sort_items.clone(), limit));
+
+        // The group keys also let the scans below, including every branch of a
+        // UNION ALL, prune by the runtime rank-limit boundary on the first key.
+        let aggregate_input = is_order_subset
+            .then(|| push_down_scan_order(agg_limit_expr.unary_child(), &sort_items))
+            .flatten()
+            .map_or_else(|| agg_limit_expr.unary_child_arc(), Arc::new);
+        let agg = aggregate_input.ref_build_unary(agg_limit);
+        let s_expr = s_expr.replace_plan(order_plan);
         let mut result = if has_eval_scalar {
             let eval_scalar = s_expr.unary_child().replace_children(vec![Arc::new(agg)]);
             s_expr.replace_children(vec![Arc::new(eval_scalar)])
@@ -192,6 +243,26 @@ impl RulePushDownRankLimitAggregate {
         state.add_result(result);
         Ok(())
     }
+}
+
+/// Whether the sort operator can sort by a key of `data_type`: the types its row format
+/// supports.
+fn is_sortable(data_type: &DataType) -> bool {
+    matches!(
+        data_type.remove_nullable(),
+        DataType::Null
+            | DataType::Boolean
+            | DataType::Number(_)
+            | DataType::Decimal(_)
+            | DataType::Timestamp
+            | DataType::TimestampTz
+            | DataType::TimestampNtz
+            | DataType::Interval
+            | DataType::Date
+            | DataType::Binary
+            | DataType::String
+            | DataType::Variant
+    )
 }
 
 impl Rule for RulePushDownRankLimitAggregate {
@@ -216,7 +287,7 @@ impl Rule for RulePushDownRankLimitAggregate {
     ) -> Result<(), ErrorCode> {
         match i {
             0 => self.apply_limit(s_expr, state),
-            1 | 2 => self.apply_sort(s_expr, state),
+            1..=4 => self.apply_sort(s_expr, state),
             _ => unreachable!(),
         }
     }

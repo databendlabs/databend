@@ -36,8 +36,6 @@ use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
 use databend_common_meta_app::schema::CreateDictionaryReply;
 use databend_common_meta_app::schema::CreateDictionaryReq;
-use databend_common_meta_app::schema::CreateIndexReply;
-use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -51,7 +49,6 @@ use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
-use databend_common_meta_app::schema::DropIndexReq;
 use databend_common_meta_app::schema::DropSequenceReply;
 use databend_common_meta_app::schema::DropSequenceReq;
 use databend_common_meta_app::schema::DropTableByIdReq;
@@ -64,9 +61,6 @@ use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDictionaryReply;
-use databend_common_meta_app::schema::GetIndexReply;
-use databend_common_meta_app::schema::GetIndexReq;
-use databend_common_meta_app::schema::GetMarkedDeletedIndexesReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -74,20 +68,22 @@ use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
-use databend_common_meta_app::schema::ListIndexesByIdReq;
-use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
 use databend_common_meta_app::schema::ListTableCopiedFileReply;
 use databend_common_meta_app::schema::ListTableTagsReq;
+use databend_common_meta_app::schema::ListedMaterializedView;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::LvtUpdate;
+use databend_common_meta_app::schema::MVDefinition;
+use databend_common_meta_app::schema::MVInfo;
+use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -108,8 +104,6 @@ use databend_common_meta_app::schema::UndropDatabaseReply;
 use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableByIdReq;
 use databend_common_meta_app::schema::UndropTableReq;
-use databend_common_meta_app::schema::UpdateIndexReply;
-use databend_common_meta_app::schema::UpdateIndexReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
@@ -310,6 +304,51 @@ impl Catalog for DatabaseCatalog {
         }
     }
 
+    async fn mget_table_metas_by_ids(
+        &self,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<TableMeta>>)>> {
+        self.mutable_catalog
+            .mget_table_metas_by_ids(table_ids)
+            .await
+    }
+
+    async fn list_clone_group_bindings(&self, clone_group_id: u64) -> Result<Vec<(u64, u64)>> {
+        self.mutable_catalog
+            .list_clone_group_bindings(clone_group_id)
+            .await
+    }
+
+    async fn get_mv_definition(
+        &self,
+        tenant: &Tenant,
+        mv_table_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>> {
+        self.mutable_catalog
+            .get_mv_definition(tenant, mv_table_id)
+            .await
+    }
+
+    async fn list_valid_mvs_by_source_table_id(
+        &self,
+        tenant: &Tenant,
+        source_table_id: u64,
+    ) -> Result<Vec<MVInfo>> {
+        self.mutable_catalog
+            .list_valid_mvs_by_source_table_id(tenant, source_table_id)
+            .await
+    }
+
+    async fn list_materialized_views(
+        &self,
+        tenant: &Tenant,
+        filter: &MaterializedViewListFilter,
+    ) -> Result<Vec<ListedMaterializedView>> {
+        self.mutable_catalog
+            .list_materialized_views(tenant, filter)
+            .await
+    }
+
     #[async_backtrace::framed]
     async fn mget_table_names_by_ids(
         &self,
@@ -407,36 +446,29 @@ impl Catalog for DatabaseCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<Arc<dyn Table>> {
+        Ok(self
+            .get_table_with_db_id(tenant, db_name, table_name)
+            .await?
+            .0)
+    }
+
+    #[async_backtrace::framed]
+    async fn get_table_with_db_id(
+        &self,
+        tenant: &Tenant,
+        db_name: &str,
+        table_name: &str,
+    ) -> Result<(Arc<dyn Table>, Option<u64>)> {
         let res = self
             .immutable_catalog
             .get_table(tenant, db_name, table_name)
             .await
             .or_unknown_database()?;
         if let Some(table) = res {
-            return Ok(table);
+            return Ok((table, None));
         }
         self.mutable_catalog
-            .get_table(tenant, db_name, table_name)
-            .await
-    }
-
-    #[async_backtrace::framed]
-    async fn get_table_branch_with_expire_ctl(
-        &self,
-        tenant: &Tenant,
-        db_name: &str,
-        table_name: &str,
-        branch_name: &str,
-        include_expired: bool,
-    ) -> Result<Arc<dyn Table>> {
-        self.mutable_catalog
-            .get_table_branch_with_expire_ctl(
-                tenant,
-                db_name,
-                table_name,
-                branch_name,
-                include_expired,
-            )
+            .get_table_with_db_id(tenant, db_name, table_name)
             .await
     }
 
@@ -719,10 +751,11 @@ impl Catalog for DatabaseCatalog {
     #[async_backtrace::framed]
     async fn retryable_update_multi_table_meta(
         &self,
+        tenant: &Tenant,
         reqs: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
         self.mutable_catalog
-            .retryable_update_multi_table_meta(reqs)
+            .retryable_update_multi_table_meta(tenant, reqs)
             .await
     }
 
@@ -745,32 +778,6 @@ impl Catalog for DatabaseCatalog {
     // Table index
 
     #[async_backtrace::framed]
-    async fn create_index(&self, req: CreateIndexReq) -> Result<CreateIndexReply> {
-        self.mutable_catalog.create_index(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn drop_index(&self, req: DropIndexReq) -> Result<()> {
-        self.mutable_catalog.drop_index(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn get_index(&self, req: GetIndexReq) -> Result<GetIndexReply> {
-        self.mutable_catalog.get_index(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn list_marked_deleted_indexes(
-        &self,
-        tenant: &Tenant,
-        table_id: Option<u64>,
-    ) -> Result<GetMarkedDeletedIndexesReply> {
-        self.mutable_catalog
-            .list_marked_deleted_indexes(tenant, table_id)
-            .await
-    }
-
-    #[async_backtrace::framed]
     async fn list_marked_deleted_table_indexes(
         &self,
         tenant: &Tenant,
@@ -778,18 +785,6 @@ impl Catalog for DatabaseCatalog {
     ) -> Result<GetMarkedDeletedTableIndexesReply> {
         self.mutable_catalog
             .list_marked_deleted_table_indexes(tenant, table_id)
-            .await
-    }
-
-    #[async_backtrace::framed]
-    async fn remove_marked_deleted_index_ids(
-        &self,
-        tenant: &Tenant,
-        table_id: u64,
-        index_ids: &[u64],
-    ) -> Result<()> {
-        self.mutable_catalog
-            .remove_marked_deleted_index_ids(tenant, table_id, index_ids)
             .await
     }
 
@@ -803,29 +798,6 @@ impl Catalog for DatabaseCatalog {
         self.mutable_catalog
             .remove_marked_deleted_table_indexes(tenant, table_id, indexes)
             .await
-    }
-
-    #[async_backtrace::framed]
-    async fn update_index(&self, req: UpdateIndexReq) -> Result<UpdateIndexReply> {
-        self.mutable_catalog.update_index(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn list_indexes(&self, req: ListIndexesReq) -> Result<Vec<(u64, String, IndexMeta)>> {
-        self.mutable_catalog.list_indexes(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn list_index_ids_by_table_id(&self, req: ListIndexesByIdReq) -> Result<Vec<u64>> {
-        self.mutable_catalog.list_index_ids_by_table_id(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn list_indexes_by_table_id(
-        &self,
-        req: ListIndexesByIdReq,
-    ) -> Result<Vec<(u64, String, IndexMeta)>> {
-        self.mutable_catalog.list_indexes_by_table_id(req).await
     }
 
     fn get_table_function(
@@ -877,7 +849,7 @@ impl Catalog for DatabaseCatalog {
     async fn get_drop_table_infos(
         &self,
         req: ListDroppedTableReq,
-    ) -> Result<(Vec<Arc<dyn Table>>, Vec<DroppedId>)> {
+    ) -> Result<(Vec<TableInfo>, Vec<DroppedId>)> {
         self.mutable_catalog.get_drop_table_infos(req).await
     }
 
@@ -1018,10 +990,24 @@ impl Catalog for DatabaseCatalog {
         self.mutable_catalog.set_table_lvt(name_ident, value).await
     }
 
+    async fn mget_table_lvts(
+        &self,
+        tenant: &Tenant,
+        table_ids: &[u64],
+    ) -> Result<Vec<(u64, Option<SeqV<LeastVisibleTime>>)>> {
+        self.mutable_catalog
+            .mget_table_lvts(tenant, table_ids)
+            .await
+    }
+
+    async fn set_table_lvts(&self, tenant: &Tenant, updates: &[LvtUpdate]) -> Result<bool> {
+        self.mutable_catalog.set_table_lvts(tenant, updates).await
+    }
+
     async fn get_table_lvt(
         &self,
         name_ident: &LeastVisibleTimeIdent,
-    ) -> Result<Option<LeastVisibleTime>> {
+    ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         self.mutable_catalog.get_table_lvt(name_ident).await
     }
 

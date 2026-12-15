@@ -19,6 +19,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VectorDataType;
 use databend_common_sql::Symbol;
 use databend_common_sql::optimizer::optimizers::operator::InferFilterOptimizer;
+use databend_common_sql::planner::plans::CastExpr;
 use databend_common_sql::planner::plans::FunctionCall;
 use databend_common_sql::planner::plans::ScalarExpr;
 
@@ -29,6 +30,34 @@ use crate::sql::planner::optimizer::test_utils::*;
 fn run_optimizer(predicates: Vec<ScalarExpr>) -> Result<Vec<ScalarExpr>> {
     let mut optimizer = InferFilterOptimizer::new(None);
     optimizer.optimize(predicates)
+}
+
+#[test]
+fn test_nested_timezone_equality_does_not_transfer_display_predicates() -> anyhow::Result<()> {
+    let timezone = DataType::TimestampTz;
+    // Scalar and nullable timestamp predicates are covered by timezone_key_representation.test.
+    for data_type in [
+        DataType::Array(Box::new(timezone.clone())),
+        DataType::Tuple(vec![DataType::Array(Box::new(timezone))]),
+    ] {
+        let mut builder = ExprBuilder::new();
+        let left = builder.column("left_value", 0, "left_value", data_type.clone(), "", 0);
+        let right = builder.column("right_value", 1, "right_value", data_type, "", 1);
+        let text: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(left.clone()),
+            target_type: Box::new(DataType::String),
+        }
+        .into();
+        let display_filter: ScalarExpr =
+            FunctionCall::new(None, "like", vec![], vec![text, builder.string("%+0030")])
+                .unwrap()
+                .into();
+        let predicates = vec![builder.eq(left, right), display_filter];
+        assert_eq!(run_optimizer(predicates.clone())?, predicates);
+    }
+    Ok(())
 }
 
 #[test]
@@ -206,6 +235,31 @@ fn test_equal_operator_combinations() -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_comparisons_with_null_are_not_null_checks() -> anyhow::Result<()> {
+    let mut builder = ExprBuilder::new();
+    let col = builder.column(
+        "A",
+        0,
+        "A",
+        DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        "",
+        0,
+    );
+    // Unlike IS NULL / IS NOT NULL, equality and inequality with NULL cannot
+    // be TRUE in a filter, regardless of which side contains the NULL literal.
+    for predicate in [
+        builder.eq(col.clone(), builder.null()),
+        builder.neq(col.clone(), builder.null()),
+        builder.eq(builder.null(), col.clone()),
+        builder.neq(builder.null(), col),
+    ] {
+        let result = run_optimizer(vec![predicate])?;
+        assert!(builder.is_boolean_constant(&result, false));
+    }
     Ok(())
 }
 
@@ -1136,11 +1190,31 @@ fn equal_compatibility_cases() -> Vec<EqualCompatibilityCase> {
     ]);
 
     vec![
+        // A coercible bottom type still cannot make SQL equality true, and must
+        // not bridge exact and floating numeric equivalence classes.
         case(
-            "null coerces to number",
+            "null with number is not inferred",
             DataType::Null,
             int64.clone(),
-            true,
+            false,
+        ),
+        case(
+            "number with null is not inferred",
+            int64.clone(),
+            DataType::Null,
+            false,
+        ),
+        case(
+            "null with float is not inferred",
+            DataType::Null,
+            float64.clone(),
+            false,
+        ),
+        case(
+            "null with null is not inferred",
+            DataType::Null,
+            DataType::Null,
+            false,
         ),
         case(
             "empty array coerces to typed array",
@@ -1219,10 +1293,10 @@ fn equal_compatibility_cases() -> Vec<EqualCompatibilityCase> {
             true,
         ),
         case(
-            "timestamp_tz with timestamp_tz",
+            "timestamp_tz offsets are not interchangeable",
             timestamp_tz.clone(),
             timestamp_tz,
-            true,
+            false,
         ),
         case(
             "nullable number with number",
@@ -1388,23 +1462,23 @@ fn test_replaced_remaining_predicate_must_still_type_check() -> anyhow::Result<(
         "",
         0,
     );
-    let strip_null_value = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "strip_null_value".to_string(),
-        params: vec![],
-        arguments: vec![variant_col.clone()],
-    });
-    let is_not_null = ScalarExpr::FunctionCall(FunctionCall {
-        span: None,
-        func_name: "is_not_null".to_string(),
-        params: vec![],
-        arguments: vec![strip_null_value],
-    });
+    let strip_null_value = ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "strip_null_value".to_string(), vec![], vec![
+            variant_col.clone(),
+        ])
+        .unwrap(),
+    );
+    let is_not_null = ScalarExpr::FunctionCall(
+        FunctionCall::new(None, "is_not_null".to_string(), vec![], vec![
+            strip_null_value,
+        ])
+        .unwrap(),
+    );
 
     let result = run_optimizer(vec![builder.eq(int_col, variant_col), is_not_null])?;
 
     assert!(
-        result.iter().all(|expr| expr.data_type().is_ok()),
+        result.iter().all(|expr| expr.as_expr().is_ok()),
         "Inferred predicates should not contain invalid function arguments"
     );
 

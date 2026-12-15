@@ -216,9 +216,9 @@ fn create_box_table(
             for block_entry in block.columns() {
                 let value = block_entry.index(row).unwrap().to_string();
                 if replace_newline {
-                    v.push(value.to_string().replace('\n', "\\n"));
+                    v.push(value.replace('\n', "\\n"));
                 } else {
-                    v.push(value.to_string());
+                    v.push(value);
                 }
             }
             res_vec.push(v);

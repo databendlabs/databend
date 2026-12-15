@@ -21,9 +21,31 @@ use log::info;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::SExprVisitor;
+use crate::optimizer::ir::VisitAction;
 use crate::optimizer::optimizers::DPhpyOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
+use crate::optimizer::optimizers::rule::EagerAggregationRewriter;
 use crate::optimizer::optimizers::rule::RuleID;
+
+/// Speculative preparation retains the recursive-rule policy: children first,
+/// then the first legal eager candidate. Forced eager aggregation uses a different policy.
+struct PrepareSelfJoin(EagerAggregationRewriter);
+
+impl SExprVisitor for PrepareSelfJoin {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
+    }
+
+    fn post_visit(&mut self, expr: &SExpr) -> Result<VisitAction> {
+        if !expr.applied_rule(&RuleID::EagerAggregation)
+            && let Some(candidate) = self.0.candidates(expr)?.into_iter().next()
+        {
+            return Ok(VisitAction::Replace(candidate));
+        }
+        Ok(VisitAction::Continue)
+    }
+}
 
 pub struct EliminateSelfJoinOptimizer {
     opt_ctx: Arc<OptimizerContext>,
@@ -41,26 +63,28 @@ impl Optimizer for EliminateSelfJoinOptimizer {
         "EliminateSelfJoinOptimizer".to_string()
     }
 
-    async fn optimize(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+    async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
         // `EagerAggregation` is used here as a speculative pre-rewrite to expose patterns that
         // `EliminateSelfJoin` can match. If no self-join is actually eliminated, we intentionally
         // return the original input plan to avoid keeping the eager-aggregation rewrite as a
         // standalone optimization.
         let start = Instant::now();
-        static RULES_EAGER_AGGREGATION: &[RuleID] = &[RuleID::EagerAggregation];
-        let optimizer = RecursiveRuleOptimizer::new(self.opt_ctx.clone(), RULES_EAGER_AGGREGATION);
-        let s_expr_after_eager_aggregation = optimizer.optimize_sync(s_expr)?;
+        let mut prepare =
+            PrepareSelfJoin(EagerAggregationRewriter::new(self.opt_ctx.get_metadata()));
+        let s_expr_after_eager_aggregation = s_expr
+            .accept(&mut prepare)?
+            .unwrap_or_else(|| s_expr.clone());
 
         static RULES_ELIMINATE_SELF_JOIN: &[RuleID] = &[RuleID::EliminateSelfJoin];
         let optimizer =
             RecursiveRuleOptimizer::new(self.opt_ctx.clone(), RULES_ELIMINATE_SELF_JOIN);
-        let s_expr_after_eliminate_self_join =
-            optimizer.optimize_sync(&s_expr_after_eager_aggregation)?;
+        let s_expr_after_eliminate_self_join: SExpr =
+            optimizer.optimize_sync(s_expr_after_eager_aggregation.clone())?;
 
         let duration = start.elapsed();
 
         if s_expr_after_eliminate_self_join == s_expr_after_eager_aggregation {
-            return Ok(s_expr.clone());
+            return Ok(s_expr);
         }
 
         // EliminateSelfJoinOptimizer should ideally run before Dphyp in the optimizer pipeline.

@@ -1,3 +1,7 @@
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 drop database if exists test_vector_index
 
@@ -79,12 +83,12 @@ INSERT INTO t VALUES
 (16, [0.2667851, 0.01529589, 0.98994706, 0.31870983, 0.31783372, 0.34863699, 0.30254189, 0.84441678])
 
 query TB
-select name, vector_index_size > 13000 from system.tables where name='t' and database='test_vector_index';
+select name, vector_index_size > 0 from system.tables where name='t' and database='test_vector_index';
 ----
 t 1
 
 query IIB
-select block_count, row_count, vector_index_size > 3000 from fuse_segment('test_vector_index', 't');
+select block_count, row_count, vector_index_size > 0 from fuse_segment('test_vector_index', 't');
 ----
 1 4 1
 1 4 1
@@ -108,17 +112,17 @@ INSERT INTO t1 SELECT id, embedding FROM t
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
-1 0.009774268
-10 0.033747792
-12 0.060161233
-11 0.14048636
-8 0.14554787
+1 0.002636671
+10 0.057824492
+12 0.081264734
+8 0.13680816
+3 0.1372202
 
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
 1 0.0
-10 0.0592916
+10 0.05929166
 12 0.085179806
 8 0.13477594
 3 0.13801938
@@ -126,100 +130,102 @@ SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.5584
 query IR
 SELECT id, cosine_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
-4 0.043031156
-11 0.05496204
-10 0.056846976
-2 0.085320055
-16 0.111266375
+4 0.030414939
+2 0.07443893
+10 0.09559286
+11 0.09744918
+16 0.10274118
 
 query IR
 SELECT id, cosine_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
-4 0.031086385
+4 0.031086326
 2 0.075579524
-10 0.09369081
-11 0.097252846
-16 0.105270445
+10 0.09369075
+11 0.097252786
+16 0.10527027
 
 query IR
 SELECT id, l1_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
 1 0.0
-10 1.5320582
-12 1.7202058
-8 1.770357
-15 1.8413826
+10 1.5339149
+12 1.7287974
+8 1.7926145
+15 1.8316855
 
 query IR
 SELECT id, l1_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
-1 1.4901161e-7
-10 1.5290257
-12 1.7164081
+1 0.0
+10 1.5290259
+12 1.7164079
 8 1.7851611
 15 1.8448958
 
 query IR
 SELECT id, l1_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
-4 0.87704676
-6 1.559421
-16 1.6866446
-11 1.7874013
-10 1.8277186
+4 0.8695008
+6 1.5757647
+16 1.7012322
+2 1.8385627
+11 1.8460884
 
 query IR
 SELECT id, l1_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
 4 0.86807996
-6 1.571893
+6 1.5718925
 16 1.6951541
 2 1.8405688
-11 1.8465424
+11 1.8465419
 
+# Row 1 is the query vector: its SQ8 distance is the quantization error alone,
+# not shifted by the quantizer offset of its block.
 query IR
 SELECT id, l2_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
-1 0.052975703
-10 0.73442644
-12 0.84724534
-8 0.92271036
-3 0.9368646
+1 0.0
+10 0.6378901
+12 0.7672409
+8 0.9188915
+3 0.9275054
 
 query IR
 SELECT id, l2_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
-1 8.940697e-8
+1 0.0
 10 0.63450795
-12 0.7636615
+12 0.76366144
 8 0.91897535
-3 0.93300396
+3 0.9330039
 
 query IR
 SELECT id, l2_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t ORDER BY similarity ASC LIMIT 5;
 ----
-4 0.41017252
-16 0.69951516
-6 0.73418504
-2 0.7379028
-11 0.8144757
+4 0.4012754
+16 0.70474833
+2 0.7309292
+6 0.73436266
+11 0.7605303
 
 query IR
 SELECT id, l2_distance(embedding, [0.02559146, 0.38549544, 0.77889671, 0.31591033, 0.48453478, 0.51902057, 0.74154714, 0.75059576]::vector(8)) AS similarity FROM t1 ORDER BY similarity ASC LIMIT 5;
 ----
 4 0.40161562
-16 0.7057761
-2 0.7328551
-6 0.73338425
+16 0.7057762
+2 0.732855
+6 0.7333842
 11 0.76073563
 
 
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t ORDER BY similarity DESC LIMIT 3;
 ----
-9 0.2568838
-16 0.25626028
-13 0.24121934
+9 0.28593916
+16 0.24062723
+13 0.22880322
 
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t1 ORDER BY similarity DESC LIMIT 3;
@@ -231,9 +237,9 @@ SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.5584
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t WHERE similarity > 0.1 ORDER BY similarity ASC LIMIT 3;
 ----
-11 0.14048636
-8 0.14554787
-3 0.14645952
+8 0.13680816
+3 0.1372202
+15 0.14064497
 
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t1 WHERE similarity > 0.1 ORDER BY similarity ASC LIMIT 3;
@@ -275,7 +281,7 @@ statement ok
 REFRESH VECTOR INDEX idx1 ON t2
 
 query B
-SELECT vector_index_size > 2000 FROM fuse_block('test_vector_index', 't2')
+SELECT vector_index_size > 0 FROM fuse_block('test_vector_index', 't2')
 ----
 1
 1
@@ -284,7 +290,7 @@ statement ok
 REFRESH VECTOR INDEX idx2 ON t2
 
 query B
-SELECT vector_index_size > 3000 FROM fuse_block('test_vector_index', 't2')
+SELECT vector_index_size > 0 FROM fuse_block('test_vector_index', 't2')
 ----
 1
 1
@@ -297,7 +303,7 @@ SELECT id, l1_distance(embedding1, [0.50515236, 0.8561939, 0.87169914, 0.5584327
 query IR
 SELECT id, cosine_distance(embedding2, [0.50515236, 0.8561939, 0.87169914, 0.55843271]::vector(4)) AS similarity FROM t2 ORDER BY similarity ASC LIMIT 1;
 ----
-5 0.03522873
+2 0.01628089
 
 statement ok
 CREATE TABLE IF NOT EXISTS t_native(id Int, embedding Vector(8), VECTOR INDEX idx (embedding) m=10 ef_construct=40 distance='cosine') storage_format = 'parquet' row_per_page = 2
@@ -327,15 +333,630 @@ INSERT INTO t_native VALUES
 query IR
 SELECT id, cosine_distance(embedding, [0.50515236, 0.8561939, 0.87169914, 0.55843271, 0.73689797, 0.49985862, 0.64527255, 0.29313098]::vector(8)) AS similarity FROM t_native ORDER BY similarity ASC LIMIT 5;
 ----
-1 0.015007019
-10 0.06970841
-12 0.09774226
-8 0.1490264
-15 0.150944
+1 0.00033557415
+10 0.061272442
+12 0.09111798
+8 0.13575387
+3 0.13597143
+
+# FP16 refinement, on exactly representable values. Blocks of 3 rows, no more
+# than the candidates (limit 3 * vector_refine_factor 2), keep the results
+# independent of the HNSW graph.
+statement ok
+CREATE TABLE t_refine(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='cosine,l1,l2' refine=true)
+
+statement ok
+INSERT INTO t_refine VALUES (1,[1,0,0,0]), (2,[1,1,0,0]), (3,[0,1,0,0])
+
+statement ok
+INSERT INTO t_refine VALUES (4,[-1,0,0,0]), (5,[1,0.5,0,0]), (6,[1,0.25,0,0])
+
+query IR
+SELECT id, round(cosine_distance(embedding,[1,0,0,0]::Vector(4)),3) AS d FROM t_refine ORDER BY d LIMIT 3
+----
+1 0.0
+6 0.03
+5 0.106
+
+query IR
+SETTINGS (vector_refine_factor = 4, vector_search_ef = 16) SELECT id, l1_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine ORDER BY d LIMIT 3
+----
+1 0.0
+6 0.25
+5 0.5
+
+query IR
+SELECT id, l2_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine ORDER BY d LIMIT 3
+----
+1 0.0
+6 0.25
+5 0.5
+
+query IR
+SELECT id, l2_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine WHERE d>0.4 ORDER BY d LIMIT 2
+----
+5 0.5
+2 1.0
+
+# 0 disables refinement: SQ8 scores, the same order here.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_refine ORDER BY l1_distance(embedding,[1,0,0,0]::Vector(4)) LIMIT 3
+----
+1
+6
+5
+
+# Without a vector TopN, the scores are FP16 too.
+query IR
+SELECT id, l1_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine WHERE id IN (5,6) ORDER BY id
+----
+5 0.5
+6 0.25
+
+statement error
+SET vector_refine_factor = 17
+
+statement error 1603
+CREATE TABLE t_refine_bad(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=abc)
+
+# A lower bound scores every row with FP16 data: with 1 candidate, the result is
+# row 3, the nearest row past `d > 1`.
+statement ok
+CREATE TABLE t_refine_filter(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_refine_filter VALUES (1,[1,0.96,0,0]), (2,[1,0.97,0,0]), (3,[1,1.5,0,0]), (4,[1,2,0,0])
+
+query IR
+SETTINGS (vector_refine_factor = 1) SELECT id, l2_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine_filter WHERE d>1 ORDER BY d LIMIT 1
+----
+3 1.5
+
+# An upper bound with refinement scores every row with FP16 data too. The row 3
+# outlier sets the SQ8 step to 100/127: from [0,0,0,0], row 1 is at SQ8 distance
+# 0 but FP16 distance 1.10, and row 2 at about 0.79 for both. Refining only the
+# 1 candidate, row 1, would find nothing under `d < 0.9`.
+#
+# Score filters below use the alias `d`: only the first `l2_distance` call of a
+# query reads the index scores, a repeated one is computed from the vectors.
+statement ok
+CREATE TABLE t_refine_bound(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_refine_bound VALUES (1,[0.78,0.78,0,0]), (2,[0.79,0,0,0]), (3,[100,0,0,0])
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_refine_bound WHERE d < 0.9 ORDER BY d LIMIT 1)
+----
+2
+
+# With a column filter passing rows 1 and 2.
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_refine_bound WHERE id < 3 AND d < 0.9 ORDER BY d LIMIT 1)
+----
+2
+
+# Without refinement, SQ8 scores rank and filter alike.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_refine_bound WHERE d < 0.9 ORDER BY d LIMIT 2)
+----
+
+# Descending order and a lower bound score every row with FP16 data: 4 rows in
+# one block, more than the candidates (2, or 1 with factor 1).
+statement ok
+CREATE TABLE t_refine_desc(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_refine_desc VALUES (1,[1,0,0,0]), (2,[2,0,0,0]), (3,[3,0,0,0]), (4,[4,0,0,0])
+
+query I
+SELECT id FROM t_refine_desc ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC LIMIT 1
+----
+4
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM t_refine_desc ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC LIMIT 1
+----
+4
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_refine_desc WHERE d > 3.5 ORDER BY d LIMIT 2)
+----
+4
+
+# Once the TopN is filled, only the TopN rows of each block are read, with their
+# scores. Short of the limit, every row of the searched blocks is output, the
+# rows without a score (NULL vectors) with the placeholder score.
+statement ok
+CREATE TABLE t_topn_rows(id Int NOT NULL, embedding Vector(4) NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_topn_rows VALUES (1,[1,0,0,0]), (2,NULL), (3,[3,0,0,0]), (4,NULL)
+
+statement ok
+INSERT INTO t_topn_rows VALUES (5,[2,0,0,0]), (6,[4,0,0,0])
+
+query IR
+SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 3
+----
+1 1.0
+5 2.0
+3 3.0
+
+query I
+SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5)
+----
+5
+
+query I
+SELECT count() FROM (SELECT id FROM t_topn_rows ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC LIMIT 6)
+----
+6
+
+# A column filter passing only NULL vectors in the first block (ids 2 and 4):
+# the block has no score, and its rows are output too. Ids 2 and 4 tie at the
+# placeholder score.
+query I rowsort
+SELECT id FROM t_topn_rows WHERE id IN (2, 4, 5) ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
+----
+2
+4
+5
+
+# Without refinement too.
+query I rowsort
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_rows WHERE id IN (2, 4, 5) ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
+----
+2
+4
+5
+
+# A score filter reads only the TopN rows too: 5, 3 and 6 pass it.
+query IR
+SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows WHERE d > 1.5 ORDER BY d LIMIT 2
+----
+5 2.0
+3 3.0
+
+# A block of NULL vectors only has no score: its rows are output too, by a
+# TopN short of the limit as without a TopN.
+statement ok
+INSERT INTO t_topn_rows VALUES (7,NULL), (8,NULL)
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 10) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+
+# Without refinement, the block of NULL vectors has no vector statistics and is
+# not pruned by them.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows ORDER BY d LIMIT 10) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+8
+
+# A volatile score filter runs again after reading: the TopN is not pruned. The
+# 30 distances 0.5 + id / 1024 pass `d > rand()` about half of the time.
+statement ok
+CREATE TABLE t_topn_rows_rand(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2')
+
+statement ok
+INSERT INTO t_topn_rows_rand VALUES (0,[0.5,0,0,0]), (1,[0.5009765625,0,0,0]), (2,[0.501953125,0,0,0]), (3,[0.5029296875,0,0,0]), (4,[0.50390625,0,0,0]), (5,[0.5048828125,0,0,0]), (6,[0.505859375,0,0,0]), (7,[0.5068359375,0,0,0]), (8,[0.5078125,0,0,0]), (9,[0.5087890625,0,0,0]), (10,[0.509765625,0,0,0]), (11,[0.5107421875,0,0,0]), (12,[0.51171875,0,0,0]), (13,[0.5126953125,0,0,0]), (14,[0.513671875,0,0,0]), (15,[0.5146484375,0,0,0]), (16,[0.515625,0,0,0]), (17,[0.5166015625,0,0,0]), (18,[0.517578125,0,0,0]), (19,[0.5185546875,0,0,0]), (20,[0.51953125,0,0,0]), (21,[0.5205078125,0,0,0]), (22,[0.521484375,0,0,0]), (23,[0.5224609375,0,0,0]), (24,[0.5234375,0,0,0]), (25,[0.5244140625,0,0,0]), (26,[0.525390625,0,0,0]), (27,[0.5263671875,0,0,0]), (28,[0.52734375,0,0,0]), (29,[0.5283203125,0,0,0])
+
+query I
+SETTINGS (random_function_seed = 1) SELECT count() FROM (SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_rows_rand WHERE d > rand() ORDER BY d LIMIT 5))
+----
+5
+
+# Rows that tie with the last TopN row are kept, for a second sort key to choose
+# among them. From [0,0,0,0], 2.0 (ids 7, 5) ties across the two blocks and 3.0
+# (ids 2, 4, 6) across and within them; from [0,0,3,0], ids 4 and 6 tie at 0
+# within one block. Factor 1 refines a budget of one row, which keeps its ties.
+statement ok
+CREATE TABLE t_topn_ties(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_topn_ties VALUES (7,[2,0,0,0]), (2,[0,0,0,3])
+
+statement ok
+INSERT INTO t_topn_ties VALUES (5,[0,2,0,0]), (4,[0,0,3,0]), (6,[0,0,3,0])
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id LIMIT 1
+----
+5
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id DESC LIMIT 1
+----
+7
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,3,0]::Vector(4)), id LIMIT 1
+----
+4
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,3,0]::Vector(4)), id DESC LIMIT 1
+----
+6
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id LIMIT 1
+----
+5
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id DESC LIMIT 1
+----
+7
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,3,0]::Vector(4)), id LIMIT 1
+----
+4
+
+query I
+SETTINGS (vector_refine_factor = 1) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,3,0]::Vector(4)), id DESC LIMIT 1
+----
+6
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC, id LIMIT 1
+----
+2
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_topn_ties ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) DESC, id DESC LIMIT 1
+----
+6
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_ties WHERE d > 1.5 ORDER BY d, id LIMIT 1)
+----
+5
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_topn_ties WHERE d > 1.5 ORDER BY d, id DESC LIMIT 1)
+----
+7
+
+# Filters on other columns are evaluated per block before the search: blocks
+# they reject whole are dropped, blocks they pass whole are searched as without
+# filters, and only the passing rows of the others are searched. From [0,0,0,0]
+# the distance of a row is its id; three blocks of four rows. Tags: a = 1 4 6 9
+# 11, b = 2 5 8 10.
+statement ok
+CREATE TABLE t_filter(id Int NOT NULL, tag String NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_filter VALUES (1,'a',[1,0,0,0]), (2,'b',[2,0,0,0]), (3,NULL,[3,0,0,0]), (4,'a',[4,0,0,0])
+
+statement ok
+INSERT INTO t_filter VALUES (5,'b',[5,0,0,0]), (6,'a',[6,0,0,0]), (7,NULL,[7,0,0,0]), (8,'b',[8,0,0,0])
+
+statement ok
+INSERT INTO t_filter VALUES (9,'a',[9,0,0,0]), (10,'b',[10,0,0,0]), (11,'a',[11,0,0,0]), (12,NULL,[12,0,0,0])
+
+# The first block fails whole, the others pass whole.
+query I
+SELECT id FROM t_filter WHERE id >= 5 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+5
+6
+7
+
+# The first and last blocks pass in part.
+query I
+SELECT id FROM t_filter WHERE id > 2 AND id < 11 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+3
+4
+5
+
+# Every block passes in part.
+query I
+SELECT id FROM t_filter WHERE id % 4 = 3 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 2
+----
+3
+7
+
+# NULL fails a filter.
+query I
+SELECT id FROM t_filter WHERE tag = 'a' ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+1
+4
+6
+
+query I
+SELECT id FROM t_filter WHERE tag IS NULL ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+3
+7
+12
+
+# Fewer passing rows than the limit, and none.
+query I
+SELECT id FROM t_filter WHERE tag = 'b' AND id > 6 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5
+----
+8
+10
+
+query I
+SELECT id FROM t_filter WHERE id >= 100 ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+
+# Without refinement.
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM t_filter WHERE tag = 'b' ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 3
+----
+2
+5
+8
+
+# A second sort key keeps the ties of the last row, within the passing rows.
+query I
+SELECT id FROM t_filter WHERE tag = 'a' ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)), id DESC LIMIT 2
+----
+1
+4
+
+# An upper bound on the score, alone or with filters on other columns: every row
+# they pass is scored, then the bound applied.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE d < 3.5 ORDER BY d LIMIT 10)
+----
+1
+2
+3
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d < 7.5 ORDER BY d LIMIT 10)
+----
+1
+4
+6
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE id > 2 AND d <= 6 ORDER BY d LIMIT 2)
+----
+3
+4
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'b' AND d < 9 ORDER BY d LIMIT 3)
+----
+2
+5
+8
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d < 0.5 ORDER BY d LIMIT 3)
+----
+
+# With filters on other columns, other score filters, descending order, volatile
+# filters, and conjuncts on the score and another column together leave the
+# TopN unpruned: the filters run after reading.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE tag = 'a' AND d > 1.5 ORDER BY d LIMIT 3)
+----
+4
+6
+9
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE id % 2 = 0 AND d >= 3 AND d <= 9 ORDER BY d LIMIT 10)
+----
+4
+6
+8
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE id < 10 AND d < 7.5 ORDER BY d DESC LIMIT 2)
+----
+7
+6
+
+query I
+SETTINGS (random_function_seed = 1) SELECT count() FROM (SELECT id FROM t_filter WHERE id > rand() ORDER BY l2_distance(embedding,[0,0,0,0]::Vector(4)) LIMIT 5)
+----
+5
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter WHERE d < 3 OR id > 10 ORDER BY d LIMIT 3)
+----
+1
+2
+11
+
+# A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows, and more than
+# `ACORN_MAX_SELECTIVITY` of them, takes the plain filtered search. On a line,
+# the graph links a row mostly to its adjacent rows, which `id % 2 = 1` rejects:
+# the search often stops near its entry point, and the block is then scored row
+# by row.
+statement ok
+CREATE TABLE t_filter_graph(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_filter_graph SELECT number, [number,0,0,0]::Vector(4) FROM numbers(3000)
+
+# The insert may write several blocks (one per node in cluster mode): merge them
+# into one.
+statement ok
+OPTIMIZE TABLE t_filter_graph COMPACT
+
+statement ok
+REFRESH VECTOR INDEX idx ON t_filter_graph
+
+query II
+SELECT count(), sum(row_count) FROM fuse_block('test_vector_index', 't_filter_graph')
+----
+1 3000
+
+# Whatever the search finds, the 10 rows have real distances: none is output
+# with the placeholder score of a row the search missed. Which rows it finds
+# depends on the graph, built at random.
+query IB
+SELECT count(), max(d) < 3000 FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_filter_graph WHERE id % 2 = 1 ORDER BY d LIMIT 10)
+----
+10 1
+
+# The default build threshold is 10000 rows: a block of 100 rows gets no index
+# file, and its rows are scored from the vector column.
+statement ok
+UNSET vector_index_build_threshold
+
+statement ok
+CREATE TABLE t_threshold_default(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2')
+
+statement ok
+INSERT INTO t_threshold_default SELECT number, [number,0,0,0]::Vector(4) FROM numbers(100)
+
+query B
+SELECT count_if(vector_index_size IS NULL) = count() FROM fuse_block('test_vector_index', 't_threshold_default')
+----
+1
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[2.4,0,0,0]::Vector(4)) AS d FROM t_threshold_default ORDER BY d LIMIT 3)
+----
+2
+3
+1
+
+# The reader's threshold is lower than the writer's. The block still has no file.
+statement ok
+SET vector_index_build_threshold = 1
+
+query I
+SELECT id FROM t_threshold_default ORDER BY l2_distance(embedding,[12.4,0,0,0]::Vector(4)) LIMIT 3
+----
+12
+13
+11
+
+# Rows 0-3 are scored from the vector column. Other blocks have an index
+# unless a cluster node writes fewer than 10 of the 16 rows.
+statement ok
+SET vector_index_build_threshold = 10
+
+statement ok
+CREATE TABLE t_threshold(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' refine=true)
+
+statement ok
+INSERT INTO t_threshold SELECT number, [number,0,0,0]::Vector(4) FROM numbers(4)
+
+statement ok
+INSERT INTO t_threshold SELECT number + 4, [number + 4,0,0,0]::Vector(4) FROM numbers(16)
+
+query BB
+SELECT count_if((vector_index_size IS NULL) = (row_count < 10)) = count(), count_if(vector_index_size IS NULL) > 0 FROM fuse_block('test_vector_index', 't_threshold')
+----
+1 1
+
+query IR
+SELECT id, d FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_threshold ORDER BY d LIMIT 3)
+----
+0 0.0
+1 1.0
+2 2.0
+
+# The TopN takes rows of both kinds of blocks, with and without refinement.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[4.4,0,0,0]::Vector(4)) AS d FROM t_threshold ORDER BY d LIMIT 4)
+----
+4
+5
+3
+6
+
+query I
+SETTINGS (vector_refine_factor = 0) SELECT id FROM (SELECT id, l2_distance(embedding,[4.4,0,0,0]::Vector(4)) AS d FROM t_threshold ORDER BY d LIMIT 4)
+----
+4
+5
+3
+6
+
+# With a filter on another column, a score bound, and in descending order.
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[4.4,0,0,0]::Vector(4)) AS d FROM t_threshold WHERE id % 2 = 1 ORDER BY d LIMIT 3)
+----
+5
+3
+7
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[2.4,0,0,0]::Vector(4)) AS d FROM t_threshold WHERE d < 1.5 ORDER BY d LIMIT 5)
+----
+2
+3
+1
+
+query I
+SELECT id FROM (SELECT id, l2_distance(embedding,[0,0,0,0]::Vector(4)) AS d FROM t_threshold ORDER BY d DESC LIMIT 2)
+----
+19
+18
+
+# REFRESH builds no index file for a block below the threshold.
+statement ok
+REFRESH VECTOR INDEX idx ON t_threshold
+
+query BB
+SELECT count_if((vector_index_size IS NULL) = (row_count < 10)) = count(), count_if(vector_index_size IS NULL) > 0 FROM fuse_block('test_vector_index', 't_threshold')
+----
+1 1
+
+# An index has no `build_threshold` option: the setting applies to every index.
+statement error 1603
+CREATE TABLE t_threshold_option(id Int NOT NULL, embedding Vector(4) NOT NULL,
+  VECTOR INDEX idx(embedding) distance='l2' build_threshold=0)
+
+statement ok
+SET vector_index_build_threshold = 0
 
 statement ok
 use default
 
 statement ok
 drop database test_vector_index
-

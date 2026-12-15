@@ -28,11 +28,13 @@ use databend_common_storages_fuse::operations::cleanup_vacuum_virtual_column_fil
 use databend_common_storages_fuse::operations::do_vacuum_virtual_column;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_expected_table_id;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
+use crate::sessions::TableContextTableManagement;
 
 pub struct VacuumVirtualColumnInterpreter {
     ctx: Arc<QueryContext>,
@@ -51,57 +53,82 @@ impl Interpreter for VacuumVirtualColumnInterpreter {
         "VacuumVirtualColumnInterpreter"
     }
 
+    fn is_maintenance(&self) -> bool {
+        true
+    }
+
     fn is_ddl(&self) -> bool {
         false
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        let table = self
-            .ctx
-            .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
-            .await?;
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let mut table = self
+                .ctx
+                .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                .await?;
 
-        table.check_mutable()?;
+            table.check_mutable()?;
+            let _ = FuseTable::try_from_table(table.as_ref())?;
+            let is_temp = table.is_temp();
+            let expected_table_id = table.get_id();
 
-        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+            let mut lock_guard = None;
+            if !is_temp {
+                drop(table);
+                lock_guard = self
+                    .ctx
+                    .clone()
+                    .acquire_table_lock_by_id(
+                        &self.plan.catalog,
+                        expected_table_id,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await?;
+                self.ctx.evict_table_from_cache(
+                    &self.plan.catalog,
+                    &self.plan.database,
+                    &self.plan.table,
+                )?;
+                table = self
+                    .ctx
+                    .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                    .await?;
+                check_expected_table_id(table.get_id(), Some(expected_table_id))?;
+                table.check_mutable()?;
+            }
+            let fuse_table = FuseTable::try_from_table(table.as_ref())?;
 
-        let lock_guard = self
-            .ctx
-            .clone()
-            .acquire_table_lock(
-                &self.plan.catalog,
-                &self.plan.database,
-                &self.plan.table,
-                &LockTableOption::LockWithRetry,
+            let mut build_res = PipelineBuildResult::create();
+            let vacuum_result = do_vacuum_virtual_column(
+                self.ctx.clone(),
+                fuse_table,
+                &mut build_res.main_pipeline,
             )
             .await?;
 
-        let mut build_res = PipelineBuildResult::create();
-        let vacuum_result =
-            do_vacuum_virtual_column(self.ctx.clone(), fuse_table, &mut build_res.main_pipeline)
-                .await?;
+            execute_complete_pipeline(self.ctx.clone(), build_res).await?;
 
-        execute_complete_pipeline(self.ctx.clone(), build_res).await?;
-
-        let cleanup_removed_files = if vacuum_result.need_cleanup {
-            if vacuum_result.need_commit {
-                let latest_table = fuse_table.refresh(self.ctx.as_ref()).await?;
-                let latest_fuse_table = FuseTable::try_from_table(latest_table.as_ref())?;
-                cleanup_vacuum_virtual_column_files(self.ctx.clone(), latest_fuse_table).await?
+            let cleanup_removed_files = if vacuum_result.need_cleanup {
+                if vacuum_result.need_commit {
+                    let latest_table = fuse_table.refresh(self.ctx.as_ref()).await?;
+                    let latest_fuse_table = FuseTable::try_from_table(latest_table.as_ref())?;
+                    cleanup_vacuum_virtual_column_files(self.ctx.clone(), latest_fuse_table).await?
+                } else {
+                    cleanup_vacuum_virtual_column_files(self.ctx.clone(), fuse_table).await?
+                }
             } else {
-                cleanup_vacuum_virtual_column_files(self.ctx.clone(), fuse_table).await?
-            }
-        } else {
-            0
-        };
+                0
+            };
 
-        let removed_files = vacuum_result.removed_files + cleanup_removed_files;
-        drop(lock_guard);
+            let removed_files = vacuum_result.removed_files + cleanup_removed_files;
+            drop(lock_guard);
 
-        PipelineBuildResult::from_blocks(vec![DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(vec![removed_files]),
-        ])])
+            PipelineBuildResult::from_blocks(vec![DataBlock::new_from_columns(vec![
+                UInt64Type::from_data(vec![removed_files]),
+            ])])
+        })
     }
 }
 

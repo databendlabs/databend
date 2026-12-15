@@ -128,6 +128,8 @@ pub enum UserPrivilegeType {
     Delete,
     // Privilege to create databases or tables.
     Create,
+    // Privilege to attach existing storage data as a table. CREATE is also required.
+    AttachTable,
     // Privilege to drop databases or tables.
     Drop,
     // Privilege to alter databases or tables.
@@ -185,6 +187,7 @@ impl Display for UserPrivilegeType {
         write!(f, "{}", match self {
             UserPrivilegeType::Usage => "USAGE",
             UserPrivilegeType::Create => "CREATE",
+            UserPrivilegeType::AttachTable => "ATTACH TABLE",
             UserPrivilegeType::Update => "UPDATE",
             UserPrivilegeType::Select => "SELECT",
             UserPrivilegeType::Insert => "INSERT",
@@ -218,7 +221,7 @@ impl Display for UserPrivilegeType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
+#[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut, Walk, WalkMut)]
 pub enum ShareGrantObjectPrivilege {
     // For DATABASE or SCHEMA
     Usage,

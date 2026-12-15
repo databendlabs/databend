@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use binary::BinaryColumnBuilder;
@@ -25,23 +26,23 @@ use crate::BlockEntry;
 use crate::Column;
 use crate::ColumnBuilder;
 use crate::ColumnVec;
-use crate::ColumnView;
 use crate::DataBlock;
 use crate::RepeatIndex;
 use crate::Scalar;
 use crate::TakeIndex;
 use crate::Value;
-use crate::block_vec::DataBlockVec;
 use crate::kernels::take::BIT_MASK;
+use crate::types::TimestampNtzType;
 use crate::types::array::ArrayColumnBuilder;
 use crate::types::binary::BinaryColumn;
 use crate::types::bitmap::BitmapType;
+use crate::types::decimal::Decimal;
 use crate::types::decimal::DecimalColumn;
 use crate::types::decimal::DecimalColumnVec;
+use crate::types::encoded::widen;
 use crate::types::geography::GeographyColumn;
 use crate::types::geometry::GeometryType;
 use crate::types::map::KvColumnBuilder;
-use crate::types::nullable::NullableColumn;
 use crate::types::nullable::NullableColumnVec;
 use crate::types::number::NumberColumn;
 use crate::types::opaque::OpaqueColumn;
@@ -52,6 +53,7 @@ use crate::types::timestamp_tz::TimestampTzType;
 use crate::types::vector::VectorColumnBuilder;
 use crate::types::*;
 use crate::with_decimal_type;
+use crate::with_narrow_buffer;
 use crate::with_number_mapped_type;
 use crate::with_opaque_mapped_type;
 use crate::with_opaque_size;
@@ -187,11 +189,47 @@ impl DataBlock {
     }
 }
 
+/// Dictionary encoded chunks (e.g. the build side of a hash join) stay encoded when their
+/// dictionaries merge into at most this many values: every column taken from them carries the
+/// whole dictionary, so it must stay small next to a block.
+const MAX_MERGED_DICTIONARY_VALUES: usize = 4096;
+
+struct TakeColumns<'a> {
+    first: Cow<'a, Column>,
+    rest: &'a [Column],
+}
+
+impl<'a> TakeColumns<'a> {
+    fn new(columns: &'a [Column]) -> Self {
+        let (first, rest) = columns.split_first().expect("take from no columns");
+        let first = match first {
+            Column::Encoded(encoded) => Cow::Owned(encoded.decode()),
+            column => Cow::Borrowed(column),
+        };
+        TakeColumns { first, rest }
+    }
+
+    fn first(&self) -> &Column {
+        &self.first
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Column> {
+        std::iter::once(self.first.as_ref()).chain(self.rest)
+    }
+}
+
+/// The buffer of a decimal `column` with the physical type of `_like`, decoded if encoded.
+fn decimal_buffer<T: Decimal>(_like: &Buffer<T>, column: &Column) -> Buffer<T> {
+    T::try_downcast_column(column).unwrap().0
+}
+
 impl Column {
     pub fn take_column_indices(columns: &[Column], indices: &[BlockIndex]) -> Column {
+        let columns = TakeColumns::new(columns);
         let result_size = indices.len();
-        let data_type = columns[0].data_type();
-        match &columns[0] {
+        let data_type = columns.first().data_type();
+        match columns.first() {
+            Column::Encoded(_) => unreachable!("EncodedColumn::decode returns a regular column"),
             Column::Null { .. } => Column::Null { len: result_size },
             Column::EmptyArray { .. } => Column::EmptyArray { len: result_size },
             Column::EmptyMap { .. } => Column::EmptyMap { len: result_size },
@@ -199,18 +237,16 @@ impl Column {
                 NumberColumn::NUM_TYPE(_) => {
                     let builder = NumberType::<NUM_TYPE>::create_builder(result_size, &[]);
                     Self::take_block_value_types::<NumberType<NUM_TYPE>>(
-                        columns, &data_type, builder, indices,
+                        &columns, &data_type, builder, indices,
                     )
                 }
             }),
             Column::Decimal(column) => with_decimal_type!(|DECIMAL_TYPE| match column {
-                DecimalColumn::DECIMAL_TYPE(_, size) => {
+                DecimalColumn::DECIMAL_TYPE(first, size) => {
+                    // Columns other than the first may be encoded; the downcast decodes them.
                     let columns = columns
                         .iter()
-                        .map(|col| match col {
-                            Column::Decimal(DecimalColumn::DECIMAL_TYPE(col, _)) => col,
-                            _ => unreachable!(),
-                        })
+                        .map(|col| decimal_buffer(first, col))
                         .collect_vec();
                     let mut builder = Vec::with_capacity(result_size);
                     for &(block_index, row) in indices {
@@ -223,33 +259,41 @@ impl Column {
             }),
             Column::Boolean(_) => {
                 let builder = BooleanType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<BooleanType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<BooleanType>(&columns, &data_type, builder, indices)
             }
             Column::Binary(_) => {
                 let builder = BinaryType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<BinaryType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<BinaryType>(&columns, &data_type, builder, indices)
             }
             Column::String(_) => {
                 let builder = StringType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<StringType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<StringType>(&columns, &data_type, builder, indices)
             }
             Column::Timestamp(_) => {
                 let builder = TimestampType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<TimestampType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<TimestampType>(
+                    &columns, &data_type, builder, indices,
+                )
             }
             Column::TimestampTz(_) => {
                 let builder = TimestampTzType::create_builder(result_size, &[]);
                 Self::take_block_value_types::<TimestampTzType>(
-                    columns, &data_type, builder, indices,
+                    &columns, &data_type, builder, indices,
+                )
+            }
+            Column::TimestampNtz(_) => {
+                let builder = TimestampNtzType::create_builder(result_size, &[]);
+                Self::take_block_value_types::<TimestampNtzType>(
+                    &columns, &data_type, builder, indices,
                 )
             }
             Column::Date(_) => {
                 let builder = DateType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<DateType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<DateType>(&columns, &data_type, builder, indices)
             }
             Column::Interval(_) => {
                 let builder = IntervalType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<IntervalType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<IntervalType>(&columns, &data_type, builder, indices)
             }
             Column::Array(column) => {
                 let mut offsets = Vec::with_capacity(result_size + 1);
@@ -258,7 +302,7 @@ impl Column {
                     ColumnBuilder::with_capacity(&column.values().data_type(), result_size);
                 let builder = ArrayColumnBuilder { builder, offsets };
                 Self::take_block_value_types::<ArrayType<AnyType>>(
-                    columns, &data_type, builder, indices,
+                    &columns, &data_type, builder, indices,
                 )
             }
             Column::Map(column) => {
@@ -277,18 +321,18 @@ impl Column {
                 };
                 let builder = ArrayColumnBuilder { builder, offsets };
                 Self::take_block_value_types::<MapType<AnyType, AnyType>>(
-                    columns, &data_type, builder, indices,
+                    &columns, &data_type, builder, indices,
                 )
             }
             Column::Bitmap(_) => {
                 let builder = BitmapType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<BitmapType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<BitmapType>(&columns, &data_type, builder, indices)
             }
             Column::Nullable(_) => {
                 let inner_columns = columns
                     .iter()
                     .map(|c| match c {
-                        Column::Nullable(c) => c.column.clone(),
+                        Column::Nullable(c) => c.column().clone(),
                         _ => unreachable!(),
                     })
                     .collect::<Vec<_>>();
@@ -296,17 +340,16 @@ impl Column {
                 let inner_bitmaps = columns
                     .iter()
                     .map(|c| match c {
-                        Column::Nullable(c) => Column::Boolean(c.validity.clone()),
+                        Column::Nullable(c) => Column::Boolean(c.validity().clone()),
                         _ => unreachable!(),
                     })
                     .collect::<Vec<_>>();
 
                 let inner_column = Self::take_column_indices(&inner_columns, indices);
                 let inner_bitmap = Self::take_column_indices(&inner_bitmaps, indices);
-                NullableColumn::new_column(
-                    inner_column,
+                inner_column.wrap_nullable(Some(
                     BooleanType::try_downcast_column(&inner_bitmap).unwrap(),
-                )
+                ))
             }
             Column::Tuple(first) => {
                 let fields = (0..first.len())
@@ -322,15 +365,17 @@ impl Column {
             }
             Column::Variant(_) => {
                 let builder = VariantType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<VariantType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<VariantType>(&columns, &data_type, builder, indices)
             }
             Column::Geometry(_) => {
                 let builder = GeometryType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<GeometryType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<GeometryType>(&columns, &data_type, builder, indices)
             }
             Column::Geography(_) => {
                 let builder = GeographyType::create_builder(result_size, &[]);
-                Self::take_block_value_types::<GeographyType>(columns, &data_type, builder, indices)
+                Self::take_block_value_types::<GeographyType>(
+                    &columns, &data_type, builder, indices,
+                )
             }
             Column::Vector(col) => with_vector_number_type!(|NUM_TYPE| match col {
                 VectorColumn::NUM_TYPE((_, dimension)) => {
@@ -355,7 +400,7 @@ impl Column {
                     N => {
                         let builder = Vec::with_capacity(result_size);
                         Self::take_block_value_types::<OpaqueType<N>>(
-                            columns, &data_type, builder, indices,
+                            &columns, &data_type, builder, indices,
                         )
                     }
                     _ => unreachable!("Unsupported Opaque size: {}", first.size()),
@@ -365,7 +410,12 @@ impl Column {
     }
 
     pub fn take_downcast_column_vec(columns: &[Column]) -> ColumnVec {
-        match &columns[0] {
+        if let Some(dict) = Self::merge_dictionaries(columns) {
+            return dict;
+        }
+        let columns = TakeColumns::new(columns);
+        match columns.first() {
+            Column::Encoded(_) => unreachable!("EncodedColumn::decode returns a regular column"),
             Column::Null { .. } => ColumnVec::Null,
             Column::EmptyArray { .. } => ColumnVec::EmptyArray,
             Column::EmptyMap { .. } => ColumnVec::EmptyMap,
@@ -442,13 +492,11 @@ impl Column {
                 }
             },
             Column::Decimal(column) => with_decimal_type!(|DECIMAL_TYPE| match column {
-                DecimalColumn::DECIMAL_TYPE(_, size) => {
+                DecimalColumn::DECIMAL_TYPE(first, size) => {
+                    // Columns other than the first may be encoded; the downcast decodes them.
                     let columns = columns
                         .iter()
-                        .map(|col| match col {
-                            Column::Decimal(DecimalColumn::DECIMAL_TYPE(col, _)) => col.clone(),
-                            _ => unreachable!(),
-                        })
+                        .map(|col| decimal_buffer(first, col))
                         .collect_vec();
                     ColumnVec::Decimal(DecimalColumnVec::DECIMAL_TYPE(columns, *size))
                 }
@@ -487,6 +535,13 @@ impl Column {
                     .map(|col| TimestampTzType::try_downcast_column(col).unwrap())
                     .collect_vec();
                 ColumnVec::TimestampTz(columns)
+            }
+            Column::TimestampNtz(_) => {
+                let columns = columns
+                    .iter()
+                    .map(|col| TimestampNtzType::try_downcast_column(col).unwrap())
+                    .collect_vec();
+                ColumnVec::TimestampNtz(columns)
             }
             Column::Interval(_) => {
                 let columns = columns
@@ -527,7 +582,7 @@ impl Column {
                 let inner_columns = columns
                     .iter()
                     .map(|c| match c {
-                        Column::Nullable(c) => c.column.clone(),
+                        Column::Nullable(c) => c.column().clone(),
                         _ => unreachable!(),
                     })
                     .collect::<Vec<_>>();
@@ -535,7 +590,7 @@ impl Column {
                 let inner_bitmaps = columns
                     .iter()
                     .map(|c| match c {
-                        Column::Nullable(c) => Column::Boolean(c.validity.clone()),
+                        Column::Nullable(c) => Column::Boolean(c.validity().clone()),
                         _ => unreachable!(),
                     })
                     .collect::<Vec<_>>();
@@ -622,6 +677,18 @@ impl Column {
             ColumnVec::Null => Column::Null { len: result_size },
             ColumnVec::EmptyArray => Column::EmptyArray { len: result_size },
             ColumnVec::EmptyMap => Column::EmptyMap { len: result_size },
+            ColumnVec::Dict { keys, values } => {
+                let keys = NarrowBuffer::pack(
+                    indices.iter().map(|ptr| {
+                        keys[ptr.chunk_index as usize]
+                            .get(ptr.row_index as usize)
+                            .unwrap()
+                    }),
+                    values.len() as u64 - 1,
+                );
+                let dict = DictColumn::new(keys, values.clone());
+                Column::Encoded(Box::new(EncodedColumn::Dict(dict)))
+            }
             ColumnVec::Number(column) => with_number_mapped_type!(|NUM_TYPE| match column {
                 NumberColumnVec::NUM_TYPE(columns) => {
                     let builder = Self::take_block_vec_primitive_types(columns.as_slice(), indices);
@@ -653,6 +720,10 @@ impl Column {
             ColumnVec::TimestampTz(columns) => {
                 let builder = Self::take_block_vec_primitive_types(columns.as_slice(), indices);
                 Column::TimestampTz(builder.into())
+            }
+            ColumnVec::TimestampNtz(columns) => {
+                let builder = Self::take_block_vec_primitive_types(columns.as_slice(), indices);
+                Column::TimestampNtz(builder.into())
             }
             ColumnVec::Date(columns) => {
                 let builder = Self::take_block_vec_primitive_types(columns.as_slice(), indices);
@@ -707,10 +778,9 @@ impl Column {
                 let inner_bitmap =
                     Self::take_column_vec_indices(&columns.validity, DataType::Boolean, indices);
 
-                NullableColumn::new_column(
-                    inner_column,
+                inner_column.wrap_nullable(Some(
                     BooleanType::try_downcast_column(&inner_bitmap).unwrap(),
-                )
+                ))
             }
             ColumnVec::Tuple(columns) => {
                 let inner_data_type = data_type.as_tuple().unwrap();
@@ -765,6 +835,45 @@ impl Column {
                 })
             }
         }
+    }
+
+    /// `columns` as [`ColumnVec::Dict`] if they are all dictionary encoded and their values
+    /// merge into at most [`MAX_MERGED_DICTIONARY_VALUES`] distinct values.
+    fn merge_dictionaries(columns: &[Column]) -> Option<ColumnVec> {
+        fn dict(column: &Column) -> Option<&DictColumn> {
+            column.as_encoded()?.as_dict()
+        }
+
+        if !columns.iter().all(|column| {
+            dict(column).is_some_and(|dict| dict.values.len() <= MAX_MERGED_DICTIONARY_VALUES)
+        }) {
+            return None;
+        }
+        // The dictionaries are chunks of the values of the merged dictionary.
+        let dicts = columns.iter().filter_map(dict);
+        let merged = DictColumn::try_encode_chunks(
+            dicts.clone().map(|dict| &dict.values),
+            MAX_MERGED_DICTIONARY_VALUES,
+        )?;
+        let max_key = merged.values.len() as u64 - 1;
+        // The merged key of `key` of a chunk is `merged.keys[offset + key]`, `offset` being the
+        // number of dictionary values of the chunks before it.
+        let mut offset = 0;
+        let keys = dicts
+            .map(|dict| {
+                let start = offset;
+                offset += dict.values.len();
+                with_narrow_buffer!(&merged.keys, |merged_keys| {
+                    let merged_keys = &merged_keys.as_slice()[start..];
+                    let keys = dict.keys.iter();
+                    NarrowBuffer::pack(keys.map(|key| widen(merged_keys[key as usize])), max_key)
+                })
+            })
+            .collect();
+        Some(ColumnVec::Dict {
+            keys,
+            values: merged.values,
+        })
     }
 
     fn take_block_vec_primitive_types<L, T>(col: &L, indices: &[RowPtr]) -> Vec<T>
@@ -880,7 +989,7 @@ impl Column {
     }
 
     fn take_block_value_types<T: ValueType>(
-        columns: &[Column],
+        columns: &TakeColumns<'_>,
         data_type: &DataType,
         mut builder: T::ColumnBuilder,
         indices: &[BlockIndex],

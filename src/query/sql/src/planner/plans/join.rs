@@ -12,31 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::stat_distribution::StatCount;
-use databend_common_statistics::Histogram;
+use databend_common_expression::Expr;
+use databend_common_expression::FunctionKind;
+use databend_common_expression::conversion::classify_conversion;
+use databend_common_expression::type_check::common_super_type;
+use databend_common_expression::types::DataType;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
 use crate::Symbol;
-use crate::optimizer::ir::ColumnStatSet;
+use crate::optimizer::cost::eval_bcast;
+use crate::optimizer::cost::eval_bcast_with_required;
 use crate::optimizer::ir::Distribution;
-use crate::optimizer::ir::JoinConditionColumns;
-use crate::optimizer::ir::JoinKeyStatUpdate;
 use crate::optimizer::ir::JoinStatsEstimator;
 use crate::optimizer::ir::PhysicalProperty;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::RequiredProperty;
 use crate::optimizer::ir::Side;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
-use crate::optimizer::ir::Statistics;
+use crate::plans::JoinRuntimeFilter;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 use crate::plans::SpatialJoinCandidate;
@@ -233,13 +237,6 @@ impl Side {
             Side::Right => &cond.right,
         }
     }
-
-    fn join_column(self, columns: JoinConditionColumns) -> Symbol {
-        match self {
-            Side::Left => columns.left,
-            Side::Right => columns.right,
-        }
-    }
 }
 
 impl JoinEquiCondition {
@@ -267,23 +264,65 @@ impl JoinEquiCondition {
             .collect()
     }
 
-    fn single_columns(&self) -> Option<JoinConditionColumns> {
-        Some(JoinConditionColumns {
-            left: single_used_column(&self.left)?,
-            right: single_used_column(&self.right)?,
-        })
+    /// Return the equality-preserving key expressions used by both statistics and execution.
+    pub fn canonical_keys(&self) -> (&ScalarExpr, &ScalarExpr) {
+        if let Some(right) = unwrap_integer_to_string_cast(&self.left, &self.right) {
+            return (&self.left, right);
+        }
+        if let Some(left) = unwrap_integer_to_string_cast(&self.right, &self.left) {
+            return (left, &self.right);
+        }
+        (&self.left, &self.right)
     }
 }
 
-fn single_used_column(expr: &ScalarExpr) -> Option<Symbol> {
-    match expr {
-        ScalarExpr::BoundColumnRef(column) => Some(column.column.index),
-        ScalarExpr::CastExpr(cast) if !cast.is_try => match cast.argument.as_ref() {
-            ScalarExpr::BoundColumnRef(column) => Some(column.column.index),
-            _ => None,
-        },
-        _ => None,
+/// Remove an integer-to-string round trip when the other equality key is an integer.
+///
+/// Mixed string/integer equality normally uses `Decimal(38, 5)` as the hash key. That coercion is
+/// needed for arbitrary strings such as `"1.2"`, but it is unnecessary when the string is produced
+/// directly from another integer. Both integers must fit losslessly in their normal common numeric
+/// type, so formatting and parsing the value cannot change equality.
+fn unwrap_integer_to_string_cast<'a>(
+    integer_expr: &ScalarExpr,
+    string_expr: &'a ScalarExpr,
+) -> Option<&'a ScalarExpr> {
+    let ScalarExpr::CastExpr(cast) = string_expr else {
+        return None;
+    };
+    if cast.is_try || !matches!(cast.target_type.remove_nullable(), DataType::String) {
+        return None;
     }
+
+    let integer_type = integer_expr.data_type();
+    let DataType::Number(integer_type) = integer_type.remove_nullable() else {
+        return None;
+    };
+    if !integer_type.is_integer() {
+        return None;
+    }
+
+    let source_type = cast.argument.data_type();
+    let DataType::Number(source_type) = source_type.remove_nullable() else {
+        return None;
+    };
+    if !source_type.is_integer() {
+        return None;
+    }
+
+    let integer_type = DataType::Number(integer_type);
+    let source_type = DataType::Number(source_type);
+    let common_type = common_super_type(
+        integer_type.clone(),
+        source_type.clone(),
+        BUILTIN_FUNCTIONS.default_cast_rules(),
+    );
+    let Some(common_type @ DataType::Number(_)) = common_type else {
+        return None;
+    };
+    let preserves_equality = classify_conversion(&integer_type, &common_type)
+        .is_safe_for_equality_inference()
+        && classify_conversion(&source_type, &common_type).is_safe_for_equality_inference();
+    preserves_equality.then_some(cast.argument.as_ref())
 }
 
 /// Join operator. We will choose hash join by default.
@@ -298,9 +337,6 @@ pub struct Join {
     // marker_index is for MarkJoin only.
     pub marker_index: Option<Symbol>,
     pub from_correlated_subquery: bool,
-    // if we execute distributed merge into, we need to hold the
-    // hash table to get not match data from source.
-    pub need_hold_hash_table: bool,
     pub is_lateral: bool,
     // When left/right single join converted to inner join, record the original join type
     // and do some special processing during runtime.
@@ -310,6 +346,9 @@ pub struct Join {
     // Derived annotation. The canonical join condition remains
     // `non_equi_conditions`; this is finalized after logical rewrites.
     pub spatial_join: Option<Box<SpatialJoinCandidate>>,
+    // Runtime filters built from the build side and applied to scans of the probe side.
+    // A join rewrite that changes the build/probe sides must clear them.
+    pub runtime_filters: Vec<JoinRuntimeFilter>,
 }
 
 impl Default for Join {
@@ -320,314 +359,26 @@ impl Default for Join {
             join_type: JoinType::Cross,
             marker_index: None,
             from_correlated_subquery: false,
-            need_hold_hash_table: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,
             spatial_join: None,
+            runtime_filters: Vec::new(),
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum JoinKeyStatOutput {
-    Input,
-    Estimated,
-    EstimatedWithoutHistograms,
-}
-
-struct JoinSideColumnStats {
-    side: Side,
-    join_keys: ColumnStatSet,
-    non_keys: ColumnStatSet,
-    input_join_histograms: HashMap<Symbol, Histogram>,
-}
-
-impl JoinSideColumnStats {
-    fn split(side: Side, mut column_stats: ColumnStatSet, join_keys: &ColumnSet) -> Self {
-        let join_keys = join_keys
-            .iter()
-            .filter_map(|column| column_stats.remove(column).map(|stat| (*column, stat)))
-            .collect();
-        Self {
-            side,
-            join_keys,
-            non_keys: column_stats,
-            input_join_histograms: HashMap::new(),
-        }
-    }
-
-    fn join_key_output(&self, join_type: JoinType) -> JoinKeyStatOutput {
-        match (join_type, self.side) {
-            (
-                JoinType::Inner
-                | JoinType::InnerAny
-                | JoinType::Asof
-                | JoinType::LeftSemi
-                | JoinType::RightSemi,
-                _,
-            ) => JoinKeyStatOutput::Estimated,
-            (
-                JoinType::Left | JoinType::LeftAny | JoinType::LeftAsof | JoinType::LeftSingle,
-                Side::Right,
-            )
-            | (
-                JoinType::Right | JoinType::RightAny | JoinType::RightAsof | JoinType::RightSingle,
-                Side::Left,
-            ) => JoinKeyStatOutput::EstimatedWithoutHistograms,
-            _ => JoinKeyStatOutput::Input,
-        }
-    }
-
-    fn take_join_keys_for_estimation(&mut self, join_type: JoinType) -> ColumnStatSet {
-        if matches!(self.join_key_output(join_type), JoinKeyStatOutput::Input) {
-            return self.join_keys.clone();
-        }
-
-        if matches!(
-            (join_type, self.side),
-            (JoinType::LeftSemi, Side::Left) | (JoinType::RightSemi, Side::Right)
-        ) {
-            self.input_join_histograms = self
-                .join_keys
-                .iter()
-                .filter_map(|(column, stat)| {
-                    stat.histogram.clone().map(|histogram| (*column, histogram))
-                })
-                .collect();
-        }
-        std::mem::take(&mut self.join_keys)
-    }
-
-    fn set_estimated_join_keys(&mut self, join_type: JoinType, mut estimated: ColumnStatSet) {
-        match self.join_key_output(join_type) {
-            JoinKeyStatOutput::Input => {}
-            JoinKeyStatOutput::Estimated => self.join_keys = estimated,
-            JoinKeyStatOutput::EstimatedWithoutHistograms => {
-                for stat in estimated.values_mut() {
-                    stat.histogram = None;
-                }
-                self.join_keys = estimated;
-            }
-        }
-    }
-
-    fn propagate_inner_non_key_stats(
-        mut self,
-        join_type: JoinType,
-        input_cardinality: f64,
-        output_cardinality: f64,
-        matched_rows: f64,
-    ) -> Self {
-        if join_type != JoinType::Inner || input_cardinality <= 0.0 || output_cardinality <= 0.0 {
-            return self;
-        }
-
-        // Selection changes NDV, while join fanout only duplicates surviving
-        // values. NULL counts are row counts, so selection and fanout combine
-        // into the total output/input row scale under the independence model.
-        let survival_rate = (matched_rows / input_cardinality).clamp(0.0, 1.0);
-        let row_scale = output_cardinality / input_cardinality;
-        for stat in self.non_keys.values_mut() {
-            let input_non_null =
-                (input_cardinality - stat.null_count.expected()).clamp(0.0, input_cardinality);
-            stat.ndv = stat
-                .ndv
-                .reduce_by_selectivity(input_non_null, survival_rate);
-            stat.null_count = Self::scale_count(stat.null_count, row_scale, output_cardinality);
-            stat.histogram = None;
-        }
-        self
-    }
-
-    fn into_column_stats(self) -> ColumnStatSet {
-        self.join_keys.into_iter().chain(self.non_keys).collect()
-    }
-
-    fn cap_counts(mut self, cardinality: f64) -> Self {
-        for stat in self
-            .join_keys
-            .values_mut()
-            .chain(self.non_keys.values_mut())
-        {
-            stat.ndv = stat.ndv.reduce(cardinality);
-            stat.null_count = stat.null_count.reduce(cardinality);
-        }
-        self
-    }
-
-    fn finish_histograms(
-        mut self,
-        join_type: JoinType,
-        cardinality: f64,
-        updated_columns: Option<JoinConditionColumns>,
-    ) -> Result<Self> {
-        let Some(columns) = updated_columns else {
-            return Ok(self);
-        };
-
-        for stat in self.non_keys.values_mut() {
-            stat.histogram = None;
-        }
-
-        let joined_column = self.side.join_column(columns);
-        match (join_type, self.side) {
-            (JoinType::LeftSemi, Side::Left) | (JoinType::RightSemi, Side::Right) => {
-                JoinKeyStatUpdate::finish_semi_join_histogram(
-                    &mut self.join_keys,
-                    self.input_join_histograms.get(&joined_column),
-                    joined_column,
-                    cardinality,
-                )?;
-            }
-            (JoinType::LeftSemi, Side::Right) | (JoinType::RightSemi, Side::Left) => {
-                JoinKeyStatUpdate::finish_join_histograms(
-                    &mut self.join_keys,
-                    joined_column,
-                    false,
-                )?;
-            }
-            _ => JoinKeyStatUpdate::finish_join_histograms(
-                &mut self.join_keys,
-                joined_column,
-                join_type == JoinType::Inner,
-            )?,
-        }
-        Ok(self)
-    }
-
-    fn into_output_column_stats(
-        self,
-        join_type: JoinType,
-        input_cardinality: f64,
-        output_cardinality: f64,
-        estimator: &JoinStatsEstimator,
-    ) -> Result<ColumnStatSet> {
-        let matched_rows = match self.side {
-            Side::Left => estimator.left_matched_rows(),
-            Side::Right => estimator.right_matched_rows(),
-        };
-        Ok(self
-            .propagate_inner_non_key_stats(
-                join_type,
-                input_cardinality,
-                output_cardinality,
-                matched_rows,
-            )
-            .cap_counts(output_cardinality)
-            .finish_histograms(join_type, output_cardinality, estimator.updated_columns())?
-            .into_column_stats())
-    }
-
-    fn scale_count(count: StatCount, factor: f64, upper: f64) -> StatCount {
-        if count == StatCount::exact(0) {
-            return count;
-        }
-        StatCount::estimate(
-            (count.expected() * factor).min(upper),
-            (count.upper() * factor).min(upper),
-        )
     }
 }
 
 impl Join {
     pub fn used_columns(&self) -> Result<ColumnSet> {
         let mut used_columns = ColumnSet::new();
-        for condition in self.equi_conditions.iter() {
-            used_columns = used_columns
-                .union(&condition.left.used_columns())
-                .cloned()
-                .collect();
-            used_columns = used_columns
-                .union(&condition.right.used_columns())
-                .cloned()
-                .collect();
+        for condition in &self.equi_conditions {
+            condition.left.collect_used_columns(&mut used_columns);
+            condition.right.collect_used_columns(&mut used_columns);
         }
-        for condition in self.non_equi_conditions.iter() {
-            used_columns = used_columns
-                .union(&condition.used_columns())
-                .cloned()
-                .collect();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut used_columns);
         }
         Ok(used_columns)
-    }
-
-    fn join_key_columns(&self, side: Side) -> ColumnSet {
-        self.equi_conditions
-            .iter()
-            .filter_map(JoinEquiCondition::single_columns)
-            .map(|columns| side.join_column(columns))
-            .collect()
-    }
-
-    fn estimate_inner_join_key_stats(
-        &self,
-        left_cardinality: f64,
-        right_cardinality: f64,
-        left: &mut JoinSideColumnStats,
-        right: &mut JoinSideColumnStats,
-    ) -> Result<JoinStatsEstimator> {
-        let mut left_join_keys = left.take_join_keys_for_estimation(self.join_type);
-        let mut right_join_keys = right.take_join_keys_for_estimation(self.join_type);
-        let mut estimator = JoinStatsEstimator::new(
-            left_cardinality,
-            right_cardinality,
-            matches!(
-                self.join_type,
-                JoinType::Inner
-                    | JoinType::InnerAny
-                    | JoinType::Asof
-                    | JoinType::LeftSemi
-                    | JoinType::RightSemi
-            ),
-        );
-        for condition in &self.equi_conditions {
-            if estimator.join_card() == 0.0 {
-                break;
-            }
-            let Some(columns) = condition.single_columns() else {
-                continue;
-            };
-            estimator.apply_condition(
-                columns,
-                condition.left.data_type()?,
-                condition.right.data_type()?,
-                condition.is_null_equal,
-                &mut left_join_keys,
-                &mut right_join_keys,
-            )?;
-        }
-        left.set_estimated_join_keys(self.join_type, left_join_keys);
-        right.set_estimated_join_keys(self.join_type, right_join_keys);
-        Ok(estimator)
-    }
-
-    fn join_cardinality(
-        &self,
-        left_cardinality: f64,
-        right_cardinality: f64,
-        inner_join_cardinality: f64,
-    ) -> f64 {
-        match self.join_type {
-            JoinType::Inner | JoinType::InnerAny | JoinType::Asof | JoinType::Cross => {
-                inner_join_cardinality
-            }
-            JoinType::Left | JoinType::LeftAny | JoinType::LeftAsof => {
-                f64::max(left_cardinality, inner_join_cardinality)
-            }
-            JoinType::Right | JoinType::RightAny | JoinType::RightAsof => {
-                f64::max(right_cardinality, inner_join_cardinality)
-            }
-            JoinType::Full | JoinType::FullAsof => {
-                f64::max(left_cardinality, inner_join_cardinality)
-                    + f64::max(right_cardinality, inner_join_cardinality)
-                    - inner_join_cardinality
-            }
-            JoinType::LeftSemi => f64::min(left_cardinality, inner_join_cardinality),
-            JoinType::RightSemi => f64::min(right_cardinality, inner_join_cardinality),
-            JoinType::LeftSingle | JoinType::RightMark | JoinType::LeftAnti => left_cardinality,
-            JoinType::RightSingle | JoinType::LeftMark | JoinType::RightAnti => right_cardinality,
-        }
     }
 
     pub fn has_null_equi_condition(&self) -> bool {
@@ -636,79 +387,63 @@ impl Join {
             .any(|condition| condition.is_null_equal)
     }
 
+    /// Whether a join condition may depend on other input rows. The join evaluates its
+    /// conditions on its inputs, so removing input rows can then change the matches of the
+    /// remaining rows.
+    pub fn depends_on_other_rows(&self) -> bool {
+        self.equi_conditions
+            .iter()
+            .flat_map(|condition| [&condition.left, &condition.right])
+            .chain(self.non_equi_conditions.iter())
+            .any(ScalarExpr::depends_on_other_rows)
+    }
+
+    fn nullable_mark_join_distributions(&self) -> Option<(Distribution, Distribution)> {
+        if !self.join_type.is_mark_join()
+            || self.equi_conditions.len() != 1
+            || !self.has_null_equi_condition()
+        {
+            return None;
+        }
+
+        // LeftMark emits build rows; RightMark emits probe rows. Replicate only
+        // the subquery, so each output row is marked once with global NULL knowledge.
+        Some(match self.join_type {
+            JoinType::LeftMark => (Distribution::Broadcast, Distribution::NonBroadcast),
+            JoinType::RightMark => (Distribution::NonBroadcast, Distribution::Broadcast),
+            _ => unreachable!(),
+        })
+    }
+
     pub fn derive_join_stats(
         &self,
         left_stat_info: Arc<StatInfo>,
         right_stat_info: Arc<StatInfo>,
+        stat_ctx: &StatContext,
     ) -> Result<Arc<StatInfo>> {
-        let left_cardinality = left_stat_info.cardinality;
-        let right_cardinality = right_stat_info.cardinality;
-        let mut left_column_stats = JoinSideColumnStats::split(
-            Side::Left,
-            left_stat_info.statistics.column_stats.clone(),
-            &self.join_key_columns(Side::Left),
-        );
-        let mut right_column_stats = JoinSideColumnStats::split(
-            Side::Right,
-            right_stat_info.statistics.column_stats.clone(),
-            &self.join_key_columns(Side::Right),
-        );
-
-        // Evaluating join cardinality using histograms.
-        // If histogram is None, will evaluate using NDV.
-        let estimator = self.estimate_inner_join_key_stats(
-            left_cardinality,
-            right_cardinality,
-            &mut left_column_stats,
-            &mut right_column_stats,
-        )?;
-        let inner_join_cardinality = estimator.join_card();
-        let cardinality =
-            self.join_cardinality(left_cardinality, right_cardinality, inner_join_cardinality);
-
-        // Derive column statistics
-        let column_stats = if cardinality == 0.0 {
-            HashMap::new()
-        } else {
-            left_column_stats
-                .into_output_column_stats(
-                    self.join_type,
-                    left_cardinality,
-                    cardinality,
-                    &estimator,
-                )?
-                .into_iter()
-                .chain(right_column_stats.into_output_column_stats(
-                    self.join_type,
-                    right_cardinality,
-                    cardinality,
-                    &estimator,
-                )?)
-                .collect()
-        };
-        Ok(Arc::new(StatInfo {
-            cardinality,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats,
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        }))
+        let mut estimator =
+            JoinStatsEstimator::new(self.join_type, left_stat_info, right_stat_info);
+        estimator.evaluate_join(self, stat_ctx)?;
+        estimator.finish()
     }
 
     pub fn replace_column(&mut self, old: Symbol, new: Symbol) -> Result<()> {
+        self.replace_columns(|column| Ok(if column == old { new } else { column }))
+    }
+
+    pub fn replace_columns<F>(&mut self, mut replace: F) -> Result<()>
+    where F: FnMut(Symbol) -> Result<Symbol> {
         for condition in &mut self.equi_conditions {
-            condition.left.replace_column(old, new)?;
-            condition.right.replace_column(old, new)?;
+            condition.left.replace_columns(&mut replace)?;
+            condition.right.replace_columns(&mut replace)?;
         }
 
         for condition in &mut self.non_equi_conditions {
-            condition.replace_column(old, new)?;
+            condition.replace_columns(&mut replace)?;
         }
 
-        if self.marker_index == Some(old) {
-            self.marker_index = Some(new)
+        if let Some(marker_index) = &mut self.marker_index {
+            *marker_index = replace(*marker_index)?;
         }
 
         self.build_side_cache_info = None;
@@ -750,6 +485,267 @@ impl Join {
             && !ctx.get_cluster().is_empty()
             && self.spatial_join_candidate(rel_expr)?.is_some())
     }
+
+    fn supports_broadcast_build(&self, s: &databend_common_settings::Settings) -> Result<bool> {
+        use JoinType::*;
+        // Broadcasting the build side distributes the probe side across workers, which would
+        // split a `RightSingle` scalar subquery and miss multi-row cardinality violations.
+        if self.single_to_inner == Some(RightSingle) {
+            return Ok(false);
+        }
+        match self.join_type {
+            Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
+            | RightAsof | FullAsof => Ok(false),
+            Right | RightAnti | RightSemi => Ok(s.get_enable_experimental_new_join()?
+                && !s.get_force_join_data_spill()?
+                && !self.equi_conditions.is_empty()
+                && self.single_to_inner.is_none()),
+            _ => Ok(true),
+        }
+    }
+
+    fn broadcast_probe_required_distribution(&self) -> Distribution {
+        // For distributed broadcast RIGHT / RIGHT ANTI / RIGHT SEMI joins, require a
+        // non-broadcast probe so replicated probes cannot duplicate matched rows N×.
+        // Keep `Any` for other join types to preserve existing optimizer scope & memo costs.
+        if matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi
+        ) {
+            Distribution::NonBroadcast
+        } else {
+            Distribution::Any
+        }
+    }
+
+    pub fn derive_children_required_columns(
+        &self,
+        parent_required: &ColumnSet,
+    ) -> (ColumnSet, ColumnSet) {
+        let mut others = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut others);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            others.extend(cache_info.columns.iter().copied());
+        }
+        let mut left = others.clone();
+        let mut right = others;
+        for condition in &self.equi_conditions {
+            condition.left.collect_used_columns(&mut left);
+            condition.right.collect_used_columns(&mut right);
+        }
+        (left, right)
+    }
+
+    pub fn build_required_columns(&self, parent_required: &ColumnSet) -> ColumnSet {
+        let mut required = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut required);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            required.extend(cache_info.columns.iter().copied());
+        }
+        for condition in &self.equi_conditions {
+            condition.right.collect_used_columns(&mut required);
+        }
+        required
+    }
+
+    fn broadcast_build_is_preferred(
+        &self,
+        ctx: &dyn TableContext,
+        rel_expr: &RelExpr,
+        explicit_required: Option<&ColumnSet>,
+    ) -> Result<bool> {
+        let settings = ctx.get_settings();
+        if settings.get_enforce_shuffle_join()? {
+            return Ok(false);
+        }
+        if settings.get_enforce_broadcast_join()? {
+            return Ok(true);
+        }
+        let (allowed, eff_rows) = eval_bcast_with_required(ctx, rel_expr, self, explicit_required)?;
+        if !allowed {
+            return Ok(false);
+        }
+
+        let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
+        let left_stat = rel_expr.derive_cardinality_child(0, &stat_ctx)?;
+        let left_prop = rel_expr.derive_relational_prop_child(0)?;
+        let right_stat = rel_expr.derive_cardinality_child(1, &stat_ctx)?;
+        let right_prop = rel_expr.derive_relational_prop_child(1)?;
+        let parent_req = explicit_required.or_else(|| match rel_expr {
+            RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => memo
+                .group(expr.group_index)
+                .ok()
+                .and_then(|g| g.required_columns.as_subset()),
+            RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
+        });
+        let (left_req_cols, right_req_cols) = match parent_req {
+            Some(req) => {
+                let (mut lreq, mut rreq) = self.derive_children_required_columns(req);
+                lreq.retain(|col| left_prop.output_columns.contains(col));
+                rreq.retain(|col| right_prop.output_columns.contains(col));
+                (Some(lreq), Some(rreq))
+            }
+            None => (None, None),
+        };
+        let summarize_child =
+            |child_idx: usize| -> Arc<crate::optimizer::cost::row_width::SubtreeSummary> {
+                match rel_expr {
+                    RelExpr::PExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_p_expr)
+                            .unwrap_or_default(),
+                    ),
+                    RelExpr::SExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_s_expr)
+                            .unwrap_or_default(),
+                    ),
+                    RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
+                        .children
+                        .get(child_idx)
+                        .map(|&g| crate::optimizer::cost::row_width::summarize_memo_group(memo, g))
+                        .unwrap_or_default(),
+                }
+            };
+        let left_sum = summarize_child(0);
+        let right_sum = summarize_child(1);
+        let left_cols = left_req_cols.as_ref().unwrap_or(&left_prop.output_columns);
+        let right_cols = right_req_cols
+            .as_ref()
+            .unwrap_or(&right_prop.output_columns);
+        let left_width = crate::optimizer::cost::row_width::estimate_row_width(
+            left_cols,
+            Some(&left_stat),
+            &left_sum,
+        );
+        let right_width = crate::optimizer::cost::row_width::estimate_row_width(
+            right_cols,
+            Some(&right_stat),
+            &right_sum,
+        );
+        let left_factor = crate::optimizer::cost::row_width::row_width_factor(left_width.row_bytes);
+        let right_factor =
+            crate::optimizer::cost::row_width::row_width_factor(right_width.row_bytes);
+        let left_cardinality = left_stat.cardinality;
+        let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
+            ctx.get_cluster().nodes.len().saturating_sub(1) as f64
+        } else {
+            // Use a very large value to prevent broadcast join.
+            1000.0
+        };
+
+        Ok(eff_rows * right_factor * broadcast_join_threshold < left_cardinality * left_factor)
+    }
+    pub(crate) fn compute_required_prop_child_with_columns(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        rel_expr: &RelExpr,
+        child_index: usize,
+        required: &RequiredProperty,
+        explicit_required: Option<&ColumnSet>,
+    ) -> Result<RequiredProperty> {
+        let mut required = required.clone();
+        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
+        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
+
+        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
+        // no cost-based enumeration here, so single-select by broadcasting the
+        // smaller input. This matches the physical builder, which also prefers
+        // the smaller side as the R-tree build side. If either side is already
+        // Serial, fall back to a Serial spatial join.
+        if self.can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)? {
+            if probe_physical_prop.distribution == Distribution::Serial
+                || build_physical_prop.distribution == Distribution::Serial
+            {
+                required.distribution = Distribution::Serial;
+                return Ok(required);
+            }
+
+            let stat_ctx = StatContext::new(ctx.get_function_context()?, &ctx.get_settings());
+            let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
+            let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
+            let broadcast_child = if left_cardinality <= right_cardinality {
+                0
+            } else {
+                1
+            };
+            required.distribution = if child_index == broadcast_child {
+                Distribution::Broadcast
+            } else {
+                Distribution::Any
+            };
+            return Ok(required);
+        }
+
+        // A Serial build can still be redistributed. Broadcasting a small build
+        // keeps the probe distributed instead of propagating Serial to both sides.
+        let has_only_non_equi_conditions =
+            self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
+        use JoinType::*;
+        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
+        if ctx.get_cluster().nodes.len() > 1
+            && build_physical_prop.distribution == Distribution::Serial
+            && probe_physical_prop.distribution != Distribution::Serial
+            && (self.nullable_mark_join_distributions().is_some()
+                || probe_physical_prop.distribution != Distribution::Broadcast)
+            && (!has_only_non_equi_conditions || non_equi_ok)
+            && self.supports_broadcast_build(&ctx.get_settings())?
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
+                probe_distribution
+            } else {
+                self.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // If either side remains Serial or this is a non-equi join, use Serial distribution.
+        if probe_physical_prop.distribution == Distribution::Serial
+            || build_physical_prop.distribution == Distribution::Serial
+            || (self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty())
+        {
+            // TODO(leiysky): we can enforce redistribution here
+            required.distribution = Distribution::Serial;
+            return Ok(required);
+        }
+
+        // Every worker must observe the complete nullable subquery, including NULL
+        // and empty input. The output side needs no particular partitioning, but
+        // must not be replicated. Keep the Serial fallback above unchanged.
+        if let Some((left, right)) = self.nullable_mark_join_distributions() {
+            required.distribution = if child_index == 0 { left } else { right };
+            return Ok(required);
+        }
+
+        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
+        if probe_physical_prop.distribution != Distribution::Broadcast
+            && (self.supports_broadcast_build(&ctx.get_settings())?
+                || self.join_type == JoinType::RightSingle)
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else {
+                self.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // Otherwise, use the same paired hash keys as Cascades exploration.
+        let (left, right) = hash_join_distributions(&self.equi_conditions);
+        required.distribution = if child_index == 0 { left } else { right };
+
+        Ok(required)
+    }
 }
 
 impl Operator for Join {
@@ -775,39 +771,45 @@ impl Operator for Join {
     fn derive_relational_prop(&self, rel_expr: &RelExpr) -> Result<Arc<RelationalProperty>> {
         let left_prop = rel_expr.derive_relational_prop_child(0)?;
         let right_prop = rel_expr.derive_relational_prop_child(1)?;
-        // Derive output columns
-        let mut output_columns = left_prop.output_columns.clone();
-        if let Some(mark_index) = self.marker_index {
+        let mut input_columns = left_prop.output_columns.clone();
+        input_columns.extend(right_prop.output_columns.iter().copied());
+        // Semi/anti joins only produce rows from the retained side. The other side is
+        // available to join conditions, but not to operators above the join. A mark join
+        // likewise only carries the side its marker is computed against plus the marker
+        // itself, as `PhysicalHashJoin::create_output_schema` builds it.
+        let mut output_columns = match self.join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => left_prop.output_columns.clone(),
+            JoinType::RightSemi | JoinType::RightAnti => right_prop.output_columns.clone(),
+            JoinType::LeftMark => right_prop.output_columns.clone(),
+            JoinType::RightMark => left_prop.output_columns.clone(),
+            _ => input_columns.clone(),
+        };
+        if self.join_type.is_mark_join()
+            && let Some(mark_index) = self.marker_index
+        {
             output_columns.insert(mark_index);
         }
-        output_columns = output_columns
-            .union(&right_prop.output_columns)
-            .cloned()
-            .collect();
 
         // Derive outer columns
         let mut outer_columns = left_prop.outer_columns.clone();
-        outer_columns = outer_columns
-            .union(&right_prop.outer_columns)
-            .cloned()
-            .collect();
+        outer_columns.extend(right_prop.outer_columns.iter().copied());
 
-        for condition in self.equi_conditions.iter() {
-            let left_used_columns = condition.left.used_columns();
-            let right_used_columns = condition.right.used_columns();
-            let used_columns: ColumnSet = left_used_columns
-                .union(&right_used_columns)
-                .cloned()
-                .collect();
-            let outer = used_columns.difference(&output_columns).cloned().collect();
-            outer_columns = outer_columns.union(&outer).cloned().collect();
+        for condition in &self.equi_conditions {
+            condition.left.collect_used_columns(&mut outer_columns);
+            condition.right.collect_used_columns(&mut outer_columns);
         }
-        outer_columns = outer_columns.difference(&output_columns).cloned().collect();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut outer_columns);
+        }
+        // The discarded side of a semi/anti or mark join is local to its conditions and
+        // its marker, not outer.
+        outer_columns
+            .retain(|column| !input_columns.contains(column) && !output_columns.contains(column));
 
         // Derive used columns
         let mut used_columns = self.used_columns()?;
-        used_columns.extend(left_prop.used_columns.clone());
-        used_columns.extend(right_prop.used_columns.clone());
+        used_columns.extend(left_prop.used_columns.iter().copied());
+        used_columns.extend(right_prop.used_columns.iter().copied());
 
         Ok(Arc::new(RelationalProperty {
             output_columns,
@@ -818,6 +820,15 @@ impl Operator for Join {
         }))
     }
 
+    fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
+        let left_stat_info = rel_expr.derive_cardinality_child(0, stat_ctx)?;
+        let right_stat_info = rel_expr.derive_cardinality_child(1, stat_ctx)?;
+        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info, stat_ctx)?;
+        Ok(stat_info)
+    }
+}
+
+impl PhysicalOperator for Join {
     fn derive_physical_prop(&self, rel_expr: &RelExpr) -> Result<PhysicalProperty> {
         let probe_prop = rel_expr.derive_physical_prop_child(0)?;
         let build_prop = rel_expr.derive_physical_prop_child(1)?;
@@ -871,13 +882,6 @@ impl Operator for Join {
         }
     }
 
-    fn derive_stats(&self, rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
-        let left_stat_info = rel_expr.derive_cardinality_child(0)?;
-        let right_stat_info = rel_expr.derive_cardinality_child(1)?;
-        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info)?;
-        Ok(stat_info)
-    }
-
     fn compute_required_prop_child(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -885,113 +889,13 @@ impl Operator for Join {
         child_index: usize,
         required: &RequiredProperty,
     ) -> Result<RequiredProperty> {
-        let mut required = required.clone();
-        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
-        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
-
-        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
-        // no cost-based enumeration here, so single-select by broadcasting the
-        // smaller input. This matches the physical builder, which also prefers
-        // the smaller side as the R-tree build side. If either side is already
-        // Serial, fall back to a Serial spatial join.
-        if self.can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)? {
-            if probe_physical_prop.distribution == Distribution::Serial
-                || build_physical_prop.distribution == Distribution::Serial
-            {
-                required.distribution = Distribution::Serial;
-                return Ok(required);
-            }
-
-            let left_cardinality = rel_expr.derive_cardinality_child(0)?.cardinality;
-            let right_cardinality = rel_expr.derive_cardinality_child(1)?.cardinality;
-            let broadcast_child = if left_cardinality <= right_cardinality {
-                0
-            } else {
-                1
-            };
-            required.distribution = if child_index == broadcast_child {
-                Distribution::Broadcast
-            } else {
-                Distribution::Any
-            };
-            return Ok(required);
-        }
-
-        // if join/probe side is Serial or this is a non-equi join, we use Serial distribution
-        if probe_physical_prop.distribution == Distribution::Serial
-            || build_physical_prop.distribution == Distribution::Serial
-            || (self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty())
-        {
-            // TODO(leiysky): we can enforce redistribution here
-            required.distribution = Distribution::Serial;
-            return Ok(required);
-        }
-
-        // Try to use broadcast join
-        let settings = ctx.get_settings();
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) {
-            let left_stat_info = rel_expr.derive_cardinality_child(0)?;
-            let right_stat_info = rel_expr.derive_cardinality_child(1)?;
-            // The broadcast join is cheaper than the hash join when one input is at least (n − 1)× larger than the other
-            // where n is the number of servers in the cluster.
-            let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
-                (ctx.get_cluster().nodes.len() - 1) as f64
-            } else {
-                // Use a very large value to prevent broadcast join.
-                1000.0
-            };
-            if !settings.get_enforce_shuffle_join()?
-                && (right_stat_info.cardinality * broadcast_join_threshold
-                    < left_stat_info.cardinality
-                    || settings.get_enforce_broadcast_join()?)
-            {
-                if child_index == 1 {
-                    required.distribution = Distribution::Broadcast;
-                } else {
-                    required.distribution = Distribution::Any;
-                }
-                return Ok(required);
-            }
-        }
-
-        // Otherwise, use hash shuffle
-        if child_index == 0 {
-            let left_conditions = self
-                .equi_conditions
-                .iter()
-                .map(|condition| condition.left.clone())
-                .collect();
-            required.distribution = Distribution::GlobalHash(left_conditions);
-        } else {
-            let right_conditions = self
-                .equi_conditions
-                .iter()
-                .map(|condition| condition.right.clone())
-                .collect();
-            required.distribution = Distribution::GlobalHash(right_conditions);
-        }
-
-        Ok(required)
+        self.compute_required_prop_child_with_columns(ctx, rel_expr, child_index, required, None)
     }
 
     fn compute_required_prop_children(
         &self,
         ctx: Arc<dyn TableContext>,
-        _rel_expr: &RelExpr,
+        rel_expr: &RelExpr,
         _required: &RequiredProperty,
     ) -> Result<Vec<Vec<RequiredProperty>>> {
         let mut children_required = vec![];
@@ -1041,92 +945,35 @@ impl Operator for Join {
             ]);
         }
 
-        // For mark join with nullable eq comparison, ensure to use broadcast for subquery side
-        if self.join_type.is_mark_join()
-            && self.equi_conditions.len() == 1
-            && self.has_null_equi_condition()
-        {
-            // subquery as left probe side
-            if matches!(self.join_type, JoinType::LeftMark) {
-                let conditions = self
-                    .equi_conditions
-                    .iter()
-                    .map(|condition| condition.right.clone())
-                    .collect();
-
-                children_required.push(vec![
-                    RequiredProperty {
-                        distribution: Distribution::Broadcast,
-                    },
-                    RequiredProperty {
-                        distribution: Distribution::GlobalHash(conditions),
-                    },
-                ]);
-            } else {
-                // subquery as right build side
-                let conditions = self
-                    .equi_conditions
-                    .iter()
-                    .map(|condition| condition.left.clone())
-                    .collect();
-
-                children_required.push(vec![
-                    RequiredProperty {
-                        distribution: Distribution::GlobalHash(conditions),
-                    },
-                    RequiredProperty {
-                        distribution: Distribution::Broadcast,
-                    },
-                ]);
-            }
-            return Ok(children_required);
+        if let Some((left, right)) = self.nullable_mark_join_distributions() {
+            return Ok(vec![vec![
+                RequiredProperty { distribution: left },
+                RequiredProperty {
+                    distribution: right,
+                },
+            ]]);
         }
 
         let settings = ctx.get_settings();
         if !matches!(self.join_type, JoinType::Cross) && !settings.get_enforce_broadcast_join()? {
-            // (Hash, Hash) – use full equi-join key set to avoid single-column hash shuffle
-            let left_keys: Vec<_> = self
-                .equi_conditions
-                .iter()
-                .map(|condition| condition.left.clone())
-                .collect();
-            let right_keys: Vec<_> = self
-                .equi_conditions
-                .iter()
-                .map(|condition| condition.right.clone())
-                .collect();
-
-            if !left_keys.is_empty() {
+            // (Hash, Hash): omit only paired, covered derived keys.
+            if !self.equi_conditions.is_empty() {
+                let (left, right) = hash_join_distributions(&self.equi_conditions);
                 children_required.push(vec![
+                    RequiredProperty { distribution: left },
                     RequiredProperty {
-                        distribution: Distribution::GlobalHash(left_keys),
-                    },
-                    RequiredProperty {
-                        distribution: Distribution::GlobalHash(right_keys),
+                        distribution: right,
                     },
                 ]);
             }
         }
 
-        if !matches!(
-            self.join_type,
-            JoinType::Right
-                | JoinType::Full
-                | JoinType::RightAnti
-                | JoinType::RightSemi
-                | JoinType::LeftMark
-                | JoinType::RightSingle
-                | JoinType::InnerAny
-                | JoinType::LeftAny
-                | JoinType::RightAny
-                | JoinType::Asof
-                | JoinType::LeftAsof
-                | JoinType::RightAsof
-                | JoinType::FullAsof
-        ) && !settings.get_enforce_shuffle_join()?
+        if self.supports_broadcast_build(&settings)?
+            && !settings.get_enforce_shuffle_join()?
+            && (settings.get_enforce_broadcast_join()?
+                || eval_bcast(ctx.as_ref(), rel_expr, self)?.0)
         {
-            // (Any, Broadcast)
-            let left_distribution = Distribution::Any;
+            let left_distribution = self.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;
             children_required.push(vec![
                 RequiredProperty {
@@ -1154,24 +1001,154 @@ impl Operator for Join {
     }
 }
 
+/// Select condition pairs, never independent left/right subsets. Join predicates are unchanged.
+fn hash_join_distributions(conditions: &[JoinEquiCondition]) -> (Distribution, Distribution) {
+    let direct = conditions
+        .iter()
+        .filter(|condition| {
+            matches!(
+                (&condition.left, &condition.right),
+                (ScalarExpr::BoundColumnRef(left), ScalarExpr::BoundColumnRef(right))
+                    if left.column.data_type == right.column.data_type
+                        && shuffle_key_has_exact_equality(&left.column.data_type)
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut retained = vec![true; conditions.len()];
+    let mut remaining = conditions.len();
+    for (index, condition) in conditions.iter().enumerate() {
+        // Keep the existing multi-key protection against skew, even if all extra keys depend
+        // on one direct key. Retain original condition order on both sides.
+        if remaining <= 2 {
+            break;
+        }
+        if derived_shuffle_key_is_covered(&condition.left, &direct, Side::Left)
+            && derived_shuffle_key_is_covered(&condition.right, &direct, Side::Right)
+        {
+            retained[index] = false;
+            remaining -= 1;
+        }
+    }
+    let keys = |side: Side| {
+        conditions
+            .iter()
+            .zip(&retained)
+            .filter(|(_, retain)| **retain)
+            .map(|(condition, _)| side.join_condition(condition).clone())
+            .collect()
+    };
+    (
+        Distribution::GlobalHash(keys(Side::Left)),
+        Distribution::GlobalHash(keys(Side::Right)),
+    )
+}
+
+// Equal values must have identical representations for arbitrary derived functions. In
+// particular, floating point and timestamp-with-offset equality are not such a guarantee.
+fn shuffle_key_has_exact_equality(data_type: &DataType) -> bool {
+    match data_type.remove_nullable() {
+        DataType::Boolean
+        | DataType::String
+        | DataType::Decimal(_)
+        | DataType::Date
+        | DataType::Timestamp
+        | DataType::TimestampNtz => true,
+        DataType::Number(number) => number.is_integer(),
+        _ => false,
+    }
+}
+
+fn derived_shuffle_key_is_covered(
+    scalar: &ScalarExpr,
+    direct: &[&JoinEquiCondition],
+    side: Side,
+) -> bool {
+    if direct.is_empty()
+        || matches!(scalar, ScalarExpr::BoundColumnRef(_))
+        || scalar.used_columns().len() != 1
+        || !shuffle_key_casts_are_safe(scalar)
+    {
+        return false;
+    }
+    // Resolve overloads, including implicit casts, to inspect function-context dependencies.
+    // Failure to resolve an expression is not evidence that its shuffle key is redundant.
+    scalar
+        .as_expr_with(&|col| col.index)
+        .is_ok_and(|expr| shuffle_expr_is_covered(&expr, direct, side))
+}
+
+fn shuffle_key_casts_are_safe(expr: &ScalarExpr) -> bool {
+    match expr {
+        ScalarExpr::BoundColumnRef(_)
+        | ScalarExpr::ConstantExpr(_)
+        | ScalarExpr::TypedConstantExpr(_, _) => true,
+        ScalarExpr::CastExpr(cast) => {
+            shuffle_cast_is_safe(&cast.argument.data_type(), &cast.target_type, cast.is_try)
+                && shuffle_key_casts_are_safe(&cast.argument)
+        }
+        ScalarExpr::FunctionCall(function) => {
+            function.arguments.iter().all(shuffle_key_casts_are_safe)
+        }
+        // Do not infer dependencies through UDFs, subqueries, lambdas, aggregates or windows.
+        _ => false,
+    }
+}
+
+// Only identity/nullability changes and lossless integer widening are context independent here.
+// Other casts (including temporal, string parsing and decimal rounding) keep their shuffle key.
+fn shuffle_cast_is_safe(source: &DataType, target: &DataType, is_try: bool) -> bool {
+    !is_try
+        && shuffle_key_has_exact_equality(target)
+        && classify_conversion(source, target).is_lossless_injective()
+        && (source.remove_nullable() == target.remove_nullable()
+            || matches!(
+                (source.remove_nullable(), target.remove_nullable()),
+                (DataType::Number(source), DataType::Number(target))
+                    if source.is_integer() && target.is_integer()
+            ))
+}
+
+fn shuffle_expr_is_covered(expr: &Expr<Symbol>, direct: &[&JoinEquiCondition], side: Side) -> bool {
+    match expr {
+        Expr::Constant(_) => true,
+        Expr::ColumnRef(column) => direct.iter().any(|condition| {
+            matches!(
+                side.join_condition(condition),
+                ScalarExpr::BoundColumnRef(key)
+                    if key.column.index == column.id && *key.column.data_type == column.data_type
+            )
+        }),
+        Expr::Cast(cast) => {
+            shuffle_cast_is_safe(cast.expr.data_type(), &cast.dest_type, cast.is_try)
+                && shuffle_expr_is_covered(&cast.expr, direct, side)
+        }
+        Expr::FunctionCall(function) => {
+            BUILTIN_FUNCTIONS
+                .get_property(&function.function.signature.name)
+                .is_some_and(|property| {
+                    property.kind == FunctionKind::Scalar && !property.non_deterministic
+                })
+                && !BUILTIN_FUNCTIONS.is_context_dependent(&function.id)
+                && function
+                    .args
+                    .iter()
+                    .all(|arg| shuffle_expr_is_covered(arg, direct, side))
+        }
+        Expr::LambdaFunctionCall(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::Scalar;
-    use databend_common_expression::stat_distribution::NdvEstimate;
-    use databend_common_expression::stat_distribution::StatCount;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::NumberScalar;
-    use databend_common_statistics::Datum;
 
     use super::*;
     use crate::ColumnBindingBuilder;
     use crate::Visibility;
-    use crate::optimizer::ir::ColumnStat;
+    use crate::optimizer::ir::PExpr;
     use crate::optimizer::ir::SExpr;
     use crate::plans::BoundColumnRef;
-    use crate::plans::CastExpr;
-    use crate::plans::ConstantExpr;
     use crate::plans::Exchange;
     use crate::plans::FunctionCall;
     use crate::plans::Scan;
@@ -1189,54 +1166,27 @@ mod tests {
         })
     }
 
-    fn cast(expr: ScalarExpr, target_type: DataType) -> ScalarExpr {
-        ScalarExpr::CastExpr(CastExpr {
-            span: None,
-            is_try: false,
-            argument: Box::new(expr),
-            target_type: Box::new(target_type),
-        })
-    }
-
-    fn function_call(func_name: &str, arguments: Vec<ScalarExpr>) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments,
-        })
+    fn function_call(
+        func_name: &str,
+        arguments: Vec<ScalarExpr>,
+        return_type: DataType,
+    ) -> ScalarExpr {
+        let call = FunctionCall::new(None, func_name, vec![], arguments).unwrap();
+        assert_eq!(*call.return_type, return_type);
+        ScalarExpr::FunctionCall(call)
     }
 
     fn column_set(indices: &[usize]) -> ColumnSet {
         indices.iter().copied().map(Symbol::new).collect()
     }
 
-    fn exchanged_scan(exchange: Exchange, columns: &[usize]) -> SExpr {
-        SExpr::create_unary(
+    fn exchanged_scan(exchange: Exchange, columns: &[usize]) -> PExpr {
+        PExpr::create_unary(
             exchange,
-            SExpr::create_leaf(Scan {
+            PExpr::create_leaf(Scan {
                 columns: column_set(columns),
                 ..Default::default()
             }),
-        )
-    }
-
-    fn apply_stats_condition(
-        estimator: &mut JoinStatsEstimator,
-        condition: &JoinEquiCondition,
-        left_statistics: &mut Statistics,
-        right_statistics: &mut Statistics,
-    ) -> Result<()> {
-        let columns = condition
-            .single_columns()
-            .expect("test condition should be a single-column join key");
-        estimator.apply_condition(
-            columns,
-            condition.left.data_type()?,
-            condition.right.data_type()?,
-            condition.is_null_equal,
-            &mut left_statistics.column_stats,
-            &mut right_statistics.column_stats,
         )
     }
 
@@ -1245,14 +1195,15 @@ mod tests {
         let right_distribution =
             Distribution::GlobalHash(vec![column(2, DataType::Number(NumberDataType::Int32))]);
         let join = Join {
-            non_equi_conditions: vec![function_call("st_intersects", vec![
-                column(0, DataType::Geometry),
-                column(1, DataType::Geometry),
-            ])],
+            non_equi_conditions: vec![function_call(
+                "st_intersects",
+                vec![column(0, DataType::Geometry), column(1, DataType::Geometry)],
+                DataType::Boolean,
+            )],
             join_type: JoinType::Inner,
             ..Default::default()
         };
-        let s_expr = SExpr::create_binary(
+        let p_expr = PExpr::create_binary(
             join,
             exchanged_scan(Exchange::Broadcast, &[0]),
             exchanged_scan(
@@ -1260,24 +1211,57 @@ mod tests {
                 &[1, 2],
             ),
         );
-
-        let physical_prop = RelExpr::with_s_expr(&s_expr).derive_physical_prop()?;
+        let physical_prop = RelExpr::with_p_expr(&p_expr).derive_physical_prop()?;
 
         assert_eq!(physical_prop.distribution, right_distribution);
         Ok(())
     }
 
     #[test]
-    fn test_spatial_join_same_side_predicate_does_not_preserve_left_broadcast() -> Result<()> {
+    fn test_non_equi_join_predicate_tracks_outer_columns() -> Result<()> {
         let join = Join {
-            non_equi_conditions: vec![function_call("st_intersects", vec![
-                column(0, DataType::Geometry),
-                column(1, DataType::Geometry),
-            ])],
+            // `#2 = #0`, where #0 comes from an enclosing query block.
+            non_equi_conditions: vec![function_call(
+                "eq",
+                vec![
+                    column(2, DataType::Number(NumberDataType::Int32)),
+                    column(0, DataType::Number(NumberDataType::Int32)),
+                ],
+                DataType::Boolean,
+            )],
             join_type: JoinType::Inner,
             ..Default::default()
         };
         let s_expr = SExpr::create_binary(
+            join,
+            SExpr::create_leaf(Scan {
+                columns: column_set(&[2]),
+                ..Default::default()
+            }),
+            SExpr::create_leaf(Scan {
+                columns: column_set(&[4]),
+                ..Default::default()
+            }),
+        );
+
+        let prop = RelExpr::with_s_expr(&s_expr).derive_relational_prop()?;
+
+        assert_eq!(prop.outer_columns, column_set(&[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_spatial_join_same_side_predicate_does_not_preserve_left_broadcast() -> Result<()> {
+        let join = Join {
+            non_equi_conditions: vec![function_call(
+                "st_intersects",
+                vec![column(0, DataType::Geometry), column(1, DataType::Geometry)],
+                DataType::Boolean,
+            )],
+            join_type: JoinType::Inner,
+            ..Default::default()
+        };
+        let p_expr = PExpr::create_binary(
             join,
             exchanged_scan(Exchange::Broadcast, &[0, 1]),
             exchanged_scan(
@@ -1285,498 +1269,9 @@ mod tests {
                 &[2],
             ),
         );
-
-        let physical_prop = RelExpr::with_s_expr(&s_expr).derive_physical_prop()?;
+        let physical_prop = RelExpr::with_p_expr(&p_expr).derive_physical_prop()?;
 
         assert_eq!(physical_prop.distribution, Distribution::Random);
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_clears_non_null_safe_join_key_null_count() -> Result<()> {
-        let mut left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(3),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(2),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut estimator = JoinStatsEstimator::new(4.0, 3.0, true);
-        let condition = JoinEquiCondition::new(
-            column(0, DataType::Number(NumberDataType::Int32)),
-            column(1, DataType::Number(NumberDataType::Int32)),
-            false,
-        );
-
-        apply_stats_condition(
-            &mut estimator,
-            &condition,
-            &mut left_statistics,
-            &mut right_statistics,
-        )?;
-
-        assert_eq!(estimator.join_card(), 2.0);
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(0)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_ignores_derived_join_key_null_count() -> Result<()> {
-        let mut left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(3),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(2),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut estimator = JoinStatsEstimator::new(3.0, 2.3333333333333335, true);
-        let condition = JoinEquiCondition::new(
-            column(0, DataType::Number(NumberDataType::Int32)),
-            column(1, DataType::Number(NumberDataType::Int32)),
-            false,
-        );
-
-        apply_stats_condition(
-            &mut estimator,
-            &condition,
-            &mut left_statistics,
-            &mut right_statistics,
-        )?;
-
-        assert!((estimator.join_card() - 2.3333333333333335).abs() < 1e-9);
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(0)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_clears_join_key_null_count_when_estimation_skips() -> Result<()> {
-        let mut left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Bool(false),
-                max: Datum::Bool(true),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Bool(false),
-                max: Datum::Bool(true),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut estimator = JoinStatsEstimator::new(3.0, 3.0, true);
-        let condition = JoinEquiCondition::new(
-            column(0, DataType::Boolean),
-            column(1, DataType::Boolean),
-            false,
-        );
-
-        apply_stats_condition(
-            &mut estimator,
-            &condition,
-            &mut left_statistics,
-            &mut right_statistics,
-        )?;
-
-        assert_eq!(estimator.join_card(), 9.0);
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(0)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_preserves_null_safe_join_key_null_count() -> Result<()> {
-        let mut left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(3),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(2),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut estimator = JoinStatsEstimator::new(4.0, 3.0, true);
-        let condition = JoinEquiCondition::new(
-            column(0, DataType::Number(NumberDataType::Int32)),
-            column(1, DataType::Number(NumberDataType::Int32)),
-            true,
-        );
-
-        apply_stats_condition(
-            &mut estimator,
-            &condition,
-            &mut left_statistics,
-            &mut right_statistics,
-        )?;
-
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(1)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(1)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_scales_non_key_stats_by_matched_input_rows() -> Result<()> {
-        let left_stat_info = Arc::new(StatInfo {
-            cardinality: 1000.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([
-                    (Symbol::new(0), ColumnStat {
-                        min: Datum::Int(1),
-                        max: Datum::Int(100),
-                        ndv: NdvEstimate::exact(100.0),
-                        null_count: StatCount::exact(0),
-                        histogram: None,
-                    }),
-                    (Symbol::new(2), ColumnStat {
-                        min: Datum::Int(1),
-                        max: Datum::Int(10),
-                        ndv: NdvEstimate::exact(10.0),
-                        null_count: StatCount::exact(200),
-                        histogram: None,
-                    }),
-                ]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let right_stat_info = Arc::new(StatInfo {
-            cardinality: 10.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                    min: Datum::Int(1),
-                    max: Datum::Int(10),
-                    ndv: NdvEstimate::exact(10.0),
-                    null_count: StatCount::exact(0),
-                    histogram: None,
-                })]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let join = Join {
-            equi_conditions: vec![JoinEquiCondition::new(
-                column(0, DataType::Number(NumberDataType::Int32)),
-                column(1, DataType::Number(NumberDataType::Int32)),
-                false,
-            )],
-            join_type: JoinType::Inner,
-            ..Default::default()
-        };
-
-        let stat_info = join.derive_join_stats(left_stat_info, right_stat_info)?;
-        let non_key_stat = &stat_info.statistics.column_stats[&Symbol::new(2)];
-
-        assert_eq!(stat_info.cardinality, 100.0);
-        assert_eq!(non_key_stat.null_count, StatCount::estimate(20.0, 20.0));
-        assert!(non_key_stat.ndv.expected.is_some_and(|ndv| ndv < 10.0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_scales_non_key_nulls_for_row_expansion() -> Result<()> {
-        let left_stat_info = Arc::new(StatInfo {
-            cardinality: 100.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([
-                    (Symbol::new(0), ColumnStat {
-                        min: Datum::Int(1),
-                        max: Datum::Int(10),
-                        ndv: NdvEstimate::exact(10.0),
-                        null_count: StatCount::exact(0),
-                        histogram: None,
-                    }),
-                    (Symbol::new(2), ColumnStat {
-                        min: Datum::Int(1),
-                        max: Datum::Int(10),
-                        ndv: NdvEstimate::exact(10.0),
-                        null_count: StatCount::exact(20),
-                        histogram: None,
-                    }),
-                ]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let right_stat_info = Arc::new(StatInfo {
-            cardinality: 100.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                    min: Datum::Int(1),
-                    max: Datum::Int(10),
-                    ndv: NdvEstimate::exact(10.0),
-                    null_count: StatCount::exact(0),
-                    histogram: None,
-                })]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let join = Join {
-            equi_conditions: vec![JoinEquiCondition::new(
-                column(0, DataType::Number(NumberDataType::Int32)),
-                column(1, DataType::Number(NumberDataType::Int32)),
-                false,
-            )],
-            join_type: JoinType::Inner,
-            ..Default::default()
-        };
-
-        let stat_info = join.derive_join_stats(left_stat_info, right_stat_info)?;
-        let non_key_stat = &stat_info.statistics.column_stats[&Symbol::new(2)];
-
-        assert_eq!(stat_info.cardinality, 1000.0);
-        assert_eq!(non_key_stat.null_count, StatCount::estimate(200.0, 200.0));
-        assert_eq!(non_key_stat.ndv, NdvEstimate::exact(10.0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_left_join_stat_excludes_join_key_nulls_from_inner_cardinality() -> Result<()> {
-        let left_stat_info = Arc::new(StatInfo {
-            cardinality: 4.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                    min: Datum::Int(42),
-                    max: Datum::Int(44),
-                    ndv: NdvEstimate::exact(2.0),
-                    null_count: StatCount::exact(1),
-                    histogram: None,
-                })]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let right_stat_info = Arc::new(StatInfo {
-            cardinality: 4.0,
-            statistics: Statistics {
-                precise_cardinality: None,
-                column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                    min: Datum::Int(42),
-                    max: Datum::Int(45),
-                    ndv: NdvEstimate::exact(3.0),
-                    null_count: StatCount::exact(1),
-                    histogram: None,
-                })]),
-                top_n: Default::default(),
-                count_min_sketch: Default::default(),
-            },
-        });
-        let join = Join {
-            equi_conditions: vec![JoinEquiCondition::new(
-                column(0, DataType::Number(NumberDataType::Int32)),
-                column(1, DataType::Number(NumberDataType::Int32)),
-                false,
-            )],
-            join_type: JoinType::Left,
-            ..Default::default()
-        };
-
-        let stat_info = join.derive_join_stats(left_stat_info, right_stat_info)?;
-
-        assert_eq!(stat_info.cardinality, 4.0);
-        assert_eq!(
-            stat_info.statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::estimate(1.0, 1.0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_accepts_non_try_cast_join_key() -> Result<()> {
-        let mut left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(3),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(2),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let mut estimator = JoinStatsEstimator::new(4.0, 3.0, true);
-        let condition = JoinEquiCondition::new(
-            cast(
-                column(0, DataType::Number(NumberDataType::Int32)),
-                DataType::Number(NumberDataType::Int64),
-            ),
-            column(1, DataType::Number(NumberDataType::Int32)),
-            false,
-        );
-
-        apply_stats_condition(
-            &mut estimator,
-            &condition,
-            &mut left_statistics,
-            &mut right_statistics,
-        )?;
-
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(0)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(0)
-        );
-        assert_eq!(estimator.join_card(), 2.0);
-        Ok(())
-    }
-
-    #[test]
-    fn test_inner_join_stat_skips_function_join_key() -> Result<()> {
-        let left_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(0), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(3),
-                ndv: NdvEstimate::exact(3.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let right_statistics = Statistics {
-            precise_cardinality: None,
-            column_stats: HashMap::from([(Symbol::new(1), ColumnStat {
-                min: Datum::Int(1),
-                max: Datum::Int(2),
-                ndv: NdvEstimate::exact(2.0),
-                null_count: StatCount::exact(1),
-                histogram: None,
-            })]),
-            top_n: Default::default(),
-            count_min_sketch: Default::default(),
-        };
-        let estimator = JoinStatsEstimator::new(4.0, 3.0, true);
-        let condition = JoinEquiCondition::new(
-            function_call("coalesce", vec![
-                column(0, DataType::Number(NumberDataType::Int32)),
-                ScalarExpr::ConstantExpr(ConstantExpr {
-                    span: None,
-                    value: Scalar::Number(NumberScalar::Int32(0)),
-                }),
-            ]),
-            column(1, DataType::Number(NumberDataType::Int32)),
-            false,
-        );
-
-        assert!(condition.single_columns().is_none());
-
-        assert_eq!(estimator.join_card(), 12.0);
-        assert!(estimator.updated_columns().is_none());
-        assert_eq!(
-            left_statistics.column_stats[&Symbol::new(0)].null_count,
-            StatCount::exact(1)
-        );
-        assert_eq!(
-            right_statistics.column_stats[&Symbol::new(1)].null_count,
-            StatCount::exact(1)
-        );
         Ok(())
     }
 }

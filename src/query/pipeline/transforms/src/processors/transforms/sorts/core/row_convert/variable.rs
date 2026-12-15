@@ -39,12 +39,12 @@ use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringColumn;
+use databend_common_expression::types::TimestampNtzType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::ValueType;
 use databend_common_expression::types::binary::BinaryColumn;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::i256;
-use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_expression::with_decimal_mapped_type;
@@ -127,6 +127,7 @@ impl RowConverter<VariableRows> for VariableRowConverter {
             | DataType::Decimal(_)
             | DataType::Timestamp
             | DataType::TimestampTz
+            | DataType::TimestampNtz
             | DataType::Interval
             | DataType::Date
             | DataType::Binary
@@ -221,10 +222,7 @@ impl VariableRowConverter {
                     builder.commit_row();
                 }
                 if data_type.is_nullable() {
-                    NullableColumn::new_column(
-                        Column::Variant(builder.build()),
-                        validity.unwrap().clone(),
-                    )
+                    Column::Variant(builder.build()).wrap_nullable(Some(validity.unwrap().clone()))
                 } else {
                     Column::Variant(builder.build())
                 }
@@ -328,6 +326,11 @@ impl LengthCalculatorVisitor<'_> {
             DataType::TimestampTz => {
                 for length in self.lengths.iter_mut() {
                     *length += timestamp_tz::ENCODED_LEN
+                }
+            }
+            DataType::TimestampNtz => {
+                for length in self.lengths.iter_mut() {
+                    *length += i64::ENCODED_LEN
                 }
             }
             DataType::Date => {
@@ -448,6 +451,11 @@ impl ValueVisitor for LengthCalculatorVisitor<'_> {
         Ok(())
     }
 
+    fn visit_timestamp_ntz(&mut self, _buffer: Buffer<i64>) -> Result<()> {
+        self.lengths.iter_mut().for_each(|x| *x += i64::ENCODED_LEN);
+        Ok(())
+    }
+
     fn visit_date(&mut self, _buffer: Buffer<i32>) -> Result<()> {
         self.lengths.iter_mut().for_each(|x| *x += i32::ENCODED_LEN);
         Ok(())
@@ -472,6 +480,13 @@ impl ValueVisitor for LengthCalculatorVisitor<'_> {
 
     fn visit_variant(&mut self, column: BinaryColumn) -> Result<()> {
         self.visit_variable_length_data(column.iter(), encoded_len)
+    }
+
+    fn visit_timestamp_tz(&mut self, _column: Buffer<timestamp_tz>) -> Result<()> {
+        for length in self.lengths.iter_mut() {
+            *length += timestamp_tz::ENCODED_LEN;
+        }
+        Ok(())
     }
 
     fn visit_typed_column<T: ValueType>(
@@ -570,6 +585,21 @@ impl EncodeVisitor<'_> {
                     *scalar.as_timestamp_tz().unwrap()
                 };
                 fixed_encode_const::<TimestampTzType>(
+                    &mut self.out.data,
+                    &mut self.out.offsets,
+                    is_null,
+                    scalar_value,
+                    self.field.asc,
+                    self.field.nulls_first,
+                );
+            }
+            DataType::TimestampNtz => {
+                let scalar_value = if is_null {
+                    0i64
+                } else {
+                    *scalar.as_timestamp_ntz().unwrap()
+                };
+                fixed_encode_const::<TimestampNtzType>(
                     &mut self.out.data,
                     &mut self.out.offsets,
                     is_null,
@@ -733,6 +763,18 @@ impl ValueVisitor for EncodeVisitor<'_> {
         Ok(())
     }
 
+    fn visit_timestamp_ntz(&mut self, buffer: Buffer<i64>) -> Result<()> {
+        fixed_encode(
+            &mut self.out.data,
+            &mut self.out.offsets,
+            buffer,
+            self.validity,
+            self.field.asc,
+            self.field.nulls_first,
+        );
+        Ok(())
+    }
+
     fn visit_date(&mut self, buffer: Buffer<i32>) -> Result<()> {
         fixed_encode(
             &mut self.out.data,
@@ -790,6 +832,19 @@ impl ValueVisitor for EncodeVisitor<'_> {
         Ok(())
     }
 
+    fn visit_timestamp_tz(&mut self, column: Buffer<timestamp_tz>) -> Result<()> {
+        // FixedLengthEncoding uses the instant without changing the source column.
+        fixed_encode(
+            &mut self.out.data,
+            &mut self.out.offsets,
+            column.iter().copied(),
+            self.validity,
+            self.field.asc,
+            self.field.nulls_first,
+        );
+        Ok(())
+    }
+
     fn visit_typed_column<T: ValueType>(
         &mut self,
         _column: T::Column,
@@ -839,6 +894,51 @@ mod tests {
         };
         VariableRowConverter::new(SortKeyDescription::new(column_desc, schema, true).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn test_timezone_sort_keys_use_instant() {
+        use databend_common_column::types::timestamp_tz;
+
+        let values = vec![
+            Some(timestamp_tz::new(-6, 1800)),
+            Some(timestamp_tz::new(-6, -7200)),
+            Some(timestamp_tz::new(3, 0)),
+            None,
+        ];
+        let column = TimestampTzType::from_opt_data(values);
+        for asc in [false, true] {
+            for nulls_first in [false, true] {
+                let converter = create_variable_converter(vec![SortField::new_with_options(
+                    DataType::TimestampTz.wrap_nullable(),
+                    asc,
+                    nulls_first,
+                )]);
+                let rows = converter.convert_columns(&[column.clone().into()], 4);
+                assert_eq!(rows.index(0), rows.index(1));
+                assert_eq!(rows.index(0).unwrap() < rows.index(2).unwrap(), asc);
+                assert_eq!(rows.index(3).unwrap() < rows.index(0).unwrap(), nulls_first);
+
+                for row in 0..4 {
+                    let constant = BlockEntry::new_const_column(
+                        column.data_type(),
+                        column.index(row).unwrap().to_owned(),
+                        1,
+                    );
+                    let constant_rows = converter.convert_columns(&[constant], 1);
+                    assert_eq!(constant_rows.index(0), rows.index(row));
+                }
+            }
+        }
+        let Column::Nullable(nullable) = column else {
+            unreachable!()
+        };
+        let (source, _) = nullable.destructure();
+        let Column::TimestampTz(source) = source else {
+            unreachable!()
+        };
+        assert_eq!(source[0].seconds_offset(), 1800);
+        assert_eq!(source[1].seconds_offset(), -7200);
     }
 
     #[test]
@@ -1164,7 +1264,7 @@ mod tests {
 
     #[test]
     fn test_variant() {
-        let values = [
+        let values: Vec<_> = [
             None,
             Some("false"),
             Some("true"),

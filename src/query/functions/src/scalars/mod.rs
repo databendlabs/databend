@@ -40,8 +40,10 @@ mod obfuscator;
 mod other;
 mod string;
 mod string_multi_args;
+mod topk_count;
 mod tuple;
 mod variant;
+mod variant_jsonb;
 mod vector;
 
 pub use comparison::ALL_COMP_FUNC_NAMES;
@@ -52,8 +54,10 @@ pub use hash::CityHasher64;
 pub use hash::DFHash;
 pub use string::ALL_STRING_FUNC_NAMES;
 pub use string::PURE_STRING_FUNC_NAMES;
+pub use variant::nested_to_variant_function;
 
 pub fn register(registry: &mut FunctionRegistry) {
+    // Only the variant functions that read the session are context dependent.
     variant::register(registry);
     databend_functions_scalar_decimal::register_decimal_minus(registry);
     arithmetic::register(registry);
@@ -78,11 +82,12 @@ pub fn register(registry: &mut FunctionRegistry) {
     geo_func::geo_h3::register(registry);
     hash::register(registry);
     other::register(registry);
-    databend_functions_scalar_decimal::register_to_decimal(registry);
+    registry.register_context_dependent(databend_functions_scalar_decimal::register_to_decimal);
     vector::register(registry);
     bitmap::register(registry);
     geo_func::geometry::register(registry);
     geo_func::geography::register(registry);
-    dt_func::interval::register(registry);
+    registry.register_context_dependent(dt_func::interval::register);
     obfuscator::register(registry);
+    topk_count::register(registry);
 }

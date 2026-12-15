@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::drop_guard;
@@ -39,10 +40,12 @@ use databend_common_settings::Settings;
 use databend_common_users::BUILTIN_ROLE_PUBLIC;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
+use databend_common_users::UserApiProvider;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::TxnManagerRef;
 use log::debug;
 use parking_lot::RwLock;
+use uuid::Uuid;
 
 use crate::clusters::ClusterDiscovery;
 use crate::sessions::BuildInfoRef;
@@ -134,8 +137,8 @@ impl Session {
         self.quit();
     }
 
-    pub fn force_kill_session(&self) {
-        self.force_kill_query(ErrorCode::aborting());
+    pub fn force_kill_session(&self, cause: ErrorCode) {
+        self.force_kill_query(cause);
         self.kill(/* shutdown io stream */);
     }
 
@@ -143,6 +146,48 @@ impl Session {
         if let Some(context_shared) = self.session_ctx.get_query_context_shared() {
             context_shared.kill(cause);
         }
+    }
+
+    /// Cancel only the matching query, never a subsequent statement on this connection.
+    /// Check and pin the query context atomically, then cancel only that context.
+    pub fn force_kill_query_if_id<C>(&self, query_id: &str, cause: ErrorCode<C>) -> bool {
+        self.session_ctx.force_kill_query_if_id(query_id, cause)
+    }
+
+    /// Derive an internal session from the current authenticated execution environment.
+    /// Settings are copied and the temporary-table manager is shared, but transactions,
+    /// query history and connection state remain independent of the caller.
+    pub async fn create_internal_session(&self) -> Result<Arc<Session>> {
+        let tenant = self.get_current_tenant();
+        let settings = Settings::create(tenant.clone());
+        // Inherit validated session values without sharing mutable settings.
+        unsafe {
+            settings.unchecked_apply_changes(self.get_settings().changes());
+        }
+        let manager = SessionManager::instance();
+        let mut session = manager.create_with_settings(SessionType::Dummy, settings, None)?;
+        session.set_current_tenant(tenant)?;
+        session.set_temp_tbl_mgr(self.temp_tbl_mgr());
+        let session = manager.register_session(session)?;
+        session
+            .set_authed_user(
+                self.get_current_user()?,
+                self.privilege_mgr().get_auth_role(),
+            )
+            .await?;
+        if let Some(role) = self.get_current_role() {
+            session.set_current_role_checked(&role.name).await?;
+        }
+        session.set_secondary_roles_unchecked(self.get_secondary_roles());
+        session
+            .set_current_warehouse(self.get_current_warehouse().await)
+            .await?;
+        if let Some(workload_group) = self.get_current_workload_group() {
+            session.set_current_workload_group(workload_group);
+        }
+        session.set_current_catalog(self.get_current_catalog());
+        session.set_current_database(self.get_current_database());
+        Ok(session)
     }
 
     /// Create a query context for query.
@@ -153,6 +198,7 @@ impl Session {
         self: &Arc<Self>,
         version: BuildInfoRef,
     ) -> Result<Arc<QueryContext>> {
+        self.reload_authed_user().await?;
         let config = GlobalConfig::instance();
         let cluster = if databend_common_config::GlobalConfig::is_embedded_mode() {
             // Use single node cluster for embedded/local mode
@@ -162,16 +208,17 @@ impl Session {
         } else {
             ClusterDiscovery::instance().discover(&config).await?
         };
-        self.create_query_context_with_cluster(cluster, version)
+        self.create_query_context_with_cluster(cluster, version, None)
     }
 
     pub fn create_query_context_with_cluster(
         self: &Arc<Self>,
         cluster: Arc<Cluster>,
         version: BuildInfoRef,
+        query_created_time: Option<SystemTime>,
     ) -> Result<Arc<QueryContext>> {
         let session = self.clone();
-        let shared = QueryContextShared::try_create(session, cluster, version)?;
+        let shared = QueryContextShared::try_create(session, cluster, version, query_created_time)?;
 
         if let Some(mem_stat) = ThreadTracker::mem_stat() {
             let settings = self.get_settings();
@@ -219,6 +266,12 @@ impl Session {
 
     pub fn get_current_query_id(&self) -> Option<String> {
         self.session_ctx.get_current_query_id()
+    }
+
+    pub(crate) fn get_current_query_queue_key(&self) -> Option<Uuid> {
+        self.session_ctx
+            .get_query_context_shared()
+            .map(|shared| shared.queue_entry_key)
     }
 
     pub fn attach<F>(&self, host: Option<SocketAddr>, io_shutdown: F)
@@ -282,6 +335,41 @@ impl Session {
         self.privilege_mgr().get_current_user()
     }
 
+    /// MySQL sessions authenticate once per connection: reload the user before each query, so
+    /// that a change since then, such as REVOKE ROLE, DROP USER or disabling the user, takes
+    /// effect on open connections. HTTP requests authenticate, and so load the user, each time.
+    /// The user may come from the watched copy and lag a change by the watch delay, see
+    /// `UserApiProvider::get_auth_user`.
+    #[async_backtrace::framed]
+    async fn reload_authed_user(&self) -> Result<()> {
+        if self.get_type() != SessionType::MySQL {
+            return Ok(());
+        }
+        // The MySQL handler creates a query context to authenticate the user.
+        let Some(user) = self.session_ctx.get_current_user() else {
+            return Ok(());
+        };
+        let user_api = UserApiProvider::instance();
+        let identity = user.identity();
+        let reloaded = user_api
+            .get_auth_user(&self.get_current_tenant(), identity.clone())
+            .await?;
+        // A user dropped and created again under the same name is another account, whose
+        // password this connection has not proven: the connection stays dropped. ALTER USER
+        // keeps `created_on`; a configured user is built anew, with a new one, on each read.
+        if user_api.get_configured_user(&identity.username).is_none()
+            && reloaded.created_on != user.created_on
+        {
+            return Err(ErrorCode::UnknownUser(format!(
+                "User {} was dropped or replaced after this connection logged in, reconnect",
+                identity.display()
+            )));
+        }
+        let user = reloaded;
+        UserApiProvider::check_user_enabled(&user)?;
+        self.privilege_mgr().reload_authed_user(user).await
+    }
+
     pub fn privilege_mgr(&self) -> SessionPrivilegeManagerImpl<'_> {
         SessionPrivilegeManagerImpl::new(self.session_ctx.as_ref())
     }
@@ -320,6 +408,13 @@ impl Session {
     #[async_backtrace::framed]
     pub async fn set_secondary_roles_checked(&self, role_names: Option<Vec<String>>) -> Result<()> {
         self.privilege_mgr().set_secondary_roles(role_names).await
+    }
+
+    /// Stores the secondary roles without checking them, for restoring a session's state.
+    /// This grants nothing by itself: privilege checks only use the listed roles that are
+    /// still available to the session, see `get_all_effective_roles`.
+    pub fn set_secondary_roles_unchecked(&self, role_names: Option<Vec<String>>) {
+        self.session_ctx.set_secondary_roles(role_names);
     }
 
     pub fn get_current_role(&self) -> Option<RoleInfo> {
@@ -367,11 +462,29 @@ impl Session {
         privilege: UserPrivilegeType,
         check_current_role_only: bool,
     ) -> Result<()> {
+        if self
+            .has_privilege(object, privilege, check_current_role_only)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(ErrorCode::PermissionDenied("Permission denied"))
+        }
+    }
+
+    /// Checks explicit grants only; ownership is handled separately by the caller.
+    #[async_backtrace::framed]
+    pub async fn has_privilege(
+        &self,
+        object: &GrantObject,
+        privilege: UserPrivilegeType,
+        check_current_role_only: bool,
+    ) -> Result<bool> {
         if matches!(self.get_type(), SessionType::Local) {
-            return Ok(());
+            return Ok(true);
         }
         self.privilege_mgr()
-            .validate_privilege(object, privilege, check_current_role_only)
+            .has_privilege(object, privilege, check_current_role_only)
             .await
     }
 
@@ -443,12 +556,6 @@ impl Session {
 
     pub fn get_trace_sample_rate(&self) -> Result<u64> {
         self.session_ctx.get_settings().get_trace_sample_rate()
-    }
-
-    pub fn set_query_priority(&self, priority: u8) {
-        if let Some(context_shared) = self.session_ctx.get_query_context_shared() {
-            context_shared.set_priority(priority);
-        }
     }
 
     pub fn get_query_profiles(&self) -> Vec<PlanProfile> {

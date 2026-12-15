@@ -13,13 +13,10 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use backoff::backoff::Backoff;
-use databend_common_base::runtime::GlobalIORuntime;
+use async_trait::async_trait;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -28,29 +25,102 @@ use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::ListLockRevReq;
+use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::TableLockIdentV2;
+use databend_common_meta_store::MetaStore;
+use databend_common_meta_store::WatchStream;
 use databend_common_metrics::lock::record_acquired_lock_nums;
 use databend_common_metrics::lock::record_created_lock_nums;
-use databend_common_storages_fuse::operations::set_backoff;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::kvapi::StructKey;
+use databend_meta_client::types::MetaError;
+use databend_meta_client::types::SeqV;
 use databend_meta_client::types::protobuf::WatchRequest;
 use databend_meta_client::types::protobuf::watch_request::FilterType;
-use futures::future::Either;
-use futures::future::select;
 use futures_util::StreamExt;
-use rand::Rng;
-use rand::thread_rng;
-use tokio::sync::Notify;
-use tokio::time::sleep;
 use tokio::time::timeout;
 
+use crate::locks::lease_keeper::LeaseKeeper;
+use crate::locks::lease_keeper::LeaseOps;
 use crate::meta_service_error;
 use crate::sessions::SessionManager;
 
+/// How long a waiter whose watch failed waits before it lists the revisions again.
+const WATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The meta-service reads a waiter makes on the revision before its own. A trait, so that a test
+/// can refuse the watch.
+#[async_trait]
+trait PrevRevisionApi: Send + Sync {
+    /// Watch for the deletion of `key`.
+    async fn watch_deletion(
+        &self,
+        key: &TableLockIdentV2,
+    ) -> std::result::Result<WatchStream, MetaError>;
+
+    async fn get_lock(
+        &self,
+        key: &TableLockIdentV2,
+    ) -> std::result::Result<Option<SeqV<LockMeta>>, MetaError>;
+}
+
+#[async_trait]
+impl PrevRevisionApi for MetaStore {
+    async fn watch_deletion(
+        &self,
+        key: &TableLockIdentV2,
+    ) -> std::result::Result<WatchStream, MetaError> {
+        let req = WatchRequest::new(key.to_string_key(), None).with_filter(FilterType::Delete);
+        self.watch(req).await
+    }
+
+    async fn get_lock(
+        &self,
+        key: &TableLockIdentV2,
+    ) -> std::result::Result<Option<SeqV<LockMeta>>, MetaError> {
+        self.get_pb(key).await
+    }
+}
+
+struct TableLockLeaseOps {
+    catalog: Arc<dyn Catalog>,
+    extend_req: ExtendLockRevReq,
+    description: String,
+}
+
+#[async_trait]
+impl LeaseOps for TableLockLeaseOps {
+    async fn extend(&self) -> Result<()> {
+        self.catalog
+            .extend_lock_revision(self.extend_req.clone())
+            .await
+    }
+
+    async fn delete(&self) -> Result<()> {
+        self.catalog
+            .delete_lock_revision(DeleteLockRevReq::new(
+                self.extend_req.lock_key.clone(),
+                self.extend_req.revision,
+            ))
+            .await
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+}
+
 #[derive(Default)]
 pub struct LockHolder {
-    shutdown_flag: AtomicBool,
-    shutdown_notify: Notify,
+    keeper: Arc<LeaseKeeper>,
+}
+
+impl Drop for LockHolder {
+    fn drop(&mut self) {
+        // The keeper's task outlives this holder. Stop it if acquisition is cancelled before
+        // CoordinationManager takes ownership of the holder.
+        self.shutdown();
+    }
 }
 
 impl LockHolder {
@@ -62,6 +132,26 @@ impl LockHolder {
         should_retry: bool,
         acquire_timeout: Duration,
     ) -> Result<u64> {
+        let meta_api = UserApiProvider::instance().get_meta_store_client();
+        self.acquire(
+            catalog,
+            req,
+            should_retry,
+            acquire_timeout,
+            meta_api.as_ref(),
+        )
+        .await
+    }
+
+    /// [`Self::try_acquire_lock`], with `prev_api` for the reads on the revision before this one.
+    async fn acquire(
+        self: &Arc<Self>,
+        catalog: Arc<dyn Catalog>,
+        req: CreateLockRevReq,
+        should_retry: bool,
+        acquire_timeout: Duration,
+        prev_api: &dyn PrevRevisionApi,
+    ) -> Result<u64> {
         let start = Instant::now();
 
         let ttl = req.ttl;
@@ -72,7 +162,6 @@ impl LockHolder {
 
         let revision = self.start(catalog.clone(), req).await?;
 
-        let meta_api = UserApiProvider::instance().get_meta_store_client();
         let list_table_lock_req = ListLockRevReq::new(lock_key.clone());
 
         loop {
@@ -90,8 +179,8 @@ impl LockHolder {
                 .position(|(rev, _)| *rev == revision)
                 .ok_or_else(||
                 // If the current is not found in list,  it means that the current has been expired.
-                ErrorCode::TableLockExpired(format!(
-                    "The acquired table lock with revision '{}' maybe expired(elapsed: {:?})",
+                ErrorCode::LeaseExpired(format!(
+                    "The acquired table lock lease with revision '{}' may have expired (elapsed: {:?})",
                     revision,
                     start.elapsed(),
                 )))?;
@@ -121,12 +210,28 @@ impl LockHolder {
             let watch_delete_ident = lock_key.gen_v2_key(prev_revision);
 
             // Get the previous revision, watch the delete event.
-            let req = WatchRequest::new(watch_delete_ident.to_string_key(), None)
-                .with_filter(FilterType::Delete);
-            let mut watch_stream = meta_api.watch(req).await.map_err(meta_service_error)?;
+            let mut watch_stream = match prev_api.watch_deletion(&watch_delete_ident).await {
+                Ok(watch_stream) => watch_stream,
+                Err(error) => {
+                    // A meta node refuses a watch while it cannot serve one, such as during a
+                    // leader election, and the client gives up once no node it knows serves it.
+                    // Listing the revisions again finds the lock if it was released meanwhile.
+                    let remaining = acquire_timeout.saturating_sub(start.elapsed());
+                    let delay = WATCH_RETRY_DELAY.min(remaining);
+                    log::warn!(
+                        "Failed to watch the previous table lock revision (rev: {}, prev: {}): {}; listing the revisions again in {:?}",
+                        revision,
+                        prev_revision,
+                        error,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
 
-            let Some(lock_meta) = meta_api
-                .get_pb(&watch_delete_ident)
+            let Some(lock_meta) = prev_api
+                .get_lock(&watch_delete_ident)
                 .await
                 .map_err(meta_service_error)?
             else {
@@ -140,10 +245,10 @@ impl LockHolder {
             // Add a timeout period for watch.
             if let Err(_cause) = timeout(acquire_timeout.abs_diff(elapsed), async move {
                 while let Some(Ok(resp)) = watch_stream.next().await {
-                    if let Some(event) = resp.event {
-                        if event.current.is_none() {
-                            break;
-                        }
+                    if let Some(event) = resp.event
+                        && event.current.is_none()
+                    {
+                        break;
                     }
                 }
             })
@@ -178,160 +283,155 @@ impl LockHolder {
         let lock_key = req.lock_key.clone();
         let query_id = req.query_id.clone();
         let ttl = req.ttl;
-        let sleep_range = (ttl / 3)..=(ttl * 2 / 3);
 
-        // get a new table lock revision.
+        // A queued lock revision is itself a lease, so start keeping it alive before waiting for
+        // ownership. Otherwise a long queue wait could expire this revision before acquisition.
         let res = catalog.create_lock_revision(req).await?;
         let revision = res.revision;
-        // metrics.
         record_created_lock_nums(lock_key.lock_type().to_string(), 1);
         log::debug!("create table lock success, revision={}", revision);
 
-        let delete_table_lock_req = DeleteLockRevReq::new(lock_key.clone(), revision);
-        let extend_table_lock_req = ExtendLockRevReq::new(lock_key.clone(), revision, ttl, false);
-
-        GlobalIORuntime::instance().spawn({
-            let self_clone = self.clone();
-            async move {
-                let mut notified = Box::pin(self_clone.shutdown_notify.notified());
-                while !self_clone.shutdown_flag.load(Ordering::SeqCst) {
-                    let rand_sleep_duration = {
-                        let mut rng = thread_rng();
-                        rng.gen_range(sleep_range.clone())
-                    };
-
-                    let sleep_range = Box::pin(sleep(rand_sleep_duration));
-                    match select(notified, sleep_range).await {
-                        Either::Left((_, _)) => {
-                            // shutdown.
-                            break;
-                        }
-                        Either::Right((_, new_notified)) => {
-                            notified = new_notified;
-                            if let Err(e) = self_clone
-                                .try_extend_lock(
-                                    catalog.clone(),
-                                    extend_table_lock_req.clone(),
-                                    Some(ttl - rand_sleep_duration),
-                                )
-                                .await
-                            {
-                                // Force kill the query if extend lock failure.
-                                if let Some(session) =
-                                    SessionManager::instance().get_session_by_id(&query_id)
-                                {
-                                    session.force_kill_query(e.clone());
-                                }
-                                return Err(e);
-                            }
-                        }
-                    }
-                }
-
-                Self::try_delete_lock(catalog, delete_table_lock_req, Some(ttl)).await
+        let ops = TableLockLeaseOps {
+            catalog,
+            extend_req: ExtendLockRevReq::new(lock_key.clone(), revision, ttl, false),
+            description: format!(
+                "table lock for table {} revision {}",
+                lock_key.get_table_id(),
+                revision
+            ),
+        };
+        self.keeper.start(ttl, ops, move |error| {
+            if let Some(session) = SessionManager::instance().get_session_by_id(&query_id) {
+                session.force_kill_query(error);
             }
+            // The keeper does not delete after renewal failure. Retain the lease until TTL expiry
+            // while query cancellation propagates.
         });
 
         Ok(revision)
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        self.shutdown_notify.notify_one();
+        self.keeper.shutdown();
     }
 }
 
-impl LockHolder {
-    async fn try_extend_lock(
-        self: &Arc<Self>,
-        catalog: Arc<dyn Catalog>,
-        req: ExtendLockRevReq,
-        max_retry_elapsed: Option<Duration>,
-    ) -> Result<()> {
-        let mut backoff = set_backoff(Some(Duration::from_millis(2)), None, max_retry_elapsed);
-        let mut extend_notified = Box::pin(self.shutdown_notify.notified());
-        while !self.shutdown_flag.load(Ordering::SeqCst) {
-            match catalog.extend_lock_revision(req.clone()).await {
-                Ok(_) => {
-                    break;
-                }
-                Err(e) if e.code() == ErrorCode::TABLE_LOCK_EXPIRED => {
-                    log::error!("failed to extend the lock. cause {:?}", e);
-                    return Err(e);
-                }
-                Err(e) => match backoff.next_backoff() {
-                    Some(duration) => {
-                        log::debug!(
-                            "failed to extend the lock, tx will be retried {} ms later. table id {}, revision {}",
-                            duration.as_millis(),
-                            req.lock_key.get_table_id(),
-                            req.revision,
-                        );
-                        let sleep_gap = Box::pin(sleep(duration));
-                        match select(extend_notified, sleep_gap).await {
-                            Either::Left((_, _)) => {
-                                // shutdown.
-                                break;
-                            }
-                            Either::Right((_, new_notified)) => {
-                                extend_notified = new_notified;
-                            }
-                        }
-                    }
-                    None => {
-                        let error_info = format!(
-                            "failed to extend the lock after retries {} ms, aborted. cause {:?}",
-                            Instant::now()
-                                .duration_since(backoff.start_time)
-                                .as_millis(),
-                            e,
-                        );
-                        log::error!("{}", error_info);
-                        return Err(ErrorCode::OCCRetryFailure(error_info));
-                    }
-                },
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
-        Ok(())
+    use async_trait::async_trait;
+    use databend_common_meta_app::schema::CreateLockRevReq;
+    use databend_common_meta_app::schema::LockKey;
+    use databend_common_meta_app::schema::LockMeta;
+    use databend_common_meta_app::schema::TableLockIdentV2;
+    use databend_common_meta_store::MetaStore;
+    use databend_common_meta_store::WatchStream;
+    use databend_meta_client::types::MetaError;
+    use databend_meta_client::types::MetaNetworkError;
+    use databend_meta_client::types::SeqV;
+    use databend_meta_runtime::DatabendRuntime;
+
+    use super::LockHolder;
+    use super::PrevRevisionApi;
+    use crate::sessions::TableContextTableAccess;
+    use crate::test_kits::ConfigBuilder;
+    use crate::test_kits::TestFixture;
+
+    /// Refuses the first `refusals` watches, as a meta node that cannot serve a watch does, and
+    /// passes everything else on to `meta`.
+    struct RefusingWatches {
+        meta: MetaStore,
+        refusals: usize,
+        watches: AtomicUsize,
     }
 
-    async fn try_delete_lock(
-        catalog: Arc<dyn Catalog>,
-        req: DeleteLockRevReq,
-        max_retry_elapsed: Option<Duration>,
-    ) -> Result<()> {
-        let mut backoff = set_backoff(Some(Duration::from_millis(2)), None, max_retry_elapsed);
-        loop {
-            match catalog.delete_lock_revision(req.clone()).await {
-                Ok(_) => {
-                    log::debug!("delete table lock success, revision={}", req.revision);
-                    break;
-                }
-                Err(e) => match backoff.next_backoff() {
-                    Some(duration) => {
-                        log::debug!(
-                            "failed to delete the lock, tx will be retried {} ms later. table id {}, revision {}",
-                            duration.as_millis(),
-                            req.lock_key.get_table_id(),
-                            req.revision,
-                        );
-                        sleep(duration).await;
-                    }
-                    None => {
-                        let error_info = format!(
-                            "failed to delete the lock after retries {} ms, aborted. cause {:?}",
-                            Instant::now()
-                                .duration_since(backoff.start_time)
-                                .as_millis(),
-                            e,
-                        );
-                        log::error!("{}", error_info);
-                        return Err(ErrorCode::OCCRetryFailure(error_info));
-                    }
-                },
+    #[async_trait]
+    impl PrevRevisionApi for RefusingWatches {
+        async fn watch_deletion(
+            &self,
+            key: &TableLockIdentV2,
+        ) -> std::result::Result<WatchStream, MetaError> {
+            if self.watches.fetch_add(1, Ordering::SeqCst) < self.refusals {
+                let refused = tonic::Status::unavailable("this node serves no watch");
+                return Err(MetaNetworkError::from(refused).into());
             }
+            self.meta.watch_deletion(key).await
         }
+
+        async fn get_lock(
+            &self,
+            key: &TableLockIdentV2,
+        ) -> std::result::Result<Option<SeqV<LockMeta>>, MetaError> {
+            self.meta.get_lock(key).await
+        }
+    }
+
+    /// A waiter whose watch is refused lists the revisions again, and acquires the lock once its
+    /// holder releases it, instead of failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_refused_watch_keeps_waiting_for_the_lock() -> anyhow::Result<()> {
+        // The catalog and the waiter's reads must use the same Meta; the default fixture gives
+        // the catalog an embedded Meta of its own.
+        let meta = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        let mut config = ConfigBuilder::create().build();
+        config.meta.endpoints = meta.inner().get_cached_endpoints().await?;
+        config.meta.auto_sync_interval = 0;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        fixture.create_default_database().await?;
+        fixture.create_default_table().await?;
+        let ctx = fixture.new_query_ctx().await?;
+        let catalog = ctx.get_catalog(&fixture.default_catalog_name()).await?;
+        let lock_key = LockKey::Table {
+            tenant: fixture.default_tenant(),
+            table_id: fixture.latest_default_table().await?.get_id(),
+        };
+        let acquire_timeout = Duration::from_secs(30);
+        let req = |query_id: &str| {
+            let ttl = Duration::from_secs(30);
+            CreateLockRevReq::new(
+                lock_key.clone(),
+                "root".into(),
+                "node".into(),
+                query_id.into(),
+                ttl,
+            )
+        };
+
+        let holder = Arc::new(LockHolder::default());
+        holder
+            .try_acquire_lock(catalog.clone(), req("holder"), true, acquire_timeout)
+            .await?;
+
+        let prev_api = RefusingWatches {
+            meta,
+            refusals: 2,
+            watches: AtomicUsize::new(0),
+        };
+        let waiter = Arc::new(LockHolder::default());
+        let release_after_refusals = async {
+            // Release the lock once the waiter watches again after its refusals: the third watch
+            // is served. A waiter that stopped at a refusal never watches again, so stop waiting
+            // after a while, and let it fail the test instead of hanging it.
+            let third_watch = async {
+                while prev_api.watches.load(Ordering::SeqCst) <= prev_api.refusals {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(10), third_watch).await;
+            holder.shutdown();
+        };
+        let (acquired, _) = tokio::join!(
+            waiter.acquire(catalog, req("waiter"), true, acquire_timeout, &prev_api),
+            release_after_refusals
+        );
+        waiter.shutdown();
+
+        acquired?;
+        assert_eq!(prev_api.watches.load(Ordering::SeqCst), 3);
         Ok(())
     }
 }

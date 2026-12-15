@@ -15,6 +15,8 @@
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::TableAlias;
+use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
@@ -31,15 +33,21 @@ use databend_common_meta_app::principal::UserInfo;
 use databend_common_script::Client;
 use databend_common_script::ir::ColumnAccess;
 use databend_common_sql::Metadata;
+use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
 use databend_common_version::BUILD_INFO;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
 
 use crate::interpreters::InterpreterFactory;
+use crate::interpreters::common::LineageOrigin;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::lineage_enabled;
+use crate::interpreters::interpreter::attach_query_hash;
 use crate::interpreters::interpreter::auto_commit_if_not_allowed_in_transaction;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContextCluster;
+use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextSettings;
 
 pub fn check_system_history(
@@ -122,6 +130,20 @@ pub struct ScriptClient {
 }
 
 impl ScriptClient {
+    /// The origin of a statement run by this script. A nested script, e.g. a procedure called
+    /// from a script or a task, keeps the origin of the outermost one, which is the query or task
+    /// run that history records.
+    fn nested_lineage_origin(parent: &Arc<QueryContext>) -> LineageOrigin {
+        let origin = parent.get_lineage_origin();
+        if !origin.is_empty() {
+            return origin;
+        }
+        LineageOrigin {
+            parent_query_id: Some(parent.get_id()),
+            ..Default::default()
+        }
+    }
+
     fn inherit_query_ctx(parent: &Arc<QueryContext>, child: &Arc<QueryContext>) {
         child.set_ua(parent.get_ua());
 
@@ -146,22 +168,34 @@ impl Client for ScriptClient {
     async fn query(&self, query: &str) -> databend_common_exception::Result<Self::Set> {
         // Note: we can't use `QueryContext::create_from`, which does not create a new query.
         // It clones the outer QueryContext and, crucially, shares the same QueryContextShared that the HTTP query engine is already using for the top‑level EXECUTE IMMEDIATE. That shared state contains the running executor and the HTTP PageManager (see HttpQuery::try_create and ExecuteState::pull_and_send). When the RETURN TABLE sub‑query is executed with that shared context, its batches are published straight into the HTTP response queue as if they were the final query result. The HTTP handler drains those pages immediately, so by the time the script engine tries to build the ReturnValue::Set, blocks is empty and the returned table has zero rows. Running the same SELECT outside of the script still works because that query isn’t executed inside an already running HTTP context.
+        // Each script statement is a new query, but must plan against the parent's cluster.
         let ctx = self
             .ctx
             .get_current_session()
-            .create_query_context(&BUILD_INFO)
-            .await?;
+            .create_query_context_with_cluster(self.ctx.get_cluster(), &BUILD_INFO, None)?;
         Self::inherit_query_ctx(&self.ctx, &ctx);
+        // A suppression covers every statement nested under it, e.g. in a procedure it calls.
+        ctx.suppress_lineage(self.ctx.is_lineage_suppressed());
+        if lineage_enabled() {
+            ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
+        }
 
         let mut planner = Planner::new(ctx.clone());
-        // In script ignore query level settings.
         let extras = planner.parse_sql(query)?;
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
+        if lineage_enabled() {
+            // The statement's lineage reports its own hash, as a top-level query does.
+            attach_query_hash(&ctx, &mut Some(extras.statement), query)?;
+        }
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
+        // Each script statement is a query of its own, so it emits its own lineage.
         let stream = interpreter
-            .execute_with_hooks(ctx.clone(), QueryFinishHooks::nested_with_hooks())
+            .execute_with_hooks(
+                ctx.clone(),
+                QueryFinishHooks::nested_with_hooks().with_lineage(),
+            )
             .await?;
         let blocks = stream.try_collect::<Vec<_>>().await?;
         let mut schema = plan.schema();
@@ -176,6 +210,10 @@ impl Client for ScriptClient {
         };
 
         Ok(QueryResult { schema, block })
+    }
+
+    fn unquoted_ident_case_sensitive(&self) -> databend_common_exception::Result<bool> {
+        self.ctx.get_settings().get_unquoted_ident_case_sensitive()
     }
 
     fn var_to_ast(&self, scalar: &Self::Var) -> databend_common_exception::Result<Expr> {
@@ -251,6 +289,36 @@ impl Client for ScriptClient {
             _ => scalar_ref_to_string(&value.as_ref()),
         })
     }
+}
+
+/// Wrap the binder's SQL only when the view supplies an explicit column list.
+/// The alias and columns are resolved names, not SQL fragments.
+pub(super) fn view_definition(
+    ctx: &QueryContext,
+    subquery: &str,
+    view_name: &str,
+    column_names: &[String],
+    field_count: usize,
+) -> databend_common_exception::Result<String> {
+    if column_names.is_empty() {
+        return Ok(subquery.to_owned());
+    }
+    if field_count != column_names.len() {
+        return Err(ErrorCode::BadDataArrayLength(format!(
+            "column name length mismatch, expect {field_count}, got {}",
+            column_names.len(),
+        )));
+    }
+    let names = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let alias = TableAlias {
+        name: names.resolved_identifier(None, view_name, NamePosition::AfterAs)?,
+        columns: column_names
+            .iter()
+            .map(|name| names.resolved_identifier(None, name, NamePosition::Ident))
+            .collect::<databend_common_exception::Result<_>>()?,
+        keep_database_name: false,
+    };
+    Ok(format!("SELECT * FROM ({subquery}) AS {alias}"))
 }
 
 /// Check if a view's subquery references itself (directly or indirectly),

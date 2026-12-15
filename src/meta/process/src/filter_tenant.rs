@@ -21,6 +21,7 @@ use std::io::Write;
 use anyhow::Context;
 use databend_common_meta_api::kv_pb_api::decode_pb;
 use databend_common_meta_app::data_mask::MaskpolicyTableIdList;
+use databend_common_meta_app::data_share::ShareId;
 use databend_common_meta_app::principal::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_meta_app::principal::BUILTIN_ROLE_PUBLIC;
 use databend_common_meta_app::principal::GrantObject;
@@ -31,7 +32,7 @@ use databend_common_meta_app::schema::DbIdList;
 use databend_common_meta_app::schema::IndexMeta;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_proto_conv::FromToProto;
-use databend_meta::raft_store::key_spaces::RaftStoreEntry;
+use databend_meta::store_compat::sled_compat::key_spaces::RaftStoreEntry;
 use databend_meta::types::SeqV;
 use serde::de::DeserializeOwned;
 
@@ -680,6 +681,10 @@ impl TenantDump {
                 let id = decode_json_u64(key, data)?;
                 self.add_share_id_keys(tenant, id, &mut out);
             }
+            ["__fd_data_share", _tenant, _name] => {
+                let id = decode_as::<ShareId>(key, data)?;
+                self.add_data_share_id_keys(*id, &mut out);
+            }
             ["__fd_index_by_id", index_id] => {
                 let index_id = parse_u64_segment(key, index_id)?;
                 let index_meta = decode_as::<IndexMeta>(key, data)?;
@@ -756,6 +761,12 @@ impl TenantDump {
                     &format!("__fd_clusters_v6/{tenant}/online_clusters/{id}/"),
                     None,
                     out,
+                );
+            }
+            GrantObject::Integration(name) => {
+                out.optional(
+                    format!("__fd_external_access_integration/{tenant}/{name}"),
+                    "integration grants can outlive a dropped integration",
                 );
             }
             GrantObject::Connection(name) => {
@@ -962,6 +973,15 @@ impl TenantDump {
         let _ = tenant;
         out.required(format!("__fd_share_id/{id}"));
         out.required(format!("__fd_share_id_to_name/{id}"));
+    }
+
+    fn add_data_share_id_keys(&self, id: u64, out: &mut DependencyKeySet) {
+        out.required(format!("__fd_data_share_by_id/{id}"));
+        self.add_existing_keys_with_prefix(
+            "__fd_provider_table_share_ref/",
+            Some(&format!("/{id}")),
+            out,
+        );
     }
 
     fn has_database_primary_record(&self, db_id: u64) -> bool {
@@ -1172,6 +1192,7 @@ const TENANT_SCOPED_PREFIXES: &[&str] = &[
     "__fd_database",
     "__fd_datamask",
     "__fd_datamask_id_list",
+    "__fd_data_share",
     "__fd_db_id_list",
     "__fd_dictionaries",
     "__fd_file_formats",
@@ -1180,6 +1201,8 @@ const TENANT_SCOPED_PREFIXES: &[&str] = &[
     "__fd_materialized_view_by_source",
     "__fd_materialized_view_definition",
     "__fd_network_policies",
+    "__fd_network_rule",
+    "__fd_external_access_integration",
     "__fd_object_owners",
     "__fd_object_tag_ref",
     "__fd_password_policies",
@@ -1216,11 +1239,14 @@ const TENANT_SCOPED_PREFIXES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use databend_common_meta_api::kv_pb_api;
+    use databend_common_meta_app::data_share::DataShareMeta;
+    use databend_common_meta_app::principal::ExternalAccessIntegration;
     use databend_common_meta_app::schema::DatabaseMeta;
+    use databend_common_meta_app::schema::EmptyProto;
     use databend_common_meta_app::schema::IndexNameIdentRaw;
     use databend_common_meta_app::schema::TableMeta;
     use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdentRaw;
-    use databend_meta::raft_store::key_spaces::RaftStoreEntry;
+    use databend_meta::store_compat::sled_compat::key_spaces::RaftStoreEntry;
     use databend_meta::types::SeqV;
 
     use super::*;
@@ -1305,6 +1331,43 @@ mod tests {
         assert!(output.contains("__fd_database/tenant_a/default"));
         assert!(output.contains("__fd_table_by_id/101"));
         assert!(!output.contains("__fd_database/tenant_b/default"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_data_share_graph_by_provider_tenant() -> anyhow::Result<()> {
+        let share_meta = DataShareMeta {
+            provider: "tenant_a".to_string(),
+            name: "sales".to_string(),
+            created_on: Default::default(),
+            comment: None,
+            accounts: Default::default(),
+            database: None,
+            tables: Default::default(),
+            connection: Some("share_conn".to_string()),
+        };
+        let input = vec![
+            generic_kv_line(
+                "__fd_data_share/tenant_a/sales",
+                encode_pb(&ShareId::new(7)),
+            ),
+            generic_kv_line("__fd_data_share_by_id/7", encode_pb(&share_meta)),
+            generic_kv_line(
+                "__fd_provider_table_share_ref/101/7",
+                encode_pb(&EmptyProto {}),
+            ),
+        ];
+
+        let (provider_report, provider_output) = filter(input.clone(), "tenant_a")?;
+        assert_eq!(provider_report.kept_state_machine_lines, 3);
+        assert!(provider_output.contains("__fd_data_share/tenant_a/sales"));
+        assert!(provider_output.contains("__fd_data_share_by_id/7"));
+        assert!(provider_output.contains("__fd_provider_table_share_ref/101/7"));
+
+        let (other_report, other_output) = filter(input, "tenant_b")?;
+        assert_eq!(other_report.dropped_state_machine_lines, 3);
+        assert!(other_output.is_empty());
 
         Ok(())
     }
@@ -1593,6 +1656,38 @@ mod tests {
             err.to_string()
                 .contains("required key not found: __fd_sequence/tenant_a/s1")
         );
+    }
+
+    #[test]
+    fn test_integration_grants_survive_drop_and_export() -> anyhow::Result<()> {
+        let user_key = "__fd_users/tenant_a/u1";
+        let role_key = "__fd_roles/tenant_a/r1";
+        let integration_key = "__fd_external_access_integration/tenant_a/access";
+        let user = user_with_grant(GrantObject::Integration("access".to_string()));
+        let mut role = RoleInfo::new("r1", None);
+        role.grants = user.grants.clone();
+        let integration = ExternalAccessIntegration {
+            name: "access".to_string(),
+            allowed_network_rules: vec![],
+            enabled: true,
+        };
+        let mut input = vec![
+            generic_kv_line(user_key, encode_pb(&user)),
+            generic_kv_line(role_key, encode_pb(&role)),
+            generic_kv_line(integration_key, encode_pb(&integration)),
+        ];
+        let (report, output) = filter(input.clone(), "tenant_a")?;
+        assert_eq!(report.kept_state_machine_lines, 3);
+        assert!(output.contains(integration_key));
+
+        // DROP leaves the user/role grants in metadata. Exporting that
+        // snapshot must not require the deleted integration to exist.
+        input.pop();
+        let (report, output) = filter(input, "tenant_a")?;
+        assert_eq!(report.kept_state_machine_lines, 2);
+        assert!(output.contains(user_key));
+        assert!(output.contains(role_key));
+        Ok(())
     }
 
     #[test]

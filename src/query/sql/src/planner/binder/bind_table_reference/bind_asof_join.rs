@@ -109,7 +109,7 @@ impl Binder {
                 right_column,
                 lead_column,
                 func_name,
-            ));
+            )?);
 
         let window_plan = bind_window_function_info(&self.ctx, window_info, right)?;
         Ok(SExpr::create_binary(
@@ -161,7 +161,7 @@ impl Binder {
             partition_items.push(condition.right.clone());
         }
 
-        let return_type = asof_window_result_type(&left_column.data_type()?);
+        let return_type = asof_window_result_type(left_column.data_type().as_ref());
         let func_type = WindowFuncType::LagLead(LagLeadFunction {
             is_lag: false,
             return_type: Box::new(return_type),
@@ -201,32 +201,32 @@ fn make_asof_interval_end_condition(
     probe_key: ScalarExpr,
     lead_key: ScalarExpr,
     func_name: &str,
-) -> ScalarExpr {
-    let compare = ScalarExpr::FunctionCall(FunctionCall {
+) -> Result<ScalarExpr> {
+    let compare = ScalarExpr::FunctionCall(FunctionCall::new(
         span,
-        func_name: func_name.to_string(),
-        params: vec![],
-        arguments: vec![probe_key, lead_key.clone()],
-    });
+        func_name.to_string(),
+        vec![],
+        vec![probe_key, lead_key.clone()],
+    )?);
 
-    ScalarExpr::FunctionCall(FunctionCall {
+    Ok(ScalarExpr::FunctionCall(FunctionCall::new(
         span,
-        func_name: "if".to_string(),
-        params: vec![],
-        arguments: vec![
-            ScalarExpr::FunctionCall(FunctionCall {
+        "if".to_string(),
+        vec![],
+        vec![
+            ScalarExpr::FunctionCall(FunctionCall::new(
                 span,
-                func_name: "is_not_null".to_string(),
-                params: vec![],
-                arguments: vec![lead_key],
-            }),
+                "is_not_null".to_string(),
+                vec![],
+                vec![lead_key],
+            )?),
             compare,
             ScalarExpr::ConstantExpr(ConstantExpr {
                 span,
                 value: Scalar::Boolean(true),
             }),
         ],
-    })
+    )?))
 }
 
 pub fn is_range_join_condition<'a>(
@@ -296,7 +296,7 @@ mod tests {
             DataType::Number(NumberDataType::UInt8).wrap_nullable(),
         );
 
-        let expr = make_asof_interval_end_condition(None, probe.clone(), lead.clone(), LT);
+        let expr = make_asof_interval_end_condition(None, probe.clone(), lead.clone(), LT).unwrap();
         let ScalarExpr::FunctionCall(func) = expr else {
             panic!("expected function call");
         };

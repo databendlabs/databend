@@ -28,7 +28,6 @@ use databend_common_sql::plans::JoinType;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::GraceHashJoin;
-use crate::pipelines::processors::transforms::JoinRuntimeFilterPacket;
 use crate::pipelines::processors::transforms::new_hash_join::grace::GraceMemoryJoin;
 use crate::pipelines::processors::transforms::new_hash_join::hybrid::hybrid_state::HybridHashJoinState;
 use crate::pipelines::processors::transforms::new_hash_join::join::Join;
@@ -101,10 +100,15 @@ impl HybridHashJoin {
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
         // Clear other BasicHashJoinState fields
+        self.basic_state
+            .columns_finalized
+            .store(false, Ordering::Release);
         *self.basic_state.build_rows.as_mut() = 0;
+        *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
+        self.basic_state.broadcast_row_ids.as_mut().clear();
 
         // Move chunks to transition_queue
         for memory_block in std::mem::take(self.basic_state.chunks.as_mut()) {
@@ -151,11 +155,14 @@ impl HybridHashJoin {
     }
 
     fn create_grace_join(&mut self) -> Result<GraceHashJoin<HybridHashJoin>> {
-        // 1. Get shared grace_state (all processors share the same state)
-        let grace_state = self.state.create_grace_state()?;
+        // 1. Get shared next-level states (all processors share the same states)
+        let next_level = self.state.next_level_states()?;
 
         // 2. Create new HybridHashJoin as the memory_hash_join for GraceHashJoin
-        let sub_hybrid = self.state.create_hybrid_join(self.join_type)?;
+        let sub_hybrid = self
+            .state
+            .factory
+            .create_hybrid_join(self.join_type, next_level.level)?;
 
         // 3. Create GraceHashJoin (each processor creates its own instance, but shares grace_state)
         GraceHashJoin::create(
@@ -163,7 +170,7 @@ impl HybridHashJoin {
             self.function_ctx.clone(),
             self.hash_method_kind.clone(),
             self.desc.clone(),
-            grace_state,
+            next_level.grace,
             sub_hybrid,
             self.state.level * 4,
         )
@@ -190,7 +197,12 @@ impl Join for HybridHashJoin {
             HybridJoinMode::Memory(memory_join) => {
                 memory_join.add_block(data)?;
 
+                // Grace partitions rows by join keys. Without keys every row lands in the same
+                // partition, so spilling cannot shrink the working set and would only round-trip
+                // both sides (possibly blocks without any columns) through storage.
                 if self.state.can_next_layer_join()
+                    && self.desc.broadcast_right_sync_id.is_none()
+                    && !self.desc.build_keys.is_empty()
                     && (self.memory_settings.check_spill() || self.state.check_spilled())
                 {
                     self.switch_to_grace_mode(finished)?;
@@ -215,22 +227,16 @@ impl Join for HybridHashJoin {
         }
     }
 
-    fn add_runtime_filter_packet(&self, packet: JoinRuntimeFilterPacket) {
-        match &self.mode {
-            HybridJoinMode::Memory(join) => join.add_runtime_filter_packet(packet),
-            HybridJoinMode::Grace(join) => join.add_runtime_filter_packet(packet),
-        }
-    }
-
-    fn build_runtime_filter(&self) -> Result<JoinRuntimeFilterPacket> {
-        match &self.mode {
-            HybridJoinMode::Memory(join) => join.build_runtime_filter(),
-            HybridJoinMode::Grace(join) => join.build_runtime_filter(),
-        }
-    }
-
-    fn is_spill_happened(&self) -> bool {
-        self.state.has_spilled_once()
+    fn can_skip_probe(&self) -> bool {
+        matches!(
+            self.join_type,
+            JoinType::Inner
+                | JoinType::LeftSemi
+                | JoinType::Right
+                | JoinType::RightSingle
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+        )
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
@@ -258,6 +264,10 @@ impl GraceMemoryJoin for HybridHashJoin {
             while self.state.transition_queue.pop().is_ok() {}
         }
 
+        // Release the shared handle so the next restore partition creates fresh next-level
+        // states; the old ones are freed once the last processor leaves grace mode below.
+        self.state.reset_next_level_states();
+
         // 2. Reset based on current mode
         match &mut self.mode {
             HybridJoinMode::Memory(join) => {
@@ -265,33 +275,16 @@ impl GraceMemoryJoin for HybridHashJoin {
                 join.reset_memory();
             }
             HybridJoinMode::Grace(_) => {
-                // Grace mode: need to reset back to Memory mode
-                // Get a fresh basic_state and memory_join from factory
-                let new_basic_state = self
-                    .state
-                    .factory
-                    .create_basic_state(self.state.level)
-                    .expect("Failed to create basic state");
-
-                // Ensure basic_state is clean
-                {
-                    let locked = new_basic_state.mutex.lock();
-                    let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-                    new_basic_state.chunks.as_mut().clear();
-                    *new_basic_state.build_rows.as_mut() = 0;
-                    new_basic_state.build_queue.as_mut().clear();
-                    new_basic_state.scan_map.as_mut().clear();
-                    new_basic_state.scan_queue.as_mut().clear();
-                }
+                // Grace mode: need to reset back to Memory mode on the same basic_state
+                self.basic_state.reset();
 
                 // Create new memory join
                 let new_memory_join = self
                     .state
                     .factory
-                    .create_memory_join(self.join_type, self.state.level)
+                    .create_memory_join(self.join_type, self.basic_state.clone())
                     .expect("Failed to create memory join");
 
-                self.basic_state = new_basic_state;
                 self.mode = HybridJoinMode::Memory(new_memory_join);
             }
         }

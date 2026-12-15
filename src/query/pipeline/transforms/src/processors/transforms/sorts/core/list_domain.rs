@@ -183,7 +183,7 @@ where T: List
 
         self.min_target = Some(TargetItem {
             target: min_target,
-            domains: domains.clone(),
+            domains,
             sum,
         });
 

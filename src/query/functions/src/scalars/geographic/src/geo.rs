@@ -16,6 +16,7 @@ use std::mem::MaybeUninit;
 use std::num::Wrapping;
 use std::sync::Arc;
 use std::sync::Once;
+use std::sync::OnceLock;
 
 use databend_common_expression::Column;
 use databend_common_expression::EvalContext;
@@ -25,9 +26,14 @@ use databend_common_expression::FunctionEval;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::Value;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
+use databend_common_expression::try_vectorize_with_row_builder_2_arg;
+use databend_common_expression::try_vectorize_with_row_builder_3_arg;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -41,9 +47,6 @@ use databend_common_expression::types::number::F64;
 use databend_common_expression::types::number::Float64Type;
 use databend_common_expression::types::number::NumberColumnBuilder;
 use databend_common_expression::types::number::NumberScalar;
-use databend_common_expression::vectorize_with_builder_1_arg;
-use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
 use geo::Contains;
 use geo::Coord;
 use geo::LineString;
@@ -51,7 +54,6 @@ use geo::Polygon;
 use geo::coord;
 use h3o::LatLng;
 use h3o::Resolution;
-use once_cell::sync::OnceCell;
 
 const PI: f64 = std::f64::consts::PI;
 const PI_F: f32 = std::f32::consts::PI;
@@ -69,12 +71,12 @@ const METRIC_LUT_SIZE: usize = 1024;
 const EARTH_RADIUS: f32 = 6371007.180918475f32;
 const EARTH_DIAMETER: f32 = 2f32 * EARTH_RADIUS;
 
-static COS_LUT: OnceCell<[f32; COS_LUT_SIZE + 1]> = OnceCell::new();
-static ASIN_SQRT_LUT: OnceCell<[f32; ASIN_SQRT_LUT_SIZE + 1]> = OnceCell::new();
+static COS_LUT: OnceLock<[f32; COS_LUT_SIZE + 1]> = OnceLock::new();
+static ASIN_SQRT_LUT: OnceLock<[f32; ASIN_SQRT_LUT_SIZE + 1]> = OnceLock::new();
 
-static SPHERE_METRIC_LUT: OnceCell<[f32; METRIC_LUT_SIZE + 1]> = OnceCell::new();
-static SPHERE_METRIC_METERS_LUT: OnceCell<[f32; METRIC_LUT_SIZE + 1]> = OnceCell::new();
-static WGS84_METRIC_METERS_LUT: OnceCell<[f32; 2 * (METRIC_LUT_SIZE + 1)]> = OnceCell::new();
+static SPHERE_METRIC_LUT: OnceLock<[f32; METRIC_LUT_SIZE + 1]> = OnceLock::new();
+static SPHERE_METRIC_METERS_LUT: OnceLock<[f32; METRIC_LUT_SIZE + 1]> = OnceLock::new();
+static WGS84_METRIC_METERS_LUT: OnceLock<[f32; 2 * (METRIC_LUT_SIZE + 1)]> = OnceLock::new();
 
 #[derive(PartialEq)]
 enum GeoMethod {
@@ -96,20 +98,14 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>,_, _>(
         "geo_to_h3",
-        |_, _, _, _| FunctionDomain::Full,
-        vectorize_with_builder_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>>(
-            |lon, lat, r, builder, ctx| {
-                match LatLng::new(lat.into(), lon.into()).map_err(|e| e.to_string()).and_then(|coord| {
+        |_, _, _, _| FunctionDomain::MayThrow,
+        try_vectorize_with_builder_3_arg::<NumberType<F64>, NumberType<F64>, NumberType<u8>, NumberType<u64>, _>(
+            |lon, lat, r, builder, _| {
+                let h3_cell = LatLng::new(lat.into(), lon.into()).map_err(|e| e.to_string()).and_then(|coord| {
                     Resolution::try_from(r).map_err(|e| e.to_string()).map(|rr| coord.to_cell(rr))
-                }) {
-                    Ok(h3_cell) => {
-                        builder.push(h3_cell.into())
-                    },
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e);
-                        builder.push(0);
-                    }
-                }
+                });
+                builder.push(h3_cell.as_ref().map_or(0, |h3_cell| (*h3_cell).into()));
+                h3_cell.map(|_| ())
             }
         ),
     );
@@ -143,37 +139,28 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<Float64Type, Float64Type, StringType, _, _>(
         "geohash_encode",
-        |_, _, _| FunctionDomain::Full,
-        vectorize_with_builder_2_arg::<Float64Type, Float64Type, StringType>(
-            |lon, lat, builder, ctx| {
+        |_, _, _| FunctionDomain::MayThrow,
+        try_vectorize_with_row_builder_2_arg::<Float64Type, Float64Type, StringType, _>(
+            PartialEvalPolicy::EvaluateAll,
+            |lon, lat, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
-                match geohash::encode(c, 12) {
-                    Ok(r) => builder.put_str(&r),
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.put_str("");
-                    }
-                }
-                builder.commit_row();
+                let r = geohash::encode(c, 12);
+                builder.put_str(r.as_deref().unwrap_or(""));
+                r.map(|_| ())
             },
         ),
     );
 
     registry.register_passthrough_nullable_3_arg::<Float64Type, Float64Type, UInt8Type,StringType, _, _>(
         "geohash_encode",
-        |_, _, _, _| FunctionDomain::Full,
-        vectorize_with_builder_3_arg::<Float64Type, Float64Type, UInt8Type,StringType>(
-            |lon, lat, precision, builder, ctx| {
+        |_, _, _, _| FunctionDomain::MayThrow,
+        try_vectorize_with_row_builder_3_arg::<Float64Type, Float64Type, UInt8Type, StringType, _>(PartialEvalPolicy::EvaluateAll,
+            |lon, lat, precision, builder, _| {
                 let c = Coord { x: lon.0, y: lat.0 };
                 let precision = if !(1..=12).contains(&precision) {12} else {precision};
-                match geohash::encode(c, precision as usize) {
-                    Ok(r) => builder.put_str(&r),
-                    Err(e) => {
-                        ctx.set_error(builder.len(), e.to_string());
-                        builder.put_str("");
-                    }
-                }
-                builder.commit_row();
+                let r = geohash::encode(c, precision as usize);
+                builder.put_str(r.as_deref().unwrap_or(""));
+                r.map(|_| ())
             },
         ),
     );
@@ -183,16 +170,20 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, KvPair<Float64Type, Float64Type>>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
-        .vectorized(vectorize_with_builder_1_arg::<
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
+        .vectorized(try_vectorize_with_builder_1_arg::<
             StringType,
             KvPair<Float64Type, Float64Type>,
-        >(|encoded, builder, ctx| {
+            _,
+        >(|encoded, builder, _| {
             match geohash::decode(encoded) {
-                Ok((c, _, _)) => builder.push((c.x.into(), c.y.into())),
+                Ok((c, _, _)) => {
+                    builder.push((c.x.into(), c.y.into()));
+                    Ok(())
+                }
                 Err(e) => {
-                    ctx.set_error(builder.len(), e.to_string());
-                    builder.push((F64::from(0.0), F64::from(0.0)))
+                    builder.push((F64::from(0.0), F64::from(0.0)));
+                    Err(e)
                 }
             }
         }))
@@ -218,6 +209,11 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
 
     registry.register_function_factory("point_in_ellipses", point_in_ellipses);
+    registry
+        .properties
+        .entry("point_in_ellipses".to_string())
+        .or_default()
+        .scalar_args_from = Some(2);
 
     // point_in_polygon((x, y), [(x1, y1), (x2, y2), ...])
     let simple_polygon = FunctionFactory::Closure(Box::new(|_, args_type| {
@@ -227,22 +223,14 @@ pub fn register(registry: &mut FunctionRegistry) {
 
         let (arg1, arg2) = {
             let arg1 = match args_type.first()? {
-                DataType::Tuple(tys) => {
-                    if tys.len() == 2 {
-                        vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                    } else {
-                        return None;
-                    }
+                DataType::Tuple(tys) if tys.len() == 2 => {
+                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
                 }
                 _ => return None,
             };
             let arg2 = match args_type.get(1)? {
-                DataType::Array(box DataType::Tuple(tys)) => {
-                    if tys.len() == 2 {
-                        vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                    } else {
-                        return None;
-                    }
+                DataType::Array(deref!(DataType::Tuple(tys))) if tys.len() == 2 => {
+                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
                 }
                 _ => return None,
             };
@@ -276,22 +264,16 @@ pub fn register(registry: &mut FunctionRegistry) {
 
         let (arg1, arg2) = {
             let arg1 = match args_type.first()? {
-                DataType::Tuple(tys) => {
-                    if tys.len() == 2 {
-                        vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                    } else {
-                        return None;
-                    }
+                DataType::Tuple(tys) if tys.len() == 2 => {
+                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
                 }
                 _ => return None,
             };
             let arg2 = match args_type.get(1)? {
-                DataType::Array(box DataType::Array(box DataType::Tuple(tys))) => {
-                    if tys.len() == 2 {
-                        vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                    } else {
-                        return None;
-                    }
+                DataType::Array(deref!(DataType::Array(deref!(DataType::Tuple(tys)))))
+                    if tys.len() == 2 =>
+                {
+                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
                 }
                 _ => return None,
             };
@@ -326,24 +308,16 @@ pub fn register(registry: &mut FunctionRegistry) {
         let mut args = vec![];
 
         let arg1 = match args_type.first()? {
-            DataType::Tuple(tys) => {
-                if tys.len() == 2 {
-                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                } else {
-                    return None;
-                }
+            DataType::Tuple(tys) if tys.len() == 2 => {
+                vec![DataType::Number(NumberDataType::Float64); tys.len()]
             }
             _ => return None,
         };
         args.push(DataType::Tuple(arg1));
 
         let arg2: Vec<DataType> = match args_type.get(1)? {
-            DataType::Array(box DataType::Tuple(tys)) => {
-                if tys.len() == 2 {
-                    vec![DataType::Number(NumberDataType::Float64); tys.len()]
-                } else {
-                    return None;
-                }
+            DataType::Array(deref!(DataType::Tuple(tys))) if tys.len() == 2 => {
+                vec![DataType::Number(NumberDataType::Float64); tys.len()]
             }
 
             _ => return None,

@@ -22,13 +22,17 @@ use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
 use databend_common_sql::plans::RefreshVirtualColumnPlan;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
+use databend_common_storages_fuse::operations::plan_refresh_virtual_column;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_expected_table_id;
+use crate::physical_plans::RefreshKind;
+use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::PipelineBuildResult;
+use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
+use crate::sessions::TableContextTableManagement;
 
 pub struct RefreshVirtualColumnInterpreter {
     ctx: Arc<QueryContext>,
@@ -37,7 +41,7 @@ pub struct RefreshVirtualColumnInterpreter {
 
 impl RefreshVirtualColumnInterpreter {
     pub fn try_create(ctx: Arc<QueryContext>, plan: RefreshVirtualColumnPlan) -> Result<Self> {
-        Ok(RefreshVirtualColumnInterpreter { ctx, plan })
+        Ok(Self { ctx, plan })
     }
 }
 
@@ -47,76 +51,102 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
         "RefreshVirtualColumnInterpreter"
     }
 
+    fn is_maintenance(&self) -> bool {
+        true
+    }
+
     fn is_ddl(&self) -> bool {
         false
     }
 
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        let table = self
-            .ctx
-            .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
-            .await?;
-        // check mutability
-        table.check_mutable()?;
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let mut table = self
+                .ctx
+                .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                .await?;
+            table.check_mutable()?;
+            let _ = FuseTable::try_from_table(table.as_ref())?;
+            let is_temp = table.is_temp();
+            let expected_table_id = table.get_id();
 
-        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+            // Pin the maintenance target by table ID and hold its lock from before
+            // planning/sidecar uploads through snapshot commit so concurrent vacuum
+            // cannot sweep newly uploaded `_vb_v2` files and concurrent rename/replace
+            // cannot redirect refresh to an unlocked table.
+            let mut lock_guard = None;
+            if !is_temp {
+                drop(table);
+                lock_guard = self
+                    .ctx
+                    .clone()
+                    .acquire_table_lock_by_id(
+                        &self.plan.catalog,
+                        expected_table_id,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await?;
+                self.ctx.evict_table_from_cache(
+                    &self.plan.catalog,
+                    &self.plan.database,
+                    &self.plan.table,
+                )?;
+                table = self
+                    .ctx
+                    .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
+                    .await?;
+                check_expected_table_id(table.get_id(), Some(expected_table_id))?;
+                table.check_mutable()?;
+            }
+            let fuse_table = FuseTable::try_from_table(table.as_ref())?;
 
-        // Generating virtual column data is a time-consuming operation.
-        // At this stage, neither the table is locked nor the BlockMeta is modified;
-        // only write the virtual column data to parquet file,
-        // thus not affecting concurrent insert operations
-        let results = prepare_refresh_virtual_column(
-            self.ctx.clone(),
-            fuse_table,
-            self.plan.limit,
-            self.plan.overwrite,
-            self.plan.selection.clone(),
-        )
-        .await?;
-
-        if results.is_empty() {
-            let result_block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![0])]);
-            return PipelineBuildResult::from_blocks(vec![result_block]);
-        }
-
-        // Lock the table and submit the BlockMeta with the virtual column,
-        // this takes a very short time and has a very low probability of failure.
-        let lock_guard = self
-            .ctx
-            .clone()
-            .acquire_table_lock(
-                &self.plan.catalog,
-                &self.plan.database,
-                &self.plan.table,
-                &LockTableOption::LockWithRetry,
+            let Some(planned) = plan_refresh_virtual_column(
+                self.ctx.clone(),
+                fuse_table,
+                self.plan.limit,
+                self.plan.overwrite,
+                self.plan.selection.clone(),
             )
-            .await?;
+            .await?
+            else {
+                let result_block =
+                    DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![0])]);
+                return PipelineBuildResult::from_blocks(vec![result_block]);
+            };
 
-        let mut commit_res = PipelineBuildResult::create();
-        let applied_blocks = commit_refresh_virtual_column(
-            self.ctx.clone(),
-            fuse_table,
-            &mut commit_res.main_pipeline,
-            results,
-        )
-        .await?;
+            let refreshed_blocks = planned.parts.len() as u64;
+            let table_meta_timestamps = self
+                .ctx
+                .get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
+            let physical_plan = build_refresh_physical_plan(
+                &self.ctx,
+                fuse_table,
+                planned.snapshot,
+                planned.parts,
+                RefreshKind::VirtualColumn {
+                    segment_layouts: planned.segment_layouts,
+                    presampled_blocks: planned.presampled_blocks,
+                },
+                vec![],
+                table_meta_timestamps,
+            )?;
+            let mut commit_res =
+                build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
 
-        // return the number of refreshed blocks.
-        let result_block =
-            DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![applied_blocks])]);
+            let result_block =
+                DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![refreshed_blocks])]);
+            if commit_res.main_pipeline.is_empty() {
+                return PipelineBuildResult::from_blocks(vec![result_block]);
+            }
+            commit_res.main_pipeline.add_lock_guard(lock_guard);
 
-        if commit_res.main_pipeline.is_empty() {
-            return PipelineBuildResult::from_blocks(vec![result_block]);
-        }
-
-        commit_res.main_pipeline.add_lock_guard(lock_guard);
-
-        let mut result_res = PipelineBuildResult::from_blocks(vec![result_block])?;
-        result_res
-            .sources_pipelines
-            .extend(commit_res.sources_pipelines);
-        result_res.sources_pipelines.push(commit_res.main_pipeline);
-        Ok(result_res)
+            let mut result_res = PipelineBuildResult::from_blocks(vec![result_block])?;
+            result_res
+                .sources_pipelines
+                .extend(commit_res.sources_pipelines);
+            result_res.sources_pipelines.push(commit_res.main_pipeline);
+            Ok(result_res)
+        })
     }
 }

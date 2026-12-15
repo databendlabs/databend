@@ -274,12 +274,12 @@ impl Semaphore {
             meta_client: self.meta_client.clone(),
             subscriber_cancel_tx: self.subscriber_cancel_tx,
             permit_event_rx: self.sem_event_rx.take().unwrap(),
-            stat: stat.clone(),
+            stat,
             acquire_in_progress: Some(DropHandle {
                 name: name.clone(),
                 finished: false,
             }),
-            name: name.clone(),
+            name,
         }
     }
 
@@ -338,7 +338,7 @@ impl Semaphore {
     fn queue_key_range(&self) -> (String, String) {
         let p = format!("{}/queue", self.prefix);
         let left = p.clone() + "/";
-        let right = p.clone() + "0";
+        let right = p + "0";
 
         (left, right)
     }

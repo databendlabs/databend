@@ -190,7 +190,9 @@ where MT: kvapi::KVApi<Error = MetaError> + TableApi
                 table_name: self.tbl_name(),
             },
             table_meta: table_meta.clone(),
+            source_table_option: None,
             as_dropped: false,
+            clone: None,
             materialized_view: None,
             table_properties: None,
             table_partition: None,
@@ -217,7 +219,9 @@ where MT: kvapi::KVApi<Error = MetaError> + TableApi
                 table_name: self.tbl_name(),
             },
             table_meta: table_meta.clone(),
+            source_table_option: None,
             as_dropped: false,
+            clone: None,
             materialized_view: None,
             table_properties: None,
             table_partition: None,
@@ -232,7 +236,7 @@ where MT: kvapi::KVApi<Error = MetaError> + TableApi
 
     pub(crate) async fn drop_table_by_id(&mut self) -> anyhow::Result<()> {
         let req = DropTableByIdReq {
-            tenant: self.tenant().clone(),
+            tenant: self.tenant(),
             table_name: self.tbl_name(),
             if_exists: false,
             db_id: self.db_id,
@@ -281,7 +285,10 @@ where MT: kvapi::KVApi<Error = MetaError> + TableApi
             ..Default::default()
         };
 
-        self.mt.update_multi_table_meta(req).await?.unwrap();
+        self.mt
+            .update_multi_table_meta(&self.tenant(), req)
+            .await?
+            .unwrap();
 
         Ok(file_infos)
     }

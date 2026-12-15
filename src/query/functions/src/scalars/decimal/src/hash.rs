@@ -41,6 +41,8 @@ use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
 use databend_common_expression::with_integer_mapped_type;
 
+use crate::decimal::DecimalExt;
+
 pub fn register_decimal_hash<H: HashFunction>(registry: &mut FunctionRegistry) {
     registry.register_function_factory(
         H::name(),
@@ -74,7 +76,7 @@ pub trait HashFunctionWithSeed: Hasher + 'static {
 fn decimal_hash_factory_1_arg<H: HashFunction>(args_type: &[DataType]) -> Option<Arc<Function>> {
     let (nullable, size) = match args_type {
         [DataType::Null] => (true, DecimalSize::default_128()),
-        [DataType::Nullable(box DataType::Decimal(size))] => (true, *size),
+        [DataType::Nullable(deref!(DataType::Decimal(size)))] => (true, *size),
         [DataType::Decimal(size)] => (false, *size),
         _ => return None,
     };
@@ -105,21 +107,21 @@ fn decimal_hash_factory_2_arg<H: HashFunctionWithSeed>(
     let (nullable, size, seed_type) = match args_type {
         [DataType::Null, DataType::Number(number)] => (true, DecimalSize::default_128(), *number),
         [
-            DataType::Nullable(box DataType::Decimal(size)),
+            DataType::Nullable(deref!(DataType::Decimal(size))),
             DataType::Number(number),
         ] => (true, *size, *number),
         [DataType::Decimal(size), DataType::Number(number)] => (false, *size, *number),
         [
             DataType::Null,
-            DataType::Nullable(box DataType::Number(number)),
+            DataType::Nullable(deref!(DataType::Number(number))),
         ] => (true, DecimalSize::default_128(), *number),
         [
-            DataType::Nullable(box DataType::Decimal(size)),
-            DataType::Nullable(box DataType::Number(number)),
+            DataType::Nullable(deref!(DataType::Decimal(size))),
+            DataType::Nullable(deref!(DataType::Number(number))),
         ] => (true, *size, *number),
         [
             DataType::Decimal(size),
-            DataType::Nullable(box DataType::Number(number)),
+            DataType::Nullable(deref!(DataType::Number(number))),
         ] => (true, *size, *number),
         _ => return None,
     };
@@ -150,7 +152,7 @@ fn decimal_hash_typed<H, R, D, T>(
     cast: fn(u64) -> R::Scalar,
 ) -> Value<AnyType>
 where
-    T: Decimal + Hash,
+    T: DecimalExt + Hash,
     H: Hasher + Default,
     R: ArgType,
     D: for<'a> AccessType<ScalarRef<'a> = T>,
@@ -218,7 +220,7 @@ fn decimal_hash_typed_with_seed<H, S, T, D>(
 where
     H: HashFunctionWithSeed,
     S: AccessType,
-    T: Decimal + Hash,
+    T: DecimalExt + Hash,
     D: for<'a> AccessType<ScalarRef<'a> = T>,
 {
     vectorize_with_builder_2_arg::<D, S, UInt64Type>(|arg, seed, output, _| {

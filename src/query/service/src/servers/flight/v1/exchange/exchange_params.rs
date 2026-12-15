@@ -18,11 +18,11 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
-use databend_common_expression::RemoteExpr;
 
 use crate::servers::flight::FlightReceiver;
 use crate::servers::flight::FlightSender;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
+use crate::servers::flight::v1::network::wire_format::BodyCompression;
 use crate::servers::flight::v1::scatter::FlightScatter;
 
 #[derive(Clone)]
@@ -65,8 +65,10 @@ pub struct GlobalExchangeParams {
     pub executor_id: String,
     pub schema: DataSchemaRef,
     pub exchange_id: String,
-    pub shuffle_keys: Vec<RemoteExpr>,
     pub destination_channels: Vec<(String, Vec<String>)>,
+    pub shuffle_scatter: Arc<Box<dyn FlightScatter>>,
+    pub pass_through_remote_flight: bool,
+    pub flight_body_compression: Option<BodyCompression>,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -257,7 +259,7 @@ impl ShuffleExchangeParams {
                             self.executor_id, self.fragment_id
                         )));
                     };
-                    exchanges.extend(receivers.into_iter());
+                    exchanges.extend(receivers);
                 }
             }
         }

@@ -24,6 +24,7 @@ use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
 use databend_common_catalog::sbbf::Sbbf;
 use databend_common_exception::Result;
+use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::Constant;
@@ -40,6 +41,7 @@ use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::Int32Type;
+use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -48,10 +50,14 @@ use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::io::DataItem;
 use databend_common_storages_fuse::io::WriteSettings;
 use databend_common_storages_fuse::io::serialize_block;
+use databend_common_storages_fuse::operations::BlockScanStats;
 use databend_common_storages_fuse::operations::ReadState;
+use databend_common_storages_fuse::operations::ReadStateOutput;
+use databend_common_storages_fuse::operations::RuntimeFilterPredicateRef;
 use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextRuntimeFilter;
 use databend_query::test_kits::TestFixture;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
@@ -71,6 +77,92 @@ async fn test_prewhere_with_single_reader() -> Result<()> {
     run_prewhere_test_with_threshold(0, true).await
 }
 
+// Finish filtering the deciding batch, then skip subsequent low-yield applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_low_yield_bloom_skips_second_probe_block() -> Result<()> {
+    // Keep the fixture alive until its context and readers have been dropped.
+    let PrewhereTestSetup {
+        _fixture,
+        ctx,
+        block_reader,
+        scan_id,
+        ..
+    } = prepare_prewhere_data().await?;
+    let _ = _fixture;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
+    state.runtime_filters.truncate(1);
+    let filter = &mut state.runtime_filters[0];
+    filter.kind = RuntimeFilterPredicateRef::Bloom {
+        probe_expr: Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::Number(NumberDataType::Int32),
+            display_name: "probe".into(),
+        }),
+        filter: Arc::new(create_bloom_filter(Int32Type::from_data(vec![1]))),
+    };
+    let stats = filter.stats.clone();
+
+    // Just two distinct values in one repeated primitive column, no large
+    // business fixture or SQL. This reaches the production minimum sample
+    // using only APIs already present on the parent revision.
+    let mut values = vec![1; 1_000_000];
+    values[0] = 2;
+    let block = DataBlock::new_from_columns(vec![Int32Type::from_data(values)]);
+    let bitmap = state.runtime_filter(&block, block.num_rows())?.unwrap();
+    assert_eq!(bitmap.null_count(), 1); // Current batch still filters.
+    assert_eq!(stats.snapshot().bloom_rows_filtered, 1);
+    assert!(state.runtime_filter(&block, block.num_rows())?.is_none());
+    assert_eq!(stats.snapshot().bloom_rows_filtered, 1);
+    Ok(())
+}
+
+// A small sample isolates skip/bitmap behavior from the production threshold.
+// The second filter remains active after the first one is disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_adaptive_bloom_keeps_current_bitmap_and_other_filter() -> Result<()> {
+    // Match the existing prewhere tests' fixture/context destruction order.
+    let PrewhereTestSetup {
+        _fixture,
+        ctx,
+        block_reader,
+        scan_id,
+        ..
+    } = prepare_prewhere_data().await?;
+    let _ = _fixture;
+    let mut state = ReadState::create(ctx, scan_id, None, false, block_reader)?;
+    for (filter, value) in state.runtime_filters.iter_mut().zip([1, 2]) {
+        filter.kind = RuntimeFilterPredicateRef::Bloom {
+            probe_expr: Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                data_type: DataType::Number(NumberDataType::Int32),
+                display_name: "probe".into(),
+            }),
+            filter: Arc::new(create_bloom_filter(Int32Type::from_data(vec![value]))),
+        };
+        filter.sample_rows = 100;
+    }
+    let low = state.runtime_filters[0].stats.clone();
+    let high = state.runtime_filters[1].stats.clone();
+    let mut values = vec![1; 100];
+    values[0] = 2;
+    let block = DataBlock::new_from_columns(vec![Int32Type::from_data(values)]);
+    // The low-yield filter still rejects row 0 in its deciding batch. The
+    // high-yield filter rejects every other row: their AND must reject all.
+    let bitmap = state.runtime_filter(&block, block.num_rows())?.unwrap();
+    assert_eq!(bitmap.null_count(), 100);
+    assert!(low.bloom_disabled());
+    assert!(!high.bloom_disabled());
+    let bitmap = state.runtime_filter(&block, block.num_rows())?.unwrap();
+    assert_eq!(bitmap.null_count(), 99);
+    assert_eq!(low.snapshot().bloom_rows_checked, 100);
+    assert_eq!(low.snapshot().bloom_rows_filtered, 1);
+    assert_eq!(high.snapshot().bloom_rows_checked, 200);
+    assert_eq!(high.snapshot().bloom_rows_filtered, 198);
+    Ok(())
+}
+
 async fn run_prewhere_test_with_threshold(
     selectivity_threshold: u64,
     expect_single_reader: bool,
@@ -84,6 +176,7 @@ async fn run_prewhere_test_with_threshold(
         part,
         num_rows,
         scan_id,
+        runtime_filter_stats,
     } = prepare_prewhere_data().await?;
     let _ = _fixture;
 
@@ -93,17 +186,45 @@ async fn run_prewhere_test_with_threshold(
     )?;
 
     // Create ReadState which combines prewhere and runtime filter logic
-    let read_state = ReadState::create(
+    let mut read_state = ReadState::create(
         ctx.clone(),
         scan_id,
         Some(&prewhere_info),
+        false,
         block_reader.clone(),
     )?;
     assert_eq!(read_state.use_single_prewhere_reader, expect_single_reader);
+    if !expect_single_reader {
+        // x, y and z are decoded once in early, despite being output and y also being
+        // probed by a Bloom filter. Only the second Bloom filter needs a newly decoded column.
+        let late_fields = read_state.pre_reader.data_fields();
+        assert_eq!(late_fields.len(), 1);
+        assert_eq!(late_fields[0].name(), "d");
+    }
 
     // Use the new unified API that handles all states internally
-    let (data_block, row_selection, bitmap_selection) =
-        read_state.deserialize_and_filter(column_chunks.clone(), &part)?;
+    let ReadStateOutput {
+        block: data_block,
+        bitmap_selection,
+        scan_stats,
+    } = read_state.deserialize_and_filter(column_chunks.clone(), &part, false, None, false)?;
+
+    // Scan statistics describe the whole block that was read and decoded,
+    // not the single row left after prewhere and runtime filters. All five
+    // Int32 columns are projected, so the block is 5 rows * 5 * 4 bytes.
+    assert_eq!(scan_stats, BlockScanStats {
+        rows: num_rows,
+        bytes: num_rows * 5 * std::mem::size_of::<i32>(),
+    });
+
+    // Static prewhere leaves one row, and both Bloom filters match it. A zero
+    // filtered-row count proves Bloom was not evaluated on the four rows that
+    // prewhere had already rejected.
+    for stats in runtime_filter_stats {
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.bloom_rows_filtered, 0);
+        assert_eq!(snapshot.bloom_rows_checked, 1);
+    }
 
     // Verify the final data_block (all columns in order: x, y, z, d, e)
     // The new API internally handles all filter stages (prewhere + runtime filters)
@@ -155,7 +276,6 @@ async fn run_prewhere_test_with_threshold(
 
     // Verify the bitmap_selection is present and has the correct format
     {
-        assert!(row_selection.is_some());
         assert!(bitmap_selection.is_some());
         let bitmap = bitmap_selection.unwrap();
         // Row 2 (x=3, y=30, z=300, d=3000) should be the only one selected
@@ -167,8 +287,7 @@ async fn run_prewhere_test_with_threshold(
     Ok(())
 }
 
-fn create_bloom_filter_for_int32(values: &[i32]) -> Sbbf {
-    let column = Int32Type::from_data(values.to_vec());
+fn create_bloom_filter(column: Column) -> Sbbf {
     let data_type = column.data_type();
     let num_rows = column.len();
     let method =
@@ -178,7 +297,7 @@ fn create_bloom_filter_for_int32(values: &[i32]) -> Sbbf {
     let mut hashes = Vec::with_capacity(num_rows);
     hash_by_method_for_bloom(&method, group_columns, num_rows, &mut hashes).unwrap();
 
-    let mut filter = Sbbf::new_with_ndv_fpp(values.len() as u64, 0.01).unwrap();
+    let mut filter = Sbbf::new_with_ndv_fpp(num_rows as u64, 0.01).unwrap();
     filter.insert_hash_batch(&hashes);
     filter
 }
@@ -192,6 +311,7 @@ struct PrewhereTestSetup {
     part: FuseBlockPartInfo,
     num_rows: usize,
     scan_id: usize,
+    runtime_filter_stats: Vec<Arc<RuntimeFilterStats>>,
 }
 
 async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
@@ -272,21 +392,21 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         None,
         "gt",
         &[],
-        &[col_x_expr, const_2_expr],
+        vec![col_x_expr, const_2_expr],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_y = check_function(
         None,
         "lt",
         &[],
-        &[col_y_expr, const_40_expr],
+        vec![col_y_expr, const_40_expr],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_z = check_function(
         None,
         "eq",
         &[],
-        &[col_z_expr, const_300_expr],
+        vec![col_z_expr, const_300_expr],
         &BUILTIN_FUNCTIONS,
     )?;
 
@@ -294,14 +414,14 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         None,
         "and_filters",
         &[],
-        &[filter_z, filter_y],
+        vec![filter_z, filter_y],
         &BUILTIN_FUNCTIONS,
     )?;
     let filter_expr = check_function(
         None,
         "and_filters",
         &[],
-        &[filter_zy, filter_x],
+        vec![filter_zy, filter_x],
         &BUILTIN_FUNCTIONS,
     )?;
 
@@ -316,10 +436,11 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
 
     let block_reader = BlockReader::create(
         ctx.clone(),
+        Default::default(),
         operator.clone(),
         schema.clone(),
         prewhere_info.output_columns.clone(),
-        false,
+        CachePolicy::READ_ONLY,
     )?;
 
     // Extract column chunks from parquet bytes
@@ -337,49 +458,63 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         compression,
         sort_min_max: None,
         block_meta_index: None,
+        column_groups: vec![],
     };
 
-    let bloom_y = create_bloom_filter_for_int32(&[30]);
-    let bloom_d = create_bloom_filter_for_int32(&[3000]);
+    let bloom_y_plus_ten = create_bloom_filter(Int64Type::from_data(vec![40]));
+    let bloom_d = create_bloom_filter(Int32Type::from_data(vec![3000]));
+    let probe_y = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: "y".to_string(),
+        data_type: DataType::Number(NumberDataType::Int32),
+        display_name: "y".to_string(),
+    });
+    let ten = Expr::Constant(Constant {
+        span: None,
+        scalar: Scalar::Number(NumberScalar::Int32(10)),
+        data_type: DataType::Number(NumberDataType::Int32),
+    });
+    let probe_y_plus_ten =
+        check_function(None, "plus", &[], vec![probe_y, ten], &BUILTIN_FUNCTIONS)?;
+    let probe_d = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: "d".to_string(),
+        data_type: DataType::Number(NumberDataType::Int32),
+        display_name: "d".to_string(),
+    });
 
     let scan_id = 999;
+    let bloom_y_stats = Arc::new(RuntimeFilterStats::default());
+    let bloom_d_stats = Arc::new(RuntimeFilterStats::default());
     let mut filters = HashMap::new();
     filters.insert(scan_id, RuntimeFilterInfo {
         filters: vec![
             RuntimeFilterEntry {
                 id: 0,
-                probe_expr: Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Null,
-                    data_type: DataType::Null,
-                }),
+                probe_expr: probe_y_plus_ten,
                 bloom: Some(RuntimeFilterBloom {
-                    column_name: "y".to_string(),
-                    filter: Arc::new(bloom_y),
+                    filter: Arc::new(bloom_y_plus_ten),
                 }),
+                exact: None,
                 inlist: None,
                 inlist_value_count: 0,
                 min_max: None,
-                stats: Arc::new(RuntimeFilterStats::default()),
+                stats: bloom_y_stats.clone(),
                 build_rows: 1,
                 build_table_rows: None,
                 enabled: true,
             },
             RuntimeFilterEntry {
                 id: 1,
-                probe_expr: Expr::Constant(Constant {
-                    span: None,
-                    scalar: Scalar::Null,
-                    data_type: DataType::Null,
-                }),
+                probe_expr: probe_d,
                 bloom: Some(RuntimeFilterBloom {
-                    column_name: "d".to_string(),
                     filter: Arc::new(bloom_d),
                 }),
+                exact: None,
                 inlist: None,
                 inlist_value_count: 0,
                 min_max: None,
-                stats: Arc::new(RuntimeFilterStats::default()),
+                stats: bloom_d_stats.clone(),
                 build_rows: 1,
                 build_table_rows: None,
                 enabled: true,
@@ -397,6 +532,7 @@ async fn prepare_prewhere_data() -> Result<PrewhereTestSetup> {
         part,
         num_rows,
         scan_id,
+        runtime_filter_stats: vec![bloom_y_stats, bloom_d_stats],
     })
 }
 
@@ -414,4 +550,250 @@ fn extract_column_chunks(
     }
 
     Ok(chunks)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_read_state_composite_exact_and_single_column_bloom_fallback() -> Result<()> {
+    use databend_common_catalog::runtime_filter_info::ExactKeyFilter;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterExact;
+    use databend_common_expression::ScalarRef;
+    use databend_common_expression::types::Bitmap;
+
+    struct PairExact;
+    impl ExactKeyFilter for PairExact {
+        fn filter_columns(&self, c: &[Column], n: usize) -> Result<Bitmap> {
+            Ok((0..n)
+                .map(|i| {
+                    matches!(
+                        (c[0].index(i), c[1].index(i)),
+                        (
+                            Some(ScalarRef::Number(NumberScalar::Int32(20))),
+                            Some(ScalarRef::Number(NumberScalar::Int32(200)))
+                        )
+                    )
+                })
+                .collect())
+        }
+    }
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("k1", i32_t.clone()),
+        TableField::new("k2", i32_t.clone()),
+        TableField::new("v", i32_t),
+    ]));
+    let blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(vec![10, 20, 20]),
+        Int32Type::from_data(vec![100, 100, 200]),
+        Int32Type::from_data(vec![1, 2, 3]),
+    ]);
+    let ws = WriteSettings::default();
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+    let part = FuseBlockPartInfo {
+        location: "composite_rf.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: 3,
+        columns_meta: metas,
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+    let cref = |n: &str| {
+        Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: n.into(),
+            data_type: DataType::Number(NumberDataType::Int32),
+            display_name: n.into(),
+        })
+    };
+    let (k1, k2) = (cref("k1"), cref("k2"));
+    let bloom_k1 = create_bloom_filter(Int32Type::from_data(vec![20]));
+    let bloom_k2 = create_bloom_filter(Int32Type::from_data(vec![200]));
+
+    let stats_k1 = Arc::new(RuntimeFilterStats::default());
+    let stats_k2 = Arc::new(RuntimeFilterStats::default());
+    let rf_k1 = RuntimeFilterEntry {
+        id: 10,
+        probe_expr: k1.clone(),
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k1),
+        }),
+        exact: Some(RuntimeFilterExact {
+            probe_exprs: vec![k1, k2.clone()],
+            covered_filter_ids: vec![10, 11],
+            filter: Arc::new(PairExact),
+        }),
+        inlist: None,
+        inlist_value_count: 0,
+        min_max: None,
+        stats: stats_k1.clone(),
+        build_rows: 1,
+        build_table_rows: None,
+        enabled: true,
+    };
+    let rf_k2 = RuntimeFilterEntry {
+        id: 11,
+        probe_expr: k2,
+        bloom: Some(RuntimeFilterBloom {
+            filter: Arc::new(bloom_k2),
+        }),
+        exact: None,
+        inlist: None,
+        inlist_value_count: 0,
+        min_max: None,
+        stats: stats_k2.clone(),
+        build_rows: 1,
+        build_table_rows: None,
+        enabled: true,
+    };
+    ctx.set_runtime_filter(HashMap::from([(202, RuntimeFilterInfo {
+        filters: vec![rf_k1, rf_k2],
+    })]));
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    // 1) All columns read -> composite Exact runs (leaves only row 2: (20, 200, 3))
+    //    and covered k2 Bloom is suppressed (`stats_k2.bloom_rows_checked == 0`).
+    let full_rdr = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op.clone(),
+        schema.clone(),
+        Projection::Columns(vec![0, 1, 2]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut full_state = ReadState::create(ctx.clone(), 202, None, false, full_rdr)?;
+    let res_full = full_state.deserialize_and_filter(chunks.clone(), &part, false, None, false)?;
+    assert_eq!(res_full.block.num_rows(), 1);
+    assert_eq!(stats_k2.snapshot().bloom_rows_checked, 0);
+
+    // 2) `create_all_true` reading only `[k1, v]` (k2 not in read columns) -> composite Exact
+    //    cannot run at preread time and falls back to k1's single-column Bloom (keeps 2 rows with k1=20).
+    let partial_rdr = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op,
+        schema,
+        Projection::Columns(vec![0, 2]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut partial_state = ReadState::create_all_true(ctx, 202, partial_rdr)?;
+    let only_k1_v: HashMap<_, _> = chunks
+        .into_iter()
+        .filter(|(cid, _)| *cid == 0 || *cid == 2)
+        .collect();
+    let res_partial = partial_state.deserialize_and_filter(only_k1_v, &part, false, None, false)?;
+    assert_eq!(res_partial.block.num_rows(), 2);
+    Ok(())
+}
+
+// Sparse RowSelection pushdown on PLAIN-encoded String columns must compact pinned Parquet page
+// buffers instead of retaining the full block's uncompressed string pages.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sparse_row_selection_compacts_string_view_buffers() -> Result<()> {
+    use databend_common_expression::types::StringType;
+
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let i32_t = TableDataType::Number(NumberDataType::Int32);
+    let schema: TableSchemaRef = Arc::new(TableSchema::new(vec![
+        TableField::new("k", i32_t),
+        TableField::new("s", TableDataType::String),
+    ]));
+
+    // 20,000 unique ~64-byte strings so Parquet uses PLAIN encoding across multiple data pages.
+    let n = 20_000usize;
+    let ks: Vec<i32> = (0..n as i32).collect();
+    let ss: Vec<String> = (0..n)
+        .map(|i| format!("payload_row_{i:06}_abcdefghijklmnopqrstuvwxyz_0123456789"))
+        .collect();
+    let blk = DataBlock::new_from_columns(vec![
+        Int32Type::from_data(ks),
+        StringType::from_data(ss.iter().map(String::as_str).collect::<Vec<_>>()),
+    ]);
+    let full_string_bytes = blk.get_by_offset(1).memory_size();
+    let ws = WriteSettings::default();
+    let (metas, buf) = serialize_block(&ws, &schema, blk)?;
+    let bytes = buf.to_bytes();
+    let chunks = extract_column_chunks(&bytes, &metas)?;
+    let part = FuseBlockPartInfo {
+        location: "sparse_string_gc.parquet".into(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        create_on: None,
+        nums_rows: n,
+        columns_meta: metas,
+        columns_stat: None,
+        compression: ws.table_compression.into(),
+        sort_min_max: None,
+        block_meta_index: None,
+        column_groups: vec![],
+    };
+
+    // Select 1% of rows evenly scattered across every Parquet data page.
+    let prewhere_expr = check_function(
+        None,
+        "eq",
+        &[],
+        vec![
+            check_function(
+                None,
+                "modulo",
+                &[],
+                vec![
+                    Expr::ColumnRef(ColumnRef {
+                        span: None,
+                        id: "k".into(),
+                        data_type: DataType::Number(NumberDataType::Int32),
+                        display_name: "k".into(),
+                    }),
+                    Expr::Constant(Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(100)),
+                        data_type: DataType::Number(NumberDataType::Int32),
+                    }),
+                ],
+                &BUILTIN_FUNCTIONS,
+            )?,
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int32(0)),
+                data_type: DataType::Number(NumberDataType::Int32),
+            }),
+        ],
+        &BUILTIN_FUNCTIONS,
+    )?;
+    let prewhere_info = PrewhereInfo {
+        output_columns: Projection::Columns(vec![0, 1]),
+        prewhere_columns: Projection::Columns(vec![0]),
+        remain_columns: Projection::Columns(vec![1]),
+        filter: prewhere_expr.as_remote_expr(),
+        virtual_column_ids: None,
+    };
+
+    let op = opendal::Operator::new(opendal::services::Memory::default())?.finish();
+    let reader = BlockReader::create(
+        ctx.clone(),
+        Default::default(),
+        op,
+        schema,
+        Projection::Columns(vec![0, 1]),
+        CachePolicy::BYPASS,
+    )?;
+    let mut state = ReadState::create(ctx, 0, Some(&prewhere_info), false, reader)?;
+    let out = state.deserialize_and_filter(chunks, &part, false, None, false)?;
+    assert_eq!(out.block.num_rows(), 200);
+    let out_string_bytes = out.block.get_by_offset(1).memory_size();
+    assert!(
+        out_string_bytes * 5 < full_string_bytes,
+        "expected compacted StringView buffers after sparse RowSelection pushdown, got {out_string_bytes} vs full {full_string_bytes}"
+    );
+    Ok(())
 }

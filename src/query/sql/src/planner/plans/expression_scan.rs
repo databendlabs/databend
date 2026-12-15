@@ -23,9 +23,11 @@ use crate::ScalarExpr;
 use crate::Symbol;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 
 // Constant table is a table with constant values.
@@ -45,7 +47,7 @@ impl ExpressionScan {
         let mut columns = ColumnSet::new();
         for row in self.values.iter() {
             for value in row {
-                columns.extend(value.used_columns());
+                value.collect_used_columns(&mut columns);
             }
         }
         Ok(columns)
@@ -80,6 +82,10 @@ impl Operator for ExpressionScan {
         RelOp::ExpressionScan
     }
 
+    fn scalar_expr_iter(&self) -> Box<dyn Iterator<Item = &ScalarExpr> + '_> {
+        Box::new(self.values.iter().flatten())
+    }
+
     fn derive_relational_prop(&self, _rel_expr: &RelExpr) -> Result<Arc<RelationalProperty>> {
         Ok(Arc::new(RelationalProperty {
             output_columns: self.column_indexes.clone().into_iter().collect(),
@@ -90,7 +96,7 @@ impl Operator for ExpressionScan {
         }))
     }
 
-    fn derive_stats(&self, _rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
+    fn derive_stats(&self, _rel_expr: &RelExpr, _stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
         Ok(Arc::new(StatInfo {
             cardinality: self.values.len() as f64,
             statistics: Statistics {
@@ -102,3 +108,5 @@ impl Operator for ExpressionScan {
         }))
     }
 }
+
+impl PhysicalOperator for ExpressionScan {}

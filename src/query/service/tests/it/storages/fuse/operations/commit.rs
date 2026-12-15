@@ -21,11 +21,11 @@ use std::time::Duration;
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::WatchNotify;
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -63,8 +63,6 @@ use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
 use databend_common_meta_app::schema::CreateDictionaryReply;
 use databend_common_meta_app::schema::CreateDictionaryReq;
-use databend_common_meta_app::schema::CreateIndexReply;
-use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -76,7 +74,6 @@ use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
-use databend_common_meta_app::schema::DropIndexReq;
 use databend_common_meta_app::schema::DropSequenceReply;
 use databend_common_meta_app::schema::DropSequenceReq;
 use databend_common_meta_app::schema::DropTableByIdReq;
@@ -86,8 +83,6 @@ use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDictionaryReply;
-use databend_common_meta_app::schema::GetIndexReply;
-use databend_common_meta_app::schema::GetIndexReq;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::GetSequenceReply;
@@ -101,6 +96,7 @@ use databend_common_meta_app::schema::ListSequencesReply;
 use databend_common_meta_app::schema::ListSequencesReq;
 use databend_common_meta_app::schema::LockInfo;
 use databend_common_meta_app::schema::LockMeta;
+use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -119,8 +115,6 @@ use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::UndropDatabaseReply;
 use databend_common_meta_app::schema::UndropDatabaseReq;
 use databend_common_meta_app::schema::UndropTableReq;
-use databend_common_meta_app::schema::UpdateIndexReply;
-use databend_common_meta_app::schema::UpdateIndexReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaReq;
 use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
@@ -568,6 +562,16 @@ impl TableContextSettings for CtxDelegation {
     }
 }
 
+impl TableContextCachePolicy for CtxDelegation {
+    fn cache_policy(&self) -> CachePolicy {
+        self.ctx.cache_policy()
+    }
+
+    fn set_cache_policy(&self, policy: CachePolicy) {
+        self.ctx.set_cache_policy(policy)
+    }
+}
+
 impl TableContextLicense for CtxDelegation {
     fn get_license_key(&self) -> String {
         todo!()
@@ -625,29 +629,6 @@ impl TableContextCte for CtxDelegation {
     }
 
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
-        todo!()
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        todo!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        todo!()
-    }
-}
-
-impl TableContextMergeInto for CtxDelegation {
-    fn set_merge_into_join(&self, _join: MergeIntoJoin) {
-        todo!()
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
         todo!()
     }
 }
@@ -755,12 +736,11 @@ impl TableContextTableAccess for CtxDelegation {
         self.ctx.get_application_level_data_operator()
     }
 
-    async fn get_table_with_branch(
+    async fn get_table(
         &self,
         _catalog: &str,
         _database: &str,
         _table: &str,
-        _branch: Option<&str>,
     ) -> Result<Arc<dyn Table>> {
         todo!()
     }
@@ -770,7 +750,6 @@ impl TableContextTableAccess for CtxDelegation {
         _catalog: &str,
         _database: &str,
         _table: &str,
-        _branch: Option<&str>,
         _max_batch_size: Option<u64>,
     ) -> Result<Arc<dyn Table>> {
         todo!()
@@ -781,6 +760,15 @@ impl TableContextTableAccess for CtxDelegation {
         _catalog_name: &str,
         _db_name: &str,
         _tbl_name: &str,
+        _lock_opt: &LockTableOption,
+    ) -> Result<Option<Arc<LockGuard>>> {
+        todo!()
+    }
+
+    async fn acquire_table_lock_by_id(
+        self: Arc<Self>,
+        _catalog_name: &str,
+        _table_id: u64,
         _lock_opt: &LockTableOption,
     ) -> Result<Option<Arc<LockGuard>>> {
         todo!()
@@ -863,14 +851,6 @@ impl TableContextPartitionStats for CtxDelegation {
         todo!()
     }
 
-    fn get_can_scan_from_agg_index(&self) -> bool {
-        todo!()
-    }
-
-    fn set_can_scan_from_agg_index(&self, _enable: bool) {
-        todo!()
-    }
-
     fn get_enable_sort_spill(&self) -> bool {
         todo!()
     }
@@ -901,7 +881,10 @@ impl TableContextRuntimeFilter for CtxDelegation {
         HashMap::new()
     }
 
-    fn get_bloom_runtime_filter_with_id(&self, _id: usize) -> Vec<(String, RuntimeBloomFilter)> {
+    fn get_bloom_runtime_filter_with_id(
+        &self,
+        _id: usize,
+    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
         todo!()
     }
 
@@ -999,6 +982,14 @@ impl Catalog for FakedCatalog {
 
     async fn get_table_meta_by_id(&self, table_id: MetaId) -> Result<Option<SeqV<TableMeta>>> {
         self.cat.get_table_meta_by_id(table_id).await
+    }
+
+    async fn get_mv_definition(
+        &self,
+        tenant: &Tenant,
+        mv_id: u64,
+    ) -> Result<Option<SeqV<MVDefinition>>> {
+        self.cat.get_mv_definition(tenant, mv_id).await
     }
 
     #[async_backtrace::framed]
@@ -1155,26 +1146,6 @@ impl Catalog for FakedCatalog {
         todo!()
     }
 
-    #[async_backtrace::framed]
-    async fn create_index(&self, _req: CreateIndexReq) -> Result<CreateIndexReply> {
-        unimplemented!()
-    }
-
-    #[async_backtrace::framed]
-    async fn drop_index(&self, _req: DropIndexReq) -> Result<()> {
-        unimplemented!()
-    }
-
-    #[async_backtrace::framed]
-    async fn get_index(&self, _req: GetIndexReq) -> Result<GetIndexReply> {
-        unimplemented!()
-    }
-
-    #[async_backtrace::framed]
-    async fn update_index(&self, _req: UpdateIndexReq) -> Result<UpdateIndexReply> {
-        unimplemented!()
-    }
-
     fn as_any(&self) -> &dyn Any {
         todo!()
     }
@@ -1226,12 +1197,15 @@ impl Catalog for FakedCatalog {
 
     async fn retryable_update_multi_table_meta(
         &self,
+        tenant: &Tenant,
         req: UpdateMultiTableMetaReq,
     ) -> Result<UpdateMultiTableMetaResult> {
         if let Some(e) = &self.error_injection {
             Err(e.clone())
         } else {
-            self.cat.retryable_update_multi_table_meta(req).await
+            self.cat
+                .retryable_update_multi_table_meta(tenant, req)
+                .await
         }
     }
 

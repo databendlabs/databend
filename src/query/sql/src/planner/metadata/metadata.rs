@@ -33,12 +33,15 @@ use databend_common_expression::TableField;
 use databend_common_expression::display::display_tuple_field_name;
 use databend_common_expression::is_stream_column_id;
 use databend_common_expression::types::DataType;
+use databend_common_meta_app::schema::is_materialized_view_engine;
 use jsonb::keypath::OwnedKeyPaths;
 use parking_lot::RwLock;
 
+use crate::BoundQueryLineage;
+use crate::QueryLineageRelationKind;
 use crate::optimizer::ir::SExpr;
 
-/// Planner use [`usize`] as it's index type.
+/// Planner use [`usize`] as its index type.
 ///
 /// This type will be used across the whole planner.
 pub type IndexType = usize;
@@ -75,7 +78,8 @@ pub struct Metadata {
     non_lazy_columns: ColumnSet,
     /// Mappings from table index to _row_id column index.
     table_row_id_index: HashMap<IndexType, Symbol>,
-    agg_indices: HashMap<String, Vec<(u64, String, SExpr)>>,
+    /// Valid materialized-view rewrite candidates grouped by source table ID.
+    materialized_view_candidates: HashMap<u64, Vec<MaterializedViewCandidate>>,
     max_column_position: usize, // for CSV
     has_column_name_ref: bool,  // for schema inference from stage files
 
@@ -83,9 +87,25 @@ pub struct Metadata {
     next_scan_id: usize,
     /// Mappings from base column index to scan id.
     base_column_scan_id: HashMap<Symbol, usize>,
+    /// View output symbols that should remain at the view boundary after the
+    /// view query is expanded into the surrounding plan.
+    view_lineage_source_columns: HashMap<Symbol, Vec<ViewLineageSourceColumn>>,
+    /// Explicit materialized CTEs are executed through temporary tables. Keep
+    /// one producer definition and its temporary-table output mappings so
+    /// lineage extraction can look through that execution detail.
+    materialized_cte_lineage_sources: HashMap<IndexType, MaterializedCteLineageSource>,
+    /// Query lineage captured from the bound plan before optimization. Lineage is a
+    /// logical property of what the user wrote, while the optimizer may fold scans into
+    /// constants, decorrelate subqueries into marker joins, or route a scan through a
+    /// materialized view. Capturing here keeps those execution rewrites out of lineage.
+    bound_query_lineage: Option<BoundQueryLineage>,
     next_runtime_filter_id: usize,
+    next_join_runtime_filter_key: usize,
     next_logical_recursive_cte_id: u32,
     next_materialized_cte_id: usize,
+    /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
+    /// preserved so query result cache invalidation still tracks mutations on those tables.
+    folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
 }
 
 impl Metadata {
@@ -93,7 +113,9 @@ impl Metadata {
         Arc::new(RwLock::new(Self::default()))
     }
 
-    fn next_column_index(&self) -> Symbol {
+    /// The symbol the next registered column gets. Every symbol of the query
+    /// is below it.
+    pub(crate) fn next_column_index(&self) -> Symbol {
         Symbol::new(self.columns.len())
     }
 
@@ -103,6 +125,28 @@ impl Metadata {
 
     pub fn tables(&self) -> &[TableEntry] {
         self.tables.as_slice()
+    }
+
+    pub fn add_folded_source_tables(&mut self, indexes: &[IndexType]) {
+        self.folded_source_table_indexes
+            .extend(indexes.iter().copied());
+    }
+
+    pub fn folded_source_table_indexes(&self) -> &std::collections::BTreeSet<IndexType> {
+        &self.folded_source_table_indexes
+    }
+
+    /// Return the logical source table IDs referenced by the query.
+    ///
+    /// Materialized-view rewrite adds candidate read plans to the same metadata. Those
+    /// candidates may register their physical MV tables, but the MV tables are optimizer
+    /// implementation details rather than logical dependencies of the query.
+    pub fn source_table_ids(&self) -> BTreeSet<u64> {
+        self.tables
+            .iter()
+            .filter(|entry| !is_materialized_view_engine(entry.table().engine()))
+            .map(|entry| entry.table().get_id())
+            .collect()
     }
 
     pub fn table_index_by_column_indexes(&self, column_indexes: &ColumnSet) -> Option<IndexType> {
@@ -234,36 +278,37 @@ impl Metadata {
         materialized_cte_id
     }
 
-    pub fn columns_by_table_index(&self, index: IndexType) -> Vec<ColumnEntry> {
+    pub fn columns_by_table_index(&self, index: IndexType) -> impl Iterator<Item = &ColumnEntry> {
         self.columns
             .iter()
-            .filter(|column| match column {
-                ColumnEntry::BaseTableColumn(BaseTableColumn { table_index, .. }) => {
-                    index == *table_index
-                }
-                ColumnEntry::InternalColumn(TableInternalColumn { table_index, .. }) => {
-                    index == *table_index
-                }
-                ColumnEntry::VirtualColumn(VirtualColumn { table_index, .. }) => {
-                    index == *table_index
-                }
-                _ => false,
-            })
-            .cloned()
-            .collect()
+            .filter(move |column| column.table_index() == Some(index))
     }
 
-    pub fn virtual_columns_by_table_index(&self, index: IndexType) -> Vec<ColumnEntry> {
-        self.columns
-            .iter()
-            .filter(|column| match column {
-                ColumnEntry::VirtualColumn(VirtualColumn { table_index, .. }) => {
-                    index == *table_index
+    /// Returns the index of an internal column already bound for the table, if any.
+    pub fn internal_column_index(
+        &self,
+        table_index: IndexType,
+        column_id: ColumnId,
+    ) -> Option<Symbol> {
+        self.columns_by_table_index(table_index)
+            .find_map(|column| match column {
+                ColumnEntry::InternalColumn(column)
+                    if column.internal_column.column_id() == column_id =>
+                {
+                    Some(column.column_index)
                 }
-                _ => false,
+                _ => None,
             })
-            .cloned()
-            .collect()
+    }
+
+    pub fn virtual_columns_by_table_index(
+        &self,
+        index: IndexType,
+    ) -> impl Iterator<Item = &ColumnEntry> {
+        self.columns.iter().filter(move |column| match column {
+            ColumnEntry::VirtualColumn(VirtualColumn { table_index, .. }) => index == *table_index,
+            _ => false,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -323,7 +368,7 @@ impl Metadata {
         table_index: IndexType,
         source_column_name: String,
         source_column_id: u32,
-        column_id: u32,
+        query_column_id: u32,
         column_name: String,
         key_paths: OwnedKeyPaths,
         data_type: TableDataType,
@@ -334,7 +379,7 @@ impl Metadata {
             table_index,
             source_column_name,
             source_column_id,
-            column_id,
+            query_column_id,
             column_index,
             column_name,
             key_paths,
@@ -345,29 +390,49 @@ impl Metadata {
         column_index
     }
 
-    pub fn add_agg_indices(&mut self, table: String, agg_indices: Vec<(u64, String, SExpr)>) {
-        match self.agg_indices.entry(table) {
-            Entry::Occupied(occupied) => occupied.into_mut().extend(agg_indices),
+    pub fn add_materialized_view_candidates(
+        &mut self,
+        source_table_id: u64,
+        candidates: Vec<MaterializedViewCandidate>,
+    ) {
+        match self.materialized_view_candidates.entry(source_table_id) {
+            Entry::Occupied(occupied) => occupied.into_mut().extend(candidates),
             Entry::Vacant(vacant) => {
-                vacant.insert(agg_indices);
+                vacant.insert(candidates);
             }
         }
     }
 
-    pub fn agg_indices(&self) -> &HashMap<String, Vec<(u64, String, SExpr)>> {
-        &self.agg_indices
+    pub fn materialized_view_candidates(&self) -> &HashMap<u64, Vec<MaterializedViewCandidate>> {
+        &self.materialized_view_candidates
     }
 
-    pub fn replace_agg_indices(&mut self, agg_indices: HashMap<String, Vec<(u64, String, SExpr)>>) {
-        self.agg_indices = agg_indices
+    pub fn get_materialized_view_candidates(
+        &self,
+        source_table_id: u64,
+    ) -> Option<&[MaterializedViewCandidate]> {
+        self.materialized_view_candidates
+            .get(&source_table_id)
+            .map(Vec::as_slice)
     }
 
-    pub fn get_agg_indices(&self, table: &str) -> Option<&[(u64, String, SExpr)]> {
-        self.agg_indices.get(table).map(|v| v.as_slice())
+    /// Replace candidate `read_plan`s after statistics have been collected.
+    /// `read_plans` must stay in the same order as the stored candidates.
+    pub fn replace_materialized_view_candidate_read_plans(
+        &mut self,
+        source_table_id: u64,
+        read_plans: Vec<SExpr>,
+    ) {
+        let Some(candidates) = self.materialized_view_candidates.get_mut(&source_table_id) else {
+            return;
+        };
+        for (candidate, read_plan) in candidates.iter_mut().zip(read_plans) {
+            candidate.read_plan = read_plan;
+        }
     }
 
-    pub fn has_agg_indices(&self) -> bool {
-        !self.agg_indices.is_empty()
+    pub fn has_materialized_view_candidates(&self) -> bool {
+        !self.materialized_view_candidates.is_empty()
     }
 
     fn remove_cte_suffix(mut table_name: String, cte_suffix_name: Option<String>) -> String {
@@ -385,10 +450,8 @@ impl Metadata {
         catalog: String,
         database: String,
         table_meta: Arc<dyn Table>,
-        branch: Option<String>,
         table_alias_name: Option<String>,
         source_of_view: bool,
-        source_of_index: bool,
         source_of_stage: bool,
         cte_suffix_name: Option<String>,
     ) -> IndexType {
@@ -403,11 +466,10 @@ impl Metadata {
             database,
             catalog,
             table: table_meta.clone(),
-            branch,
             alias_name: table_alias_name,
             source_of_view,
-            source_of_index,
             source_of_stage,
+            stream_lineage_source: None,
         };
         self.tables.push(table_entry);
         let table_schema = table_meta.schema_with_stream();
@@ -527,12 +589,108 @@ impl Metadata {
         next_runtime_filter_id
     }
 
+    /// Allocate the planner key that links a join runtime filter to the scans it reaches.
+    /// The execution id is allocated separately when the hash join is built.
+    pub fn next_join_runtime_filter_key(&mut self) -> usize {
+        let key = self.next_join_runtime_filter_key;
+        self.next_join_runtime_filter_key += 1;
+        key
+    }
+
     pub fn add_base_column_scan_id(&mut self, base_column_scan_id: HashMap<Symbol, usize>) {
         self.base_column_scan_id.extend(base_column_scan_id);
     }
 
     pub fn base_column_scan_id(&self, column_index: Symbol) -> Option<usize> {
         self.base_column_scan_id.get(&column_index).cloned()
+    }
+
+    pub(crate) fn set_bound_query_lineage(&mut self, lineage: BoundQueryLineage) {
+        self.bound_query_lineage = Some(lineage);
+    }
+
+    pub fn bound_query_lineage(&self) -> Option<&BoundQueryLineage> {
+        self.bound_query_lineage.as_ref()
+    }
+
+    pub(crate) fn add_view_lineage_source_column(
+        &mut self,
+        column_index: Symbol,
+        source_column: ViewLineageSourceColumn,
+    ) {
+        self.view_lineage_source_columns
+            .entry(column_index)
+            .or_default()
+            .push(source_column);
+    }
+
+    pub(crate) fn view_lineage_source_column(
+        &self,
+        column_index: Symbol,
+    ) -> Option<&ViewLineageSourceColumn> {
+        self.view_lineage_source_columns
+            .get(&column_index)
+            .and_then(|columns| {
+                if columns.len() == 1 {
+                    columns.first()
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub(crate) fn view_lineage_source_column_by_name(
+        &self,
+        column_index: Symbol,
+        column_name: &str,
+    ) -> Option<&ViewLineageSourceColumn> {
+        self.view_lineage_source_columns
+            .get(&column_index)
+            .and_then(|columns| {
+                columns
+                    .iter()
+                    .find(|column| column.name == column_name)
+                    .or_else(|| {
+                        if columns.len() == 1 {
+                            columns.first()
+                        } else {
+                            None
+                        }
+                    })
+            })
+    }
+
+    pub(crate) fn add_materialized_cte_lineage_source(
+        &mut self,
+        table_index: IndexType,
+        source: MaterializedCteLineageSource,
+    ) {
+        self.materialized_cte_lineage_sources
+            .insert(table_index, source);
+    }
+
+    pub(crate) fn materialized_cte_lineage_source(
+        &self,
+        table_index: IndexType,
+    ) -> Option<&MaterializedCteLineageSource> {
+        self.materialized_cte_lineage_sources.get(&table_index)
+    }
+
+    pub(crate) fn materialized_cte_lineage_output(&self, column_index: Symbol) -> Option<Symbol> {
+        let table_index = self.columns.get(column_index.as_usize())?.table_index()?;
+        self.materialized_cte_lineage_sources
+            .get(&table_index)?
+            .column_mapping
+            .get(&column_index)
+            .copied()
+    }
+
+    pub(crate) fn set_stream_lineage_source(
+        &mut self,
+        table_index: IndexType,
+        relation: LineageSourceRelation,
+    ) {
+        self.tables[table_index].stream_lineage_source = Some(relation);
     }
 
     pub fn replace_all_tables(&mut self, table: Arc<dyn Table>) {
@@ -542,21 +700,47 @@ impl Metadata {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MaterializedCteLineageSource {
+    pub(crate) definition: SExpr,
+    pub(crate) column_mapping: HashMap<Symbol, Symbol>,
+}
+
 #[derive(Clone)]
 pub struct TableEntry {
     catalog: String,
     database: String,
     name: String,
-    branch: Option<String>,
     alias_name: Option<String>,
     index: IndexType,
     source_of_view: bool,
 
-    /// If this table is bound to an index.
-    source_of_index: bool,
-
     source_of_stage: bool,
+    /// Source relation for a transparent stream scan. Stream data columns are
+    /// attributed to this relation; stream metadata columns are excluded.
+    stream_lineage_source: Option<LineageSourceRelation>,
     table: Arc<dyn Table>,
+}
+
+/// Relation identity shared by the explicit Stream relation and View column
+/// lineage annotations. This is a value object, not a generic extension point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LineageSourceRelation {
+    pub(crate) catalog: String,
+    pub(crate) database: String,
+    pub(crate) name: String,
+    pub(crate) id: u64,
+}
+
+/// A logical output column of a view-like relation that lineage must not look through.
+/// `kind` is `View` or `MaterializedView`; both expand to a query at bind time, but the
+/// user referenced the object, not the tables behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewLineageSourceColumn {
+    pub(crate) relation: LineageSourceRelation,
+    pub(crate) kind: QueryLineageRelationKind,
+    pub(crate) name: String,
+    pub(crate) id: ColumnId,
 }
 
 impl Debug for TableEntry {
@@ -586,10 +770,6 @@ impl TableEntry {
         &self.name
     }
 
-    pub fn branch(&self) -> &Option<String> {
-        &self.branch
-    }
-
     /// Get the alias name of this table entry.
     pub fn alias_name(&self) -> &Option<String> {
         &self.alias_name
@@ -615,9 +795,8 @@ impl TableEntry {
         self.source_of_stage
     }
 
-    /// Return true if it is bound for an index.
-    pub fn is_source_of_index(&self) -> bool {
-        self.source_of_index
+    pub(crate) fn stream_lineage_source(&self) -> Option<&LineageSourceRelation> {
+        self.stream_lineage_source.as_ref()
     }
 
     pub fn update_table_index(&mut self, table_index: IndexType) {
@@ -625,13 +804,7 @@ impl TableEntry {
     }
 
     pub fn qualified_name(&self) -> String {
-        match &self.branch {
-            None => format!("{}.{}.{}", self.catalog, self.database, self.name),
-            Some(branch) => format!(
-                "{}.{}.{}/{}",
-                self.catalog, self.database, self.name, branch
-            ),
-        }
+        format!("{}.{}.{}", self.catalog, self.database, self.name)
     }
 }
 
@@ -666,13 +839,48 @@ pub struct TableInternalColumn {
     pub internal_column: InternalColumn,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaterializedViewCandidateReadMode {
+    Fresh,
+    Hybrid,
+}
+
+/// A materialized view that has passed source-binding validation and can be
+/// considered by optimizer rewrite rules.
+///
+/// Both plans use this query's [`MetadataRef`] symbol namespace. `definition`
+/// describes the source-based logical query used for semantic matching, while
+/// `read_plan` reads the materialized view using the endpoint captured here.
+#[derive(Clone, Debug)]
+pub struct MaterializedViewCandidate {
+    pub source_table_id: u64,
+    /// Exact source occurrence in the outer query. Candidate-internal source
+    /// scans must not recursively reuse this candidate.
+    pub source_table_index: IndexType,
+    pub mv_table_id: u64,
+    pub definition: SExpr,
+    pub read_plan: SExpr,
+    pub read_mode: MaterializedViewCandidateReadMode,
+    pub logical_sql: String,
+    pub mv_table_seq: u64,
+    pub mv_snapshot_location: Option<String>,
+    pub source_table_seq: u64,
+    pub source_snapshot_location: Option<String>,
+    /// Logical output columns produced by `definition`, in SELECT-list order.
+    pub definition_output_columns: Vec<Symbol>,
+    /// Logical output columns produced by `read_plan`, in MV definition order.
+    pub read_output_columns: Vec<Symbol>,
+}
+
 #[derive(Clone, Debug)]
 pub struct VirtualColumn {
     pub table_index: IndexType,
     pub source_column_name: String,
     pub source_column_id: u32,
-    pub column_id: u32,
+    /// Query-time temporary column id.
+    pub query_column_id: u32,
     pub column_index: Symbol,
+    /// Full query/pipeline name using bracket path notation.
     pub column_name: String,
     pub key_paths: OwnedKeyPaths,
     pub data_type: TableDataType,

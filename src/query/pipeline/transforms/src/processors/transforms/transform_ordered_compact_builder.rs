@@ -22,17 +22,18 @@ use crate::processors::BlockCompactMeta;
 use crate::processors::TransformCompactBlock;
 use crate::processors::TransformPipelineHelper;
 
+/// Gather input into one compactor, then materialize blocks at the requested width.
 pub fn build_ordered_compact_pipeline(
     pipeline: &mut Pipeline,
     thresholds: BlockThresholds,
-    max_threads: usize,
+    output_len: usize,
     extra_key_num: usize,
 ) -> Result<()> {
     pipeline.try_resize(1)?;
     pipeline.add_accumulating_transformer(move || {
         OrderedBlockCompactBuilder::new(thresholds, extra_key_num)
     });
-    pipeline.try_resize(max_threads)?;
+    pipeline.try_resize(output_len)?;
     pipeline.add_block_meta_transformer(|| TransformCompactBlock);
     Ok(())
 }

@@ -36,10 +36,12 @@ use super::ARROW_EXT_TYPE_GEOGRAPHY;
 use super::ARROW_EXT_TYPE_GEOMETRY;
 use super::ARROW_EXT_TYPE_INTERVAL;
 use super::ARROW_EXT_TYPE_OPAQUE;
+use super::ARROW_EXT_TYPE_TIMESTAMP_NTZ;
 use super::ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE;
 use super::ARROW_EXT_TYPE_VARIANT;
 use super::ARROW_EXT_TYPE_VECTOR;
 use super::EXTENSION_KEY;
+use crate::BlockEntry;
 use crate::Column;
 use crate::DataBlock;
 use crate::DataField;
@@ -56,7 +58,6 @@ use crate::types::DecimalColumn;
 use crate::types::DecimalDataType;
 use crate::types::DecimalSize;
 use crate::types::GeographyColumn;
-use crate::types::NullableColumn;
 use crate::types::NumberColumn;
 use crate::types::NumberDataType;
 use crate::types::VectorColumn;
@@ -108,6 +109,7 @@ impl TryFrom<&Field> for TableField {
                 }
             },
             ARROW_EXT_TYPE_TIMESTAMP_TIMEZONE => TableDataType::TimestampTz,
+            ARROW_EXT_TYPE_TIMESTAMP_NTZ => TableDataType::TimestampNtz,
             ARROW_EXT_TYPE_OPAQUE => {
                 let ArrowDataType::FixedSizeList(_, size) = arrow_f.data_type() else {
                     unreachable!()
@@ -244,14 +246,26 @@ impl TryFrom<&Schema> for TableSchema {
 
 impl DataBlock {
     pub fn from_record_batch(schema: &DataSchema, batch: &RecordBatch) -> Result<Self> {
-        assert_eq!(
-            schema.num_fields(),
-            batch.num_columns(),
-            "expect schema: {:?}, actual schema: {:?}",
-            schema.fields,
-            batch.schema().fields
-        );
+        Self::from_record_batch_impl(schema, batch, false)
+    }
 
+    /// Like [`Self::from_record_batch`], but reads columns with
+    /// [`Value::from_arrow_rs`] as table reads do, so a column whose values are
+    /// all NULL is read back as a constant NULL. Arrow has no constant column,
+    /// so a constant NULL column is written out in full; reading it back as a
+    /// full column would keep it at full width in memory.
+    pub fn from_record_batch_keep_null_const(
+        schema: &DataSchema,
+        batch: &RecordBatch,
+    ) -> Result<Self> {
+        Self::from_record_batch_impl(schema, batch, true)
+    }
+
+    fn from_record_batch_impl(
+        schema: &DataSchema,
+        batch: &RecordBatch,
+        keep_null_const: bool,
+    ) -> Result<Self> {
         if schema.fields().len() != batch.num_columns() {
             return Err(ErrorCode::Internal(format!(
                 "conversion from RecordBatch to DataBlock failed, schema fields len: {}, RecordBatch columns len: {}",
@@ -264,18 +278,28 @@ impl DataBlock {
             return Ok(DataBlock::new(vec![], batch.num_rows()));
         }
 
-        let mut columns = Vec::with_capacity(batch.columns().len());
+        let num_rows = batch.num_rows();
+        // Value::from_arrow_rs takes an array of no rows as all NULL.
+        let keep_null_const = keep_null_const && num_rows > 0;
+        let mut entries = Vec::with_capacity(batch.columns().len());
         for (array, field) in batch.columns().iter().zip(schema.fields()) {
-            columns.push(Column::from_arrow_rs(array.clone(), field.data_type())?)
+            let data_type = field.data_type();
+            let entry = if keep_null_const {
+                let value = Value::from_arrow_rs(array.clone(), data_type)?;
+                BlockEntry::new(value, || (data_type.clone(), num_rows))
+            } else {
+                Column::from_arrow_rs(array.clone(), data_type)?.into()
+            };
+            entries.push(entry);
         }
 
-        Ok(DataBlock::new_from_columns(columns))
+        Ok(DataBlock::new(entries, num_rows))
     }
 }
 
 impl Value<AnyType> {
     pub fn from_arrow_rs(array: ArrayRef, data_type: &DataType) -> Result<Self> {
-        if array.null_count() == array.len() {
+        if array.null_count() == array.len() && data_type.is_nullable_or_null() {
             return Ok(Value::Scalar(Scalar::Null));
         }
         Ok(Value::Column(Column::from_arrow_rs(array, data_type)?))
@@ -297,14 +321,25 @@ impl Column {
             DataType::Null => Column::Null { len: array.len() },
             DataType::EmptyArray => Column::EmptyArray { len: array.len() },
             DataType::EmptyMap => Column::EmptyMap { len: array.len() },
-            DataType::Number(_ty) => {
+            DataType::Number(ty) => {
                 let col = NumberColumn::try_from_arrow_data(array.to_data())?;
+                if col.data_type() != *ty {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 Column::Number(col)
             }
-            DataType::Boolean => Column::Boolean(Bitmap::from_array_data(array.to_data())),
+            DataType::Boolean => {
+                if array.data_type() != &ArrowDataType::Boolean {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
+                Column::Boolean(Bitmap::from_array_data(array.to_data()))
+            }
             DataType::String => Column::String(try_to_string_column(array)?),
-            DataType::Decimal(_) => {
+            DataType::Decimal(size) => {
                 let col = DecimalColumn::try_from_arrow_data(array.to_data())?;
+                if col.size() != *size {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 Column::Decimal(col.strict_decimal())
             }
             DataType::Timestamp => {
@@ -320,6 +355,14 @@ impl Column {
                 let buffer: Buffer<timestamp_tz> = array.to_data().buffers()[0].clone().into();
                 Column::TimestampTz(buffer)
             }
+            DataType::TimestampNtz => {
+                let array = arrow_cast::cast(
+                    array.as_ref(),
+                    &ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                )?;
+                let buffer: Buffer<i64> = array.to_data().buffers()[0].clone().into();
+                Column::TimestampNtz(buffer)
+            }
             DataType::Date => {
                 let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::Date32)?;
                 let buffer: Buffer<i32> = array.to_data().buffers()[0].clone().into();
@@ -331,13 +374,18 @@ impl Column {
                     array.to_data().buffers()[0].clone().into();
                 Column::Interval(buffer)
             }
-            DataType::Nullable(_) => {
+            DataType::Nullable(inner) => {
+                if inner.is_nullable_or_null() {
+                    return Err(ErrorCode::Internal(format!(
+                        "invalid nullable inner type: {inner}"
+                    )));
+                }
                 let validity = match array.nulls() {
                     Some(nulls) => Bitmap::from_null_buffer(nulls.clone()),
                     None => Bitmap::new_constant(true, array.len()),
                 };
-                let column = Column::from_arrow_rs(array, &data_type.remove_nullable())?;
-                NullableColumn::new_column(column, validity)
+                let column = Column::from_arrow_rs(array, inner)?;
+                column.wrap_nullable(Some(validity))
             }
             DataType::Array(inner) => {
                 let f = DataField::new("DUMMY", *inner.clone());
@@ -388,6 +436,9 @@ impl Column {
                             array
                         ))
                     })?;
+                if array.num_columns() != ts.len() {
+                    return Err(arrow_type_mismatch(array.data_type(), data_type));
+                }
                 let columns = array
                     .columns()
                     .iter()
@@ -396,6 +447,7 @@ impl Column {
                     .collect::<Result<Vec<_>>>()?;
                 Column::Tuple(columns)
             }
+            DataType::AggregateState(state) => Column::from_arrow_rs(array, state.physical_type())?,
 
             DataType::Binary => Column::Binary(try_to_binary_column(array)?),
             DataType::Opaque(size) => Column::Opaque(try_to_opaque_column(array, *size)?),
@@ -447,6 +499,12 @@ impl Column {
 
         Ok(column)
     }
+}
+
+fn arrow_type_mismatch(arrow_type: &ArrowDataType, data_type: &DataType) -> ErrorCode {
+    ErrorCode::BadDataValueType(format!(
+        "cannot convert arrow array of type {arrow_type:?} into column of type {data_type}"
+    ))
 }
 
 // Convert from `ArrayData` into BinaryColumn ignores the validity

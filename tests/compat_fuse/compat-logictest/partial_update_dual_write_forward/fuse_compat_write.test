@@ -1,0 +1,57 @@
+# Written by the current query: partial UPDATE statements with
+# enable_partial_update_dual_write. Each changed block is written whole under
+# _b/, which an older query reads, and the columns the UPDATE set are also
+# written as a column group file under _cg/, which this query reads.
+
+statement ok
+SET enable_partial_update_dual_write = 1
+
+statement ok
+DROP TABLE IF EXISTS compat_dual_write_kept
+
+statement ok
+CREATE TABLE compat_dual_write_kept(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO compat_dual_write_kept SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+
+statement ok
+UPDATE compat_dual_write_kept SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
+
+statement ok
+UPDATE compat_dual_write_kept SET a = a + 1 WHERE id < 50
+
+query B
+SELECT count(*) = (SELECT count(*) FROM fuse_block('default', 'compat_dual_write_kept')) FROM fuse_column('default', 'compat_dual_write_kept') WHERE position('/_cg/' IN block_location) > 0 AND column_name = 'a'
+----
+1
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_dual_write_kept
+----
+300 87900 300
+
+statement ok
+DROP TABLE IF EXISTS compat_dual_write_rewritten
+
+statement ok
+CREATE TABLE compat_dual_write_rewritten(id INT NOT NULL, a INT, s STRING, c STRING) ROW_PER_BLOCK = 100 ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+INSERT INTO compat_dual_write_rewritten SELECT number, number, 's' || number::STRING, 'c' || number::STRING FROM numbers(300)
+
+statement ok
+UPDATE compat_dual_write_rewritten SET a = a + 1000, s = 'u' || id::STRING WHERE id % 7 = 0
+
+statement ok
+UPDATE compat_dual_write_rewritten SET a = a + 1 WHERE id < 50
+
+query B
+SELECT count(*) = (SELECT count(*) FROM fuse_block('default', 'compat_dual_write_rewritten')) FROM fuse_column('default', 'compat_dual_write_rewritten') WHERE position('/_cg/' IN block_location) > 0 AND column_name = 'a'
+----
+1
+
+query III
+SELECT count(*), sum(a), count(DISTINCT s) FROM compat_dual_write_rewritten
+----
+300 87900 300

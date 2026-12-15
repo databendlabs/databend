@@ -14,12 +14,14 @@ databend-meta = { workspace = true }
 databend-meta-admin = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-meta-runtime = { workspace = true }
+log = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { workspace = true }
 display-more = { workspace = true }
 futures = { workspace = true }
 mlua = { workspace = true }
+raft-log = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

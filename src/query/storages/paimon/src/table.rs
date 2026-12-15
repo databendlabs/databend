@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -425,7 +426,7 @@ impl Table for PaimonTable {
         ctx: Arc<dyn TableContext>,
         plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         self.do_read_data(ctx, plan, pipeline)
     }
@@ -451,7 +452,6 @@ impl Table for PaimonTable {
         _update_stream_meta: Vec<UpdateStreamMetaReq>,
         overwrite: bool,
         _prev_snapshot_id: Option<SnapshotId>,
-        _deduplicated_label: Option<String>,
         _table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
         self.validate_insert(overwrite)?;

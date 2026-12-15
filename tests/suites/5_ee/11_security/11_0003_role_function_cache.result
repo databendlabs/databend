@@ -1,0 +1,40 @@
+#### setup
+#### planner cache: user a holds the admin role
+plain
+#### planner cache: the revoked role no longer applies to the same statements
+p***
+#### result cache: user a caches results with the admin role
+plain
+["public","rc_admin_role","rc_reader_role"]	1
+#### result cache: user a reads its own results
+hit
+hit
+#### result cache: user b does not read the results of user a
+miss
+p***
+["public","rc_reader_role"]	1
+#### result cache: after the revoke, user a reads the results cached for the roles it keeps
+hit
+p***
+#### result cache: user a caches results that depend on its user and role
+plain
+plain
+hit
+hit
+#### result cache: user a with another role does not read them
+miss
+p***
+#### result cache: user b does not read them
+p***
+p***
+#### planner and result cache: user a runs the same statement twice
+plain
+plain
+plain
+plain
+#### planner and result cache: user b runs the same statement twice
+p***
+p***
+p***
+p***
+#### cleanup

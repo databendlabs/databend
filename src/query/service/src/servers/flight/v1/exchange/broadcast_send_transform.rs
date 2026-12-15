@@ -27,10 +27,12 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use petgraph::prelude::NodeIndex;
 
-use super::outbound_send_channels::OutboundSendChannels;
-use super::outbound_send_channels::OutboundSendHandle;
-use crate::servers::flight::v1::network::OutboundChannel;
+use crate::servers::flight::SendOutcome;
+use crate::servers::flight::v1::network::SyncTaskHandle;
 use crate::servers::flight::v1::network::SyncTaskSet;
+use crate::servers::flight::v1::network::outbound::BlockSender;
+
+type BroadcastSendResults = Vec<(usize, Result<SendOutcome>)>;
 
 pub struct BroadcastSendTransform {
     id: NodeIndex,
@@ -39,22 +41,22 @@ pub struct BroadcastSendTransform {
 
     local_pos: usize,
     tasks: SyncTaskSet,
-    channels: OutboundSendChannels,
-    handle: Option<OutboundSendHandle>,
+    senders: Vec<Option<Arc<dyn BlockSender>>>,
+    handle: Option<SyncTaskHandle<'static, BroadcastSendResults>>,
 }
 
 impl BroadcastSendTransform {
     pub fn create_item(
         worker_id: usize,
         local_pos: usize,
-        channels: Vec<Arc<dyn OutboundChannel>>,
+        senders: Vec<Arc<dyn BlockSender>>,
         waker: Arc<ExecutorWaker>,
     ) -> PipeItem {
         let input = InputPort::create();
         let output = OutputPort::create();
 
         let processor = ProcessorPtr::create(Box::new(Self {
-            channels: OutboundSendChannels::create(channels),
+            senders: senders.into_iter().map(Some).collect(),
             local_pos,
             input: input.clone(),
             output: output.clone(),
@@ -68,7 +70,25 @@ impl BroadcastSendTransform {
     }
 
     fn no_active_downstream(&self) -> bool {
-        self.output.is_finished() && self.channels.all_closed_except(self.local_pos)
+        self.output.is_finished()
+            && self.senders.iter().enumerate().all(|(idx, sender)| {
+                idx == self.local_pos || sender.as_ref().is_none_or(|sender| sender.is_closed())
+            })
+    }
+
+    fn handle_send_results(&mut self, results: BroadcastSendResults) -> Result<()> {
+        for (idx, result) in results {
+            match result {
+                Ok(SendOutcome::Accepted) => {}
+                Ok(SendOutcome::ReceiverClosed) => {
+                    // Release this sender's buffer reference so the remaining
+                    // destinations can receive EOF before the pipeline is dropped.
+                    self.senders[idx].take();
+                }
+                Err(cause) => return Err(cause),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -86,9 +106,10 @@ impl Processor for BroadcastSendTransform {
         if let Some(mut handle) = self.handle.take() {
             match handle.poll(matches!(cause, EventCause::Other)) {
                 Poll::Ready(results) => {
-                    self.channels.handle_send_results(results)?;
+                    self.handle_send_results(results)?;
                     if self.no_active_downstream() {
                         self.input.finish();
+                        self.senders.fill(None);
                         return Ok(Event::Finished);
                     }
                 }
@@ -101,6 +122,7 @@ impl Processor for BroadcastSendTransform {
 
         if self.no_active_downstream() {
             self.input.finish();
+            self.senders.fill(None);
             return Ok(Event::Finished);
         }
 
@@ -109,8 +131,11 @@ impl Processor for BroadcastSendTransform {
 
             let mut futures = Vec::new();
 
-            for (idx, output_channel) in self.channels.iter() {
-                if output_channel.is_closed() {
+            for (idx, sender) in self.senders.iter().enumerate() {
+                let Some(sender) = sender else {
+                    continue;
+                };
+                if sender.is_closed() {
                     continue;
                 }
 
@@ -127,8 +152,8 @@ impl Processor for BroadcastSendTransform {
 
                 futures.push({
                     let data_block = data_block.clone();
-                    let output_channel = output_channel.clone();
-                    async move { (idx, output_channel.add_block(data_block).await) }
+                    let sender = sender.clone();
+                    async move { (idx, sender.send_block(data_block).await) }
                 });
             }
 
@@ -138,9 +163,10 @@ impl Processor for BroadcastSendTransform {
 
                 match handle.poll(matches!(cause, EventCause::Other)) {
                     Poll::Ready(results) => {
-                        self.channels.handle_send_results(results)?;
+                        self.handle_send_results(results)?;
                         if self.no_active_downstream() {
                             self.input.finish();
+                            self.senders.fill(None);
                             return Ok(Event::Finished);
                         }
                     }
@@ -156,11 +182,11 @@ impl Processor for BroadcastSendTransform {
             }
         }
 
-        // Input finished → close channels
+        // Input finished: release this processor's sender references.
         if self.input.is_finished() {
             self.output.finish();
 
-            self.channels.close_all();
+            self.senders.fill(None);
             return Ok(Event::Finished);
         }
 
@@ -169,17 +195,73 @@ impl Processor for BroadcastSendTransform {
     }
 
     fn details_status(&self) -> Option<String> {
+        let closed = self
+            .senders
+            .iter()
+            .map(|sender| sender.as_ref().is_none_or(|sender| sender.is_closed()))
+            .collect::<Vec<_>>();
         Some(format!(
-            "handle_pending={}, local_pos={}, closed_channels={}/{}, closed={:?}",
+            "handle_pending={}, local_pos={}, closed_senders={}/{}, closed={:?}",
             self.handle.is_some(),
             self.local_pos,
-            self.channels.closed_count(),
-            self.channels.len(),
-            self.channels.closed_status(),
+            closed.iter().filter(|closed| **closed).count(),
+            self.senders.len(),
+            closed,
         ))
     }
 
     fn set_id(&mut self, id: NodeIndex) {
         self.id = id;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_exception::ErrorCode;
+
+    use super::*;
+    use crate::servers::flight::v1::network::inbound::ExchangeReceiveChannels;
+    use crate::servers::flight::v1::network::outbound::create_local_block_senders;
+
+    #[test]
+    fn test_broadcast_releases_stopped_senders_before_processor_drop() -> Result<()> {
+        let receive_channels = ExchangeReceiveChannels::new(2);
+        let senders = create_local_block_senders(&receive_channels);
+        let receivers = receive_channels.receivers.clone();
+        drop(receive_channels);
+        let mut transform = BroadcastSendTransform {
+            id: NodeIndex::default(),
+            input: InputPort::create(),
+            output: OutputPort::create(),
+            local_pos: 0,
+            tasks: SyncTaskSet::new(0, ExecutorWaker::create()),
+            senders: senders
+                .into_iter()
+                .map(|sender| Some(sender as Arc<dyn BlockSender>))
+                .collect(),
+            handle: None,
+        };
+
+        // A remote query abort must not retire the sender as if it saw EOF.
+        let error = transform
+            .handle_send_results(vec![(
+                1,
+                Err(ErrorCode::AbortedQuery("remote query failed")),
+            )])
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
+        assert!(!receivers[1].is_closed());
+
+        transform.handle_send_results(vec![(1, Ok(SendOutcome::ReceiverClosed))])?;
+        assert!(receivers[1].is_closed());
+        assert!(!receivers[0].is_closed());
+
+        transform.input.finish();
+        assert!(matches!(
+            transform.event_with_cause(EventCause::Other)?,
+            Event::Finished
+        ));
+        assert!(receivers.iter().all(|receiver| receiver.is_closed()));
+        Ok(())
     }
 }

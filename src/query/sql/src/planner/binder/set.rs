@@ -19,9 +19,6 @@ use databend_common_ast::ast::SetValues;
 use databend_common_ast::ast::Statement;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Constant;
-use databend_common_expression::ConstantFolder;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::BindContext;
 use super::Binder;
@@ -63,15 +60,11 @@ impl Binder {
                     let mut results = Vec::with_capacity(exprs.len());
                     for expr in exprs.iter() {
                         let (scalar, _) = *type_checker.resolve(expr.as_ref())?;
-                        let expr = scalar.as_expr()?;
-                        let (new_expr, _) = ConstantFolder::fold(
-                            &expr,
-                            &self.ctx.get_function_context()?,
-                            &BUILTIN_FUNCTIONS,
-                        );
-                        let Constant { scalar, .. } = new_expr.into_constant().map_err(|_| {
-                            ErrorCode::SemanticError("value must be constant value")
-                        })?;
+                        let (scalar, _) = scalar
+                            .constant_value(&self.ctx.get_function_context()?)
+                            .ok_or_else(|| {
+                                ErrorCode::SemanticError("value must be constant value")
+                            })?;
                         results.push(scalar);
                     }
                     SetScalarsOrQuery::VarValue(results)

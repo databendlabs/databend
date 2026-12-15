@@ -177,7 +177,7 @@ where DatabasesTable<WITH_HISTORY>: HistoryAware
                                     })
                                     .await
                                     .ok()
-                                    .and_then(|ownership| ownership.map(|o| o.role.clone())),
+                                    .and_then(|ownership| ownership.map(|o| o.role)),
                             );
                             dropped_on.push(
                                 db_history
@@ -232,7 +232,7 @@ where DatabasesTable<WITH_HISTORY>: HistoryAware
                                 })
                                 .await
                                 .ok()
-                                .and_then(|ownership| ownership.map(|o| o.role.clone())),
+                                .and_then(|ownership| ownership.map(|o| o.role)),
                         );
                         dropped_on
                             .push(db.get_db_info().meta.drop_on.map(|v| v.timestamp_micros()));
@@ -272,7 +272,7 @@ where DatabasesTable<WITH_HISTORY>: HistoryAware
                             })
                             .await
                             .ok()
-                            .and_then(|ownership| ownership.map(|o| o.role.clone())),
+                            .and_then(|ownership| ownership.map(|o| o.role)),
                     );
                     dropped_on.push(db.get_db_info().meta.drop_on.map(|v| v.timestamp_micros()));
                 }

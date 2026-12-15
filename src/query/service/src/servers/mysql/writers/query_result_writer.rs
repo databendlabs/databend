@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::parser::SqlSecrets;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column as ExprColumn;
@@ -71,6 +72,8 @@ impl QueryResult {
 pub struct DFQueryResultWriter<'a, W: AsyncWrite + Send + Unpin> {
     inner: Option<QueryResultWriter<'a, W>>,
     session: Arc<Session>,
+    // Values to scrub from the logged error; the client gets it as is.
+    log_secrets: SqlSecrets,
 }
 
 fn write_field<W: AsyncWrite + Unpin>(
@@ -109,6 +112,7 @@ fn convert_field_type(field: &DataField) -> Result<ColumnType> {
         DataType::Date => Ok(ColumnType::MYSQL_TYPE_DATE),
         DataType::Timestamp => Ok(ColumnType::MYSQL_TYPE_DATETIME),
         DataType::TimestampTz => Ok(ColumnType::MYSQL_TYPE_DATETIME),
+        DataType::TimestampNtz => Ok(ColumnType::MYSQL_TYPE_DATETIME),
         DataType::Array(_) => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
         DataType::Map(_) => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
         DataType::Bitmap => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
@@ -119,6 +123,7 @@ fn convert_field_type(field: &DataField) -> Result<ColumnType> {
         DataType::Decimal(_) => Ok(ColumnType::MYSQL_TYPE_DECIMAL),
         DataType::Interval => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
         DataType::Vector(_) => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
+        DataType::AggregateState(_) => Ok(ColumnType::MYSQL_TYPE_VARCHAR),
         _ => Err(ErrorCode::Unimplemented(format!(
             "Unsupported column type:{:?}",
             field.data_type()
@@ -143,7 +148,8 @@ fn compute_length(data_type: &DataType) -> u32 {
         },
         DataType::Decimal(size) => size.precision() as u32,
         DataType::Date => 10,
-        DataType::Timestamp => 26,
+        // A timezone offset can move a valid UTC timestamp into local year 10000.
+        DataType::Timestamp | DataType::TimestampNtz => 28,
         DataType::Interval => 64,
         DataType::Geometry | DataType::Geography => 1024,
         DataType::Vector(_) => 1024,
@@ -162,6 +168,7 @@ fn compute_length(data_type: &DataType) -> u32 {
         DataType::Nullable(inner) => compute_length(inner),
         DataType::Generic(_) => 1024,
         DataType::TimestampTz => 1024,
+        DataType::AggregateState(state) => compute_length(state.physical_type()),
     }
 }
 
@@ -207,7 +214,13 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
         DFQueryResultWriter::<'a, W> {
             inner: Some(inner),
             session,
+            log_secrets: SqlSecrets::default(),
         }
+    }
+
+    /// Credentials of the query, scrubbed from logged errors.
+    pub fn set_log_secrets(&mut self, secrets: SqlSecrets) {
+        self.log_secrets = secrets;
     }
 
     #[async_backtrace::framed]
@@ -249,7 +262,7 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
                     self.session.txn_mgr().lock().set_fail();
                     dataset_writer
                         .error(
-                            ErrorKind::ER_UNKNOWN_ERROR,
+                            mysql_error_kind(&e),
                             format!(
                                 "dataset write failed: {}",
                                 e.display_with_sql(&query_result.sql)
@@ -292,7 +305,7 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
                             self.session.txn_mgr().lock().set_fail();
                             row_writer
                                 .finish_error(
-                                    ErrorKind::ER_UNKNOWN_ERROR,
+                                    mysql_error_kind(&e),
                                     &e.display_with_sql(&query_result.sql).to_string().as_bytes(),
                                 )
                                 .await?;
@@ -309,7 +322,7 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
                         .consume_convert_to_full()
                         .take_columns()
                         .into_iter()
-                        .map(|column| column.into_column().unwrap())
+                        .map(|column| column.into_column().unwrap().decode_owned())
                         .collect::<Vec<_>>();
 
                     for row_index in 0..num_rows {
@@ -388,27 +401,48 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
     #[async_backtrace::framed]
     async fn err(&self, error: &ErrorCode, writer: QueryResultWriter<'a, W>) -> Result<()> {
         self.session.txn_mgr().lock().set_fail();
-        if error.code() != ErrorCode::ABORTED_QUERY && error.code() != ErrorCode::ABORTED_SESSION {
-            error!("OnQuery Error: {:?}", error);
-            writer
-                .error(ErrorKind::ER_UNKNOWN_ERROR, error.to_string().as_bytes())
-                .await?;
-        } else {
-            writer
-                .error(
-                    ErrorKind::ER_ABORTING_CONNECTION,
-                    error.to_string().as_bytes(),
-                )
-                .await?;
+        if !error.is_abort() || error.is_abort_propagation() {
+            error!(
+                "OnQuery Error: {}",
+                self.log_secrets.scrub(&format!("{error:?}"))
+            );
         }
-
+        writer
+            .error(mysql_error_kind(error), error.to_string().as_bytes())
+            .await?;
         Ok(())
+    }
+}
+
+fn mysql_error_kind(error: &ErrorCode) -> ErrorKind {
+    match error.code() {
+        ErrorCode::ABORTED_SESSION => ErrorKind::ER_ABORTING_CONNECTION,
+        ErrorCode::SERVER_SHUTDOWN => ErrorKind::ER_SERVER_SHUTDOWN,
+        ErrorCode::QUERY_KILLED => ErrorKind::ER_QUERY_INTERRUPTED,
+        // opensrv-mysql currently has no 3024 and cannot override SQLSTATE.
+        // Use a non-connection error; the Databend code remains in the message.
+        _ => ErrorKind::ER_UNKNOWN_ERROR,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mysql_query_stop_errors() {
+        for (error, errno, state) in [
+            (ErrorCode::QueryKilled(""), 1317, b"70100"),
+            (ErrorCode::QueryTimeout(""), 1105, b"HY000"),
+            (ErrorCode::QueryKilledForMemory(""), 1105, b"HY000"),
+            (ErrorCode::ServerShutdown(""), 1053, b"08S01"),
+            (ErrorCode::AbortedSession(""), 1152, b"08S01"),
+            (ErrorCode::aborting(), 1105, b"HY000"),
+        ] {
+            let kind = mysql_error_kind(&error);
+            assert_eq!((kind as u16, kind.sqlstate()), (errno, state), "{error}");
+        }
+    }
 
     #[test]
     fn test_make_column_flags_for_null() {

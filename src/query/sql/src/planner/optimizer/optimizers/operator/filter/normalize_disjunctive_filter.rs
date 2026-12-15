@@ -16,7 +16,7 @@ use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use itertools::Itertools;
 
-use crate::binder::split_conjunctions;
+use crate::binder::into_conjunctions;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
 use crate::plans::ScalarExpr;
@@ -39,11 +39,11 @@ impl NormalizeDisjunctiveFilterOptimizer {
         for predicate in predicates.iter() {
             let predicate_scalar = predicate_scalar(predicate);
             let rewritten_predicate_scalar = rewrite_predicate_ors(predicate_scalar);
-            rewritten_predicates.push(normalize_predicate_scalar(rewritten_predicate_scalar));
+            rewritten_predicates.push(normalize_predicate_scalar(rewritten_predicate_scalar)?);
         }
-        let mut split_predicates: Vec<ScalarExpr> = Vec::with_capacity(rewritten_predicates.len());
-        for predicate in rewritten_predicates.iter() {
-            split_predicates.extend_from_slice(&split_conjunctions(predicate));
+        let mut split_predicates = Vec::with_capacity(rewritten_predicates.len());
+        for predicate in rewritten_predicates {
+            split_predicates.extend(into_conjunctions(predicate));
         }
         Ok(split_predicates)
     }
@@ -106,28 +106,18 @@ fn predicate_scalar(scalar: &ScalarExpr) -> PredicateScalar {
 }
 
 #[recursive::recursive]
-fn normalize_predicate_scalar(predicate_scalar: PredicateScalar) -> ScalarExpr {
-    match predicate_scalar {
-        PredicateScalar::And(args) => {
-            assert!(args.len() >= 2);
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "and_filters".to_string(),
-                params: vec![],
-                arguments: args.into_iter().map(normalize_predicate_scalar).collect(),
-            })
-        }
-        PredicateScalar::Or(args) => {
-            assert!(args.len() >= 2);
-            ScalarExpr::FunctionCall(FunctionCall {
-                span: None,
-                func_name: "or_filters".to_string(),
-                params: vec![],
-                arguments: args.into_iter().map(normalize_predicate_scalar).collect(),
-            })
-        }
-        PredicateScalar::Other(expr) => *expr,
-    }
+fn normalize_predicate_scalar(predicate_scalar: PredicateScalar) -> Result<ScalarExpr> {
+    let (func_name, args) = match predicate_scalar {
+        PredicateScalar::And(args) => ("and_filters", args),
+        PredicateScalar::Or(args) => ("or_filters", args),
+        PredicateScalar::Other(expr) => return Ok(*expr),
+    };
+    assert!(args.len() >= 2);
+    let args = args
+        .into_iter()
+        .map(normalize_predicate_scalar)
+        .collect::<Result<_>>()?;
+    Ok(FunctionCall::new(None, func_name, vec![], args)?.into())
 }
 
 #[cfg(test)]
@@ -152,19 +142,17 @@ mod tests {
     }
 
     fn binary_filter(func_name: &str, lhs: ScalarExpr, rhs: ScalarExpr) -> ScalarExpr {
-        ScalarExpr::FunctionCall(FunctionCall {
-            span: None,
-            func_name: func_name.to_string(),
-            params: vec![],
-            arguments: vec![lhs, rhs],
-        })
+        ScalarExpr::FunctionCall(
+            FunctionCall::new(None, func_name.to_string(), vec![], vec![lhs, rhs]).unwrap(),
+        )
     }
 
     #[test]
     fn test_normalize_predicate_scalar_keeps_flat_filters() {
         let mut expr = bool_constant(false);
         for i in 0..256 {
-            let term = binary_filter("and", bool_constant(true), int_constant(i));
+            let distinct = binary_filter("eq", int_constant(i), int_constant(0));
+            let term = binary_filter("and", bool_constant(true), distinct);
             expr = binary_filter("or", expr, term);
         }
 

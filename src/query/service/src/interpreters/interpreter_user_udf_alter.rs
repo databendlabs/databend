@@ -15,6 +15,8 @@
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_meta_app::principal::UDFDefinition;
+use databend_common_sql::planner::UDFValidator;
 use databend_common_sql::plans::AlterUDFPlan;
 use databend_common_users::UserApiProvider;
 use log::debug;
@@ -49,17 +51,35 @@ impl Interpreter for AlterUserUDFScript {
 
     #[fastrace::trace]
     #[async_backtrace::framed]
-    async fn execute2(&self) -> Result<PipelineBuildResult> {
-        // Alter udf only modify the UserDefinedFunction, no need to modify ownership.
-        debug!("ctx.id" = self.ctx.get_id().as_str(); "alter_user_udf_execute");
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            // Alter udf only modify the UserDefinedFunction, no need to modify ownership.
+            debug!("ctx.id" = self.ctx.get_id().as_str(); "alter_user_udf_execute");
 
-        let plan = self.plan.clone();
+            let plan = self.plan.clone();
 
-        let tenant = self.ctx.get_tenant();
-        UserApiProvider::instance()
-            .update_udf(&tenant, plan.udf)
-            .await?;
+            let tenant = self.ctx.get_tenant();
+            if let UDFDefinition::UDFServer(server) = &plan.udf.definition
+                && !server.external_access_integrations.is_empty()
+            {
+                UDFValidator::verify_server(self.ctx.as_ref(), &plan.udf.name, server).await?;
+            }
+            let integrations = plan.udf.definition.external_access_integrations();
+            if !integrations.is_empty()
+                && matches!(
+                    &plan.udf.definition,
+                    UDFDefinition::UDFScript(_) | UDFDefinition::UDAFScript(_)
+                )
+            {
+                UserApiProvider::instance()
+                    .validate_external_access_bindings(&tenant, integrations)
+                    .await?;
+            }
+            UserApiProvider::instance()
+                .update_udf(&tenant, plan.udf)
+                .await?;
 
-        Ok(PipelineBuildResult::create())
+            Ok(PipelineBuildResult::create())
+        })
     }
 }

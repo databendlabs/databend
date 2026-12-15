@@ -64,17 +64,24 @@ impl SegmentPruner {
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
 
         for segment_location in segment_locs {
+            self.pruning_ctx.check_aborting()?;
             let info = pruning_cost
                 .measure_async(
                     PruningCostKind::SegmentsRead,
-                    T::SegmentReader::read_compact_segment_through_cache(
+                    T::SegmentReader::read_compact_segment(
                         self.pruning_ctx.dal.clone(),
                         segment_location.location.clone(),
                         &self.projection,
                         self.table_schema.clone(),
+                        self.pruning_ctx.ctx.cache_policy(),
                     ),
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    self.pruning_ctx
+                        .file_owner
+                        .missing_file_error("Segment file", err)
+                })?;
 
             let total_bytes = info.summary().uncompressed_byte_size;
             // Perf.
@@ -87,13 +94,16 @@ impl SegmentPruner {
 
             let range_input = RangeIndexInput::new(
                 &info.summary().col_stats,
+                info.summary().row_count,
                 info.summary().spatial_stats.as_ref(),
             );
             if pruning_cost.measure(PruningCostKind::SegmentsRange, || {
                 self.pruning_ctx
                     .partition_pruner
                     .as_ref()
-                    .is_none_or(|pruner| pruner.should_keep(info.summary().cluster_stats.as_ref()))
+                    .is_none_or(|pruner| {
+                        pruner.should_keep(info.summary().partition_stats.as_ref())
+                    })
                     && range_pruner.should_keep(&range_input, None)
             }) {
                 // Perf.

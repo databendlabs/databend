@@ -28,10 +28,9 @@ use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
+use databend_common_expression::FilterExecutor;
 use databend_common_expression::FromData;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableDataType;
@@ -40,7 +39,6 @@ use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::expr::*;
-use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt32Type;
@@ -48,6 +46,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures::stream;
@@ -65,6 +64,7 @@ use crate::io::read::meta::read_thrift_file_metadata;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
+use crate::table_functions::check_shared_table_select;
 use crate::table_functions::string_literal;
 
 pub struct FuseEncodingArgs {
@@ -142,13 +142,30 @@ impl SimpleArgFunc for FuseEncoding {
             .list_tables()
             .await?;
 
-        let fuse_tables = tbls
-            .iter()
-            .map(|tbl| {
-                let tbl = FuseTable::try_from_table(tbl.as_ref()).unwrap();
-                tbl
-            })
-            .collect::<Vec<_>>();
+        let mut fuse_tables = Vec::new();
+        for tbl in &tbls {
+            if args
+                .table_name
+                .as_ref()
+                .is_some_and(|name| name != tbl.name())
+            {
+                continue;
+            }
+            if let Err(err) = check_shared_table_select(
+                ctx.as_ref(),
+                CATALOG_DEFAULT,
+                &args.database_name,
+                tbl.as_ref(),
+            )
+            .await
+            {
+                if args.table_name.is_none() && err.code() == ErrorCode::PERMISSION_DENIED {
+                    continue;
+                }
+                return Err(err);
+            }
+            fuse_tables.push(FuseTable::try_from_table(tbl.as_ref())?);
+        }
 
         let filters = plan.push_downs.as_ref().and_then(|x| x.filters.clone());
         FuseEncodingImpl::new(
@@ -233,17 +250,17 @@ impl<'a> FuseEncodingImpl<'a> {
 
         let data_block = self.to_block(&rows).await?;
         let result = if let Some(filter) = self.filters.as_ref().map(|f| &f.filter) {
-            let func_ctx = FunctionContext::default();
-            let evaluator = Evaluator::new(&data_block, &func_ctx, &BUILTIN_FUNCTIONS);
-            let filter = evaluator
-                .run(&as_expr(
-                    filter,
-                    &BUILTIN_FUNCTIONS,
-                    &FuseEncodingImpl::schema(),
-                ))?
-                .try_downcast::<BooleanType>()
-                .unwrap();
-            data_block.filter_boolean_value(&filter)?
+            let filter = as_expr(filter, &BUILTIN_FUNCTIONS, &FuseEncodingImpl::schema());
+            let num_rows = data_block.num_rows();
+            FilterExecutor::new(
+                filter,
+                self.ctx.get_function_context()?,
+                num_rows,
+                None,
+                &BUILTIN_FUNCTIONS,
+                true,
+            )
+            .filter(data_block)?
         } else {
             data_block
         };
@@ -299,10 +316,15 @@ impl<'a> FuseEncodingImpl<'a> {
     }
 
     #[async_backtrace::framed]
+    /// `group_chunk_offsets` is set for a group file of a split block: the file only serves
+    /// these columns, and their chunks are found by offset, as the file holds a subset of the
+    /// table columns.
+    #[allow(clippy::too_many_arguments)]
     async fn collect_parquet_block_rows_from_meta(
         operator: Operator,
         location: String,
         file_size: u64,
+        group_chunk_offsets: Option<HashMap<ColumnId, u64>>,
         storage_format: FuseStorageFormat,
         table_name: Arc<String>,
         fields: Arc<Vec<TableField>>,
@@ -329,12 +351,31 @@ impl<'a> FuseEncodingImpl<'a> {
                 continue;
             }
             let column_id = field.column_id;
-            let Some(column_idx) = column_id_to_index.get(&column_id) else {
-                continue;
-            };
-            let Some(column_chunk) = columns.get(*column_idx) else {
-                // Missing column caused by schema evolutions
-                continue;
+            let column_chunk = match &group_chunk_offsets {
+                Some(offsets) => {
+                    let Some(offset) = offsets.get(&column_id) else {
+                        continue;
+                    };
+                    let Some(column_chunk) =
+                        columns.iter().find(|chunk| chunk.byte_range().0 == *offset)
+                    else {
+                        return Err(ErrorCode::ParquetFileInvalid(format!(
+                            "column group {location} has no chunk at offset {offset} for column {}",
+                            field.name()
+                        )));
+                    };
+                    column_chunk
+                }
+                None => {
+                    let Some(column_idx) = column_id_to_index.get(&column_id) else {
+                        continue;
+                    };
+                    let Some(column_chunk) = columns.get(*column_idx) else {
+                        // Missing column caused by schema evolutions
+                        continue;
+                    };
+                    column_chunk
+                }
             };
             let compressed_size = u64::try_from(column_chunk.compressed_size()).map_err(|_| {
                 ErrorCode::ParquetFileInvalid(format!(
@@ -399,13 +440,28 @@ impl<'a> FuseEncodingImpl<'a> {
 
         for chunk in snapshot.segments.chunks(chunk_size) {
             let segments = segments_io
-                .read_segments::<SegmentInfo>(chunk, false)
+                .read_segments::<SegmentInfo>(chunk, CachePolicy::READ_ONLY)
                 .await?;
             let mut block_locations = Vec::new();
             for segment in segments {
                 let segment = segment?;
                 for block in segment.blocks.iter() {
-                    block_locations.push((block.location.0.clone(), block.file_size));
+                    if !block.is_split() {
+                        block_locations.push((block.location.0.clone(), block.file_size, None));
+                        continue;
+                    }
+                    for group in &block.column_groups {
+                        let offsets = group
+                            .leaf_column_metas
+                            .iter()
+                            .map(|(id, meta)| (*id, meta.offset_length().0))
+                            .collect();
+                        block_locations.push((
+                            group.location.0.clone(),
+                            group.file_size,
+                            Some(offsets),
+                        ));
+                    }
                 }
             }
 
@@ -419,7 +475,7 @@ impl<'a> FuseEncodingImpl<'a> {
             let table_name_arc = table_name.clone();
             let column_name_filter_arc = column_name_filter.clone();
             let mut block_stream = stream::iter(block_locations.into_iter().map(
-                move |(location, file_size)| {
+                move |(location, file_size, group_chunk_offsets)| {
                     let operator = table_operator.clone();
                     let fields = fields_arc.clone();
                     let column_id_to_index = column_id_to_index_arc.clone();
@@ -430,6 +486,7 @@ impl<'a> FuseEncodingImpl<'a> {
                             operator,
                             location,
                             file_size,
+                            group_chunk_offsets,
                             storage_format,
                             table_name,
                             fields,
@@ -618,7 +675,7 @@ pub fn as_expr(
                 span: *span,
                 name: name.clone(),
                 args,
-                lambda_expr: lambda_expr.clone(),
+                lambda_expr: Box::new(lambda_expr.as_expr(fn_registry)),
                 lambda_display: lambda_display.clone(),
                 return_type: return_type.clone(),
             }

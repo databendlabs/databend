@@ -29,7 +29,9 @@ use derive_visitor::VisitorMut;
 
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use crate::ColumnEntry;
 use crate::binder::NameResolutionResult;
+use crate::binder::missing_masking_policy_hint;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
@@ -37,11 +39,11 @@ use crate::plans::ScalarExpr;
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    pub(super) fn resolve_column_ref(
-        &mut self,
-        span: Span,
+    /// Resolve the name of a column reference.
+    pub(super) fn resolve_column_name(
+        &self,
         column_ref: &ColumnRef,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
+    ) -> Result<NameResolutionResult> {
         let ColumnRef {
             database,
             table,
@@ -53,15 +55,20 @@ where A: TypeCheckAdapter
         let table = table
             .as_ref()
             .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
-        let result = match ident {
+        Ok(match ident {
             ColumnID::Name(ident) => {
                 let column = normalize_identifier(ident, self.name_resolution_ctx);
-                self.bind_context.resolve_name_with_alias_fallback(
+                if database.is_none()
+                    && table.is_none()
+                    && let Some(param) = self.lambda_param(&column.name)
+                {
+                    return Ok(NameResolutionResult::Column(param.clone()));
+                }
+                self.bind_context.resolve_name(
                     database.as_deref(),
                     table.as_deref(),
                     &column,
                     self.aliases,
-                    self.fallback_aliases,
                     self.name_resolution_ctx,
                 )?
             }
@@ -71,11 +78,53 @@ where A: TypeCheckAdapter
                 table.as_deref(),
                 pos.pos,
             )?,
-        };
+        })
+    }
+
+    pub(super) fn resolve_column_ref(
+        &mut self,
+        span: Span,
+        column_ref: &ColumnRef,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let database = column_ref
+            .database
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
+        let table = column_ref
+            .table
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
+        let result = self.resolve_column_name(column_ref)?;
 
         let (scalar, data_type) = match result {
             NameResolutionResult::Column(column) => {
+                // A path expression constructs virtual bindings internally. An SQL identifier
+                // must not expose those raw bindings after a policy or WHERE created them.
+                let raw_masked_virtual = {
+                    let metadata = self.metadata.read();
+                    match metadata.columns().get(column.index.as_usize()) {
+                        Some(ColumnEntry::VirtualColumn(virtual_column)) => metadata
+                            .table(virtual_column.table_index)
+                            .table()
+                            .get_table_info()
+                            .meta
+                            .column_mask_policy_columns_ids
+                            .contains_key(&virtual_column.source_column_id),
+                        _ => false,
+                    }
+                };
+                if raw_masked_virtual {
+                    return Err(ErrorCode::SemanticError(
+                        "Internal virtual columns of masked columns cannot be referenced by name",
+                    )
+                    .set_span(span));
+                }
                 if let Some(virtual_expr) = column.virtual_expr {
+                    if self.forbid_virtual_computed_column {
+                        return Err(ErrorCode::SemanticError(
+                            "TTL expression must not reference a virtual computed column",
+                        ));
+                    }
                     let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                     let expr = parse_expr(&sql_tokens, self.dialect)?;
                     return self.resolve(&expr);
@@ -83,7 +132,8 @@ where A: TypeCheckAdapter
                     // Fast path: Check if table has any masking policies at all before doing expensive async work
                     // BUT: skip masking policy application if we're already resolving a masking policy expression
                     // to prevent infinite recursion (e.g., policy references the masked column itself)
-                    let has_masking_policy = !self.in_masking_policy
+                    let has_masking_policy = self.apply_masking_policy
+                        && !self.in_masking_policy
                         // Does this column reference a table with masking policy?
                         && column
                             .table_index
@@ -134,6 +184,12 @@ where A: TypeCheckAdapter
                                         .iter()
                                         .find(|f| f.name == column.column_name)
                                         .and_then(|field| {
+                                            if self.masking_where_aliases.is_some()
+                                                && table_info.meta.masking_where_use_unmasked_value.contains(&field.column_id)
+                                                && matches!(metadata.columns().get(column.index.as_usize()), Some(ColumnEntry::BaseTableColumn(_)))
+                                            {
+                                                return None;
+                                            }
                                             table_info
                                                 .meta
                                                 .column_mask_policy_columns_ids
@@ -168,6 +224,7 @@ where A: TypeCheckAdapter
                         }
                     }
 
+                    self.check_grouping_column(span, &column)?;
                     let data_type = *column.data_type.clone();
                     (BoundColumnRef { span, column }.into(), data_type)
                 }
@@ -180,13 +237,66 @@ where A: TypeCheckAdapter
                     None,
                     true,
                 )?;
+                if let Some(scope) = &mut self.bind_context.grouping_key_scope {
+                    scope.input_columns.insert(column.index);
+                }
+                self.check_grouping_column(span, &column)?;
                 let data_type = *column.data_type.clone();
                 (BoundColumnRef { span, column }.into(), data_type)
             }
-            NameResolutionResult::Alias { scalar, .. } => (scalar.clone(), scalar.data_type()?),
+            NameResolutionResult::Alias {
+                alias,
+                scalar,
+                index,
+            } => {
+                if let Some(result) = self.resolve_masking_where_alias(span, &alias) {
+                    return result;
+                }
+                let scalar = self.resolve_grouped_alias(index, scalar)?;
+                let data_type = scalar.data_type().into_owned();
+                (scalar, data_type)
+            }
+            NameResolutionResult::SelectItems { alias, positions } => {
+                if let Some(result) = self.resolve_masking_where_alias(span, &alias) {
+                    return result;
+                }
+                let scalar = self.resolve_pre_aggregate_alias(span, &alias, &positions)?;
+                let data_type = scalar.data_type().into_owned();
+                (scalar, data_type)
+            }
         };
 
         Ok(Box::new((scalar, data_type)))
+    }
+
+    /// In a SELECT WHERE that uses unmasked values, an alias stands for its
+    /// expression bound in place, see `Binder::bind_select_where`.
+    fn resolve_masking_where_alias(
+        &mut self,
+        span: Span,
+        alias: &str,
+    ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
+        if self.in_masking_policy {
+            return None;
+        }
+        let (arena, aliases) = self.masking_where_aliases?;
+        let root = aliases
+            .iter()
+            .find(|(name, _)| name == alias)
+            .map(|(_, root)| *root)?;
+        if self
+            .resolving_masking_where_aliases
+            .iter()
+            .any(|name| name == alias)
+        {
+            return Some(Err(
+                ErrorCode::SemanticError("Recursive WHERE alias").set_span(span)
+            ));
+        }
+        self.resolving_masking_where_aliases.push(alias.to_string());
+        let result = self.resolve_checked_core(arena, root);
+        self.resolving_masking_where_aliases.pop();
+        Some(result)
     }
 
     /// Get masking policy expression for a column reference
@@ -226,6 +336,13 @@ where A: TypeCheckAdapter
                                 policy_info.policy_id,
                                 policy_info.columns_ids.clone(),
                                 table_schema,
+                                missing_masking_policy_hint(
+                                    self.dialect,
+                                    table_entry.database(),
+                                    table_entry.name(),
+                                    &column_binding.column_name,
+                                    policy_info.policy_id,
+                                ),
                             )
                         })
                 } else {
@@ -233,13 +350,20 @@ where A: TypeCheckAdapter
                 }
             }; // metadata lock is released here
 
-            if let Some((policy_id, using_columns, table_schema)) = policy_data {
+            if let Some((policy_id, using_columns, table_schema, missing_policy_hint)) = policy_data
+            {
                 let Some(cached) = self.adapter.resolve_data_mask_policy(policy_id).map_err(
                     |err| {
-                        ErrorCode::UnknownMaskPolicy(format!(
+                        let policy_missing = err.code() == ErrorCode::UNKNOWN_MASK_POLICY;
+                        let err = ErrorCode::UnknownMaskPolicy(format!(
                             "Failed to load masking policy (id: {policy_id}) for column '{}': {err}. Query denied to prevent potential data leakage. Please verify the policy still exists and meta service is available",
                              column_binding.column_name
-                        ))
+                        ));
+                        if policy_missing {
+                            err.add_message_back(&missing_policy_hint)
+                        } else {
+                            err
+                        }
                     },
                 )?
                 else {

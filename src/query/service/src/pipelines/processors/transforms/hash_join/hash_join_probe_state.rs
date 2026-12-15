@@ -34,16 +34,15 @@ use databend_common_expression::HashMethodKind;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::arrow::and_validities;
-use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::with_join_hash_method;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_hashtable::Interval;
 use databend_common_pipeline::core::check_interrupt;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use tokio::sync::Barrier;
 
+use super::PendingProbe;
 use super::ProbeState;
 use super::ProcessState;
 use crate::pipelines::processors::HashJoinState;
@@ -57,11 +56,6 @@ use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtable
 use crate::sessions::QueryContext;
 use crate::sql::planner::plans::JoinType;
 
-// ({(Interval,prefix),(Interval,repfix),...},chunk_idx)
-// 1.The Interval is the partial unmodified interval offset in chunks.
-// 2.Prefix is segment_idx_block_id
-// 3.chunk_idx: the index of correlated chunk in chunks.
-pub type MergeIntoChunkPartialUnmodified = (Vec<(Interval, u64)>, u64);
 /// Define some shared states for all hash join probe threads.
 pub struct HashJoinProbeState {
     pub(crate) ctx: Arc<QueryContext>,
@@ -75,6 +69,10 @@ pub struct HashJoinProbeState {
     /// When the counter is 0, it means all processors have finished their work.
     pub(crate) wait_probe_counter: AtomicUsize,
     pub(crate) next_round_counter: AtomicUsize,
+    /// Probe processors that have not finished yet, so the last one to finish
+    /// releases the hash table. Kept apart from `wait_probe_counter`, which a
+    /// final scan already counts down to zero before the processors finish.
+    pub(crate) unfinished_counter: AtomicUsize,
     /// The barrier is used to synchronize probe side processors.
     pub(crate) barrier: Barrier,
     /// The schema of probe side.
@@ -87,9 +85,6 @@ pub struct HashJoinProbeState {
     /// Todo(xudong): add more detailed comments for the following fields.
     /// Final scan tasks
     pub(crate) final_scan_tasks: RwLock<VecDeque<usize>>,
-    /// for merge into target as build side.
-    pub(crate) merge_into_final_partial_unmodified_scan_tasks:
-        RwLock<VecDeque<MergeIntoChunkPartialUnmodified>>,
     pub(crate) mark_scan_map_lock: Mutex<()>,
     /// Hash method
     pub(crate) hash_method: HashMethodKind,
@@ -135,11 +130,11 @@ impl HashJoinProbeState {
             processor_count,
             wait_probe_counter: AtomicUsize::new(0),
             next_round_counter: AtomicUsize::new(0),
+            unfinished_counter: AtomicUsize::new(0),
             barrier,
             probe_schema,
             probe_projections: probe_projections.clone(),
             final_scan_tasks: RwLock::new(VecDeque::new()),
-            merge_into_final_partial_unmodified_scan_tasks: RwLock::new(VecDeque::new()),
             mark_scan_map_lock: Mutex::new(()),
             hash_method: method,
             build_projections: build_projections.clone(),
@@ -148,28 +143,30 @@ impl HashJoinProbeState {
 
     /// Probe the hash table and retrieve matched rows as DataBlocks.
     pub fn probe(&self, input: DataBlock, probe_state: &mut ProbeState) -> Result<Vec<DataBlock>> {
-        match self.hash_join_state.hash_join_desc.join_type {
-            JoinType::Cross => self.cross_join(input, probe_state),
-            _ => self.probe_join(input, probe_state),
+        if self.hash_join_state.probes_all_pairs() {
+            self.cross_join(input, probe_state)
+        } else {
+            self.probe_join(input, probe_state)
         }
     }
 
     pub fn next_probe(&self, probe_state: &mut ProbeState) -> Result<Vec<DataBlock>> {
-        let process_state = probe_state.process_state.as_ref().unwrap();
+        let process_state = match probe_state.pending.take() {
+            Some(PendingProbe::Hash(process_state)) => process_state,
+            Some(PendingProbe::Cross(cursor)) => return self.next_cross_join(cursor, probe_state),
+            None => unreachable!("no pending probe"),
+        };
+        let keys_state = process_state.keys_state.clone();
+        probe_state.pending = Some(PendingProbe::Hash(process_state));
         let hash_table = unsafe { &*self.hash_join_state.hash_table.get() };
         with_join_hash_method!(|T| match hash_table {
             HashJoinHashTable::T(table) => {
                 // Build `keys` and get the hashes of `keys`.
-                let keys = table
-                    .hash_method
-                    .build_keys_accessor(process_state.keys_state.clone())?;
+                let keys = table.hash_method.build_keys_accessor(keys_state)?;
                 // Continue to probe hash table and process data blocks.
                 self.result_blocks(probe_state, keys, &table.hash_table)
             }
-            HashJoinHashTable::NestedLoop(_) => unreachable!(),
-            HashJoinHashTable::Null => Err(ErrorCode::AbortedQuery(
-                "Aborted query, because the hash table is uninitialized.",
-            )),
+            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
         })
     }
 
@@ -230,10 +227,7 @@ impl HashJoinProbeState {
         }
 
         let is_null_equal = &self.hash_join_state.hash_join_desc.is_null_equal;
-        let valids = if !Self::check_for_eliminate_valids(
-            self.hash_join_state.hash_join_desc.from_correlated_subquery,
-            &self.hash_join_state.hash_join_desc.join_type,
-        ) && probe_keys.iter().any(|expr| {
+        let valids = if probe_keys.iter().any(|expr| {
             let ty = expr.data_type();
             ty.is_nullable() || ty.is_null()
         }) {
@@ -327,12 +321,12 @@ impl HashJoinProbeState {
                     .build_keys_hashes(&keys_state, &mut probe_state.hashes);
                 let keys = table.hash_method.build_keys_accessor(keys_state.clone())?;
 
-                probe_state.process_state = Some(ProcessState {
+                probe_state.pending = Some(PendingProbe::Hash(ProcessState {
                     input,
                     probe_has_null,
                     keys_state,
                     next_idx: 0,
-                });
+                }));
 
                 // Perform a round of hash table probe.
                 probe_state.probe_with_selection = prefer_early_filtering;
@@ -378,34 +372,8 @@ impl HashJoinProbeState {
                 // Continue to probe hash table and process data blocks.
                 self.result_blocks(probe_state, keys, &table.hash_table)
             }
-            HashJoinHashTable::NestedLoop(_) => unreachable!(),
-            HashJoinHashTable::Null => Err(ErrorCode::AbortedQuery(
-                "Aborted query, because the hash table is uninitialized.",
-            )),
+            HashJoinHashTable::Null => Err(ErrorCode::Internal("Hash join table is uninitialized")),
         })
-    }
-
-    /// Checks if a join type can eliminate valids.
-    pub fn check_for_eliminate_valids(
-        from_correlated_subquery: bool,
-        join_type: &JoinType,
-    ) -> bool {
-        if !from_correlated_subquery {
-            return false;
-        }
-        matches!(
-            join_type,
-            JoinType::Inner
-                | JoinType::InnerAny
-                | JoinType::Full
-                | JoinType::Left
-                | JoinType::LeftAny
-                | JoinType::LeftSingle
-                | JoinType::LeftAnti
-                | JoinType::LeftSemi
-                | JoinType::LeftMark
-                | JoinType::RightMark
-        )
     }
 
     /// Checks if the join type need to use unmatched selection.
@@ -423,6 +391,7 @@ impl HashJoinProbeState {
     pub fn probe_attach(&self) {
         self.wait_probe_counter.fetch_add(1, Ordering::AcqRel);
         self.next_round_counter.fetch_add(1, Ordering::AcqRel);
+        self.unfinished_counter.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn probe_done(&self) -> Result<()> {
@@ -737,7 +706,7 @@ impl HashJoinProbeState {
             check_interrupt()?;
 
             let boolean_column = Column::Boolean(boolean_bit_map.into());
-            let marker_column = NullableColumn::new_column(boolean_column, validity.into());
+            let marker_column = boolean_column.wrap_nullable(Some(validity.into()));
             let marker_block = DataBlock::new_from_columns(vec![marker_column]);
             let build_block = self.hash_join_state.gather(
                 &build_indexes[0..build_indexes_idx],

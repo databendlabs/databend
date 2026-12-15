@@ -23,7 +23,6 @@ use std::io::Result;
 use anyhow::anyhow;
 use databend_common_ast::ast::Connection;
 use databend_common_ast::ast::UriLocation;
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserDefinedConnection;
 use databend_common_meta_app::storage::S3StorageClass;
@@ -42,10 +41,12 @@ use databend_common_meta_app::storage::StorageOssConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
+use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::STDIN_FD;
+use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
-use log::LevelFilter;
-use log::info;
+use databend_common_storage::ensure_secure_storage_params;
+use databend_common_storage::is_history_log_location;
 use opendal::Scheme;
 use opendal::raw::normalize_path;
 use opendal::raw::normalize_root;
@@ -79,6 +80,7 @@ fn parse_azure_params(l: &mut UriLocation, root: String) -> Result<StorageParams
             .unwrap_or_default(),
         account_key: l.connection.get("account_key").cloned().unwrap_or_default(),
         root,
+        allow_credential_chain: None,
         network_config: None,
     });
 
@@ -175,14 +177,6 @@ fn parse_s3_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
     }
     .to_string();
 
-    // Enable credential chain explicitly only in history-table scope.
-    let allow_credential_chain = ThreadTracker::capture_log_settings()
-        .is_some_and(|settings| settings.level == LevelFilter::Off)
-        .then(|| {
-            info!("Allow credential chain for history tables");
-            true
-        });
-
     let sp = StorageParams::S3(StorageS3Config {
         endpoint_url: endpoint,
         region,
@@ -193,7 +187,7 @@ fn parse_s3_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
         master_key,
         root,
         disable_credential_loader: false,
-        allow_credential_chain,
+        allow_credential_chain: None,
         enable_virtual_host_style,
         role_arn,
         external_id,
@@ -219,8 +213,9 @@ fn parse_gcs_params(l: &mut UriLocation, root: String) -> Result<StorageParams> 
     let sp = StorageParams::Gcs(StorageGcsConfig {
         endpoint_url: endpoint,
         bucket: l.name.clone(),
-        root: root.clone(),
+        root,
         credential: l.connection.get("credential").cloned().unwrap_or_default(),
+        allow_credential_chain: None,
         network_config: None,
     });
 
@@ -497,14 +492,16 @@ fn parse_huggingface_params(l: &mut UriLocation, root: String) -> Result<Storage
 pub async fn parse_storage_params_from_uri(
     l: &mut UriLocation,
     usage: &str,
-) -> Result<StorageParams> {
+    allow_insecure: bool,
+) -> databend_common_exception::Result<StorageParams> {
     if !l.path.ends_with('/') {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             anyhow!("path in URL must end with '/' {usage}. Got '{}'.", l.path),
-        ));
+        )
+        .into());
     }
-    Ok(parse_uri_location(l).await?.0)
+    Ok(parse_uri_location(l, allow_insecure).await?.0)
 }
 
 struct ParsedUriLocation {
@@ -540,17 +537,82 @@ fn parse_uri_location_parts(l: &UriLocation) -> Result<ParsedUriLocation> {
     })
 }
 
-pub async fn parse_uri_location(l: &mut UriLocation) -> Result<(StorageParams, String)> {
+/// Parses a URI location into storage params.
+///
+/// `allow_insecure` (`storage.allow_insecure`) is enforced before any endpoint
+/// of the location is contacted.
+pub async fn parse_uri_location(
+    l: &mut UriLocation,
+    allow_insecure: bool,
+) -> databend_common_exception::Result<(StorageParams, String)> {
+    let (sp, path) = build_uri_location(l)?;
+    // Storage trust is decided by comparing params with `log.history.storage`.
+    let is_history_log = is_history_log_location(&sp);
+    resolve_uri_location(sp, path, allow_insecure, is_history_log).await
+}
+
+/// Parses a location built from `log.history.storage`.
+///
+/// The location comes from server config, so it may use insecure storage and
+/// the ambient credential chain.
+pub async fn parse_history_log_uri_location(
+    l: &mut UriLocation,
+) -> databend_common_exception::Result<(StorageParams, String)> {
+    let (sp, path) = build_uri_location(l)?;
+    resolve_uri_location(sp, path, true, true).await
+}
+
+fn build_uri_location(
+    l: &mut UriLocation,
+) -> databend_common_exception::Result<(StorageParams, String)> {
     let parts = parse_uri_location_parts(l)?;
 
     if l.connection.get("connection_name").is_some() {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             anyhow!("can not use connection_name when create connection"),
-        ));
+        )
+        .into());
     }
 
-    parse_uri_location_resolved(l, parts).await
+    Ok(build_uri_storage_params(l, parts)?)
+}
+
+/// Checks and probes the params built from a location. `is_history_log`
+/// marks a location of the history log storage from server config.
+async fn resolve_uri_location(
+    sp: StorageParams,
+    path: String,
+    allow_insecure: bool,
+    is_history_log: bool,
+) -> databend_common_exception::Result<(StorageParams, String)> {
+    ensure_secure_storage_params(&sp, allow_insecure || is_history_log)?;
+    let sp = probe_uri_storage_params(sp).await?;
+    let sp = if is_history_log {
+        allow_credential_chain(sp)
+    } else {
+        sp
+    };
+    Ok((sp, path))
+}
+
+/// Allows the ambient credential chain on storage that supports it.
+fn allow_credential_chain(sp: StorageParams) -> StorageParams {
+    match sp {
+        StorageParams::S3(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::S3(cfg)
+        }
+        StorageParams::Gcs(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::Gcs(cfg)
+        }
+        StorageParams::Azblob(mut cfg) => {
+            cfg.allow_credential_chain = Some(true);
+            StorageParams::Azblob(cfg)
+        }
+        sp => sp,
+    }
 }
 
 pub fn apply_uri_connection(
@@ -584,7 +646,8 @@ pub fn apply_uri_connection(
     Ok(())
 }
 
-async fn parse_uri_location_resolved(
+/// Builds storage params from the location without contacting any endpoint.
+fn build_uri_storage_params(
     l: &mut UriLocation,
     parts: ParsedUriLocation,
 ) -> Result<(StorageParams, String)> {
@@ -621,9 +684,6 @@ async fn parse_uri_location_resolved(
             };
 
             // HTTP is special that we don't support dir, always return / instead.
-            check_storage_params_endpoints(&StorageParams::Http(cfg.clone()))
-                .await
-                .map_err(|err| Error::new(ErrorKind::InvalidInput, err.to_string()))?;
             return Ok((StorageParams::Http(cfg), "/".to_string()));
         }
         Scheme::Fs => {
@@ -644,33 +704,42 @@ async fn parse_uri_location_resolved(
         }
     };
 
+    Ok((sp, path))
+}
+
+async fn probe_uri_storage_params(sp: StorageParams) -> Result<StorageParams> {
     // Validate every endpoint URL exposed by the resolved StorageParams
     // (including secondary URLs such as OSS presign_endpoint_url) against the
     // egress policy. Centralising the check here keeps each per-scheme parser
     // free of policy knowledge and ensures new fields cannot silently bypass
     // it.
     //
-    // Run before sp.auto_detect(): the S3 auto-detect branch contacts the
-    // configured endpoint to discover the bucket region, so the policy must
-    // gate that call as well. auto_detect only mutates `region`, not the
-    // endpoint URL, so a single pre-check is sufficient.
+    // Run before auto_detect_storage_params(): the S3 auto-detect branch
+    // contacts the configured endpoint to discover the bucket region, so the
+    // policy must gate that call as well. auto_detect_storage_params only
+    // mutates `region`, not the endpoint URL. With the `External` scope it
+    // checks any other endpoint it contacts (the `AWS_REGION` regional
+    // endpoint) itself, so this single pre-check is sufficient here.
     check_storage_params_endpoints(&sp)
         .await
         .map_err(|err| Error::new(ErrorKind::InvalidInput, err.to_string()))?;
 
-    let sp = sp.auto_detect().await.map_err(|err| {
-        Error::new(
-            ErrorKind::InvalidInput,
-            anyhow!("storage params is invalid for it's auto detect failed for {err:?}"),
-        )
-    })?;
+    let sp = auto_detect_storage_params(sp, EndpointPolicyScope::External)
+        .await
+        .map_err(|err| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                anyhow!("storage params is invalid for it's auto detect failed for {err:?}"),
+            )
+        })?;
 
-    Ok((sp, path))
+    Ok(sp)
 }
 
 pub async fn get_storage_params_from_options(
     options: &BTreeMap<String, String>,
     resolved_connection: Option<UserDefinedConnection>,
+    allow_insecure: bool,
 ) -> databend_common_exception::Result<StorageParams> {
     let location = options
         .get("location")
@@ -694,8 +763,10 @@ pub async fn get_storage_params_from_options(
     } else {
         UriLocation::from_uri(location.to_string(), BTreeMap::new())?
     };
-    let sp =
-        parse_storage_params_from_uri(&mut location, "when loading/creating ICEBERG/DELTA table")
-            .await?;
-    Ok(sp)
+    parse_storage_params_from_uri(
+        &mut location,
+        "when loading/creating ICEBERG table",
+        allow_insecure,
+    )
+    .await
 }

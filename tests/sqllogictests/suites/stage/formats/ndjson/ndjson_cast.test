@@ -57,7 +57,7 @@ copy into ndjson_tuple_object_order from @data/ndjson/tuple_object_order.ndjson 
 ----
 ndjson/tuple_object_order.ndjson 2 0 NULL NULL
 
-query II?II?
+query IITIT
 select id, t:a, t:b, arr[1]:a, arr[1]:b from ndjson_tuple_object_order order by id
 ----
 1 10 x 20 y

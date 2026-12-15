@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::ops::Not;
+use std::sync::LazyLock;
 
 use databend_common_ast::Span;
 use databend_common_column::bitmap::Bitmap;
@@ -22,41 +22,54 @@ use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use itertools::Itertools;
-use jsonb::RawJsonb;
 use jsonb::Value as JsonbValue;
+use jsonb::jsonpath::JsonPath;
+use jsonb::jsonpath::parse_json_path;
 
 use crate::BlockEntry;
+use crate::EvalErrors;
+use crate::Function;
 use crate::FunctionContext;
 use crate::FunctionEval;
+use crate::FunctionID;
 use crate::FunctionRegistry;
-use crate::RemoteExpr;
+use crate::LikePattern;
 use crate::ScalarRef;
+use crate::SelectOp;
 use crate::block::DataBlock;
+use crate::cast_plan::CastCall;
+use crate::cast_plan::CastPlan;
+use crate::cast_plan::CastStep;
+use crate::cast_plan::resolve_cast_plan;
 use crate::expr::*;
 use crate::expression::Expr;
 use crate::function::EvalContext;
-use crate::type_check::check_function;
+use crate::kernels::has_nested_decimal;
+use crate::kernels::select_if_then_else;
 use crate::type_check::format_function_argument_mismatch_hint;
-use crate::type_check::get_simple_cast_function;
+use crate::types::BinaryColumn;
 use crate::types::BooleanType;
 use crate::types::DataType;
 use crate::types::DecimalColumn;
 use crate::types::DecimalDataType;
+use crate::types::DictColumn;
+use crate::types::EncodedColumn;
 use crate::types::F32;
 use crate::types::NullableType;
-use crate::types::NumberScalar;
 use crate::types::ReturnType;
 use crate::types::StringType;
 use crate::types::ValueType;
 use crate::types::VariantType;
-use crate::types::VectorDataType;
 use crate::types::VectorScalar;
 use crate::types::any::AnyType;
 use crate::types::array::ArrayColumn;
-use crate::types::boolean;
 use crate::types::nullable::NullableColumn;
-use crate::types::string::StringColumnBuilder;
+use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
+use crate::utils::display::truncated_display;
 use crate::utils::filter_helper::FilterHelpers;
+use crate::utils::json_path_transform::PathStep;
+use crate::utils::json_path_transform::replace_at_locations;
+use crate::utils::json_path_transform::select_locations;
 use crate::values::Column;
 use crate::values::ColumnBuilder;
 use crate::values::Scalar;
@@ -66,7 +79,7 @@ use crate::visitor::ValueVisitor;
 pub struct EvaluateOptions<'a> {
     pub selection: Option<&'a [u32]>,
     pub suppress_error: bool,
-    pub errors: Option<(MutableBitmap, String)>,
+    pub errors: Option<EvalErrors>,
     pub strict_eval: bool,
 }
 
@@ -101,6 +114,107 @@ impl<'a> EvaluateOptions<'a> {
     }
 }
 
+/// `bitmap` with the rows that `validity` marks as NULL unset.
+fn and_validity(bitmap: Bitmap, validity: Option<&Bitmap>) -> Bitmap {
+    match validity {
+        Some(validity) => &bitmap & validity,
+        None => bitmap,
+    }
+}
+
+/// Rows that failed in either bitmap; an unset bit is a failed row.
+fn and_failures(left: Option<Bitmap>, right: Option<Bitmap>) -> Option<Bitmap> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(&left & &right),
+        (left, right) => left.or(right),
+    }
+}
+
+/// `validity` without the rows that `failed` unsets. A failed scalar fails every row.
+fn exclude_failures(validity: Option<Bitmap>, failed: Option<&Bitmap>) -> Option<Bitmap> {
+    let Some(failed) = failed else {
+        return validity;
+    };
+    match validity {
+        Some(validity) if failed.len() == 1 && validity.len() != 1 => {
+            if failed.get_bit(0) {
+                Some(validity)
+            } else {
+                Some(Bitmap::new_constant(false, validity.len()))
+            }
+        }
+        Some(validity) => Some(&validity & failed),
+        None => Some(failed.clone()),
+    }
+}
+
+/// A scalar function call whose arguments are evaluated.
+struct EvaluatedCall<'a> {
+    span: Span,
+    id: &'a FunctionID,
+    function: &'a Function,
+    generics: &'a [DataType],
+    args: Vec<Value<AnyType>>,
+    /// The rows that the call runs for, of which the rows in `validity` are active.
+    num_rows: usize,
+    validity: Option<Bitmap>,
+    /// Whether the call runs once per entry of a dictionary argument.
+    dictionary_eval: bool,
+}
+
+/// The validity of the single row of `value` that a scalar became, when `is_scalar`: every active
+/// row of `validity` uses the scalar, so it is active when any of them is.
+fn scalar_row_validity(validity: Option<Bitmap>, is_scalar: bool) -> Option<Bitmap> {
+    match validity {
+        Some(validity) if is_scalar => Some(Bitmap::new_constant(validity.true_count() > 0, 1)),
+        validity => validity,
+    }
+}
+
+/// The rows, given by `offsets`, that have a failed nested value.
+fn row_failures(offsets: &[u64], failed: Option<Bitmap>) -> Option<Bitmap> {
+    let failed = failed?;
+    let rows = offsets
+        .windows(2)
+        .map(|row| (row[0]..row[1]).all(|idx| failed.get_bit(idx as usize)))
+        .collect::<Bitmap>();
+    (rows.null_count() > 0).then_some(rows)
+}
+
+/// The errors of nested values as errors of their rows, which `offsets` gives: a row fails when
+/// one of its values fails, and a row without values fails for none.
+fn row_errors(errors: Option<EvalErrors>, offsets: &[u64]) -> Option<EvalErrors> {
+    let errors = errors?;
+    let rows = offsets
+        .windows(2)
+        .map(|row| (row[0]..row[1]).all(|idx| !errors.is_failed(idx as usize)))
+        .collect::<MutableBitmap>();
+    (rows.null_count() > 0).then(|| EvalErrors::Rows(rows, errors.into_message()))
+}
+
+/// Adds the failed rows of `source` to `target`, which keeps its first message. Errors travel
+/// upward through nested calls while suppression is active, so both sibling arguments and
+/// parent calls accumulate instead of overwrite.
+fn merge_eval_errors(target: &mut Option<EvalErrors>, source: Option<EvalErrors>) {
+    let Some(source) = source else {
+        return;
+    };
+    *target = Some(match (target.take(), source) {
+        (None, source) => source,
+        (Some(EvalErrors::All(message)), _)
+        | (Some(EvalErrors::Rows(_, message)), EvalErrors::All(_)) => EvalErrors::All(message),
+        (Some(EvalErrors::Rows(valids, message)), EvalErrors::Rows(src_valids, _)) => {
+            debug_assert_eq!(valids.len(), src_valids.len());
+            EvalErrors::Rows(
+                (&Bitmap::from(valids) & &Bitmap::from(src_valids)).make_mut(),
+                message,
+            )
+        }
+    });
+}
+
+mod lambda;
+
 pub struct Evaluator<'a> {
     data_block: &'a DataBlock,
     func_ctx: &'a FunctionContext,
@@ -120,6 +234,16 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// An evaluator of constant expressions, which have no column references. An expression
+    /// runs once, for the single value of the constant, and reports its error.
+    ///
+    /// A block without rows evaluates nothing, so its expressions fail for no row.
+    pub fn new_constant(func_ctx: &'a FunctionContext, fn_registry: &'a FunctionRegistry) -> Self {
+        static CONSTANT_INPUT: LazyLock<DataBlock> =
+            LazyLock::new(|| DataBlock::empty_with_rows(1));
+        Self::new(&CONSTANT_INPUT, func_ctx, fn_registry)
+    }
+
     pub fn data_block(&self) -> &DataBlock {
         self.data_block
     }
@@ -128,11 +252,48 @@ impl<'a> Evaluator<'a> {
         self.func_ctx
     }
 
+    /// Calls a scalar function on its evaluated arguments, for the rows of `ctx`, with
+    /// `EvalContext::call_function`.
+    ///
+    /// A call whose arguments are all scalars runs once for all the active rows, and not at all
+    /// when none is active, so it reports its errors with `EvalContext::set_all_error`. Out of
+    /// the call, an error of the whole call fails the active rows.
+    pub(crate) fn eval_function(
+        &self,
+        function: &Function,
+        args: &[Value<AnyType>],
+        ctx: &mut EvalContext,
+    ) -> Value<AnyType> {
+        let (_, _, eval) = function.eval.as_scalar().unwrap();
+        self.record_eval(function);
+        ctx.call_function(eval.as_ref(), &function.signature.name, args)
+    }
+
+    /// Records that a non-deterministic function computed a value valid only for this query, or
+    /// for the queries that agree on the context it depends on.
+    fn record_eval(&self, function: &Function) {
+        let Some(property) = self.fn_registry.properties.get(&function.signature.name) else {
+            return;
+        };
+        if !property.non_deterministic {
+            return;
+        }
+        let values = &self.func_ctx.query_specific_values;
+        if property.context_deps.is_empty() {
+            values.record();
+        } else {
+            values.record_deps(property.context_deps);
+        }
+    }
+
     #[cfg(debug_assertions)]
     fn check_expr(&self, expr: &Expr) {
         let column_refs = expr.column_refs();
         for (index, data_type) in column_refs.iter() {
             let column = self.data_block.get_by_offset(*index);
+            if data_type.matches_physical_type(&column.data_type()) {
+                continue;
+            }
             if (column.data_type() == DataType::Null && data_type.is_nullable())
                 || (column.data_type().is_nullable() && data_type == &DataType::Null)
             {
@@ -148,12 +309,13 @@ impl<'a> Evaluator<'a> {
     }
 
     pub fn run(&self, expr: &Expr) -> Result<Value<AnyType>> {
-        self.partial_run(expr, None, &mut EvaluateOptions::default())
+        self.partial_run(expr, None, &mut EvaluateOptions::default(), false)
             .map_err(|err| Self::map_err(err, expr))
     }
 
-    fn map_err(err: ErrorCode, expr: &Expr) -> ErrorCode {
-        let expr_str = format!("`{}`", expr.sql_display());
+    /// Adds the expression to an error of evaluating it, like [`Self::run`] does.
+    pub fn map_err(err: ErrorCode, expr: &Expr) -> ErrorCode {
+        let expr_str = format!("`{}`", expr.error_display());
         if err.message().contains(expr_str.as_str()) {
             err
         } else {
@@ -164,12 +326,17 @@ impl<'a> Evaluator<'a> {
 
     /// Run an expression partially, only the rows that are valid in the validity bitmap
     /// will be evaluated, the rest will be default values and should not throw any error.
+    ///
+    /// `keep_encoded`: the result may be an encoded column (see
+    /// [`crate::types::EncodedColumn`]), otherwise it is decoded. Only set it where the result
+    /// is stored (e.g. into a block) or passed to a function that accepts encoded arguments.
     #[recursive::recursive]
     pub fn partial_run(
         &self,
         expr: &Expr,
         validity: Option<Bitmap>,
         options: &mut EvaluateOptions,
+        keep_encoded: bool,
     ) -> Result<Value<AnyType>> {
         debug_assert!(
             validity.is_none() || validity.as_ref().unwrap().len() == self.data_block.num_rows()
@@ -187,21 +354,21 @@ impl<'a> Evaluator<'a> {
                 expr: inner,
                 dest_type,
             }) => {
-                let value = self.partial_run(inner, validity.clone(), options)?;
                 let src_type = inner.data_type();
-                if *is_try {
-                    self.run_try_cast(*span, src_type, dest_type, value, &|| expr.sql_display())?
-                } else {
-                    self.run_cast(
-                        *span,
-                        src_type,
-                        dest_type,
-                        value,
-                        validity,
-                        &|| expr.sql_display(),
-                        options,
-                    )?
-                }
+                // A cast that only changes the nullability keeps the values, and their encoding.
+                let keep_encoded =
+                    keep_encoded && src_type.remove_nullable() == dest_type.remove_nullable();
+                let value = self.partial_run(inner, validity.clone(), options, keep_encoded)?;
+                self.run_cast(
+                    *span,
+                    *is_try,
+                    src_type,
+                    dest_type,
+                    value,
+                    validity,
+                    &|| expr.error_display(),
+                    options,
+                )?
             }
             Expr::FunctionCall(FunctionCall {
                 function,
@@ -225,7 +392,7 @@ impl<'a> Evaluator<'a> {
             }
 
             Expr::FunctionCall(call) => {
-                self.eval_common_call(call, validity, &|| expr.sql_display(), options)?
+                self.eval_common_call(call, validity, &|| expr.error_display(), options)?
             }
             Expr::LambdaFunctionCall(LambdaFunctionCall {
                 name,
@@ -237,7 +404,7 @@ impl<'a> Evaluator<'a> {
                 let data_types = args.iter().map(|arg| arg.data_type().clone()).collect();
                 let args = args
                     .iter()
-                    .map(|expr| self.partial_run(expr, validity.clone(), options))
+                    .map(|expr| self.partial_run(expr, validity.clone(), options, false))
                     .collect::<Result<Vec<_>>>()?;
                 assert!(
                     args.iter()
@@ -248,7 +415,7 @@ impl<'a> Evaluator<'a> {
                         .all_equal()
                 );
 
-                self.run_lambda(name, args, data_types, lambda_expr, return_type)?
+                self.run_lambda(name, args, data_types, lambda_expr, return_type, validity)?
             }
         };
 
@@ -261,7 +428,12 @@ impl<'a> Evaluator<'a> {
                     expr.data_type()
                 )
             }
-            Value::Column(col) => assert_eq!(&col.data_type(), expr.data_type()),
+            Value::Column(col) => assert!(
+                expr.data_type().matches_physical_type(&col.data_type()),
+                "column result type mismatch: physical {}, logical {}",
+                col.data_type(),
+                expr.data_type()
+            ),
         }
 
         if !expr.is_column_ref() && !expr.is_constant() && options.strict_eval {
@@ -272,7 +444,158 @@ impl<'a> Evaluator<'a> {
             )
         }
 
-        Ok(result)
+        Ok(if keep_encoded {
+            result
+        } else {
+            result.decode_owned()
+        })
+    }
+
+    /// `<column> <op> <constant>` over an encoded column, or `<column> <op> <column>` over two
+    /// frame of reference encoded columns or two string columns of which at least one is
+    /// dictionary encoded, evaluated without decoding (on the deltas / once per dictionary
+    /// value / by the dictionary value of each row). `None` if the arguments do not have this
+    /// form or a column is nullable.
+    pub fn try_compare_encoded(&self, op: &SelectOp, args: &[Expr]) -> Option<Bitmap> {
+        self.compare_encoded(op, args, None, false)
+    }
+
+    /// [`Self::try_compare_encoded`] for a filter, which also takes nullable columns: their
+    /// validity applies after the comparison and NULL selects as false. With `rows`, the result
+    /// is only correct at `rows`, see [`DictColumn::compare_scalar`].
+    pub fn try_select_compare_encoded(
+        &self,
+        op: &SelectOp,
+        args: &[Expr],
+        rows: Option<&[u32]>,
+    ) -> Option<Bitmap> {
+        self.compare_encoded(op, args, rows, true)
+    }
+
+    fn compare_encoded(
+        &self,
+        op: &SelectOp,
+        args: &[Expr],
+        rows: Option<&[u32]>,
+        nullable: bool,
+    ) -> Option<Bitmap> {
+        // The column of `id` and, if it is nullable, its validity.
+        let column = |id: usize| match self.data_block.get_by_offset(id) {
+            BlockEntry::Column(Column::Nullable(column)) if nullable => {
+                Some((column.column(), Some(column.validity())))
+            }
+            BlockEntry::Column(Column::Nullable(_)) => None,
+            BlockEntry::Column(column) => Some((column, None)),
+            BlockEntry::Const(..) => None,
+        };
+        // A column, or for a filter also a column cast to the nullable of its type, which only
+        // wraps it.
+        let column_id = |expr: &Expr| match expr {
+            Expr::ColumnRef(ColumnRef { id, .. }) => Some(*id),
+            Expr::Cast(Cast {
+                is_try: false,
+                expr,
+                dest_type,
+                ..
+            }) if nullable => match expr.as_ref() {
+                Expr::ColumnRef(ColumnRef { id, data_type, .. })
+                    if dest_type.is_nullable() && dest_type.remove_nullable() == *data_type =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let [lhs, rhs] = args else {
+            return None;
+        };
+        let (id, scalar, op) = match (column_id(lhs), column_id(rhs), lhs, rhs) {
+            (Some(lhs), Some(rhs), _, _) => {
+                let (lhs, lhs_validity) = column(lhs)?;
+                let (rhs, rhs_validity) = column(rhs)?;
+                let bitmap = match (lhs, rhs) {
+                    (Column::Encoded(lhs), Column::Encoded(rhs))
+                        if lhs.as_for().is_some() && rhs.as_for().is_some() =>
+                    {
+                        lhs.as_for()?.compare_for(op, rhs.as_for()?)?
+                    }
+                    (lhs, rhs) => DictColumn::compare_string_columns(op, lhs, rhs, rows)?,
+                };
+                return Some(and_validity(
+                    and_validity(bitmap, lhs_validity),
+                    rhs_validity,
+                ));
+            }
+            (Some(id), None, _, Expr::Constant(Constant { scalar, .. })) => {
+                (id, scalar, op.clone())
+            }
+            (None, Some(id), Expr::Constant(Constant { scalar, .. }), _) => {
+                (id, scalar, op.reverse())
+            }
+            _ => return None,
+        };
+        let (Column::Encoded(encoded), validity) = column(id)? else {
+            return None;
+        };
+        let bitmap = encoded.compare_scalar(&op, scalar, rows)?;
+        Some(and_validity(bitmap, validity))
+    }
+
+    /// Evaluates a filter's LIKE over a dictionary encoded string column without decoding.
+    /// Nullable columns apply their validity after LIKE / NOT LIKE; NULL selects as false.
+    /// With `rows`, the result is only correct at `rows`, see [`DictColumn::like`].
+    pub fn try_like_encoded(
+        &self,
+        expr: &Expr,
+        pattern: &LikePattern,
+        not: bool,
+        rows: Option<&[u32]>,
+    ) -> Option<Bitmap> {
+        let Expr::ColumnRef(ColumnRef { id, .. }) = expr else {
+            return None;
+        };
+        let BlockEntry::Column(column) = self.data_block.get_by_offset(*id) else {
+            return None;
+        };
+        let (column, validity) = match column {
+            Column::Nullable(column) => (column.column(), Some(column.validity())),
+            column => (column, None),
+        };
+        let Column::Encoded(encoded) = column else {
+            return None;
+        };
+        let bitmap = encoded.as_dict()?.like(pattern, not, rows)?;
+        Some(match validity {
+            Some(validity) => &bitmap & validity,
+            None => bitmap,
+        })
+    }
+
+    fn take_dictionary_arg(args: &mut [Value<AnyType>]) -> Option<(usize, DictColumn)> {
+        let (index, arg) = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| matches!(arg, Value::Column(_)))
+            .exactly_one()
+            .ok()?;
+        let Value::Column(Column::Encoded(encoded)) = arg else {
+            return None;
+        };
+        let dict = encoded.as_dict()?;
+        if dict.is_empty() || dict.values.len() >= dict.len() {
+            return None;
+        }
+        let original = std::mem::replace(&mut args[index], Value::Scalar(Scalar::Null));
+        let Value::Column(Column::Encoded(encoded)) = original else {
+            args[index] = original;
+            return None;
+        };
+        let EncodedColumn::Dict(dict) = *encoded else {
+            args[index] = Value::Column(Column::Encoded(encoded));
+            return None;
+        };
+        Some((index, dict))
     }
 
     fn eval_common_call(
@@ -291,14 +614,32 @@ impl<'a> Evaluator<'a> {
             ..
         } = call;
         let child_suppress_error = function.signature.name == "is_not_error";
-        let mut child_option = options.with_suppress_error(child_suppress_error);
+        // Suppression is sticky downward: once a boundary function opts in
+        // (is_not_error), nested evaluations stay suppressed so row errors
+        // bubble up to the boundary as data instead of raising midway.
+        let mut child_option =
+            options.with_suppress_error(options.suppress_error || child_suppress_error);
         if child_option.strict_eval && call.generics.is_empty() {
             child_option.strict_eval = false;
         }
 
+        if args.len() == 2
+            && let Some(op) = SelectOp::try_from_func_name(&function.signature.name)
+            && let Some(bitmap) = self.try_compare_encoded(&op, args)
+        {
+            return Ok(Value::Column(Column::Boolean(bitmap)));
+        }
+
+        let (accepts_encoded_args, dictionary_eval) =
+            self.encoded_args_policy(function, validity.as_ref(), options);
         let mut args_value = Vec::with_capacity(args.len());
         for expr in args {
-            match self.partial_run(expr, validity.clone(), &mut child_option) {
+            match self.partial_run(
+                expr,
+                validity.clone(),
+                &mut child_option,
+                accepts_encoded_args || dictionary_eval,
+            ) {
                 Ok(value) => args_value.push(value),
                 Err(err) => {
                     return Err(self.attach_function_argument_mismatch_hint(
@@ -310,7 +651,100 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let args = args_value;
+        let errors = if child_suppress_error {
+            child_option.errors.take()
+        } else {
+            None
+        };
+        // Non-boundary calls are transparent to suppression: errors from
+        // nested evaluations keep bubbling up so a boundary function
+        // (is_not_error) observes errors from its whole subtree, not only
+        // from its direct children.
+        let nested_errors = if child_suppress_error {
+            None
+        } else {
+            child_option.errors.take()
+        };
+        self.call_evaluated(
+            EvaluatedCall {
+                span: *span,
+                id,
+                function,
+                generics,
+                args: args_value,
+                num_rows: self.data_block.num_rows(),
+                validity,
+                dictionary_eval,
+            },
+            errors,
+            nested_errors,
+            expr_display,
+            options,
+        )
+    }
+
+    /// Whether a call of `function` for the rows in `validity` takes encoded arguments, and
+    /// whether it runs once per entry of a dictionary argument.
+    fn encoded_args_policy(
+        &self,
+        function: &Function,
+        validity: Option<&Bitmap>,
+        options: &EvaluateOptions,
+    ) -> (bool, bool) {
+        let accepts_encoded_args = function
+            .eval
+            .as_scalar()
+            .is_some_and(|(_, _, eval)| eval.accepts_encoded_args());
+        let dictionary_eval = !accepts_encoded_args
+            && validity.is_none()
+            && options.selection.is_none()
+            && !options.suppress_error
+            && !function.signature.return_type.is_nullable_or_null()
+            && function
+                .signature
+                .args_type
+                .iter()
+                .all(|ty| !ty.is_nullable_or_null())
+            && self
+                .fn_registry
+                .properties
+                .get(&function.signature.name)
+                .is_some_and(|property| property.dictionary_eval && !property.non_deterministic);
+        (accepts_encoded_args, dictionary_eval)
+    }
+
+    /// Calls a scalar function on its evaluated arguments. `errors` are the errors that the
+    /// call starts with, and `nested_errors` those of evaluating the arguments, which bubble up
+    /// through the call.
+    fn call_evaluated(
+        &self,
+        call: EvaluatedCall,
+        errors: Option<EvalErrors>,
+        nested_errors: Option<EvalErrors>,
+        expr_display: &impl Fn() -> String,
+        options: &mut EvaluateOptions,
+    ) -> Result<Value<AnyType>> {
+        let EvaluatedCall {
+            span,
+            id,
+            function,
+            generics,
+            mut args,
+            num_rows,
+            validity,
+            dictionary_eval,
+        } = call;
+        let accepts_encoded_args = function
+            .eval
+            .as_scalar()
+            .is_some_and(|(_, _, eval)| eval.accepts_encoded_args());
+        if !accepts_encoded_args && !dictionary_eval {
+            for arg in &mut args {
+                if arg.is_encoded() {
+                    *arg = std::mem::replace(arg, Value::Scalar(Scalar::Null)).decode_owned();
+                }
+            }
+        }
 
         assert!(
             args.iter()
@@ -321,14 +755,28 @@ impl<'a> Evaluator<'a> {
                 .all_equal()
         );
 
-        let errors = if child_suppress_error {
-            child_option.errors.take()
-        } else {
-            None
-        };
+        let dictionary = dictionary_eval
+            .then(|| {
+                let Some((index, DictColumn { keys, values })) =
+                    Self::take_dictionary_arg(&mut args)
+                else {
+                    for arg in &mut args {
+                        if arg.is_encoded() {
+                            *arg =
+                                std::mem::replace(arg, Value::Scalar(Scalar::Null)).decode_owned();
+                        }
+                    }
+                    return None;
+                };
+                args[index] = Value::Column(values);
+                Some((index, keys))
+            })
+            .flatten();
         let mut ctx = EvalContext {
             generics,
-            num_rows: self.data_block.num_rows(),
+            num_rows: dictionary
+                .as_ref()
+                .map_or(num_rows, |(index, _)| args[*index].len()),
             validity,
             errors,
             func_ctx: self.func_ctx,
@@ -336,15 +784,34 @@ impl<'a> Evaluator<'a> {
             strict_eval: options.strict_eval,
         };
 
-        let (_, _, eval) = function.eval.as_scalar().unwrap();
-        let result = eval.eval(&args, &mut ctx);
+        let mut result = self.eval_function(function, &args, &mut ctx);
+        if let Some((_, keys)) = dictionary {
+            if let Some(errors) = ctx.errors.take()
+                && keys.iter().any(|key| errors.is_failed(key as usize))
+            {
+                return Err(ErrorCode::BadArguments(errors.into_message()).set_span(span));
+            }
+            ctx.num_rows = num_rows;
+            if let Value::Column(values) = result {
+                let dict = DictColumn::new(keys, values);
+                // Consumers read dictionary columns through encoded views, which only some
+                // types support (e.g. not the Boolean result of LIKE): expand the others.
+                result = Value::Column(if DictColumn::supports(&dict.values.data_type()) {
+                    Column::Encoded(Box::new(EncodedColumn::Dict(dict)))
+                } else {
+                    dict.decode()
+                });
+            }
+        }
+
+        merge_eval_errors(&mut ctx.errors, nested_errors);
 
         if options.suppress_error {
             // inject errors into options, parent will handle it
-            options.errors = ctx.errors.take();
+            merge_eval_errors(&mut options.errors, ctx.errors.take());
         } else {
             EvalContext::render_error(
-                *span,
+                span,
                 &ctx.errors,
                 id.params(),
                 args.as_slice(),
@@ -363,20 +830,16 @@ impl<'a> Evaluator<'a> {
         params: &[Scalar],
         args: &[Expr],
     ) -> ErrorCode {
-        let mut has_top_level_cast = false;
+        if !args.iter().any(|arg| matches!(arg, Expr::Cast(_))) {
+            return err;
+        }
         let hint_args = args
             .iter()
             .map(|arg| match arg {
-                Expr::Cast(Cast { expr, .. }) => {
-                    has_top_level_cast = true;
-                    expr.as_ref().clone()
-                }
+                Expr::Cast(Cast { expr, .. }) => expr.as_ref().clone(),
                 _ => arg.clone(),
             })
             .collect::<Vec<_>>();
-        if !has_top_level_cast {
-            return err;
-        }
 
         let Some(hint) =
             format_function_argument_mismatch_hint(name, params, &hint_args, self.fn_registry)
@@ -387,9 +850,12 @@ impl<'a> Evaluator<'a> {
         err.add_message_back(format!("\n\nhint: {hint}"))
     }
 
+    /// Runs `CAST` or, with `is_try`, `TRY_CAST` of `value` from `src_type` to `dest_type`.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_cast(
         &self,
         span: Span,
+        is_try: bool,
         src_type: &DataType,
         dest_type: &DataType,
         value: Value<AnyType>,
@@ -397,987 +863,673 @@ impl<'a> Evaluator<'a> {
         expr_display: &impl Fn() -> String,
         options: &mut EvaluateOptions,
     ) -> Result<Value<AnyType>> {
-        if src_type == dest_type {
-            return Ok(value);
+        let plan = self.cast_plan(span, src_type, dest_type)?;
+        let (value, failed) =
+            self.run_cast_plan(span, &plan, value, validity, is_try, expr_display, options)?;
+        // A failed row of `TRY_CAST` is NULL by now, as its destination is nullable.
+        debug_assert!(failed.is_none());
+        Ok(value)
+    }
+
+    fn cast_plan(&self, span: Span, src_type: &DataType, dest_type: &DataType) -> Result<CastPlan> {
+        resolve_cast_plan(src_type, dest_type, self.fn_registry).ok_or_else(|| {
+            ErrorCode::BadArguments(format!(
+                "unable to cast type `{src_type}` to type `{dest_type}`"
+            ))
+            .set_span(span)
+        })
+    }
+
+    /// Runs a cast plan. Rows outside `validity` are not converted.
+    ///
+    /// A row that fails is an error for `CAST`. For `TRY_CAST` (`is_try`), it is unset in the
+    /// returned bitmap, and becomes NULL at the nearest step with a nullable destination.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cast_plan(
+        &self,
+        span: Span,
+        plan: &CastPlan,
+        value: Value<AnyType>,
+        validity: Option<Bitmap>,
+        is_try: bool,
+        expr_display: &impl Fn() -> String,
+        options: &mut EvaluateOptions,
+    ) -> Result<(Value<AnyType>, Option<Bitmap>)> {
+        let dest_type = &plan.dest_type;
+        macro_rules! run {
+            ($plan:expr, $value:expr, $validity:expr) => {
+                self.run_cast_plan(
+                    span,
+                    $plan,
+                    $value,
+                    $validity,
+                    is_try,
+                    expr_display,
+                    options,
+                )
+            };
         }
 
-        if let Some(cast_fn) = get_simple_cast_function(false, src_type, dest_type) {
-            if let Some(new_value) = self.run_simple_cast(
+        // The rows of the value, for a step on its nested values.
+        let rows_validity = validity.clone();
+        let num_rows = match &value {
+            Value::Column(column) => column.len(),
+            Value::Scalar(_) => validity
+                .as_ref()
+                .map_or(self.data_block.num_rows(), Bitmap::len),
+        };
+        // Runs a step on the nested values of the value, whose rows `$offsets` gives. The errors
+        // that the step reports for the values, when they are suppressed, become errors of the
+        // rows that the caller gets: of a row of a column, or of every active row of a scalar.
+        macro_rules! nested {
+            ($plan:expr, $values:expr, $validity:expr, $offsets:expr, $is_scalar:expr) => {{
+                if options.suppress_error {
+                    let mut nested_options = options.with_suppress_error(true);
+                    let result = self.run_cast_plan(
+                        span,
+                        $plan,
+                        $values,
+                        $validity,
+                        is_try,
+                        expr_display,
+                        &mut nested_options,
+                    )?;
+                    let errors = row_errors(nested_options.errors, $offsets);
+                    let errors = if $is_scalar {
+                        errors.and_then(|errors| {
+                            EvalErrors::All(errors.into_message())
+                                .scoped(rows_validity.as_ref(), num_rows)
+                        })
+                    } else {
+                        errors
+                    };
+                    merge_eval_errors(&mut options.errors, errors);
+                    result
+                } else {
+                    run!($plan, $values, $validity)?
+                }
+            }};
+        }
+
+        let (value, failed) = match &plan.step {
+            CastStep::Identity => (value, None),
+            CastStep::Null if is_try && !dest_type.is_nullable_or_null() => {
+                let len = match &value {
+                    Value::Scalar(_) => 1,
+                    Value::Column(column) => column.len(),
+                };
+                let value = Self::cast_null(
+                    span,
+                    dest_type,
+                    value,
+                    Some(Bitmap::new_constant(false, len)),
+                )?;
+                (value, Some(Bitmap::new_constant(false, len)))
+            }
+            CastStep::Null => (Self::cast_null(span, dest_type, value, validity)?, None),
+            CastStep::Function { call, .. } => self.run_cast_function(
                 span,
-                src_type,
-                dest_type,
-                value.clone(),
-                &cast_fn,
-                validity.clone(),
+                plan,
+                call,
+                plan.rejects_null(),
+                value,
+                validity,
+                is_try,
                 expr_display,
                 options,
-            )? {
-                return Ok(new_value);
-            }
-        }
-
-        let result = match (src_type, dest_type) {
-            (DataType::Null, DataType::Nullable(_)) => match value {
-                Value::Scalar(Scalar::Null) => Ok(Value::Scalar(Scalar::Null)),
-                Value::Column(Column::Null { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
-                    }
-                    Ok(Value::Column(builder.build()))
+            )?,
+            CastStep::Chain(steps) => {
+                let mut value = value;
+                let mut validity = validity;
+                let mut failed = None;
+                for step in steps {
+                    let (new_value, step_failed) = run!(step, value, validity.clone())?;
+                    value = new_value;
+                    // A row that failed has no value for the next steps to convert.
+                    validity = exclude_failures(validity, step_failed.as_ref());
+                    failed = and_failures(failed, step_failed);
                 }
-                _ => unreachable!(),
-            },
-            (
-                DataType::Nullable(box DataType::Variant) | DataType::Variant,
-                DataType::Nullable(box DataType::Boolean)
-                | DataType::Nullable(box DataType::Number(_))
-                | DataType::Nullable(box DataType::Decimal(_))
-                | DataType::Nullable(box DataType::String)
-                | DataType::Nullable(box DataType::Binary)
-                | DataType::Nullable(box DataType::Date)
-                | DataType::Nullable(box DataType::Timestamp)
-                | DataType::Nullable(box DataType::TimestampTz)
-                | DataType::Nullable(box DataType::Interval),
-            ) => {
-                // allow cast variant to nullable types.
-                let inner_dest_ty = dest_type.remove_nullable();
-                let cast_fn = if inner_dest_ty.is_decimal() {
-                    "to_decimal".to_owned()
-                } else {
-                    format!("to_{}", inner_dest_ty.to_string().to_lowercase())
-                };
-                if let Some(new_value) = self.run_simple_cast(
-                    span,
-                    src_type,
-                    dest_type,
-                    value.clone(),
-                    &cast_fn,
-                    validity.clone(),
-                    expr_display,
-                    options,
-                )? {
-                    Ok(new_value)
-                } else {
-                    Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to type `{dest_type}`"
-                    ))
-                    .set_span(span))
-                }
+                (value, failed)
             }
-            (
-                DataType::Nullable(box DataType::Variant) | DataType::Variant,
-                DataType::Boolean
-                | DataType::Number(_)
-                | DataType::Decimal(_)
-                | DataType::String
-                | DataType::Binary
-                | DataType::Date
-                | DataType::Timestamp
-                | DataType::TimestampTz
-                | DataType::Interval,
-            ) => {
-                // allow cast variant to not null types.
-                let cast_fn = if dest_type.is_decimal() {
-                    "to_decimal".to_owned()
-                } else {
-                    format!("to_{}", dest_type.to_string().to_lowercase())
-                };
-                if let Some(new_value) = self.run_simple_cast(
-                    span,
-                    src_type,
-                    &dest_type.wrap_nullable(),
-                    value.clone(),
-                    &cast_fn,
-                    validity.clone(),
-                    expr_display,
-                    options,
-                )? {
-                    let (new_value, has_null) = new_value.remove_nullable();
-                    if has_null {
-                        return Err(ErrorCode::BadArguments(format!(
-                            "unable to cast type `{src_type}` to type `{dest_type}`, result has null values"
-                        ))
-                        .set_span(span));
-                    }
-                    Ok(new_value)
-                } else {
-                    Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to type `{dest_type}`"
-                    ))
-                    .set_span(span))
-                }
-            }
-            (DataType::Nullable(inner_src_ty), DataType::Nullable(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::Null) => Ok(Value::Scalar(Scalar::Null)),
-                Value::Scalar(_) => self.run_cast(
-                    span,
-                    inner_src_ty,
-                    inner_dest_ty,
-                    value,
-                    validity,
-                    expr_display,
-                    options,
-                ),
+            CastStep::Nullable(inner) => match value {
+                Value::Scalar(Scalar::Null) => (Value::Scalar(Scalar::Null), None),
+                Value::Scalar(_) => run!(inner, value, validity)?,
                 Value::Column(Column::Nullable(col)) => {
+                    let (column, column_validity) = col.destructure();
                     let validity = validity
-                        .map(|validity| (&validity) & (&col.validity))
-                        .unwrap_or_else(|| col.validity.clone());
-                    let column = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            inner_dest_ty,
-                            Value::Column(col.column),
-                            Some(validity.clone()),
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Column(NullableColumn::new_column(column, validity)))
+                        .map(|validity| &validity & &column_validity)
+                        .unwrap_or(column_validity);
+                    let (column, failed) =
+                        run!(inner, Value::Column(column), Some(validity.clone()))?;
+                    let column = column.into_column().unwrap();
+                    (Value::Column(column.wrap_nullable(Some(validity))), failed)
                 }
                 other => unreachable!("source: {}", other),
             },
-            (DataType::Nullable(inner_src_ty), _) => match value {
+            CastStep::FromNullable(inner) => match value {
                 Value::Scalar(Scalar::Null) => {
                     let has_valid = validity
                         .map(|validity| validity.null_count() < validity.len())
                         .unwrap_or(true);
-                    if has_valid {
-                        Err(ErrorCode::BadArguments(format!(
+                    if has_valid && !is_try {
+                        return Err(ErrorCode::BadArguments(format!(
                             "unable to cast type `NULL` to type `{dest_type}`"
-                        ))
-                        .set_span(span))
-                    } else {
-                        Ok(Value::Scalar(Scalar::default_value(dest_type)))
-                    }
-                }
-                Value::Scalar(_) => self.run_cast(
-                    span,
-                    inner_src_ty,
-                    dest_type,
-                    value,
-                    validity,
-                    expr_display,
-                    options,
-                ),
-                Value::Column(Column::Nullable(col)) => {
-                    let has_valid_nulls = validity
-                        .as_ref()
-                        .map(|validity| {
-                            (validity & (&col.validity)).null_count() > validity.null_count()
-                        })
-                        .unwrap_or_else(|| col.validity.null_count() > 0);
-                    if has_valid_nulls {
-                        return Err(ErrorCode::Internal(format!(
-                            "unable to cast `NULL` to type `{dest_type}`"
                         ))
                         .set_span(span));
                     }
-                    let column = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            dest_type,
-                            Value::Column(col.column),
-                            validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Column(column))
+                    let failed = (has_valid && is_try).then(|| Bitmap::new_constant(false, 1));
+                    (Value::Scalar(Scalar::default_value(dest_type)), failed)
                 }
-                other => unreachable!("source: {}", other),
-            },
-            (_, DataType::Nullable(inner_dest_ty)) => match value {
-                Value::Scalar(scalar) => self.run_cast(
-                    span,
-                    src_type,
-                    inner_dest_ty,
-                    Value::Scalar(scalar),
-                    validity,
-                    expr_display,
-                    options,
-                ),
-                Value::Column(col) => {
-                    let column = self
-                        .run_cast(
-                            span,
-                            src_type,
-                            inner_dest_ty,
-                            Value::Column(col),
-                            validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-
-                    let validity = Bitmap::new_constant(true, column.len());
-                    Ok(Value::Column(NullableColumn::new_column(column, validity)))
-                }
-            },
-
-            (DataType::EmptyArray, DataType::Array(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::EmptyArray) => {
-                    let new_column = ColumnBuilder::with_capacity(inner_dest_ty, 0).build();
-                    Ok(Value::Scalar(Scalar::Array(new_column)))
-                }
-                Value::Column(Column::EmptyArray { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
+                Value::Scalar(_) => run!(inner, value, validity)?,
+                Value::Column(Column::Nullable(col)) => {
+                    let (column, column_validity) = col.destructure();
+                    let has_valid_nulls = validity
+                        .as_ref()
+                        .map(|validity| {
+                            (validity & &column_validity).null_count() > validity.null_count()
+                        })
+                        .unwrap_or_else(|| column_validity.null_count() > 0);
+                    if has_valid_nulls && !is_try {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "unable to cast type `NULL` to type `{dest_type}`"
+                        ))
+                        .set_span(span));
                     }
-                    Ok(Value::Column(builder.build()))
-                }
-                other => unreachable!("source: {}", other),
-            },
-            (DataType::Array(inner_src_ty), DataType::Array(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::Array(array)) => {
-                    let validity = validity.map(|validity| {
-                        Bitmap::new_constant(validity.null_count() != validity.len(), array.len())
+                    // A NULL has no value to convert.
+                    let validity = Some(match validity {
+                        Some(validity) => &validity & &column_validity,
+                        None => column_validity.clone(),
                     });
-                    let new_array = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            inner_dest_ty,
-                            Value::Column(array),
-                            validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Scalar(Scalar::Array(new_array)))
-                }
-                Value::Column(Column::Array(col)) => {
-                    let validity = validity.map(|validity| {
-                        let mut inner_validity = MutableBitmap::with_capacity(col.len());
-                        for (index, offsets) in col.offsets().windows(2).enumerate() {
-                            inner_validity.extend_constant(
-                                (offsets[1] - offsets[0]) as usize,
-                                validity.get_bit(index),
-                            );
-                        }
-                        inner_validity.into()
-                    });
-                    let new_col = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            inner_dest_ty,
-                            Value::Column(col.underlying_column()),
-                            validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Column(Column::Array(Box::new(ArrayColumn::new(
-                        new_col,
-                        col.underlying_offsets(),
-                    )))))
+                    let (column, failed) = run!(inner, Value::Column(column), validity)?;
+                    let failed = if has_valid_nulls {
+                        and_failures(failed, Some(column_validity))
+                    } else {
+                        failed
+                    };
+                    (column, failed)
                 }
                 other => unreachable!("source: {}", other),
             },
-            (DataType::Variant, DataType::Array(inner_dest_ty)) => {
-                let empty_vec = vec![];
-                let mut temp_array: jsonb::Value;
-                match value {
-                    Value::Scalar(Scalar::Variant(x)) => {
-                        let array = if validity.as_ref().map(|v| v.get_bit(0)).unwrap_or(true) {
-                            temp_array = jsonb::from_slice(&x).map_err(|e| {
-                                ErrorCode::BadArguments(format!(
-                                    "Expect to be valid json, got err: {e:?}"
-                                ))
-                            })?;
-                            temp_array.as_array().unwrap_or(&empty_vec)
-                        } else {
-                            &empty_vec
-                        };
-                        let validity = None;
-                        let column = Column::Variant(VariantType::create_column_from_variants(
-                            array.as_slice(),
-                        ));
-                        let new_array = self
-                            .run_cast(
-                                span,
-                                &DataType::Variant,
-                                inner_dest_ty,
-                                Value::Column(column),
-                                validity,
-                                expr_display,
-                                options,
-                            )?
-                            .into_column()
-                            .unwrap();
-                        Ok(Value::Scalar(Scalar::Array(new_array)))
-                    }
-                    Value::Column(Column::Variant(col)) => {
-                        let mut offsets = Vec::with_capacity(col.len() + 1);
-                        offsets.push(0);
-                        let mut builder = VariantType::create_builder(col.len(), &[]);
-                        for (idx, x) in col.iter().enumerate() {
-                            let array = if validity.as_ref().map(|v| v.get_bit(idx)).unwrap_or(true)
-                            {
-                                temp_array = jsonb::from_slice(x).map_err(|e| {
-                                    ErrorCode::BadArguments(format!(
-                                        "Expect to be valid json, got err: {e:?}"
-                                    ))
-                                })?;
-                                temp_array.as_array().unwrap_or(&empty_vec)
-                            } else {
-                                &empty_vec
-                            };
-                            for v in array.iter() {
-                                v.write_to_vec(&mut builder.data);
-                                builder.commit_row();
-                            }
-                            offsets.push(builder.len() as u64);
-                        }
-                        let value_col = Column::Variant(builder.build());
-
-                        let new_col = self
-                            .run_cast(
-                                span,
-                                &DataType::Variant,
-                                inner_dest_ty,
-                                Value::Column(value_col),
-                                None,
-                                expr_display,
-                                options,
-                            )?
-                            .into_column()
-                            .unwrap();
-
-                        Ok(Value::Column(Column::Array(Box::new(ArrayColumn::new(
-                            new_col,
-                            offsets.into(),
-                        )))))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
+            CastStep::ToNullable(inner) => {
+                let (value, failed) = run!(inner, value, validity)?;
+                let value = match value {
+                    Value::Scalar(scalar) => Value::Scalar(scalar),
+                    Value::Column(column) => Value::Column(column.wrap_nullable(None)),
+                };
+                (value, failed)
             }
-            (DataType::Variant, DataType::Map(box DataType::Tuple(fields_dest_ty)))
-                if fields_dest_ty.len() == 2 && fields_dest_ty[0] == DataType::String =>
-            {
-                let empty_obj = BTreeMap::new();
-                let mut temp_obj: jsonb::Value;
-                match value {
-                    Value::Scalar(Scalar::Variant(x)) => {
-                        let obj = if validity.as_ref().map(|v| v.get_bit(0)).unwrap_or(true) {
-                            temp_obj = jsonb::from_slice(&x).map_err(|e| {
-                                ErrorCode::BadArguments(format!(
-                                    "Expect to be valid json, got err: {e:?}"
-                                ))
-                            })?;
-                            temp_obj.as_object().unwrap_or(&empty_obj)
-                        } else {
-                            &empty_obj
-                        };
-                        let validity = None;
-
-                        let mut key_builder = StringColumnBuilder::with_capacity(obj.len());
-                        for k in obj.keys() {
-                            key_builder.put_and_commit(k.as_str());
+            CastStep::Empty => {
+                let inner_type = match dest_type {
+                    DataType::Array(inner) | DataType::Map(inner) => inner,
+                    _ => unreachable!("destination: {}", dest_type),
+                };
+                let value = match value {
+                    Value::Scalar(_) => {
+                        let column = ColumnBuilder::with_capacity(inner_type, 0).build();
+                        match dest_type {
+                            DataType::Array(_) => Value::Scalar(Scalar::Array(column)),
+                            _ => Value::Scalar(Scalar::Map(column)),
                         }
-                        let key_column = Column::String(key_builder.build());
-
-                        let values: Vec<_> = obj.values().cloned().collect();
-                        let value_column = Column::Variant(
-                            VariantType::create_column_from_variants(values.as_slice()),
+                    }
+                    Value::Column(column) => Value::Column(
+                        ColumnBuilder::repeat_default(dest_type, column.len()).build(),
+                    ),
+                };
+                (value, None)
+            }
+            CastStep::Elements(inner) => {
+                let is_map = matches!(dest_type, DataType::Map(_));
+                match value {
+                    Value::Scalar(Scalar::Array(values) | Scalar::Map(values)) => {
+                        let len = values.len();
+                        let validity = validity.map(|validity| {
+                            Bitmap::new_constant(validity.null_count() != validity.len(), len)
+                        });
+                        let (values, failed) = nested!(
+                            inner,
+                            Value::Column(values),
+                            validity,
+                            &[0, len as u64],
+                            true
                         );
-
-                        let new_value_column = self
-                            .run_cast(
-                                span,
-                                &DataType::Variant,
-                                &fields_dest_ty[1],
-                                Value::Column(value_column),
-                                validity,
-                                expr_display,
-                                options,
-                            )?
-                            .into_column()
-                            .unwrap();
-                        Ok(Value::Scalar(Scalar::Map(Column::Tuple(vec![
-                            key_column,
-                            new_value_column,
-                        ]))))
+                        let values = values.into_column().unwrap();
+                        let value = if is_map {
+                            Scalar::Map(values)
+                        } else {
+                            Scalar::Array(values)
+                        };
+                        (Value::Scalar(value), row_failures(&[0, len as u64], failed))
                     }
-                    Value::Column(Column::Variant(col)) => {
-                        let mut offsets = Vec::with_capacity(col.len() + 1);
-                        offsets.push(0);
-                        let mut key_builder = StringType::create_builder(col.len(), &[]);
-                        let mut value_builder = VariantType::create_builder(col.len(), &[]);
-
-                        for (idx, x) in col.iter().enumerate() {
-                            let obj = if validity.as_ref().map(|v| v.get_bit(idx)).unwrap_or(true) {
-                                temp_obj = jsonb::from_slice(x).map_err(|e| {
-                                    ErrorCode::BadArguments(format!(
-                                        "Expect to be valid json, got err: {e:?}"
-                                    ))
-                                })?;
-                                temp_obj.as_object().unwrap_or(&empty_obj)
-                            } else {
-                                &empty_obj
-                            };
-
-                            for (k, v) in obj.iter() {
-                                key_builder.put_and_commit(k.as_str());
-                                v.write_to_vec(&mut value_builder.data);
-                                value_builder.commit_row();
+                    Value::Column(Column::Array(col) | Column::Map(col)) => {
+                        let validity = validity.map(|validity| {
+                            let offsets = col.offsets();
+                            let len = offsets[offsets.len() - 1] - offsets[0];
+                            let mut inner_validity = MutableBitmap::with_capacity(len as usize);
+                            for (index, row) in offsets.windows(2).enumerate() {
+                                inner_validity.extend_constant(
+                                    (row[1] - row[0]) as usize,
+                                    validity.get_bit(index),
+                                );
                             }
-                            offsets.push(key_builder.len() as u64);
-                        }
-
-                        let key_col = Column::String(key_builder.build());
-                        let value_col = Column::Variant(value_builder.build());
-
-                        let new_value_col = self
-                            .run_cast(
-                                span,
-                                &DataType::Variant,
-                                &fields_dest_ty[1],
-                                Value::Column(value_col),
-                                None,
-                                expr_display,
-                                options,
-                            )?
-                            .into_column()
-                            .unwrap();
-
-                        let kv_col = Column::Tuple(vec![key_col, new_value_col]);
-                        Ok(Value::Column(Column::Map(Box::new(ArrayColumn::new(
-                            kv_col,
-                            offsets.into(),
-                        )))))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
-            }
-            (DataType::EmptyMap, DataType::Map(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::EmptyMap) => {
-                    let new_column = ColumnBuilder::with_capacity(inner_dest_ty, 0).build();
-                    Ok(Value::Scalar(Scalar::Map(new_column)))
-                }
-                Value::Column(Column::EmptyMap { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
-                    }
-                    Ok(Value::Column(builder.build()))
-                }
-                other => unreachable!("source: {}", other),
-            },
-            (DataType::Map(inner_src_ty), DataType::Map(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::Map(array)) => {
-                    let validity = validity.map(|validity| {
-                        Bitmap::new_constant(validity.null_count() != validity.len(), array.len())
-                    });
-                    let new_array = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            inner_dest_ty,
-                            Value::Column(array),
-                            validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Scalar(Scalar::Map(new_array)))
-                }
-                Value::Column(Column::Map(col)) => {
-                    let validity = validity.map(|validity| {
-                        let mut inner_validity = MutableBitmap::with_capacity(col.len());
-                        for (index, offsets) in col.offsets().windows(2).enumerate() {
-                            inner_validity.extend_constant(
-                                (offsets[1] - offsets[0]) as usize,
-                                validity.get_bit(index),
-                            );
-                        }
-                        inner_validity.into()
-                    });
-                    let new_col = self
-                        .run_cast(
-                            span,
-                            inner_src_ty,
-                            inner_dest_ty,
+                            inner_validity.into()
+                        });
+                        // The underlying values start at 0, unlike the offsets of a slice.
+                        let offsets = col.underlying_offsets();
+                        let (values, failed) = nested!(
+                            inner,
                             Value::Column(col.underlying_column()),
                             validity,
-                            expr_display,
-                            options,
-                        )?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Column(Column::Map(Box::new(ArrayColumn::new(
-                        new_col,
-                        col.underlying_offsets(),
-                    )))))
+                            &offsets,
+                            false
+                        );
+                        let failed = row_failures(&offsets, failed);
+                        let col =
+                            Box::new(ArrayColumn::new(values.into_column().unwrap(), offsets));
+                        let col = if is_map {
+                            Column::Map(col)
+                        } else {
+                            Column::Array(col)
+                        };
+                        (Value::Column(col), failed)
+                    }
+                    other => unreachable!("source: {}", other),
+                }
+            }
+            CastStep::Tuple(fields_plan) => match value {
+                Value::Scalar(Scalar::Tuple(fields)) => {
+                    let mut new_fields = Vec::with_capacity(fields.len());
+                    let mut failed = None;
+                    for (field, field_plan) in fields.into_iter().zip(fields_plan) {
+                        let (field, field_failed) =
+                            run!(field_plan, Value::Scalar(field), validity.clone())?;
+                        new_fields.push(field.into_scalar().unwrap());
+                        failed = and_failures(failed, field_failed);
+                    }
+                    (Value::Scalar(Scalar::Tuple(new_fields)), failed)
+                }
+                Value::Column(Column::Tuple(fields)) => {
+                    let mut new_fields = Vec::with_capacity(fields.len());
+                    let mut failed = None;
+                    for (field, field_plan) in fields.into_iter().zip(fields_plan) {
+                        let (field, field_failed) =
+                            run!(field_plan, Value::Column(field), validity.clone())?;
+                        new_fields.push(field.into_column().unwrap());
+                        failed = and_failures(failed, field_failed);
+                    }
+                    (Value::Column(Column::Tuple(new_fields)), failed)
                 }
                 other => unreachable!("source: {}", other),
             },
-            (DataType::Tuple(fields_src_ty), DataType::Tuple(fields_dest_ty))
-                if fields_src_ty.len() == fields_dest_ty.len() =>
-            {
-                match value {
-                    Value::Scalar(Scalar::Tuple(fields)) => {
-                        let new_fields = fields
-                            .into_iter()
-                            .zip(fields_src_ty.iter())
-                            .zip(fields_dest_ty.iter())
-                            .map(|((field, src_ty), dest_ty)| {
-                                self.run_cast(
-                                    span,
-                                    src_ty,
-                                    dest_ty,
-                                    Value::Scalar(field),
-                                    validity.clone(),
-                                    expr_display,
-                                    options,
-                                )
-                                .map(|val| val.into_scalar().unwrap())
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        Ok(Value::Scalar(Scalar::Tuple(new_fields)))
-                    }
-                    Value::Column(Column::Tuple(fields)) => {
-                        let new_fields = fields
-                            .into_iter()
-                            .zip(fields_src_ty.iter())
-                            .zip(fields_dest_ty.iter())
-                            .map(|((field, src_ty), dest_ty)| {
-                                self.run_cast(
-                                    span,
-                                    src_ty,
-                                    dest_ty,
-                                    Value::Column(field),
-                                    validity.clone(),
-                                    expr_display,
-                                    options,
-                                )
-                                .map(|val| val.into_column().unwrap())
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok(Value::Column(Column::Tuple(new_fields)))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
+            CastStep::VariantToArray(inner) => {
+                let (col, is_scalar) = Self::variant_column(value);
+                let validity = scalar_row_validity(validity, is_scalar);
+                let (elements, offsets, invalid_rows) =
+                    Self::variant_array_elements(&col, validity.as_ref(), is_try)?;
+                let (values, failed) =
+                    nested!(inner, Value::Column(elements), None, &offsets, is_scalar);
+                let failed = and_failures(invalid_rows, row_failures(&offsets, failed));
+                let col = Column::Array(Box::new(ArrayColumn::new(
+                    values.into_column().unwrap(),
+                    offsets.into(),
+                )));
+                (Self::nested_value(col, is_scalar), failed)
             }
-            (DataType::String, DataType::Vector(inner_dest_ty)) => {
-                if matches!(inner_dest_ty, VectorDataType::Int8(_)) {
-                    return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to vector type `{dest_type}`"
-                    ))
-                    .set_span(span));
-                }
-
-                let dimension = inner_dest_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::String(val)) => {
-                        if validity.as_ref().map(|v| v.get_bit(0)).unwrap_or(true) {
-                            Ok(Value::Scalar(Scalar::Vector(
-                                Self::cast_string_to_vector_scalar(span, &val, dimension)?,
-                            )))
-                        } else {
-                            Ok(Value::Scalar(Scalar::default_value(dest_type)))
-                        }
-                    }
-                    Value::Column(Column::String(col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
-                        for (idx, val) in col.iter().enumerate() {
-                            if validity.as_ref().map(|v| !v.get_bit(idx)).unwrap_or(false) {
-                                builder.push_default();
-                                continue;
-                            }
-                            let vector = Self::cast_string_to_vector_scalar(span, val, dimension)?;
-                            builder.push(ScalarRef::Vector(vector.as_ref()));
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
+            CastStep::VariantToMap(inner) => {
+                let (col, is_scalar) = Self::variant_column(value);
+                let validity = scalar_row_validity(validity, is_scalar);
+                let (keys, values, offsets, invalid_rows) =
+                    Self::variant_object_entries(&col, validity.as_ref(), is_try)?;
+                let (values, failed) =
+                    nested!(inner, Value::Column(values), None, &offsets, is_scalar);
+                let failed = and_failures(invalid_rows, row_failures(&offsets, failed));
+                let col = Column::Map(Box::new(ArrayColumn::new(
+                    Column::Tuple(vec![keys, values.into_column().unwrap()]),
+                    offsets.into(),
+                )));
+                (Self::nested_value(col, is_scalar), failed)
             }
-            (DataType::Variant, DataType::Vector(inner_dest_ty)) => {
-                if matches!(inner_dest_ty, VectorDataType::Int8(_)) {
-                    return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to vector type `{dest_type}`"
-                    ))
-                    .set_span(span));
-                }
+            CastStep::ToVector => Self::cast_to_vector(span, dest_type, value, validity, is_try)?,
+        };
 
-                let dimension = inner_dest_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::Variant(val)) => {
-                        if validity.as_ref().map(|v| v.get_bit(0)).unwrap_or(true) {
-                            Ok(Value::Scalar(Scalar::Vector(
-                                Self::cast_variant_to_vector_scalar(span, &val, dimension)?,
-                            )))
-                        } else {
-                            Ok(Value::Scalar(Scalar::default_value(dest_type)))
-                        }
-                    }
-                    Value::Column(Column::Variant(col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
-                        for (idx, val) in col.iter().enumerate() {
-                            if validity.as_ref().map(|v| !v.get_bit(idx)).unwrap_or(false) {
-                                builder.push_default();
-                                continue;
-                            }
-                            let vector = Self::cast_variant_to_vector_scalar(span, val, dimension)?;
-                            builder.push(ScalarRef::Vector(vector.as_ref()));
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
+        // A failed row becomes NULL at the nearest nullable destination.
+        Ok(match failed {
+            Some(failed) if dest_type.is_nullable_or_null() => {
+                (value.wrap_nullable(Some(failed)), None)
             }
-            (DataType::Array(inner_src_ty), DataType::Vector(inner_dest_ty)) => {
-                if !matches!(
-                    inner_src_ty.remove_nullable(),
-                    DataType::Number(_) | DataType::Decimal(_)
-                ) || matches!(inner_dest_ty, VectorDataType::Int8(_))
-                {
-                    return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to vector type `{dest_type}`"
-                    ))
-                    .set_span(span));
-                }
-                let dimension = inner_dest_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::Array(col)) => {
-                        if validity.as_ref().map(|v| v.get_bit(0)).unwrap_or(true) {
-                            Ok(Value::Scalar(Scalar::Vector(
-                                Self::cast_array_to_vector_scalar(span, col, dimension)?,
-                            )))
-                        } else {
-                            Ok(Value::Scalar(Scalar::default_value(dest_type)))
-                        }
-                    }
-                    Value::Column(Column::Array(array_col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, array_col.len());
-                        for (idx, col) in array_col.iter().enumerate() {
-                            if validity.as_ref().map(|v| !v.get_bit(idx)).unwrap_or(false) {
-                                builder.push_default();
-                                continue;
-                            }
-                            let vector = Self::cast_array_to_vector_scalar(span, col, dimension)?;
-                            builder.push(ScalarRef::Vector(vector.as_ref()));
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
-            }
-            _ => Err(ErrorCode::BadArguments(format!(
-                "unable to cast type `{src_type}` to type `{dest_type}`"
-            ))
-            .set_span(span)),
-        }?;
-
-        if options.strict_eval {
-            let mut check = CheckStrictValue;
-            assert!(
-                check.visit_value(result.clone()).is_ok(),
-                "strict check fail on expr: {}, result: {result}",
-                expr_display()
-            )
-        }
-
-        Ok(result)
+            failed => (value, failed),
+        })
     }
 
-    pub(crate) fn run_try_cast(
+    /// Runs the cast function of a plan step.
+    #[allow(clippy::too_many_arguments)]
+    fn run_cast_function(
         &self,
         span: Span,
-        src_type: &DataType,
-        dest_type: &DataType,
+        plan: &CastPlan,
+        call: &CastCall,
+        reject_null: bool,
         value: Value<AnyType>,
+        validity: Option<Bitmap>,
+        is_try: bool,
         expr_display: &impl Fn() -> String,
-    ) -> Result<Value<AnyType>> {
-        if src_type == dest_type {
-            return Ok(value);
+        options: &mut EvaluateOptions,
+    ) -> Result<(Value<AnyType>, Option<Bitmap>)> {
+        // A scalar that no active row uses, e.g. one that failed in an earlier step of a chain,
+        // is not converted.
+        if matches!(value, Value::Scalar(_))
+            && validity.as_ref().is_some_and(|v| v.true_count() == 0)
+        {
+            return Ok((Value::Scalar(Scalar::default_value(&plan.dest_type)), None));
         }
-
-        let nullable_dest_type = dest_type.wrap_nullable();
-        let inner_dest_type = &**nullable_dest_type.as_nullable().unwrap();
-
-        if let Some(cast_fn) = get_simple_cast_function(true, src_type, inner_dest_type) {
-            // `try_to_xxx` functions must not return errors, so we can safely call them without concerning validity.
-            if let Ok(Some(new_value)) = self.run_simple_cast(
-                span,
-                src_type,
-                dest_type,
-                value.clone(),
-                &cast_fn,
-                None,
-                expr_display,
-                &mut EvaluateOptions::default(),
-            ) {
-                return Ok(new_value);
+        let src_type = &plan.src_type;
+        let active = validity.clone();
+        // `TRY_CAST` collects the failed rows instead of reporting them. The errors of a column
+        // are its own rows, e.g. the elements of nested values. Those of a scalar belong to every
+        // row that uses it; `TRY_CAST` records them for the single row of the scalar.
+        let mut try_options = EvaluateOptions {
+            suppress_error: true,
+            ..EvaluateOptions::default()
+        };
+        let (validity, num_rows, step_options) = match &value {
+            Value::Scalar(_) if is_try => (None, 1, &mut try_options),
+            Value::Scalar(_) => {
+                let num_rows = validity
+                    .as_ref()
+                    .map_or(self.data_block.num_rows(), Bitmap::len);
+                (validity, num_rows, options)
             }
-        }
-
-        match (src_type, inner_dest_type) {
-            (DataType::Null, _) => match value {
-                Value::Scalar(Scalar::Null) => Ok(Value::Scalar(Scalar::Null)),
-                Value::Column(Column::Null { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
-                    }
-                    Ok(Value::Column(builder.build()))
-                }
-                other => unreachable!("source: {}", other),
+            Value::Column(col) if is_try => (validity, col.len(), &mut try_options),
+            Value::Column(col) => (validity, col.len(), options),
+        };
+        // A cast function is not evaluated per dictionary entry: none has the property, and
+        // `partial_run` decodes the input of a cast that converts its values. The errors of the
+        // function belong to the cast.
+        let value = self.call_evaluated(
+            EvaluatedCall {
+                span,
+                id: &call.id,
+                function: &call.function,
+                generics: &call.generics,
+                args: vec![value],
+                num_rows,
+                validity,
+                dictionary_eval: false,
             },
-            (DataType::Nullable(inner_src_ty), _) => match value {
-                Value::Scalar(Scalar::Null) => Ok(Value::Scalar(Scalar::Null)),
-                Value::Scalar(_) => {
-                    self.run_try_cast(span, inner_src_ty, inner_dest_type, value, expr_display)
+            None,
+            None,
+            expr_display,
+            step_options,
+        )?;
+        let mut failed = try_options
+            .errors
+            .map(|errors| errors.into_validity(num_rows));
+
+        // Only a NULL in an active row is rejected: an inactive row is not converted, and the
+        // function may leave a NULL there.
+        if reject_null {
+            let (value, nulls) = match value {
+                Value::Scalar(Scalar::Null) => {
+                    let has_active = active
+                        .as_ref()
+                        .is_none_or(|active| active.null_count() < active.len());
+                    (
+                        Value::Scalar(Scalar::default_value(&plan.dest_type)),
+                        has_active.then(|| Bitmap::new_constant(false, 1)),
+                    )
                 }
                 Value::Column(Column::Nullable(col)) => {
-                    let value = Value::Column(col.column);
-                    let new_col = *self
-                        .run_try_cast(span, inner_src_ty, dest_type, value, expr_display)?
-                        .into_column()
-                        .unwrap()
-                        .into_nullable()
-                        .unwrap();
-                    let validity = boolean::and(&col.validity, &new_col.validity);
-                    Ok(Value::Column(NullableColumn::new_column(
-                        new_col.column,
-                        validity,
-                    )))
+                    let (column, validity) = col.destructure();
+                    let validity = match &active {
+                        Some(active) => &validity | &!active,
+                        None => validity,
+                    };
+                    (
+                        Value::Column(column),
+                        (validity.null_count() > 0).then_some(validity),
+                    )
                 }
-                other => unreachable!("source: {}", other),
-            },
-            (src_ty, inner_dest_ty) if src_ty == inner_dest_ty => match value {
-                Value::Scalar(_) => Ok(value),
-                Value::Column(column) => {
-                    let validity = Bitmap::new_constant(true, column.len());
-                    Ok(Value::Column(NullableColumn::new_column(column, validity)))
-                }
-            },
-
-            (DataType::EmptyArray, DataType::Array(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::EmptyArray) => {
-                    let new_column = ColumnBuilder::with_capacity(inner_dest_ty, 0).build();
-                    Ok(Value::Scalar(Scalar::Array(new_column)))
-                }
-                Value::Column(Column::EmptyArray { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
-                    }
-                    Ok(Value::Column(builder.build()))
-                }
-                other => unreachable!("source: {}", other),
-            },
-            (DataType::Array(inner_src_ty), DataType::Array(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::Array(array)) => {
-                    let value = Value::Column(array);
-                    let new_array = self
-                        .run_try_cast(span, inner_src_ty, inner_dest_ty, value, expr_display)?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Scalar(Scalar::Array(new_array)))
-                }
-                Value::Column(Column::Array(col)) => {
-                    let value = Value::Column(col.underlying_column());
-                    let new_values = self
-                        .run_try_cast(span, inner_src_ty, inner_dest_ty, value, expr_display)?
-                        .into_column()
-                        .unwrap();
-                    let new_col = Column::Array(Box::new(ArrayColumn::new(
-                        new_values,
-                        col.underlying_offsets(),
-                    )));
-                    let validity = Bitmap::new_constant(true, new_col.len());
-
-                    Ok(Value::Column(NullableColumn::new_column(new_col, validity)))
-                }
-                _ => unreachable!(),
-            },
-            (DataType::EmptyMap, DataType::Map(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::EmptyMap) => {
-                    let new_column = ColumnBuilder::with_capacity(inner_dest_ty, 0).build();
-                    Ok(Value::Scalar(Scalar::Map(new_column)))
-                }
-                Value::Column(Column::EmptyMap { len }) => {
-                    let mut builder = ColumnBuilder::with_capacity(dest_type, len);
-                    for _ in 0..len {
-                        builder.push_default();
-                    }
-                    Ok(Value::Column(builder.build()))
-                }
-                other => unreachable!("source: {}", other),
-            },
-            (DataType::Map(inner_src_ty), DataType::Map(inner_dest_ty)) => match value {
-                Value::Scalar(Scalar::Map(array)) => {
-                    let value = Value::Column(array);
-                    let new_array = self
-                        .run_try_cast(span, inner_src_ty, inner_dest_ty, value, expr_display)?
-                        .into_column()
-                        .unwrap();
-                    Ok(Value::Scalar(Scalar::Map(new_array)))
-                }
-                Value::Column(Column::Map(col)) => {
-                    let value = Value::Column(col.underlying_column());
-                    let new_values = self
-                        .run_try_cast(span, inner_src_ty, inner_dest_ty, value, expr_display)?
-                        .into_column()
-                        .unwrap();
-                    let new_col = Column::Map(Box::new(ArrayColumn::new(
-                        new_values,
-                        col.underlying_offsets(),
-                    )));
-                    let validity = Bitmap::new_constant(true, new_col.len());
-
-                    Ok(Value::Column(NullableColumn::new_column(new_col, validity)))
-                }
-                _ => unreachable!(),
-            },
-            (DataType::Tuple(fields_src_ty), DataType::Tuple(fields_dest_ty))
-                if fields_src_ty.len() == fields_dest_ty.len() =>
-            {
-                match value {
-                    Value::Scalar(Scalar::Tuple(fields)) => {
-                        let new_fields = fields
-                            .into_iter()
-                            .zip(fields_src_ty.iter())
-                            .zip(fields_dest_ty.iter())
-                            .map(|((field, src_ty), dest_ty)| {
-                                let value = Value::Scalar(field);
-                                Ok(self
-                                    .run_try_cast(span, src_ty, dest_ty, value, expr_display)?
-                                    .into_scalar()
-                                    .unwrap())
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok(Value::Scalar(Scalar::Tuple(new_fields)))
-                    }
-                    Value::Column(Column::Tuple(fields)) => {
-                        let new_fields = fields
-                            .into_iter()
-                            .zip(fields_src_ty.iter())
-                            .zip(fields_dest_ty.iter())
-                            .map(|((field, src_ty), dest_ty)| {
-                                let value = Value::Column(field);
-                                Ok(self
-                                    .run_try_cast(span, src_ty, dest_ty, value, expr_display)?
-                                    .into_column()
-                                    .unwrap())
-                            })
-                            .collect::<Result<_>>()?;
-                        let new_col = Column::Tuple(new_fields);
-                        let validity = Bitmap::new_constant(true, new_col.len());
-                        Ok(Value::Column(NullableColumn::new_column(new_col, validity)))
-                    }
-                    other => unreachable!("source: {}", other),
-                }
-            }
-            (DataType::String, DataType::Vector(inner_vector_ty)) => {
-                if matches!(inner_vector_ty, VectorDataType::Int8(_)) {
+                value => (value, None),
+            };
+            if let Some(nulls) = nulls {
+                if !is_try {
                     return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to type `{dest_type}`"
+                        "unable to cast type `{src_type}` to type `{}`, result has null values",
+                        plan.dest_type
                     ))
                     .set_span(span));
                 }
-
-                let dimension = inner_vector_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::String(val)) => Ok(
-                        match Self::cast_string_to_vector_scalar(span, &val, dimension) {
-                            Ok(vector) => Value::Scalar(Scalar::Vector(vector)),
-                            Err(_) => Value::Scalar(Scalar::Null),
-                        },
-                    ),
-                    Value::Column(Column::String(col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
-                        for val in col.iter() {
-                            match Self::cast_string_to_vector_scalar(span, val, dimension) {
-                                Ok(vector) => builder.push(ScalarRef::Vector(vector.as_ref())),
-                                Err(_) => builder.push(ScalarRef::Null),
-                            }
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    _ => unreachable!(),
-                }
+                failed = and_failures(failed, Some(nulls));
             }
-            (DataType::Variant, DataType::Vector(inner_vector_ty)) => {
-                if matches!(inner_vector_ty, VectorDataType::Int8(_)) {
-                    return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to type `{dest_type}`"
-                    ))
-                    .set_span(span));
-                }
-
-                let dimension = inner_vector_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::Variant(val)) => Ok(
-                        match Self::cast_variant_to_vector_scalar(span, &val, dimension) {
-                            Ok(vector) => Value::Scalar(Scalar::Vector(vector)),
-                            Err(_) => Value::Scalar(Scalar::Null),
-                        },
-                    ),
-                    Value::Column(Column::Variant(col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
-                        for val in col.iter() {
-                            match Self::cast_variant_to_vector_scalar(span, val, dimension) {
-                                Ok(vector) => builder.push(ScalarRef::Vector(vector.as_ref())),
-                                Err(_) => builder.push(ScalarRef::Null),
-                            }
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            (DataType::Array(inner_src_ty), DataType::Vector(inner_vector_ty)) => {
-                if !matches!(
-                    inner_src_ty.remove_nullable(),
-                    DataType::Number(_) | DataType::Decimal(_)
-                ) || matches!(inner_vector_ty, VectorDataType::Int8(_))
-                {
-                    return Err(ErrorCode::BadArguments(format!(
-                        "unable to cast type `{src_type}` to type `{dest_type}`"
-                    ))
-                    .set_span(span));
-                }
-
-                let dimension = inner_vector_ty.dimension() as usize;
-                match value {
-                    Value::Scalar(Scalar::Array(col)) => Ok(
-                        match Self::cast_array_to_vector_scalar(span, col, dimension) {
-                            Ok(vector) => Value::Scalar(Scalar::Vector(vector)),
-                            Err(_) => Value::Scalar(Scalar::Null),
-                        },
-                    ),
-                    Value::Column(Column::Array(col)) => {
-                        let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
-                        for value in col.iter() {
-                            match Self::cast_array_to_vector_scalar(span, value, dimension) {
-                                Ok(vector) => builder.push(ScalarRef::Vector(vector.as_ref())),
-                                Err(_) => builder.push(ScalarRef::Null),
-                            }
-                        }
-                        Ok(Value::Column(builder.build()))
-                    }
-                    _ => unreachable!(),
-                }
-            }
-
-            _ => Err(ErrorCode::BadArguments(format!(
-                "unable to cast type `{src_type}` to type `{dest_type}`"
-            ))
-            .set_span(span)),
+            return Ok((value, failed));
         }
+        Ok((value, failed))
+    }
+
+    /// Runs `call`, the function of a cast step, on the single value `value` as `CAST` does, or
+    /// `None` when it fails.
+    pub(crate) fn run_cast_call(&self, call: &CastCall, value: Scalar) -> Option<Scalar> {
+        let value = self
+            .call_evaluated(
+                EvaluatedCall {
+                    span: None,
+                    id: &call.id,
+                    function: &call.function,
+                    generics: &call.generics,
+                    args: vec![Value::Scalar(value)],
+                    num_rows: 1,
+                    validity: None,
+                    dictionary_eval: false,
+                },
+                None,
+                None,
+                &String::new,
+                &mut EvaluateOptions::default(),
+            )
+            .ok()?;
+        value.into_scalar().ok()
+    }
+
+    /// Converts each String, Variant or numeric Array value to a vector.
+    fn cast_to_vector(
+        span: Span,
+        dest_type: &DataType,
+        value: Value<AnyType>,
+        validity: Option<Bitmap>,
+        is_try: bool,
+    ) -> Result<(Value<AnyType>, Option<Bitmap>)> {
+        let DataType::Vector(vector_type) = dest_type else {
+            unreachable!("destination: {}", dest_type);
+        };
+        let dimension = vector_type.dimension() as usize;
+        let convert = |value: ScalarRef| match value {
+            ScalarRef::String(val) => Self::cast_string_to_vector_scalar(span, val, dimension),
+            ScalarRef::Variant(val) => Self::cast_variant_to_vector_scalar(span, val, dimension),
+            ScalarRef::Array(col) => Self::cast_array_to_vector_scalar(span, col, dimension),
+            other => unreachable!("source: {}", other),
+        };
+
+        match value {
+            Value::Scalar(scalar) => {
+                // A scalar is converted when any active row uses it.
+                if validity.as_ref().is_some_and(|v| v.true_count() == 0) {
+                    return Ok((Value::Scalar(Scalar::default_value(dest_type)), None));
+                }
+                match convert(scalar.as_ref()) {
+                    Ok(vector) => Ok((Value::Scalar(Scalar::Vector(vector)), None)),
+                    Err(_) if is_try => Ok((
+                        Value::Scalar(Scalar::default_value(dest_type)),
+                        Some(Bitmap::new_constant(false, 1)),
+                    )),
+                    Err(err) => Err(err),
+                }
+            }
+            Value::Column(col) => {
+                let mut builder = ColumnBuilder::with_capacity(dest_type, col.len());
+                let mut failed = MutableBitmap::from_len_set(col.len());
+                for (idx, val) in col.iter().enumerate() {
+                    if validity.as_ref().map(|v| !v.get_bit(idx)).unwrap_or(false) {
+                        builder.push_default();
+                        continue;
+                    }
+                    match convert(val) {
+                        Ok(vector) => builder.push(ScalarRef::Vector(vector.as_ref())),
+                        Err(_) if is_try => {
+                            builder.push_default();
+                            failed.set(idx, false);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                let failed: Bitmap = failed.into();
+                let failed = (failed.null_count() > 0).then_some(failed);
+                Ok((Value::Column(builder.build()), failed))
+            }
+        }
+    }
+
+    /// `col` as a scalar when the cast input was a scalar.
+    fn nested_value(col: Column, is_scalar: bool) -> Value<AnyType> {
+        if is_scalar {
+            Value::Scalar(col.index(0).unwrap().to_owned())
+        } else {
+            Value::Column(col)
+        }
+    }
+
+    /// The value of a cast from `NULL`. Rows outside `validity` are not converted.
+    fn cast_null(
+        span: Span,
+        dest_type: &DataType,
+        value: Value<AnyType>,
+        validity: Option<Bitmap>,
+    ) -> Result<Value<AnyType>> {
+        let len = match &value {
+            Value::Scalar(_) => None,
+            Value::Column(column) => Some(column.len()),
+        };
+        if !dest_type.is_nullable_or_null() {
+            let has_valid = match &validity {
+                Some(validity) => validity.null_count() < validity.len(),
+                None => len != Some(0),
+            };
+            if has_valid {
+                return Err(ErrorCode::BadArguments(format!(
+                    "unable to cast type `NULL` to type `{dest_type}`"
+                ))
+                .set_span(span));
+            }
+        }
+        Ok(match len {
+            None => Value::Scalar(Scalar::default_value(dest_type)),
+            Some(len) => Value::Column(ColumnBuilder::repeat_default(dest_type, len).build()),
+        })
+    }
+
+    /// `value` as a Variant column, and whether it was a scalar.
+    fn variant_column(value: Value<AnyType>) -> (BinaryColumn, bool) {
+        match value {
+            Value::Scalar(scalar) => {
+                let column = ColumnBuilder::repeat(&scalar.as_ref(), 1, &DataType::Variant).build();
+                (column.into_variant().unwrap(), true)
+            }
+            Value::Column(column) => (column.into_variant().unwrap(), false),
+        }
+    }
+
+    /// The elements of each JSON array in `col`, with the offsets of each row. A value that is
+    /// not an array has no elements, and neither has a row outside `validity`. A value that is
+    /// not valid JSON is an error, or, with `invalid_as_null`, a row without elements that is
+    /// unset in the returned bitmap, which is `None` when every value is valid.
+    pub(crate) fn variant_array_elements(
+        col: &BinaryColumn,
+        validity: Option<&Bitmap>,
+        invalid_as_null: bool,
+    ) -> Result<(Column, Vec<u64>, Option<Bitmap>)> {
+        let mut offsets = Vec::with_capacity(col.len() + 1);
+        offsets.push(0);
+        let mut builder = crate::types::jsonb_codec::builder_for(col);
+        let mut invalid_rows: Option<MutableBitmap> = None;
+        for (idx, x) in col.iter().enumerate() {
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && crate::types::jsonb_codec::slice_array(x, &mut builder).is_none()
+            {
+                match jsonb::from_slice(x) {
+                    Ok(value) => {
+                        for v in value.as_array().into_iter().flatten() {
+                            v.write_to_vec(&mut builder.data).map_err(|e| {
+                                ErrorCode::BadArguments(format!(
+                                    "failed to encode json value: {e:?}"
+                                ))
+                            })?;
+                            builder.commit_row();
+                        }
+                    }
+                    Err(_) if invalid_as_null => invalid_rows
+                        .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
+                        .set(idx, false),
+                    Err(e) => {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Expect to be valid json, got err: {e:?}"
+                        )));
+                    }
+                }
+            }
+            offsets.push(builder.len() as u64);
+        }
+        Ok((
+            Column::Variant(builder.build()),
+            offsets,
+            invalid_rows.map(Into::into),
+        ))
+    }
+
+    /// The keys and values of each JSON object in `col`, with the offsets of each row, following
+    /// the rules of [`Self::variant_array_elements`].
+    pub(crate) fn variant_object_entries(
+        col: &BinaryColumn,
+        validity: Option<&Bitmap>,
+        invalid_as_null: bool,
+    ) -> Result<(Column, Column, Vec<u64>, Option<Bitmap>)> {
+        let mut offsets = Vec::with_capacity(col.len() + 1);
+        offsets.push(0);
+        let mut key_builder = StringType::create_builder(col.len(), &[]);
+        let mut value_builder = crate::types::jsonb_codec::builder_for(col);
+        let mut invalid_rows: Option<MutableBitmap> = None;
+        for (idx, x) in col.iter().enumerate() {
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && crate::types::jsonb_codec::slice_object(x, &mut key_builder, &mut value_builder)
+                    .is_none()
+            {
+                match jsonb::from_slice(x) {
+                    Ok(value) => {
+                        for (k, v) in value.as_object().into_iter().flatten() {
+                            key_builder.put_and_commit(k.as_str());
+                            v.write_to_vec(&mut value_builder.data).map_err(|e| {
+                                ErrorCode::BadArguments(format!(
+                                    "failed to encode json value: {e:?}"
+                                ))
+                            })?;
+                            value_builder.commit_row();
+                        }
+                    }
+                    Err(_) if invalid_as_null => invalid_rows
+                        .get_or_insert_with(|| MutableBitmap::from_len_set(col.len()))
+                        .set(idx, false),
+                    Err(e) => {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Expect to be valid json, got err: {e:?}"
+                        )));
+                    }
+                }
+            }
+            offsets.push(key_builder.len() as u64);
+        }
+        Ok((
+            Column::String(key_builder.build()),
+            Column::Variant(value_builder.build()),
+            offsets,
+            invalid_rows.map(Into::into),
+        ))
     }
 
     fn cast_array_to_vector_scalar(
@@ -1396,13 +1548,13 @@ impl<'a> Evaluator<'a> {
 
         let col = match col {
             Column::Nullable(inner) => {
-                if inner.validity.null_count() > 0 {
+                if inner.validity().null_count() > 0 {
                     return Err(ErrorCode::BadArguments(
                         "Array value cast to a vector has invalid value".to_string(),
                     )
                     .set_span(span));
                 }
-                inner.column
+                inner.destructure().0
             }
             other => other,
         };
@@ -1512,63 +1664,6 @@ impl<'a> Evaluator<'a> {
         Ok(VectorScalar::Float32(vector))
     }
 
-    fn run_simple_cast(
-        &self,
-        span: Span,
-        src_type: &DataType,
-        dest_type: &DataType,
-        value: Value<AnyType>,
-        cast_fn: &str,
-        validity: Option<Bitmap>,
-        expr_display: &impl Fn() -> String,
-        options: &mut EvaluateOptions,
-    ) -> Result<Option<Value<AnyType>>> {
-        if src_type.remove_nullable() == dest_type.remove_nullable() {
-            return Ok(None);
-        }
-
-        let expr = ColumnRef {
-            span,
-            id: 0,
-            data_type: src_type.clone(),
-            display_name: String::new(),
-        };
-
-        let params = if let DataType::Decimal(ty) = dest_type.remove_nullable() {
-            vec![
-                Scalar::Number(NumberScalar::Int64(ty.precision() as _)),
-                Scalar::Number(NumberScalar::Int64(ty.scale() as _)),
-            ]
-        } else {
-            vec![]
-        };
-
-        let Ok(func_expr) =
-            check_function(span, cast_fn, &params, &[expr.into()], self.fn_registry)
-        else {
-            return Ok(None);
-        };
-
-        let call = func_expr.into_function_call().unwrap();
-        if call.return_type != *dest_type {
-            return Ok(None);
-        }
-
-        let num_rows = validity
-            .as_ref()
-            .map(|validity| validity.len())
-            .unwrap_or_else(|| match &value {
-                Value::Scalar(_) => 1,
-                Value::Column(col) => col.len(),
-            });
-
-        let entry = BlockEntry::new(value, || (src_type.clone(), num_rows));
-        let block = DataBlock::new(vec![entry], num_rows);
-        let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-        let result = evaluator.eval_common_call(&call, validity, expr_display, options)?;
-        Ok(Some(result))
-    }
-
     // `if` is a special builtin function that could partially evaluate its arguments
     // depending on the truthiness of the condition. `if` should register it's signature
     // as other functions do in `FunctionRegistry`, but it's does not necessarily implement
@@ -1591,42 +1686,96 @@ impl<'a> Evaluator<'a> {
             .iter()
             .find_map(|col| col.as_column().map(Column::len));
 
-        // Evaluate the condition first and then partially evaluate the result branches.
+        // Evaluate the conditions in order and each result branch only for the
+        // enabled rows that reach it. A branch that no enabled row reaches is not
+        // evaluated (`None`): with an all-unset validity it would run for nobody,
+        // so it could neither produce a selected value nor report an error.
         let mut validity = validity.unwrap_or_else(|| Bitmap::new_constant(true, num_rows));
         let mut conds = Vec::new();
         let mut flags = Vec::new();
         let mut results = Vec::new();
         for cond_idx in (0..args.len() - 1).step_by(2) {
-            let cond = self.partial_run(&args[cond_idx], Some(validity.clone()), options)?;
+            if validity.true_count() == 0 {
+                break;
+            }
+            let cond = self.partial_run(&args[cond_idx], Some(validity.clone()), options, false)?;
             match cond.try_downcast::<NullableType<BooleanType>>().unwrap() {
                 Value::Scalar(None | Some(false)) => {
-                    results.push(Value::Scalar(Scalar::default_value(&generics[0])));
+                    results.push(None);
                     flags.push(Bitmap::new_constant(false, len.unwrap_or(1)));
                 }
                 Value::Scalar(Some(true)) => {
-                    results.push(self.partial_run(
+                    results.push(Some(self.partial_run(
                         &args[cond_idx + 1],
                         Some(validity.clone()),
                         options,
-                    )?);
+                        false,
+                    )?));
                     validity = Bitmap::new_constant(false, num_rows);
                     flags.push(Bitmap::new_constant(true, len.unwrap_or(1)));
                     break;
                 }
                 Value::Column(cond) => {
-                    let flag = (&cond.column) & (&cond.validity);
-                    results.push(self.partial_run(
-                        &args[cond_idx + 1],
-                        Some((&validity) & (&flag)),
-                        options,
-                    )?);
+                    let flag = cond.column() & cond.validity();
+                    let branch_validity = (&validity) & (&flag);
+                    if branch_validity.true_count() == 0 {
+                        results.push(None);
+                    } else {
+                        results.push(Some(self.partial_run(
+                            &args[cond_idx + 1],
+                            Some(branch_validity),
+                            options,
+                            false,
+                        )?));
+                    }
                     validity = (&validity) & (&flag.not());
                     flags.push(flag);
                 }
             };
             conds.push(cond);
         }
-        let else_result = self.partial_run(&args[args.len() - 1], Some(validity), options)?;
+        let else_result = if validity.true_count() == 0 {
+            None
+        } else {
+            Some(self.partial_run(&args[args.len() - 1], Some(validity), options, false)?)
+        };
+
+        let (first_reached, single_branch) = {
+            let mut reached = results.iter().chain([&else_result]).flatten();
+            (reached.next().cloned(), reached.next().is_none())
+        };
+        let Some(first_reached) = first_reached else {
+            // No row is enabled, so every row of the result may hold any value.
+            let default = ColumnBuilder::repeat_default(&generics[0], len.unwrap_or(1));
+            return Ok(match len {
+                Some(_) => Value::Column(default.build()),
+                None => Value::Scalar(default.build_scalar()),
+            });
+        };
+
+        // When every enabled row reaches the same branch, that branch is the
+        // result: the rows that are not enabled may hold any value. A decimal
+        // carried with a non-strict width, also inside a nested type, still goes
+        // through the selection, which converts it to the width of its precision.
+        if let Some(len) = len
+            && single_branch
+            && !has_nested_decimal(&generics[0])
+            && DecimalDataType::from_value(&first_reached).is_none_or(|(ty, _)| ty.is_strict())
+        {
+            return Ok(Value::Column(
+                first_reached.convert_to_full_column(&generics[0], len),
+            ));
+        }
+
+        // The selection reads a branch that no enabled row reaches only on rows
+        // that are not enabled, so any value of the result type can stand in for
+        // it. A reached branch is used because `Scalar::default_value` does not
+        // support every type.
+        let results = results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| first_reached.clone()))
+            .collect::<Vec<_>>();
+        let else_result = else_result.unwrap_or(first_reached);
 
         // Assert that all the arguments have the same length.
         assert!(
@@ -1640,6 +1789,17 @@ impl<'a> Evaluator<'a> {
                 })
                 .all_equal()
         );
+
+        if len.is_some()
+            && let ([flag], [then_result]) = (flags.as_slice(), results.as_slice())
+        {
+            return Ok(Value::Column(select_if_then_else(
+                flag,
+                then_result,
+                &else_result,
+                &generics[0],
+            )));
+        }
 
         // Pick the results from the result branches depending on the condition.
         let mut output_builder = ColumnBuilder::with_capacity(&generics[0], len.unwrap_or(1));
@@ -1695,6 +1855,7 @@ impl<'a> Evaluator<'a> {
                 arg,
                 validity.clone(),
                 options,
+                false,
             )?) {
                 Value::Scalar(false) if is_or => {
                     continue;
@@ -1787,6 +1948,7 @@ impl<'a> Evaluator<'a> {
             strict_eval: true,
         };
         let result = (eval)(&args, &mut ctx, max_nums_per_row);
+        ctx.scope_errors();
         if !ctx.suppress_error {
             EvalContext::render_error(
                 *span,
@@ -1794,7 +1956,7 @@ impl<'a> Evaluator<'a> {
                 id.params(),
                 &args,
                 &function.signature.name,
-                &Expr::from(call.clone()).sql_display(),
+                &Expr::from(call.clone()).error_display(),
                 None,
             )?;
         }
@@ -1804,7 +1966,7 @@ impl<'a> Evaluator<'a> {
 
     fn run_array_reduce(
         &self,
-        col_entries: Vec<BlockEntry>,
+        mut entries: Vec<BlockEntry>,
         column: &Column,
         expr: &Expr,
     ) -> Result<Scalar> {
@@ -1814,24 +1976,24 @@ impl<'a> Evaluator<'a> {
         }
         let mut arg0 = unsafe { column.index_unchecked(0).to_owned() };
         let mut eval_options = EvaluateOptions::default();
+        let num_entries = entries.len();
         for i in 1..column.len() {
             let arg1 = unsafe { column.index_unchecked(i).to_owned() };
-            let mut entries = col_entries.clone();
-            entries.extend_from_slice(&[
-                BlockEntry::new_const_column(col_type.clone(), arg0.clone(), 1),
-                BlockEntry::new_const_column(col_type.clone(), arg1, 1),
-            ]);
+            entries.push(BlockEntry::new_const_column(col_type.clone(), arg0, 1));
+            entries.push(BlockEntry::new_const_column(col_type.clone(), arg1, 1));
             let block = DataBlock::new(entries, 1);
-            let evaluator = Evaluator::new(&block, self.func_ctx, self.fn_registry);
-            let result = evaluator.run(expr)?;
+            let result = Evaluator::new(&block, self.func_ctx, self.fn_registry).run(expr)?;
+            entries = block.take_columns();
+            entries.truncate(num_entries);
             arg0 = self
                 .run_cast(
                     None,
+                    false,
                     expr.data_type(),
                     &col_type,
                     result,
                     None,
-                    &|| expr.sql_display(),
+                    &|| expr.error_display(),
                     &mut eval_options,
                 )?
                 .into_scalar()
@@ -1841,6 +2003,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_lambda_block(&self, block: &DataBlock, expr: &Expr) -> Result<Column> {
+        if block.num_rows() == 0 {
+            return Ok(ColumnBuilder::with_capacity(expr.data_type(), 0).build());
+        }
         let evaluator = Evaluator::new(block, self.func_ctx, self.fn_registry);
         let result = evaluator.run(expr)?;
         Ok(result.convert_to_full_column(expr.data_type(), block.num_rows()))
@@ -1890,7 +2055,7 @@ impl<'a> Evaluator<'a> {
 
     fn wrap_lambda_column(column: Column, validity: Option<Bitmap>) -> Value<AnyType> {
         match validity {
-            Some(validity) => Value::Column(NullableColumn::new_column(column, validity)),
+            Some(validity) => Value::Column(column.wrap_nullable(Some(validity))),
             None => Value::Column(column),
         }
     }
@@ -1900,10 +2065,14 @@ impl<'a> Evaluator<'a> {
         func_name: &str,
         args: Vec<Value<AnyType>>,
         data_types: Vec<DataType>,
-        lambda_expr: &RemoteExpr,
+        expr: &Expr,
         return_type: &DataType,
+        validity: Option<Bitmap>,
     ) -> Result<Value<AnyType>> {
-        let expr = lambda_expr.as_expr(self.fn_registry);
+        if func_name == "json_path_transform" {
+            return self.run_json_path_transform(args, data_types, expr, return_type, validity);
+        }
+
         // array_reduce differs
         if func_name == "array_reduce" {
             let len = args.iter().find_map(|arg| match arg {
@@ -1924,7 +2093,7 @@ impl<'a> Evaluator<'a> {
                 let scalar = unsafe { args[lambda_idx].index_unchecked(idx) };
                 match scalar {
                     ScalarRef::Array(col) => {
-                        let result = self.run_array_reduce(entries, &col, &expr)?;
+                        let result = self.run_array_reduce(entries, &col, expr)?;
                         builder.push(result.as_ref());
                     }
                     ScalarRef::Null => {
@@ -1940,62 +2109,37 @@ impl<'a> Evaluator<'a> {
             return Ok(res);
         }
 
-        // If there is only one column, we can extract the inner column and execute on all rows at once
-        if args.len() == 1 && matches!(args[0], Value::Column(_)) {
-            let keep_outer_validity = data_types[0].is_nullable_or_null();
-            let (inner_col, offsets, validity) = match &args[0] {
-                Value::Column(Column::Array(box array_col)) => (
-                    array_col.underlying_column(),
-                    array_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Map(box map_col)) => (
-                    map_col.underlying_column(),
-                    map_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Nullable(box nullable_col)) => match &nullable_col.column {
-                    Column::Array(box array_col) => (
-                        array_col.underlying_column(),
-                        array_col.underlying_offsets(),
-                        keep_outer_validity.then(|| nullable_col.validity.clone()),
-                    ),
-                    Column::Map(box map_col) => (
-                        map_col.underlying_column(),
-                        map_col.underlying_offsets(),
-                        keep_outer_validity.then(|| nullable_col.validity.clone()),
-                    ),
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            };
-
+        let lambda_idx = args.len() - 1;
+        if let Some((inner_col, offsets, validity, mut entries)) = lambda::prepare(
+            self.fn_registry,
+            self.func_ctx.random_function_seed,
+            &args,
+            &data_types,
+            lambda_idx,
+            expr,
+        )? {
             if matches!(
                 func_name,
                 "map_filter" | "map_transform_keys" | "map_transform_values"
             ) {
-                let (key_col, value_col) = match inner_col.clone() {
+                let (key_col, value_col) = match &inner_col {
                     Column::Tuple(t) => (t[0].clone(), t[1].clone()),
                     _ => unreachable!(),
                 };
-                let block = DataBlock::new(
-                    vec![key_col.clone().into(), value_col.clone().into()],
-                    inner_col.len(),
-                );
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                entries.push(key_col.clone().into());
+                entries.push(value_col.clone().into());
+                let block = DataBlock::new(entries, inner_col.len());
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let map_col = match func_name {
                     "map_filter" => {
-                        let result_col = result_col.remove_nullable();
-                        let bitmap = result_col.as_boolean().unwrap();
+                        let bitmap = lambda::filter_bitmap(result_col);
                         let (filtered_key_col, filtered_value_col) =
-                            (key_col.filter(bitmap), value_col.filter(bitmap));
-                        let inner_column = Column::Tuple(vec![
-                            filtered_key_col.clone(),
-                            filtered_value_col.clone(),
-                        ]);
+                            (key_col.filter(&bitmap), value_col.filter(&bitmap));
+                        let inner_column =
+                            Column::Tuple(vec![filtered_key_col, filtered_value_col]);
                         let offsets =
-                            Self::build_filtered_offsets(offsets.as_slice(), bitmap).into();
+                            Self::build_filtered_offsets(offsets.as_slice(), &bitmap).into();
                         Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
                     }
                     "map_transform_keys" => {
@@ -2011,18 +2155,17 @@ impl<'a> Evaluator<'a> {
                 };
                 return Ok(Self::wrap_lambda_column(map_col, validity));
             } else {
-                let entry = inner_col.clone().into();
-                let block = DataBlock::new(vec![entry], inner_col.len());
-                let result_col = self.eval_lambda_block(&block, &expr)?;
+                entries.push(inner_col.clone().into());
+                let block = DataBlock::new(entries, inner_col.len());
+                let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let array_col = if func_name == "array_filter" {
-                    let result_col = result_col.remove_nullable();
-                    let bitmap = result_col.as_boolean().unwrap();
-                    let filtered_inner_col = inner_col.filter(bitmap);
+                    let bitmap = lambda::filter_bitmap(result_col);
+                    let filtered_inner_col = inner_col.filter(&bitmap);
 
                     Column::Array(Box::new(ArrayColumn::new(
                         filtered_inner_col,
-                        Self::build_filtered_offsets(offsets.as_slice(), bitmap).into(),
+                        Self::build_filtered_offsets(offsets.as_slice(), &bitmap).into(),
                     )))
                 } else {
                     Column::Array(Box::new(ArrayColumn::new(result_col, offsets)))
@@ -2037,37 +2180,33 @@ impl<'a> Evaluator<'a> {
         });
         let lambda_idx = args.len() - 1;
         let mut builder = ColumnBuilder::with_capacity(return_type, len.unwrap_or(1));
+        let (args, data_types) = (&args, &data_types);
+        // The arguments of row `idx` before the lambda one, as constant columns of `col_len` rows.
+        let const_entries = |idx: usize, col_len: usize| {
+            (0..lambda_idx).map(move |i| {
+                let scalar = unsafe { args[i].index_unchecked(idx) }.to_owned();
+                BlockEntry::new_const_column(data_types[i].clone(), scalar, col_len)
+            })
+        };
         for idx in 0..(len.unwrap_or(1)) {
-            let scalars = (0..lambda_idx)
-                .map(|i| {
-                    let scalar = unsafe { args[i].index_unchecked(idx) };
-
-                    (scalar.to_owned(), data_types[i].clone())
-                })
-                .collect::<Vec<_>>();
             let scalar = unsafe { args[lambda_idx].index_unchecked(idx) };
             match scalar {
                 ScalarRef::Array(col) => {
                     // add lambda array scalar value as a column
                     let col_len = col.len();
-                    let entries = scalars
-                        .into_iter()
-                        .map(|(scalar, data_type)| {
-                            BlockEntry::new_const_column(data_type, scalar, col_len)
-                        })
+                    let entries = const_entries(idx, col_len)
                         .chain(Some(col.into()))
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
 
                     let val = if func_name == "array_filter" {
-                        let result_col = result_col.remove_nullable();
-                        let bitmap = result_col.as_boolean().unwrap();
+                        let bitmap = lambda::filter_bitmap(result_col);
 
                         let src_entry = block.get_by_offset(lambda_idx);
                         let src_col = src_entry.as_column().unwrap();
-                        let filtered_col = src_col.filter(bitmap);
+                        let filtered_col = src_col.filter(&bitmap);
                         Scalar::Array(filtered_col)
                     } else {
                         Scalar::Array(result_col)
@@ -2081,20 +2220,15 @@ impl<'a> Evaluator<'a> {
                         _ => unreachable!(),
                     };
 
-                    let entries = scalars
-                        .into_iter()
-                        .map(|(scalar, data_type)| {
-                            BlockEntry::new_const_column(data_type, scalar, col_len)
-                        })
+                    let entries = const_entries(idx, col_len)
                         .chain([key_col.clone().into(), value_col.clone().into()])
                         .collect();
 
                     let block = DataBlock::new(entries, col_len);
-                    let result_col = self.eval_lambda_block(&block, &expr)?;
+                    let result_col = self.eval_lambda_block(&block, expr)?;
                     let val = match func_name {
                         "map_filter" => {
-                            let result_col = result_col.remove_nullable();
-                            let bitmap = result_col.as_boolean().unwrap();
+                            let bitmap = lambda::filter_bitmap(result_col);
 
                             let (key_entry, value_entry) = (
                                 block.get_by_offset(lambda_idx),
@@ -2105,11 +2239,8 @@ impl<'a> Evaluator<'a> {
                                 value_entry.as_column().unwrap(),
                             );
                             let (filtered_key_col, filtered_value_col) =
-                                (key_col.filter(bitmap), value_col.filter(bitmap));
-                            Scalar::Map(Column::Tuple(vec![
-                                filtered_key_col.clone(),
-                                filtered_value_col.clone(),
-                            ]))
+                                (key_col.filter(&bitmap), value_col.filter(&bitmap));
+                            Scalar::Map(Column::Tuple(vec![filtered_key_col, filtered_value_col]))
                         }
                         "map_transform_keys" => {
                             Self::ensure_unique_map_keys(&result_col, None)?;
@@ -2133,6 +2264,210 @@ impl<'a> Evaluator<'a> {
             None => Value::Scalar(builder.build_scalar()),
         };
         Ok(res)
+    }
+
+    /// Evaluates `json_path_transform(<json>, <path>, <lambda>)`.
+    ///
+    /// Arguments are laid out as `[json, path, captures...]` and the lambda
+    /// body was cast to `Nullable(Variant)` during type checking. Rows
+    /// outside `validity` (e.g. masked out of an IF/CASE branch) are passed
+    /// through unchanged: their paths are never parsed or selected and their
+    /// matches never reach the lambda, so they cannot fail the query.
+    fn run_json_path_transform(
+        &self,
+        args: Vec<Value<AnyType>>,
+        data_types: Vec<DataType>,
+        expr: &Expr,
+        return_type: &DataType,
+        validity: Option<Bitmap>,
+    ) -> Result<Value<AnyType>> {
+        debug_assert!(args.len() >= 2);
+        let json_idx = 0;
+        let path_idx = 1;
+
+        let len = args.iter().find_map(|arg| match arg {
+            Value::Column(col) => Some(col.len()),
+            _ => None,
+        });
+        let num_rows = len.unwrap_or(1);
+        debug_assert!(len.is_none() || validity.as_ref().is_none_or(|v| v.len() == num_rows));
+
+        // The branch is fully masked out: the caller discards every row, so
+        // pass the json argument through without locating any match.
+        if let Some(v) = &validity {
+            if v.null_count() == v.len() {
+                let json = args.into_iter().next().unwrap();
+                return Ok(match json {
+                    Value::Column(col) if col.data_type() != *return_type => {
+                        debug_assert!(return_type.is_nullable());
+                        Value::Column(col.wrap_nullable(Some(Bitmap::new_constant(true, num_rows))))
+                    }
+                    json => json,
+                });
+            }
+        }
+
+        // `None` means every row is active. A partially masked scalar row is
+        // a broadcast picked by at least one row, so it stays active.
+        let validity = match len {
+            Some(_) => validity.filter(|v| v.null_count() > 0),
+            None => None,
+        };
+
+        fn parse_path(path_str: &str) -> Result<JsonPath<'_>> {
+            parse_json_path(path_str.as_bytes()).map_err(|_| {
+                // Bounded like a row error, as the path can be any size.
+                let message = truncated_display(
+                    &format_args!("Invalid JSON Path '{path_str}'"),
+                    MAX_ERROR_MESSAGE_CHARS,
+                );
+                ErrorCode::BadArguments(message)
+            })
+        }
+
+        // A constant path is parsed lazily on the first row that needs it, so
+        // an invalid constant path does not fail queries whose rows never
+        // evaluate it, matching the per-row handling of a non-constant path.
+        let const_path_str = match &args[path_idx] {
+            Value::Scalar(Scalar::String(path_str)) => Some(path_str.as_str()),
+            _ => None,
+        };
+        let mut const_path: Option<JsonPath> = None;
+
+        enum JsonTransformRow {
+            Null,
+            Unchanged,
+            Matched {
+                locations: Vec<Vec<PathStep>>,
+                count: usize,
+            },
+        }
+
+        // Phase 1: locate matched values in every row.
+        let mut rows = Vec::with_capacity(num_rows);
+        let mut matched_values = VariantType::create_builder(num_rows, &[]);
+        let mut total_matches = 0usize;
+        for idx in 0..num_rows {
+            let json_scalar = unsafe { args[json_idx].index_unchecked(idx) };
+            let path_scalar = unsafe { args[path_idx].index_unchecked(idx) };
+            let (data, path_str) = match (json_scalar, path_scalar) {
+                (ScalarRef::Null, _) | (_, ScalarRef::Null) => {
+                    rows.push(JsonTransformRow::Null);
+                    continue;
+                }
+                (ScalarRef::Variant(data), ScalarRef::String(path_str)) => (data, path_str),
+                _ => {
+                    return Err(ErrorCode::Internal(
+                        "json_path_transform: unexpected argument types",
+                    ));
+                }
+            };
+            if let Some(validity) = &validity {
+                if !unsafe { validity.get_bit_unchecked(idx) } {
+                    rows.push(JsonTransformRow::Unchanged);
+                    continue;
+                }
+            }
+            if let Some(path_str) = const_path_str
+                && const_path.is_none()
+            {
+                const_path = Some(parse_path(path_str)?);
+            }
+            let matches = match &const_path {
+                Some(json_path) => select_locations(data, json_path)?,
+                None => select_locations(data, &parse_path(path_str)?)?,
+            };
+            if matches.is_empty() {
+                rows.push(JsonTransformRow::Unchanged);
+            } else {
+                let count = matches.len();
+                let mut locations = Vec::with_capacity(count);
+                for m in matches {
+                    locations.push(m.location);
+                    matched_values.put_slice(&m.value);
+                    matched_values.commit_row();
+                }
+                total_matches += count;
+                rows.push(JsonTransformRow::Matched { locations, count });
+            }
+        }
+
+        // Phase 2: evaluate the lambda once over all matched values.
+        let result_col = if total_matches > 0 {
+            let mut entries = Vec::with_capacity(args.len() - 1);
+            for i in 2..args.len() {
+                let entry = match &args[i] {
+                    Value::Scalar(scalar) => BlockEntry::new_const_column(
+                        data_types[i].clone(),
+                        scalar.clone(),
+                        total_matches,
+                    ),
+                    Value::Column(_) => {
+                        // Repeat the captured value of each row once per match.
+                        let mut builder =
+                            ColumnBuilder::with_capacity(&data_types[i], total_matches);
+                        for (row, transform_row) in rows.iter().enumerate() {
+                            if let JsonTransformRow::Matched { count, .. } = transform_row {
+                                let scalar = unsafe { args[i].index_unchecked(row) };
+                                for _ in 0..*count {
+                                    builder.push(scalar.clone());
+                                }
+                            }
+                        }
+                        builder.build().into()
+                    }
+                };
+                entries.push(entry);
+            }
+            let elem_col = Column::Variant(matched_values.build()).wrap_nullable(None);
+            entries.push(elem_col.into());
+            let block = DataBlock::new(entries, total_matches);
+            Some(self.eval_lambda_block(&block, expr)?)
+        } else {
+            None
+        };
+
+        // Phase 3: rebuild each row with its matched values replaced.
+        let mut builder = ColumnBuilder::with_capacity(return_type, num_rows);
+        let mut cursor = 0usize;
+        for (row, transform_row) in rows.iter().enumerate() {
+            match transform_row {
+                JsonTransformRow::Null => {
+                    debug_assert!(return_type.is_nullable());
+                    builder.push_default();
+                }
+                JsonTransformRow::Unchanged => {
+                    let json_scalar = unsafe { args[json_idx].index_unchecked(row) };
+                    builder.push(json_scalar);
+                }
+                JsonTransformRow::Matched { locations, count } => {
+                    let result_col = result_col.as_ref().unwrap();
+                    let mut replacements: Vec<Option<&[u8]>> = Vec::with_capacity(*count);
+                    for i in cursor..cursor + count {
+                        match unsafe { result_col.index_unchecked(i) } {
+                            ScalarRef::Null => replacements.push(None),
+                            ScalarRef::Variant(data) => replacements.push(Some(data)),
+                            _ => {
+                                return Err(ErrorCode::Internal(
+                                    "json_path_transform: lambda result must be variant",
+                                ));
+                            }
+                        }
+                    }
+                    cursor += count;
+                    let json_scalar = unsafe { args[json_idx].index_unchecked(row) };
+                    let ScalarRef::Variant(data) = json_scalar else {
+                        unreachable!()
+                    };
+                    let new_data = replace_at_locations(data, locations, &replacements)?;
+                    builder.push(ScalarRef::Variant(&new_data));
+                }
+            }
+        }
+        match len {
+            Some(_) => Ok(Value::Column(builder.build())),
+            None => Ok(Value::Scalar(builder.build_scalar())),
+        }
     }
 
     pub fn get_children(
@@ -2163,7 +2498,7 @@ impl<'a> Evaluator<'a> {
     ) -> DataType {
         match data_type {
             DataType::Generic(index) => generics[*index].clone(),
-            DataType::Nullable(box DataType::Generic(index)) => {
+            DataType::Nullable(deref!(DataType::Generic(index))) => {
                 DataType::Nullable(Box::new(generics[*index].clone()))
             }
             _ => data_type.clone(),
@@ -2186,7 +2521,7 @@ impl<'a> Evaluator<'a> {
             )),
             Expr::ColumnRef(ColumnRef { id, .. }) => {
                 let entry = self.data_block.get_by_offset(*id);
-                Ok((entry.value().clone(), entry.data_type()))
+                Ok((entry.decoded_value(), entry.data_type()))
             }
             Expr::Cast(Cast {
                 span,
@@ -2196,19 +2531,16 @@ impl<'a> Evaluator<'a> {
             }) => {
                 let value = self.get_select_child(expr, options)?.0;
                 let src_type = expr.data_type();
-                let value = if *is_try {
-                    self.run_try_cast(*span, src_type, dest_type, value, &|| expr.sql_display())?
-                } else {
-                    self.run_cast(
-                        *span,
-                        src_type,
-                        dest_type,
-                        value,
-                        None,
-                        &|| expr.sql_display(),
-                        options,
-                    )?
-                };
+                let value = self.run_cast(
+                    *span,
+                    *is_try,
+                    src_type,
+                    dest_type,
+                    value,
+                    None,
+                    &|| expr.error_display(),
+                    options,
+                )?;
                 Ok((value, dest_type.clone()))
             }
             Expr::FunctionCall(FunctionCall {
@@ -2253,7 +2585,11 @@ impl<'a> Evaluator<'a> {
                 ..
             }) => {
                 let child_suppress_error = function.signature.name == "is_not_error";
-                let mut child_option = options.with_suppress_error(child_suppress_error);
+                // Suppression is sticky downward: once a boundary function
+                // opts in (is_not_error), nested evaluations stay suppressed
+                // so row errors bubble up to the boundary as data.
+                let mut child_option =
+                    options.with_suppress_error(options.suppress_error || child_suppress_error);
                 let args = args
                     .iter()
                     .map(|expr| self.get_select_child(expr, &mut child_option))
@@ -2283,12 +2619,19 @@ impl<'a> Evaluator<'a> {
                     suppress_error: options.suppress_error,
                     strict_eval: options.strict_eval,
                 };
-                let (_, _, eval) = function.eval.as_scalar().unwrap();
-                let result = eval.eval(&args, &mut ctx);
+                let result = self.eval_function(function, &args, &mut ctx);
+
+                // Non-boundary calls are transparent to suppression: errors
+                // from nested evaluations keep bubbling up so a boundary
+                // function (is_not_error) observes errors from its whole
+                // subtree, not only from its direct children.
+                if !child_suppress_error {
+                    merge_eval_errors(&mut ctx.errors, child_option.errors.take());
+                }
 
                 // inject errors into options, parent will handle it
                 if options.suppress_error {
-                    options.errors = ctx.errors.take();
+                    merge_eval_errors(&mut options.errors, ctx.errors.take());
                 } else {
                     EvalContext::render_error(
                         *span,
@@ -2296,7 +2639,7 @@ impl<'a> Evaluator<'a> {
                         id.params(),
                         &args,
                         &function.signature.name,
-                        &expr.sql_display(),
+                        &expr.error_display(),
                         options.selection,
                     )?
                 }
@@ -2315,7 +2658,9 @@ impl<'a> Evaluator<'a> {
                 let data_types = args.iter().map(|arg| arg.data_type().clone()).collect();
                 let args = args
                     .iter()
-                    .map(|expr| self.partial_run(expr, None, &mut EvaluateOptions::default()))
+                    .map(|expr| {
+                        self.partial_run(expr, None, &mut EvaluateOptions::default(), false)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 assert!(
                     args.iter()
@@ -2327,7 +2672,7 @@ impl<'a> Evaluator<'a> {
                 );
 
                 Ok((
-                    self.run_lambda(name, args, data_types, lambda_expr, return_type)?,
+                    self.run_lambda(name, args, data_types, lambda_expr, return_type, None)?,
                     return_type.clone(),
                 ))
             }
@@ -2371,7 +2716,7 @@ impl ValueVisitor for CheckStrictValue {
         &mut self,
         column: Box<NullableColumn<AnyType>>,
     ) -> std::result::Result<(), ()> {
-        self.visit_column(column.column)
+        self.visit_column(column.destructure().0)
     }
 
     fn visit_typed_column<T: ValueType>(
@@ -2386,5 +2731,42 @@ impl ValueVisitor for CheckStrictValue {
 impl CheckStrictValue {
     fn is_strict_decimal(value: &Value<AnyType>) -> bool {
         DecimalDataType::from_value(value).unwrap().0.is_strict()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_column::bitmap::MutableBitmap;
+
+    use super::merge_eval_errors;
+    use crate::EvalErrors;
+
+    fn rows(failed: &[bool], message: &str) -> Option<EvalErrors> {
+        Some(EvalErrors::Rows(
+            MutableBitmap::from_iter(failed.iter().map(|failed| !failed)),
+            message.to_string(),
+        ))
+    }
+
+    /// Merged errors fail the rows that failed in either, an error of the whole call fails all
+    /// of them, and the first message is kept.
+    #[test]
+    fn merge_eval_errors_keeps_every_failed_row() {
+        let all = |message: &str| Some(EvalErrors::All(message.to_string()));
+        for (target, source, expected) in [
+            (None, rows(&[true, false], "b"), rows(&[true, false], "b")),
+            (rows(&[true, false], "a"), None, rows(&[true, false], "a")),
+            (
+                rows(&[true, false, false], "a"),
+                rows(&[false, false, true], "b"),
+                rows(&[true, false, true], "a"),
+            ),
+            (rows(&[true, false], "a"), all("b"), all("a")),
+            (all("a"), rows(&[true, false], "b"), all("a")),
+        ] {
+            let mut merged = target;
+            merge_eval_errors(&mut merged, source);
+            assert_eq!(merged, expected);
+        }
     }
 }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
+use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_pipeline::core::ExecutionInfo;
@@ -25,12 +26,11 @@ use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::TruncateMode;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::CommitSink as FuseCommitSink;
 use databend_common_storages_fuse::operations::MutationGenerator;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformMergeCommitMeta;
 use databend_common_storages_fuse::operations::TruncateGenerator;
-use databend_storages_common_table_meta::meta::BlockHLLState;
-use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
@@ -51,11 +51,13 @@ pub struct CommitSink {
     pub table_info: TableInfo,
     pub commit_type: CommitType,
     pub update_stream_meta: Vec<UpdateStreamMetaReq>,
-    pub deduplicated_label: Option<String>,
     pub table_meta_timestamps: TableMetaTimestamps,
 
     // Used for recluster.
     pub recluster_info: Option<ReclusterInfoSideCar>,
+    /// Present only for materializing a row-level TTL definition.
+    #[serde(default)]
+    pub expected_ttl: Option<String>,
 }
 
 #[typetag::serde]
@@ -94,9 +96,9 @@ impl IPhysicalPlan for CommitSink {
             table_info: self.table_info.clone(),
             commit_type: self.commit_type.clone(),
             update_stream_meta: self.update_stream_meta.clone(),
-            deduplicated_label: self.deduplicated_label.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
             recluster_info: self.recluster_info.clone(),
+            expected_ttl: self.expected_ttl.clone(),
         })
     }
 
@@ -133,7 +135,7 @@ impl IPhysicalPlan for CommitSink {
                         });
                 }
                 builder.main_pipeline.add_sink(|input| {
-                    databend_common_storages_fuse::operations::CommitSink::try_create(
+                    FuseCommitSink::try_create(
                         table,
                         builder.ctx.clone(),
                         None,
@@ -142,16 +144,28 @@ impl IPhysicalPlan for CommitSink {
                         input,
                         None,
                         prev_snapshot_id,
-                        self.deduplicated_label.clone(),
                         self.table_meta_timestamps,
+                        false,
+                        self.expected_ttl.clone(),
                     )
                 })
             }
-            CommitType::Mutation { kind, merge_meta } => {
-                if *merge_meta {
-                    let cluster_key_id = table.physical_cluster_key_id();
-                    builder.main_pipeline.add_accumulating_transformer(|| {
-                        TransformMergeCommitMeta::create(cluster_key_id)
+            CommitType::Mutation { .. } | CommitType::Refresh { .. } => {
+                let (kind, merge_meta, expected_indexes) = match &self.commit_type {
+                    CommitType::Mutation { kind, merge_meta } => (*kind, *merge_meta, &[][..]),
+                    CommitType::Refresh { expected_indexes } => {
+                        (MutationKind::Refresh, false, expected_indexes.as_slice())
+                    }
+                    CommitType::Truncate { .. } => unreachable!(),
+                };
+                let cluster_key_info = table.cluster_key_info();
+                let acquire_commit_lock = self
+                    .recluster_info
+                    .as_ref()
+                    .is_some_and(|info| info.acquire_commit_lock);
+                if merge_meta {
+                    builder.main_pipeline.add_accumulating_transformer(move || {
+                        TransformMergeCommitMeta::create(cluster_key_info.clone())
                     });
                 } else {
                     builder
@@ -171,35 +185,27 @@ impl IPhysicalPlan for CommitSink {
                             // extract re-cluster related mutations from physical plan
                             let recluster_info = self.recluster_info.clone().unwrap_or_default();
 
-                            let extended_merged_blocks = recluster_info
-                                .merged_blocks
-                                .into_iter()
-                                .map(|(block_meta, column_hlls)| {
-                                    Arc::new(ExtendedBlockMeta {
-                                        block_meta: Arc::unwrap_or_clone(block_meta),
-                                        draft_virtual_block_meta: None,
-                                        column_hlls: column_hlls.map(BlockHLLState::Serialized),
-                                        column_top_n: None,
-                                    })
-                                })
-                                .collect::<Vec<Arc<ExtendedBlockMeta>>>();
-
                             TableMutationAggregator::create(
                                 table,
                                 builder.ctx.clone(),
                                 base_segments,
-                                extended_merged_blocks,
+                                vec![],
                                 recluster_info.removed_segment_indexes,
                                 recluster_info.removed_statistics,
-                                *kind,
+                                kind,
                                 self.table_meta_timestamps,
+                            )
+                            .with_retained_blocks(
+                                recluster_info.merged_blocks,
+                                recluster_info.virtual_schemas,
                             )
                         });
                 }
 
-                let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), *kind);
+                let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), kind)
+                    .with_expected_indexes(expected_indexes.to_vec());
                 builder.main_pipeline.add_sink(|input| {
-                    databend_common_storages_fuse::operations::CommitSink::try_create(
+                    FuseCommitSink::try_create(
                         table,
                         builder.ctx.clone(),
                         None,
@@ -208,8 +214,9 @@ impl IPhysicalPlan for CommitSink {
                         input,
                         None,
                         None,
-                        self.deduplicated_label.clone(),
                         self.table_meta_timestamps,
+                        acquire_commit_lock,
+                        self.expected_ttl.clone(),
                     )
                 })
             }
@@ -225,5 +232,9 @@ pub enum CommitType {
     Mutation {
         kind: MutationKind,
         merge_meta: bool,
+    },
+    Refresh {
+        #[serde(default)]
+        expected_indexes: Vec<TableIndex>,
     },
 }

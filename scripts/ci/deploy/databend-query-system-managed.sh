@@ -98,7 +98,6 @@ start_databend_query() {
 			-e "s/metric_api_port/$(find_available_port)/g" \
 			-e "s/mysql_port/${mysql_port}/g" \
 			-e "s/http_port/${http_port}/g" \
-			-e "s/flight_sql_port/$(find_available_port)/g" \
 			-e "s/query_logs/${log_dir}/g" \
 			-e "s/node_group/node_group=\"${node_group}\"/g" \
 			"$system_managed_config" >"$temp_file"

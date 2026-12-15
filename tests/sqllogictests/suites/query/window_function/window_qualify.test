@@ -57,6 +57,95 @@ SELECT i, p, o, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o) AS row_num FROM qt
 3 B 1 1
 4 B 2 2
 
+# Multi-block Top-1 ROW_NUMBER() across Decimal, Nullable, String, and complex Array fallback
+statement ok
+CREATE TABLE qt_top1_types (
+    pk VARCHAR,
+    dec_v DECIMAL(10, 2) NULL,
+    ts_v BIGINT,
+    tags ARRAY(VARCHAR),
+    payload VARCHAR
+)
+
+statement ok
+INSERT INTO qt_top1_types VALUES
+    ('k1', 100.50, 20, ['z'], 'old_k1'),
+    ('k2', NULL, 10, ['b', 'a'], 'null_k2'),
+    ('k3', 5.25, 30, ['m'], 'only_k3')
+
+statement ok
+INSERT INTO qt_top1_types VALUES
+    ('k1', 1.25, 15, ['a'], 'best_k1'),
+    ('k2', 9.99, 5, ['a'], 'non_null_k2')
+
+query TTR rowsort
+SELECT pk, payload, dec_v
+FROM qt_top1_types
+QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY dec_v ASC NULLS LAST, ts_v ASC) = 1
+----
+k1 best_k1 1.25
+k2 non_null_k2 9.99
+k3 only_k3 5.25
+
+query TT rowsort
+SELECT pk, payload
+FROM qt_top1_types
+QUALIFY ROW_NUMBER() OVER (PARTITION BY pk ORDER BY tags ASC) = 1
+----
+k1 best_k1
+k2 non_null_k2
+k3 only_k3
+
+statement ok
+DROP TABLE qt_top1_types
+
+# Multi-run float ORDER BY with -0.0 vs +0.0 and secondary key must match full window ordering
+statement ok
+SET max_threads = 1
+
+statement ok
+SET window_num_partitions = 1
+
+statement ok
+SET window_partition_sort_block_size = 1
+
+statement ok
+CREATE TABLE qt_top1_float (k INT, f DOUBLE NULL, id INT)
+
+statement ok
+INSERT INTO qt_top1_float
+SELECT 1, -CAST(0.0 AS DOUBLE), 2
+UNION ALL
+SELECT number + 10, CAST(number AS DOUBLE), number FROM numbers(400)
+
+statement ok
+INSERT INTO qt_top1_float
+SELECT 1, CAST(0.0 AS DOUBLE), 1
+UNION ALL
+SELECT number + 500, CAST(number AS DOUBLE), number FROM numbers(400)
+
+query B
+SELECT
+    (SELECT SUM(CASE WHEN k = 1 THEN id ELSE 0 END)
+     FROM (SELECT k, id FROM qt_top1_float QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) = 1))
+    =
+    (SELECT SUM(CASE WHEN k = 1 AND rn = 1 THEN id ELSE 0 END)
+     FROM (SELECT k, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY f ASC, id ASC) AS rn FROM qt_top1_float QUALIFY rn <= 2))
+----
+1
+
+statement ok
+DROP TABLE qt_top1_float
+
+statement ok
+UNSET window_partition_sort_block_size
+
+statement ok
+UNSET window_num_partitions
+
+statement ok
+UNSET max_threads
+
 statement ok
 USE default
 

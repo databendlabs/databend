@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -39,6 +40,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::table_functions::string_literal;
 use databend_common_storages_fuse::table_functions::string_value;
 
@@ -115,7 +117,7 @@ impl Table for StreamStatusTable {
         ctx: Arc<dyn TableContext>,
         _plan: &DataSourcePlan,
         pipeline: &mut Pipeline,
-        _put_cache: bool,
+        _cache_policy: CachePolicy,
     ) -> Result<()> {
         pipeline.add_source(
             |output| {
@@ -185,10 +187,13 @@ impl AsyncSource for StreamStatusDataSource {
             .await?;
         let tbl = StreamTable::try_from_table(tbl.as_ref())?;
 
-        let has_data = matches!(
-            tbl.check_stream_status(self.ctx.clone()).await?,
-            StreamStatus::MayHaveData
-        );
+        let base_table = tbl.source_table(self.ctx.clone()).await?;
+        let fuse_table = FuseTable::try_from_table(base_table.as_ref())?;
+        let stream_status = tbl.check_stream_status(
+            base_table.get_table_info().ident.seq,
+            fuse_table.snapshot_loc().as_deref(),
+        )?;
+        let has_data = matches!(stream_status, StreamStatus::MayHaveData);
 
         Ok(Some(DataBlock::new_from_columns(vec![
             BooleanType::from_data(vec![has_data]),

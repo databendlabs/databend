@@ -42,9 +42,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Constant;
-use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataField;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::TableField;
 use databend_common_expression::is_stream_column;
 use databend_common_expression::type_check::check_number;
@@ -54,10 +52,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::schema::IndexMeta;
-use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::SecurityPolicyColumnMap;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_storage::StageFileInfo;
 use databend_common_storage::StageFilesInfo;
 use databend_common_users::UserApiProvider;
@@ -65,7 +60,6 @@ use databend_common_users::security_policy_cache::PolicyType;
 use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
 use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
-use databend_meta_client::types::MetaId;
 use databend_storages_common_table_meta::table::ChangeType;
 use log::debug;
 
@@ -81,7 +75,8 @@ use crate::binder::ColumnBindingBuilder;
 use crate::binder::CteInfo;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
-use crate::binder::split_conjunctions;
+use crate::binder::conjunctions;
+use crate::binder::missing_row_access_policy_hint;
 use crate::binder::table_args::execute_subquery_for_scalar;
 use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::TypeChecker;
@@ -160,9 +155,7 @@ impl Binder {
             CATALOG_DEFAULT.to_string(),
             "system".to_string(),
             table.clone(),
-            None,
             table_alias_name,
-            false,
             false,
             true,
             None,
@@ -187,7 +180,13 @@ impl Binder {
         cte_info: &CteInfo,
     ) -> Result<(SExpr, BindContext)> {
         let mut new_bind_context = BindContext {
-            parent: Some(Box::new(bind_context.clone())),
+            // A CTE definition is bound at the point of its `WITH` clause, not at the point
+            // where it is referenced. Chaining the referencing context as a parent would let
+            // the body bind its columns — a CTE referenced from a lateral subquery would
+            // silently correlate with whatever the subquery's left side produces. Earlier
+            // CTEs still resolve through the cloned `cte_context`.
+            parent: None,
+            binding_depth: bind_context.next_depth()?,
             bound_internal_columns: BTreeMap::new(),
             bound_virtual_columns: BTreeMap::new(),
             columns: vec![],
@@ -195,7 +194,9 @@ impl Binder {
             windows: Default::default(),
             srf_info: Default::default(),
             cte_context: bind_context.cte_context.clone(),
-            in_grouping: false,
+            recursive_cte_scope: bind_context.recursive_cte_scope.clone(),
+            definition_scope: bind_context.definition_scope.clone(),
+            grouping_key_scope: None,
             binding_views: bind_context.binding_views.clone(),
             have_async_func: false,
             have_udf_script: false,
@@ -205,7 +206,7 @@ impl Binder {
             vector_index_map: Box::default(),
             allow_virtual_column: false,
             expr_context: ExprContext::default(),
-            planning_agg_index: false,
+            planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
         };
 
@@ -213,6 +214,10 @@ impl Binder {
 
         let (s_expr, mut res_bind_context) =
             self.bind_query(&mut new_bind_context, &cte_info.query)?;
+        // The body above was bound without the referencing scope, but the scan it produced is
+        // part of the referencing query: a correlated subquery that reads the CTE still has to
+        // reach the columns of the query it sits in.
+        res_bind_context.parent = Some(Box::new(bind_context.clone()));
         let mut cols_alias = cte_info.columns_alias.clone();
         if let Some(alias) = alias {
             for (idx, col_alias) in alias.columns.iter().enumerate() {
@@ -377,11 +382,31 @@ impl Binder {
         sample: &Option<SampleConfig>,
         case_sensitive: bool,
     ) -> Result<(SExpr, BindContext)> {
+        self.bind_base_table_with_policy(
+            bind_context,
+            database_name,
+            table_index,
+            change_type,
+            sample,
+            case_sensitive,
+            true,
+        )
+    }
+
+    pub(crate) fn bind_base_table_with_policy(
+        &mut self,
+        bind_context: &BindContext,
+        database_name: &str,
+        table_index: IndexType,
+        change_type: Option<ChangeType>,
+        sample: &Option<SampleConfig>,
+        case_sensitive: bool,
+        apply_row_access_policy: bool,
+    ) -> Result<(SExpr, BindContext)> {
         let mut bind_context = BindContext::with_parent(bind_context.clone())?;
 
         let table = self.metadata.read().table(table_index).clone();
         let table_name = table.name();
-        let columns = self.metadata.read().columns_by_table_index(table_index);
         let scan_id = self.metadata.write().next_scan_id();
         log::info!(
             "RUNTIME-FILTER: bind_base_table scan_id: {},table_entry: {:?}",
@@ -389,64 +414,69 @@ impl Binder {
             table
         );
         let mut base_column_scan_id = HashMap::new();
-        for column in columns.iter() {
-            match column {
-                ColumnEntry::BaseTableColumn(BaseTableColumn {
-                    column_name,
-                    column_index,
-                    path_indices,
-                    data_type,
-                    table_index,
-                    column_position,
-                    virtual_expr,
-                    ..
-                }) => {
-                    let column_binding = ColumnBindingBuilder::new(
-                        column_name.clone(),
-                        *column_index,
-                        Box::new(DataType::from(data_type)),
-                        if path_indices.is_some() || is_stream_column(column_name) {
-                            Visibility::InVisible
-                        } else {
-                            Visibility::Visible
-                        },
-                    )
-                    .table_name(Some(table_name.to_string()))
-                    .database_name(Some(database_name.to_string()))
-                    .table_index(Some(*table_index))
-                    .column_position(*column_position)
-                    .virtual_expr(virtual_expr.clone())
-                    .case_sensitive(case_sensitive)
-                    .build();
-                    bind_context.add_column_binding(column_binding);
-                    base_column_scan_id.insert(*column_index, scan_id);
-                }
-                ColumnEntry::VirtualColumn(VirtualColumn {
-                    table_index,
-                    column_index,
-                    column_name,
-                    data_type,
-                    ..
-                }) => {
-                    let column_binding = ColumnBindingBuilder::new(
-                        column_name.clone(),
-                        *column_index,
-                        Box::new(DataType::from(data_type)),
-                        Visibility::InVisible,
-                    )
-                    .table_name(Some(table_name.to_string()))
-                    .database_name(Some(database_name.to_string()))
-                    .table_index(Some(*table_index))
-                    .build();
-                    bind_context.add_column_binding(column_binding);
-                    base_column_scan_id.insert(*column_index, scan_id);
-                }
-                other => {
-                    return Err(ErrorCode::Internal(format!(
-                        "Invalid column entry '{:?}' encountered while binding the base table '{}'. Ensure that the table definition and column references are correct.",
-                        other.name(),
-                        table_name
-                    )));
+        let mut scan_columns = Vec::new();
+        {
+            let metadata = self.metadata.read();
+            for column in metadata.columns_by_table_index(table_index) {
+                scan_columns.push(column.index());
+                match column {
+                    ColumnEntry::BaseTableColumn(BaseTableColumn {
+                        column_name,
+                        column_index,
+                        path_indices,
+                        data_type,
+                        table_index,
+                        column_position,
+                        virtual_expr,
+                        ..
+                    }) => {
+                        let column_binding = ColumnBindingBuilder::new(
+                            column_name.clone(),
+                            *column_index,
+                            Box::new(DataType::from(data_type)),
+                            if path_indices.is_some() || is_stream_column(column_name) {
+                                Visibility::InVisible
+                            } else {
+                                Visibility::Visible
+                            },
+                        )
+                        .table_name(Some(table_name.to_string()))
+                        .database_name(Some(database_name.to_string()))
+                        .table_index(Some(*table_index))
+                        .column_position(*column_position)
+                        .virtual_expr(virtual_expr.clone())
+                        .case_sensitive(case_sensitive)
+                        .build();
+                        bind_context.add_column_binding(column_binding);
+                        base_column_scan_id.insert(*column_index, scan_id);
+                    }
+                    ColumnEntry::VirtualColumn(VirtualColumn {
+                        table_index,
+                        column_index,
+                        column_name,
+                        data_type,
+                        ..
+                    }) => {
+                        let column_binding = ColumnBindingBuilder::new(
+                            column_name.clone(),
+                            *column_index,
+                            Box::new(DataType::from(data_type)),
+                            Visibility::InVisible,
+                        )
+                        .table_name(Some(table_name.to_string()))
+                        .database_name(Some(database_name.to_string()))
+                        .table_index(Some(*table_index))
+                        .build();
+                        bind_context.add_column_binding(column_binding);
+                        base_column_scan_id.insert(*column_index, scan_id);
+                    }
+                    other => {
+                        return Err(ErrorCode::Internal(format!(
+                            "Invalid column entry '{:?}' encountered while binding the base table '{}'. Ensure that the table definition and column references are correct.",
+                            other.name(),
+                            table_name
+                        )));
+                    }
                 }
             }
         }
@@ -457,7 +487,7 @@ impl Binder {
         let scan_s_expr = SExpr::create_leaf(Arc::new(
             Scan {
                 table_index,
-                columns: columns.into_iter().map(|col| col.index()).collect(),
+                columns: scan_columns.into_iter().collect(),
                 change_type,
                 sample: sample.clone(),
                 scan_id,
@@ -480,13 +510,17 @@ impl Binder {
             )));
         }
         // Check for row_access_policy and write secure predicates into Scan
-        let final_s_expr = if let Some(policy) = &table
+        let final_s_expr = if let Some(policy) = table
             .table()
             .get_table_info()
             .meta
             .row_access_policy_columns_ids
+            .as_ref()
+            .filter(|_| apply_row_access_policy)
         {
             self.bind_row_access_policy(
+                database_name,
+                table_name,
                 table_index,
                 &mut bind_context,
                 scan_s_expr,
@@ -502,6 +536,8 @@ impl Binder {
 
     fn bind_row_access_policy(
         &mut self,
+        database_name: &str,
+        table_name: &str,
         table_index: IndexType,
         bind_context: &mut BindContext,
         scan_s_expr: SExpr,
@@ -531,42 +567,49 @@ impl Binder {
         let cache = SecurityPolicyCacheManager::instance();
         let meta_api = UserApiProvider::instance().get_meta_store_client();
         let tenant_clone = tenant.clone();
-        let res = cache.get_cached_or_load_sync(
-            PolicyType::RowAccessPolicy,
-            &tenant,
-            policy,
-            || async move {
-                let handler = get_row_access_policy_handler();
-                let seq_v = handler
-                    .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
-                    .await?;
-                let meta = seq_v.data;
-                Ok(RawPolicyDef {
-                    body: meta.body,
-                    args: meta.args,
-                })
-            },
-        )?;
+        let res = cache
+            .get_cached_or_load_sync(
+                PolicyType::RowAccessPolicy,
+                &tenant,
+                policy,
+                || async move {
+                    let handler = get_row_access_policy_handler();
+                    let seq_v = handler
+                        .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
+                        .await?;
+                    let meta = seq_v.data;
+                    Ok(RawPolicyDef {
+                        body: meta.body,
+                        args: meta.args,
+                    })
+                },
+            )
+            .map_err(|err| {
+                if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
+                    err.add_message_back(missing_row_access_policy_hint(
+                        self.dialect,
+                        database_name,
+                        table_name,
+                        policy,
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
-        let parameters = res
+        let args_map: HashMap<&str, &Expr> = res
             .args
             .iter()
-            .map(|arg| arg.0.to_string())
-            .collect::<Vec<_>>();
-        let mut args_map = HashMap::with_capacity(parameters.len());
-
-        arguments.iter().enumerate().for_each(|(idx, argument)| {
-            if let Some(parameter) = parameters.get(idx) {
-                args_map.insert(parameter.as_str(), (*argument).clone());
-            }
-        });
+            .map(|arg| arg.0.as_str())
+            .zip(arguments.iter())
+            .collect();
 
         let expr = TypeChecker::<()>::clone_expr_with_replacement(&res.expr, |nest_expr| {
             if let Expr::ColumnRef { column, .. } = nest_expr {
                 // Parameter names are normalized to lowercase in row_access_policy.rs
                 // So we need to normalize the lookup key to match
                 if let Some(arg) = args_map.get(column.column.name().to_lowercase().as_str()) {
-                    return Ok(Some(arg.clone()));
+                    return Ok(Some((**arg).clone()));
                 }
             }
             Ok(None)
@@ -597,7 +640,7 @@ impl Binder {
         );
         let (scalar, _) = scalar_binder.bind(expr)?;
 
-        let secure_predicates = split_conjunctions(&scalar);
+        let secure_predicates = conjunctions(&scalar).cloned().collect();
 
         // Write secure predicates directly into the Scan node.
         let new_expr =
@@ -642,7 +685,6 @@ impl Binder {
         catalog_name: &str,
         database_name: &str,
         table_name: &str,
-        branch: Option<&str>,
         navigation: Option<&TimeNavigation>,
         max_batch_size: Option<u64>,
     ) -> Result<Arc<dyn Table>> {
@@ -653,13 +695,7 @@ impl Binder {
             // newest snapshot, we can't get consistent snapshot
             let mut table_meta = self
                 .ctx
-                .resolve_data_source(
-                    catalog_name,
-                    database_name,
-                    table_name,
-                    branch,
-                    max_batch_size,
-                )
+                .resolve_data_source(catalog_name, database_name, table_name, max_batch_size)
                 .await?;
 
             if let Some(desc) = navigation {
@@ -712,14 +748,16 @@ impl Binder {
             &[],
             false,
         )?;
-        let box (scalar, _) = type_checker.resolve(expr)?;
-        let scalar_expr = scalar.as_expr()?;
-        let (new_expr, _) = ConstantFolder::fold(
-            &scalar_expr,
-            &self.ctx.get_function_context()?,
-            &BUILTIN_FUNCTIONS,
-        );
-        Ok(new_expr)
+        let deref!((scalar, _)) = type_checker.resolve(expr)?;
+        match scalar.constant_value(&self.ctx.get_function_context()?) {
+            Some((scalar, data_type)) => Ok(Constant {
+                span: expr.span(),
+                scalar,
+                data_type,
+            }
+            .into()),
+            None => scalar.as_expr(),
+        }
     }
 
     pub(crate) fn resolve_data_travel_point(
@@ -738,7 +776,11 @@ impl Binder {
                     }) => Ok(NavigationPoint::SnapshotID(s)),
                     _ => {
                         if let Some(executor) = &self.subquery_executor {
-                            let result = execute_subquery_for_scalar(executor, expr)?;
+                            let result = execute_subquery_for_scalar(
+                                executor,
+                                expr,
+                                &self.definition_scope,
+                            )?;
                             match result {
                                 databend_common_expression::Scalar::String(s) => {
                                     Ok(NavigationPoint::SnapshotID(s))
@@ -787,8 +829,8 @@ impl Binder {
 
                 let v: i64 = check_number(
                     None,
-                    &FunctionContext::default(),
-                    &new_expr,
+                    &self.ctx.get_function_context()?,
+                    new_expr,
                     &BUILTIN_FUNCTIONS,
                 )?;
                 if v > 0 {
@@ -833,27 +875,5 @@ impl Binder {
             let info = stream.get_table_info().clone();
             Ok(NavigationPoint::StreamInfo(info))
         })
-    }
-
-    #[async_backtrace::framed]
-    pub(crate) async fn resolve_table_indexes(
-        &self,
-        tenant: &Tenant,
-        catalog_name: &str,
-        table_id: MetaId,
-    ) -> Result<Vec<(u64, String, IndexMeta)>> {
-        let catalog = self
-            .catalogs
-            .get_catalog(
-                tenant.tenant_name(),
-                catalog_name,
-                self.ctx.session_state()?,
-            )
-            .await?;
-        let index_metas = catalog
-            .list_indexes(ListIndexesReq::new(tenant, Some(table_id)))
-            .await?;
-
-        Ok(index_metas)
     }
 }

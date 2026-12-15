@@ -22,9 +22,11 @@ use crate::ColumnSet;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::RelationalProperty;
 use crate::optimizer::ir::SelectivityEstimator;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics;
 use crate::plans::Operator;
+use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 
@@ -35,11 +37,19 @@ pub struct Filter {
 
 impl Filter {
     pub fn used_columns(&self) -> Result<ColumnSet> {
-        Ok(self
-            .predicates
+        let mut used_columns = ColumnSet::new();
+        for predicate in &self.predicates {
+            predicate.collect_used_columns(&mut used_columns);
+        }
+        Ok(used_columns)
+    }
+
+    /// Whether a predicate may depend on other input rows. Removing input rows before this
+    /// filter can then change which of the remaining rows it keeps.
+    pub fn depends_on_other_rows(&self) -> bool {
+        self.predicates
             .iter()
-            .map(|scalar| scalar.used_columns())
-            .fold(ColumnSet::new(), |acc, x| acc.union(&x).cloned().collect()))
+            .any(ScalarExpr::depends_on_other_rows)
     }
 }
 
@@ -57,20 +67,12 @@ impl Operator for Filter {
         let output_columns = input_prop.output_columns.clone();
 
         // Derive outer columns
-        let mut outer_columns = input_prop.outer_columns.clone();
-        for scalar in self.predicates.iter() {
-            let used_columns = scalar.used_columns();
-            let outer = used_columns
-                .difference(&output_columns)
-                .cloned()
-                .collect::<ColumnSet>();
-            outer_columns = outer_columns.union(&outer).cloned().collect();
-        }
-        outer_columns = outer_columns.difference(&output_columns).cloned().collect();
+        let outer_columns =
+            self.derive_outer_columns(input_prop.outer_columns.clone(), &input_prop.output_columns);
 
         // Derive used columns
         let mut used_columns = self.used_columns()?;
-        used_columns.extend(input_prop.used_columns.clone());
+        used_columns.extend(input_prop.used_columns.iter().copied());
 
         // Derive orderings
         let orderings = input_prop.orderings.clone();
@@ -85,8 +87,8 @@ impl Operator for Filter {
         }))
     }
 
-    fn derive_stats(&self, rel_expr: &RelExpr) -> Result<Arc<StatInfo>> {
-        let stat_info = rel_expr.derive_cardinality_child(0)?;
+    fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
+        let stat_info = rel_expr.derive_cardinality_child(0, stat_ctx)?;
         // Derive cardinality
         let input_cardinality = stat_info
             .statistics
@@ -96,8 +98,11 @@ impl Operator for Filter {
         let mut sb =
             SelectivityEstimator::new(stat_info.statistics.column_stats.clone(), input_cardinality)
                 .with_top_n(stat_info.statistics.top_n.clone())
-                .with_count_min_sketch(stat_info.statistics.count_min_sketch.clone());
-        let cardinality = sb.apply(&self.predicates)?;
+                .with_count_min_sketch(stat_info.statistics.count_min_sketch.clone())
+                .with_and_strategy(stat_ctx.filter_and_strategy);
+        let cardinality = sb.apply(&self.predicates, &stat_ctx.function_context)?;
+        // Only a proven-empty result is precise; an estimated zero stays imprecise.
+        let precise_cardinality = sb.is_proven_empty().then_some(0);
         // Derive column statistics
         let column_stats = if cardinality == 0.0 {
             HashMap::new()
@@ -107,7 +112,7 @@ impl Operator for Filter {
         Ok(Arc::new(StatInfo {
             cardinality,
             statistics: Statistics {
-                precise_cardinality: None,
+                precise_cardinality,
                 column_stats,
                 top_n: Default::default(),
                 count_min_sketch: Default::default(),
@@ -115,3 +120,5 @@ impl Operator for Filter {
         }))
     }
 }
+
+impl PhysicalOperator for Filter {}

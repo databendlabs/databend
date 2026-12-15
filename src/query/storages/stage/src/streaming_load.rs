@@ -67,7 +67,7 @@ pub fn build_streaming_load_pipeline(
         |output| {
             let mut guard = rx.lock();
             let rx = mem::take(&mut *guard).expect("streaming load receiver already dropped");
-            SyncReceiverSource::create(ctx.get_scan_progress(), rx, output.clone())
+            SyncReceiverSource::create(ctx.get_scan_progress(), rx, output)
         },
         1,
     )?;
@@ -140,8 +140,8 @@ fn row_based(
         StageFileCompression::None => {}
         compression => {
             let algo = get_compression_with_path(compression, "")?;
-            pipeline.try_add_accumulating_transformer(|| {
-                Decompressor::try_create(load_ctx.clone(), algo)
+            pipeline.add_transform(|input, output| {
+                Decompressor::create(input, output, load_ctx.clone(), algo)
             })?;
         }
     }

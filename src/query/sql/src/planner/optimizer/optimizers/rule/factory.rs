@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
 use crate::optimizer::OptimizerContext;
@@ -21,7 +22,7 @@ use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleCommuteJoinBaseTable;
 use crate::optimizer::optimizers::rule::RuleDeduplicateSort;
 use crate::optimizer::optimizers::rule::RuleEagerAggregation;
-use crate::optimizer::optimizers::rule::RuleEliminateEvalScalar;
+use crate::optimizer::optimizers::rule::RuleEliminateConstantJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateFilter;
 use crate::optimizer::optimizers::rule::RuleEliminateSelfJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateSort;
@@ -39,6 +40,7 @@ use crate::optimizer::optimizers::rule::RuleMergeLimit;
 use crate::optimizer::optimizers::rule::RuleNormalizeScalarFilter;
 use crate::optimizer::optimizers::rule::RulePtr;
 use crate::optimizer::optimizers::rule::RulePushDownFilterAggregate;
+use crate::optimizer::optimizers::rule::RulePushDownFilterAsyncFunction;
 use crate::optimizer::optimizers::rule::RulePushDownFilterEvalScalar;
 use crate::optimizer::optimizers::rule::RulePushDownFilterJoin;
 use crate::optimizer::optimizers::rule::RulePushDownFilterProjectSet;
@@ -60,9 +62,10 @@ use crate::optimizer::optimizers::rule::RulePushDownRankLimitAggregate;
 use crate::optimizer::optimizers::rule::RulePushDownSortEvalScalar;
 use crate::optimizer::optimizers::rule::RulePushDownSortFilterScan;
 use crate::optimizer::optimizers::rule::RulePushDownSortScan;
+use crate::optimizer::optimizers::rule::RulePushDownTopNUnionScan;
 use crate::optimizer::optimizers::rule::RuleSemiToInnerJoin;
-use crate::optimizer::optimizers::rule::RuleSplitAggregate;
-use crate::optimizer::optimizers::rule::RuleTryApplyAggIndex;
+use crate::optimizer::optimizers::rule::RuleSplitGroupedCountDistinct;
+use crate::optimizer::optimizers::rule::RuleTryApplyMaterializedView;
 
 pub struct RuleFactory;
 
@@ -71,22 +74,32 @@ impl RuleFactory {
         let metadata = ctx.get_metadata();
         match id {
             RuleID::EliminateUnion => Ok(Box::new(RuleEliminateUnion::new(metadata))),
-            RuleID::EliminateEvalScalar => Ok(Box::new(RuleEliminateEvalScalar::new(metadata))),
+            RuleID::EliminateEvalScalar => Err(ErrorCode::Internal(
+                "EliminateEvalScalar requires a physical expression",
+            )),
             RuleID::FilterNulls => Ok(Box::new(RuleFilterNulls::new(
                 ctx.get_enable_distributed_optimization(),
+                ctx.get_stat_context().clone(),
             ))),
             RuleID::PushDownFilterUnion => Ok(Box::new(RulePushDownFilterUnion::new())),
             RuleID::PushDownFilterEvalScalar => Ok(Box::new(RulePushDownFilterEvalScalar::new())),
-            RuleID::PushDownFilterJoin => Ok(Box::new(RulePushDownFilterJoin::new(metadata))),
+            RuleID::PushDownFilterJoin => Ok(Box::new(RulePushDownFilterJoin::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
             RuleID::PushDownFilterScan => Ok(Box::new(RulePushDownFilterScan::new(metadata))),
             RuleID::PushDownFilterSort => Ok(Box::new(RulePushDownFilterSort::new())),
             RuleID::PushDownFilterProjectSet => Ok(Box::new(RulePushDownFilterProjectSet::new())),
+            RuleID::PushDownFilterAsyncFunction => {
+                Ok(Box::new(RulePushDownFilterAsyncFunction::new()))
+            }
             RuleID::MergeLimit => Ok(Box::new(RuleMergeLimit::new())),
             RuleID::PushDownLimit => Ok(Box::new(RulePushDownLimit::new(metadata))),
             RuleID::PushDownLimitUnion => Ok(Box::new(RulePushDownLimitUnion::new())),
             RuleID::PushDownLimitScan => Ok(Box::new(RulePushDownLimitScan::new())),
             RuleID::PushDownSortScan => Ok(Box::new(RulePushDownSortScan::new())),
             RuleID::PushDownSortFilterScan => Ok(Box::new(RulePushDownSortFilterScan::new())),
+            RuleID::PushDownTopNUnionScan => Ok(Box::new(RulePushDownTopNUnionScan::new())),
             RuleID::PushDownSortEvalScalar => {
                 Ok(Box::new(RulePushDownSortEvalScalar::new(metadata)))
             }
@@ -95,34 +108,52 @@ impl RuleFactory {
             RuleID::PushDownLimitEvalScalar => Ok(Box::new(RulePushDownLimitEvalScalar::new())),
             RuleID::PushDownLimitSort => Ok(Box::new(RulePushDownLimitSort::new(
                 ctx.get_max_push_down_limit(),
+                ctx.get_enable_top_n(),
             ))),
             RuleID::PushDownLimitWindow => Ok(Box::new(RulePushDownLimitWindow::new(
                 ctx.get_max_push_down_limit(),
             ))),
-            RuleID::PushDownRankLimitAggregate => Ok(Box::new(
-                RulePushDownRankLimitAggregate::new(ctx.get_max_push_down_limit()),
-            )),
+            RuleID::PushDownRankLimitAggregate => {
+                Ok(Box::new(RulePushDownRankLimitAggregate::new(
+                    ctx.get_max_push_down_limit(),
+                    ctx.get_enable_aggregate_final_top_n(),
+                )))
+            }
             RuleID::PushDownFilterAggregate => Ok(Box::new(RulePushDownFilterAggregate::new())),
             RuleID::PushDownFilterWindow => Ok(Box::new(RulePushDownFilterWindow::new())),
             RuleID::PushDownFilterWindowTopN => {
-                Ok(Box::new(RulePushDownFilterWindowTopN::new(metadata)))
+                Ok(Box::new(RulePushDownFilterWindowTopN::new(ctx)))
             }
             RuleID::EliminateFilter => Ok(Box::new(RuleEliminateFilter::new(metadata))),
             RuleID::MergeEvalScalar => Ok(Box::new(RuleMergeEvalScalar::new())),
             RuleID::MergeFilter => Ok(Box::new(RuleMergeFilter::new())),
             RuleID::NormalizeScalarFilter => Ok(Box::new(RuleNormalizeScalarFilter::new())),
-            RuleID::GroupingSetsToUnion => Ok(Box::new(RuleGroupingSetsToUnion::new(ctx.clone()))),
+            RuleID::GroupingSetsToUnion => Ok(Box::new(RuleGroupingSetsToUnion::new(ctx))),
             RuleID::HierarchicalGroupingSetsToUnion => {
                 Ok(Box::new(RuleHierarchicalGroupingSetsToUnion::new(ctx)))
             }
-            RuleID::SplitAggregate => Ok(Box::new(RuleSplitAggregate::new())),
-            RuleID::FoldCountAggregate => Ok(Box::new(RuleFoldCountAggregate::new())),
-            RuleID::CommuteJoin => Ok(Box::new(RuleCommuteJoin::new())),
+            RuleID::FoldCountAggregate => Ok(Box::new(RuleFoldCountAggregate::new(
+                ctx.get_stat_context().clone(),
+                ctx.get_function_context().query_specific_values.clone(),
+            ))),
+            RuleID::EliminateConstantJoin => Ok(Box::new(RuleEliminateConstantJoin::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
+            RuleID::SplitGroupedCountDistinct => Ok(Box::new(RuleSplitGroupedCountDistinct::new(
+                ctx.get_stat_context().clone(),
+                metadata,
+            ))),
+            RuleID::CommuteJoin => Ok(Box::new(RuleCommuteJoin::new(
+                ctx.get_stat_context().clone(),
+            ))),
             RuleID::CommuteJoinBaseTable => Ok(Box::new(RuleCommuteJoinBaseTable::new())),
             RuleID::LeftExchangeJoin => Ok(Box::new(RuleLeftExchangeJoin::new())),
             RuleID::EagerAggregation => Ok(Box::new(RuleEagerAggregation::new(metadata))),
             RuleID::PushDownPrewhere => Ok(Box::new(RulePushDownPrewhere::new(metadata))),
-            RuleID::TryApplyAggIndex => Ok(Box::new(RuleTryApplyAggIndex::new(metadata))),
+            RuleID::TryApplyMaterializedView => {
+                Ok(Box::new(RuleTryApplyMaterializedView::new(ctx)))
+            }
             RuleID::EliminateSelfJoin => Ok(Box::new(RuleEliminateSelfJoin::new(ctx))),
             RuleID::EliminateSort => Ok(Box::new(RuleEliminateSort::new())),
             RuleID::DeduplicateSort => Ok(Box::new(RuleDeduplicateSort::new())),

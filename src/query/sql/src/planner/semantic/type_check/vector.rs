@@ -24,6 +24,7 @@ use databend_common_expression::types::F32;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VectorScalar;
 use databend_common_meta_app::schema::TableIndexType;
+use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_DISTANCE;
 use unicase::Ascii;
 
 use super::TypeCheckAdapter;
@@ -33,38 +34,28 @@ use crate::binder::InternalColumnBinding;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
+/// Whether `func_name` is a distance function that `try_rewrite_vector_function` may bind to
+/// the score of a vector index.
+pub(crate) fn is_vector_distance_function(func_name: &str) -> bool {
+    static VECTOR_FUNCTIONS: &[Ascii<&'static str>] = &[
+        Ascii::new("cosine_distance"),
+        Ascii::new("l1_distance"),
+        Ascii::new("l2_distance"),
+    ];
+    VECTOR_FUNCTIONS.contains(&Ascii::new(func_name))
+}
+
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    fn vector_functions() -> &'static [Ascii<&'static str>] {
-        static VECTOR_FUNCTIONS: &[Ascii<&'static str>] = &[
-            Ascii::new("cosine_distance"),
-            Ascii::new("l1_distance"),
-            Ascii::new("l2_distance"),
-        ];
-        VECTOR_FUNCTIONS
-    }
-
-    pub(super) fn is_vector_function(func_name: &str) -> bool {
-        Self::vector_functions().contains(&Ascii::new(func_name))
-    }
-
     fn try_fold_cast_to_vector(&self, expr: &ScalarExpr) -> Option<Vec<F32>> {
-        if expr.evaluable() {
-            let checked_expr = expr.as_expr().ok()?;
-            let folded = self.try_fold_constant(&checked_expr, true)?;
-            let constant = match &folded.0 {
-                ScalarExpr::ConstantExpr(constant) | ScalarExpr::TypedConstantExpr(constant, _) => {
-                    constant.clone()
-                }
-                _ => return None,
-            };
-
-            if let Scalar::Vector(VectorScalar::Float32(values)) = constant.value {
-                return Some(values.clone());
-            }
+        if !(expr.evaluable() && expr.is_deterministic()) {
+            return None;
         }
-        None
+        match expr.constant_value(&self.func_ctx)? {
+            (Scalar::Vector(VectorScalar::Float32(values)), _) => Some(values),
+            _ => None,
+        }
     }
 
     pub(super) fn try_rewrite_vector_function(
@@ -75,7 +66,7 @@ where A: TypeCheckAdapter
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         // Try rewrite vector distance function to vector score internal column,
         // so that the vector index can be used to accelerate the query.
-        if Self::is_vector_function(func_name) {
+        if is_vector_distance_function(func_name) {
             match args {
                 [
                     ScalarExpr::BoundColumnRef(BoundColumnRef {
@@ -137,7 +128,9 @@ where A: TypeCheckAdapter
                             if vector_index.index_type != TableIndexType::Vector {
                                 continue;
                             }
-                            let Some(distances) = vector_index.options.get("distance") else {
+                            let Some(distances) =
+                                vector_index.options.get(VECTOR_INDEX_OPT_DISTANCE)
+                            else {
                                 continue;
                             };
                             // distance_type must match function name

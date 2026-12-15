@@ -16,11 +16,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Engine;
-use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PushDownInfo;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -40,6 +37,8 @@ use databend_common_sql::parse_to_filters;
 use databend_common_sql::plans::CreateTablePlan;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::io::FuseCaches;
+use databend_common_storages_fuse::io::SnapshotReader;
 use databend_common_storages_fuse::pruning::FusePruner;
 use databend_common_storages_fuse::pruning::create_segment_location_vector;
 use databend_query::interpreters::CreateTableInterpreter;
@@ -51,9 +50,8 @@ use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::storages::fuse::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
 use databend_query::storages::fuse::FUSE_OPT_KEY_ROW_PER_BLOCK;
-use databend_query::storages::fuse::io::MetaReaders;
 use databend_query::test_kits::*;
-use databend_storages_common_cache::LoadParams;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -76,6 +74,7 @@ async fn apply_snapshot_pruning(
     let segment_locs = create_segment_location_vector(segment_locs, None);
     let fuse_pruner = Arc::new(FusePruner::create(
         &ctx,
+        fuse_table.file_owner(),
         op,
         schema.clone(),
         push_down,
@@ -87,43 +86,24 @@ async fn apply_snapshot_pruning(
     )?);
 
     let mut prune_pipeline = Pipeline::create();
-    let (segment_tx, segment_rx) = async_channel::bounded(8);
     let (res_tx, res_rx) = async_channel::unbounded();
     fuse_table.prune_column_oriented_segments_with_pipeline(
         fuse_pruner.clone(),
         &mut prune_pipeline,
         ctx.clone(),
         0,
-        segment_rx,
+        segment_locs,
         res_tx,
         cache_key,
         schema.clone(),
+        HashSet::new(),
     )?;
     prune_pipeline.set_max_threads(1);
-    prune_pipeline.set_on_init(move || {
-        // We cannot use the runtime associated with the query to avoid increasing its lifetime.
-        GlobalIORuntime::instance().spawn(async move {
-            // avoid block global io runtime
-            let runtime = Runtime::with_worker_threads(2, None)?;
-            let join_handler = runtime.spawn(async move {
-                for segment in segment_locs {
-                    let _ = segment_tx.send(segment).await;
-                }
-                Ok::<_, ErrorCode>(())
-            });
-            join_handler
-                .await
-                .unwrap()
-                .expect("Join error while in prune pipeline");
-            Ok::<_, ErrorCode>(())
-        });
-        Ok(())
-    });
 
     let settings = ExecutorSettings {
         query_id: Arc::new("".to_string()),
         max_execute_time_in_seconds: Default::default(),
-        enable_queries_executor: false,
+
         max_threads: 8,
         executor_node_id: "".to_string(),
         perf_event_groups: vec![],
@@ -182,11 +162,14 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
         field_stats_truncate_len: vec![],
         as_select: None,
         cluster_key: None,
+        ttl: None,
         table_indexes: None,
         table_constraints: None,
+        clone: None,
         attached_columns: None,
         table_partition: None,
         table_properties: None,
+        index_user_dictionaries: None,
     };
 
     let interpreter = CreateTableInterpreter::try_create(ctx.clone(), create_table_plan)?;
@@ -242,16 +225,12 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
         .get(OPT_KEY_SNAPSHOT_LOCATION)
         .unwrap();
 
-    let reader = MetaReaders::table_snapshot_reader(fuse_table.get_operator());
-
-    let load_params = LoadParams {
-        location: snapshot_loc.clone(),
-        len_hint: None,
-        ver: TableSnapshot::VERSION,
-        put_cache: false,
-    };
-
-    let snapshot = reader.read(&load_params).await?;
+    let reader = SnapshotReader::new(fuse_table.get_operator());
+    let snapshot = FuseCaches::instance()
+        .snapshots
+        .with_policy(CachePolicy::READ_ONLY)
+        .get(&reader, snapshot_loc.clone(), TableSnapshot::VERSION)
+        .await?;
 
     // nothing is pruned
     let e1 = PushDownInfo {
@@ -313,10 +292,11 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
         (None, num_blocks, num_blocks * row_per_block),
         (Some(e1), 0, 0),
         (Some(e2), b2, b2 * row_per_block),
-        // TopN asc limit now satisfied by first block once rows cover limit.
-        (Some(e3), 1, row_per_block),
-        // Desc variant should also stop once limit rows lie in the first block.
-        (Some(e4), 1, row_per_block),
+        // ORDER BY + LIMIT without an inverted-index filter is not pruned
+        // statically; the runtime TopN filter prunes blocks during the scan.
+        (Some(e3), num_blocks, num_blocks * row_per_block),
+        // Desc variant follows the same rule.
+        (Some(e4), num_blocks, num_blocks * row_per_block),
         (Some(e5), 2, 2 * row_per_block),
     ];
 

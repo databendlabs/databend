@@ -138,14 +138,33 @@ impl Display for ShowDropTablesStmt {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Drive, DriveMut, Walk, WalkMut)]
+pub enum ClusterType {
+    Linear,
+    Hilbert,
+}
+
+impl Display for ClusterType {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        match self {
+            ClusterType::Linear => write!(f, "LINEAR"),
+            ClusterType::Hilbert => write!(f, "HILBERT"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct ClusterOption {
+    pub cluster_type: ClusterType,
     pub cluster_exprs: Vec<Expr>,
 }
 
 impl Display for ClusterOption {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "CLUSTER BY (")?;
+        match self.cluster_type {
+            ClusterType::Linear => write!(f, "CLUSTER BY (")?,
+            ClusterType::Hilbert => write!(f, "CLUSTER BY HILBERT(")?,
+        }
         write_comma_separated_list(f, &self.cluster_exprs)?;
         write!(f, ")")
     }
@@ -161,6 +180,8 @@ pub struct CreateTableStmt {
     pub engine: Option<Engine>,
     pub uri_location: Option<UriLocation>,
     pub cluster_by: Option<ClusterOption>,
+    /// Row-level TTL expression, e.g. `TTL event_time + INTERVAL 30 DAY`.
+    pub ttl: Option<Expr>,
     pub table_options: BTreeMap<String, String>,
     pub partition_by: Option<Vec<Expr>>,
     pub table_properties: Option<BTreeMap<String, String>>,
@@ -219,6 +240,10 @@ impl Display for CreateTableStmt {
 
         if let Some(cluster_by) = &self.cluster_by {
             write!(f, " {cluster_by}")?;
+        }
+
+        if let Some(ttl) = &self.ttl {
+            write!(f, " TTL {ttl}")?;
         }
 
         // Format table options
@@ -286,6 +311,12 @@ pub enum CreateTableSource {
         database: Option<Identifier>,
         table: Identifier,
     },
+    Clone {
+        catalog: Option<Identifier>,
+        database: Option<Identifier>,
+        table: Identifier,
+        travel_point: Option<TimeTravelPoint>,
+    },
 }
 
 impl Display for CreateTableSource {
@@ -317,6 +348,19 @@ impl Display for CreateTableSource {
             } => {
                 write!(f, "LIKE ")?;
                 write_dot_separated_list(f, catalog.iter().chain(database).chain(Some(table)))
+            }
+            CreateTableSource::Clone {
+                catalog,
+                database,
+                table,
+                travel_point,
+            } => {
+                write!(f, "CLONE ")?;
+                write_dot_separated_list(f, catalog.iter().chain(database).chain(Some(table)))?;
+                if let Some(point) = travel_point {
+                    write!(f, " AT {point}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -454,12 +498,22 @@ pub enum AlterTableAction {
     AlterTableClusterKey {
         cluster_by: ClusterOption,
     },
-    DropTableClusterKey,
-    ReclusterTable {
-        is_final: bool,
-        selection: Option<Expr>,
-        limit: Option<u64>,
+    AlterTablePartitionBy {
+        partition_by: Vec<Expr>,
     },
+    DropTablePartitionKey,
+    DropTableClusterKey,
+    /// `ALTER TABLE ... SET TTL <expr>` sets or replaces the TTL definition.
+    SetTableTtl {
+        ttl: Expr,
+    },
+    /// `ALTER TABLE ... REMOVE TTL`.
+    ///
+    /// `DROP TTL` is intentionally not accepted: `DROP <ident>` already means
+    /// dropping a column, so it would be ambiguous with a column named `ttl`.
+    RemoveTableTtl,
+    /// Apply the current TTL definition to existing rows.
+    MaterializeTableTtl,
     FlashbackTo {
         point: TimeTravelPoint,
     },
@@ -473,14 +527,8 @@ pub enum AlterTableAction {
     ModifyConnection {
         new_connection: BTreeMap<String, String>,
     },
-    CreateTableBranch {
-        spec: CreateTableRefSpec,
-    },
     CreateTableTag {
         spec: CreateTableRefSpec,
-    },
-    DropTableBranch {
-        branch_name: Identifier,
     },
     DropTableTag {
         tag_name: Identifier,
@@ -536,24 +584,25 @@ impl Display for AlterTableAction {
             AlterTableAction::AlterTableClusterKey { cluster_by } => {
                 write!(f, "{cluster_by}")?;
             }
+            AlterTableAction::AlterTablePartitionBy { partition_by } => {
+                write!(f, "PARTITION BY (")?;
+                write_comma_separated_list(f, partition_by)?;
+                write!(f, ")")?;
+            }
+            AlterTableAction::DropTablePartitionKey => {
+                write!(f, "DROP PARTITION KEY")?;
+            }
             AlterTableAction::DropTableClusterKey => {
                 write!(f, "DROP CLUSTER KEY")?;
             }
-            AlterTableAction::ReclusterTable {
-                is_final,
-                selection,
-                limit,
-            } => {
-                write!(f, "RECLUSTER")?;
-                if *is_final {
-                    write!(f, " FINAL")?;
-                }
-                if let Some(conditions) = selection {
-                    write!(f, " WHERE {conditions}")?;
-                }
-                if let Some(limit) = limit {
-                    write!(f, " LIMIT {limit}")?;
-                }
+            AlterTableAction::SetTableTtl { ttl } => {
+                write!(f, "SET TTL {ttl}")?;
+            }
+            AlterTableAction::RemoveTableTtl => {
+                write!(f, "REMOVE TTL")?;
+            }
+            AlterTableAction::MaterializeTableTtl => {
+                write!(f, "MATERIALIZE TTL")?;
             }
             AlterTableAction::FlashbackTo { point } => {
                 write!(f, "FLASHBACK TO {}", point)?;
@@ -589,14 +638,8 @@ impl Display for AlterTableAction {
             AlterTableAction::DropAllRowAccessPolicies => {
                 write!(f, "DROP ALL ROW ACCESS POLICIES")?
             }
-            AlterTableAction::CreateTableBranch { spec } => {
-                write!(f, "CREATE BRANCH {spec}")?;
-            }
             AlterTableAction::CreateTableTag { spec } => {
                 write!(f, "CREATE TAG {spec}")?;
-            }
-            AlterTableAction::DropTableBranch { branch_name } => {
-                write!(f, "DROP BRANCH {branch_name}")?;
             }
             AlterTableAction::DropTableTag { tag_name } => {
                 write!(f, "DROP TAG {tag_name}")?;
@@ -709,45 +752,52 @@ impl Display for TruncateTableStmt {
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct VacuumTableStmt {
-    pub catalog: Option<Identifier>,
     pub database: Option<Identifier>,
     pub table: Identifier,
-    pub option: VacuumTableOption,
 }
 
 impl Display for VacuumTableStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "VACUUM TABLE ")?;
-        write_dot_separated_list(
-            f,
-            self.catalog
-                .iter()
-                .chain(&self.database)
-                .chain(Some(&self.table)),
-        )?;
-        write!(f, " {}", &self.option)?;
+        write_dot_separated_list(f, self.database.iter().chain(Some(&self.table)))
+    }
+}
 
+#[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
+pub struct VacuumTablesStmt {
+    pub database: Option<Identifier>,
+}
+
+impl Display for VacuumTablesStmt {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "VACUUM TABLES")?;
+        if let Some(database) = &self.database {
+            write!(f, " FROM {database}")?;
+        }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
+pub struct VacuumAllStmt;
+
+impl Display for VacuumAllStmt {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        write!(f, "VACUUM ALL")
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub struct VacuumDropTableStmt {
-    pub catalog: Option<Identifier>,
     pub database: Option<Identifier>,
-    pub option: VacuumDropTableOption,
 }
 
 impl Display for VacuumDropTableStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "VACUUM DROP TABLE ")?;
-        if self.catalog.is_some() || self.database.is_some() {
-            write!(f, "FROM ")?;
-            write_dot_separated_list(f, self.catalog.iter().chain(&self.database))?;
-            write!(f, " ")?;
+        write!(f, "VACUUM DROP TABLE")?;
+        if let Some(database) = &self.database {
+            write!(f, " FROM {database}")?;
         }
-        write!(f, "{}", &self.option)?;
-
         Ok(())
     }
 }
@@ -792,7 +842,13 @@ pub struct OptimizeTableStmt {
 
 impl Display for OptimizeTableStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "OPTIMIZE TABLE ")?;
+        self.fmt_with_target(f, "TABLE")
+    }
+}
+
+impl OptimizeTableStmt {
+    pub(super) fn fmt_with_target(&self, f: &mut Formatter, target: &str) -> std::fmt::Result {
+        write!(f, "OPTIMIZE {target} ")?;
         write_dot_separated_list(
             f,
             self.catalog
@@ -800,7 +856,7 @@ impl Display for OptimizeTableStmt {
                 .chain(&self.database)
                 .chain(Some(&self.table)),
         )?;
-        write!(f, " {}", &self.action)?;
+        write!(f, " {}", self.action)?;
         if let Some(limit) = self.limit {
             write!(f, " LIMIT {limit}")?;
         }
@@ -879,12 +935,12 @@ pub enum Engine {
     Null,
     Memory,
     Fuse,
+    MaterializedView,
+    DynamicTable,
     View,
     Random,
     Iceberg,
-    Delta,
     Paimon,
-    Proxy,
 }
 
 impl Display for Engine {
@@ -893,12 +949,12 @@ impl Display for Engine {
             Engine::Null => write!(f, "NULL"),
             Engine::Memory => write!(f, "MEMORY"),
             Engine::Fuse => write!(f, "FUSE"),
+            Engine::MaterializedView => write!(f, "MATERIALIZED_VIEW"),
+            Engine::DynamicTable => write!(f, "DYNAMIC_TABLE"),
             Engine::View => write!(f, "VIEW"),
             Engine::Random => write!(f, "RANDOM"),
             Engine::Iceberg => write!(f, "ICEBERG"),
-            Engine::Delta => write!(f, "DELTA"),
             Engine::Paimon => write!(f, "PAIMON"),
-            Engine::Proxy => write!(f, "PROXY"),
         }
     }
 }
@@ -909,12 +965,12 @@ impl From<&str> for Engine {
             "null" => Engine::Null,
             "memory" => Engine::Memory,
             "fuse" => Engine::Fuse,
+            "materialized_view" => Engine::MaterializedView,
+            "dynamic_table" => Engine::DynamicTable,
             "view" => Engine::View,
             "random" => Engine::Random,
             "iceberg" => Engine::Iceberg,
-            "delta" => Engine::Delta,
             "paimon" => Engine::Paimon,
-            "proxy" => Engine::Proxy,
             _ => unreachable!("invalid engine: {}", s),
         }
     }
@@ -926,72 +982,34 @@ pub enum CompactTarget {
     Segment,
 }
 
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
-pub struct VacuumTableOption {
-    // Some(true) means dry run with summary option
-    pub dry_run: Option<bool>,
-}
-
-impl Display for VacuumTableOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if let Some(summary) = self.dry_run {
-            write!(f, "DRY RUN")?;
-            if summary {
-                write!(f, " SUMMARY")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
-pub struct VacuumDropTableOption {
-    // Some(true) means dry run with summary option
-    pub dry_run: Option<bool>,
-    pub limit: Option<usize>,
-}
-
-impl Display for VacuumDropTableOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if let Some(summary) = self.dry_run {
-            write!(f, "DRY RUN")?;
-            if summary {
-                write!(f, " SUMMARY")?;
-            }
-        }
-        if let Some(limit) = self.limit {
-            write!(f, " LIMIT {}", limit)?;
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut, Walk, WalkMut)]
 pub enum OptimizeTableAction {
-    All,
-    Purge { before: Option<TimeTravelPoint> },
-    Compact { target: CompactTarget },
+    Compact {
+        target: CompactTarget,
+    },
+    Recluster {
+        is_final: bool,
+        selection: Option<Box<Expr>>,
+    },
 }
 
 impl Display for OptimizeTableAction {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            OptimizeTableAction::All => write!(f, "ALL"),
-            OptimizeTableAction::Purge { before } => {
-                write!(f, "PURGE")?;
-                if let Some(point) = before {
-                    write!(f, " BEFORE {}", point)?;
+            OptimizeTableAction::Compact { target } => match target {
+                CompactTarget::Block => write!(f, "COMPACT"),
+                CompactTarget::Segment => write!(f, "COMPACT SEGMENT"),
+            },
+            OptimizeTableAction::Recluster {
+                is_final,
+                selection,
+            } => {
+                write!(f, "RECLUSTER")?;
+                if *is_final {
+                    write!(f, " FINAL")?;
                 }
-                Ok(())
-            }
-            OptimizeTableAction::Compact { target } => {
-                match target {
-                    CompactTarget::Block => {
-                        write!(f, "COMPACT")?;
-                    }
-                    CompactTarget::Segment => {
-                        write!(f, "COMPACT SEGMENT")?;
-                    }
+                if let Some(selection) = selection {
+                    write!(f, " WHERE {selection}")?;
                 }
                 Ok(())
             }
@@ -1170,12 +1188,13 @@ pub enum ModifyColumnAction {
     // - Identifier: The column name to apply the masking policy to
     // - String: The masking policy name
     // - Option<Vec<Identifier>>: Optional USING clause columns
+    // - Option<bool>: Optional authorization to inspect original values in SELECT WHERE
     //
     // USING clause behavior (follows Snowflake semantics):
     // - First column: The column to mask/tokenize (must match the target column)
     // - Additional columns: Condition columns to evaluate for conditional masking
     // - If USING is omitted: Treats as normal (non-conditional) masking policy
-    SetMaskingPolicy(Identifier, String, Option<Vec<Identifier>>),
+    SetMaskingPolicy(Identifier, String, Option<Vec<Identifier>>, Option<bool>),
     // Unset masking policy from a column
     UnsetMaskingPolicy(Identifier),
     // vec<ColumnDefinition>
@@ -1189,13 +1208,21 @@ pub enum ModifyColumnAction {
 impl Display for ModifyColumnAction {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match &self {
-            ModifyColumnAction::SetMaskingPolicy(column, name, using_columns) => {
+            ModifyColumnAction::SetMaskingPolicy(
+                column,
+                name,
+                using_columns,
+                where_use_unmasked_value,
+            ) => {
                 if let Some(using_columns) = using_columns {
                     write!(f, "{} SET MASKING POLICY {} USING (", column, name)?;
                     write_comma_separated_list(f, using_columns)?;
                     write!(f, ")")?
                 } else {
                     write!(f, "{} SET MASKING POLICY {}", column, name)?
+                }
+                if let Some(value) = where_use_unmasked_value {
+                    write!(f, " OPTIONS (where_use_unmasked_value = {})", value)?;
                 }
             }
             ModifyColumnAction::UnsetMaskingPolicy(column) => {

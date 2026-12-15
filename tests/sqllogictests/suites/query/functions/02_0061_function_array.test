@@ -1,3 +1,121 @@
+# Table-argument subquery detection must inspect bracket keys, including nested expressions.
+query I
+select number from numbers([1][(select 1)])
+----
+0
+
+query I
+select number from numbers([[1]][1][(select 0) + 1])
+----
+0
+
+query I
+select number from numbers((select [1])[1])
+----
+0
+
+# LIKE ANY/SOME subqueries in bracket keys also require the table-argument executor.
+query I
+select number from numbers(map([true], [1])['a' like any (select 'a')])
+----
+0
+
+# LIKE ALL subqueries are parsed but their comparison rewrite is not supported yet.
+statement error Converting LIKE to its contrary is not currently supported
+select number from numbers(map([true], [1])['a' like all (select 'a')])
+
+query I
+select number from numbers(map([true], [1])['a' like some (select 'a')])
+----
+0
+
+# Subqueries wrapped in other expression forms must also reach the table-argument executor.
+query I
+select number from numbers(map(['1'], [1])[substring((select '1') from 1)])
+----
+0
+
+query I
+select number from numbers(map(['1'], [1])[trim((select ' 1 '))])
+----
+0
+
+query I
+select number from numbers([1][position((select 'a') in 'a')])
+----
+0
+
+query I
+select number from numbers(map(['1'], [1])[(parse_json('{"a":"1"}') ->> (select 'a'))])
+----
+0
+
+query I
+select number from numbers([1][extract(day from (select '2026-01-01'::date))])
+----
+0
+
+query I
+select number from numbers([1][date_diff(day, '2026-01-01'::date, (select '2026-01-02'::date))])
+----
+0
+
+query I
+select number from numbers({'a': (select 1)}['a'])
+----
+0
+
+# Array subscripts accept expressions and remain one-based, with NULL for missing elements.
+query T
+select array('a', 'b', 'c')[number % 2] from numbers(3) order by number
+----
+NULL
+a
+NULL
+
+query TT
+select array('a', 'b', 'c')[number], array('a', 'b', 'c')[4] from numbers(5) order by number
+----
+NULL NULL
+a NULL
+b NULL
+c NULL
+NULL NULL
+
+query T
+select array('a', 'b', 'c')[if(number = 1, NULL, number + 1)] from numbers(3) order by number
+----
+a
+NULL
+c
+
+query II
+select [10, NULL, 30][number + 1], [][number + 1] from numbers(3) order by number
+----
+10 NULL
+NULL NULL
+30 NULL
+
+query III
+select [[10, 20], [30, 40]][number + 1][2], [[10, 20], [30, 40]][1][number + 1], [[10, 20], [30, 40]][number + 1][number + 1] from numbers(2) order by number
+----
+20 10 10
+40 20 40
+
+query I
+select {'k0': 10, 'k1': 20}[concat('k', to_string(number))] from numbers(3) order by number
+----
+10
+20
+NULL
+
+query T
+select parse_json('{"a":[10,20]}')[concat('a', '')][number] from numbers(3) order by number
+----
+10
+20
+NULL
+
 query T
 select range(10, 20)
 ----
@@ -15,6 +133,72 @@ select range(-1, -20, -3)
 
 statement error
 select range(10, 5000000011)
+
+# Scalar range must stop before step addition overflows (issue #21109).
+query TTT
+select range(10, 20, 9223372036854775806), range(10, 20, 9223372036854775798), range(-10, -20, -9223372036854775806)
+----
+[10] [10] [-10]
+
+query TTT
+select array_generate_range(10, 20, 9223372036854775806), range(10, 20, 9223372036854775797), range(10, 20, 100)
+----
+[10] [10] [10]
+
+query TT
+select range(0, 9223372036854775807, 4611686018427387904), range(0, -9223372036854775808, -4611686018427387904)
+----
+[0,4611686018427387904] [0,-4611686018427387904]
+
+# The distance and the absolute value of step need not fit in Int64.
+query TT
+select range(-9223372036854775808, 9223372036854775807, 9223372036854775807), range(9223372036854775807, -9223372036854775808, -9223372036854775808)
+----
+[-9223372036854775808,-1,9223372036854775806] [9223372036854775807,-1]
+
+query T
+select range(0, -9223372036854775808, -9223372036854775808)
+----
+[0]
+
+# Exercise vectorized evaluation, not just constant folding.
+query TT
+select range(10, 20, 9223372036854775806::int64 - number::int64), array_generate_range(10, 20, 9223372036854775806::int64 - number::int64) from numbers(2) order by number
+----
+[10] [10]
+[10] [10]
+
+# Equal endpoints and a step pointing away from the endpoint produce empty arrays.
+query TTTT
+select range(9223372036854775807, -9223372036854775808), range(9223372036854775807, -9223372036854775808, 1), range(-9223372036854775808, 0, -1), range(1, 1, -9223372036854775808)
+----
+[] [] [] []
+
+statement error step cannot be zero
+select range(0, 1, 0)
+
+# Reject oversized ranges before allocating, even when the distance overflows Int64.
+statement error the allowed maximum values of range function is 500000000, but got 18446744073709551615
+select range(-9223372036854775808, 9223372036854775807)
+
+statement error the allowed maximum values of range function is 500000000, but got 18446744073709551615
+select range(-9223372036854775808, 9223372036854775807, 1)
+
+statement error the allowed maximum values of range function is 500000000, but got 18446744073709551615
+select range(9223372036854775807, -9223372036854775808, -1)
+
+statement error the allowed maximum values of range function is 500000000, but got 9223372036854775808
+select range(-9223372036854775808, 0, 1)
+
+statement error the allowed maximum values of range function is 500000000, but got 9223372036854775808
+select range(0, -9223372036854775808, -1)
+
+# Non-divisible distances must round the element count up, not down.
+statement error the allowed maximum values of range function is 500000000, but got 500000001
+select range(0, 1000000001, 2)
+
+statement error the allowed maximum values of range function is 500000000, but got 500000001
+select range(0, -1000000001, -2)
 
 statement ok
 DROP DATABASE IF EXISTS array_func_test
@@ -288,6 +472,23 @@ query T??
 select array_reduce([],(x,y)->x+y), array_reduce([null],(x,y)->x+y), array_reduce(null,(x,y)->x+y);
 ----
 [] NULL NULL
+
+# Equivalent-constant rewrites must preserve the array's element type. An empty
+# Array(Int32) reduces to NULL, rather than becoming an untyped empty array.
+statement ok
+create or replace table equivalent_empty_lambda(a nullable(array(int)));
+
+statement ok
+insert into equivalent_empty_lambda values ([]), ([1]), (null);
+
+query I
+select count(*) from equivalent_empty_lambda
+where a = [] and is_null(array_reduce(a, (x, y) -> x + y));
+----
+1
+
+statement ok
+drop table equivalent_empty_lambda;
 
 query II
 select array_reduce([1,2,3],(x,y)->x+y-1), array_reduce([3,4,5],(x,y)->x-y)
@@ -608,6 +809,130 @@ SELECT array_reverse(['a', 'b', 'c', null])
 ----
 [NULL,"c","b","a"]
 
+
+# Lambda parameters get symbols past every symbol of the query, so they never
+# collide with the columns a lambda body captures.
+statement ok
+CREATE OR REPLACE TABLE lambda_scope_t(a Int32 NOT NULL)
+
+statement ok
+INSERT INTO lambda_scope_t VALUES (1), (2)
+
+query IT rowsort
+SELECT a, (SELECT array_transform([10], x -> x + 1)) FROM lambda_scope_t
+----
+1 [11]
+2 [11]
+
+query T
+SELECT (SELECT array_transform([10], x -> x + s.a) FROM lambda_scope_t s ORDER BY s.a LIMIT 1)
+----
+[11]
+
+# TODO: a lambda in a subquery can't capture columns of the outer query yet.
+statement error (?s)1065.*lambda functions in a subquery can't reference column "a" of an outer query
+SELECT (SELECT array_transform([10], x -> x + t.a)) FROM lambda_scope_t t
+
+statement error (?s)1065.*subqueries can not be used in lambda function
+SELECT array_transform([1, 2], x -> (SELECT 10))
+
+statement error (?s)1065.*subqueries can not be used in lambda function
+SELECT array_transform([1, 2], x -> x IN (SELECT 1))
+
+# A long IN list is not rewritten into a subquery in a lambda body.
+statement ok
+SET inlist_to_join_threshold = 2
+
+query T
+SELECT array_transform([1, 2], x -> x IN (1, 3, 5))
+----
+[1,0]
+
+statement ok
+UNSET inlist_to_join_threshold
+
+# Vectorized captured-column & JSONB lambdas (including nullable predicates and stateful fallback)
+statement ok
+CREATE TABLE lambda_jsonb_capture_t (
+    id INT,
+    min_qty INT NULL,
+    items VARIANT
+)
+
+statement ok
+INSERT INTO lambda_jsonb_capture_t VALUES
+    (1, 2, PARSE_JSON('[{"sku":"A","qty":1},{"sku":"B","qty":3},{"sku":"C","qty":null}]')),
+    (2, NULL, PARSE_JSON('[{"sku":"D","qty":5}]')),
+    (3, 1, PARSE_JSON('[]'))
+
+query ITT rowsort
+SELECT
+    id,
+    ARRAY_MAP(
+        ARRAY_FILTER(CAST(items AS ARRAY(VARIANT)), x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
+    ),
+    ARRAY_MAP(
+        ARRAY_FILTER(items, x -> TRY_CAST(GET(x, 'qty') AS INT) >= min_qty),
+        x -> OBJECT_CONSTRUCT('id', id, 'sku', GET(x, 'sku'))
+    )
+FROM lambda_jsonb_capture_t
+----
+1 [{"id":1,"sku":"B"}] [{"id":1,"sku":"B"}]
+2 [] []
+3 [] []
+
+query IT rowsort
+SELECT id, ARRAY_MAP([10, 25, 30], x -> running_difference(x) + id)
+FROM lambda_jsonb_capture_t
+----
+1 [1,16,6]
+2 [2,17,7]
+3 [3,18,8]
+
+# Empty array in a mixed block with running_difference must stay empty without invoking the kernel on 0 rows
+query IT rowsort
+SELECT id, ARRAY_MAP(arr, x -> running_difference(x))
+FROM (VALUES (1, [10, 15]), (2, [])) AS t(id, arr)
+----
+1 [0,5]
+2 []
+
+# Seeded zero-arg rand() in a captured lambda must preserve per-array RNG boundaries
+statement ok
+SET random_function_seed = 1
+
+query I
+SELECT COUNT(DISTINCT ROUND((ARRAY_MAP(arr, x -> x + id + rand()))[1] - id, 12))
+FROM (VALUES (1, [0.0]), (10, [0.0])) AS t(id, arr)
+----
+1
+
+statement ok
+SET random_function_seed = 0
+
+# Captured column passed to scalar-only format argument must stay on per-array path
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, fmt), 'hex'))
+FROM (VALUES (1, ['41'], 'hex'), (2, ['Qg=='], 'base64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
+query IT
+SELECT id, ARRAY_MAP(a, x -> TO_STRING(TO_BINARY(x, LOWER(fmt)), 'hex'))
+FROM (VALUES (1, ['41'], 'HEX'), (2, ['Qg=='], 'BASE64')) AS t(id, a, fmt)
+ORDER BY id
+----
+1 ["41"]
+2 ["42"]
+
+statement ok
+DROP TABLE lambda_jsonb_capture_t
+
+statement ok
+DROP TABLE lambda_scope_t
 
 statement ok
 USE default

@@ -12,12 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Cursor;
-
-use scroll::Endian;
-use scroll::IOread;
-use scroll::IOwrite;
-
 const WKB_XDR: u8 = 0;
 const WKB_NDR: u8 = 1;
 const WKB_Z: u32 = 0x8000_0000;
@@ -25,18 +19,40 @@ const WKB_M: u32 = 0x4000_0000;
 const WKB_SRID: u32 = 0x2000_0000;
 const WKB_TYPE_MASK: u32 = 0xFF;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endian {
+    Big,
+    Little,
+}
+
+fn read_array<const N: usize>(raw: &mut &[u8]) -> Result<[u8; N], String> {
+    let Some((head, tail)) = raw.split_first_chunk::<N>() else {
+        return Err(format!("Unexpected EOF reading {N} bytes"));
+    };
+    *raw = tail;
+    Ok(*head)
+}
+
 pub fn read_wkb_header(mut raw: &[u8]) -> Result<WkbInfo, String> {
-    let byte_order = raw.ioread::<u8>().map_err(|e| e.to_string())?;
+    let [byte_order] = read_array(&mut raw)?;
     let endian = match byte_order {
-        WKB_XDR => Endian::from(false),
-        WKB_NDR => Endian::from(true),
+        WKB_XDR => Endian::Big,
+        WKB_NDR => Endian::Little,
         _ => return Err("Unexpected byte order.".to_string()),
     };
 
-    let type_id = raw.ioread_with::<u32>(endian).map_err(|e| e.to_string())?;
+    let type_bytes = read_array::<4>(&mut raw)?;
+    let type_id = match endian {
+        Endian::Little => u32::from_le_bytes(type_bytes),
+        Endian::Big => u32::from_be_bytes(type_bytes),
+    };
 
     let srid = if type_id & WKB_SRID != 0 {
-        Some(raw.ioread::<i32>().map_err(|e| e.to_string())?)
+        let srid_bytes = read_array::<4>(&mut raw)?;
+        Some(match endian {
+            Endian::Little => i32::from_le_bytes(srid_bytes),
+            Endian::Big => i32::from_be_bytes(srid_bytes),
+        })
     } else {
         None
     };
@@ -61,7 +77,7 @@ pub fn read_wkb_header(mut raw: &[u8]) -> Result<WkbInfo, String> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WkbType {
     Point = 1,
     LineString = 2,
@@ -72,7 +88,7 @@ pub enum WkbType {
     GeometryCollection = 7,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct WkbInfo {
     pub endian: Endian,
     pub base_type: WkbType,
@@ -84,11 +100,46 @@ pub struct WkbInfo {
 pub const POINT_SIZE: usize = 21;
 
 pub fn make_point(x: f64, y: f64) -> Vec<u8> {
-    let bytes = Vec::with_capacity(21);
-    let mut bytes = Cursor::new(bytes);
-    bytes.iowrite(WKB_NDR).unwrap();
-    bytes.iowrite(WkbType::Point as u32).unwrap();
-    bytes.iowrite(x).unwrap();
-    bytes.iowrite(y).unwrap();
-    bytes.into_inner()
+    let mut bytes = Vec::with_capacity(POINT_SIZE);
+    bytes.push(WKB_NDR);
+    bytes.extend_from_slice(&(WkbType::Point as u32).to_le_bytes());
+    bytes.extend_from_slice(&x.to_le_bytes());
+    bytes.extend_from_slice(&y.to_le_bytes());
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_make_point_and_read_wkb_header() {
+        let point = make_point(-74.0, 40.7);
+        assert_eq!(point.len(), POINT_SIZE);
+        let info = read_wkb_header(&point).unwrap();
+        assert_eq!(info, WkbInfo {
+            endian: Endian::Little,
+            base_type: WkbType::Point,
+            has_z: false,
+            has_m: false,
+            srid: None,
+        });
+
+        // Big-endian EWKB Point with SRID 4326 and Z flag
+        let mut be = vec![WKB_XDR];
+        be.extend_from_slice(&(1u32 | WKB_SRID | WKB_Z).to_be_bytes());
+        be.extend_from_slice(&4326i32.to_be_bytes());
+        let be_info = read_wkb_header(&be).unwrap();
+        assert_eq!(be_info, WkbInfo {
+            endian: Endian::Big,
+            base_type: WkbType::Point,
+            has_z: true,
+            has_m: false,
+            srid: Some(4326),
+        });
+
+        assert!(read_wkb_header(&[]).is_err());
+        assert!(read_wkb_header(&[2]).is_err());
+        assert!(read_wkb_header(&[WKB_NDR, 1, 0]).is_err());
+    }
 }

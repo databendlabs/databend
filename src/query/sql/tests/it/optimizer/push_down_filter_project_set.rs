@@ -26,12 +26,16 @@ async fn write_optimized_case(file: &mut impl std::io::Write, case: &SqlTestCase
 
     write_case_header(file, case)?;
     writeln!(file, "raw_plan:")?;
-    writeln!(file, "{}", raw_plan.format_indent(Default::default())?)?;
+    writeln!(
+        file,
+        "{}",
+        raw_plan.format_indent(Default::default(), &ctx.stat_context()?)?
+    )?;
     writeln!(file, "optimized_plan:")?;
     writeln!(
         file,
         "{}",
-        optimized_plan.format_indent(Default::default())?
+        optimized_plan.format_indent(Default::default(), &ctx.stat_context()?)?
     )?;
     writeln!(file)?;
 

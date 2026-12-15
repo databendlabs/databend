@@ -47,5 +47,11 @@ pub trait TableContextQueryState: Send + Sync {
 
     fn get_nodes_memory_usage(&self) -> usize;
 
+    /// Peak current memory usage among individual nodes (local + remote), for
+    /// comparing against per-node limits like `max_memory_usage`.
+    fn get_max_node_memory_usage(&self) -> usize {
+        self.get_nodes_memory_usage()
+    }
+
     fn push_warning(&self, warning: String);
 }

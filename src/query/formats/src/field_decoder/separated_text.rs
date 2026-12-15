@@ -27,12 +27,12 @@ use databend_common_expression::types::AnyType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::Number;
 use databend_common_expression::types::NumberColumnBuilder;
-use databend_common_expression::types::array::ArrayColumnBuilder;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::decimal::Decimal;
 use databend_common_expression::types::decimal::DecimalColumnBuilder;
 use databend_common_expression::types::decimal::DecimalSize;
 use databend_common_expression::types::nullable::NullableColumnBuilder;
+use databend_common_expression::types::variant::JSONB_NULL;
 use databend_common_expression::types::vector::VectorColumnBuilder;
 use databend_common_expression::with_decimal_type;
 use databend_common_expression::with_number_mapped_type;
@@ -47,13 +47,14 @@ use databend_common_meta_app::principal::CsvFileFormatParams;
 use databend_common_meta_app::principal::TextFileFormatParams;
 use jsonb::parse_owned_jsonb_with_buf;
 use lexical_core::FromLexical;
-use num_traits::NumCast;
 
 use crate::InputCommonSettings;
 use crate::NestedValues;
 use crate::binary::decode_binary;
 use crate::field_decoder::FieldDecoder;
+use crate::field_decoder::common::read_int_from_decimal_text;
 use crate::field_decoder::common::read_timestamp;
+use crate::field_decoder::common::read_timestamp_ntz;
 use crate::field_decoder::common::read_timestamp_tz;
 
 #[derive(Clone)]
@@ -98,6 +99,7 @@ impl SeparatedTextDecoder {
         column: &mut ColumnBuilder,
         data: &[u8],
         allow_null: bool,
+        scratch: &mut Vec<u8>,
     ) -> Result<()> {
         match column {
             ColumnBuilder::Null { len } => {
@@ -115,7 +117,7 @@ impl SeparatedTextDecoder {
                 Ok(())
             }
             ColumnBuilder::Boolean(c) => self.read_bool(c, data),
-            ColumnBuilder::Nullable(c) => self.read_nullable(c, data, allow_null),
+            ColumnBuilder::Nullable(c) => self.read_nullable(c, data, allow_null, scratch),
             ColumnBuilder::Number(c) => with_number_mapped_type!(|NUM_TYPE| match c {
                 NumberColumnBuilder::NUM_TYPE(c) => {
                     if NUM_TYPE::FLOATING {
@@ -132,10 +134,20 @@ impl SeparatedTextDecoder {
             ColumnBuilder::Interval(c) => self.read_interval(c, data),
             ColumnBuilder::Timestamp(c) => self.read_timestamp(c, data),
             ColumnBuilder::TimestampTz(c) => self.read_timestamp_tz(c, data),
-            ColumnBuilder::Array(c) => self.read_array(c, data),
-            ColumnBuilder::Map(c) => self.read_map(c, data),
+            ColumnBuilder::TimestampNtz(c) => read_timestamp_ntz(c, data),
+            ColumnBuilder::Array(c) => {
+                self.nested_decoder
+                    .read_array(c, &mut Cursor::new(data), scratch)
+            }
+            ColumnBuilder::Map(c) => {
+                self.nested_decoder
+                    .read_map(c, &mut Cursor::new(data), scratch)
+            }
             ColumnBuilder::Bitmap(c) => self.read_bitmap(c, data),
-            ColumnBuilder::Tuple(fields) => self.read_tuple(fields, data),
+            ColumnBuilder::Tuple(fields) => {
+                self.nested_decoder
+                    .read_tuple(fields, &mut Cursor::new(data), scratch)
+            }
             ColumnBuilder::Variant(c) => self.read_variant(c, data),
             ColumnBuilder::Geometry(c) => self.read_geometry(c, data),
             ColumnBuilder::Geography(c) => self.read_geography(c, data),
@@ -172,6 +184,7 @@ impl SeparatedTextDecoder {
         column: &mut NullableColumnBuilder<AnyType>,
         data: &[u8],
         allow_null: bool,
+        scratch: &mut Vec<u8>,
     ) -> Result<()> {
         if allow_null {
             for null in &self.common_settings.null_if {
@@ -181,7 +194,7 @@ impl SeparatedTextDecoder {
                 }
             }
         }
-        self.read_field(&mut column.builder, data, false)?;
+        self.read_field(&mut column.builder, data, false, scratch)?;
         column.validity.push(true);
         Ok(())
     }
@@ -189,7 +202,7 @@ impl SeparatedTextDecoder {
     fn read_int<T>(&self, column: &mut Vec<T>, data: &[u8]) -> Result<()>
     where
         T: Number + From<T::Native>,
-        T::Native: FromLexical + NumCast,
+        T::Native: FromLexical,
     {
         // can not use read_num_text_exact directly, because we need to allow int like '1.0'
         let (n_in, effective) = collect_number(data);
@@ -198,23 +211,15 @@ impl SeparatedTextDecoder {
         }
         let val: Result<T::Native> = read_num_text_exact(&data[..effective]);
         let v = match val {
-            Ok(v) => v,
-            Err(_) => {
-                // cast float value to integer value
-                let val: f64 = read_num_text_exact(&data[..effective])?;
-                let new_val: Option<T::Native> = if self.common_settings.settings.is_rounding_mode {
-                    num_traits::cast::cast(val.round())
-                } else {
-                    num_traits::cast::cast(val)
-                };
-                if let Some(v) = new_val {
-                    v
-                } else {
-                    return Err(ErrorCode::BadBytes(format!("number {} is overflowed", val)));
-                }
-            }
+            Ok(v) => v.into(),
+            // Not a plain integer (e.g. '1.5', '1.76e18' or out of range):
+            // parse it as an exact decimal so no precision is lost via f64.
+            Err(_) => read_int_from_decimal_text(
+                &data[..effective],
+                self.common_settings.settings.is_rounding_mode,
+            )?,
         };
-        column.push(v.into());
+        column.push(v);
         Ok(())
     }
 
@@ -234,7 +239,12 @@ impl SeparatedTextDecoder {
         size: DecimalSize,
         data: &[u8],
     ) -> Result<()> {
-        let (n, n_read) = read_decimal_with_size(data, size, false, true)?;
+        let (n, n_read) = read_decimal_with_size(
+            data,
+            size,
+            false,
+            self.common_settings.settings.is_rounding_mode,
+        )?;
         if n_read != data.len() {
             return Err(ErrorCode::BadBytes(
                 "unexpected remaining bytes".to_string(),
@@ -282,6 +292,8 @@ impl SeparatedTextDecoder {
             }
             Err(e) => {
                 if self.common_settings.settings.disable_variant_check {
+                    // Store an unparsable value as JSON null: empty bytes are not valid JSONB.
+                    column.put_slice(JSONB_NULL);
                     column.commit_row();
                 } else {
                     return Err(ErrorCode::BadBytes(e.to_string()));
@@ -303,21 +315,6 @@ impl SeparatedTextDecoder {
         column.put_slice(geog.as_bytes());
         column.commit_row();
         Ok(())
-    }
-
-    fn read_array(&self, column: &mut ArrayColumnBuilder<AnyType>, data: &[u8]) -> Result<()> {
-        let mut cursor = Cursor::new(data);
-        self.nested_decoder.read_array(column, &mut cursor)
-    }
-
-    fn read_map(&self, column: &mut ArrayColumnBuilder<AnyType>, data: &[u8]) -> Result<()> {
-        let mut cursor = Cursor::new(data);
-        self.nested_decoder.read_map(column, &mut cursor)
-    }
-
-    fn read_tuple(&self, column: &mut [ColumnBuilder], data: &[u8]) -> Result<()> {
-        let mut cursor = Cursor::new(data);
-        self.nested_decoder.read_tuple(column, &mut cursor)
     }
 
     fn read_vector(&self, column: &mut VectorColumnBuilder, data: &[u8]) -> Result<()> {

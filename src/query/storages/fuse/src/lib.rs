@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #![allow(
+    clippy::arc_with_non_send_sync,
     clippy::cloned_ref_to_slice_refs,
     clippy::collapsible_if,
     clippy::let_and_return,
@@ -20,15 +21,10 @@
     clippy::uninlined_format_args
 )]
 #![allow(clippy::useless_asref)]
-#![feature(type_alias_impl_trait)]
-#![feature(iter_order_by)]
-#![feature(impl_trait_in_assoc_type)]
-#![feature(int_roundings)]
-#![feature(iterator_try_reduce)]
-#![feature(box_patterns)]
+#![allow(incomplete_features)]
+#![feature(deref_patterns)]
 #![allow(clippy::large_enum_variant)]
 #![recursion_limit = "256"]
-#![feature(try_blocks)]
 
 mod constants;
 mod fuse_column;
@@ -52,7 +48,14 @@ pub(crate) mod test_utils {
         INIT.get_or_init(|| {
             GlobalInstance::init_production();
             GlobalIORuntime::init(1)?;
-            CacheManager::init(&CacheConfig::default(), &(1024 * 1024), "test", false)
+            // The legacy backend: its default capacities do not depend on the memory limit.
+            let config = CacheConfig {
+                shared_memory_enabled: false,
+                ..CacheConfig::default()
+            };
+            CacheManager::init(&config, &(1024 * 1024), "test", false)?;
+            crate::io::FuseCaches::init(&CacheManager::instance());
+            Ok(())
         })
         .clone()
     }
@@ -62,17 +65,18 @@ pub mod io;
 pub mod operations;
 pub mod pruning;
 mod pruning_pipeline;
+pub mod segment_zone_map;
 pub mod statistics;
 pub mod table_functions;
 
 pub use constants::*;
-use databend_common_catalog::table::NavigationPoint;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableStatistics;
 pub use databend_common_catalog::table_context::TableContext;
 pub use fuse_column::FuseTableColumnStatisticsProvider;
 pub use fuse_part::FuseBlockPartInfo;
 pub use fuse_part::FuseLazyPartInfo;
+pub use fuse_part::PartColumnGroup;
 pub use fuse_table::FuseTable;
 pub use fuse_table::RetentionPolicy;
 pub use fuse_type::FuseSegmentFormat;

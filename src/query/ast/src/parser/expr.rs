@@ -30,6 +30,8 @@ use crate::ast::*;
 use crate::parser::Error;
 use crate::parser::ErrorKind;
 use crate::parser::common::*;
+use crate::parser::error::EXPR_DEPTH_LIMIT;
+use crate::parser::error::EXPR_STACK_LIMIT;
 use crate::parser::input::Input;
 use crate::parser::input::WithSpan;
 use crate::parser::query::*;
@@ -51,8 +53,22 @@ pub fn values(i: Input) -> IResult<Vec<Expr>> {
     map(rule! { ( "(" ~ #values ~ ")" ) }, |(_, v, _)| v).parse(i)
 }
 
+// Bound structural recursion before expr_element() can allocate another stack segment.
+const MAX_EXPR_DEPTH: usize = 256;
+
 pub fn subexpr(min_precedence: u32) -> impl FnMut(Input) -> IResult<Expr> {
     move |i| {
+        if i.expr_depth >= MAX_EXPR_DEPTH {
+            return Err(nom::Err::Failure(Error::from_error_kind(
+                i,
+                ErrorKind::other(EXPR_DEPTH_LIMIT),
+            )));
+        }
+        let parent_depth = i.expr_depth;
+        let i = Input {
+            expr_depth: parent_depth + 1,
+            ..i
+        };
         let higher_prec_expr_element = |i| {
             expr_element(i).and_then(|(rest, elem)| match elem.elem.affix() {
                 Affix::Infix(prec, _) | Affix::Prefix(prec) | Affix::Postfix(prec)
@@ -129,17 +145,23 @@ pub fn subexpr(min_precedence: u32) -> impl FnMut(Input) -> IResult<Expr> {
                         };
                     }
                     // replace json operator `?` to placeholder.
-                    ExprElement::JsonOp { op } => {
-                        if *op == JsonOperator::Question {
-                            *elem = ExprElement::Placeholder;
-                        }
+                    ExprElement::JsonOp { op } if *op == JsonOperator::Question => {
+                        *elem = ExprElement::Placeholder;
                     }
                     _ => {}
                 }
             }
         }
 
-        run_pratt_parser(ExprParser, expr_elements, rest, i)
+        let (rest, expr) = run_pratt_parser(ExprParser, expr_elements, rest, i)?;
+        // Sibling expressions must share the parent's budget, not accumulate depth.
+        Ok((
+            Input {
+                expr_depth: parent_depth,
+                ..rest
+            },
+            expr,
+        ))
     }
 }
 
@@ -551,12 +573,21 @@ impl Expr {
 
 struct ExprParser;
 
+// Reserve room for the next Pratt frame and error propagation.
+const MIN_PRATT_STACK: usize = 256 * 1024;
+
 impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprParser {
     type Error = &'static str;
     type Input = WithSpan<'a, ExprElement>;
     type Output = Expr;
 
     fn query(&mut self, elem: &WithSpan<ExprElement>) -> Result<Affix, &'static str> {
+        // Pratt calls query() before descending into operands, so stop here
+        // rather than replacing its default recursive parser.
+        let remaining = stacker::remaining_stack().ok_or(EXPR_STACK_LIMIT)?;
+        if remaining < MIN_PRATT_STACK {
+            return Err(EXPR_STACK_LIMIT);
+        }
         Ok(elem.elem.affix())
     }
 
@@ -683,10 +714,10 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                             order_by: vec![],
                             filter: None,
                             window: None,
-                            lambda: Some(Lambda {
+                            lambda: Some(LambdaArgument::Lambda(Lambda {
                                 params: vec![param.clone()],
                                 expr: Box::new(filter),
-                            }),
+                            })),
                         },
                     };
                 }
@@ -701,10 +732,10 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                         order_by: vec![],
                         filter: None,
                         window: None,
-                        lambda: Some(Lambda {
-                            params: vec![param.clone()],
+                        lambda: Some(LambdaArgument::Lambda(Lambda {
+                            params: vec![param],
                             expr: Box::new(result),
-                        }),
+                        })),
                     },
                 }
             }
@@ -922,7 +953,7 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
                     order_by: vec![],
                     filter: None,
                     window: None,
-                    lambda,
+                    lambda: lambda.map(LambdaArgument::Lambda),
                 },
             },
             ExprElement::IsNull { not } => Expr::IsNull {
@@ -1051,7 +1082,86 @@ impl<'a, I: Iterator<Item = WithSpan<'a, ExprElement>>> PrattParser<I> for ExprP
         Ok(expr)
     }
 }
+
+/// Parses the elements of an array.
+fn array_elements(i: Input) -> IResult<Vec<Expr>> {
+    match numeric_array_elements(i) {
+        Some(parsed) => Ok(parsed),
+        None => comma_separated_list0_ignore_trailing(subexpr(0)).parse(i),
+    }
+}
+
+/// Parses the elements of an array of plain numeric literals, such as the query
+/// vector `[0.12, -3.4, 5e-2]` of a vector search, straight from the tokens.
+///
+/// It returns what `comma_separated_list0_ignore_trailing(subexpr(0))` returns
+/// for the same tokens, without running the expression parser for every element.
+/// It returns `None` for anything else, which is then left to that parser: other
+/// kinds of elements, an element that is an expression, and a number that fails
+/// to parse.
+fn numeric_array_elements(i: Input) -> Option<(Input, Vec<Expr>)> {
+    // The expression parser refuses elements at this depth.
+    if i.expr_depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
+
+    // The tokens are checked before any element is built: an array that is not
+    // of numeric literals costs a scan, not the elements parsed so far.
+    let tokens = i.tokens;
+    let kind = |pos: usize| tokens.get(pos).map(|token| token.kind);
+    let mut len = 0;
+    let mut pos = 0;
+    loop {
+        if kind(pos) == Some(Minus) {
+            pos += 1;
+        }
+        match tokens.get(pos) {
+            Some(number) if number.kind == LiteralInteger => {}
+            // `.5` is a map access for the expression parser.
+            Some(number) if number.kind == LiteralFloat && !number.text().starts_with('.') => {}
+            _ => return None,
+        }
+        len += 1;
+        pos += 1;
+        // The caller takes a trailing comma and the closing bracket.
+        match (kind(pos), kind(pos + 1)) {
+            (Some(RBracket), _) | (Some(Comma), Some(RBracket)) => break,
+            (Some(Comma), _) => pos += 1,
+            _ => return None,
+        }
+    }
+    let end = pos;
+
+    let mut exprs = Vec::with_capacity(len);
+    let mut pos = 0;
+    while pos < end {
+        let minus = (tokens[pos].kind == Minus).then(|| {
+            pos += 1;
+            tokens[pos - 1].span
+        });
+        let number = &tokens[pos];
+        let value = match number.kind {
+            LiteralInteger => parse_uint(number.text(), 10),
+            _ => parse_float(number.text()),
+        }
+        .ok()?;
+        let span = Some(number.span);
+        exprs.push(match minus {
+            // The same folding as `ExprParser::prefix`.
+            Some(minus) => Expr::Literal {
+                span: merge_span(Some(minus), span),
+                value: try_negate_literal(&value)?,
+            },
+            None => Expr::Literal { span, value },
+        });
+        // The number, and the comma after it.
+        pos += 2;
+    }
+    Some((i.slice(end..), exprs))
+}
+
 #[allow(unreachable_code)]
+#[recursive::recursive]
 pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
     let column_ref = map(column_id, |column| ExprElement::ColumnRef {
         column: ColumnRef {
@@ -1383,7 +1493,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         // and then will be converted back to an array if the map access is not following
         // a primary element nor a postfix element.
         rule! {
-            "[" ~ #comma_separated_list0_ignore_trailing(subexpr(0))? ~ ","? ~ ^"]"
+            "[" ~ #array_elements? ~ ","? ~ ^"]"
         },
         |(_, opt_args, _, _)| {
             let mut exprs = opt_args.unwrap_or_default();
@@ -1605,6 +1715,19 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         },
     );
 
+    let timestamp_ntz_expr = map(
+        rule! {
+            TIMESTAMP_NTZ ~ #consumed(literal_string)
+        },
+        |(_, (span, date))| ExprElement::Cast {
+            expr: Box::new(Expr::Literal {
+                span: transform_span(span.tokens),
+                value: Literal::String(date),
+            }),
+            target_type: TypeName::TimestampNtz,
+        },
+    );
+
     let is_distinct_from = map(
         rule! {
             IS ~ NOT? ~ DISTINCT ~ FROM
@@ -1814,6 +1937,7 @@ pub fn expr_element(i: Input) -> IResult<WithSpan<ExprElement>> {
         DATE => with_span!(date_expr).parse(i),
         TIMESTAMP => with_span!(timestamp_expr).parse(i),
         TIMESTAMP_TZ => with_span!(timestamp_tz_expr).parse(i),
+        TIMESTAMP_NTZ => with_span!(timestamp_ntz_expr).parse(i),
         INTERVAL => with_span!(interval).parse(i),
         DATE_PART | DATEPART => with_span!(date_part).parse(i),
         EXTRACT => with_span!(extract).parse(i),
@@ -2271,6 +2395,17 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
         rule! { TIMESTAMP ~ WITH ~ TIME ~ ZONE },
     );
     let ty_timestamp_tz_simply = value(TypeName::TimestampTz, rule! { TIMESTAMP_TZ });
+    // Values are stored as microseconds. A smaller precision is accepted and
+    // ignored; a larger one would be silently truncated, so it is rejected.
+    let ty_timestamp_ntz = map_res(
+        rule! { TIMESTAMP_NTZ ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
+        |(_, opt_precision)| match opt_precision {
+            Some((_, precision, _)) if precision > 6 => Err(nom::Err::Failure(ErrorKind::other(
+                "TIMESTAMP_NTZ stores microseconds, so its precision must be between 0 and 6",
+            ))),
+            _ => Ok(TypeName::TimestampNtz),
+        },
+    );
     map_res(
         alt((
             rule! {
@@ -2297,6 +2432,7 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
             ( #ty_date
             | #ty_timestamp_tz
             | #ty_timestamp_tz_simply
+            | #ty_timestamp_ntz
             | #ty_datetime
             | #ty_interval
             | #ty_numeric
@@ -2637,46 +2773,46 @@ fn aggregate_filter(i: Input) -> IResult<Expr> {
 }
 
 pub fn function_call(i: Input) -> IResult<ExprElement> {
-    enum FunctionCallSuffix {
+    enum FunctionCallSuffix<Args> {
         Simple {
             distinct: bool,
-            args: Vec<Expr>,
+            args: Args,
         },
         Filter {
             distinct: bool,
-            args: Vec<Expr>,
+            args: Args,
             filter: Expr,
         },
         Window {
             distinct: bool,
-            args: Vec<Expr>,
+            args: Args,
             filter: Option<Expr>,
             window: WindowDesc,
         },
         ArgumentOrderBy {
             distinct: bool,
-            args: Vec<Expr>,
+            args: Args,
             order_by: Vec<OrderByExpr>,
             filter: Option<Expr>,
             window: Option<WindowDesc>,
         },
         WithInGroupWindow {
             distinct: bool,
-            args: Vec<Expr>,
+            args: Args,
             order_by: Vec<OrderByExpr>,
             filter: Option<Expr>,
             window: Option<WindowDesc>,
         },
         ParamsWindow {
             distinct: bool,
-            params: Vec<Expr>,
+            params: Args,
             args: Vec<Expr>,
             order_by: Vec<OrderByExpr>,
             filter: Option<Expr>,
             window: Option<WindowDesc>,
         },
         Lambda {
-            arg: Expr,
+            args: Args,
             params: Vec<Identifier>,
             expr: Box<Expr>,
         },
@@ -2695,10 +2831,73 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
         }
     }
 
-    let lambda_params = followed_by_text(lambda_params, "->");
+    fn merge_args(
+        first_param: Option<Expr>,
+        params: impl IntoIterator<Item = Expr>,
+    ) -> impl Iterator<Item = Expr> {
+        first_param.into_iter().chain(params)
+    }
+
+    fn ambiguous_lambda_arg<'a>(i: Input<'a>, ordinary_rest: Input<'a>) -> IResult<'a, Lambda> {
+        let original = i;
+        let (rest, params) = followed_by_text(lambda_params, "->").parse(i)?;
+        let (rest, _) = match_text("->").parse(rest)?;
+        let (lambda_rest, expr) = subexpr(0).parse(rest)?;
+
+        // Reuse the ordinary-expression parse. Requiring both parses to stop
+        // immediately before the closing parenthesis keeps the ambiguity
+        // limited to the top-level trailing argument.
+        if lambda_rest.tokens.as_ptr() != ordinary_rest.tokens.as_ptr()
+            || lambda_rest.tokens.len() != ordinary_rest.tokens.len()
+            || match_text(")").parse(lambda_rest).is_err()
+        {
+            return Err(nom::Err::Error(Error::from_error_kind(
+                original,
+                ErrorKind::other("expected trailing lambda argument"),
+            )));
+        }
+
+        Ok((lambda_rest, Lambda {
+            params,
+            expr: Box::new(expr),
+        }))
+    }
+
+    fn remaining_args(mut i: Input) -> IResult<(Vec<Expr>, Option<Lambda>)> {
+        let mut args = Vec::new();
+        loop {
+            let (rest, arg) = match subexpr(0).parse(i) {
+                Ok(result) => result,
+                Err(nom::Err::Error(_)) => return Ok((i, (args, None))),
+                Err(error) => return Err(error),
+            };
+
+            args.push(arg);
+            if rest.tokens.first().is_some_and(|token| token.kind == Comma) {
+                i = rest.slice(1..);
+                continue;
+            }
+
+            // Keep the parsed final argument instead of requiring a comma and
+            // backtracking over the entire expression when the call closes.
+            if rest
+                .tokens
+                .first()
+                .is_some_and(|token| token.kind == RParen)
+            {
+                match ambiguous_lambda_arg(i, rest) {
+                    Ok((rest, lambda)) => return Ok((rest, (args, Some(lambda)))),
+                    Err(nom::Err::Error(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok((rest, (args, None)));
+        }
+    }
+
     let function_call_body = map_res(
         rule! {
-            "(" ~ DISTINCT? ~ #subexpr(0)? ~ ","? ~ (#lambda_params ~ "->" ~ ^#subexpr(0))? ~ #comma_separated_list1(subexpr(0))? ~ #aggregate_order_by? ~ ")"
+            "(" ~ DISTINCT? ~ #subexpr(0)? ~ ","? ~ #remaining_args ~ #aggregate_order_by? ~ ")"
             ~ ("(" ~ DISTINCT? ~ #comma_separated_list0(subexpr(0))? ~ #aggregate_order_by? ~ ")")?
             ~ #within_group?
             ~ #aggregate_filter?
@@ -2709,8 +2908,7 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
             opt_distinct_0,
             first_param,
             _,
-            opt_lambda,
-            params_0,
+            (leading_params, ambiguous_lambda),
             argument_order_by,
             _,
             params_1,
@@ -2718,11 +2916,20 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
             filter,
             window,
         )| {
+            let can_preserve_lambda = first_param.is_some()
+                && opt_distinct_0.is_none()
+                && argument_order_by.is_none()
+                && params_1.is_none()
+                && within_group_order_by.is_none()
+                && filter.is_none()
+                && window.is_none();
+            let ambiguous_lambda = ambiguous_lambda.filter(|_| can_preserve_lambda);
+
             match (
                 first_param,
-                opt_lambda,
+                leading_params,
+                ambiguous_lambda,
                 opt_distinct_0,
-                params_0,
                 argument_order_by,
                 params_1,
                 within_group_order_by,
@@ -2731,8 +2938,8 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
             ) {
                 (
                     Some(first_param),
-                    Some((lambda_params, _, arg_1)),
-                    None,
+                    leading_params,
+                    Some(lambda),
                     None,
                     None,
                     None,
@@ -2740,27 +2947,22 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                     None,
                     None,
                 ) => Ok(FunctionCallSuffix::Lambda {
-                    arg: first_param,
-                    params: lambda_params,
-                    expr: Box::new(arg_1),
+                    args: merge_args(Some(first_param), leading_params),
+                    params: lambda.params,
+                    expr: lambda.expr,
                 }),
                 (
                     Some(first_param),
+                    leading_params,
                     None,
                     None,
-                    params_0,
                     None,
                     Some((_, opt_distinct_1, params_1, param_order_by, _)),
                     within_group_order_by,
                     filter,
                     window,
                 ) => {
-                    let params = params_0
-                        .map(|mut params| {
-                            params.insert(0, first_param.clone());
-                            params
-                        })
-                        .unwrap_or_else(|| vec![first_param]);
+                    let params = merge_args(Some(first_param), leading_params);
                     let order_by = merge_aggregate_order_by(param_order_by, within_group_order_by)?;
 
                     Ok(FunctionCallSuffix::ParamsWindow {
@@ -2772,22 +2974,26 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                         window,
                     })
                 }
-                (first_param, None, opt_distinct, params, None, None, None, None, None) => {
-                    let mut args = params.unwrap_or_default();
-                    if let Some(first_param) = first_param {
-                        args.insert(0, first_param)
-                    }
+                (first_param, leading_params, None, opt_distinct, None, None, None, None, None) => {
+                    let args = merge_args(first_param, leading_params);
 
                     Ok(FunctionCallSuffix::Simple {
                         distinct: opt_distinct.is_some(),
                         args,
                     })
                 }
-                (first_param, None, opt_distinct, params, None, None, None, Some(filter), None) => {
-                    let mut args = params.unwrap_or_default();
-                    if let Some(first_param) = first_param {
-                        args.insert(0, first_param)
-                    }
+                (
+                    first_param,
+                    leading_params,
+                    None,
+                    opt_distinct,
+                    None,
+                    None,
+                    None,
+                    Some(filter),
+                    None,
+                ) => {
+                    let args = merge_args(first_param, leading_params);
 
                     Ok(FunctionCallSuffix::Filter {
                         distinct: opt_distinct.is_some(),
@@ -2797,19 +3003,16 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                 }
                 (
                     first_param,
+                    leading_params,
                     None,
                     opt_distinct,
-                    params,
                     None,
                     None,
                     None,
                     filter,
                     Some(window),
                 ) => {
-                    let mut args = params.unwrap_or_default();
-                    if let Some(first_param) = first_param {
-                        args.insert(0, first_param)
-                    }
+                    let args = merge_args(first_param, leading_params);
 
                     Ok(FunctionCallSuffix::Window {
                         distinct: opt_distinct.is_some(),
@@ -2820,19 +3023,16 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                 }
                 (
                     first_param,
+                    leading_params,
                     None,
                     opt_distinct,
-                    params,
                     Some(order_by),
                     None,
                     None,
                     filter,
                     window,
                 ) => {
-                    let mut args = params.unwrap_or_default();
-                    if let Some(first_param) = first_param {
-                        args.insert(0, first_param)
-                    }
+                    let args = merge_args(first_param, leading_params);
 
                     Ok(FunctionCallSuffix::ArgumentOrderBy {
                         distinct: opt_distinct.is_some(),
@@ -2844,19 +3044,16 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                 }
                 (
                     first_param,
+                    leading_params,
                     None,
                     opt_distinct,
-                    params,
                     None,
                     None,
                     Some(order_by),
                     filter,
                     window,
                 ) => {
-                    let mut args = params.unwrap_or_default();
-                    if let Some(first_param) = first_param {
-                        args.insert(0, first_param)
-                    }
+                    let args = merge_args(first_param, leading_params);
 
                     Ok(FunctionCallSuffix::WithInGroupWindow {
                         distinct: opt_distinct.is_some(),
@@ -2866,7 +3063,7 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
                         window,
                     })
                 }
-                (_, None, _, _, Some(_), None, Some(_), _, _) => {
+                (_, _, None, _, Some(_), None, Some(_), _, _) => {
                     Err(nom::Err::Error(ErrorKind::other(
                         "ORDER BY inside aggregate arguments cannot be combined with WITHIN GROUP",
                     )))
@@ -2878,115 +3075,118 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
         },
     );
 
-    map(
-        rule!(
-            #function_name
-            ~ #function_call_body : "`function(... [ ORDER BY <expr>, ... ] [ , x -> ... ] ) [ (...) ] [ WITHIN GROUP ( ORDER BY <expr>, ... ) ] [ FILTER ( WHERE <expr> ) ] [ OVER ([ PARTITION BY <expr>, ... ] [ ORDER BY <expr>, ... ] [ <window frame> ]) ]`"
-        ),
-        |(name, suffix)| match suffix {
-            FunctionCallSuffix::Simple { distinct, args } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct,
-                    name,
-                    args,
-                    params: vec![],
-                    order_by: vec![],
-                    filter: None,
-                    window: None,
-                    lambda: None,
-                },
-            },
-            FunctionCallSuffix::Filter {
+    let (rest, name) = function_name.parse(i)?;
+    let (rest, suffix) = context(
+        "`function(... [ ORDER BY <expr>, ... ] [ , x -> ... ] ) [ (...) ] [ WITHIN GROUP ( ORDER BY <expr>, ... ) ] [ FILTER ( WHERE <expr> ) ] [ OVER ([ PARTITION BY <expr>, ... ] [ ORDER BY <expr>, ... ] [ <window frame> ]) ]`",
+        function_call_body,
+    )
+    .parse(rest)?;
+
+    let elem = match suffix {
+        FunctionCallSuffix::Simple { distinct, args } => ExprElement::FunctionCall {
+            func: FunctionCall {
                 distinct,
-                args,
-                filter,
-            } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct,
-                    name,
-                    args,
-                    params: vec![],
-                    order_by: vec![],
-                    filter: Some(Box::new(filter)),
-                    window: None,
-                    lambda: None,
-                },
-            },
-            FunctionCallSuffix::Window {
-                distinct,
-                args,
-                filter,
-                window,
-            } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct,
-                    name,
-                    args,
-                    params: vec![],
-                    order_by: vec![],
-                    filter: filter.map(Box::new),
-                    window: Some(window),
-                    lambda: None,
-                },
-            },
-            FunctionCallSuffix::ArgumentOrderBy {
-                distinct,
-                args,
-                order_by,
-                filter,
-                window,
-            }
-            | FunctionCallSuffix::WithInGroupWindow {
-                distinct,
-                args,
-                order_by,
-                filter,
-                window,
-            } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct,
-                    name,
-                    args,
-                    params: vec![],
-                    order_by,
-                    filter: filter.map(Box::new),
-                    window,
-                    lambda: None,
-                },
-            },
-            FunctionCallSuffix::Lambda { arg, params, expr } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct: false,
-                    name,
-                    args: vec![arg],
-                    params: vec![],
-                    order_by: vec![],
-                    filter: None,
-                    window: None,
-                    lambda: Some(Lambda { params, expr }),
-                },
-            },
-            FunctionCallSuffix::ParamsWindow {
-                distinct,
-                params,
-                args,
-                order_by,
-                filter,
-                window,
-            } => ExprElement::FunctionCall {
-                func: FunctionCall {
-                    distinct,
-                    name,
-                    args,
-                    params,
-                    order_by,
-                    filter: filter.map(Box::new),
-                    window,
-                    lambda: None,
-                },
+                name,
+                args: args.collect(),
+                params: vec![],
+                order_by: vec![],
+                filter: None,
+                window: None,
+                lambda: None,
             },
         },
-    ).parse(i)
+        FunctionCallSuffix::Filter {
+            distinct,
+            args,
+            filter,
+        } => ExprElement::FunctionCall {
+            func: FunctionCall {
+                distinct,
+                name,
+                args: args.collect(),
+                params: vec![],
+                order_by: vec![],
+                filter: Some(Box::new(filter)),
+                window: None,
+                lambda: None,
+            },
+        },
+        FunctionCallSuffix::Window {
+            distinct,
+            args,
+            filter,
+            window,
+        } => ExprElement::FunctionCall {
+            func: FunctionCall {
+                distinct,
+                name,
+                args: args.collect(),
+                params: vec![],
+                order_by: vec![],
+                filter: filter.map(Box::new),
+                window: Some(window),
+                lambda: None,
+            },
+        },
+        FunctionCallSuffix::ArgumentOrderBy {
+            distinct,
+            args,
+            order_by,
+            filter,
+            window,
+        }
+        | FunctionCallSuffix::WithInGroupWindow {
+            distinct,
+            args,
+            order_by,
+            filter,
+            window,
+        } => ExprElement::FunctionCall {
+            func: FunctionCall {
+                distinct,
+                name,
+                args: args.collect(),
+                params: vec![],
+                order_by,
+                filter: filter.map(Box::new),
+                window,
+                lambda: None,
+            },
+        },
+        FunctionCallSuffix::Lambda { args, params, expr } => ExprElement::FunctionCall {
+            func: FunctionCall {
+                distinct: false,
+                name,
+                args: args.collect(),
+                params: vec![],
+                order_by: vec![],
+                filter: None,
+                window: None,
+                lambda: Some(LambdaArgument::Ambiguous(Lambda { params, expr })),
+            },
+        },
+        FunctionCallSuffix::ParamsWindow {
+            distinct,
+            params,
+            args,
+            order_by,
+            filter,
+            window,
+        } => ExprElement::FunctionCall {
+            func: FunctionCall {
+                distinct,
+                name,
+                args,
+                params: params.collect(),
+                order_by,
+                filter: filter.map(Box::new),
+                window,
+                lambda: None,
+            },
+        },
+    };
+
+    Ok((rest, elem))
 }
 
 pub fn parse_float(text: &str) -> Result<Literal, ErrorKind> {

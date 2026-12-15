@@ -19,10 +19,11 @@ pub mod bitmap;
 pub mod block_debug;
 pub mod block_thresholds;
 mod column_from;
-pub mod date_helper;
 pub mod display;
 pub mod filter_helper;
+pub(crate) mod json_path_transform;
 pub mod serialize;
+pub mod sort_key_order;
 pub mod udf_client;
 pub mod variant_transform;
 pub mod visitor;
@@ -31,17 +32,22 @@ use databend_common_ast::Span;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use jsonb::keypath::OwnedKeyPath;
+use jsonb::keypath::OwnedKeyPaths;
 
 pub use self::column_from::*;
 use crate::BlockEntry;
 use crate::Column;
+use crate::ColumnRef;
 use crate::DataBlock;
 use crate::Evaluator;
+use crate::Expr;
 use crate::FunctionContext;
 use crate::FunctionRegistry;
 use crate::RawExpr;
 use crate::Scalar;
 use crate::Value;
+use crate::type_check::check_function;
 use crate::types::AnyType;
 use crate::types::DataType;
 use crate::types::Decimal;
@@ -55,6 +61,28 @@ use crate::types::NumberScalar;
 use crate::types::decimal::DecimalScalar;
 use crate::types::i256;
 
+/// Format owned key paths for `get_by_keypath` and related runtime functions.
+/// Object names are encoded as JSON strings so `parse_key_paths` can recover
+/// special characters without ambiguity.
+pub fn format_runtime_keypaths(key_paths: &OwnedKeyPaths) -> String {
+    let mut output = String::from("{");
+    for (index, key_path) in key_paths.paths.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        match key_path {
+            OwnedKeyPath::Index(index) => output.push_str(&index.to_string()),
+            OwnedKeyPath::Name(name) => {
+                output.push_str(
+                    &serde_json::to_string(name).expect("serializing a string cannot fail"),
+                );
+            }
+        }
+    }
+    output.push('}');
+    output
+}
+
 /// A convenient shortcut to evaluate a scalar function.
 pub fn eval_function(
     span: Span,
@@ -64,29 +92,36 @@ pub fn eval_function(
     num_rows: usize,
     fn_registry: &FunctionRegistry,
 ) -> Result<(Value<AnyType>, DataType)> {
-    let (args, cols) = args
+    eval_function_call(span, args, func_ctx, num_rows, fn_registry, |args| {
+        check_function(span, fn_name, &[], args, fn_registry)
+    })
+}
+
+/// Evaluates the function call that `call` builds on `args` of `num_rows` rows, which it takes
+/// as column references to them.
+pub fn eval_function_call(
+    span: Span,
+    args: impl IntoIterator<Item = (Value<AnyType>, DataType)>,
+    func_ctx: &FunctionContext,
+    num_rows: usize,
+    fn_registry: &FunctionRegistry,
+    call: impl FnOnce(Vec<Expr>) -> Result<Expr>,
+) -> Result<(Value<AnyType>, DataType)> {
+    let (args, entries): (Vec<_>, Vec<_>) = args
         .into_iter()
         .enumerate()
-        .map(|(id, (val, ty))| {
-            (
-                RawExpr::ColumnRef {
-                    span,
-                    id,
-                    data_type: ty.clone(),
-                    display_name: String::new(),
-                },
-                BlockEntry::new(val, || (ty, num_rows)),
-            )
+        .map(|(id, (value, data_type))| {
+            let arg = Expr::ColumnRef(ColumnRef {
+                span,
+                id,
+                data_type: data_type.clone(),
+                display_name: String::new(),
+            });
+            (arg, BlockEntry::new(value, || (data_type, num_rows)))
         })
         .unzip();
-    let raw_expr = RawExpr::FunctionCall {
-        span,
-        name: fn_name.to_string(),
-        params: vec![],
-        args,
-    };
-    let expr = crate::type_check::check(&raw_expr, fn_registry)?;
-    let block = DataBlock::new(cols, num_rows);
+    let expr = call(args)?;
+    let block = DataBlock::new(entries, num_rows);
     let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
     Ok((evaluator.run(&expr)?, expr.data_type().clone()))
 }
@@ -111,10 +146,9 @@ pub fn cast_scalar(
         }),
         dest_type: dest_type.clone(),
     };
-    let expr = crate::type_check::check(&raw_expr, fn_registry)?;
-    let block = DataBlock::empty();
+    let expr = crate::type_check::check(raw_expr, fn_registry)?;
     let func_ctx = &FunctionContext::default();
-    let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
+    let evaluator = Evaluator::new_constant(func_ctx, fn_registry);
     Ok(evaluator.run(&expr)?.into_scalar().unwrap())
 }
 
@@ -219,7 +253,7 @@ pub fn column_merge_validity(entry: &BlockEntry, bitmap: Option<Bitmap>) -> Opti
                     Some(validity.clone())
                 }
             }
-            Some(v) => Some(&c.validity & (&v)),
+            Some(v) => Some(c.validity() & &v),
         },
         _ => bitmap,
     }
@@ -313,7 +347,32 @@ fn shrink_d256(decimal: i256, size: DecimalSize) -> Scalar {
 
 #[cfg(test)]
 mod tests {
+    use jsonb::keypath::parse_key_paths;
+
     use super::*;
+
+    #[test]
+    fn test_format_runtime_keypaths_roundtrip() {
+        let key_paths = OwnedKeyPaths {
+            paths: vec![
+                OwnedKeyPath::Name("simple".to_string()),
+                OwnedKeyPath::Name("user'name".to_string()),
+                OwnedKeyPath::Name("a\"b".to_string()),
+                OwnedKeyPath::Name("a\\b".to_string()),
+                OwnedKeyPath::Name("a,b".to_string()),
+                OwnedKeyPath::Name("a.b".to_string()),
+                OwnedKeyPath::Name("line\nbreak".to_string()),
+                OwnedKeyPath::Index(0),
+                OwnedKeyPath::Index(-1),
+            ],
+        };
+
+        let encoded = format_runtime_keypaths(&key_paths);
+        assert_eq!(
+            parse_key_paths(encoded.as_bytes()).unwrap().to_owned(),
+            key_paths
+        );
+    }
 
     #[test]
     fn test_shrink_scalar() {

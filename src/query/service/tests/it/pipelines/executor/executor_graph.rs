@@ -35,9 +35,11 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sinks::SyncSenderSink;
 use databend_common_pipeline::sources::BlocksSource;
 use databend_common_pipeline_transforms::processors::TransformDummy;
+use databend_query::pipelines::executor::CompletedAsyncTask;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::ExecutorTask;
 use databend_query::pipelines::executor::ExecutorWorkerContext;
+use databend_query::pipelines::executor::QueryExecutorTasksQueue;
 use databend_query::pipelines::executor::QueryPipelineExecutor;
 use databend_query::pipelines::executor::RunningGraph;
 use databend_query::pipelines::executor::WorkersCondvar;
@@ -186,6 +188,33 @@ async fn test_resize_pipeline_init_queue() -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_query_queue_accepts_foreign_worker_id() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let graph = RunningGraph::create(
+        Pipeline::create(),
+        Arc::new("foreign-worker".into()),
+        vec![],
+    )?;
+    let condvar = WorkersCondvar::create(1);
+    let queue = QueryExecutorTasksQueue::create(1);
+    let mut worker = ExecutorWorkerContext::create(0, condvar.clone());
+
+    // Fuse source wakers can outnumber the query's pipeline workers.
+    for worker_id in [1, 7] {
+        queue.completed_async_task(
+            condvar.clone(),
+            CompletedAsyncTask::create(NodeIndex::new(0), worker_id, Ok(()), graph.clone()),
+        );
+        queue.steal_task_to_context(&graph, &mut worker);
+        let ExecutorTask::AsyncCompleted(task) = worker.take_task() else {
+            panic!("worker 0 did not receive the completion from worker {worker_id}");
+        };
+        assert_eq!(task.worker_id, worker_id);
+    }
     Ok(())
 }
 
@@ -407,9 +436,7 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
 
     let graph = RunningGraph::create(
         pipeline,
-        1,
         Arc::new("test-sync-process-interrupt".to_string()),
-        None,
         vec![],
     )?;
     let mut queue = unsafe { graph.clone().init_schedule_queue(0)? };
@@ -422,7 +449,7 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
 
     let mut context = ExecutorWorkerContext::create(0, WorkersCondvar::create(1));
     context.set_task(ExecutorTask::Sync(processor));
-    let error = unsafe { context.execute_task(None) }
+    let error = unsafe { context.execute_task() }
         .expect_err("sync process should observe the graph interrupt handle");
 
     assert_eq!(
@@ -430,70 +457,6 @@ async fn test_sync_process_observes_graph_interrupt() -> anyhow::Result<()> {
         ErrorCode::ABORTED_QUERY,
         "process must run with the node tracking payload installed"
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_schedule_point_simple() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let graph = create_simple_pipeline(ctx)?;
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 1);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (1 << 32) | 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, 1);
-    assert!(res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 2);
-    assert!(!res);
-
-    let res = graph.can_perform_task(1);
-    let points = graph.get_points();
-    assert_eq!(points, (3 << 32) | 2);
-    assert!(!res);
-
-    let res = graph.can_perform_task(2);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 2);
-    assert!(res);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_schedule_point_complex() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let graph = create_simple_pipeline(ctx)?;
-
-    let res = graph.can_perform_task(2);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 2);
-    assert!(res);
-
-    for _ in 0..5 {
-        let _ = graph.can_perform_task(2);
-    }
-
-    let res = graph.can_perform_task(3);
-    let points = graph.get_points();
-    assert_eq!(points, (2 << 32) | 3);
-    assert!(res);
-
     Ok(())
 }
 
@@ -511,9 +474,7 @@ async fn test_format_top_memory_plan_nodes() -> anyhow::Result<()> {
             create_memory_tracking_pipeline(10, "left-plan", "left title", &[(4096, 3584)])?,
             create_memory_tracking_pipeline(20, "right-plan", "right title", &[(2048, 0)])?,
         ],
-        1,
         Arc::new("test-top-memory-plan-nodes".to_string()),
-        None,
         vec![],
     )?;
 
@@ -521,7 +482,7 @@ async fn test_format_top_memory_plan_nodes() -> anyhow::Result<()> {
     let mut queue = unsafe { graph.clone().init_schedule_queue(0)? };
     while let Some(processor) = queue.sync_queue.pop_front() {
         context.set_task(ExecutorTask::Sync(processor));
-        if let Err(error) = unsafe { context.execute_task(None) } {
+        if let Err(error) = unsafe { context.execute_task() } {
             panic!(
                 "execute memory tracking task failed: {}",
                 error.get_error_code().message()
@@ -558,7 +519,7 @@ fn create_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
     pipeline.add_pipe(create_transform_pipe(1)?);
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_parallel_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
@@ -570,7 +531,7 @@ fn create_parallel_simple_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<Running
     pipeline.add_pipe(create_transform_pipe(2)?);
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_resize_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
@@ -586,7 +547,7 @@ fn create_resize_pipeline(ctx: Arc<QueryContext>) -> Result<Arc<RunningGraph>> {
     pipeline.try_resize(2)?;
     pipeline.add_pipe(sink_pipe);
 
-    RunningGraph::create(pipeline, 1, Arc::new("".to_string()), None, vec![])
+    RunningGraph::create(pipeline, Arc::new("".to_string()), vec![])
 }
 
 fn create_memory_tracking_pipeline(
@@ -750,7 +711,6 @@ async fn create_executor_with_simple_pipeline(
     let settings = ExecutorSettings {
         query_id: Arc::new("".to_string()),
         max_execute_time_in_seconds: Default::default(),
-        enable_queries_executor: false,
         max_threads: 8,
         executor_node_id: "".to_string(),
         perf_event_groups: vec![],

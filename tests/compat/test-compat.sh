@@ -268,7 +268,8 @@ run_test() {
 
 		# NOTE: use current sqllogictests since we only release x86_64-unknown-linux-gnu binary
 		# ./testsuite/$query_ver/bin/databend-sqllogictests --handlers mysql --run_dir 05_ddl
-		./bins/current/databend-sqllogictests --handlers mysql --run_dir 05_ddl
+		# Old suites may declare wrong column types, which the current runner rejects.
+		./bins/current/databend-sqllogictests --handlers mysql --run_dir 05_ddl --skip_column_type_check
 		cd -
 	fi
 }

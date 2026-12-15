@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Query futures contain deeply nested async binder and executor calls.
+#![recursion_limit = "256"]
 #![allow(
     clippy::collapsible_if,
     clippy::let_and_return,
@@ -20,9 +22,11 @@
 
 pub mod attach_table;
 pub mod data_mask;
+pub mod data_sharing;
 pub mod enterprise_services;
 pub mod fail_safe;
 pub mod license;
+pub mod materialized_view;
 pub mod resource_management;
 pub mod row_access_policy;
 pub mod storage_encryption;

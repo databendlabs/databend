@@ -105,6 +105,55 @@ error:
 
 
 
+ast            : if(a = 1, s = 3, false)
+raw expr       : if(eq(a::Int64, 1), eq(s::String, 3), false)
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, UInt8>(s, 3_u8), false)
+evaluation:
++--------+-------------+---------+---------+
+|        | s           | a       | Output  |
++--------+-------------+---------+---------+
+| Type   | String      | Int64   | Boolean |
+| Domain | {"3"..="y"} | {0..=1} | Unknown |
+| Row 0  | '3'         | 1       | true    |
+| Row 1  | 'x'         | 0       | false   |
+| Row 2  | '5'         | 1       | false   |
+| Row 3  | 'y'         | 0       | false   |
++--------+-------------+---------+---------+
+evaluation (internal):
++--------+----------------------------------+
+| Column | Data                             |
++--------+----------------------------------+
+| s      | Column(StringColumn[3, x, 5, y]) |
+| a      | Column(Int64([1, 0, 1, 0]))      |
+| Output | Boolean([0b____0001])            |
++--------+----------------------------------+
+
+
+ast            : if(a = 1, s = 3::Float64, false)
+raw expr       : if(eq(a::Int64, 1), eq(s::String, CAST(3 AS Float64)), false)
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, Float64>(s, CAST<UInt8>(3_u8 AS Float64)), false)
+optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(eq<Int64, Int64>(a, 1_i64) AS Boolean NULL), eq<String, Float64>(s, 3_f64), false)
+evaluation:
++--------+-------------+---------+---------+
+|        | s           | a       | Output  |
++--------+-------------+---------+---------+
+| Type   | String      | Int64   | Boolean |
+| Domain | {"3"..="y"} | {0..=1} | Unknown |
+| Row 0  | '3'         | 1       | true    |
+| Row 1  | 'x'         | 0       | false   |
+| Row 2  | '5'         | 1       | false   |
+| Row 3  | 'y'         | 0       | false   |
++--------+-------------+---------+---------+
+evaluation (internal):
++--------+----------------------------------+
+| Column | Data                             |
++--------+----------------------------------+
+| s      | Column(StringColumn[3, x, 5, y]) |
+| a      | Column(Int64([1, 0, 1, 0]))      |
+| Output | Boolean([0b____0001])            |
++--------+----------------------------------+
+
+
 ast            : []=[]
 raw expr       : eq(array(), array())
 checked expr   : eq<Array(Nothing), Array(Nothing)>(array<>(), array<>())
@@ -142,7 +191,7 @@ candidate functions:
   eq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
   eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
   eq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
-... and 78 more
+... and 80 more
 
 
 
@@ -456,7 +505,7 @@ candidate functions:
   noteq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
   noteq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
   noteq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
-... and 78 more
+... and 80 more
 
 
 
@@ -596,6 +645,142 @@ optimized expr : NULL
 output type    : Boolean NULL
 output domain  : {NULL}
 output         : NULL
+
+
+ast            : lhs = rhs
+raw expr       : eq(lhs::UInt8, rhs::UInt8)
+checked expr   : eq<UInt8, UInt8>(lhs, rhs)
+optimized expr : true
+evaluation:
++--------+---------+---------+---------+
+|        | lhs     | rhs     | Output  |
++--------+---------+---------+---------+
+| Type   | UInt8   | UInt8   | Boolean |
+| Domain | {7..=7} | {7..=7} | {TRUE}  |
+| Row 0  | 7       | 7       | true    |
+| Row 1  | 7       | 7       | true    |
++--------+---------+---------+---------+
+evaluation (internal):
++--------+-----------------------+
+| Column | Data                  |
++--------+-----------------------+
+| lhs    | Column(UInt8([7, 7])) |
+| rhs    | Column(UInt8([7, 7])) |
+| Output | Boolean([0b______11]) |
++--------+-----------------------+
+
+
+ast            : lhs != rhs
+raw expr       : noteq(lhs::UInt8, rhs::UInt8)
+checked expr   : noteq<UInt8, UInt8>(lhs, rhs)
+optimized expr : false
+evaluation:
++--------+---------+---------+---------+
+|        | lhs     | rhs     | Output  |
++--------+---------+---------+---------+
+| Type   | UInt8   | UInt8   | Boolean |
+| Domain | {7..=7} | {7..=7} | {FALSE} |
+| Row 0  | 7       | 7       | false   |
+| Row 1  | 7       | 7       | false   |
++--------+---------+---------+---------+
+evaluation (internal):
++--------+-----------------------+
+| Column | Data                  |
++--------+-----------------------+
+| lhs    | Column(UInt8([7, 7])) |
+| rhs    | Column(UInt8([7, 7])) |
+| Output | Boolean([0b______00]) |
++--------+-----------------------+
+
+
+ast            : lhs = rhs
+raw expr       : eq(lhs::String, rhs::String)
+checked expr   : eq<String, String>(lhs, rhs)
+optimized expr : true
+evaluation:
++--------+---------------------------+---------------------------+---------+
+|        | lhs                       | rhs                       | Output  |
++--------+---------------------------+---------------------------+---------+
+| Type   | String                    | String                    | Boolean |
+| Domain | {"databend"..="databend"} | {"databend"..="databend"} | {TRUE}  |
+| Row 0  | 'databend'                | 'databend'                | true    |
+| Row 1  | 'databend'                | 'databend'                | true    |
++--------+---------------------------+---------------------------+---------+
+evaluation (internal):
++--------+------------------------------------------+
+| Column | Data                                     |
++--------+------------------------------------------+
+| lhs    | Column(StringColumn[databend, databend]) |
+| rhs    | Column(StringColumn[databend, databend]) |
+| Output | Boolean([0b______11])                    |
++--------+------------------------------------------+
+
+
+ast            : lhs != rhs
+raw expr       : noteq(lhs::String, rhs::String)
+checked expr   : noteq<String, String>(lhs, rhs)
+optimized expr : false
+evaluation:
++--------+---------------------------+---------------------------+---------+
+|        | lhs                       | rhs                       | Output  |
++--------+---------------------------+---------------------------+---------+
+| Type   | String                    | String                    | Boolean |
+| Domain | {"databend"..="databend"} | {"databend"..="databend"} | {FALSE} |
+| Row 0  | 'databend'                | 'databend'                | false   |
+| Row 1  | 'databend'                | 'databend'                | false   |
++--------+---------------------------+---------------------------+---------+
+evaluation (internal):
++--------+------------------------------------------+
+| Column | Data                                     |
++--------+------------------------------------------+
+| lhs    | Column(StringColumn[databend, databend]) |
+| rhs    | Column(StringColumn[databend, databend]) |
+| Output | Boolean([0b______00])                    |
++--------+------------------------------------------+
+
+
+ast            : lhs = rhs
+raw expr       : eq(lhs::Int64 NULL, rhs::Int64 NULL)
+checked expr   : eq<Int64 NULL, Int64 NULL>(lhs, rhs)
+evaluation:
++--------+------------------+------------------+-----------------+
+|        | lhs              | rhs              | Output          |
++--------+------------------+------------------+-----------------+
+| Type   | Int64 NULL       | Int64 NULL       | Boolean NULL    |
+| Domain | {7..=7} ∪ {NULL} | {7..=7} ∪ {NULL} | {TRUE} ∪ {NULL} |
+| Row 0  | 7                | 7                | true            |
+| Row 1  | NULL             | NULL             | NULL            |
++--------+------------------+------------------+-----------------+
+evaluation (internal):
++--------+--------------------------------------------------------------------------+
+| Column | Data                                                                     |
++--------+--------------------------------------------------------------------------+
+| lhs    | Column(NullableColumn { column: Int64([7, 0]), validity: [0b______01] }) |
+| rhs    | Column(NullableColumn { column: Int64([7, 0]), validity: [0b______01] }) |
+| Output | NullableColumn { column: Boolean([0b______11]), validity: [0b______01] } |
++--------+--------------------------------------------------------------------------+
+
+
+ast            : lhs != rhs
+raw expr       : noteq(lhs::Int64 NULL, rhs::Int64 NULL)
+checked expr   : noteq<Int64 NULL, Int64 NULL>(lhs, rhs)
+evaluation:
++--------+------------------+------------------+------------------+
+|        | lhs              | rhs              | Output           |
++--------+------------------+------------------+------------------+
+| Type   | Int64 NULL       | Int64 NULL       | Boolean NULL     |
+| Domain | {7..=7} ∪ {NULL} | {7..=7} ∪ {NULL} | {FALSE} ∪ {NULL} |
+| Row 0  | 7                | 7                | false            |
+| Row 1  | NULL             | NULL             | NULL             |
++--------+------------------+------------------+------------------+
+evaluation (internal):
++--------+--------------------------------------------------------------------------+
+| Column | Data                                                                     |
++--------+--------------------------------------------------------------------------+
+| lhs    | Column(NullableColumn { column: Int64([7, 0]), validity: [0b______01] }) |
+| rhs    | Column(NullableColumn { column: Int64([7, 0]), validity: [0b______01] }) |
+| Output | NullableColumn { column: Boolean([0b______00]), validity: [0b______01] } |
++--------+--------------------------------------------------------------------------+
 
 
 ast            : '1'<'2'
@@ -1626,17 +1811,18 @@ output         : false
 ast            : lhs like 'a%'
 raw expr       : like(lhs::String, 'a%')
 checked expr   : like<String, String>(lhs, "a%")
+optimized expr : true
 evaluation:
-+--------+-----------------+---------------+
-|        | lhs             | Output        |
-+--------+-----------------+---------------+
-| Type   | String          | Boolean       |
-| Domain | {"abc"..="abf"} | {FALSE, TRUE} |
-| Row 0  | 'abc'           | true          |
-| Row 1  | 'abd'           | true          |
-| Row 2  | 'abe'           | true          |
-| Row 3  | 'abf'           | true          |
-+--------+-----------------+---------------+
++--------+-----------------+---------+
+|        | lhs             | Output  |
++--------+-----------------+---------+
+| Type   | String          | Boolean |
+| Domain | {"abc"..="abf"} | {TRUE}  |
+| Row 0  | 'abc'           | true    |
+| Row 1  | 'abd'           | true    |
+| Row 2  | 'abe'           | true    |
+| Row 3  | 'abf'           | true    |
++--------+-----------------+---------+
 evaluation (internal):
 +--------+------------------------------------------+
 | Column | Data                                     |
@@ -1673,17 +1859,18 @@ evaluation (internal):
 ast            : lhs like 'ab%'
 raw expr       : like(lhs::String, 'ab%')
 checked expr   : like<String, String>(lhs, "ab%")
+optimized expr : true
 evaluation:
-+--------+-----------------+---------------+
-|        | lhs             | Output        |
-+--------+-----------------+---------------+
-| Type   | String          | Boolean       |
-| Domain | {"abc"..="abf"} | {FALSE, TRUE} |
-| Row 0  | 'abc'           | true          |
-| Row 1  | 'abd'           | true          |
-| Row 2  | 'abe'           | true          |
-| Row 3  | 'abf'           | true          |
-+--------+-----------------+---------------+
++--------+-----------------+---------+
+|        | lhs             | Output  |
++--------+-----------------+---------+
+| Type   | String          | Boolean |
+| Domain | {"abc"..="abf"} | {TRUE}  |
+| Row 0  | 'abc'           | true    |
+| Row 1  | 'abd'           | true    |
+| Row 2  | 'abe'           | true    |
+| Row 3  | 'abf'           | true    |
++--------+-----------------+---------+
 evaluation (internal):
 +--------+------------------------------------------+
 | Column | Data                                     |
@@ -1739,6 +1926,29 @@ evaluation (internal):
 | rhs    | Column(StringColumn[a%, _b_, abe, a])    |
 | Output | Boolean([0b____0111])                    |
 +--------+------------------------------------------+
+
+
+ast            : lhs like rhs
+raw expr       : like(lhs::String, rhs::String)
+checked expr   : like<String, String>(lhs, rhs)
+evaluation:
++--------+------------+------------+---------------+
+|        | lhs        | rhs        | Output        |
++--------+------------+------------+---------------+
+| Type   | String     | String     | Boolean       |
+| Domain | {""..="x"} | {""..="%"} | {FALSE, TRUE} |
+| Row 0  | 'x'        | ''         | false         |
+| Row 1  | ''         | ''         | true          |
+| Row 2  | 'x'        | '%'        | true          |
++--------+------------+------------+---------------+
+evaluation (internal):
++--------+------------------------------+
+| Column | Data                         |
++--------+------------------------------+
+| lhs    | Column(StringColumn[x, , x]) |
+| rhs    | Column(StringColumn[, , %])  |
+| Output | Boolean([0b_____110])        |
++--------+------------------------------+
 
 
 ast            : parse_json('"hello"') like 'h%'
@@ -1916,22 +2126,157 @@ evaluation (internal):
 +--------+--------------------------------+
 
 
+ast            : if(cond, lhs like '%', not(lhs like '%'))
+raw expr       : if(cond::Boolean, like(lhs::String NULL, '%'), not(like(lhs::String NULL, '%')))
+checked expr   : if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)), not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))))
+optimized expr : if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, "%"), not<Boolean NULL>(like<String NULL, String NULL>(lhs, "%")))
+evaluation:
++--------+---------------+-----------------------------+------------------------+
+|        | cond          | lhs                         | Output                 |
++--------+---------------+-----------------------------+------------------------+
+| Type   | Boolean       | String NULL                 | Boolean NULL           |
+| Domain | {FALSE, TRUE} | {"alpha"..="zeta"} ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | true          | 'alpha'                     | true                   |
+| Row 1  | false         | NULL                        | NULL                   |
+| Row 2  | true          | 'beta'                      | true                   |
+| Row 3  | false         | 'zeta'                      | false                  |
+| Row 4  | true          | NULL                        | NULL                   |
+| Row 5  | false         | 'omega'                     | false                  |
++--------+---------------+-----------------------------+------------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                  |
++--------+-------------------------------------------------------------------------------------------------------+
+| cond   | Column(Boolean([0b__010101]))                                                                         |
+| lhs    | Column(NullableColumn { column: StringColumn[alpha, , beta, zeta, , omega], validity: [0b__101101] }) |
+| Output | NullableColumn { column: Boolean([0b__000111]), validity: [0b__101101] }                              |
++--------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : not(if(cond, lhs like '%', not(lhs like '%')))
+raw expr       : not(if(cond::Boolean, like(lhs::String NULL, '%'), not(like(lhs::String NULL, '%'))))
+checked expr   : not<Boolean NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)), not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)))))
+optimized expr : not<Boolean NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, "%"), not<Boolean NULL>(like<String NULL, String NULL>(lhs, "%"))))
+evaluation:
++--------+---------------+-----------------------------+------------------------+
+|        | cond          | lhs                         | Output                 |
++--------+---------------+-----------------------------+------------------------+
+| Type   | Boolean       | String NULL                 | Boolean NULL           |
+| Domain | {FALSE, TRUE} | {"alpha"..="zeta"} ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | true          | 'alpha'                     | false                  |
+| Row 1  | false         | NULL                        | NULL                   |
+| Row 2  | true          | 'beta'                      | false                  |
+| Row 3  | false         | 'zeta'                      | true                   |
+| Row 4  | true          | NULL                        | NULL                   |
+| Row 5  | false         | 'omega'                     | true                   |
++--------+---------------+-----------------------------+------------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                  |
++--------+-------------------------------------------------------------------------------------------------------+
+| cond   | Column(Boolean([0b__010101]))                                                                         |
+| lhs    | Column(NullableColumn { column: StringColumn[alpha, , beta, zeta, , omega], validity: [0b__101101] }) |
+| Output | NullableColumn { column: Boolean([0b__111000]), validity: [0b__101101] }                              |
++--------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : is_true(if(cond, lhs like '%', not(lhs like '%')))
+raw expr       : is_true(if(cond::Boolean, like(lhs::String NULL, '%'), not(like(lhs::String NULL, '%'))))
+checked expr   : is_true<Boolean NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)), not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)))))
+optimized expr : is_true<Boolean NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, "%"), not<Boolean NULL>(like<String NULL, String NULL>(lhs, "%"))))
+evaluation:
++--------+---------------+-----------------------------+---------------+
+|        | cond          | lhs                         | Output        |
++--------+---------------+-----------------------------+---------------+
+| Type   | Boolean       | String NULL                 | Boolean       |
+| Domain | {FALSE, TRUE} | {"alpha"..="zeta"} ∪ {NULL} | {FALSE, TRUE} |
+| Row 0  | true          | 'alpha'                     | true          |
+| Row 1  | false         | NULL                        | false         |
+| Row 2  | true          | 'beta'                      | true          |
+| Row 3  | false         | 'zeta'                      | false         |
+| Row 4  | true          | NULL                        | false         |
+| Row 5  | false         | 'omega'                     | false         |
++--------+---------------+-----------------------------+---------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                  |
++--------+-------------------------------------------------------------------------------------------------------+
+| cond   | Column(Boolean([0b__010101]))                                                                         |
+| lhs    | Column(NullableColumn { column: StringColumn[alpha, , beta, zeta, , omega], validity: [0b__101101] }) |
+| Output | Boolean([0b__000101])                                                                                 |
++--------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : if(is_not_null(if(cond, lhs like '%', not(lhs like '%'))), assume_not_null(if(cond, lhs like '%', not(lhs like '%'))), false)
+raw expr       : if(is_not_null(if(cond::Boolean, like(lhs::String NULL, '%'), not(like(lhs::String NULL, '%')))), assume_not_null(if(cond::Boolean, like(lhs::String NULL, '%'), not(like(lhs::String NULL, '%')))), false)
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)), not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))))) AS Boolean NULL), assume_not_null<T0=Boolean><T0 NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)), not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))))), false)
+optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, "%"), not<Boolean NULL>(like<String NULL, String NULL>(lhs, "%")))) AS Boolean NULL), assume_not_null<T0=Boolean><T0 NULL>(if<T0=Boolean NULL><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), like<String NULL, String NULL>(lhs, "%"), not<Boolean NULL>(like<String NULL, String NULL>(lhs, "%")))), false)
+evaluation:
++--------+---------------+-----------------------------+---------------+
+|        | cond          | lhs                         | Output        |
++--------+---------------+-----------------------------+---------------+
+| Type   | Boolean       | String NULL                 | Boolean       |
+| Domain | {FALSE, TRUE} | {"alpha"..="zeta"} ∪ {NULL} | {FALSE, TRUE} |
+| Row 0  | true          | 'alpha'                     | true          |
+| Row 1  | false         | NULL                        | false         |
+| Row 2  | true          | 'beta'                      | true          |
+| Row 3  | false         | 'zeta'                      | false         |
+| Row 4  | true          | NULL                        | false         |
+| Row 5  | false         | 'omega'                     | false         |
++--------+---------------+-----------------------------+---------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                  |
++--------+-------------------------------------------------------------------------------------------------------+
+| cond   | Column(Boolean([0b__010101]))                                                                         |
+| lhs    | Column(NullableColumn { column: StringColumn[alpha, , beta, zeta, , omega], validity: [0b__101101] }) |
+| Output | Boolean([0b__000101])                                                                                 |
++--------+-------------------------------------------------------------------------------------------------------+
+
+
+ast            : if(cond, if(is_not_null(lhs like '%'), assume_not_null(lhs like '%'), false), is_true(not(lhs like '%')))
+raw expr       : if(cond::Boolean, if(is_not_null(like(lhs::String NULL, '%')), assume_not_null(like(lhs::String NULL, '%')), false), is_true(not(like(lhs::String NULL, '%'))))
+checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))) AS Boolean NULL), assume_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))), false), is_true<Boolean NULL>(not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)))))
+optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, "%")) AS Boolean NULL), true, false), false)
+evaluation:
++--------+---------------+-----------------------------+---------------+
+|        | cond          | lhs                         | Output        |
++--------+---------------+-----------------------------+---------------+
+| Type   | Boolean       | String NULL                 | Boolean       |
+| Domain | {FALSE, TRUE} | {"alpha"..="zeta"} ∪ {NULL} | {FALSE, TRUE} |
+| Row 0  | true          | 'alpha'                     | true          |
+| Row 1  | false         | NULL                        | false         |
+| Row 2  | true          | 'beta'                      | true          |
+| Row 3  | false         | 'zeta'                      | false         |
+| Row 4  | true          | NULL                        | false         |
+| Row 5  | false         | 'omega'                     | false         |
++--------+---------------+-----------------------------+---------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                  |
++--------+-------------------------------------------------------------------------------------------------------+
+| cond   | Column(Boolean([0b__010101]))                                                                         |
+| lhs    | Column(NullableColumn { column: StringColumn[alpha, , beta, zeta, , omega], validity: [0b__101101] }) |
+| Output | Boolean([0b__000101])                                                                                 |
++--------+-------------------------------------------------------------------------------------------------------+
+
+
 ast            : lhs regexp rhs
 raw expr       : regexp(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |
@@ -1946,18 +2291,18 @@ ast            : lhs rlike rhs
 raw expr       : rlike(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |
@@ -2650,5 +2995,273 @@ evaluation (internal):
 | c      | Column(Decimal256([0.000, 0.002, -0.002, 123456.780, -987654.320, 0.010])) |
 | Output | Boolean([0b__011110])                                                      |
 +--------+----------------------------------------------------------------------------+
+
+
+ast            : a = ''
+raw expr       : eq(a::String, '')
+checked expr   : eq<String, String>(a, "")
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | true          |
+| Row 1  | 'x'                                | false         |
+| Row 2  | 'a value longer than twelve bytes' | false         |
+| Row 3  | ' '                                | false         |
+| Row 4  | ''                                 | true          |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___10001])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : a <> ''
+raw expr       : noteq(a::String, '')
+checked expr   : noteq<String, String>(a, "")
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | false         |
+| Row 1  | 'x'                                | true          |
+| Row 2  | 'a value longer than twelve bytes' | true          |
+| Row 3  | ' '                                | true          |
+| Row 4  | ''                                 | false         |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___01110])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : a > ''
+raw expr       : gt(a::String, '')
+checked expr   : gt<String, String>(a, "")
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | false         |
+| Row 1  | 'x'                                | true          |
+| Row 2  | 'a value longer than twelve bytes' | true          |
+| Row 3  | ' '                                | true          |
+| Row 4  | ''                                 | false         |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___01110])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : a >= ''
+raw expr       : gte(a::String, '')
+checked expr   : gte<String, String>(a, "")
+optimized expr : true
+evaluation:
++--------+------------------------------------+---------+
+|        | a                                  | Output  |
++--------+------------------------------------+---------+
+| Type   | String                             | Boolean |
+| Domain | {""..="x"}                         | {TRUE}  |
+| Row 0  | ''                                 | true    |
+| Row 1  | 'x'                                | true    |
+| Row 2  | 'a value longer than twelve bytes' | true    |
+| Row 3  | ' '                                | true    |
+| Row 4  | ''                                 | true    |
++--------+------------------------------------+---------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___11111])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : a < ''
+raw expr       : lt(a::String, '')
+checked expr   : lt<String, String>(a, "")
+optimized expr : false
+evaluation:
++--------+------------------------------------+---------+
+|        | a                                  | Output  |
++--------+------------------------------------+---------+
+| Type   | String                             | Boolean |
+| Domain | {""..="x"}                         | {FALSE} |
+| Row 0  | ''                                 | false   |
+| Row 1  | 'x'                                | false   |
+| Row 2  | 'a value longer than twelve bytes' | false   |
+| Row 3  | ' '                                | false   |
+| Row 4  | ''                                 | false   |
++--------+------------------------------------+---------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___00000])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : a <= ''
+raw expr       : lte(a::String, '')
+checked expr   : lte<String, String>(a, "")
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | true          |
+| Row 1  | 'x'                                | false         |
+| Row 2  | 'a value longer than twelve bytes' | false         |
+| Row 3  | ' '                                | false         |
+| Row 4  | ''                                 | true          |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___10001])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : '' = a
+raw expr       : eq('', a::String)
+checked expr   : eq<String, String>("", a)
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | true          |
+| Row 1  | 'x'                                | false         |
+| Row 2  | 'a value longer than twelve bytes' | false         |
+| Row 3  | ' '                                | false         |
+| Row 4  | ''                                 | true          |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___10001])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : '' < a
+raw expr       : lt('', a::String)
+checked expr   : lt<String, String>("", a)
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | false         |
+| Row 1  | 'x'                                | true          |
+| Row 2  | 'a value longer than twelve bytes' | true          |
+| Row 3  | ' '                                | true          |
+| Row 4  | ''                                 | false         |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___01110])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : '' >= a
+raw expr       : gte('', a::String)
+checked expr   : gte<String, String>("", a)
+evaluation:
++--------+------------------------------------+---------------+
+|        | a                                  | Output        |
++--------+------------------------------------+---------------+
+| Type   | String                             | Boolean       |
+| Domain | {""..="x"}                         | {FALSE, TRUE} |
+| Row 0  | ''                                 | true          |
+| Row 1  | 'x'                                | false         |
+| Row 2  | 'a value longer than twelve bytes' | false         |
+| Row 3  | ' '                                | false         |
+| Row 4  | ''                                 | true          |
++--------+------------------------------------+---------------+
+evaluation (internal):
++--------+------------------------------------------------------------------+
+| Column | Data                                                             |
++--------+------------------------------------------------------------------+
+| a      | Column(StringColumn[, x, a value longer than twelve bytes,  , ]) |
+| Output | Boolean([0b___10001])                                            |
++--------+------------------------------------------------------------------+
+
+
+ast            : b = ''
+raw expr       : eq(b::String NULL, '')
+checked expr   : eq<String NULL, String NULL>(b, CAST<String>("" AS String NULL))
+optimized expr : eq<String NULL, String NULL>(b, "")
+evaluation:
++--------+---------------------+------------------------+
+|        | b                   | Output                 |
++--------+---------------------+------------------------+
+| Type   | String NULL         | Boolean NULL           |
+| Domain | {""..="z"} ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | ''                  | true                   |
+| Row 1  | NULL                | NULL                   |
+| Row 2  | 'y'                 | false                  |
+| Row 3  | 'z'                 | false                  |
+| Row 4  | NULL                | NULL                   |
++--------+---------------------+------------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------+
+| Column | Data                                                                                |
++--------+-------------------------------------------------------------------------------------+
+| b      | Column(NullableColumn { column: StringColumn[, , y, z, ], validity: [0b___01101] }) |
+| Output | NullableColumn { column: Boolean([0b___10011]), validity: [0b___01101] }            |
++--------+-------------------------------------------------------------------------------------+
+
+
+ast            : b <> ''
+raw expr       : noteq(b::String NULL, '')
+checked expr   : noteq<String NULL, String NULL>(b, CAST<String>("" AS String NULL))
+optimized expr : noteq<String NULL, String NULL>(b, "")
+evaluation:
++--------+---------------------+------------------------+
+|        | b                   | Output                 |
++--------+---------------------+------------------------+
+| Type   | String NULL         | Boolean NULL           |
+| Domain | {""..="z"} ∪ {NULL} | {FALSE, TRUE} ∪ {NULL} |
+| Row 0  | ''                  | false                  |
+| Row 1  | NULL                | NULL                   |
+| Row 2  | 'y'                 | true                   |
+| Row 3  | 'z'                 | true                   |
+| Row 4  | NULL                | NULL                   |
++--------+---------------------+------------------------+
+evaluation (internal):
++--------+-------------------------------------------------------------------------------------+
+| Column | Data                                                                                |
++--------+-------------------------------------------------------------------------------------+
+| b      | Column(NullableColumn { column: StringColumn[, , y, z, ], validity: [0b___01101] }) |
+| Output | NullableColumn { column: Boolean([0b___01100]), validity: [0b___01101] }            |
++--------+-------------------------------------------------------------------------------------+
 
 

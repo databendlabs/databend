@@ -26,12 +26,11 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::Sinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::binder::JoinPredicate;
 use databend_common_sql::binder::wrap_cast;
+use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::RelationalProperty;
-use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::plans::JoinType;
 
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -209,14 +208,14 @@ impl PhysicalPlanBuilder {
     pub async fn build_range_join(
         &mut self,
         join_type: JoinType,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         left_required: ColumnSet,
         right_required: ColumnSet,
         mut range_conditions: Vec<ScalarExpr>,
         mut other_conditions: Vec<ScalarExpr>,
     ) -> Result<PhysicalPlan> {
-        let left_prop = RelExpr::with_s_expr(s_expr.right_child()).derive_relational_prop()?;
-        let right_prop = RelExpr::with_s_expr(s_expr.left_child()).derive_relational_prop()?;
+        let left_prop = RelExpr::with_p_expr(s_expr.right_child()).derive_relational_prop()?;
+        let right_prop = RelExpr::with_p_expr(s_expr.left_child()).derive_relational_prop()?;
 
         debug_assert!(!range_conditions.is_empty());
 
@@ -290,17 +289,20 @@ fn resolve_range_condition(
             let mut arg1 = func.arguments[0].clone();
             let mut arg2 = func.arguments[1].clone();
             // Try to find common type for left_expr/right_expr
-            let arg1_data_type = arg1.data_type()?;
-            let arg2_data_type = arg2.data_type()?;
+            let arg1_data_type = arg1.data_type();
+            let arg2_data_type = arg2.data_type();
             if arg1_data_type.ne(&arg2_data_type) {
                 let cast_rules = &BUILTIN_FUNCTIONS.get_auto_cast_rules(&func.func_name);
-                let common_type =
-                    common_super_type(arg1_data_type.clone(), arg2_data_type.clone(), cast_rules)
-                        .ok_or_else(|| {
-                        ErrorCode::IllegalDataType(format!(
-                            "Cannot find common type for {arg1_data_type} and {arg2_data_type}"
-                        ))
-                    })?;
+                let common_type = common_super_type(
+                    arg1_data_type.as_ref().clone(),
+                    arg2_data_type.as_ref().clone(),
+                    cast_rules,
+                )
+                .ok_or_else(|| {
+                    ErrorCode::IllegalDataType(format!(
+                        "Cannot find common type for {arg1_data_type} and {arg2_data_type}"
+                    ))
+                })?;
                 arg1 = wrap_cast(&arg1, &common_type);
                 arg2 = wrap_cast(&arg2, &common_type);
             };
@@ -308,17 +310,13 @@ fn resolve_range_condition(
                 let join_predicate = JoinPredicate::new(arg, left_prop, right_prop);
                 match join_predicate {
                     JoinPredicate::Left(_) => {
-                        left = Some(arg.type_check(left_schema.as_ref())?.project_column_ref(
-                            |index| left_schema.index_of(&index.to_string()),
-                        )?);
+                        left = Some(arg.type_check_in(left_schema.as_ref())?);
                     }
                     JoinPredicate::Right(_) => {
                         if idx == 0 {
                             opposite = true;
                         }
-                        right = Some(arg.type_check(right_schema.as_ref())?.project_column_ref(
-                            |index| right_schema.index_of(&index.to_string()),
-                        )?);
+                        right = Some(arg.type_check_in(right_schema.as_ref())?);
                     }
                     JoinPredicate::ALL(_)
                     | JoinPredicate::Both { .. }
@@ -347,8 +345,6 @@ fn resolve_range_condition(
 }
 
 pub fn resolve_scalar(scalar: &ScalarExpr, schema: &DataSchema) -> Result<RemoteExpr> {
-    let expr = scalar
-        .type_check(schema)?
-        .project_column_ref(|index| schema.index_of(&index.to_string()))?;
+    let expr = scalar.type_check_in(schema)?;
     Ok(expr.as_remote_expr())
 }

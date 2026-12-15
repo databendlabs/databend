@@ -12,7 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::Result;
+use databend_common_expression::Expr;
 use databend_common_expression::RemoteExpr;
+use databend_common_sql::ColumnEntry;
+use databend_common_sql::MetadataRef;
+use databend_common_sql::plans::RuntimeFilterOp;
+use databend_common_sql::plans::ScalarExpr;
+
+/// Type a probe key that reached a scan and name its column as the scan reads it.
+///
+/// The key must reference exactly one physical base column.
+pub(crate) fn resolve_runtime_filter_probe_expr(
+    metadata: &MetadataRef,
+    scalar: &ScalarExpr,
+) -> Result<Option<Expr<String>>> {
+    let used_columns = scalar.used_columns();
+    if used_columns.len() != 1 {
+        return Ok(None);
+    }
+
+    let column_idx = *used_columns.iter().next().unwrap();
+    if !matches!(
+        metadata.read().column(column_idx),
+        ColumnEntry::BaseTableColumn(_)
+    ) {
+        return Ok(None);
+    }
+
+    let metadata = metadata.read();
+    let probe_key = scalar.type_check_with_metadata(&metadata, &|column| {
+        let entry = metadata.column(column.index);
+        if let ColumnEntry::BaseTableColumn(base_column) = entry {
+            if base_column.path_indices.is_none() {
+                let table = metadata.table(base_column.table_index);
+                let schema = table.table().schema_with_stream();
+                if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
+                    return Ok(field.name().clone());
+                }
+            }
+            return Ok(base_column.column_name.clone());
+        }
+        Ok(column.column_name.clone())
+    })?;
+
+    Ok(Some(probe_key))
+}
 
 /// Collection of runtime filters for a join operation
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
@@ -32,15 +77,32 @@ pub struct PhysicalRuntimeFilter {
     /// Unique identifier for this runtime filter
     pub id: usize,
 
+    /// Comparison operator evaluated as `probe_key <op> build_key`.
+    #[serde(default)]
+    pub op: RuntimeFilterOp,
+
+    /// Position of this equi-join key in the join `build_keys` list (for exact composite lookup).
+    #[serde(default)]
+    pub build_key_index: Option<usize>,
+
+    /// True for a range filter whose build side is a scalar subquery (`LeftSingle`): a build
+    /// side with more than one row must suppress pruning rather than mask the cardinality error.
+    #[serde(default)]
+    pub single_row_build: bool,
+
     /// The build key expression used to construct the filter
     pub build_key: RemoteExpr,
 
     /// List of (probe_key, scan_id) pairs that this filter should be applied to
-    /// A single filter is built once and then pushed down to multiple scans
-    /// All probe targets in this list are in the same equivalence class
+    /// A single filter is built once and then pushed down to multiple scans.
+    /// The optimizer moves the filter to the scans with the filter push-down rules.
     pub probe_targets: Vec<(RemoteExpr<String>, usize)>,
 
     pub build_table_rows: Option<u64>,
+
+    /// Source table rows, only for one confirmed probe target.
+    #[serde(default)]
+    pub probe_table_rows: Option<u64>,
 
     /// Enable bloom filter for this runtime filter
     pub enable_bloom_runtime_filter: bool,

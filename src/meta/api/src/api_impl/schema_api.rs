@@ -14,7 +14,6 @@
 
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::time::Duration;
 
 use ConditionResult::Eq;
 use chrono::DateTime;
@@ -91,6 +90,7 @@ use super::dictionary_api::DictionaryApi;
 use super::garbage_collection_api::GarbageCollectionApi;
 use super::index_api::IndexApi;
 use super::lock_api2::LockApi2;
+use super::materialized_view_api::MVSourceChanges;
 use super::materialized_view_api::MaterializedViewApi;
 use super::security_api::SecurityApi;
 use super::table_api::TableApi;
@@ -171,26 +171,27 @@ pub async fn get_history_table_metas(
     Ok(tb_metas)
 }
 
-pub async fn construct_drop_table_txn_operations(
+pub(crate) struct VersionedTable {
+    pub id: TableId,
+    pub meta: SeqV<TableMeta>,
+}
+
+pub(crate) async fn construct_drop_table_txn_operations(
     kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
     table_name: String,
     tenant: &Tenant,
     catalog_name: Option<String>,
-    table_id: u64,
+    existing: VersionedTable,
     db_id: u64,
     if_exists: bool,
     if_delete: bool,
     txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
 ) -> Result<(u64, u64), KVAppError> {
-    let tbid = TableId { table_id };
-
-    // Check if table exists.
-    let (tb_meta_seq, tb_meta) = kv_api.get_pb_seq_and_value(&tbid).await?;
-    if tb_meta_seq == 0 {
-        return Err(KVAppError::AppError(AppError::UnknownTableId(
-            UnknownTableId::new(table_id, "drop_table_by_id failed to find valid tb_meta"),
-        )));
-    }
+    let VersionedTable { id: tbid, meta } = existing;
+    let table_id = tbid.table_id;
+    let tb_meta_seq = meta.seq;
+    let mut tb_meta = meta.data;
 
     // Get db name, tenant name and related info for tx.
     let table_id_to_name = TableIdToName { table_id };
@@ -232,7 +233,6 @@ pub async fn construct_drop_table_txn_operations(
         "drop table by id"
     );
 
-    let mut tb_meta = tb_meta.unwrap();
     // drop a table with drop_on time
     if tb_meta.drop_on.is_some() {
         return if if_exists {
@@ -295,6 +295,7 @@ pub async fn construct_drop_table_txn_operations(
             tenant,
             SourceTableMV::new(source_table_id, table_id),
         )));
+        mv_changes.remove(source_table_id, table_id);
     }
 
     // There must NOT be concurrent txn(b) that list-then-delete tables:
@@ -401,14 +402,6 @@ pub async fn get_db_by_id_or_err(
         // Safe unwrap(): db_meta_seq > 0 implies db_meta is not None.
         db_meta.unwrap(),
     ))
-}
-
-pub fn build_upsert_table_deduplicated_label(deduplicated_label: String) -> TxnOp {
-    TxnOp::put_with_ttl(
-        deduplicated_label,
-        1_i8.to_le_bytes().to_vec(),
-        Some(Duration::from_secs(86400)),
-    )
 }
 
 #[tonic::async_trait]
@@ -588,14 +581,10 @@ pub async fn handle_undrop_table(
         }
 
         let tenant = tenant_dbname_tbname.tenant().clone();
-        let (policy_restore_ops, policy_restore_conditions) = restore_policy_references_on_undrop(
-            kv_api,
-            &tenant,
-            table_id,
-            &mut seq_table_meta.data,
-        )
-        .await
-        .map_err(KVAppError::from)?;
+        let (policy_restore_ops, policy_restore_conditions) =
+            restore_policy_references_on_undrop(kv_api, &tenant, table_id, &seq_table_meta.data)
+                .await
+                .map_err(KVAppError::from)?;
 
         {
             // reset drop on time
@@ -655,12 +644,14 @@ pub async fn handle_undrop_table(
 ///
 /// This function handles two cases:
 /// 1. Policy exists: Restore the table-policy reference (deleted during drop_table)
-/// 2. Policy missing: Clean up the policy reference from table_meta
+/// 2. Policy missing: Keep the binding in table_meta. Reads of the protected columns
+///    are then denied until a user with APPLY privilege unsets the binding, instead of
+///    the table coming back without the protection it was dropped with.
 async fn restore_policy_references_on_undrop(
     kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
     tenant: &Tenant,
     table_id: u64,
-    table_meta: &mut TableMeta,
+    table_meta: &TableMeta,
 ) -> Result<(Vec<TxnOp>, Vec<TxnCondition>), MetaError> {
     let mut ops = Vec::new();
     let mut conditions = Vec::new();
@@ -674,17 +665,18 @@ async fn restore_policy_references_on_undrop(
             .map(|policy_map| policy_map.policy_id)
             .collect();
 
-        let mut missing_policies = HashSet::new();
-
         for policy_id in policy_ids {
             let policy_ident = DataMaskIdIdent::new_generic(tenant, DataMaskId::new(policy_id));
             let seq_policy = kv_api.get_pb(&policy_ident).await?;
 
             match seq_policy {
                 None => {
-                    // Policy missing - mark for cleanup from table_meta
+                    // Policy missing - keep the binding so reads fail closed.
                     // Note: table-policy reference was already deleted during drop_table
-                    missing_policies.insert(policy_id);
+                    warn!(
+                        "Undrop table {}: masking policy {} no longer exists, binding kept; reads of the bound columns fail until the policy is unset",
+                        table_id, policy_id
+                    );
                 }
                 Some(seq_policy) => {
                     // Policy exists - restore the table-policy reference
@@ -702,16 +694,6 @@ async fn restore_policy_references_on_undrop(
                 }
             }
         }
-
-        for missing_policy_id in &missing_policies {
-            debug!(
-                "Undrop table {}: removing missing masking policy {}",
-                table_id, missing_policy_id
-            );
-        }
-        table_meta
-            .column_mask_policy_columns_ids
-            .retain(|_, policy_map| !missing_policies.contains(&policy_map.policy_id));
     }
 
     // Process row access policy
@@ -723,14 +705,12 @@ async fn restore_policy_references_on_undrop(
 
         match seq_policy {
             None => {
-                // Policy missing - clean up from table_meta
+                // Policy missing - keep the binding so reads fail closed.
                 // Note: table-policy reference was already deleted during drop_table
-                debug!(
-                    "Undrop table {}: removing missing row access policy {}",
+                warn!(
+                    "Undrop table {}: row access policy {} no longer exists, binding kept; reads fail until all row access policies are dropped from the table",
                     table_id, policy_id
                 );
-                table_meta.row_access_policy_columns_ids = None;
-                table_meta.row_access_policy = None;
             }
             Some(seq_policy) => {
                 // Policy exists - restore the table-policy reference
@@ -791,6 +771,7 @@ pub fn mark_table_index_as_deleted(
         TableIndexType::Ngram => MarkedDeletedIndexType::NGRAM,
         TableIndexType::Vector => MarkedDeletedIndexType::VECTOR,
         TableIndexType::Spatial => MarkedDeletedIndexType::SPATIAL,
+        TableIndexType::Bloom => MarkedDeletedIndexType::BLOOM,
     };
     let marked_deleted_table_index_meta = MarkedDeletedIndexMeta {
         dropped_on: Utc::now(),

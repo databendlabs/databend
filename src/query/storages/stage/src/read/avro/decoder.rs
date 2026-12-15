@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use apache_avro::Reader;
 use apache_avro::Schema;
+use apache_avro::error::Details;
 use apache_avro::schema::UnionSchema;
 use apache_avro::types::Value;
 use databend_common_base::base::OrderedFloat;
@@ -151,7 +152,7 @@ impl AvroDecoder {
                 self.error_handler.on_error(
                     FileParseError::InvalidRow {
                         format: "AVRO".to_string(),
-                        message: e.reason.unwrap_or_default().to_string(),
+                        message: e.reason.unwrap_or_default(),
                     }
                     .with_row(row),
                     None,
@@ -167,8 +168,8 @@ impl AvroDecoder {
         let reader = match Reader::new(file_data) {
             Ok(r) => r,
             Err(e) => {
-                let e = match e {
-                    apache_avro::Error::HeaderMagic | apache_avro::Error::ReadHeader(_) => {
+                let e = match e.details() {
+                    Details::HeaderMagic | Details::ReadHeader(_) => {
                         FileParseError::WrongFileType {
                             format: "AVRO".to_string(),
                             message: e.to_string(),
@@ -282,7 +283,7 @@ impl AvroDecoder {
                                 reason: Some(e.reason.unwrap_or_else(|| {
                                     format!(
                                         "can not load value of type {:?} to {}",
-                                        &matched_schema,
+                                        matched_schema,
                                         column_builder.data_type()
                                     )
                                 })),
@@ -525,7 +526,8 @@ impl AvroDecoder {
     ) -> ReadFieldResult {
         if let MatchedSchema::Primary(schema) = matched_schema {
             let v = to_jsonb(&value, schema).map_err(Error::new_reason)?;
-            v.write_to_vec(&mut column.data);
+            v.write_to_vec(&mut column.data)
+                .map_err(|e| Error::new_reason(format!("invalid variant value: {e:?}")))?;
             column.commit_row();
             Ok(())
         } else {
@@ -597,7 +599,7 @@ impl AvroDecoder {
                     ));
                 };
                 for (key, val) in obj.into_iter() {
-                    let key = Value::String(key.to_string());
+                    let key = Value::String(key);
                     let string_builder = map_builder[KEY].as_string_mut().unwrap();
                     self.read_string(string_builder, key)?;
                     self.read_field(&mut map_builder[VALUE], val, value_matched_schema)?;
@@ -744,6 +746,7 @@ mod test {
         let row = Value::Record(values);
         writer.append(row).unwrap();
         writer.flush().unwrap();
+        drop(writer);
         buffer
     }
 

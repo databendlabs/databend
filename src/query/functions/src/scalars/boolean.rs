@@ -29,6 +29,7 @@ use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
 use databend_common_expression::scalar_evaluator;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::types::ALL_FLOAT_TYPES;
 use databend_common_expression::types::ALL_INTEGER_TYPES;
 use databend_common_expression::types::BooleanType;
@@ -40,7 +41,6 @@ use databend_common_expression::types::SimpleDomain;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::boolean;
 use databend_common_expression::types::boolean::BooleanDomain;
-use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::vectorize_2_arg;
 use databend_common_expression::vectorize_with_builder_1_arg;
@@ -99,6 +99,9 @@ pub fn register(registry: &mut FunctionRegistry) {
         })
         .register();
 
+    // The nullable overloads handle NULL by three-valued logic.
+    registry.register_nullable_variants(
+        |registry| {
     registry.register_2_arg_core::<BooleanType, BooleanType, BooleanType, _, _>(
         "and",
         |_, lhs, rhs| {
@@ -108,7 +111,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             })
         },
         |lhs, rhs, _| match (lhs, rhs) {
-            (Value::Scalar(true), other) | (other, Value::Scalar(true)) => other.to_owned(),
+            (Value::Scalar(true), other) | (other, Value::Scalar(true)) => other,
             (Value::Scalar(false), _) | (_, Value::Scalar(false)) => Value::Scalar(false),
             (Value::Column(a), Value::Column(b)) => Value::Column(&a & &b),
         },
@@ -124,10 +127,12 @@ pub fn register(registry: &mut FunctionRegistry) {
         },
         |lhs, rhs, _| match (lhs, rhs) {
             (Value::Scalar(true), _) | (_, Value::Scalar(true)) => Value::Scalar(true),
-            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other.to_owned(),
+            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other,
             (Value::Column(a), Value::Column(b)) => Value::Column(&a | &b),
         },
     );
+        },
+        |registry| {
 
     // https://en.wikibooks.org/wiki/Structured_Query_Language/NULLs_and_the_Three_Valued_Logic
     registry.register_2_arg_core::<NullableType<BooleanType>, NullableType<BooleanType>, NullableType<BooleanType>, _, _>(
@@ -221,6 +226,8 @@ pub fn register(registry: &mut FunctionRegistry) {
             }
         }),
     );
+        },
+    );
 
     registry.register_passthrough_nullable_2_arg::<BooleanType, BooleanType, BooleanType, _, _>(
         "xor",
@@ -235,7 +242,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             | (Value::Scalar(other), Value::Scalar(true)) => Value::Scalar(!other),
             (Value::Scalar(true), Value::Column(other))
             | (Value::Column(other), Value::Scalar(true)) => Value::Column(!&other),
-            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other.to_owned(),
+            (Value::Scalar(false), other) | (other, Value::Scalar(false)) => other,
             (Value::Column(a), Value::Column(b)) => Value::Column(boolean::xor(&a, &b)),
         },
     );
@@ -270,27 +277,31 @@ pub fn register(registry: &mut FunctionRegistry) {
         error_to_null(eval_string_to_boolean),
     );
 
-    registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
-        "is_true",
-        |_, domain| FunctionDomain::Domain(*domain),
-        |val, _| val.to_owned(),
-    );
-
-    registry.register_1_arg_core::<NullableType<BooleanType>, BooleanType, _, _>(
-        "is_true",
-        |_, domain| {
-            FunctionDomain::Domain(BooleanDomain {
-                has_false: domain.has_null
-                    || domain.value.as_ref().map(|v| v.has_false).unwrap_or(false),
-                has_true: domain.value.as_ref().map(|v| v.has_true).unwrap_or(false),
-            })
+    // The nullable overload takes NULL as false.
+    registry.register_nullable_variants(
+        |registry| {
+            registry.register_1_arg_core::<BooleanType, BooleanType, _, _>(
+                "is_true",
+                |_, domain| FunctionDomain::Domain(*domain),
+                |val, _| val,
+            );
         },
-        |val, _| match val {
-            Value::Scalar(None) => Value::Scalar(false),
-            Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
-            Value::Column(NullableColumn { column, validity }) => {
-                Value::Column((&column) & (&validity))
-            }
+        |registry| {
+            registry.register_1_arg_core::<NullableType<BooleanType>, BooleanType, _, _>(
+                "is_true",
+                |_, domain| {
+                    FunctionDomain::Domain(BooleanDomain {
+                        has_false: domain.has_null
+                            || domain.value.as_ref().map(|v| v.has_false).unwrap_or(false),
+                        has_true: domain.value.as_ref().map(|v| v.has_true).unwrap_or(false),
+                    })
+                },
+                |val, _| match val {
+                    Value::Scalar(None) => Value::Scalar(false),
+                    Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
+                    Value::Column(column) => Value::Column(column.column() & column.validity()),
+                },
+            );
         },
     );
 
@@ -476,15 +487,16 @@ fn eval_boolean_to_string(val: Value<BooleanType>, ctx: &mut EvalContext) -> Val
 }
 
 fn eval_string_to_boolean(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BooleanType> {
-    vectorize_with_builder_1_arg::<StringType, BooleanType>(|val, output, ctx| {
+    try_vectorize_with_builder_1_arg::<StringType, BooleanType, _>(|val, output, _| {
         let val = val.trim();
         if val.eq_ignore_ascii_case("true") || val == "1" {
             output.push(true);
         } else if val.eq_ignore_ascii_case("false") || val == "0" {
             output.push(false);
         } else {
-            ctx.set_error(output.len(), "cannot parse to type `BOOLEAN`");
             output.push(false);
+            return Err("cannot parse to type `BOOLEAN`");
         }
+        Ok(())
     })(val, ctx)
 }

@@ -14,7 +14,10 @@
 
 use std::backtrace::Backtrace;
 use std::future::Future;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -28,6 +31,7 @@ use tokio::runtime::Handle;
 use tokio::runtime::Id;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use tokio::task::JoinError;
 use tokio::task::JoinHandle;
 
 use super::watchdog::WatchdogEvent;
@@ -168,13 +172,9 @@ impl Runtime {
     where F: Future<Output = Result<T, C>> {
         // Call location_future before closure since #[track_caller] doesn't propagate through closures
         let future = location_future(CatchUnwindFuture::create(future), None);
-        #[allow(clippy::disallowed_methods)]
-        tokio::task::block_in_place(|| {
-            self.handle
-                .block_on(future)
-                .with_context(|| "failed to block on future".to_string())
-                .flatten()
-        })
+        block_in_place_on(&self.handle, future)
+            .with_context(|| "failed to block on future".to_string())
+            .flatten()
     }
 
     // For each future of `futures`, before being executed
@@ -220,7 +220,8 @@ impl Runtime {
     {
         let iter = futures.into_iter();
         let (lower, upper) = iter.size_hint();
-        let mut handlers = Vec::with_capacity(upper.unwrap_or(lower));
+        // Waiting for a permit, the caller may go away with tasks spawned.
+        let mut handlers = AbortOnDrop(Vec::with_capacity(upper.unwrap_or(lower)));
         for fut in iter {
             let semaphore = semaphore.clone();
             // Although async task is rather lightweight, it do consumes resources,
@@ -239,24 +240,23 @@ impl Runtime {
                     fut(permit).await
                 }),
             ));
-            handlers.push(handler)
+            handlers.0.push(handler)
         }
 
-        Ok(handlers)
+        Ok(std::mem::take(&mut handlers.0))
     }
 
-    // TODO(Winter): remove
-    // Please do not use this method(it's temporary)
-    #[async_backtrace::framed]
-    pub async fn spawn_blocking<F, R>(&self, f: F) -> Result<R>
-    where
-        F: FnOnce() -> Result<R> + Send + 'static,
-        R: Send + 'static,
-    {
-        #[allow(clippy::disallowed_methods)]
-        self.handle
-            .spawn_blocking(ThreadTracker::tracking_function(f))
-            .await?
+    /// Waits for all the tasks of `handles`, like `futures::future::try_join_all`,
+    /// and aborts the ones that are not finished when it is dropped.
+    ///
+    /// A dropped `JoinHandle` detaches its task. On a runtime that outlives the
+    /// caller, such as a global one, the tasks of a caller that went away would
+    /// run to their end, e.g. reading from storage for a query that is gone.
+    pub async fn try_join_all<T>(
+        handles: impl IntoIterator<Item = JoinHandle<T>>,
+    ) -> std::result::Result<Vec<T>, JoinError> {
+        let mut handles = AbortOnDrop(handles.into_iter().collect());
+        future::try_join_all(handles.0.iter_mut()).await
     }
 }
 
@@ -299,6 +299,18 @@ impl Runtime {
 
         #[expect(clippy::disallowed_methods)]
         self.handle.spawn(task)
+    }
+}
+
+/// The handles of a batch of tasks, which are aborted when it is dropped.
+/// Aborting a finished task does nothing.
+struct AbortOnDrop<T>(Vec<JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
     }
 }
 
@@ -442,16 +454,14 @@ where
 pub fn block_on<F: Future>(future: F) -> F::Output {
     // Call location_future before closure since #[track_caller] doesn't propagate through closures
     let future = location_future(future, None);
-    #[expect(clippy::disallowed_methods)]
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+    block_in_place_on(&tokio::runtime::Handle::current(), future)
 }
 
 #[track_caller]
 pub fn block_on_with_handle<F: Future>(handle: &Handle, future: F) -> F::Output {
     // Call location_future before closure since #[track_caller] doesn't propagate through closures
     let future = location_future(future, None);
-    #[expect(clippy::disallowed_methods)]
-    tokio::task::block_in_place(|| handle.block_on(future))
+    block_in_place_on(handle, future)
 }
 
 #[track_caller]
@@ -461,10 +471,40 @@ pub fn try_block_on<F: Future>(future: F) -> std::result::Result<F::Output, F> {
         Ok(handler) => {
             // Call location_future before closure since #[track_caller] doesn't propagate through closures
             let future = location_future(future, None);
-            #[expect(clippy::disallowed_methods)]
-            Ok(tokio::task::block_in_place(|| handler.block_on(future)))
+            Ok(block_in_place_on(&handler, future))
         }
     }
+}
+
+/// Blocks the thread on `future`, on the runtime of `handle`.
+///
+/// The thread may already be blocked on an outer future by a `block_on`, which parks the
+/// thread on the same parker as this nested one. The nested `block_on` then consumes a wake of
+/// the outer future that arrives before the nested future is done, and the outer future is
+/// never polled again. So the parker is notified once more when the nested future is done:
+/// the outer `block_on` polls its future again, which changes nothing if no wake was lost.
+fn block_in_place_on<F: Future>(handle: &Handle, future: F) -> F::Output {
+    struct Parker(Option<Waker>);
+
+    impl Drop for Parker {
+        fn drop(&mut self) {
+            if let Some(waker) = self.0.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    let mut parker = Parker(None);
+    let mut future = pin!(future);
+    // The waker of a future that `block_on` polls is the parker of the thread.
+    let future = poll_fn(|cx| {
+        if parker.0.is_none() {
+            parker.0 = Some(cx.waker().clone());
+        }
+        future.as_mut().poll(cx)
+    });
+    #[expect(clippy::disallowed_methods)]
+    tokio::task::block_in_place(|| handle.block_on(future))
 }
 
 #[track_caller]

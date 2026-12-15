@@ -13,25 +13,34 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FunctionContext;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::MetadataRef;
+use databend_common_sql::optimizer::ir::PExpr;
+use databend_common_sql::optimizer::ir::PlannedQuery;
 use databend_common_sql::optimizer::ir::RelExpr;
-use databend_common_sql::optimizer::ir::SExpr;
-use databend_common_sql::plans::RelOperator;
+use databend_common_sql::optimizer::ir::StatContext;
+use databend_common_sql::plans::PhysicalRelOperator;
+use databend_common_storages_fuse::FuseLazyPartInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::physical_plans::explain::PlanStatsInfo;
+use crate::physical_plans::finalize_broadcast_right_joins;
+use crate::physical_plans::optimize_distributed_fuse_pruning;
 use crate::physical_plans::physical_plan::PhysicalPlan;
+use crate::physical_plans::recount_materialized_cte_refs;
+use crate::physical_plans::rename_duplicate_materialized_ctes;
 use crate::sessions::TableContext;
 
 pub struct PhysicalPlanBuilder {
@@ -42,8 +51,13 @@ pub struct PhysicalPlanBuilder {
     // DataMutation info, used to build MergeInto physical plan
     pub mutation_build_info: Option<MutationBuildInfo>,
     pub cte_required_columns: HashMap<String, ColumnSet>,
+    pub cte_schemas: HashMap<String, DataSchemaRef>,
     pub is_cte_required_columns_collected: bool,
     pub build_depth: usize,
+    pub in_recursive_cte: bool,
+    /// Scan IDs that can use the post-pruning block metadata exchange if their finalized
+    /// physical-plan fragment runs on all executors.
+    pub distributed_fuse_pruning_scans: HashSet<usize>,
 }
 
 impl PhysicalPlanBuilder {
@@ -56,28 +70,44 @@ impl PhysicalPlanBuilder {
             dry_run,
             mutation_build_info: None,
             cte_required_columns: HashMap::new(),
+            cte_schemas: HashMap::new(),
             is_cte_required_columns_collected: false,
             build_depth: 0,
+            in_recursive_cte: false,
+            distributed_fuse_pruning_scans: HashSet::new(),
         }
     }
 
-    pub fn build_plan_stat_info(&self, s_expr: &SExpr) -> Result<PlanStatsInfo> {
-        let rel_expr = RelExpr::with_s_expr(s_expr);
-        let stat_info = rel_expr.derive_cardinality()?;
+    pub fn build_plan_stat_info(&self, s_expr: &PExpr) -> Result<PlanStatsInfo> {
+        let rel_expr = RelExpr::with_p_expr(s_expr);
+        let stat_context = StatContext::new(self.func_ctx.clone(), &self.ctx.get_settings());
+        let stat_info = rel_expr.derive_cardinality(&stat_context)?;
 
         Ok(PlanStatsInfo {
             estimated_rows: stat_info.cardinality,
         })
     }
 
-    pub async fn build(&mut self, s_expr: &SExpr, required: ColumnSet) -> Result<PhysicalPlan> {
+    /// Build a planned query; recursive operator builders consume its physical expression.
+    pub async fn build_query(
+        &mut self,
+        query: &PlannedQuery,
+        required: ColumnSet,
+    ) -> Result<PhysicalPlan> {
+        self.build(query.expr(), required).await
+    }
+
+    pub async fn build(&mut self, s_expr: &PExpr, required: ColumnSet) -> Result<PhysicalPlan> {
         let is_root_build = self.build_depth == 0;
         if is_root_build {
             self.ctx.clear_pruned_partitions_stats();
+            self.distributed_fuse_pruning_scans.clear();
         }
 
         if !self.is_cte_required_columns_collected {
-            self.collect_cte_required_columns(s_expr, required.clone())?;
+            if Self::requires_cte_column_collection(s_expr) {
+                self.collect_cte_required_columns(s_expr, required.clone())?;
+            }
             self.is_cte_required_columns_collected = true;
         }
 
@@ -87,6 +117,22 @@ impl PhysicalPlanBuilder {
 
         let mut plan = build_result?;
         if is_root_build {
+            let folded_tables: Vec<_> = self
+                .metadata
+                .read()
+                .folded_source_table_indexes()
+                .iter()
+                .copied()
+                .collect();
+            self.register_folded_source_tables(&folded_tables)?;
+            if !self.cte_required_columns.is_empty() {
+                rename_duplicate_materialized_ctes(&mut plan);
+                recount_materialized_cte_refs(&mut plan);
+            }
+            plan = finalize_broadcast_right_joins(&plan, || {
+                self.ctx.broadcast_registry().next_broadcast_id()
+            })?;
+            plan = optimize_distributed_fuse_pruning(&plan, &self.distributed_fuse_pruning_scans);
             plan.adjust_plan_id(&mut 0);
             self.publish_synchronous_pruning_stats(&plan);
         }
@@ -99,7 +145,12 @@ impl PhysicalPlanBuilder {
         plan.get_all_data_source(&mut sources);
 
         for (plan_id, source) in sources {
-            if source.statistics.pruning_stats != Default::default() {
+            // Lazy sources are pruned by a pipeline later, which publishes the
+            // complete statistics then; what they carry now (such as zone map
+            // pruning numbers) is an input to that pipeline, not a result.
+            let first = source.parts.partitions.first();
+            let is_lazy = first.is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>());
+            if !is_lazy && source.statistics.pruning_stats != Default::default() {
                 self.ctx
                     .set_pruned_partitions_stats(plan_id, source.statistics);
             }
@@ -109,77 +160,88 @@ impl PhysicalPlanBuilder {
     #[async_recursion::async_recursion(#[recursive::recursive])]
     pub async fn build_physical_plan(
         &mut self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         required: ColumnSet,
     ) -> Result<PhysicalPlan> {
         // Build stat info.
         let stat_info = self.build_plan_stat_info(s_expr)?;
         match s_expr.plan() {
-            RelOperator::Scan(scan) => self.build_table_scan(scan, required, stat_info).await,
-            RelOperator::DummyTableScan(dummy_scan) => {
+            PhysicalRelOperator::Scan(scan) => {
+                self.build_table_scan(scan, required, stat_info).await
+            }
+            PhysicalRelOperator::DummyTableScan(dummy_scan) => {
                 self.build_dummy_table_scan(dummy_scan).await
             }
-            RelOperator::Join(join) => self.build_join(s_expr, join, required, stat_info).await,
-            RelOperator::EvalScalar(eval_scalar) => {
+            PhysicalRelOperator::Join(join) => {
+                self.build_join(s_expr, join, required, stat_info).await
+            }
+            PhysicalRelOperator::EvalScalar(eval_scalar) => {
                 self.build_eval_scalar(s_expr, eval_scalar, required, stat_info)
                     .await
             }
-            RelOperator::Filter(filter) => {
+            PhysicalRelOperator::Filter(filter) => {
                 self.build_filter(s_expr, filter, required, stat_info).await
             }
-            RelOperator::Aggregate(agg) => {
+            PhysicalRelOperator::Aggregate(agg) => {
                 self.build_aggregate(s_expr, agg, required, stat_info).await
             }
-            RelOperator::Window(window) => {
+            PhysicalRelOperator::Window(window) => {
                 self.build_window(s_expr, window, required, stat_info).await
             }
-            RelOperator::WindowGroup(window_group) => {
+            PhysicalRelOperator::WindowGroup(window_group) => {
                 self.build_window_group(s_expr, window_group, required, stat_info)
                     .await
             }
-            RelOperator::Sort(sort) => self.build_sort(s_expr, sort, required, stat_info).await,
-            RelOperator::Limit(limit) => self.build_limit(s_expr, limit, required, stat_info).await,
-            RelOperator::Exchange(exchange) => {
+            PhysicalRelOperator::Sort(sort) => {
+                self.build_sort(s_expr, sort, required, stat_info).await
+            }
+            PhysicalRelOperator::TopN(top_n) => {
+                self.build_top_n(s_expr, top_n, required, stat_info).await
+            }
+            PhysicalRelOperator::Limit(limit) => {
+                self.build_limit(s_expr, limit, required, stat_info).await
+            }
+            PhysicalRelOperator::Exchange(exchange) => {
                 self.build_exchange(s_expr, exchange, required).await
             }
-            RelOperator::UnionAll(union_all) => {
+            PhysicalRelOperator::UnionAll(union_all) => {
                 self.build_union_all(s_expr, union_all, required, stat_info)
                     .await
             }
-            RelOperator::ProjectSet(project_set) => {
+            PhysicalRelOperator::ProjectSet(project_set) => {
                 self.build_project_set(s_expr, project_set, required, stat_info)
                     .await
             }
-            RelOperator::ConstantTableScan(scan) => {
+            PhysicalRelOperator::ConstantTableScan(scan) => {
                 self.build_constant_table_scan(scan, required).await
             }
-            RelOperator::ExpressionScan(scan) => {
+            PhysicalRelOperator::ExpressionScan(scan) => {
                 self.build_expression_scan(s_expr, scan, required).await
             }
-            RelOperator::CacheScan(scan) => self.build_cache_scan(scan, required).await,
-            RelOperator::Udf(udf) => self.build_udf(s_expr, udf, required, stat_info).await,
-            RelOperator::RecursiveCteScan(scan) => {
+            PhysicalRelOperator::CacheScan(scan) => self.build_cache_scan(scan, required).await,
+            PhysicalRelOperator::Udf(udf) => self.build_udf(s_expr, udf, required, stat_info).await,
+            PhysicalRelOperator::RecursiveCteScan(scan) => {
                 self.build_recursive_cte_scan(scan, stat_info).await
             }
-            RelOperator::AsyncFunction(async_func) => {
+            PhysicalRelOperator::AsyncFunction(async_func) => {
                 self.build_async_func(s_expr, async_func, required, stat_info)
                     .await
             }
-            RelOperator::Mutation(mutation) => {
+            PhysicalRelOperator::Mutation(mutation) => {
                 self.build_mutation(s_expr, mutation, required).await
             }
-            RelOperator::MutationSource(mutation_source) => {
-                self.build_mutation_source(mutation_source).await
+            PhysicalRelOperator::MutationSource(mutation_source) => {
+                self.build_mutation_source(mutation_source, required).await
             }
-            RelOperator::CompactBlock(compact) => self.build_compact_block(compact).await,
-            RelOperator::MaterializedCTE(materialized_cte) => {
+            PhysicalRelOperator::CompactBlock(compact) => self.build_compact_block(compact).await,
+            PhysicalRelOperator::MaterializedCTE(materialized_cte) => {
                 self.build_materialized_cte(s_expr, materialized_cte, stat_info)
                     .await
             }
-            RelOperator::MaterializedCTERef(cte_consumer) => {
+            PhysicalRelOperator::MaterializedCTERef(cte_consumer) => {
                 self.build_cte_consumer(cte_consumer, stat_info).await
             }
-            RelOperator::Sequence(sequence) => {
+            PhysicalRelOperator::Sequence(sequence) => {
                 self.build_sequence(s_expr, sequence, stat_info, required)
                     .await
             }
@@ -196,225 +258,25 @@ impl PhysicalPlanBuilder {
 
     pub(crate) fn derive_children_required_columns(
         &self,
-        s_expr: &SExpr,
+        s_expr: &PExpr,
         parent_required: &ColumnSet,
     ) -> Result<Vec<ColumnSet>> {
-        let arity = s_expr.arity();
-        if arity == 0 {
-            return Ok(vec![]);
-        }
-
-        let mut child_required: Vec<ColumnSet> =
-            (0..arity).map(|_| parent_required.clone()).collect();
-
-        match s_expr.plan() {
-            RelOperator::EvalScalar(eval_scalar) => {
-                let req = &mut child_required[0];
-                for item in &eval_scalar.items {
-                    if parent_required.contains(&item.index) {
-                        for col in item.scalar.used_columns() {
-                            req.insert(col);
-                        }
-                    }
-                }
-            }
-            RelOperator::Filter(filter) => {
-                let req = &mut child_required[0];
-                for predicate in &filter.predicates {
-                    req.extend(predicate.used_columns());
-                }
-            }
-            RelOperator::Aggregate(agg) => {
-                let req = &mut child_required[0];
-                for item in &agg.group_items {
-                    req.insert(item.index);
-                    for col in item.scalar.used_columns() {
-                        req.insert(col);
-                    }
-                }
-                for item in &agg.aggregate_functions {
-                    if parent_required.contains(&item.index) {
-                        for col in item.scalar.used_columns() {
-                            req.insert(col);
-                        }
-                    }
-                }
-            }
-            RelOperator::Window(window) => {
-                let req = &mut child_required[0];
-                for item in &window.arguments {
-                    req.extend(item.scalar.used_columns());
-                    req.insert(item.index);
-                }
-                for item in &window.partition_by {
-                    req.extend(item.scalar.used_columns());
-                    req.insert(item.index);
-                }
-                for item in &window.order_by {
-                    req.extend(item.order_by_item.scalar.used_columns());
-                    req.insert(item.order_by_item.index);
-                }
-            }
-            RelOperator::WindowGroup(window_group) => {
-                let req = &mut child_required[0];
-                for window in &window_group.windows {
-                    req.remove(&window.index);
-                }
-                for item in &window_group.scalar_items {
-                    req.extend(item.scalar.used_columns());
-                    req.insert(item.index);
-                }
-                for window in &window_group.windows {
-                    for item in &window.arguments {
-                        req.extend(item.scalar.used_columns());
-                        req.insert(item.index);
-                    }
-                    for item in &window.partition_by {
-                        req.extend(item.scalar.used_columns());
-                        req.insert(item.index);
-                    }
-                    for item in &window.order_by {
-                        req.extend(item.order_by_item.scalar.used_columns());
-                        req.insert(item.order_by_item.index);
-                    }
-                }
-            }
-            RelOperator::Sort(sort) => {
-                let req = &mut child_required[0];
-                for item in &sort.items {
-                    req.insert(item.index);
-                }
-            }
-            RelOperator::Join(join) => {
-                let mut others_required = join
-                    .non_equi_conditions
-                    .iter()
-                    .fold(parent_required.clone(), |acc, v| {
-                        acc.union(&v.used_columns()).cloned().collect()
-                    });
-                if let Some(cache_info) = &join.build_side_cache_info {
-                    for column in &cache_info.columns {
-                        others_required.insert(*column);
-                    }
-                }
-
-                let left_required: ColumnSet = join
-                    .equi_conditions
-                    .iter()
-                    .fold(parent_required.clone(), |acc, v| {
-                        acc.union(&v.left.used_columns()).cloned().collect()
-                    })
-                    .union(&others_required)
-                    .cloned()
-                    .collect();
-                let right_required: ColumnSet = join
-                    .equi_conditions
-                    .iter()
-                    .fold(parent_required.clone(), |acc, v| {
-                        acc.union(&v.right.used_columns()).cloned().collect()
-                    })
-                    .union(&others_required)
-                    .cloned()
-                    .collect();
-
-                child_required[0] = left_required.union(&others_required).cloned().collect();
-                child_required[1] = right_required.union(&others_required).cloned().collect();
-            }
-            RelOperator::UnionAll(union_all) => {
-                let (left_required, right_required) = if !union_all.cte_scan_names.is_empty() {
-                    let left: ColumnSet = union_all
-                        .left_outputs
-                        .iter()
-                        .map(|(index, _)| *index)
-                        .collect();
-                    let right: ColumnSet = union_all
-                        .right_outputs
-                        .iter()
-                        .map(|(index, _)| *index)
-                        .collect();
-
-                    (left, right)
-                } else {
-                    let offset_indices: Vec<usize> = (0..union_all.left_outputs.len())
-                        .filter(|index| parent_required.contains(&union_all.output_indexes[*index]))
-                        .collect();
-
-                    if offset_indices.is_empty() {
-                        (
-                            ColumnSet::from([union_all.left_outputs[0].0]),
-                            ColumnSet::from([union_all.right_outputs[0].0]),
-                        )
-                    } else {
-                        offset_indices.iter().fold(
-                            (ColumnSet::default(), ColumnSet::default()),
-                            |(mut left, mut right), &index| {
-                                left.insert(union_all.left_outputs[index].0);
-                                right.insert(union_all.right_outputs[index].0);
-                                (left, right)
-                            },
-                        )
-                    }
-                };
-                child_required[0] = left_required;
-                child_required[1] = right_required;
-            }
-            RelOperator::Exchange(databend_common_sql::plans::Exchange::NodeToNodeHash(exprs)) => {
-                let req = &mut child_required[0];
-                for expr in exprs {
-                    req.extend(expr.used_columns());
-                }
-            }
-            RelOperator::ProjectSet(project_set) => {
-                let req = &mut child_required[0];
-                for item in &project_set.srfs {
-                    for col in item.scalar.used_columns() {
-                        req.insert(col);
-                    }
-                }
-            }
-            RelOperator::Udf(udf) => {
-                let req = &mut child_required[0];
-                for item in &udf.items {
-                    if parent_required.contains(&item.index) {
-                        for col in item.scalar.used_columns() {
-                            req.insert(col);
-                        }
-                    }
-                }
-            }
-            RelOperator::AsyncFunction(async_func) => {
-                let req = &mut child_required[0];
-                for item in &async_func.items {
-                    if parent_required.contains(&item.index) {
-                        for col in item.scalar.used_columns() {
-                            req.insert(col);
-                        }
-                    }
-                }
-            }
-
-            RelOperator::Scan(_)
-            | RelOperator::DummyTableScan(_)
-            | RelOperator::ConstantTableScan(_)
-            | RelOperator::CacheScan(_)
-            | RelOperator::RecursiveCteScan(_)
-            | RelOperator::CompactBlock(_)
-            | RelOperator::MutationSource(_)
-            | RelOperator::MaterializedCTERef(_)
-            | RelOperator::Sequence(_)
-            | RelOperator::MaterializedCTE(_)
-            | RelOperator::Mutation(_)
-            | RelOperator::ExpressionScan(_)
-            | RelOperator::Limit(_)
-            | RelOperator::Exchange(_) => {}
-        }
-
-        Ok(child_required)
+        Ok(s_expr
+            .plan()
+            .derive_children_required_columns(s_expr.arity(), parent_required))
     }
 
-    fn collect_cte_required_columns(&mut self, s_expr: &SExpr, required: ColumnSet) -> Result<()> {
+    #[recursive::recursive]
+    fn requires_cte_column_collection(s_expr: &PExpr) -> bool {
+        matches!(
+            s_expr.plan(),
+            PhysicalRelOperator::Sequence(_) | PhysicalRelOperator::MaterializedCTERef(_)
+        ) || s_expr.children().any(Self::requires_cte_column_collection)
+    }
+
+    fn collect_cte_required_columns(&mut self, s_expr: &PExpr, required: ColumnSet) -> Result<()> {
         match s_expr.plan() {
-            RelOperator::MaterializedCTERef(cte_ref) => {
+            PhysicalRelOperator::MaterializedCTERef(cte_ref) => {
                 let mut required_mapped = ColumnSet::new();
                 for col in required {
                     if let Some(mapped) = cte_ref.column_mapping.get(&col) {
@@ -429,12 +291,12 @@ impl PhysicalPlanBuilder {
                     .or_insert(required_mapped);
                 Ok(())
             }
-            RelOperator::Sequence(_) => {
+            PhysicalRelOperator::Sequence(_) => {
                 // The right child contains all consumers for the left CTE definition.
-                self.collect_cte_required_columns(s_expr.child(1)?, required.clone())?;
+                self.collect_cte_required_columns(s_expr.child(1)?, required)?;
 
                 let left_child = s_expr.child(0)?;
-                let RelOperator::MaterializedCTE(cte) = left_child.plan() else {
+                let PhysicalRelOperator::MaterializedCTE(cte) = left_child.plan() else {
                     return Err(ErrorCode::Internal(
                         "Sequence left child is expected to be MaterializedCTE".to_string(),
                     ));
@@ -471,4 +333,53 @@ pub struct MutationBuildInfo {
     pub partitions: Partitions,
     pub statistics: PartStatistics,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// Set when a Direct UPDATE writes only the columns it changes, and so reads only the
+    /// columns it reads or writes. A dual-write partial UPDATE also writes whole blocks and
+    /// reads every column.
+    pub partial_update: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::DummyTableScan;
+    use databend_common_sql::plans::Limit;
+    use databend_common_sql::plans::MaterializedCTERef;
+    use databend_common_sql::plans::Sequence;
+
+    use super::PhysicalPlanBuilder;
+
+    #[test]
+    fn test_requires_cte_column_collection() {
+        let leaf = PExpr::create_leaf(DummyTableScan::new());
+        let limit = Limit {
+            before_exchange: false,
+            limit: Some(1),
+            offset: 0,
+            lazy_columns: Default::default(),
+        };
+        let ordinary_plan = PExpr::create_unary(limit.clone(), leaf.clone());
+        assert!(!PhysicalPlanBuilder::requires_cte_column_collection(
+            &ordinary_plan
+        ));
+
+        let sequence = PExpr::create_binary(Sequence, leaf.clone(), leaf.clone());
+        let nested_sequence = PExpr::create_unary(limit, sequence);
+        assert!(PhysicalPlanBuilder::requires_cte_column_collection(
+            &nested_sequence
+        ));
+
+        let cte_ref = PExpr::create_leaf(MaterializedCTERef {
+            cte_name: "cte".to_string(),
+            output_columns: vec![],
+            def: databend_common_sql::optimizer::ir::SExpr::create_leaf(DummyTableScan::new()),
+            column_mapping: HashMap::new(),
+            stat_info: None,
+        });
+        assert!(PhysicalPlanBuilder::requires_cte_column_collection(
+            &cte_ref
+        ));
+    }
 }

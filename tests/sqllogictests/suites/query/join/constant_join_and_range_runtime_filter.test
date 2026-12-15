@@ -1,0 +1,305 @@
+statement ok
+SET enable_timestamp_ntz = 1;
+
+statement ok
+DROP TABLE IF EXISTS t_fact;
+
+statement ok
+DROP TABLE IF EXISTS t_bounds;
+
+statement ok
+DROP TABLE IF EXISTS t_ctrl;
+
+statement ok
+CREATE TABLE t_fact (
+    id INT,
+    grp INT,
+    ts TIMESTAMP,
+    ts_ntz TIMESTAMP_NTZ,
+    amt DECIMAL(18, 2)
+);
+
+statement ok
+CREATE TABLE t_bounds (
+    ts TIMESTAMP
+);
+
+statement ok
+CREATE TABLE t_ctrl (
+    active BOOLEAN,
+    start_ts TIMESTAMP,
+    end_ts TIMESTAMP,
+    start_ntz TIMESTAMP_NTZ,
+    min_amt DECIMAL(18, 2)
+);
+
+# Empty table semantics for global and grouped count(*) + count(distinct).
+query IIII
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(grp), MAX(grp) FROM t_fact;
+----
+0 0 NULL NULL
+
+query III
+SELECT grp, COUNT(*), COUNT(DISTINCT id) FROM t_fact GROUP BY grp ORDER BY grp;
+----
+
+# Insert multiple blocks with distinct timestamp ranges and NULLs.
+statement ok
+INSERT INTO t_fact VALUES
+    (1, 1, '2026-09-03 08:00:00', '2026-09-03 08:00:00', 10.50),
+    (2, 1, '2026-09-03 09:00:00', '2026-09-03 09:00:00', 20.50);
+
+statement ok
+INSERT INTO t_fact VALUES
+    (3, 2, '2026-09-03 10:15:00', '2026-09-03 10:15:00', 30.25),
+    (3, 2, '2026-09-03 10:45:00', '2026-09-03 10:45:00', 40.75),
+    (NULL, 2, '2026-09-03 10:50:00', '2026-09-03 10:50:00', 50.00);
+
+statement ok
+INSERT INTO t_fact VALUES
+    (4, 3, '2026-09-03 11:00:00', '2026-09-03 11:00:00', 60.00),
+    (5, 3, '2026-09-03 12:00:00', '2026-09-03 12:00:00', 70.00);
+
+# Folded MIN/MAX scalar subqueries on empty bounds table return no rows.
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
+  AND ts <= (SELECT MAX(ts) FROM t_bounds);
+----
+0
+
+query I
+SELECT (SELECT COUNT(*) FROM t_bounds);
+----
+0
+
+# Populate bounds and verify folded constant join elimination pushes predicates without HashJoin.
+statement ok
+INSERT INTO t_bounds VALUES ('2026-09-03 10:00:00'), ('2026-09-03 10:59:59');
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
+  AND ts <= (SELECT MAX(ts) FROM t_bounds);
+----
+3
+
+# Result cache must track the folded bounds table across mutations.
+statement ok
+SET enable_query_result_cache = 1;
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
+  AND ts <= (SELECT MAX(ts) FROM t_bounds);
+----
+3
+
+statement ok
+INSERT INTO t_bounds VALUES ('2026-09-03 11:30:00');
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT MIN(ts) FROM t_bounds)
+  AND ts <= (SELECT MAX(ts) FROM t_bounds);
+----
+4
+
+statement ok
+SET enable_query_result_cache = 0;
+
+# Uncorrelated filtered scalar subqueries (non-equi range runtime filter).
+# 1. Empty control row -> 0 matches.
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT start_ts FROM t_ctrl WHERE active = true LIMIT 1)
+  AND ts <  (SELECT end_ts FROM t_ctrl WHERE active = true LIMIT 1);
+----
+0
+
+# 2. All-NULL bound row -> 0 matches.
+statement ok
+INSERT INTO t_ctrl VALUES (true, NULL, NULL, NULL, NULL);
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT start_ts FROM t_ctrl WHERE active = true LIMIT 1);
+----
+0
+
+# 3. Single active timestamp / timestamp_ntz / decimal window (including reversed operand order).
+statement ok
+TRUNCATE TABLE t_ctrl;
+
+statement ok
+INSERT INTO t_ctrl VALUES
+    (false, '2026-09-03 07:00:00', '2026-09-03 13:00:00', '2026-09-03 07:00:00', 0.00),
+    (true,  '2026-09-03 10:00:00', '2026-09-03 11:00:00', '2026-09-03 10:30:00', 35.00);
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT start_ts FROM t_ctrl WHERE active = true LIMIT 1)
+  AND ts <  (SELECT end_ts FROM t_ctrl WHERE active = true LIMIT 1);
+----
+3
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE (SELECT start_ntz FROM t_ctrl WHERE active = true LIMIT 1) <= ts_ntz
+  AND amt > (SELECT min_amt FROM t_ctrl WHERE active = true LIMIT 1);
+----
+4
+
+# 4. Multi-row scalar subquery without LIMIT 1 must still raise a cardinality error.
+statement ok
+INSERT INTO t_ctrl VALUES
+    (true, '2026-09-03 20:00:00', '2026-09-03 21:00:00', '2026-09-03 20:00:00', 999.00);
+
+query error 1001.*Scalar subquery can't return more than one row
+SELECT COUNT(*) FROM t_fact
+WHERE ts >= (SELECT start_ts FROM t_ctrl WHERE active = true);
+
+# 5. Global & grouped count(*) + count(distinct) above split threshold (100 rows), including NULLs.
+statement ok
+DROP TABLE IF EXISTS t_distinct;
+
+statement ok
+CREATE TABLE t_distinct AS
+SELECT
+    number % 3 AS grp,
+    IF(number % 10 = 0, NULL, number % 25) AS k,
+    number AS v
+FROM numbers(300);
+
+query IIII
+SELECT COUNT(*), COUNT(DISTINCT k), MIN(v), MAX(v) FROM t_distinct;
+----
+300 25 0 299
+
+query IIII
+SELECT grp, COUNT(*), COUNT(DISTINCT k), SUM0(v) FROM t_distinct GROUP BY grp ORDER BY grp;
+----
+0 100 25 14850
+1 100 25 14950
+2 100 25 15050
+
+# All-NULL distinct key column above split threshold.
+query II
+SELECT COUNT(*), COUNT(DISTINCT CAST(NULL AS BIGINT)) FROM numbers(150);
+----
+150 0
+
+# 6. Partitioned window deduplication.
+query II
+SELECT COUNT(*), SUM(v)
+FROM (
+    SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn
+    FROM t_distinct
+    WHERE k IS NOT NULL
+)
+WHERE rn = 1;
+----
+25 7125
+
+# Partitioned window + LIMIT 10 sanity check.
+query I
+SELECT COUNT(*)
+FROM (
+    SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v DESC) AS rn
+    FROM t_distinct
+    WHERE k IS NOT NULL
+    LIMIT 10
+);
+----
+10
+
+# 7. A range filter must not prune the rows a scalar subquery's cardinality check needs.
+#    The one-row outer side is smaller, so the scalar side is probed (`RightSingle`); a
+#    `v <= 2` filter would drop the block holding 3 and hide the second row.
+statement ok
+CREATE TABLE t_rs_outer (x INT);
+
+statement ok
+CREATE TABLE t_rs_vals (v INT);
+
+statement ok
+INSERT INTO t_rs_outer VALUES (2);
+
+statement ok
+INSERT INTO t_rs_vals VALUES (1);
+
+statement ok
+INSERT INTO t_rs_vals VALUES (3);
+
+query error 1001.*Scalar subquery can't return more than one row
+SELECT x FROM t_rs_outer WHERE x >= (SELECT v FROM t_rs_vals);
+
+# 8. A range bound that fails on an unmatched build row must not fail the query:
+#    the join evaluates `CAST(b.s AS BIGINT)` only on matched pairs.
+statement ok
+CREATE TABLE t_rc_probe (id INT, x BIGINT);
+
+statement ok
+CREATE TABLE t_rc_build (id INT, s VARCHAR);
+
+statement ok
+INSERT INTO t_rc_probe VALUES (1, 3), (1, 7), (2, 1), (3, 1);
+
+statement ok
+INSERT INTO t_rc_build VALUES (1, '5'), (9, 'abc');
+
+query II
+SELECT p.id, p.x FROM t_rc_probe p JOIN t_rc_build b ON p.id = b.id AND p.x < CAST(b.s AS BIGINT);
+----
+1 3
+
+statement ok
+DROP TABLE t_rs_outer;
+
+statement ok
+DROP TABLE t_rs_vals;
+
+statement ok
+DROP TABLE t_rc_probe;
+
+statement ok
+DROP TABLE t_rc_build;
+
+statement ok
+DROP TABLE t_distinct;
+
+# Mixed INT < VARCHAR must preserve string_integer_cmp float fallback (not round to DECIMAL(38,5)).
+statement ok
+CREATE TABLE t_int_probe (id INT, x INT);
+
+statement ok
+CREATE TABLE t_str_build (id INT, s VARCHAR);
+
+statement ok
+INSERT INTO t_int_probe VALUES (1, 1), (2, 2);
+
+statement ok
+INSERT INTO t_str_build VALUES (1, '1.000001'), (2, '1.999999');
+
+query II
+SELECT p.id, p.x FROM t_int_probe p JOIN t_str_build b ON p.id = b.id AND p.x < b.s ORDER BY p.id;
+----
+1 1
+
+statement ok
+DROP TABLE t_int_probe;
+
+statement ok
+DROP TABLE t_str_build;
+
+statement ok
+DROP TABLE t_fact;
+
+statement ok
+DROP TABLE t_bounds;
+
+statement ok
+DROP TABLE t_ctrl;
+
+statement ok
+UNSET enable_timestamp_ntz;

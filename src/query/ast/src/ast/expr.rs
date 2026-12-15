@@ -1031,18 +1031,20 @@ impl Display for SubqueryModifier {
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub enum Literal {
-    UInt64(u64),
-    Float64(f64),
+    UInt64(#[drive(skip)] u64),
+    Float64(#[drive(skip)] f64),
     Decimal256 {
         #[drive(skip)]
         value: i256,
+        #[drive(skip)]
         precision: u8,
+        #[drive(skip)]
         scale: u8,
     },
     // Quoted string literal value
-    String(String),
-    Binary(Vec<u8>),
-    Boolean(bool),
+    String(#[drive(skip)] String),
+    Binary(#[drive(skip)] Vec<u8>),
+    Boolean(#[drive(skip)] bool),
     Null,
 }
 
@@ -1107,6 +1109,25 @@ impl Display for Literal {
     }
 }
 
+#[derive(Educe, Clone, PartialEq, Drive, DriveMut)]
+#[educe(Debug)]
+pub enum LambdaArgument {
+    /// A lambda that has no ordinary-expression interpretation.
+    Lambda(Lambda),
+    /// A trailing `param -> expr` that is also a valid JSON-arrow expression.
+    ///
+    /// The ordinary interpretation is kept as the last item in
+    /// [`FunctionCall::args`]. Semantic analysis selects this lambda
+    /// interpretation only when the function is a lambda function.
+    Ambiguous(#[educe(Debug(ignore))] Lambda),
+}
+
+impl FunctionCall {
+    pub fn has_explicit_lambda(&self) -> bool {
+        matches!(self.lambda, Some(LambdaArgument::Lambda(_)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub struct FunctionCall {
     /// Set to true if the function is aggregate function with `DISTINCT`, like `COUNT(DISTINCT a)`
@@ -1117,7 +1138,7 @@ pub struct FunctionCall {
     pub order_by: Vec<OrderByExpr>,
     pub filter: Option<Box<Expr>>,
     pub window: Option<WindowDesc>,
-    pub lambda: Option<Lambda>,
+    pub lambda: Option<LambdaArgument>,
 }
 
 impl Default for FunctionCall {
@@ -1158,8 +1179,11 @@ impl Display for FunctionCall {
             write!(f, "DISTINCT ")?;
         }
         write_comma_separated_list(f, args)?;
-        if let Some(lambda) = lambda {
-            write!(f, ", {lambda}")?;
+        if let Some(LambdaArgument::Lambda(lambda)) = lambda {
+            if !args.is_empty() {
+                write!(f, ", ")?;
+            }
+            Display::fmt(lambda, f)?;
         }
         write!(f, ")")?;
 
@@ -1216,6 +1240,7 @@ pub enum TypeName {
     Date,
     Timestamp,
     TimestampTz,
+    TimestampNtz,
     Binary,
     String,
     Array(Box<TypeName>),
@@ -1373,6 +1398,9 @@ impl Display for TypeName {
             }
             TypeName::TimestampTz => {
                 write!(f, "TIMESTAMP WITH TIME ZONE")?;
+            }
+            TypeName::TimestampNtz => {
+                write!(f, "TIMESTAMP_NTZ")?;
             }
         }
         Ok(())

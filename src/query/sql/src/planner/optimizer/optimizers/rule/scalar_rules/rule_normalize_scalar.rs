@@ -111,16 +111,21 @@ struct RewritePredicates {}
 
 impl RewritePredicates {
     fn rewrite(&mut self, predicates: &[ScalarExpr]) -> Result<Option<Vec<ScalarExpr>>> {
-        let mut expr = if predicates.len() == 1 {
-            predicates[0].clone()
-        } else {
-            FunctionCall {
+        if !Self::may_rewrite(predicates) {
+            return Ok(None);
+        }
+
+        let mut expr = match predicates {
+            // `and_filters` of no predicate is true.
+            [] => ConstantExpr {
                 span: None,
-                func_name: "and_filters".to_string(),
-                params: vec![],
-                arguments: predicates.to_vec(),
+                value: Scalar::Boolean(true),
             }
-            .into()
+            .into(),
+            [predicate] => predicate.clone(),
+            predicates => {
+                FunctionCall::new(None, "and_filters", vec![], predicates.to_vec())?.into()
+            }
         };
         self.visit(&mut expr)?;
 
@@ -138,6 +143,28 @@ impl RewritePredicates {
             }
             expr => Ok(Some(vec![expr])),
         }
+    }
+
+    fn may_rewrite(predicates: &[ScalarExpr]) -> bool {
+        predicates.is_empty()
+            || predicates.iter().any(|predicate| {
+                if is_true(predicate) || is_falsy(predicate) {
+                    return true;
+                }
+
+                let ScalarExpr::FunctionCall(call) = predicate else {
+                    return false;
+                };
+
+                match call.func_name.as_str() {
+                    "and" | "and_filters" | "or" | "or_filters" => true,
+                    "not" => matches!(
+                        call.arguments.first(),
+                        Some(ScalarExpr::FunctionCall(inner)) if inner.func_name == "not"
+                    ),
+                    _ => false,
+                }
+            })
     }
 
     fn rewrite_and(
@@ -239,18 +266,22 @@ impl<'a> VisitorMut<'a> for RewritePredicates {
                 arguments,
                 ..
             }) => match func_name.as_str() {
-                "and" | "and_filters" => {
-                    if func_name == "and" {
-                        *func_name = "and_filters".to_string()
-                    }
-                    self.rewrite_and(*span, arguments)?
-                }
-                "or" | "or_filters" => {
-                    if func_name == "or" {
-                        *func_name = "or_filters".to_string()
-                    }
-                    self.rewrite_or(*span, arguments)?
-                }
+                // A chain that remains is one `and_filters` or `or_filters` call of the
+                // flattened arguments.
+                "and" | "and_filters" => match self.rewrite_and(*span, arguments)? {
+                    Some(expr) => Some(expr),
+                    None => Some(
+                        FunctionCall::new(*span, "and_filters", vec![], std::mem::take(arguments))?
+                            .into(),
+                    ),
+                },
+                "or" | "or_filters" => match self.rewrite_or(*span, arguments)? {
+                    Some(expr) => Some(expr),
+                    None => Some(
+                        FunctionCall::new(*span, "or_filters", vec![], std::mem::take(arguments))?
+                            .into(),
+                    ),
+                },
                 "not" => {
                     if let ScalarExpr::FunctionCall(inner) = &mut arguments[0]
                         && inner.func_name == "not"

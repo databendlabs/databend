@@ -36,13 +36,16 @@ use databend_common_sql::MetadataRef;
 use databend_common_sql::Symbol;
 use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::optimizer::ir::SExprVisitor;
+use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::optimizer::ir::VisitAction;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RelOperator;
+use databend_common_sql::plans::ScanColumnStatistics;
 use databend_common_sql::plans::Statistics;
 use databend_common_statistics::Datum;
 use databend_common_statistics::Histogram;
 use databend_common_statistics::HistogramBucket;
+use databend_common_statistics::NdvEstimate;
 use goldenfile::Mint;
 use serde::Deserialize;
 use serde::Serialize;
@@ -89,15 +92,78 @@ pub struct TableStats {
 pub struct ColumnStats {
     pub min: Option<serde_json::Value>,
     pub max: Option<serde_json::Value>,
+    /// Exact NDV supplied by a replay fixture, not a storage-side estimate.
     pub ndv: Option<u64>,
     pub null_count: Option<u64>,
 }
 
+impl ColumnStats {
+    /// Provider statistics of a fixture column over `num_rows` rows.
+    pub fn to_basic_column_statistics(
+        &self,
+        num_rows: Option<u64>,
+    ) -> Result<BasicColumnStatistics> {
+        self.to_basic_column_statistics_with_bounds(
+            to_datum(&self.min),
+            to_datum(&self.max),
+            num_rows,
+        )
+    }
+
+    /// The fixture acts as a provider and derives its statistics the way one
+    /// does: a positive fixture NDV is exact, a missing or zero NDV is
+    /// upper-only, row and domain bounds cap it, and one-sided bounds are
+    /// dropped.
+    fn to_basic_column_statistics_with_bounds(
+        &self,
+        min: Option<Datum>,
+        max: Option<Datum>,
+        num_rows: Option<u64>,
+    ) -> Result<BasicColumnStatistics> {
+        let (min, max) = match (min, max) {
+            (Some(min), Some(max)) => (Some(min), Some(max)),
+            _ => (None, None),
+        };
+        let null_count = self.null_count.unwrap_or(0);
+        let upper = BasicColumnStatistics::ndv_upper_bound(
+            min.as_ref(),
+            max.as_ref(),
+            null_count,
+            num_rows,
+        );
+        let ndv = match self.ndv {
+            Some(ndv) if ndv > 0 => NdvEstimate::exact(ndv as f64),
+            _ => NdvEstimate::upper_bound(upper),
+        };
+        BasicColumnStatistics::new(min, max, null_count, 0, ndv.bound(upper), num_rows)
+            .map_err(ErrorCode::Internal)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct HistogramStats {
-    pub accuracy: bool,
     pub buckets: Vec<HistogramBucketStats>,
-    pub avg_spacing: Option<f64>,
+}
+
+impl HistogramStats {
+    pub fn to_histogram(&self) -> Result<Histogram> {
+        let buckets = self
+            .buckets
+            .iter()
+            .map(|bucket| {
+                HistogramBucket::try_from_bounds(
+                    bucket.lower_bound.clone(),
+                    bucket.upper_bound.clone(),
+                    bucket.num_values,
+                    bucket.num_distinct,
+                )
+                .map_err(|err| ErrorCode::Internal(format!("invalid histogram bucket: {err}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Histogram::try_from_buckets(buckets)
+            .map_err(|err| ErrorCode::Internal(format!("invalid histogram: {err}")))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -416,6 +482,7 @@ fn to_datum(value: &Option<serde_json::Value>) -> Option<Datum> {
                     .and_then(|f| Scalar::Number(NumberScalar::Float64(f.into())).to_datum())
             }),
         serde_json::Value::String(s) => Scalar::String(s.clone()).to_datum(),
+        serde_json::Value::Object(_) => serde_json::from_value(v.clone()).ok(),
         _ => None,
     })
 }
@@ -462,8 +529,12 @@ impl SExprVisitor for StatsApplier<'_> {
             let table = metadata.table(scan.table_index);
 
             if let Some(stats) = self.table_stats.get(table.name()) {
-                let column_stats =
-                    self.build_column_stats(&metadata, scan.table_index, table.name());
+                let column_stats = self.build_column_stats(
+                    &metadata,
+                    scan.table_index,
+                    table.name(),
+                    stats.num_rows,
+                )?;
                 let histograms =
                     self.build_histograms(&metadata, scan.table_index, table.name())?;
                 let table_stats = TableStatistics {
@@ -480,6 +551,34 @@ impl SExprVisitor for StatsApplier<'_> {
                     number_of_segments: stats.number_of_segments,
                 };
 
+                let mut column_data_types: HashMap<
+                    Symbol,
+                    databend_common_expression::types::DataType,
+                > = HashMap::new();
+                let mut total_table_columns = 0usize;
+                for column in metadata.columns_by_table_index(scan.table_index) {
+                    match column {
+                        ColumnEntry::BaseTableColumn(BaseTableColumn {
+                            column_index,
+                            data_type,
+                            ..
+                        }) => {
+                            total_table_columns += 1;
+                            column_data_types.insert(*column_index, data_type.into());
+                        }
+                        ColumnEntry::InternalColumn(internal) => {
+                            column_data_types.insert(
+                                internal.column_index,
+                                internal.internal_column.data_type(),
+                            );
+                        }
+                        ColumnEntry::VirtualColumn(virtual_col) => {
+                            column_data_types
+                                .insert(virtual_col.column_index, (&virtual_col.data_type).into());
+                        }
+                        _ => {}
+                    }
+                }
                 let mut new_scan = scan.clone();
                 new_scan.statistics = Arc::new(Statistics {
                     table_stats: Some(table_stats),
@@ -487,6 +586,9 @@ impl SExprVisitor for StatsApplier<'_> {
                     histograms,
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
+                    approx_top_n: Default::default(),
+                    total_table_columns,
+                    column_data_types,
                 });
 
                 return Ok(VisitAction::Replace(
@@ -504,10 +606,11 @@ impl StatsApplier<'_> {
         metadata: &Metadata,
         table_index: IndexType,
         table_name: &str,
-    ) -> HashMap<Symbol, Option<BasicColumnStatistics>> {
+        num_rows: Option<u64>,
+    ) -> Result<HashMap<Symbol, Option<ScanColumnStatistics>>> {
         let mut result = HashMap::new();
 
-        for column in metadata.columns_by_table_index(table_index).iter() {
+        for column in metadata.columns_by_table_index(table_index) {
             if let ColumnEntry::BaseTableColumn(BaseTableColumn {
                 column_index,
                 column_name,
@@ -516,23 +619,26 @@ impl StatsApplier<'_> {
             {
                 let full_name = format!("{table_name}.{column_name}");
                 if let Some(stats) = self.column_stats.get(&full_name) {
+                    let stats = stats.to_basic_column_statistics_with_bounds(
+                        to_datum(&stats.min).or_else(|| default_min_datum(&column.data_type())),
+                        to_datum(&stats.max).or_else(|| default_max_datum(&column.data_type())),
+                        num_rows,
+                    )?;
                     result.insert(
                         *column_index,
-                        Some(BasicColumnStatistics {
-                            min: to_datum(&stats.min)
-                                .or_else(|| default_min_datum(&column.data_type())),
-                            max: to_datum(&stats.max)
-                                .or_else(|| default_max_datum(&column.data_type())),
-                            ndv: stats.ndv,
-                            null_count: stats.null_count.unwrap_or(0),
-                            in_memory_size: 0,
+                        Some(ScanColumnStatistics {
+                            basic: stats,
+                            histogram_spacing_unit: Statistics::histogram_spacing_unit(
+                                &column.data_type(),
+                            ),
+                            sum: None,
                         }),
                     );
                 }
             }
         }
 
-        result
+        Ok(result)
     }
 
     fn build_histograms(
@@ -543,7 +649,7 @@ impl StatsApplier<'_> {
     ) -> Result<HashMap<Symbol, Option<Histogram>>> {
         let mut result = HashMap::new();
 
-        for column in metadata.columns_by_table_index(table_index).iter() {
+        for column in metadata.columns_by_table_index(table_index) {
             if let ColumnEntry::BaseTableColumn(BaseTableColumn {
                 column_index,
                 column_name,
@@ -552,32 +658,13 @@ impl StatsApplier<'_> {
             {
                 let full_name = format!("{table_name}.{column_name}");
                 if let Some(stats) = self.histogram_stats.get(&full_name) {
-                    result.insert(*column_index, Some(histogram_from_stats(stats)?));
+                    result.insert(*column_index, Some(stats.to_histogram()?));
                 }
             }
         }
 
         Ok(result)
     }
-}
-
-pub(crate) fn histogram_from_stats(stats: &HistogramStats) -> Result<Histogram> {
-    let buckets = stats
-        .buckets
-        .iter()
-        .map(|bucket| {
-            HistogramBucket::try_from_bounds(
-                bucket.lower_bound.clone(),
-                bucket.upper_bound.clone(),
-                bucket.num_values,
-                bucket.num_distinct,
-            )
-            .map_err(|err| ErrorCode::Internal(format!("invalid histogram bucket: {err}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Histogram::try_from_buckets(stats.accuracy, buckets, stats.avg_spacing)
-        .map_err(|err| ErrorCode::Internal(format!("invalid histogram: {err}")))
 }
 
 fn write_result<F>(mint: &mut Mint, name: &str, f: F) -> Result<()>
@@ -591,6 +678,8 @@ pub trait TestCaseRunner {
     async fn bind_sql(&self, sql: &str) -> Result<Plan>;
 
     async fn optimize_plan(&self, plan: Plan) -> Result<Plan>;
+
+    fn stat_context(&self) -> Result<StatContext>;
 
     async fn build_physical(&self, _optimized: &Plan) -> Result<Option<String>> {
         Ok(None)
@@ -612,13 +701,19 @@ where
         &case.column_stats,
         &case.histogram_stats,
     )?;
-    let raw = raw_plan.format_indent(databend_common_sql::FormatOptions { verbose: false })?;
+    let raw = raw_plan.format_indent(
+        databend_common_sql::FormatOptions { verbose: false },
+        &runner.stat_context()?,
+    )?;
     write_result(mint, &format!("{}_raw.txt", case.stem), |f| {
         writeln!(f, "{}", raw).map_err(|e| ErrorCode::Internal(format!("Failed to write: {}", e)))
     })?;
 
     let optimized_plan = runner.optimize_plan(raw_plan).await?;
-    let optimized = optimized_plan.format_indent(databend_common_sql::FormatOptions::default())?;
+    let optimized = optimized_plan.format_indent(
+        databend_common_sql::FormatOptions::default(),
+        &runner.stat_context()?,
+    )?;
     write_result(mint, &format!("{}_optimized.txt", case.stem), |f| {
         writeln!(f, "{}", optimized)
             .map_err(|e| ErrorCode::Internal(format!("Failed to write: {}", e)))
@@ -656,8 +751,13 @@ fn apply_stats(
             column_stats,
             histogram_stats,
         };
-        if let Some(new_expr) = s_expr.accept(&mut applier)? {
-            **s_expr = new_expr;
+        let databend_common_sql::optimizer::ir::QueryPlan::Logical(expr) = s_expr.as_mut() else {
+            return Err(ErrorCode::Internal(
+                "Test statistics must be applied before physical planning",
+            ));
+        };
+        if let Some(new_expr) = expr.accept(&mut applier)? {
+            *expr = new_expr;
         }
     }
     Ok(())

@@ -22,12 +22,13 @@ use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UDAFStateField;
 use databend_common_ast::ast::UDFArgs;
 use databend_common_ast::ast::UDFDefinition;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
-use databend_common_expression::types::DataType;
-use databend_common_expression::udf_client::UDFFlightClient;
+use databend_common_expression::types::decimal::ARROW_UDF_DECIMAL_MAX_PRECISION;
+use databend_common_expression::types::decimal::ARROW_UDF_DECIMAL_MAX_SCALE;
 use databend_common_functions::is_builtin_function;
 use databend_common_meta_app::principal::LambdaUDF;
 use databend_common_meta_app::principal::ScalarUDF;
@@ -46,6 +47,7 @@ use crate::UdfRewriter;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
+use crate::planner::expression::UdfValidationConfig;
 use crate::planner::resolve_type_name_udf;
 use crate::plans::AlterUDFPlan;
 use crate::plans::CreateUDFPlan;
@@ -53,15 +55,92 @@ use crate::plans::DropUDFPlan;
 use crate::plans::Plan;
 use crate::plans::UDFLanguage;
 
-fn table_type_to_data_type(ty: &TableDataType) -> DataType {
-    DataType::from(ty)
-}
-
-fn table_types_to_data_types(tys: &[TableDataType]) -> Vec<DataType> {
-    tys.iter().map(table_type_to_data_type).collect()
+fn validate_wasm_udf_type(data_type: &TableDataType) -> Result<()> {
+    match data_type {
+        TableDataType::Decimal(decimal) => {
+            let size = decimal.size();
+            if size.precision() > ARROW_UDF_DECIMAL_MAX_PRECISION
+                || size.scale() > ARROW_UDF_DECIMAL_MAX_SCALE
+            {
+                return Err(ErrorCode::InvalidArgument(format!(
+                    "WASM UDF decimal type {data_type} is not supported: the arrowudf.decimal ABI uses rust_decimal and supports precision up to {ARROW_UDF_DECIMAL_MAX_PRECISION} and scale between 0 and {ARROW_UDF_DECIMAL_MAX_SCALE}"
+                )));
+            }
+        }
+        TableDataType::Interval => {
+            return Err(ErrorCode::InvalidArgument(
+                "WASM UDF type Interval is not supported",
+            ));
+        }
+        TableDataType::TimestampTz => {
+            return Err(ErrorCode::InvalidArgument(
+                "WASM UDF type TimestampTz is not supported",
+            ));
+        }
+        TableDataType::TimestampNtz => {
+            return Err(ErrorCode::InvalidArgument(
+                "WASM UDF type TimestampNtz is not supported",
+            ));
+        }
+        TableDataType::Map(_)
+        | TableDataType::Vector(_)
+        | TableDataType::Opaque(_)
+        | TableDataType::StageLocation => {
+            return Err(ErrorCode::InvalidArgument(format!(
+                "WASM UDF type {data_type} is not supported"
+            )));
+        }
+        TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
+            validate_wasm_udf_type(inner)?;
+        }
+        TableDataType::Tuple { fields_type, .. } => {
+            fields_type.iter().try_for_each(validate_wasm_udf_type)?;
+        }
+        TableDataType::AggregateState {
+            argument_types,
+            state_type,
+            ..
+        } => {
+            argument_types.iter().try_for_each(validate_wasm_udf_type)?;
+            validate_wasm_udf_type(state_type)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl Binder {
+    fn bind_script_external_access(
+        &self,
+        definition: &mut PlanUDFDefinition,
+        names: &[Identifier],
+    ) -> Result<()> {
+        let (language, bindings) = match definition {
+            PlanUDFDefinition::UDFScript(script) => {
+                (&script.language, &mut script.external_access_integrations)
+            }
+            PlanUDFDefinition::UDAFScript(script) => {
+                (&script.language, &mut script.external_access_integrations)
+            }
+            _ => unreachable!("expected a script definition"),
+        };
+        if !names.is_empty() && language != "python" {
+            return Err(ErrorCode::InvalidArgument(
+                "EXTERNAL_ACCESS_INTEGRATIONS is only supported for Python scripts",
+            ));
+        }
+        if !names.is_empty() {
+            UDFValidator::is_python_udf_external_access_allowed_with_config(
+                &UdfValidationConfig::from_inner_config(GlobalConfig::instance().as_ref()),
+            )?;
+        }
+        *bindings = names
+            .iter()
+            .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+            .collect();
+        Ok(())
+    }
+
     pub(in crate::planner::binder) async fn bind_udf_definition(
         &mut self,
         udf_name: &Identifier,
@@ -93,6 +172,7 @@ impl Binder {
                 })
             }
             UDFDefinition::UDFServer {
+                external_access_integrations,
                 arg_types,
                 return_type,
                 address,
@@ -101,7 +181,18 @@ impl Binder {
                 language,
                 immutable,
             } => {
-                UDFValidator::is_udf_server_allowed(address.as_str())?;
+                let integrations: Vec<String> = external_access_integrations
+                    .iter()
+                    .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+                    .collect();
+                if integrations.is_empty() {
+                    UDFValidator::is_udf_server_allowed(address.as_str())?;
+                } else {
+                    UDFValidator::is_udf_server_policy_allowed_with_config(
+                        address,
+                        &UdfValidationConfig::from_inner_config(GlobalConfig::instance().as_ref()),
+                    )?;
+                }
 
                 let mut arg_datatypes = Vec::with_capacity(arg_types.len());
                 let mut arg_names = Vec::with_capacity(arg_types.len());
@@ -127,59 +218,33 @@ impl Binder {
                 }
                 let return_type = resolve_type_name_udf(return_type)?;
 
-                let connect_timeout = self
-                    .ctx
-                    .get_settings()
-                    .get_external_server_connect_timeout_secs()?;
-                let request_timeout = self
-                    .ctx
-                    .get_settings()
-                    .get_external_server_request_timeout_secs()?;
-                let batch_rows =
-                    self.ctx
-                        .get_settings()
-                        .get_external_server_request_batch_rows()? as usize;
-
-                let endpoint = UDFFlightClient::build_endpoint(
-                    address,
-                    connect_timeout,
-                    request_timeout,
-                    &self.ctx.get_version().udf_client_user_agent(),
-                )?;
-
-                let mut client =
-                    UDFFlightClient::connect(handler, endpoint, connect_timeout, batch_rows)
-                        .await?
-                        .with_tenant(self.ctx.get_tenant().tenant_name())?
-                        .with_func_name(&name)?
-                        .with_handler_name(handler)?
-                        .with_query_id(&self.ctx.get_id())?
-                        .with_headers(headers.iter())?;
-                let schema_arg_types = table_types_to_data_types(&arg_datatypes);
-                let schema_return_type = table_type_to_data_type(&return_type);
-                client
-                    .check_schema(handler, &schema_arg_types, &schema_return_type)
-                    .await?;
-
+                let server = UDFServer {
+                    external_access_integrations: integrations,
+                    address: address.clone(),
+                    arg_names,
+                    arg_types: arg_datatypes,
+                    return_type,
+                    handler: handler.clone(),
+                    headers: headers.clone(),
+                    language: language.clone(),
+                    immutable: *immutable,
+                };
+                // Keep legacy schema validation here; policy-bound servers are
+                // verified by the interpreter after SUPER/ALTER and USAGE checks.
+                if server.external_access_integrations.is_empty() {
+                    UDFValidator::verify_server(self.ctx.as_ref(), &name, &server).await?;
+                }
                 Ok(UserDefinedFunction {
                     name,
                     description,
-                    definition: PlanUDFDefinition::UDFServer(UDFServer {
-                        address: address.clone(),
-                        arg_names,
-                        arg_types: arg_datatypes,
-                        return_type,
-                        handler: handler.clone(),
-                        headers: headers.clone(),
-                        language: language.clone(),
-                        immutable: *immutable,
-                    }),
+                    definition: PlanUDFDefinition::UDFServer(server),
                     created_on: Utc::now(),
                     update_on: Utc::now(),
                 })
             }
             UDFDefinition::UDAFServer { .. } => unimplemented!(),
             UDFDefinition::UDFScript {
+                external_access_integrations,
                 arg_types,
                 return_type,
                 code,
@@ -192,7 +257,7 @@ impl Binder {
             } => {
                 let parsed_language = language.parse::<UDFLanguage>()?;
                 UDFValidator::is_udf_script_allowed(&parsed_language)?;
-                let definition = create_udf_definition_script(
+                let mut definition = create_udf_definition_script(
                     arg_types,
                     None,
                     return_type,
@@ -204,6 +269,7 @@ impl Binder {
                     code,
                     *immutable,
                 )?;
+                self.bind_script_external_access(&mut definition, external_access_integrations)?;
                 Ok(UserDefinedFunction {
                     name,
                     description,
@@ -213,6 +279,7 @@ impl Binder {
                 })
             }
             UDFDefinition::UDAFScript {
+                external_access_integrations,
                 arg_types,
                 state_fields,
                 return_type,
@@ -222,7 +289,8 @@ impl Binder {
                 imports,
                 packages,
             } => {
-                let definition = create_udf_definition_script(
+                UDFValidator::is_udaf_script_allowed(&language.parse::<UDFLanguage>()?)?;
+                let mut definition = create_udf_definition_script(
                     arg_types,
                     Some(state_fields),
                     return_type,
@@ -234,6 +302,7 @@ impl Binder {
                     code,
                     None,
                 )?;
+                self.bind_script_external_access(&mut definition, external_access_integrations)?;
                 Ok(UserDefinedFunction {
                     name,
                     description,
@@ -412,12 +481,11 @@ impl Binder {
     pub(in crate::planner::binder) fn rewrite_udf(
         &mut self,
         bind_context: &mut BindContext,
-        s_expr: SExpr,
+        mut s_expr: SExpr,
     ) -> Result<SExpr> {
         if !bind_context.have_udf_script && !bind_context.have_udf_server {
             return Ok(s_expr);
         }
-        let mut s_expr = s_expr.clone();
         if bind_context.have_udf_script {
             // rewrite udf for interpreter udf
             let mut udf_rewriter = UdfRewriter::new(self.metadata.clone(), true);
@@ -457,6 +525,11 @@ fn create_udf_definition_script(
 
     let return_type = resolve_type_name_udf(return_type)?;
 
+    if language == UDFLanguage::WebAssembly {
+        arg_types.iter().try_for_each(validate_wasm_udf_type)?;
+        validate_wasm_udf_type(&return_type)?;
+    }
+
     let mut runtime_version = runtime_version.to_string();
     if runtime_version.is_empty() && language == UDFLanguage::Python {
         runtime_version = "3.12.2".to_string();
@@ -485,6 +558,7 @@ fn create_udf_definition_script(
             }
 
             Ok(PlanUDFDefinition::UDAFScript(UDAFScript {
+                external_access_integrations: vec![],
                 code: code.to_string(),
                 arg_types,
                 imports: imports.to_vec(),
@@ -496,6 +570,7 @@ fn create_udf_definition_script(
             }))
         }
         None => Ok(PlanUDFDefinition::UDFScript(UDFScript {
+            external_access_integrations: vec![],
             code: code.to_string(),
             arg_types,
             return_type,
@@ -506,5 +581,51 @@ fn create_udf_definition_script(
             runtime_version,
             immutable,
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::decimal::DecimalDataType;
+    use databend_common_expression::types::decimal::DecimalSize;
+
+    use super::*;
+
+    #[test]
+    fn test_validate_wasm_udf_decimal_types() {
+        let decimal64 =
+            TableDataType::Decimal(DecimalDataType::Decimal64(DecimalSize::new(18, 2).unwrap()));
+        assert!(validate_wasm_udf_type(&decimal64).is_ok());
+
+        let decimal128 = TableDataType::Decimal(DecimalDataType::Decimal128(
+            DecimalSize::new(28, 28).unwrap(),
+        ));
+        assert!(validate_wasm_udf_type(&decimal128).is_ok());
+
+        let wide_decimal = TableDataType::Decimal(DecimalDataType::Decimal256(
+            DecimalSize::new(76, 30).unwrap(),
+        ));
+        assert!(validate_wasm_udf_type(&wide_decimal).is_err());
+
+        let nested_wide_decimal = TableDataType::Array(Box::new(wide_decimal));
+        assert!(validate_wasm_udf_type(&nested_wide_decimal).is_err());
+        assert!(validate_wasm_udf_type(&TableDataType::Interval).is_err());
+        assert!(validate_wasm_udf_type(&TableDataType::TimestampTz).is_err());
+        assert!(
+            validate_wasm_udf_type(&TableDataType::Vector(
+                databend_common_expression::types::VectorDataType::Float32(3),
+            ))
+            .is_err()
+        );
+
+        let map = TableDataType::Map(Box::new(TableDataType::Tuple {
+            fields_name: vec!["key".to_string(), "value".to_string()],
+            fields_type: vec![
+                TableDataType::String,
+                TableDataType::Number(databend_common_expression::types::NumberDataType::Int32),
+            ],
+        }));
+        assert!(validate_wasm_udf_type(&map).is_err());
+        assert!(validate_wasm_udf_type(&TableDataType::Array(Box::new(map))).is_err());
     }
 }

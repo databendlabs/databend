@@ -303,6 +303,30 @@ impl<'a> Selector<'a> {
         select_strategy: SelectStrategy,
         count: usize,
     ) -> Result<usize> {
+        // Only the bits of the rows to select are read.
+        let rows = match select_strategy {
+            SelectStrategy::True => {
+                Some(&true_selection[*mutable_true_idx..*mutable_true_idx + count])
+            }
+            SelectStrategy::False => {
+                Some(&false_selection.0[*mutable_false_idx..*mutable_false_idx + count])
+            }
+            SelectStrategy::All => None,
+        };
+        if let Some(bitmap) = self
+            .evaluator
+            .try_select_compare_encoded(select_op, exprs, rows)
+        {
+            let buffers = SelectionBuffers {
+                true_selection,
+                false_selection: false_selection.0,
+                mutable_true_idx,
+                mutable_false_idx,
+                select_strategy,
+                count,
+            };
+            return Ok(self.select_boolean_column_adapt(bitmap, buffers, false_selection.1));
+        }
         let selection = self.selection(
             true_selection,
             false_selection.0,
@@ -352,6 +376,30 @@ impl<'a> Selector<'a> {
         select_strategy: SelectStrategy,
         count: usize,
     ) -> Result<usize> {
+        // Only the bits of the rows to select are read.
+        let rows = match select_strategy {
+            SelectStrategy::True => {
+                Some(&true_selection[*mutable_true_idx..*mutable_true_idx + count])
+            }
+            SelectStrategy::False => {
+                Some(&false_selection.0[*mutable_false_idx..*mutable_false_idx + count])
+            }
+            SelectStrategy::All => None,
+        };
+        if let Some(bitmap) = self
+            .evaluator
+            .try_like_encoded(column_ref, like_pattern, not, rows)
+        {
+            let buffers = SelectionBuffers {
+                true_selection,
+                false_selection: false_selection.0,
+                mutable_true_idx,
+                mutable_false_idx,
+                select_strategy,
+                count,
+            };
+            return Ok(self.select_boolean_column_adapt(bitmap, buffers, false_selection.1));
+        }
         let selection = self.selection(
             true_selection,
             false_selection.0,
@@ -363,16 +411,28 @@ impl<'a> Selector<'a> {
         let (value, data_type) = self
             .evaluator
             .get_select_child(column_ref, &mut eval_options)?;
-        debug_assert!(
-            matches!(data_type, DataType::String | DataType::Nullable(box DataType::String))
-        );
+        debug_assert!(matches!(
+            data_type,
+            DataType::String | DataType::Nullable(deref!(DataType::String))
+        ));
 
+        let buffers = SelectionBuffers {
+            true_selection,
+            false_selection: false_selection.0,
+            mutable_true_idx,
+            mutable_false_idx,
+            select_strategy,
+            count,
+        };
         if value.is_scalar_null() {
-            return Ok(0);
+            // LIKE over NULL is NULL, which selects as false. The rows must still be written
+            // to the false selection when the caller tracks it: OR evaluates its next child
+            // only over the rows a previous child left false.
+            return Ok(self.select_boolean_scalar_adapt(false, buffers, false_selection.1));
         }
-        let column = value
-            .into_column()
-            .map_err(|v| ErrorCode::Internal(format!("Can not convert to column: {v}")))?;
+        // The operand is usually a column, but a block may carry it as a constant (e.g. the
+        // replicated side of a cross join); the LIKE fast path then applies to every row.
+        let column = value.convert_to_full_column(&data_type, self.num_rows);
 
         let (column, validity) = FilterHelpers::split_nullable_string_column(column);
 
@@ -381,14 +441,7 @@ impl<'a> Selector<'a> {
             like_pattern,
             not,
             validity,
-            SelectionBuffers {
-                true_selection,
-                false_selection: false_selection.0,
-                mutable_true_idx,
-                mutable_false_idx,
-                select_strategy,
-                count,
-            },
+            buffers,
             false_selection.1,
         )
     }
@@ -419,7 +472,11 @@ impl<'a> Selector<'a> {
         buffers: SelectionBuffers,
         has_false: bool,
     ) -> Result<usize> {
-        let column = self.evaluator.data_block().get_by_offset(id).value();
+        let column = self
+            .evaluator
+            .data_block()
+            .get_by_offset(id)
+            .decoded_value();
         self.select_value(column, data_type, buffers, has_false)
     }
 
@@ -482,17 +539,24 @@ impl<'a> Selector<'a> {
                 ..
             }) => {
                 debug_assert!(
-                    matches!(return_type, DataType::Boolean | DataType::Nullable(box DataType::Boolean)),
+                    matches!(
+                        return_type,
+                        DataType::Boolean | DataType::Nullable(deref!(DataType::Boolean))
+                    ),
                     "{} return {} not boolean",
                     expr.sql_display(),
                     return_type
                 );
+                let child_suppress_error = function.signature.name == "is_not_error";
                 let mut eval_options = EvaluateOptions::new_for_select(selection)
-                    .with_suppress_error(function.signature.name == "is_not_error");
+                    .with_suppress_error(child_suppress_error);
 
                 let args = args
                     .iter()
-                    .map(|expr| self.evaluator.partial_run(expr, None, &mut eval_options))
+                    .map(|expr| {
+                        self.evaluator
+                            .partial_run(expr, None, &mut eval_options, false)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 assert!(
                     args.iter()
@@ -506,13 +570,17 @@ impl<'a> Selector<'a> {
                     generics,
                     num_rows: self.evaluator.data_block().num_rows(),
                     validity: None,
-                    errors: None,
+                    // Boundary functions consume the errors of their subtree.
+                    errors: if child_suppress_error {
+                        eval_options.errors.take()
+                    } else {
+                        None
+                    },
                     func_ctx: self.evaluator.func_ctx(),
                     suppress_error: eval_options.suppress_error,
                     strict_eval: eval_options.strict_eval,
                 };
-                let (_, _, eval) = function.eval.as_scalar().unwrap();
-                let result = eval.eval(&args, &mut ctx);
+                let result = self.evaluator.eval_function(function, &args, &mut ctx);
                 if !ctx.suppress_error {
                     EvalContext::render_error(
                         *span,
@@ -520,7 +588,7 @@ impl<'a> Selector<'a> {
                         id.params(),
                         &args,
                         &function.signature.name,
-                        &expr.sql_display(),
+                        &expr.error_display(),
                         selection,
                     )?;
                 }
@@ -545,20 +613,16 @@ impl<'a> Selector<'a> {
                 let mut eval_options = EvaluateOptions::new_for_select(selection);
                 let value = self.evaluator.get_select_child(expr, &mut eval_options)?.0;
                 let src_type = expr.data_type();
-                let result = if *is_try {
-                    self.evaluator
-                        .run_try_cast(*span, src_type, dest_type, value, &|| expr.sql_display())?
-                } else {
-                    self.evaluator.run_cast(
-                        *span,
-                        src_type,
-                        dest_type,
-                        value,
-                        None,
-                        &|| expr.sql_display(),
-                        &mut eval_options,
-                    )?
-                };
+                let result = self.evaluator.run_cast(
+                    *span,
+                    *is_try,
+                    src_type,
+                    dest_type,
+                    value,
+                    None,
+                    &|| expr.error_display(),
+                    &mut eval_options,
+                )?;
                 (result, dest_type.clone())
             }
             Expr::LambdaFunctionCall(LambdaFunctionCall {
@@ -580,7 +644,10 @@ impl<'a> Selector<'a> {
                 let data_types = args.iter().map(|arg| arg.data_type().clone()).collect();
                 let args = args
                     .iter()
-                    .map(|expr| self.evaluator.partial_run(expr, None, &mut eval_options))
+                    .map(|expr| {
+                        self.evaluator
+                            .partial_run(expr, None, &mut eval_options, false)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 assert!(
                     args.iter()
@@ -590,9 +657,14 @@ impl<'a> Selector<'a> {
                         })
                         .all_equal()
                 );
-                let result =
-                    self.evaluator
-                        .run_lambda(name, args, data_types, lambda_expr, return_type)?;
+                let result = self.evaluator.run_lambda(
+                    name,
+                    args,
+                    data_types,
+                    lambda_expr,
+                    return_type,
+                    None,
+                )?;
                 (result, return_type.clone())
             }
             _ => {

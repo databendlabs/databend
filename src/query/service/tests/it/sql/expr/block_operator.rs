@@ -107,7 +107,7 @@ fn test_cse() {
     ];
 
     let exprs: Vec<Expr> = exprs
-        .iter()
+        .into_iter()
         .map(|expr| check(expr, &BUILTIN_FUNCTIONS).unwrap())
         .collect();
 
@@ -183,7 +183,7 @@ fn test_cse_parse_json_reuse() {
     ];
 
     let exprs: Vec<Expr> = exprs
-        .iter()
+        .into_iter()
         .map(|expr| check(expr, &BUILTIN_FUNCTIONS).unwrap())
         .collect();
 
