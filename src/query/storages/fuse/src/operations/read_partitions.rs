@@ -208,18 +208,23 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 
 /// Settings that change vector index pruning results; part of the prune cache key
 /// of vector index queries.
+struct VectorPruneSettings {
+    refine_factor: f64,
+    search_ef: u64,
+}
+
 fn vector_prune_settings(
     ctx: &Arc<dyn TableContext>,
     push_downs: &PushDownInfo,
-) -> Result<Option<[u64; 2]>> {
+) -> Result<Option<VectorPruneSettings>> {
     if push_downs.vector_index.is_none() {
         return Ok(None);
     }
     let settings = ctx.get_settings();
-    Ok(Some([
-        settings.get_vector_refine_factor()?,
-        settings.get_vector_search_ef()?,
-    ]))
+    Ok(Some(VectorPruneSettings {
+        refine_factor: settings.get_vector_refine_factor()?,
+        search_ef: settings.get_vector_search_ef()?,
+    }))
 }
 
 /// Builds the key of the global prune cache for a deterministic push-down.
@@ -241,7 +246,7 @@ fn deterministic_prune_cache_key(
     func_ctx: &FunctionContext,
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
-    vector_settings: Option<[u64; 2]>,
+    vector_settings: Option<VectorPruneSettings>,
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;
@@ -259,7 +264,13 @@ fn deterministic_prune_cache_key(
     };
     let segments = format!("{:?}", segments_location);
     let func_ctx = format!("{:?}", func_ctx);
-    let vector_settings = format!("{:?}", vector_settings);
+    let vector_settings = match vector_settings {
+        Some(VectorPruneSettings {
+            refine_factor,
+            search_ef,
+        }) => format!("{refine_factor:?}:{search_ef}"),
+        None => String::new(),
+    };
 
     // Prefix each part with its length, so that parts cannot run into each other.
     let mut hasher = Sha256::new();

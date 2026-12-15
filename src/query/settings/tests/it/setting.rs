@@ -18,8 +18,39 @@ use databend_common_config::default_server_memory_limit;
 use databend_common_io::prelude::HttpHandlerDataFormat;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_settings::SettingRange;
 use databend_common_settings::Settings;
 use databend_common_version::BUILD_INFO;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_set_vector_refine_factor() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+    assert_eq!(settings.get_vector_refine_factor().unwrap(), 2.0);
+
+    for (value, expect) in [
+        ("1.5", 1.5),
+        ("3", 3.0),
+        (" 0 ", 0.0),
+        ("1", 1.0),
+        ("16", 16.0),
+    ] {
+        settings
+            .set_setting("vector_refine_factor".to_string(), value.to_string())
+            .unwrap();
+        assert_eq!(settings.get_vector_refine_factor().unwrap(), expect);
+    }
+
+    for value in ["0.1", "0.5", "0.999", "17", "-1", "nan", "abc"] {
+        let result = settings.set_setting("vector_refine_factor".to_string(), value.to_string());
+        assert!(result.is_err(), "{value} should be rejected");
+    }
+    let err = settings
+        .set_setting("vector_refine_factor".to_string(), "0.5".to_string())
+        .unwrap_err();
+    assert!(err.message().contains("0 or [1, 16]"), "{err}");
+    // A rejected value leaves the last one.
+    assert_eq!(settings.get_vector_refine_factor().unwrap(), 16.0);
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_set_settings() {
@@ -411,9 +442,13 @@ fn test_setting_defaults_are_within_their_ranges() {
         let Some(range) = &item.range else {
             continue;
         };
-        let within = match &item.default_value {
-            UserSettingValue::UInt64(value) => range.is_within_numeric_range(*value),
-            UserSettingValue::String(value) => range.is_within_string_range(value).map(|_| ()),
+        let within = match (range, &item.default_value) {
+            // A float range stores its values as strings.
+            (SettingRange::Float { .. }, value) => range
+                .parse_within_float_range(&value.as_string())
+                .map(|_| ()),
+            (_, UserSettingValue::UInt64(value)) => range.is_within_numeric_range(*value),
+            (_, UserSettingValue::String(value)) => range.is_within_string_range(value).map(|_| ()),
         };
         if let Err(err) = within {
             panic!("the default of {} is outside its range: {}", item.name, err);

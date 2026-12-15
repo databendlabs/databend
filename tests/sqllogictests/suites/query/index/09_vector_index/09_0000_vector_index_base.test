@@ -394,8 +394,24 @@ SELECT id, l1_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine WHERE 
 5 0.5
 6 0.25
 
+# A fractional factor refines limit * factor candidates, rounded up: 5 here.
+query IR
+SETTINGS (vector_refine_factor = 1.5) SELECT id, l1_distance(embedding,[1,0,0,0]::Vector(4)) AS d FROM t_refine ORDER BY d LIMIT 3
+----
+1 0.0
+6 0.25
+5 0.5
+
 statement error
 SET vector_refine_factor = 17
+
+statement error
+SET vector_refine_factor = 0.5
+
+query TT
+SELECT type, range FROM system.settings WHERE name = 'vector_refine_factor'
+----
+Float 0 or [1, 16]
 
 statement error 1603
 CREATE TABLE t_refine_bad(id Int NOT NULL, embedding Vector(4) NOT NULL,

@@ -65,18 +65,53 @@ pub enum SettingScope {
 pub enum SettingRange {
     Numeric(RangeInclusive<u64>),
     String(Vec<String>),
+    /// A decimal number within `range`, or `off`, which turns the setting off.
+    Float {
+        range: RangeInclusive<f64>,
+        off: Option<f64>,
+    },
 }
+
+/// 0 disables refinement.
+const VECTOR_REFINE_FACTOR_RANGE: SettingRange = SettingRange::Float {
+    range: 1.0..=16.0,
+    off: Some(0.0),
+};
 
 impl Display for SettingRange {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             SettingRange::Numeric(range) => write!(f, "[{}, {}]", range.start(), range.end()),
             SettingRange::String(values) => write!(f, "{:?}", values),
+            SettingRange::Float { range, off: None } => {
+                write!(f, "[{}, {}]", range.start(), range.end())
+            }
+            SettingRange::Float {
+                range,
+                off: Some(off),
+            } => write!(f, "{} or [{}, {}]", off, range.start(), range.end()),
         }
     }
 }
 
 impl SettingRange {
+    /// Parses a value of a float range.
+    pub fn parse_within_float_range(&self, value: &str) -> Result<f64> {
+        match self {
+            SettingRange::Float { range, off } => match value.trim().parse::<f64>() {
+                Ok(number) if range.contains(&number) || *off == Some(number) => Ok(number),
+                Ok(_) => Err(ErrorCode::WrongValueForVariable(format!(
+                    "Value {} is not within the range {}",
+                    value, self
+                ))),
+                Err(_) => Err(ErrorCode::WrongValueForVariable(format!(
+                    "{} is not a valid number",
+                    value
+                ))),
+            },
+            _ => Err(ErrorCode::BadArguments("Expected float range".to_string())),
+        }
+    }
     /// Checks if an integer value is within the numeric range.
     pub fn is_within_numeric_range(&self, value: u64) -> Result<()> {
         match self {
@@ -1735,15 +1770,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("vector_refine_factor", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(2),
-                    desc: "Refines limit * factor vector index candidates with the FP16 data of indexes created with refine = true. 0 disables refinement; 1 only reorders the results.",
+                    value: UserSettingValue::String("2".to_string()),
+                    desc: "Refines limit * factor vector index candidates, rounded up, with the FP16 data of indexes created with refine = true. 0 disables refinement; otherwise within [1, 16], such as 1.5.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
+                    range: Some(VECTOR_REFINE_FACTOR_RANGE),
                 }),
                 ("vector_search_ef", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
+                    desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses twice the candidate count, at least 800.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -2027,6 +2062,11 @@ impl DefaultSettings {
                         // value is the standard value of the setting.
                         let value = range.is_within_string_range(&v)?;
                         Ok((k, UserSettingValue::String(value)))
+                    }
+                    // Stored as the string.
+                    SettingRange::Float { .. } => {
+                        range.parse_within_float_range(&v)?;
+                        Ok((k, UserSettingValue::String(v.trim().to_string())))
                     }
                 }
             }

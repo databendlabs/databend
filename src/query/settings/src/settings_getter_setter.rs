@@ -113,6 +113,18 @@ impl Settings {
         }
     }
 
+    /// Float settings are stored as strings; integers stored by older versions parse too.
+    fn try_get_f64(&self, key: &str) -> Result<f64> {
+        DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
+
+        let value = self.get_string_without_mode_check(key)?;
+        value.trim().parse::<f64>().map_err(|_| {
+            ErrorCode::BadDataValueType(format!(
+                "Unexpected value {value:?} of {key} to get f64 number"
+            ))
+        })
+    }
+
     fn try_get_string(&self, key: &str) -> Result<String> {
         DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
 
@@ -1144,8 +1156,8 @@ impl Settings {
         Ok(self.try_get_u64("enable_prune_cache")? == 1)
     }
 
-    pub fn get_vector_refine_factor(&self) -> Result<u64> {
-        self.try_get_u64("vector_refine_factor")
+    pub fn get_vector_refine_factor(&self) -> Result<f64> {
+        self.try_get_f64("vector_refine_factor")
     }
 
     pub fn get_vector_search_ef(&self) -> Result<u64> {

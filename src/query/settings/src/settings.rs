@@ -359,6 +359,17 @@ pub struct SettingsItem {
     pub range: Option<SettingRange>,
 }
 
+impl SettingsItem {
+    /// The type shown by `system.settings`: a float range is stored as a string.
+    pub fn type_name(&self) -> &'static str {
+        match (&self.range, &self.user_value) {
+            (Some(SettingRange::Float { .. }), _) => "Float",
+            (_, UserSettingValue::UInt64(_)) => "UInt64",
+            (_, UserSettingValue::String(_)) => "String",
+        }
+    }
+}
+
 pub struct SettingsIter<'a> {
     settings: &'a Settings,
     inner: std::vec::IntoIter<(String, DefaultSettingValue)>,
