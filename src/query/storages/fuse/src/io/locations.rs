@@ -407,29 +407,6 @@ impl TableMetaLocationGenerator {
         }
     }
 
-    /// Generates an immutable vacuum2-safe location for a virtual-column sidecar
-    /// stamped with the writing statement's `segment_block_timestamp` lease.
-    pub fn gen_virtual_block_location_with_timestamps(
-        location: &str,
-        table_meta_timestamps: TableMetaTimestamps,
-    ) -> String {
-        let location = location.replace(FUSE_TBL_BLOCK_PREFIX, FUSE_TBL_VIRTUAL_BLOCK_PREFIX);
-        let generation = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
-        match location.rsplit_once('/') {
-            Some((prefix, _)) => format!(
-                "{}/{}{}.parquet",
-                prefix,
-                VACUUM2_OBJECT_KEY_PREFIX,
-                generation.as_simple()
-            ),
-            None => format!(
-                "{}{}.parquet",
-                VACUUM2_OBJECT_KEY_PREFIX,
-                generation.as_simple()
-            ),
-        }
-    }
-
     pub fn is_legacy_virtual_block_location(location: &str) -> bool {
         location
             .split('/')
@@ -680,9 +657,7 @@ mod tests {
         let inverted = generator.gen_inverted_index_v2_location("version", timestamps);
         let (vector, _) = generator.gen_vector_index_v2_location("version", timestamps);
         let (spatial, _) = generator.block_spatial_index_location(timestamps);
-        let virtual_block = TableMetaLocationGenerator::gen_virtual_block_location_with_timestamps(
-            &block, timestamps,
-        );
+        let virtual_block = generator.gen_table_virtual_block_location(Some(timestamps));
         let stats_uuid = uuid_from_date_time(timestamps.segment_block_timestamp);
         let stats = generator
             .snapshot_statistics_location_from_uuid(&stats_uuid, SNAPSHOT_STATISTICS_V4.version())

@@ -126,6 +126,7 @@ TRUNCATE TABLE t_vc_src
 
 # ----------------------------------------------------------------------
 # Case 3: Dropped INVERTED / VECTOR / SPATIAL indexes + recreating ASYNC SPATIAL
+# (including partial spatial refresh on multi-geometry tables)
 # ----------------------------------------------------------------------
 statement ok
 CREATE TABLE t_idx (
@@ -133,20 +134,22 @@ CREATE TABLE t_idx (
     body VARCHAR,
     emb VECTOR(4),
     geom GEOMETRY,
+    geom2 GEOMETRY,
     INVERTED INDEX idx_inv (body),
     VECTOR INDEX idx_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
-    SPATIAL INDEX idx_spa (geom)
+    SPATIAL INDEX idx_spa (geom),
+    SPATIAL INDEX idx_spa2 (geom2)
 ) 'fs:///tmp/vacuum_all_complete/t_idx/'
 
 statement ok
 INSERT INTO t_idx VALUES
-    (1, 'databend vacuum all inverted index', [0.1, 0.2, 0.3, 0.4], TO_GEOMETRY('POINT(10 10)')),
-    (2, 'databend vector and spatial index', [0.5, 0.6, 0.7, 0.8], TO_GEOMETRY('POINT(20 20)'))
+    (1, 'databend vacuum all inverted index', [0.1, 0.2, 0.3, 0.4], TO_GEOMETRY('POINT(10 10)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, 'databend vector and spatial index', [0.5, 0.6, 0.7, 0.8], TO_GEOMETRY('POINT(20 20)'), TO_GEOMETRY('POINT(80 80)'))
 
 statement ok
 INSERT INTO t_idx VALUES
-    (3, 'second batch full text search', [0.2, 0.4, 0.6, 0.8], TO_GEOMETRY('POINT(30 30)')),
-    (4, 'another geometry row', [0.9, 0.1, 0.2, 0.3], TO_GEOMETRY('POINT(40 40)'))
+    (3, 'second batch full text search', [0.2, 0.4, 0.6, 0.8], TO_GEOMETRY('POINT(30 30)'), TO_GEOMETRY('POINT(90 90)')),
+    (4, 'another geometry row', [0.9, 0.1, 0.2, 0.3], TO_GEOMETRY('POINT(40 40)'), TO_GEOMETRY('POINT(95 95)'))
 
 query B
 SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_i_v2/%'
@@ -172,8 +175,12 @@ DROP VECTOR INDEX idx_vec ON t_idx
 statement ok
 DROP SPATIAL INDEX idx_spa ON t_idx
 
+statement ok
+DROP SPATIAL INDEX idx_spa2 ON t_idx
+
 # ----------------------------------------------------------------------
 # Case 4: CREATE OR REPLACE for INVERTED, VECTOR, and SPATIAL indexes
+# Change options/columns so Meta generates new versions & tombstones (2 -> 1 after VACUUM ALL).
 # ----------------------------------------------------------------------
 statement ok
 CREATE TABLE t_replace_idx (
@@ -181,6 +188,7 @@ CREATE TABLE t_replace_idx (
     body VARCHAR,
     emb VECTOR(4),
     geom GEOMETRY,
+    geom2 GEOMETRY,
     INVERTED INDEX idx_r_inv (body),
     VECTOR INDEX idx_r_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
     SPATIAL INDEX idx_r_spa (geom)
@@ -188,31 +196,41 @@ CREATE TABLE t_replace_idx (
 
 statement ok
 INSERT INTO t_replace_idx VALUES
-    (1, 'replace alpha token', [1.0, 0.0, 0.0, 0.0], TO_GEOMETRY('POINT(10 10)')),
-    (2, 'replace beta token', [0.0, 1.0, 0.0, 0.0], TO_GEOMETRY('POINT(50 50)'))
+    (1, 'replace alpha token', [1.0, 0.0, 0.0, 0.0], TO_GEOMETRY('POINT(10 10)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, 'replace beta token', [0.0, 1.0, 0.0, 0.0], TO_GEOMETRY('POINT(50 50)'), TO_GEOMETRY('POINT(50 50)'))
 
 statement ok
-CREATE OR REPLACE INVERTED INDEX idx_r_inv ON t_replace_idx(body)
+CREATE OR REPLACE INVERTED INDEX idx_r_inv ON t_replace_idx(body) tokenizer = 'whitespace'
 
 statement ok
 REFRESH INVERTED INDEX idx_r_inv ON t_replace_idx
 
 statement ok
-CREATE OR REPLACE VECTOR INDEX idx_r_vec ON t_replace_idx(emb) m = 10 ef_construct = 40 distance = 'cosine'
+CREATE OR REPLACE VECTOR INDEX idx_r_vec ON t_replace_idx(emb) m = 10 ef_construct = 64 distance = 'cosine'
 
 statement ok
 REFRESH VECTOR INDEX idx_r_vec ON t_replace_idx
 
 statement ok
-CREATE OR REPLACE SPATIAL INDEX idx_r_spa ON t_replace_idx(geom)
+CREATE OR REPLACE SPATIAL INDEX idx_r_spa ON t_replace_idx(geom2)
 
 statement ok
 REFRESH SPATIAL INDEX idx_r_spa ON t_replace_idx
 
 query I
+SELECT count(DISTINCT split_part(name, '/', 5)) FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_i_v2/%'
+----
+2
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_v_v2/%'
+----
+2
+
+query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_s/%'
 ----
-1
+2
 
 # ----------------------------------------------------------------------
 # Case 5: Active SPATIAL (`_i_s/`) & historical table stats (`_ts/`) GC
@@ -457,6 +475,32 @@ SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 
 1
 2
 
+# Multi-geometry partial refresh: refreshing only `geom2` writes new `_i_s/` files without `geom`,
+# while BlockMeta.spatial_stats still lists both columns. Querying unrefreshed `geom` alone or
+# together with `geom2` must skip missing R-Tree columns instead of throwing an Arrow schema error.
+statement ok
+DROP SPATIAL INDEX idx_spa_new ON t_idx
+
+statement ok
+CREATE SPATIAL INDEX idx_spa2_new ON t_idx(geom2)
+
+statement ok
+REFRESH SPATIAL INDEX idx_spa2_new ON t_idx
+
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_spa_new ON t_idx(geom)
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 25 25, 5 25, 5 5))')) AND ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
 statement ok
 REFRESH SPATIAL INDEX idx_spa_new ON t_idx
 
@@ -471,7 +515,17 @@ SELECT id FROM t_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 25 5, 
 1
 2
 
-# Verify Case 4: CREATE OR REPLACE kept only active versions and all 3 index queries work.
+# Verify Case 4: CREATE OR REPLACE reclaimed all old versions (2 -> 1) and all 3 index queries work.
+query I
+SELECT count(DISTINCT split_part(name, '/', 5)) FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_i_v2/%'
+----
+1
+
+query I
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_v_v2/%'
+----
+1
+
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_s/%'
 ----
@@ -493,7 +547,7 @@ SELECT id FROM t_replace_idx ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]:
 1
 
 query I
-SELECT id FROM t_replace_idx WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+SELECT id FROM t_replace_idx WHERE ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
 ----
 1
 
@@ -643,19 +697,23 @@ SELECT count() FROM t_clone
 2
 
 # Cross-clone spatial replace + drop: when source drops its only spatial index while a clone
-# replaces its spatial index with a new version, source must retain both `_i_s/` and its own
-# spatial tombstone until the clone drops its spatial index (then VACUUM ALL sweeps source `_i_s/`).
+# replaces its spatial index on a different column (generating a distinct version `V2 != V1`),
+# source must retain both `_i_s/` and its own spatial tombstone until the clone drops its spatial
+# index. Corner points (0,0) and (100,100) give bbox [0..100, 0..100] around an empty interior
+# [40..60, 40..60], so EXPLAIN spatial pruning (`1 to 0` vs `1 to 1`) falsifiably proves physical
+# `_i_s/` survival in Phase 1 and physical `_i_s/` reclamation in Phase 2.
 statement ok
 CREATE TABLE t_spa_clone_src (
     id INT,
     geom GEOMETRY,
+    geom2 GEOMETRY,
     SPATIAL INDEX idx_spa_c (geom)
 )
 
 statement ok
 INSERT INTO t_spa_clone_src VALUES
-    (1, TO_GEOMETRY('POINT(10 10)')),
-    (2, TO_GEOMETRY('POINT(80 80)'))
+    (1, TO_GEOMETRY('POINT(0 0)'), TO_GEOMETRY('POINT(10 10)')),
+    (2, TO_GEOMETRY('POINT(100 100)'), TO_GEOMETRY('POINT(80 80)'))
 
 statement ok
 CREATE TABLE t_spa_clone CLONE t_spa_clone_src
@@ -664,27 +722,74 @@ statement ok
 DROP SPATIAL INDEX idx_spa_c ON t_spa_clone_src
 
 statement ok
-CREATE OR REPLACE SPATIAL INDEX idx_spa_c ON t_spa_clone(geom)
+CREATE OR REPLACE SPATIAL INDEX idx_spa_c ON t_spa_clone(geom2)
 
 statement ok
 VACUUM ALL
 
+# Unrefreshed `geom2` query on `t_spa_clone` must succeed while inherited `<src>/_i_s/` only has `geom`.
 query I
-SELECT id FROM t_spa_clone WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+SELECT id FROM t_spa_clone WHERE ST_INTERSECTS(geom2, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
 ----
 1
 
+# Phase 1 proof: a probe clone with an unrefreshed spatial index on `geom` still prunes the block
+# via R-Tree (`partitions scanned: 0`, `spatial pruning: 1 to 0`), proving `<src>/_i_s/` survived.
+statement ok
+CREATE TABLE t_spa_probe CLONE t_spa_clone_src
+
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_probe ON t_spa_probe(geom)
+
+query T
+EXPLAIN SELECT id FROM t_spa_probe WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((40 40, 60 40, 60 60, 40 60, 40 40))'))
+----
+TableScan
+├── table: default.db_03_vacuum_all_complete.t_spa_probe
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 0
+├── read size: 0
+├── partitions total: 1
+├── partitions scanned: 0
+├── pruning stats: [segments: <<slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, spatial pruning: 1 to 0 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(st_intersects(t_spa_probe.geom (#1), 'POLYGON((40 40,60 40,60 60,40 60,40 40))'))], limit: NONE]
+└── estimated rows: 0.40
+
+statement ok
+DROP TABLE t_spa_probe
+
+# Phase 2: once `t_spa_clone` drops its spatial index (and `t_spa_probe` is unbound in Phase 1),
+# `t_spa_clone_src`'s retained tombstone sweeps `<src>/_i_s/`.
 statement ok
 DROP SPATIAL INDEX idx_spa_c ON t_spa_clone
 
 statement ok
 VACUUM ALL
 
+# Phase 2 proof: recreating an unrefreshed `ASYNC SPATIAL INDEX` on `t_spa_clone_src(geom)` now
+# hits missing `_i_s/` and cannot R-Tree prune (`partitions scanned: 1`, `spatial pruning: 1 to 1`),
+# while queries still succeed without 404.
 statement ok
 CREATE ASYNC SPATIAL INDEX idx_spa_c2 ON t_spa_clone_src(geom)
 
+query T
+EXPLAIN SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((40 40, 60 40, 60 60, 40 60, 40 40))'))
+----
+TableScan
+├── table: default.db_03_vacuum_all_complete.t_spa_clone_src
+├── scan id: 0
+├── output columns: [id (#0)]
+├── read rows: 2
+├── read size: <slt:ignore>
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <<slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, spatial pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(st_intersects(t_spa_clone_src.geom (#1), 'POLYGON((40 40,60 40,60 60,40 60,40 40))'))], limit: NONE]
+└── estimated rows: 0.40
+
 query I
-SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((-5 -5, 5 -5, 5 5, -5 5, -5 -5))'))
 ----
 1
 

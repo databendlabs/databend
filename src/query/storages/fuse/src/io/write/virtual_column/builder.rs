@@ -561,17 +561,7 @@ impl VirtualColumnBuilder {
         write_settings: &WriteSettings,
         location: &Location,
     ) -> Result<VirtualColumnState> {
-        self.finalize_with_timestamps(write_settings, location, None)
-    }
-
-    #[async_backtrace::framed]
-    pub fn finalize_with_timestamps(
-        &mut self,
-        write_settings: &WriteSettings,
-        location: &Location,
-        table_meta_timestamps: Option<TableMetaTimestamps>,
-    ) -> Result<VirtualColumnState> {
-        self.finalize_inner(write_settings, location, None, table_meta_timestamps)
+        self.finalize_inner(write_settings, location, None, None)
     }
 
     #[async_backtrace::framed]
@@ -858,15 +848,9 @@ impl VirtualColumnBuilder {
         )?;
         let data = opendal::Buffer::from(payload);
         let data_size = data.len() as u64;
-        let virtual_column_location = match (location_generator, table_meta_timestamps) {
-            (Some(generator), timestamps) => generator.gen_table_virtual_block_location(timestamps),
-            (None, Some(timestamps)) => {
-                TableMetaLocationGenerator::gen_virtual_block_location_with_timestamps(
-                    &location.0,
-                    timestamps,
-                )
-            }
-            (None, None) => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
+        let virtual_column_location = match location_generator {
+            Some(generator) => generator.gen_table_virtual_block_location(table_meta_timestamps),
+            None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
         };
 
         info!(

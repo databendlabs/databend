@@ -300,36 +300,8 @@ async fn vacuum_dropped_table_indexes_for_table(
     }
 
     let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? else {
-        // `DROP TABLE` and `DROP DATABASE` retain `TableMeta` until `gc_drop_tables` runs
-        // after storage deletion, and table IDs are never reused. A missing `TableMeta` means
-        // the table was already permanently GCed (for example prior to an upgrade that began
-        // cleaning tombstones in `gc_drop_tables`), so `VACUUM ALL` removes expired orphans.
-        if only_inverted {
-            info!("skip vacuuming indexes of dropped table: {}", table_id);
-            return Ok(Vec::new());
-        }
-        let retention_time = scan_time - session_duration;
-        let expired_pairs: Vec<(String, String)> = candidate_indexes
-            .into_iter()
-            .filter(|(_, _, index_meta)| {
-                if session_duration.is_zero() {
-                    index_meta.dropped_on <= retention_time
-                } else {
-                    index_meta.dropped_on < retention_time
-                }
-            })
-            .map(|(index_name, index_version, _)| (index_name, index_version))
-            .collect();
-        if !expired_pairs.is_empty() {
-            info!(
-                "cleaning {} orphaned dropped-index tombstones for permanently GCed table {}",
-                expired_pairs.len(),
-                table_id
-            );
-            catalog
-                .remove_marked_deleted_table_indexes(tenant, table_id, &expired_pairs)
-                .await?;
-        }
+        // Skip vacuuming indexes of dropped tables - this will be handled by the vacuum drop table operation
+        info!("skip vacuuming indexes of dropped table: {}", table_id);
         return Ok(Vec::new());
     };
     if table_meta.data.drop_on.is_some() {
