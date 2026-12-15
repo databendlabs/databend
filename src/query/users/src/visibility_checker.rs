@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_hashtable::HashMap as FastHashMap;
@@ -37,6 +38,14 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::UserApiProvider;
+
+/// Whether the history config hides this `system_history` table from users, whatever privileges
+/// they have.
+pub fn is_invisible_history_table(catalog: &str, database: &str, table: &str) -> bool {
+    catalog == "default"
+        && database.eq_ignore_ascii_case("system_history")
+        && GlobalConfig::instance().log.history.is_invisible(table)
+}
 
 pub enum Object {
     Stage,
@@ -773,6 +782,11 @@ impl GrantObjectVisibilityChecker {
         // Skip system databases
         if is_system_database(database) {
             return true;
+        }
+
+        // Hidden by config, so no privilege makes it visible.
+        if is_invisible_history_table(catalog, database, table) {
+            return false;
         }
 
         if self.has_global_db_table_privilege() {
