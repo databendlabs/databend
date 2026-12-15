@@ -288,8 +288,7 @@ impl TempTblMgr {
         step: i64,
         count: u64,
     ) -> Result<(u64, u64)> {
-        if !self.id_to_table.contains_key(&table_id) && !self.staged_tables.contains_key(&table_id)
-        {
+        if self.table_by_id(table_id).is_none() {
             return Err(ErrorCode::UnknownTable(format!(
                 "Temporary table {table_id} is not found in this session, its AUTOINCREMENT values can only be generated on the node that owns the session"
             )));
