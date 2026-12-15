@@ -574,10 +574,11 @@ pub(crate) fn summarize_memo_group(memo: &Memo, group_id: IndexType) -> Arc<Subt
     summarize_memo_group_visited(memo, group_id, &mut HashSet::new())
 }
 
-pub(crate) fn estimate_row_width(
+fn estimate_row_width_inner(
     cols: &ColumnSet,
     stat: Option<&StatInfo>,
     sum: &SubtreeSummary,
+    conservative_wide_floor: bool,
 ) -> RowWidthEstimate {
     let (mut payload_bytes, mut max_wide_row, mut wide) = (0.0_f64, 0.0_f64, cols.len() >= 32);
     for col in cols {
@@ -597,15 +598,22 @@ pub(crate) fn estimate_row_width(
                 let (w, kind) = ty_width(ty);
                 wide |= kind == 2;
                 if let Some(measured) = exact {
-                    let b = if kind == 0 {
-                        measured.max(w)
-                    } else {
-                        measured.max(1.0)
+                    let b = match kind {
+                        0 => measured.max(w),
+                        2 if conservative_wide_floor => measured.max(w),
+                        _ => measured.max(1.0),
                     };
-                    (b, 0.0)
+                    let row_floor = if kind == 2 && conservative_wide_floor {
+                        avg_row_bytes
+                    } else {
+                        0.0
+                    };
+                    (b, row_floor)
                 } else {
                     let b = match kind {
-                        1 | 2 => var_bytes(w),
+                        1 => var_bytes(w),
+                        2 if conservative_wide_floor => var_bytes(w).max(w),
+                        2 => var_bytes(w),
                         _ => w,
                     };
                     (b, if kind == 2 { avg_row_bytes } else { 0.0 })
@@ -626,6 +634,25 @@ pub(crate) fn estimate_row_width(
     let row_bytes = (16.0 + payload_bytes).max(max_wide_row);
     let is_wide = wide || row_bytes >= 512.0;
     RowWidthEstimate { row_bytes, is_wide }
+}
+
+pub(crate) fn estimate_row_width(
+    cols: &ColumnSet,
+    stat: Option<&StatInfo>,
+    sum: &SubtreeSummary,
+) -> RowWidthEstimate {
+    estimate_row_width_inner(cols, stat, sum, false)
+}
+
+/// Conservative row-width estimator for broadcast OOM memory budgets: retains the type width floor
+/// (`ty_width`) for complex/semi-structured types (`VARIANT`, `ARRAY`, `MAP`, `VECTOR`, ...) even
+/// when small sample tables report tiny average sizes.
+pub(crate) fn estimate_broadcast_row_width(
+    cols: &ColumnSet,
+    stat: Option<&StatInfo>,
+    sum: &SubtreeSummary,
+) -> RowWidthEstimate {
+    estimate_row_width_inner(cols, stat, sum, true)
 }
 
 /// Effective row count for cost/order decisions. Guards against stale-max filter estimates

@@ -18,7 +18,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 
 use super::row_width::SubtreeSummary;
-use super::row_width::estimate_row_width;
+use super::row_width::estimate_broadcast_row_width;
 use super::row_width::summarize_memo_group;
 use super::row_width::summarize_p_expr;
 use super::row_width::summarize_s_expr;
@@ -36,7 +36,7 @@ fn eval_budget(
     mem: u64,
 ) -> (bool, f64) {
     use JoinType::*;
-    let width = estimate_row_width(cs, Some(st), sum);
+    let width = estimate_broadcast_row_width(cs, Some(st), sum);
     let row_bytes = width.row_bytes;
     let wide = width.is_wide;
     let is_right = matches!(jt, Right | RightAnti | RightSemi);
@@ -119,6 +119,7 @@ mod tests {
 
     use databend_common_expression::types::*;
 
+    use super::super::row_width::estimate_row_width;
     use super::super::row_width::row_width_factor;
     use super::super::row_width::ty_width;
     use super::*;
@@ -243,14 +244,24 @@ mod tests {
         // Unprojected VARIANT column does not inflate row width.
         let est_key_only = estimate_row_width(&ColumnSet::from([s1]), None, &s_measured);
         assert_eq!(row_width_factor(est_key_only.row_bytes), 1.0);
-        // Small measured VARIANT / virtual column (e.g. 100 B table row) respects measured size.
+        // Broadcast OOM budget keeps the conservative 4 KiB floor for projected VARIANT even on
+        // small sample tables (matching `broadcast_join.test`), while CBO costing respects exact
+        // measured sizes.
         let mut s_small_variant = SubtreeSummary::default();
         s_small_variant
             .column_types
             .extend([(s1, Number(NumberDataType::Int64)), (s2, Variant)]);
+        s_small_variant.exact_col_bytes.insert(s2, 16.0);
         s_small_variant.column_widths.insert(s2, (100.0, 92.0));
         let est_small_var = estimate_row_width(&c12, None, &s_small_variant);
         assert_eq!(row_width_factor(est_small_var.row_bytes), 1.0);
+        let st_200 = StatInfo {
+            cardinality: 200.0,
+            statistics: crate::optimizer::ir::Statistics::default(),
+        };
+        assert!(!eval_budget(Inner, &c12, &st_200, &s_small_variant, 1 << 20).0);
+        let key_only = ColumnSet::from([s1]);
+        assert!(eval_budget(Inner, &key_only, &st_200, &s_small_variant, 1 << 20).0);
 
         // JSON subfield extraction (`get_by_keypath` -> Nullable(Variant)) stays narrow instead of
         // inflating to a 4 KB root document.
