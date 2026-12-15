@@ -1,12 +1,16 @@
 [package]
 name = "databend-common-ast"
-version = "0.2.5"
+version = "0.3.0"
 publish = true
 description = "SQL parser for Databend"
 authors = { workspace = true }
 license = { workspace = true }
 edition = { workspace = true }
 repository = "https://github.com/datafuselabs/databend/tree/main/src/query/ast"
+
+[features]
+# Databend uses nightly visitor defaults. Published consumers can use stable Rust.
+nightly = []
 
 [dependencies]
 databend-common-ast-visit-derive = { workspace = true }
