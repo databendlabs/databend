@@ -268,16 +268,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
                 ("storage_io_min_bytes_for_seek", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(48),
-                    desc: "Sets the minimum byte size of data that must be read from storage in a single I/O operation \
-                when seeking a new location in the data file.",
+                    value: UserSettingValue::UInt64(256 * 1024),
+                    desc: "Sets the maximum byte gap between two storage ranges that can be coalesced into a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512 * 1024),
-                    desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
+                    value: UserSettingValue::UInt64(8 * 1024 * 1024),
+                    desc: "Sets the maximum byte size of coalesced column ranges that can be read from storage in a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -520,6 +519,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=2)),
                 }),
+                ("enable_partitioned_count_distinct", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Counts the distinct values of one integer, Date, Timestamp or string column on a single node, in total or per group of integer, Date or Timestamp columns that pack into 64 bits, strings by their 128-bit hash, by routing the values and groups by their hash to buckets whose hash sets fit in the CPU cache, so that only the counts of the buckets are summed. Spills the routed values under the memory limits of the aggregation.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("join_spilling_memory_ratio", DefaultSettingValue {
                     value: UserSettingValue::UInt64(60),
                     desc: "Sets the maximum memory ratio in bytes that hash join can use before spilling data to storage during query execution, 0 is unlimited",
@@ -579,6 +585,13 @@ impl DefaultSettings {
                 ("enable_mutation_block_id_repartition", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable local block_id repartition before row fetch in join-based mutations (MERGE INTO, UPDATE...FROM) to reduce duplicate block reads.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_mutation_in_place_update", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1075,7 +1088,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during horizontal multiway recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1083,6 +1096,13 @@ impl DefaultSettings {
                 ("enable_recluster_multiway_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enable streaming multiway merge for horizontal recluster MergeBlocks tasks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_range_recluster", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1698,7 +1718,7 @@ impl DefaultSettings {
                     range: None,
                 }),
                 ("enable_condition_cache", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
@@ -1721,6 +1741,13 @@ impl DefaultSettings {
                 ("vector_search_ef", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

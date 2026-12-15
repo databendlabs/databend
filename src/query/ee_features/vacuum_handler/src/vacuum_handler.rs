@@ -36,6 +36,7 @@ pub trait VacuumHandler: Sync + Send {
 
     async fn do_vacuum_drop_tables(
         &self,
+        ctx: Arc<dyn TableContext>,
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
@@ -88,12 +89,13 @@ impl VacuumHandlerWrapper {
     #[async_backtrace::framed]
     pub async fn do_vacuum_drop_tables(
         &self,
+        ctx: Arc<dyn TableContext>,
         threads_nums: usize,
         tables: Vec<TableInfo>,
         safe_clone_table_ids: HashSet<u64>,
     ) -> VacuumDropTablesResult {
         self.handler
-            .do_vacuum_drop_tables(threads_nums, tables, safe_clone_table_ids)
+            .do_vacuum_drop_tables(ctx, threads_nums, tables, safe_clone_table_ids)
             .await
     }
 

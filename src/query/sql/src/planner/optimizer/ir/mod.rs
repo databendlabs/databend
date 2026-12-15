@@ -42,6 +42,7 @@ pub use expr::Side;
 pub use expr::VisitAction;
 pub use group::Group;
 pub use group::GroupState;
+pub(crate) use group::RequiredColumns;
 pub use memo::Memo;
 pub use mutation_plan::MutationPlan;
 pub use property::Distribution;

@@ -140,11 +140,6 @@ impl MutationExpression {
                     !column_entry.is_stream_column()
                 });
 
-                // Add source table columns to required columns.
-                for column_index in source_context.column_set().iter() {
-                    required_columns.insert(*column_index);
-                }
-
                 // When there is "update *" or "insert *", prepare all source columns.
                 let all_source_columns = Self::all_source_columns(
                     *has_star_clause,
@@ -184,11 +179,15 @@ impl MutationExpression {
                 target_s_expr =
                     Self::update_target_scan(&target_s_expr, is_lazy_table, update_stream_columns)?;
 
+                if !is_lazy_table && *mutation_strategy != MutationStrategy::NotMatchedOnly {
+                    required_columns.extend(target_context.column_set());
+                }
+
                 // Construct join, we use _row_id to check duplicate join rows.
                 let (join_s_expr, bind_context) = binder
                     .bind_merge_into_join(
                         bind_context,
-                        target_context.clone(),
+                        target_context,
                         source_context,
                         target_s_expr,
                         source_s_expr,
@@ -201,12 +200,6 @@ impl MutationExpression {
                         JoinCondition::On(Box::new(match_expr.clone())),
                     )
                     .await?;
-
-                if !is_lazy_table {
-                    for column_index in bind_context.column_set().iter() {
-                        required_columns.insert(*column_index);
-                    }
-                }
 
                 Ok(MutationExpressionBindResult {
                     input: join_s_expr,

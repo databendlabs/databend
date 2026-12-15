@@ -208,6 +208,7 @@ impl From<std::io::Error> for ErrorCode {
         match error.kind() {
             ErrorKind::NotFound => ErrorCode::StorageNotFound(msg),
             ErrorKind::PermissionDenied => ErrorCode::StoragePermissionDenied(msg),
+            ErrorKind::OutOfMemory => ErrorCode::MemoryExceedsLimit(msg),
             _ => ErrorCode::StorageOther(msg),
         }
     }

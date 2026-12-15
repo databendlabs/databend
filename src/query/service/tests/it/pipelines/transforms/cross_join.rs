@@ -335,7 +335,7 @@ async fn test_cross_join_unfiltered_nullable_payload_and_projection() -> anyhow:
     for spill in [false, true] {
         let probe = int_block(vec![1, 1]);
         let build = DataBlock::new_from_columns(vec![
-            Int64Type::from_data((0..19).collect()),
+            Int64Type::from_data(0..19),
             Int64Type::from_opt_data(
                 (0..19)
                     .map(|v| (v % 2 == 0).then_some(v))

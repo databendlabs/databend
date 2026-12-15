@@ -26,6 +26,7 @@ lint:
 	python3 ./scripts/ci/ci-check-column-id-casts.py
 	python3 ./scripts/ci/ci-check-stateless-naming.py
 	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-runtime-usage.py
 	python3 ./scripts/ci/ci-check-doc-links.py
 	# Python file formatter(make setup to install)
 	# ruff format tests/
@@ -41,6 +42,7 @@ lint-fast:
 	python3 ./scripts/ci/ci-check-column-id-casts.py
 	python3 ./scripts/ci/ci-check-stateless-naming.py
 	python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
+	python3 ./scripts/ci/ci-check-runtime-usage.py
 	python3 ./scripts/ci/ci-check-doc-links.py
 	python3 ./scripts/ci/test_ci_linters.py
 	python3 ./.github/scripts/test_check_pr_quality.py

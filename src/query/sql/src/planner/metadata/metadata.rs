@@ -103,6 +103,9 @@ pub struct Metadata {
     next_join_runtime_filter_key: usize,
     next_logical_recursive_cte_id: u32,
     next_materialized_cte_id: usize,
+    /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
+    /// preserved so query result cache invalidation still tracks mutations on those tables.
+    folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
 }
 
 impl Metadata {
@@ -122,6 +125,15 @@ impl Metadata {
 
     pub fn tables(&self) -> &[TableEntry] {
         self.tables.as_slice()
+    }
+
+    pub fn add_folded_source_tables(&mut self, indexes: &[IndexType]) {
+        self.folded_source_table_indexes
+            .extend(indexes.iter().copied());
+    }
+
+    pub fn folded_source_table_indexes(&self) -> &std::collections::BTreeSet<IndexType> {
+        &self.folded_source_table_indexes
     }
 
     /// Return the logical source table IDs referenced by the query.

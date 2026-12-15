@@ -594,9 +594,8 @@ fn test_like_filter_operand_order() -> databend_common_exception::Result<()> {
                 true,
             );
             let actual = executor.filter(block.clone())?;
-            let expected = StringType::from_opt_data(
-                expected_indices.iter().map(|&idx| values[idx]).collect(),
-            );
+            let expected =
+                StringType::from_opt_data(expected_indices.iter().map(|&idx| values[idx]));
             assert_eq!(actual.num_rows(), expected_indices.len(), "{sql}");
             assert_eq!(
                 actual.get_by_offset(0).as_column().unwrap(),
@@ -661,9 +660,8 @@ fn test_empty_string_filter() -> databend_common_exception::Result<()> {
                 true,
             );
             let actual = executor.filter(block.clone())?;
-            let expected = StringType::from_opt_data(
-                expected_indices.iter().map(|&idx| values[idx]).collect(),
-            );
+            let expected =
+                StringType::from_opt_data(expected_indices.iter().map(|&idx| values[idx]));
             assert_eq!(
                 actual.get_by_offset(0).as_column().unwrap(),
                 &expected,

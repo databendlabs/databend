@@ -2654,7 +2654,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             let mut presign_stmt = PresignStmt {
                 action: action.unwrap_or_default(),
                 location,
-                expire: Duration::from_secs(3600),
+                expire: None,
                 content_type: None,
             };
             for opt in opts {
@@ -3355,7 +3355,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             ).parse(i),
         REMOVE => rule!(#remove_stage: "`REMOVE @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),
-        PRESIGN => rule!(#presign: "`PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = 3600]`"
+        PRESIGN => rule!(#presign: "`PRESIGN [{DOWNLOAD | UPLOAD}] <location> [EXPIRE = <seconds>]`"
             ).parse(i),
         CALL => rule!(
             #call: "`CALL <procedure_name>(<parameter>, ...)`"

@@ -287,6 +287,7 @@ impl IPhysicalPlan for HashJoin {
                     | JoinType::RightSingle
                     | JoinType::RightSemi
                     | JoinType::RightAnti
+                    | JoinType::Full
             )
             && experimental_new_join
         {
@@ -1213,6 +1214,8 @@ impl PhysicalPlanBuilder {
             &self.metadata,
             join,
             s_expr,
+            &probe_schema,
+            &build_schema,
             &right_join_conditions,
         )
         .await?;

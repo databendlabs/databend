@@ -107,6 +107,7 @@ pub(super) async fn optimize_mutation(
         input,
         schema,
     } = PreparedMutation::prepare(opt_ctx.clone(), &s_expr).await?;
+    opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
     let mut planned_input = plan_input(opt_ctx.clone(), input.clone(), false).await?;
 
     // Apply the mutation consumer policy until requirements are part of
@@ -170,7 +171,22 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update => {
+            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
+            // target row kept on the node that scanned it, all the matched rows of a target
+            // block are on that node.
+            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
+                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
+                if broadcast_to_shuffle.matcher.matches(&planned_input)
+                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
+                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
+                {
+                    mutation.row_id_shuffle = false;
+                }
+            }
+            planned_input
+        }
+        MutationType::Delete => planned_input,
     };
 
     Ok(Plan::DataMutation {
@@ -202,6 +218,9 @@ fn prepare_empty_input(input: &SExpr, mutation: &mut Mutation) {
                         update: None,
                     }];
                     mutation.can_try_update_column_only = false;
+                    if mutation.mutation_type == MutationType::Merge {
+                        mutation.refresh_merge_required_columns();
+                    }
                     break;
                 }
             }

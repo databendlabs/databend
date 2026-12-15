@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use databend_common_ast::ast::Engine;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -34,23 +32,17 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::infer_schema_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_meta_app::schema::CreateOption;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::always_callback;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
 use databend_common_sql::Symbol;
-use databend_common_sql::plans::CreateTablePlan;
 use databend_common_storages_basic::RecursiveCteMemoryTable;
-use databend_storages_common_table_meta::table::OPT_KEY_RECURSIVE_CTE;
 use futures_util::TryStreamExt;
 use md5::Digest;
 use md5::Md5;
 
-use crate::interpreters::CreateTableInterpreter;
-use crate::interpreters::Interpreter;
 use crate::interpreters::QueryFinishHooks;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanCast;
@@ -61,12 +53,10 @@ use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelinePullingExecutor;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContextCte;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextRuntimeFilter;
 use crate::sessions::TableContextSettings;
-use crate::sessions::TableContextTableAccess;
 use crate::stream::PullingExecutorStream;
 
 // The whole recursive cte as source.
@@ -97,7 +87,7 @@ impl TransformRecursiveCteSource {
     ) -> Result<ProcessorPtr> {
         let mut union_plan = union_plan;
 
-        // Recursive CTE uses internal MEMORY tables addressed by name in the current database.
+        // Recursive CTE uses query-private MEMORY tables addressed by name in the query context.
         // Use a stable per-query/per-plan prefix so duplicated recursive sources produced by
         // decorrelation can reuse the same internal tables and cached outputs.
         let rcte_prefix = make_rcte_prefix(&ctx, &union_plan)?;
@@ -190,17 +180,9 @@ impl TransformRecursiveCteSource {
         let mut cte_scan_tables = vec![];
         let plan = if recursive_step == 0 {
             // Find all cte scan in the union right child plan, then create memory table for them.
-            create_memory_table_for_cte_scan(&ctx, &union_plan.right).await?;
-            // Cache cte scan tables, avoid to get them from catalog every time.
+            create_memory_table_for_cte_scan(&ctx, &union_plan.right)?;
             for table_name in union_plan.cte_scan_names.iter() {
-                let table = ctx
-                    .get_table(
-                        &ctx.get_current_catalog(),
-                        &ctx.get_current_database(),
-                        table_name,
-                    )
-                    .await?;
-                cte_scan_tables.push(table);
+                cte_scan_tables.push(ctx.get_recursive_cte_table(table_name)?);
             }
             union_plan.left.clone()
         } else {
@@ -418,18 +400,11 @@ impl TransformRecursiveCteSource {
     }
 
     async fn try_prepare_cached_replay(&mut self) -> Result<bool> {
-        create_memory_table_for_cte_scan(&self.ctx, &self.union_plan.right).await?;
+        create_memory_table_for_cte_scan(&self.ctx, &self.union_plan.right)?;
         if self.cte_scan_tables.is_empty() {
             for table_name in self.union_plan.cte_scan_names.iter() {
-                let table = self
-                    .ctx
-                    .get_table(
-                        &self.ctx.get_current_catalog(),
-                        &self.ctx.get_current_database(),
-                        table_name,
-                    )
-                    .await?;
-                self.cte_scan_tables.push(table);
+                self.cte_scan_tables
+                    .push(self.ctx.get_recursive_cte_table(table_name)?);
             }
         }
 
@@ -578,23 +553,9 @@ impl TransformRecursiveCteSource {
     }
 }
 
-async fn create_memory_table_for_cte_scan(
-    ctx: &Arc<QueryContext>,
-    plan: &PhysicalPlan,
-) -> Result<()> {
+fn create_memory_table_for_cte_scan(ctx: &Arc<QueryContext>, plan: &PhysicalPlan) -> Result<()> {
     struct CollectMemoryTable {
         ctx: Arc<QueryContext>,
-        plans: Vec<CreateTablePlan>,
-    }
-
-    impl CollectMemoryTable {
-        pub fn create(ctx: Arc<QueryContext>) -> Box<dyn PhysicalPlanVisitor> {
-            Box::new(CollectMemoryTable { ctx, plans: vec![] })
-        }
-
-        pub fn take(&mut self) -> Vec<CreateTablePlan> {
-            std::mem::take(&mut self.plans)
-        }
     }
 
     impl PhysicalPlanVisitor for CollectMemoryTable {
@@ -615,64 +576,19 @@ async fn create_memory_table_for_cte_scan(
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let schema = TableSchemaRefExt::create(table_fields);
-
-                let mut options = BTreeMap::new();
-                options.insert(OPT_KEY_RECURSIVE_CTE.to_string(), "1".to_string());
-                self.plans.push(CreateTablePlan {
-                    schema,
-                    create_option: CreateOption::CreateIfNotExists,
-                    tenant: Tenant {
-                        tenant: self.ctx.get_tenant().tenant,
-                    },
-                    catalog: self.ctx.get_current_catalog(),
-                    database: self.ctx.get_current_database(),
-                    table: recursive_cte_scan.table_name.clone(),
-                    engine: Engine::Memory,
-                    engine_options: Default::default(),
-                    table_properties: Default::default(),
-                    table_partition: None,
-                    storage_params: None,
-                    options,
-                    field_comments: vec![],
-                    field_stats_truncate_len: vec![],
-                    cluster_key: None,
-                    ttl: None,
-                    as_select: None,
-                    table_indexes: None,
-                    table_constraints: None,
-                    clone: None,
-                    attached_columns: None,
-                    index_user_dictionaries: None,
-                });
+                self.ctx.get_or_create_recursive_cte_table(
+                    &recursive_cte_scan.table_name,
+                    TableSchemaRefExt::create(table_fields),
+                )?;
             }
 
             Ok(())
         }
     }
 
-    let mut visitor = CollectMemoryTable::create(ctx.clone());
-    plan.visit(&mut visitor)?;
-
-    let create_table_plans = {
-        let visitor = visitor
-            .as_any()
-            .downcast_mut::<CollectMemoryTable>()
-            .unwrap();
-        visitor.take()
-    };
-
-    for create_table_plan in create_table_plans {
-        let table_name = create_table_plan.table.clone();
-        let database_name = create_table_plan.database.clone();
-        let create_table_interpreter =
-            CreateTableInterpreter::try_create(ctx.clone(), create_table_plan)?;
-        create_table_interpreter.execute2().await?;
-        let catalog_name = ctx.get_current_catalog();
-        ctx.add_recursive_cte_temp_table(&catalog_name, &database_name, &table_name);
-    }
-
-    Ok(())
+    let mut visitor: Box<dyn PhysicalPlanVisitor> =
+        Box::new(CollectMemoryTable { ctx: ctx.clone() });
+    plan.visit(&mut visitor)
 }
 
 fn project_block(

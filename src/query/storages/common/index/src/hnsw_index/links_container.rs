@@ -15,7 +15,7 @@
 
 // Ported from qdrant `lib/segment/src/index/hnsw_index/links_container.rs`
 // (v1.20.0, "Heuristic optimization", qdrant#6501), with the redundancy test of
-// qdrant#10239. Unlike qdrant, the first link is also marked as processed.
+// qdrant#10239. This implementation also marks the first link as processed.
 
 use std::cell::Cell;
 use std::iter::Copied;

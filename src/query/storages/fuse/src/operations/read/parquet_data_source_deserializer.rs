@@ -275,7 +275,10 @@ impl DeserializeDataTransform {
 
         // Fill `BlockMetaIndex` as `DataBlock.meta` if query internal columns,
         // `TransformAddInternalColumns` will generate internal columns using `BlockMetaIndex` in next pipeline.
-        let offsets = if self.block_meta_options.query_internal_columns {
+        // Stream columns number the rows by these offsets too.
+        let offsets = if self.block_meta_options.query_internal_columns
+            || self.block_meta_options.update_stream_columns
+        {
             bitmap_selection.as_ref().map(selected_row_offsets)
         } else {
             None

@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::meta::ClusterStatistics;
 use crate::meta::ColumnStatistics;
 use crate::meta::CompactSegmentInfo;
+use crate::meta::PackedVectorColumnStatistics;
 use crate::meta::SegmentStatistics;
 use crate::meta::SpatialStatistics;
 use crate::meta::VectorColumnStatistics;
@@ -56,6 +57,8 @@ pub type StatisticsOfColumns = HashMap<ColumnId, ColumnStatistics>;
 pub type StatisticsOfSpatialColumns = HashMap<ColumnId, SpatialStatistics>;
 pub type StatisticsOfVectorColumns =
     HashMap<(ColumnId, VectorDistanceType), VectorColumnStatistics>;
+pub type PackedStatisticsOfVectorColumns =
+    HashMap<(ColumnId, VectorDistanceType), PackedVectorColumnStatistics>;
 pub type BlockHLL = HashMap<ColumnId, MetaHLL>;
 pub type BlockTopN = HashMap<ColumnId, ColumnTopN>;
 pub type BlockCountMinSketch = HashMap<ColumnId, ColumnCountMinSketch>;
@@ -716,7 +719,7 @@ impl ColumnCountMinSketch {
     }
 
     pub fn add_with_count(&mut self, scalar: ScalarRef<'_>, count: u64) {
-        if count == 0 || matches!(scalar, ScalarRef::Null) || self.width == 0 || self.depth == 0 {
+        if count == 0 || matches!(scalar, ScalarRef::Null) || !self.has_valid_shape() {
             return;
         }
 
@@ -731,7 +734,7 @@ impl ColumnCountMinSketch {
 
     pub fn estimate(&self, scalar: &Scalar) -> Option<u64> {
         let scalar = scalar.as_ref();
-        if matches!(scalar, ScalarRef::Null) || self.width == 0 || self.depth == 0 {
+        if matches!(scalar, ScalarRef::Null) || !self.has_valid_shape() {
             return None;
         }
 
@@ -744,6 +747,13 @@ impl ColumnCountMinSketch {
 
     pub fn is_empty(&self) -> bool {
         self.counters.iter().all(|counter| *counter == 0)
+    }
+
+    // A decoded sketch is untrusted, and `depth` bounds the loops over it.
+    fn has_valid_shape(&self) -> bool {
+        self.width > 0
+            && self.depth > 0
+            && self.width.checked_mul(self.depth) == Some(self.counters.len())
     }
 
     pub fn error_bound(&self, total_count: u64) -> u64 {
@@ -1458,6 +1468,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![31, 74, 181, 224]
         );
+    }
+
+    #[test]
+    fn count_min_sketch_ignores_decoded_sketch_with_invalid_shape() {
+        let scalar = uint_scalar(7);
+        for (width, depth, len) in [(1, usize::MAX, 1), (usize::MAX, 2, 1), (0, 5, 0), (4, 0, 0)] {
+            let mut sketch = ColumnCountMinSketch {
+                width,
+                depth,
+                counters: vec![1; len],
+            };
+            assert_eq!(sketch.estimate(&scalar), None);
+            sketch.add_with_count(scalar.as_ref(), 1);
+            assert_eq!(sketch.counters, vec![1; len]);
+        }
     }
 
     #[test]

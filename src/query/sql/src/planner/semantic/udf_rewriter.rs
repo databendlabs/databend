@@ -75,7 +75,7 @@ impl UdfRewriter {
             for child in s_expr.children.iter() {
                 children.push(Arc::new(self.rewrite(child)?));
             }
-            s_expr.children = children;
+            s_expr = s_expr.replace_children(children);
         }
 
         // Rewrite Udf and its arguments as derived column.

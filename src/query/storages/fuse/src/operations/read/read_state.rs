@@ -1090,8 +1090,8 @@ impl ReadState {
                             .map_or(part.nums_rows, |s| s.len() - s.null_count());
                         let mut late_bits = MutableBitmap::with_capacity(expected_rows);
                         let mut any_late_filtered = false;
-                        let mut kept_pre =
-                            (!pre_output_indices.is_empty()).then(BlockQueue::default);
+                        let mut kept_pre = (!pre_output_indices.is_empty())
+                            .then(|| BlockCoalescer::new(Some(self.batch_rows)));
                         {
                             let mut filter_eval = FilterEvaluator {
                                 filter: self.prewhere_executor.as_mut(),
@@ -1109,14 +1109,14 @@ impl ReadState {
                                     }
                                     None => late_bits.extend_constant(piece_len, true),
                                 }
-                                if let Some(queue) = kept_pre.as_mut()
+                                if let Some(coalescer) = kept_pre.as_mut()
                                     && let Some(kept) = project_and_filter(
                                         piece,
                                         Some(pre_output_indices),
                                         piece_sel.as_ref(),
                                     )?
                                 {
-                                    queue.push(kept);
+                                    coalescer.push(kept)?;
                                 }
                                 Ok(())
                             })? {}
@@ -1130,6 +1130,7 @@ impl ReadState {
                             }),
                             None => any_late_filtered.then(|| late_bits.into()),
                         };
+                        let kept_pre = kept_pre.map(BlockCoalescer::finish).transpose()?;
                         let assembler = RemainAssembler::Merge {
                             kept_pre,
                             sources: merge_sources.clone(),
@@ -1289,8 +1290,9 @@ fn filter_early_stage(
             Some(&RowSelection::from(candidates)),
             Some(&mut early.field_levels),
         )?;
+        let block = block.maybe_gc();
         let bytes = estimate_block_bytes(
-            block.memory_size(),
+            block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
             raw_bytes,
@@ -1431,8 +1433,9 @@ fn deserialize_selected(
             Some(&RowSelection::from(selection)),
             Some(field_levels),
         )?;
+        let block = block.maybe_gc();
         *bytes += estimate_block_bytes(
-            block.memory_size(),
+            block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
             raw_bytes,
@@ -1702,7 +1705,7 @@ impl PreStage {
 
         let (surviving, idx_slice) = if self.pushed_down {
             debug_assert!(self.index_selection.is_none());
-            ((batch_len > 0).then_some(batch), None)
+            ((batch_len > 0).then(|| batch.maybe_gc()), None)
         } else {
             let batch_start = self.row_offset;
             self.row_offset += batch_len;
@@ -1842,7 +1845,7 @@ impl BlockBatches {
                 stage.decoded_rows += batch_len;
 
                 let surviving = if stage.pushed_down {
-                    (batch_len > 0).then_some(batch)
+                    (batch_len > 0).then(|| batch.maybe_gc())
                 } else {
                     let slice = stage
                         .selection

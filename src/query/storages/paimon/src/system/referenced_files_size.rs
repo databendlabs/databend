@@ -35,12 +35,12 @@ pub async fn read(table: &paimon::Table) -> Result<DataBlock> {
     summaries.sort_by(|a, b| a.source.cmp(&b.source));
 
     Ok(DataBlock::new_from_columns(vec![
-        StringType::from_data(summaries.iter().map(|s| s.source.as_str()).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.manifest_file_count).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.manifest_file_size).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.data_file_count).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.data_file_size).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.index_file_count).collect()),
-        Int64Type::from_data(summaries.iter().map(|s| s.index_file_size).collect()),
+        StringType::from_data(summaries.iter().map(|s| s.source.as_str())),
+        Int64Type::from_data(summaries.iter().map(|s| s.manifest_file_count)),
+        Int64Type::from_data(summaries.iter().map(|s| s.manifest_file_size)),
+        Int64Type::from_data(summaries.iter().map(|s| s.data_file_count)),
+        Int64Type::from_data(summaries.iter().map(|s| s.data_file_size)),
+        Int64Type::from_data(summaries.iter().map(|s| s.index_file_count)),
+        Int64Type::from_data(summaries.iter().map(|s| s.index_file_size)),
     ]))
 }

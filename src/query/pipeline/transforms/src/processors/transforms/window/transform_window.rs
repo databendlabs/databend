@@ -3105,7 +3105,7 @@ mod tests {
             let blocks = rows
                 .chunks(block_rows)
                 .map(|chunk| {
-                    let tenants = Int32Type::from_data(chunk.iter().map(|r| r.0).collect());
+                    let tenants = Int32Type::from_data(chunk.iter().map(|r| r.0));
                     let validity: Bitmap = chunk.iter().map(|r| r.1.is_some()).collect();
                     let keys = StringType::from_data(
                         chunk
