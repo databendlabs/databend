@@ -644,6 +644,80 @@ SELECT id, v FROM t_auto_add ORDER BY v
 statement ok
 DROP TABLE t_auto_add
 
+# Sources with many parts, so a cluster runs the SELECT on every node. The values must
+# still come from one counter.
+statement ok
+SET max_block_size = 10
+
+statement ok
+CREATE TEMP TABLE t_auto_insert(id INT AUTOINCREMENT (7, 1) ORDER, v INT)
+
+statement ok
+INSERT INTO t_auto_insert(v) SELECT number FROM numbers(200)
+
+query III
+SELECT count(*), count(DISTINCT id), min(id) FROM t_auto_insert
+----
+200 200 7
+
+statement ok
+SET enable_distributed_replace_into = 1
+
+statement ok
+CREATE TEMP TABLE t_auto_replace(id INT AUTOINCREMENT (7, 1) ORDER, v INT)
+
+statement ok
+REPLACE INTO t_auto_replace(v) ON (v) SELECT number FROM numbers(200)
+
+query III
+SELECT count(*), count(DISTINCT id), min(id) FROM t_auto_replace
+----
+200 200 7
+
+statement ok
+UNSET enable_distributed_replace_into
+
+statement ok
+UNSET max_block_size
+
+statement ok
+CREATE OR REPLACE STAGE st_temp_auto FILE_FORMAT = (TYPE = PARQUET)
+
+statement ok
+COPY INTO @st_temp_auto FROM (SELECT number AS v FROM numbers(50)) FILE_FORMAT = (TYPE = PARQUET)
+
+statement ok
+COPY INTO @st_temp_auto FROM (SELECT number + 50 AS v FROM numbers(50)) FILE_FORMAT = (TYPE = PARQUET)
+
+statement ok
+COPY INTO @st_temp_auto FROM (SELECT number + 100 AS v FROM numbers(50)) FILE_FORMAT = (TYPE = PARQUET)
+
+statement ok
+COPY INTO @st_temp_auto FROM (SELECT number + 150 AS v FROM numbers(50)) FILE_FORMAT = (TYPE = PARQUET)
+
+statement ok
+CREATE TEMP TABLE t_auto_copy(id INT AUTOINCREMENT (7, 1) ORDER, v INT)
+
+statement ok
+COPY INTO t_auto_copy(v) FROM @st_temp_auto FILE_FORMAT = (TYPE = PARQUET)
+
+query III
+SELECT count(*), count(DISTINCT id), min(id) FROM t_auto_copy
+----
+200 200 7
+
+statement ok
+DROP TABLE t_auto_insert
+
+statement ok
+DROP TABLE t_auto_replace
+
+statement ok
+DROP TABLE t_auto_copy
+
+statement ok
+DROP STAGE st_temp_auto
+
 # A step whose delta overflows is rejected instead of moving the counter back.
 statement ok
 CREATE TEMP TABLE t_auto_overflow(id INT AUTOINCREMENT (0, 9223372036854775807) ORDER, v INT)
