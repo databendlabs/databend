@@ -1033,7 +1033,7 @@ async fn remove_data_for_dropped_table(
 }
 
 async fn remove_index_for_dropped_table(
-    kv_api: &(impl kvapi::KVApi<Error = MetaError> + IndexApi + ?Sized),
+    kv_api: &(impl IndexApi<Error = MetaError> + ?Sized),
     tenant: &Tenant,
     table_id: &TableId,
     txn: &mut TxnRequest,

@@ -40,6 +40,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use log::debug;
 use log::info;
 use opendal::Operator;
@@ -105,6 +106,7 @@ pub(super) fn build_virtual_column_state(
     segment_idx: usize,
     write_settings: &WriteSettings,
     block_location: &Location,
+    table_meta_timestamps: Option<TableMetaTimestamps>,
     block: DataBlock,
 ) -> Result<VirtualColumnState> {
     let mut vc_builder = match segment_layouts.get(&segment_idx) {
@@ -115,7 +117,7 @@ pub(super) fn build_virtual_column_state(
     };
     vc_builder.add_block(&block)?;
     drop(block);
-    vc_builder.finalize(write_settings, block_location)
+    vc_builder.finalize_with_timestamps(write_settings, block_location, table_meta_timestamps)
 }
 
 /// Writes non-empty serialized `_vb_v2` Parquet bytes to object storage,
@@ -212,6 +214,7 @@ pub struct BuildVirtualColumnTransform {
     write_settings: WriteSettings,
     builder_template: VirtualColumnBuilder,
     segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+    table_meta_timestamps: Option<TableMetaTimestamps>,
 }
 
 impl BuildVirtualColumnTransform {
@@ -222,6 +225,7 @@ impl BuildVirtualColumnTransform {
         write_settings: WriteSettings,
         builder_template: VirtualColumnBuilder,
         segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
@@ -230,6 +234,7 @@ impl BuildVirtualColumnTransform {
             write_settings,
             builder_template,
             segment_layouts,
+            table_meta_timestamps,
         }
     }
 }
@@ -271,6 +276,7 @@ impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnTransfo
             index.segment_idx,
             &self.write_settings,
             &block_meta.location,
+            self.table_meta_timestamps,
             block,
         )?;
         Ok(vec![DataBlock::empty_with_meta(Box::new(
@@ -393,6 +399,7 @@ mod tests {
             0,
             &write_settings,
             &("1/b/b0.parquet".to_string(), 0),
+            None,
             block,
         )?;
         let draft = write_virtual_column_sidecar(&operator, state).await?;
@@ -411,6 +418,7 @@ mod tests {
             99,
             &write_settings,
             &("1/b/b1.parquet".to_string(), 0),
+            None,
             scalar_block,
         )?;
         assert!(empty_state.data.is_empty());

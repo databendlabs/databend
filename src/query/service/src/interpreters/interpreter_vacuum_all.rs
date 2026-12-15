@@ -193,17 +193,18 @@ impl Interpreter for VacuumAllInterpreter {
             .execute2()
             .await?;
 
-            // Phase 2: virtual column sidecars (`_vb/` and `_vb_v2/`).
-            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
-            self.vacuum_virtual_columns(&catalog).await?;
-
-            // Phase 3: dropped tables and databases (data + metadata).
+            // Phase 2: dropped tables and databases (data + metadata + clone-group unbinding).
             VacuumDropTablesInterpreter::try_create(self.ctx.clone(), VacuumDropTablePlan {
                 catalog: self.plan.catalog.clone(),
                 database: String::new(),
             })?
             .execute2()
             .await?;
+
+            // Phase 3: virtual column sidecars (`_vb/` and `_vb_v2/`), after Phase 1 pruned
+            // expired owner snapshots and Phase 2 released soft-dropped clone bindings.
+            let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
+            self.vacuum_virtual_columns(&catalog).await?;
 
             // Phase 4: dropped/replaced table indexes across all index types.
             let table_ctx: Arc<dyn TableContext> = self.ctx.clone();

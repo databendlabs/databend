@@ -63,6 +63,8 @@ pub enum RefreshKind {
         segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
         #[serde(skip, default)]
         presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+        #[serde(default)]
+        table_meta_timestamps: Option<TableMetaTimestamps>,
     },
     TableIndex {
         /// Sorted active index names aligned with `IndexRefreshPartInfo::missing`.
@@ -207,6 +209,7 @@ impl IPhysicalPlan for RefreshSource {
             RefreshKind::VirtualColumn {
                 segment_layouts,
                 presampled_blocks,
+                table_meta_timestamps,
             } => {
                 // Release sampled blocks reshuffled to remote nodes immediately before Stage 1.
                 retain_local_presampled_blocks(presampled_blocks, &self.parts);
@@ -248,6 +251,7 @@ impl IPhysicalPlan for RefreshSource {
                     max_threads,
                 )?;
                 // Stage 2 (Sync CPU): decompress + zero-copy virtual-column Parquet build.
+                let table_meta_timestamps = *table_meta_timestamps;
                 builder.main_pipeline.add_block_meta_transformer(|| {
                     BuildVirtualColumnTransform::create(
                         builder.ctx.clone(),
@@ -256,6 +260,7 @@ impl IPhysicalPlan for RefreshSource {
                         write_settings.clone(),
                         builder_template.clone(),
                         segment_layouts.clone(),
+                        table_meta_timestamps,
                     )
                 });
                 // Stage 3 (Async I/O): upload `_vb_v2` sidecars and emit `MutationLogs`.
@@ -462,6 +467,10 @@ mod tests {
                     "1/b/b0.parquet".to_string(),
                     DataBlock::empty(),
                 )]))),
+                table_meta_timestamps: Some(TableMetaTimestamps::new(
+                    None,
+                    chrono::Duration::hours(1),
+                )),
             },
         });
 
@@ -473,10 +482,12 @@ mod tests {
             RefreshKind::VirtualColumn {
                 segment_layouts,
                 presampled_blocks,
+                table_meta_timestamps,
             } => {
                 assert_eq!(segment_layouts[&0].direct_paths[0].path, "price");
                 // `#[serde(skip, default)]` ensures presampled blocks are never serialized over Flight.
                 assert!(presampled_blocks.lock().is_empty());
+                assert!(table_meta_timestamps.is_some());
             }
             RefreshKind::TableIndex { .. } => panic!("expected VirtualColumn kind"),
         }

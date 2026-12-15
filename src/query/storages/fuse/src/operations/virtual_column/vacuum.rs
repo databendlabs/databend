@@ -31,6 +31,7 @@ use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
 use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
 use futures_util::TryStreamExt;
 use log::info;
@@ -220,40 +221,44 @@ fn filter_expired_virtual_column_v2_candidates(
     latest_snapshot_timestamp: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
-    let (cutoff, inclusive) = match policy {
-        RetentionPolicy::ByTimePeriod(d) if d.is_zero() => {
-            (latest_snapshot_timestamp.unwrap_or(now), true)
-        }
-        RetentionPolicy::ByTimePeriod(d) => {
-            let retention_cutoff = now - d;
-            let cutoff =
-                latest_snapshot_timestamp.map_or(retention_cutoff, |ts| min(retention_cutoff, ts));
-            (cutoff, false)
-        }
-        RetentionPolicy::ByNumOfSnapshotsToKeep(_) => {
-            let cutoff =
-                latest_snapshot_timestamp.unwrap_or_else(|| now - ASSUMPTION_MAX_TXN_DURATION);
-            (cutoff, false)
-        }
+    let Some(latest_ts) = latest_snapshot_timestamp else {
+        return Vec::new();
+    };
+    let cutoff = match policy {
+        RetentionPolicy::ByTimePeriod(d) if d.is_zero() => latest_ts,
+        RetentionPolicy::ByTimePeriod(d) => min(now - d, latest_ts),
+        RetentionPolicy::ByNumOfSnapshotsToKeep(_) => latest_ts,
     };
 
     listed_v2_files
         .into_iter()
-        .filter(|path| match try_extract_uuid_v7_timestamp_from_path(path) {
-            Ok(Some(ts)) => {
-                if inclusive {
-                    ts <= cutoff
-                } else {
+        .filter(|path| {
+            let is_vacuum2 = path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(VACUUM2_OBJECT_KEY_PREFIX));
+            match try_extract_uuid_v7_timestamp_from_path(path) {
+                Ok(Some(ts)) if is_vacuum2 => {
+                    // `h`-prefixed sidecars encode `segment_block_timestamp`. Any uncommitted
+                    // writer with `segment_block_timestamp < latest_ts` is rejected on commit
+                    // or rebase by `TableSnapshot::try_new` (`SnapshotTimestampConflict`),
+                    // while any writer that can still commit has `ts >= latest_ts`.
                     ts < cutoff
                 }
-            }
-            Ok(None) => false,
-            Err(error) => {
-                warn!(
-                    "skip virtual column sidecar with unparsable UUID during vacuum: path={}, error={}",
-                    path, error
-                );
-                false
+                Ok(Some(ts)) => {
+                    // Legacy non-`h` sidecars were stamped with wall-clock `Uuid::now_v7()`
+                    // without a future commit lease, so preserve them for
+                    // `ASSUMPTION_MAX_TXN_DURATION` just like legacy blocks and indexes.
+                    ts < cutoff && ts + ASSUMPTION_MAX_TXN_DURATION < now
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    warn!(
+                        "skip virtual column sidecar with unparsable UUID during vacuum: path={}, error={}",
+                        path, error
+                    );
+                    false
+                }
             }
         })
         .collect()
@@ -546,6 +551,7 @@ mod tests {
         use chrono::Duration;
         use chrono::TimeZone;
         use chrono::Utc;
+        use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
         use databend_storages_common_table_meta::meta::uuid_from_date_time;
 
         use super::filter_expired_virtual_column_v2_candidates;
@@ -553,31 +559,43 @@ mod tests {
 
         let now = Utc.with_ymd_and_hms(2025, 2, 10, 12, 0, 0).unwrap();
         let latest_snapshot_ts = now - Duration::seconds(10);
-        let mk_path = |ts| {
+        let mk_h_path = |ts| {
+            format!(
+                "1/42/_vb_v2/{}{}.parquet",
+                VACUUM2_OBJECT_KEY_PREFIX,
+                uuid_from_date_time(ts).as_simple()
+            )
+        };
+        let mk_legacy_path = |ts| {
             format!(
                 "1/42/_vb_v2/{}.parquet",
                 uuid_from_date_time(ts).as_simple()
             )
         };
 
-        let very_old = mk_path(now - Duration::days(2));
-        let before_snapshot = mk_path(latest_snapshot_ts - Duration::seconds(1));
-        let at_snapshot = mk_path(latest_snapshot_ts);
-        let inflight_after_snapshot = mk_path(latest_snapshot_ts + Duration::seconds(2));
+        let very_old_h = mk_h_path(now - Duration::days(2));
+        let before_snapshot_h = mk_h_path(latest_snapshot_ts - Duration::seconds(1));
+        let at_snapshot_h = mk_h_path(latest_snapshot_ts);
+        let inflight_leased_h = mk_h_path(latest_snapshot_ts + Duration::hours(1));
+        let legacy_expired = mk_legacy_path(now - Duration::days(4));
+        let legacy_recent = mk_legacy_path(latest_snapshot_ts - Duration::seconds(5));
         let non_v7_uuid = "1/42/_vb_v2/0123456789abcdef41238123456789ab.parquet".to_string();
         let malformed = "1/42/_vb_v2/not-a-uuid.parquet".to_string();
         let all = vec![
-            very_old.clone(),
-            before_snapshot.clone(),
-            at_snapshot.clone(),
-            inflight_after_snapshot.clone(),
+            very_old_h.clone(),
+            before_snapshot_h.clone(),
+            at_snapshot_h.clone(),
+            inflight_leased_h.clone(),
+            legacy_expired.clone(),
+            legacy_recent.clone(),
             non_v7_uuid,
             malformed,
         ];
 
-        // Zero retention: reclaims sidecars at or before the latest committed snapshot,
-        // while still protecting an in-flight write started after the latest snapshot,
-        // non-v7 UUIDs, and malformed filenames.
+        // Zero retention: reclaims `h`-prefixed sidecars strictly before `latest_snapshot_ts`
+        // (and legacy non-`h` sidecars older than `ASSUMPTION_MAX_TXN_DURATION`), while
+        // preserving uncommitted writers carrying a future `segment_block_timestamp` lease,
+        // recent legacy writers, non-v7 UUIDs, and malformed filenames.
         let zero_retention = filter_expired_virtual_column_v2_candidates(
             all.clone(),
             RetentionPolicy::ByTimePeriod(Duration::zero()),
@@ -585,9 +603,9 @@ mod tests {
             now,
         );
         assert_eq!(zero_retention, vec![
-            very_old.clone(),
-            before_snapshot.clone(),
-            at_snapshot.clone(),
+            very_old_h.clone(),
+            before_snapshot_h.clone(),
+            legacy_expired.clone(),
         ]);
 
         // Positive retention: only sidecars older than min(now - retention, latest_snapshot).
@@ -597,9 +615,13 @@ mod tests {
             Some(latest_snapshot_ts),
             now,
         );
-        assert_eq!(one_day_retention, vec![very_old.clone()]);
+        assert_eq!(one_day_retention, vec![
+            very_old_h.clone(),
+            legacy_expired.clone(),
+        ]);
 
-        // Snapshot-count retention: strictly before latest_snapshot_ts.
+        // Snapshot-count retention: strictly before `latest_snapshot_ts` for `h`-prefixed
+        // sidecars, preserving uncommitted writers with future leases and recent legacy writers.
         let snapshot_count_retention = filter_expired_virtual_column_v2_candidates(
             all.clone(),
             RetentionPolicy::ByNumOfSnapshotsToKeep(1),
@@ -607,12 +629,12 @@ mod tests {
             now,
         );
         assert_eq!(snapshot_count_retention, vec![
-            very_old.clone(),
-            before_snapshot
+            very_old_h,
+            before_snapshot_h,
+            legacy_expired,
         ]);
 
-        // Missing snapshot timestamp under snapshot-count retention falls back to
-        // `now - ASSUMPTION_MAX_TXN_DURATION`, keeping everything newer than 3 days.
+        // Missing snapshot timestamp defers lock-free `_vb_v2` cleanup completely.
         let missing_ts = filter_expired_virtual_column_v2_candidates(
             all,
             RetentionPolicy::ByNumOfSnapshotsToKeep(1),

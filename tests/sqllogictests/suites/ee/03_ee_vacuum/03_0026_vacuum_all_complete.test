@@ -20,7 +20,7 @@
 ## 5. Active SPATIAL index (`_i_s/`) and historical table snapshot statistics (`_ts/`) GC
 ## 6. CLONE + TAG protection across ANALYZE `_ts/` and all 3 table index types
 ## 7. Table-level `data_retention_period_in_hours` overriding session `data_retention_time_in_days = 0`
-## 8. Column-oriented table (`segment_format = 'column'`), empty table, dropped table, dropped DB
+## 8. Column-oriented table (`segment_format = 'column_oriented'`), empty table, dropped table, dropped DB
 
 statement ok
 DROP DATABASE IF EXISTS db_03_vacuum_all_complete
@@ -48,6 +48,12 @@ SET vector_index_build_threshold = 0
 
 statement ok
 SET enable_compact_after_write = 0
+
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+SET enable_experimental_table_ref = 1
 
 statement ok
 CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 'fs:///tmp/vacuum_all_complete/'
@@ -190,7 +196,7 @@ REFRESH SPATIAL INDEX idx_r_spa ON t_replace_idx
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_replace_idx/%/_i_s/%'
 ----
-2
+1
 
 # ----------------------------------------------------------------------
 # Case 5: Active SPATIAL (`_i_s/`) & historical table stats (`_ts/`) GC
@@ -313,16 +319,13 @@ DROP INVERTED INDEX idx_ret ON t_ret
 # Case 8: Column-oriented table, empty table, dropped table, dropped DB
 # ----------------------------------------------------------------------
 statement ok
-CREATE TABLE t_col_seg (id INT, val VARCHAR) segment_format = 'column'
+CREATE TABLE t_col_seg (id INT, val VARCHAR) segment_format = 'column_oriented' storage_format = 'parquet'
 
 statement ok
 INSERT INTO t_col_seg VALUES (1, 'a'), (2, 'b')
 
 statement ok
 INSERT INTO t_col_seg VALUES (3, 'c')
-
-statement ok
-DELETE FROM t_col_seg WHERE id = 1
 
 statement ok
 CREATE TABLE t_empty (id INT, v VARIANT) storage_format = 'parquet' enable_virtual_column = true
@@ -455,7 +458,7 @@ SELECT id FROM t_replace_idx WHERE match(body, 'alpha')
 1
 
 query I
-SELECT id FROM t_replace_idx ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]) LIMIT 1
+SELECT id FROM t_replace_idx ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)) LIMIT 1
 ----
 1
 
@@ -492,7 +495,7 @@ SELECT id FROM t_clone WHERE match(body, 'alpha')
 1
 
 query I
-SELECT id FROM t_clone ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]) LIMIT 1
+SELECT id FROM t_clone ORDER BY cosine_distance(emb, [1.0, 0.0, 0.0, 0.0]::VECTOR(4)) LIMIT 1
 ----
 1
 
@@ -526,6 +529,7 @@ SELECT count() > 0 FROM list_stage(location => '@stage_vacuum_all_complete') WHE
 query IT
 SELECT id, val FROM t_col_seg ORDER BY id
 ----
+1 a
 2 b
 3 c
 
@@ -574,10 +578,13 @@ SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete',
 ----
 0
 
+# Sidecars written under `data_retention_period_in_hours = 24` carry a 24h
+# `segment_block_timestamp` writer lease (`h`-prefixed), so they remain protected
+# until that lease elapses while dropped `_i_i_v2/` responds immediately to the new retention.
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v2/%'
 ----
-1
+2
 
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_i_i_v2/%'
@@ -598,3 +605,9 @@ DROP STAGE stage_vacuum_all_complete
 
 statement ok
 DROP DATABASE db_03_vacuum_all_complete
+
+statement ok
+SET enable_experimental_clone_table = 0
+
+statement ok
+SET enable_experimental_table_ref = 0

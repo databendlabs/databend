@@ -127,6 +127,7 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
                 RefreshKind::VirtualColumn {
                     segment_layouts: planned.segment_layouts,
                     presampled_blocks: planned.presampled_blocks,
+                    table_meta_timestamps: Some(table_meta_timestamps),
                 },
                 vec![],
                 table_meta_timestamps,

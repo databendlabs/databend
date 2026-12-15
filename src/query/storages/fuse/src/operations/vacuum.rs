@@ -54,10 +54,12 @@ use log::warn;
 use opendal::Entry;
 use opendal::ErrorKind;
 use opendal::Operator;
+use uuid::Uuid;
 
 use crate::FuseTable;
 use crate::RetentionPolicy;
 use crate::io::FuseCaches;
+use crate::io::SnapshotCache;
 use crate::io::SnapshotLiteExtended;
 use crate::io::SnapshotsIO;
 use crate::io::TableMetaLocationGenerator;
@@ -112,7 +114,9 @@ pub struct SnapshotGcSelection {
     /// The owner LVT this round publishes: the GC root timestamp.
     pub gc_root_lvt: LeastVisibleTime,
     /// Table snapshot statistics files referenced by protected owner snapshots.
-    pub protected_table_statistics: HashSet<String>,
+    /// `None` when the intermediate snapshot chain between head and `gc_root` could
+    /// not be walked completely, in which case `_ts/` GC must be deferred.
+    pub protected_table_statistics: Option<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -244,7 +248,7 @@ impl FuseTable {
         snapshot_files_to_gc: &mut Vec<String>,
         protected_segments: &mut HashSet<Location>,
         protected_segment_zone_maps: &mut HashSet<String>,
-        protected_table_statistics: &mut HashSet<String>,
+        mut protected_table_statistics: Option<&mut HashSet<String>>,
         policy: CachePolicy,
     ) -> Result<()> {
         let now = Utc::now();
@@ -279,19 +283,21 @@ impl FuseTable {
             }
 
             let tag_snapshot_loc = seq_tag.data.snapshot_loc;
-            if tag_snapshot_loc.as_str() < root_snapshot_location {
-                if let Some(snapshot) = SnapshotsIO::read_snapshot_for_vacuum(
-                    self.get_operator(),
-                    &tag_snapshot_loc,
-                    policy,
-                )
-                .await?
-                {
-                    protected_segments.extend(snapshot.segments.iter().cloned());
-                    protected_segment_zone_maps
-                        .extend(snapshot.segment_zone_map_path().map(str::to_string));
-                    protected_table_statistics.extend(snapshot.table_statistics_location());
+            if let Some(snapshot) = SnapshotsIO::read_snapshot_for_vacuum(
+                self.get_operator(),
+                &tag_snapshot_loc,
+                policy,
+            )
+            .await?
+            {
+                protected_segments.extend(snapshot.segments.iter().cloned());
+                protected_segment_zone_maps
+                    .extend(snapshot.segment_zone_map_path().map(str::to_string));
+                if let Some(stats) = protected_table_statistics.as_deref_mut() {
+                    stats.extend(snapshot.table_statistics_location());
                 }
+            }
+            if tag_snapshot_loc.as_str() < root_snapshot_location {
                 protected_snapshot_locs.insert(tag_snapshot_loc);
             }
         }
@@ -1176,6 +1182,7 @@ impl FuseTable {
         let version = TableMetaLocationGenerator::snapshot_version(&latest_location);
         let mut protected_table_statistics = HashSet::new();
         protected_table_statistics.extend(latest_snapshot.table_statistics_location());
+        let mut stats_mark_complete = true;
         let (gc_root_path, selected_root) = if is_vacuum_all {
             (latest_location, Some((latest_snapshot, version)))
         } else if let Some(lvt) = respect_flash_back {
@@ -1222,39 +1229,23 @@ impl FuseTable {
                 info!("gc_root {} is not v7", gc_root_path);
                 return Ok(None);
             }
-            // Protect table statistics referenced by any retained intermediate snapshots
+            // Protect table statistics referenced by every retained intermediate snapshot
             // between `latest_snapshot` and `gc_root` (for example under
-            // `ByNumOfSnapshotsToKeep` or after `FLASHBACK`).
-            if latest_snapshot.snapshot_id != gc_root_id
-                && let Some((prev_id, prev_ver)) = latest_snapshot.prev_snapshot_id
-            {
-                const MAX_INTERMEDIATE_STATS_WALK: usize = 1024;
-                let caches = FuseCaches::instance();
-                let location_gen = self.meta_location_generator();
-                if let Ok(prev_loc) = location_gen.gen_snapshot_location(&prev_id, prev_ver) {
-                    let mut history = snapshot_history(
-                        &caches.snapshots.with_policy(ctx.cache_policy()),
-                        op.clone(),
-                        prev_loc,
-                        prev_ver,
-                        location_gen.clone(),
-                    );
-                    let mut steps = 0usize;
-                    while steps < MAX_INTERMEDIATE_STATS_WALK {
-                        match history.try_next().await {
-                            Ok(Some((snapshot, _))) => {
-                                protected_table_statistics
-                                    .extend(snapshot.table_statistics_location());
-                                if snapshot.snapshot_id == gc_root_id {
-                                    break;
-                                }
-                                steps += 1;
-                            }
-                            Ok(None) | Err(_) => break,
-                        }
-                    }
-                }
-            }
+            // `ByNumOfSnapshotsToKeep` or after `FLASHBACK`). If the walk cannot prove
+            // it reached `gc_root`, defer `_ts/` GC rather than sweep with a partial mark.
+            let caches = FuseCaches::instance();
+            let snapshot_cache = caches.snapshots.with_policy(ctx.cache_policy());
+            let abort_checker = ctx.clone().get_abort_checker();
+            stats_mark_complete = collect_intermediate_table_statistics(
+                &snapshot_cache,
+                op.clone(),
+                self.meta_location_generator(),
+                latest_snapshot.as_ref(),
+                gc_root_id,
+                &mut protected_table_statistics,
+                || abort_checker.try_check_aborting(),
+            )
+            .await?;
             (gc_root_path, None)
         };
 
@@ -1328,7 +1319,10 @@ impl FuseTable {
                 let timestamp = gc_root.timestamp.ok_or_else(|| {
                     ErrorCode::Internal(format!("GC root {} has no timestamp", gc_root_path))
                 })?;
-                protected_table_statistics.extend(gc_root.table_statistics_location());
+                let protected_table_statistics = stats_mark_complete.then(|| {
+                    protected_table_statistics.extend(gc_root.table_statistics_location());
+                    protected_table_statistics
+                });
                 Ok(Some(SnapshotGcSelection {
                     gc_root,
                     snapshots_to_gc,
@@ -1342,6 +1336,51 @@ impl FuseTable {
                 info!("read gc_root {} failed: {:?}", gc_root_path, e);
                 Ok(None)
             }
+        }
+    }
+}
+
+/// Walks retained snapshots from `latest_snapshot` back to `gc_root_id` and records every
+/// referenced `_ts/` table statistics location.
+///
+/// Returns `Ok(true)` only when the walk reaches `gc_root_id`; returns `Ok(false)` on a missing
+/// link, storage error, or cyclic chain so callers defer `_ts/` GC instead of sweeping with an
+/// incomplete mark.
+async fn collect_intermediate_table_statistics(
+    snapshot_cache: &SnapshotCache,
+    op: Operator,
+    location_gen: &TableMetaLocationGenerator,
+    latest_snapshot: &TableSnapshot,
+    gc_root_id: Uuid,
+    protected_table_statistics: &mut HashSet<String>,
+    check_aborting: impl Fn() -> Result<()>,
+) -> Result<bool> {
+    if latest_snapshot.snapshot_id == gc_root_id {
+        return Ok(true);
+    }
+    let Some((prev_id, prev_ver)) = latest_snapshot.prev_snapshot_id else {
+        return Ok(false);
+    };
+    let Ok(prev_loc) = location_gen.gen_snapshot_location(&prev_id, prev_ver) else {
+        return Ok(false);
+    };
+
+    let mut history =
+        snapshot_history(snapshot_cache, op, prev_loc, prev_ver, location_gen.clone());
+    let mut visited = HashSet::from([latest_snapshot.snapshot_id]);
+    loop {
+        check_aborting()?;
+        match history.try_next().await {
+            Ok(Some((snapshot, _))) => {
+                if !visited.insert(snapshot.snapshot_id) {
+                    return Ok(false);
+                }
+                protected_table_statistics.extend(snapshot.table_statistics_location());
+                if snapshot.snapshot_id == gc_root_id {
+                    return Ok(true);
+                }
+            }
+            Ok(None) | Err(_) => return Ok(false),
         }
     }
 }
@@ -1433,5 +1472,101 @@ mod tests {
         for owner in [1, 2, 3] {
             assert!(FuseTable::clone_descendant_ids(1, owner, &cyclic).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn test_collect_intermediate_table_statistics_beyond_1024_and_incomplete_chain() {
+        use databend_common_expression::TableSchema;
+        use databend_storages_common_cache::CacheKind;
+        use databend_storages_common_cache::CacheManager;
+        use databend_storages_common_cache::kinds::table;
+        use databend_storages_common_cache::legacy::LegacyCapacity;
+        use databend_storages_common_cache::legacy::LegacyStore;
+        use databend_storages_common_table_meta::meta::Statistics;
+        use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+        use databend_storages_common_table_meta::meta::Versioned;
+        use opendal::services::Memory;
+
+        let store = Arc::new(LegacyStore::new([(
+            CacheKind::of::<table::Snapshot>(),
+            LegacyCapacity::Items(16),
+        )]));
+        let caches = FuseCaches::new(&CacheManager::new(store, None));
+        let op = Operator::new(Memory::default()).unwrap().finish();
+        let loc_gen = TableMetaLocationGenerator::new("1/2".to_string());
+
+        let base_ts = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let make_ts = |offset_ms: i64| TableMetaTimestamps {
+            snapshot_timestamp: base_ts + TimeDelta::milliseconds(offset_ms),
+            segment_block_timestamp: base_ts
+                + TimeDelta::milliseconds(offset_ms)
+                + Duration::hours(1),
+            snapshot_timestamp_validation_context: None,
+        };
+
+        // Build a 1030-snapshot chain where snapshot #2 (1027 steps back from head, beyond 1024)
+        // references a flashback-era `_ts/` file older than gc_root (snapshot #0).
+        const TOTAL_SNAPSHOTS: usize = 1030;
+        let flashback_stats = "1/2/_ts/h00000000000000000000000000000001_v4.json".to_string();
+        let mut prev: Option<Arc<TableSnapshot>> = None;
+        let mut snapshots = Vec::with_capacity(TOTAL_SNAPSHOTS);
+        let mut locations = Vec::with_capacity(TOTAL_SNAPSHOTS);
+        for i in 0..TOTAL_SNAPSHOTS {
+            let stats_loc = (i == 2).then(|| flashback_stats.clone());
+            let snap = Arc::new(
+                TableSnapshot::try_new(
+                    None,
+                    prev.clone(),
+                    TableSchema::empty(),
+                    Statistics::default(),
+                    vec![],
+                    None,
+                    stats_loc,
+                    make_ts(i as i64 * 10),
+                )
+                .unwrap(),
+            );
+            let loc = loc_gen
+                .gen_snapshot_location(&snap.snapshot_id, TableSnapshot::VERSION)
+                .unwrap();
+            op.write(&loc, snap.to_bytes().unwrap()).await.unwrap();
+            locations.push(loc);
+            snapshots.push(snap.clone());
+            prev = Some(snap);
+        }
+
+        let gc_root_id = snapshots[0].snapshot_id;
+        let head = snapshots.last().unwrap();
+        let mut protected = HashSet::new();
+        let complete = collect_intermediate_table_statistics(
+            &caches.snapshots.with_policy(CachePolicy::BYPASS),
+            op.clone(),
+            &loc_gen,
+            head.as_ref(),
+            gc_root_id,
+            &mut protected,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(complete);
+        assert!(protected.contains(&flashback_stats));
+
+        // Removing an intermediate snapshot breaks the chain before `gc_root_id`;
+        // the helper must report incomplete (`false`) so callers defer `_ts/` GC.
+        op.delete(&locations[500]).await.unwrap();
+        let mut incomplete_protected = HashSet::new();
+        let complete_after_break = collect_intermediate_table_statistics(
+            &caches.snapshots.with_policy(CachePolicy::BYPASS),
+            op,
+            &loc_gen,
+            head.as_ref(),
+            gc_root_id,
+            &mut incomplete_protected,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        assert!(!complete_after_break);
     }
 }

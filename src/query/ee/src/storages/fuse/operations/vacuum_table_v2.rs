@@ -108,7 +108,8 @@ struct GcRootSnapshotCtx {
     /// Segment zone map files referenced by the gc root or by tagged snapshots.
     protected_segment_zone_maps: HashSet<String>,
     /// Table snapshot statistics files referenced by protected snapshots, clones, or tags.
-    protected_table_statistics: HashSet<String>,
+    /// `None` when the owner's intermediate snapshot walk was incomplete, deferring `_ts/` GC.
+    protected_table_statistics: Option<HashSet<String>>,
     snapshots_to_gc: Vec<String>,
 }
 
@@ -222,29 +223,36 @@ pub async fn do_vacuum2(
     ));
 
     let start = std::time::Instant::now();
-    let table_statistics_prefix = fuse_table
-        .meta_location_generator()
-        .snapshot_statistics_location_prefix();
     let mut table_statistics_to_gc = Vec::new();
-    for entry in fuse_table
-        .list_files_until_timestamp(
-            table_statistics_prefix,
-            gc_root_timestamp,
-            false,
-            Some(gc_root_meta_ts),
-        )
-        .await?
-    {
-        if !protected_table_statistics.contains(entry.path()) {
-            table_statistics_to_gc.push(entry.path().to_owned());
+    if let Some(protected_table_statistics) = protected_table_statistics {
+        let table_statistics_prefix = fuse_table
+            .meta_location_generator()
+            .snapshot_statistics_location_prefix();
+        for entry in fuse_table
+            .list_files_until_timestamp(
+                table_statistics_prefix,
+                gc_root_timestamp,
+                false,
+                Some(gc_root_meta_ts),
+            )
+            .await?
+        {
+            if !protected_table_statistics.contains(entry.path()) {
+                table_statistics_to_gc.push(entry.path().to_owned());
+            }
         }
+        ctx.set_status_info(&format!(
+            "Listed table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
+            table_info.desc,
+            start.elapsed(),
+            slice_summary(&table_statistics_to_gc)
+        ));
+    } else {
+        info!(
+            "Deferring table statistics vacuum for table {}: snapshot chain between head and gc_root is incomplete",
+            table_info.desc
+        );
     }
-    ctx.set_status_info(&format!(
-        "Listed table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
-        table_info.desc,
-        start.elapsed(),
-        slice_summary(&table_statistics_to_gc)
-    ));
 
     let start = std::time::Instant::now();
     let segments_io =
@@ -1100,8 +1108,10 @@ async fn vacuum_base_snapshot_phase(
             .segment_zone_map_path()
             .map(str::to_string),
     );
-    let mut protected_table_statistics = std::mem::take(&mut selection.protected_table_statistics);
-    protected_table_statistics.extend(mark.protected_table_statistics.iter().cloned());
+    let mut protected_table_statistics = selection.protected_table_statistics.take();
+    if let Some(stats) = protected_table_statistics.as_mut() {
+        stats.extend(mark.protected_table_statistics.iter().cloned());
+    }
     let mut updates = std::mem::take(&mut mark.lvt_updates);
     // Validate the owner's original fence too: FLASHBACK can change its head while descendants
     // are being marked. Existing clone bindings always use this one LVT publication protocol.
@@ -1133,14 +1143,16 @@ async fn vacuum_base_snapshot_phase(
     {
         return Ok(None);
     }
-    protected_table_statistics.extend(mark.protected_table_statistics.iter().cloned());
+    if let Some(stats) = protected_table_statistics.as_mut() {
+        stats.extend(mark.protected_table_statistics.iter().cloned());
+    }
     fuse_table
         .extend_clone_descendant_tag_references(
             &catalog,
             &mark.descendant_ids,
             concurrency,
             &mut protected_segments,
-            Some(&mut protected_table_statistics),
+            protected_table_statistics.as_mut(),
             ctx.cache_policy(),
         )
         .await?;
@@ -1151,7 +1163,7 @@ async fn vacuum_base_snapshot_phase(
             &mut selection.snapshots_to_gc,
             &mut protected_segments,
             &mut protected_segment_zone_maps,
-            &mut protected_table_statistics,
+            protected_table_statistics.as_mut(),
             ctx.cache_policy(),
         )
         .await?;
