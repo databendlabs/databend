@@ -14,6 +14,8 @@
 
 #![allow(clippy::arc_with_non_send_sync)]
 
+mod prehashed_table;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;

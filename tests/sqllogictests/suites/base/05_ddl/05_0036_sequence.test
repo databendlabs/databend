@@ -13,6 +13,10 @@ DROP SEQUENCE IF EXISTS seq
 statement error 2004
 CREATE SEQUENCE seq start = 1 increment = 0
 
+# A sequence stores its increment as an i64: a larger one would become negative.
+statement error 2004
+CREATE SEQUENCE seq start = 1 increment = 9223372036854775808
+
 statement ok
 CREATE SEQUENCE seq
 
