@@ -1,0 +1,147 @@
+# A masking policy applies to a column, and its USING columns are columns of
+# the same table, whatever the query names them: a table alias that renames
+# the columns neither unmasks a column nor changes what the policy reads.
+
+statement ok
+DROP TABLE IF EXISTS masking_identity
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_policy
+
+statement ok
+CREATE MASKING POLICY masking_identity_policy AS (val STRING, visible BOOLEAN) RETURNS STRING -> if(visible, val, '***')
+
+statement ok
+CREATE TABLE masking_identity(secret STRING, visible BOOLEAN, other STRING)
+
+statement ok
+INSERT INTO masking_identity VALUES ('a', true, 'x'), ('b', false, 'y')
+
+statement ok
+ALTER TABLE masking_identity MODIFY COLUMN secret SET MASKING POLICY masking_identity_policy USING (secret, visible)
+
+query TT
+SELECT secret, other FROM masking_identity ORDER BY other
+----
+a x
+*** y
+
+# The columns renamed by a table alias.
+query TT
+SELECT u.s, u.o FROM masking_identity AS u(s, v, o) ORDER BY u.o
+----
+a x
+*** y
+
+# The columns swap names: `u.visible` is the masked column, `u.secret` the
+# column the policy reads.
+query TB
+SELECT u.visible, u.secret FROM masking_identity AS u(visible, secret) ORDER BY u.other
+----
+a 1
+*** 0
+
+query TBT
+SELECT * FROM masking_identity AS u(s, v, o) ORDER BY o
+----
+a 1 x
+*** 0 y
+
+# A SELECT alias named as a parameter of the policy is not what it reads.
+query TT
+SELECT secret, other AS val FROM masking_identity ORDER BY val
+----
+a x
+*** y
+
+# Each instance of the table masks its column with its own USING column.
+query TT
+SELECT l.secret, r.secret FROM masking_identity l CROSS JOIN masking_identity r ORDER BY l.other, r.other
+----
+a a
+a ***
+*** a
+*** ***
+
+# Two rows whose values differ but are masked alike are one group: a key is
+# the masked value, and `grouping()` still sees the key column.
+statement ok
+INSERT INTO masking_identity VALUES ('c', false, 'z')
+
+query TII
+SELECT secret, grouping(secret), count(*) FROM masking_identity GROUP BY ROLLUP(secret) ORDER BY 2, 1
+----
+*** 0 2
+a 0 1
+NULL 1 3
+
+query TI
+SELECT secret AS s, count(*) FROM masking_identity GROUP BY s ORDER BY s
+----
+*** 2
+a 1
+
+# The body of a policy reads only its parameters: a name that is no
+# parameter is not a column of the query, even if the table has one.
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_closed
+
+statement ok
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> other
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_closed_t(secret STRING, other STRING)
+
+statement ok
+INSERT INTO masking_identity_closed_t VALUES ('a', 'x')
+
+statement ok
+ALTER TABLE masking_identity_closed_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_closed
+
+query error (?s)1065.*column other doesn't exist
+SELECT secret FROM masking_identity_closed_t
+
+statement ok
+DROP TABLE masking_identity_closed_t
+
+statement ok
+DROP MASKING POLICY masking_identity_closed
+
+# A virtual computed column is no column read as it is, which is what a
+# parameter of a policy stands for.
+statement ok
+CREATE OR REPLACE TABLE masking_identity_virtual(secret STRING, visible BOOLEAN AS (secret = 'a') VIRTUAL)
+
+statement ok
+INSERT INTO masking_identity_virtual(secret) VALUES ('a'), ('b')
+
+statement ok
+ALTER TABLE masking_identity_virtual MODIFY COLUMN secret SET MASKING POLICY masking_identity_policy USING (secret, visible)
+
+query error (?s)1065.*virtual computed column
+SELECT secret FROM masking_identity_virtual
+
+statement ok
+DROP TABLE masking_identity_virtual
+
+# DELETE WHEN of REPLACE INTO is bound after the source query, with the
+# output columns of the query, whose masked column holds the masked values.
+statement ok
+CREATE OR REPLACE TABLE masking_identity_target(k STRING)
+
+statement ok
+REPLACE INTO masking_identity_target ON(k) DELETE WHEN secret = '***' SELECT secret, other AS k FROM masking_identity
+
+query T
+SELECT k FROM masking_identity_target ORDER BY k
+----
+x
+
+statement ok
+DROP TABLE masking_identity_target
+
+statement ok
+DROP TABLE masking_identity
+
+statement ok
+DROP MASKING POLICY masking_identity_policy

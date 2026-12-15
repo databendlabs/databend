@@ -14,9 +14,12 @@
 
 //! Resolving names, before an expression is bound.
 //!
-//! A name is resolved where it is written: in the input columns, in the
-//! order its clause gives columns and aliases, see `NameOrder`, with the
-//! SELECT items it sees by alias, and inside the lambdas around it. What a
+//! A name is resolved where it is written: inside the lambdas around it,
+//! then in the namespace of the expression. That of a clause of a query
+//! block is its input columns, in the order the clause gives columns and
+//! aliases, see `NameOrder`, with the SELECT items it sees by alias; that of
+//! the body of a definition is the parameters of the definition, see
+//! `resolve_definition`. What a
 //! column reference refers to, or the error resolving it, is recorded on its
 //! node and reported where the node is bound. The binder of a SELECT
 //! resolves its clauses, see [`CoreExprArena::resolve_names`]; the type
@@ -47,6 +50,7 @@ use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
 use crate::binder::NameOrder;
+use crate::binder::ParamId;
 use crate::binder::ResolvedRef;
 use crate::binder::VisibleAliases;
 use crate::planner::semantic::normalize_identifier;
@@ -101,8 +105,19 @@ pub(crate) struct ClauseScope<'s> {
     pub(crate) lambda_params: Vec<Vec<String>>,
 }
 
+/// Where a name that is no lambda parameter comes from.
+#[derive(Clone, Copy)]
+enum Namespace<'s> {
+    /// The input columns and the SELECT aliases of a clause of a query block.
+    Query(&'s ClauseScope<'s>),
+    /// The parameters, by normalized name, of the definition whose body is
+    /// resolved, see `resolve_definition`: the only other names it sees.
+    Definition(&'s [String]),
+}
+
 struct Resolver<'s> {
-    scope: &'s ClauseScope<'s>,
+    namespace: Namespace<'s>,
+    name_resolution_ctx: &'s NameResolutionContext,
     order: NameOrder,
     aliases: AliasLookup<'s>,
     lambda_params: Vec<Vec<String>>,
@@ -138,10 +153,35 @@ impl<'a> CoreExprArena<'a> {
     /// block, in `scope`, see the module documentation.
     pub(crate) fn resolve_names(&mut self, root: CoreExprId, scope: &ClauseScope<'_>) {
         let mut resolver = Resolver {
-            scope,
+            namespace: Namespace::Query(scope),
+            name_resolution_ctx: scope.name_resolution_ctx,
             order: scope.order,
             aliases: scope.aliases,
             lambda_params: scope.lambda_params.clone(),
+        };
+        self.resolve_node(&mut resolver, root);
+    }
+
+    /// Resolve the names under `root`, the body of a definition whose
+    /// parameters are `params`, by normalized name, or an expression in it
+    /// in the lambdas whose parameters are `lambda_params`. A name in the
+    /// body is a lambda parameter, then a parameter of the definition; the
+    /// body sees no other name: what it reads is given by its parameters
+    /// where it is applied.
+    pub(crate) fn resolve_definition(
+        &mut self,
+        root: CoreExprId,
+        params: &[String],
+        lambda_params: Vec<Vec<String>>,
+        name_resolution_ctx: &NameResolutionContext,
+    ) {
+        let mut resolver = Resolver {
+            namespace: Namespace::Definition(params),
+            name_resolution_ctx,
+            // The body sees no SELECT alias.
+            order: NameOrder::ColumnsOnly,
+            aliases: AliasLookup::all(&[]),
+            lambda_params,
         };
         self.resolve_node(&mut resolver, root);
     }
@@ -197,8 +237,14 @@ impl<'a> CoreExprArena<'a> {
             CoreExpr::UdfCall { name, args, .. } => {
                 let (name, args) = (*name, args.clone());
                 self.record_name_env(resolver, id);
-                let name = normalize_identifier(name, resolver.scope.name_resolution_ctx).name;
-                let how = if resolver.scope.udaf_scripts.contains(&name) {
+                let name = normalize_identifier(name, resolver.name_resolution_ctx).name;
+                // The arguments of a UDAF script see aliases as those of an
+                // aggregate function; a definition sees none.
+                let udaf = match resolver.namespace {
+                    Namespace::Query(scope) => scope.udaf_scripts.contains(&name),
+                    Namespace::Definition(_) => false,
+                };
+                let how = if udaf {
                     Children::Aggregate
                 } else {
                     Children::Same
@@ -284,7 +330,10 @@ impl<'a> CoreExprArena<'a> {
                 Children::Same => self.resolve_node(resolver, child),
                 Children::Grouping => {
                     // The arguments of `grouping()` resolve as GROUP BY.
-                    let aliases = resolver.scope.grouping_aliases;
+                    let aliases = match resolver.namespace {
+                        Namespace::Query(scope) => scope.grouping_aliases,
+                        Namespace::Definition(_) => AliasLookup::all(&[]),
+                    };
                     resolver.with(ExprContext::GroupClaue.name_order(), aliases, |resolver| {
                         self.resolve_node(resolver, child)
                     })
@@ -336,9 +385,18 @@ impl<'a> CoreExprArena<'a> {
         };
         if let CoreWindow::WindowReference(written) = window {
             let written = *written;
-            let name = normalize_identifier(written, resolver.scope.name_resolution_ctx).name;
-            let spec = match resolver.scope.input.window_definitions.get(&name) {
-                Some(spec) => self.lower_named_window(spec.value().clone()),
+            let name = normalize_identifier(written, resolver.name_resolution_ctx).name;
+            // A definition names no window.
+            let spec = match resolver.namespace {
+                Namespace::Query(scope) => scope
+                    .input
+                    .window_definitions
+                    .get(&name)
+                    .map(|spec| spec.value().clone()),
+                Namespace::Definition(_) => None,
+            };
+            let spec = match spec {
+                Some(spec) => self.lower_named_window(spec),
                 None => Err(ErrorCode::SyntaxException(format!(
                     "Window definition {} not found",
                     written.name
@@ -367,6 +425,12 @@ impl<'a> CoreExprArena<'a> {
     }
 }
 
+/// The error for `column` in the body of a definition, which is no
+/// parameter of it.
+fn undefined_name(column: &ColumnRef, span: databend_common_ast::Span) -> ErrorCode {
+    ErrorCode::SemanticError(format!("column {column} doesn't exist")).set_span(span)
+}
+
 /// The expressions of a window specification written in place.
 fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
     match window {
@@ -383,10 +447,10 @@ fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
 
 impl<'s> Resolver<'s> {
     /// What `column` refers to where the resolver is. An unqualified name
-    /// is a lambda parameter before it is anything else.
+    /// is a lambda parameter before it is anything else; other names come
+    /// from the namespace of the resolver.
     fn resolve_reference(&self, column: &ColumnRef) -> Result<ResolvedRef> {
-        let names = self.scope.name_resolution_ctx;
-        let input = self.scope.input;
+        let names = self.name_resolution_ctx;
         let ColumnRef {
             database,
             table,
@@ -398,34 +462,38 @@ impl<'s> Resolver<'s> {
         let table = table
             .as_ref()
             .map(|ident| normalize_identifier(ident, names).name);
+        let unqualified = database.is_none() && table.is_none();
         match ident {
             ColumnID::Name(ident) => {
-                let column = normalize_identifier(ident, names);
-                if database.is_none()
-                    && table.is_none()
-                    && self
-                        .lambda_params
-                        .iter()
-                        .flatten()
-                        .any(|p| *p == column.name)
-                {
-                    return Ok(ResolvedRef::LambdaParam(column.name));
+                let name = normalize_identifier(ident, names);
+                if unqualified && self.lambda_params.iter().flatten().any(|p| *p == name.name) {
+                    return Ok(ResolvedRef::LambdaParam(name.name));
                 }
-                input.resolve_name_in(
-                    self.order,
+                match self.namespace {
+                    Namespace::Query(scope) => scope.input.resolve_name_in(
+                        self.order,
+                        database.as_deref(),
+                        table.as_deref(),
+                        &name,
+                        self.aliases,
+                        names,
+                    ),
+                    Namespace::Definition(params) => params
+                        .iter()
+                        .position(|param| unqualified && *param == name.name)
+                        .map(|position| ResolvedRef::Parameter(ParamId::new(position)))
+                        .ok_or_else(|| undefined_name(column, ident.span)),
+                }
+            }
+            ColumnID::Position(pos) => match self.namespace {
+                Namespace::Query(scope) => scope.input.search_column_position(
+                    pos.span,
                     database.as_deref(),
                     table.as_deref(),
-                    &column,
-                    self.aliases,
-                    names,
-                )
-            }
-            ColumnID::Position(pos) => input.search_column_position(
-                pos.span,
-                database.as_deref(),
-                table.as_deref(),
-                pos.pos,
-            ),
+                    pos.pos,
+                ),
+                Namespace::Definition(_) => Err(undefined_name(column, pos.span)),
+            },
         }
     }
 
@@ -457,5 +525,87 @@ impl<'s> Resolver<'s> {
         let order = self.order.in_aggregate_arguments();
         let aliases = self.aliases;
         self.with(order, aliases, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_expr;
+    use databend_common_ast::parser::tokenize_sql;
+
+    use super::*;
+    use crate::AstPool;
+
+    /// What a name in the body of a definition refers to.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Ref {
+        Param(usize),
+        Lambda(String),
+        Unresolved,
+    }
+
+    /// What each column reference of the body `sql` of a definition with the
+    /// parameters `params` refers to, with the name as written, sorted.
+    fn definition_refs(sql: &str, params: &[&str]) -> Vec<(String, Ref)> {
+        let tokens = tokenize_sql(sql).unwrap();
+        let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+        let ast_pool = AstPool::new();
+        let names = NameResolutionContext::default();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &names);
+        let root = arena.lower_ast_expr(&expr).unwrap();
+        let params = params.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        arena.resolve_definition(root, &params, Vec::new(), &names);
+        let mut refs = (0..arena.nodes.len())
+            .map(|index| CoreExprId { index })
+            .filter_map(|id| {
+                let CoreExpr::ColumnRef { column, .. } = arena.get(id) else {
+                    return None;
+                };
+                let reference = match arena.resolved_ref(id)? {
+                    Ok(ResolvedRef::Parameter(param)) => Ref::Param(param.position()),
+                    Ok(ResolvedRef::LambdaParam(name)) => Ref::Lambda(name.clone()),
+                    Ok(reference) => panic!("{column} resolves to {reference:?}"),
+                    Err(_) => Ref::Unresolved,
+                };
+                Some((column.to_string(), reference))
+            })
+            .collect::<Vec<_>>();
+        refs.sort();
+        refs
+    }
+
+    fn named(refs: Vec<(&str, Ref)>) -> Vec<(String, Ref)> {
+        refs.into_iter()
+            .map(|(name, reference)| (name.to_string(), reference))
+            .collect()
+    }
+
+    #[test]
+    fn resolves_definition_parameters() {
+        assert_eq!(
+            definition_refs("if(visible, val, '***')", &["val", "visible"]),
+            named(vec![("val", Ref::Param(0)), ("visible", Ref::Param(1))])
+        );
+        // A lambda parameter hides a parameter of the definition.
+        assert_eq!(
+            definition_refs("array_transform([val], val -> val || visible)", &[
+                "val", "visible"
+            ]),
+            named(vec![
+                ("val", Ref::Param(0)),
+                ("val", Ref::Lambda("val".to_string())),
+                ("visible", Ref::Param(1)),
+            ])
+        );
+        // The body sees no other name, and a parameter is never qualified.
+        assert_eq!(
+            definition_refs("other || t.val || val", &["val"]),
+            named(vec![
+                ("other", Ref::Unresolved),
+                ("t.val", Ref::Unresolved),
+                ("val", Ref::Param(0)),
+            ])
+        );
     }
 }

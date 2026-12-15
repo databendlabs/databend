@@ -397,7 +397,7 @@ where A: TypeCheckAdapter
                 }
                 NodeTag::Column(first)
             }
-            ResolvedRef::LambdaParam(_) => return None,
+            ResolvedRef::LambdaParam(_) | ResolvedRef::Parameter(_) => return None,
         })
     }
 

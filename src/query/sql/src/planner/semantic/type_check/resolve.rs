@@ -85,7 +85,6 @@ where A: TypeCheckAdapter
             select_items: None,
             in_aggregate_function: false,
             in_window_function: false,
-            in_masking_policy: false,
             apply_masking_policy: true,
             masking_where_aliases: None,
             resolving_masking_where_aliases: Vec::new(),
@@ -97,6 +96,7 @@ where A: TypeCheckAdapter
             binding_table_key: false,
             binding_udf_body: false,
             name_env: None,
+            param_values: None,
         })
     }
 
@@ -232,6 +232,19 @@ where A: TypeCheckAdapter
                 lambda_params: Vec::new(),
             }),
         };
+        // An expression built while binding the body of a definition, such
+        // as the expanded body of a SQL UDF that it calls, is in the
+        // definition, see `CoreExprArena::resolve_definition`.
+        if let Some(values) = &self.param_values {
+            let params = values.params.clone();
+            arena.resolve_definition(
+                root,
+                &params,
+                env.lambda_params.clone(),
+                self.name_resolution_ctx,
+            );
+            return;
+        }
         // Whether a UDF is a UDAF script decides only which aliases its
         // arguments see, so it is loaded only where they see some.
         let sees_aliases = match &env.aliases {

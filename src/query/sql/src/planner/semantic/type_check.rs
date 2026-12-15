@@ -74,6 +74,7 @@ mod async_functions;
 mod column;
 mod core_expr;
 mod date;
+mod definition;
 pub(crate) use date::AdjacentDayFunction;
 pub(crate) use date::adjacent_day_function;
 pub(crate) use date::extract_function;
@@ -82,6 +83,8 @@ mod grouping_key;
 mod in_list;
 mod lambda;
 mod literal;
+mod masking;
+pub(crate) use masking::column_masking_policy;
 mod persisted;
 mod pre_aggregate;
 pub use grouping_key::GroupingKeyIdentities;
@@ -621,9 +624,6 @@ pub struct TypeChecker<'a, A> {
     // This is used to allow aggregation function in window's aggregate function.
     in_window_function: bool,
 
-    // true if currently resolving a masking policy expression.
-    // This prevents infinite recursion when a masking policy references the masked column itself.
-    in_masking_policy: bool,
     apply_masking_policy: bool,
     /// Only the ScalarBinder for a SELECT WHERE enables this. New binders used by
     /// subqueries, JOIN, HAVING, and policy expressions do not inherit it.
@@ -647,6 +647,9 @@ pub struct TypeChecker<'a, A> {
     /// Where the node being bound is written, for the names of the
     /// expressions built while binding it, see `with_name_env`.
     name_env: Option<Arc<NameEnv>>,
+    /// What the parameters of the definition whose body is being bound
+    /// stand for, see `definition.rs`.
+    param_values: Option<definition::ParamValues>,
 }
 
 #[cfg(test)]

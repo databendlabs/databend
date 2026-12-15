@@ -359,6 +359,24 @@ pub(crate) enum ResolvedRef {
     Items(SmallVec<[SelectItemId; 2]>),
     /// The parameter, by normalized name, of a lambda around the name.
     LambdaParam(String),
+    /// The parameter of the definition whose body the name is in, such as a
+    /// masking policy. What it stands for is given where the definition is
+    /// applied.
+    Parameter(ParamId),
+}
+
+/// A parameter of a definition, by its position in the parameter list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ParamId(usize);
+
+impl ParamId {
+    pub(crate) fn new(position: usize) -> Self {
+        Self(position)
+    }
+
+    pub(crate) fn position(self) -> usize {
+        self.0
+    }
 }
 
 #[derive(Default)]
