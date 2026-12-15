@@ -56,3 +56,39 @@ impl MetricValue {
         .to_string()
     }
 }
+
+impl MetricValue {
+    /// Merges the value that a later execution recorded for the same metric.
+    fn merge(&mut self, later: &MetricValue) {
+        match (self, later) {
+            (MetricValue::Counter(v), MetricValue::Counter(later)) => *v += later,
+            // The only untyped samples are the `_sum` and `_count` of a histogram family.
+            (MetricValue::Untyped(v), MetricValue::Untyped(later)) => *v += later,
+            // Buckets are cumulative within one histogram, so each of them adds up. The
+            // metric fixes the bounds, which makes the buckets match by position.
+            (MetricValue::Histogram(buckets), MetricValue::Histogram(later))
+                if buckets.len() == later.len() =>
+            {
+                for (bucket, later) in buckets.iter_mut().zip(later) {
+                    bucket.count += later.count;
+                }
+            }
+            // A gauge is a state and quantiles cannot be added: the later one stands.
+            (value, later) => *value = later.clone(),
+        }
+    }
+}
+
+/// Merges the samples of a later execution into `samples`. The result holds one sample
+/// per metric and label set, however many executions are merged.
+pub fn merge_metric_samples(samples: &mut Vec<MetricSample>, later: &[MetricSample]) {
+    for sample in later {
+        match samples
+            .iter_mut()
+            .find(|s| s.name == sample.name && s.labels == sample.labels)
+        {
+            Some(merged) => merged.value.merge(&sample.value),
+            None => samples.push(sample.clone()),
+        }
+    }
+}
