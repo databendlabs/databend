@@ -181,6 +181,10 @@ use databend_common_meta_app::schema::index_id_ident::IndexId;
 use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedIndexId;
+use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
+use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
+use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
 use databend_common_meta_app::schema::sequence_storage::SequenceStorageIdent;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
@@ -9969,20 +9973,40 @@ impl SchemaApiTestSuite {
         .await?;
         mt.drop_index(&agg_ident_1).await?;
 
-        assert_eq!(
-            mt.list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
-                .await?
-                .table_indexes
-                .len(),
-            1
-        );
-        assert_eq!(
-            mt.list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
-                .await?
-                .table_indexes
-                .len(),
-            1
-        );
+        let tbl_idx_reply_1 = mt
+            .list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
+            .await?;
+        let tbl_idx_entries_1 = tbl_idx_reply_1
+            .table_indexes
+            .get(&table_id_1)
+            .expect("table_id_1 marked-deleted table index entry");
+        assert_eq!(tbl_idx_entries_1.len(), 1);
+        let raw_tbl_idx_key_1 = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_tbl,
+            MarkedDeletedTableIndexId::new(
+                table_id_1,
+                tbl_idx_entries_1[0].0.clone(),
+                tbl_idx_entries_1[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        let agg_idx_reply_1 = mt
+            .list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
+            .await?;
+        let agg_idx_entries_1 = agg_idx_reply_1
+            .table_indexes
+            .get(&table_id_1)
+            .expect("table_id_1 marked-deleted index entry");
+        assert_eq!(agg_idx_entries_1.len(), 1);
+        let raw_agg_idx_key_1 = MarkedDeletedIndexIdIdent::new_generic(
+            &tenant_tbl,
+            MarkedDeletedIndexId::new(table_id_1, agg_idx_entries_1[0].0),
+        )
+        .to_string_key();
+
+        assert!(mt.get_kv(&raw_tbl_idx_key_1).await?.is_some());
+        assert!(mt.get_kv(&raw_agg_idx_key_1).await?.is_some());
 
         util_tbl.drop_table_by_id().await?;
         let dropped = mt
@@ -9996,16 +10020,12 @@ impl SchemaApiTestSuite {
         .await?;
 
         assert!(
-            mt.list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
-                .await?
-                .table_indexes
-                .is_empty()
+            mt.get_kv(&raw_tbl_idx_key_1).await?.is_none(),
+            "raw marked-deleted table index key should be physically deleted: {raw_tbl_idx_key_1}"
         );
         assert!(
-            mt.list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
-                .await?
-                .table_indexes
-                .is_empty()
+            mt.get_kv(&raw_agg_idx_key_1).await?.is_none(),
+            "raw marked-deleted index key should be physically deleted: {raw_agg_idx_key_1}"
         );
 
         // Case 2: dropping and GCing an entire database also cleans its tables'
@@ -10088,6 +10108,60 @@ impl SchemaApiTestSuite {
         })
         .await?;
 
+        let tbl_idx_reply_2 = mt
+            .list_marked_deleted_table_indexes(&tenant_db, Some(table_id_2))
+            .await?;
+        let tbl_idx_entries_2 = tbl_idx_reply_2
+            .table_indexes
+            .get(&table_id_2)
+            .expect("table_id_2 marked-deleted table index entry");
+        assert_eq!(tbl_idx_entries_2.len(), 1);
+        let raw_tbl_idx_key_2 = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_db,
+            MarkedDeletedTableIndexId::new(
+                table_id_2,
+                tbl_idx_entries_2[0].0.clone(),
+                tbl_idx_entries_2[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        let agg_idx_reply_2 = mt
+            .list_marked_deleted_indexes(&tenant_db, Some(table_id_2))
+            .await?;
+        let agg_idx_entries_2 = agg_idx_reply_2
+            .table_indexes
+            .get(&table_id_2)
+            .expect("table_id_2 marked-deleted index entry");
+        assert_eq!(agg_idx_entries_2.len(), 1);
+        let raw_agg_idx_key_2 = MarkedDeletedIndexIdIdent::new_generic(
+            &tenant_db,
+            MarkedDeletedIndexId::new(table_id_2, agg_idx_entries_2[0].0),
+        )
+        .to_string_key();
+
+        let sibling_reply = mt
+            .list_marked_deleted_table_indexes(&tenant_sibling, Some(sibling_table_id))
+            .await?;
+        let sibling_entries = sibling_reply
+            .table_indexes
+            .get(&sibling_table_id)
+            .expect("sibling marked-deleted table index entry");
+        assert_eq!(sibling_entries.len(), 1);
+        let raw_sibling_key = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_sibling,
+            MarkedDeletedTableIndexId::new(
+                sibling_table_id,
+                sibling_entries[0].0.clone(),
+                sibling_entries[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        assert!(mt.get_kv(&raw_tbl_idx_key_2).await?.is_some());
+        assert!(mt.get_kv(&raw_agg_idx_key_2).await?.is_some());
+        assert!(mt.get_kv(&raw_sibling_key).await?.is_some());
+
         util_db.drop_db().await?;
         let dropped = mt
             .get_drop_table_infos(ListDroppedTableReq::new(&tenant_db))
@@ -10100,23 +10174,16 @@ impl SchemaApiTestSuite {
         .await?;
 
         assert!(
-            mt.list_marked_deleted_table_indexes(&tenant_db, None)
-                .await?
-                .table_indexes
-                .is_empty()
+            mt.get_kv(&raw_tbl_idx_key_2).await?.is_none(),
+            "raw marked-deleted table index key should be physically deleted: {raw_tbl_idx_key_2}"
         );
         assert!(
-            mt.list_marked_deleted_indexes(&tenant_db, None)
-                .await?
-                .table_indexes
-                .is_empty()
+            mt.get_kv(&raw_agg_idx_key_2).await?.is_none(),
+            "raw marked-deleted index key should be physically deleted: {raw_agg_idx_key_2}"
         );
-        assert_eq!(
-            mt.list_marked_deleted_table_indexes(&tenant_sibling, Some(sibling_table_id))
-                .await?
-                .table_indexes
-                .len(),
-            1
+        assert!(
+            mt.get_kv(&raw_sibling_key).await?.is_some(),
+            "sibling tenant tombstone must survive GC in another tenant: {raw_sibling_key}"
         );
 
         Ok(())

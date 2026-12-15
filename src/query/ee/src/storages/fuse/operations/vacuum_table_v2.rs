@@ -1651,14 +1651,30 @@ mod tests {
                 mem.write(path, vec![1]).await?;
             }
 
-            let (removed, complete) =
-                FuseTable::remove_spatial_index_files_by_op(ctx.clone(), &mem, &loc_gen, cutoff)
-                    .await?;
+            let (removed, complete) = FuseTable::remove_spatial_index_files_by_op(
+                ctx.clone(),
+                &mem,
+                &loc_gen,
+                cutoff + chrono::Duration::microseconds(500),
+            )
+            .await?;
             assert_eq!((removed, complete), (1, false));
             assert!(!mem.exists(&old_h).await?);
             assert!(mem.exists(&at_cutoff_h).await?);
             assert!(mem.exists(&concurrent_new_h).await?);
             assert!(mem.exists(&malformed_h).await?);
+
+            // Sub-millisecond cutoff within the same millisecond must not sweep `at_cutoff_h`
+            // because UUID v7 timestamps truncate to millisecond precision.
+            let (removed_same_ms, complete_same_ms) = FuseTable::remove_spatial_index_files_by_op(
+                ctx.clone(),
+                &mem,
+                &loc_gen,
+                cutoff + chrono::Duration::microseconds(900),
+            )
+            .await?;
+            assert_eq!((removed_same_ms, complete_same_ms), (0, false));
+            assert!(mem.exists(&at_cutoff_h).await?);
 
             // Once `before_timestamp` advances past the previously leased objects, cleanup
             // removes them and reports `complete = true` (malformed anomalies do not block

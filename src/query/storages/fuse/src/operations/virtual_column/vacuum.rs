@@ -204,6 +204,7 @@ fn filter_expired_virtual_column_v2_candidates(
         RetentionPolicy::ByTimePeriod(d) => min(now - d, latest_ts),
         RetentionPolicy::ByNumOfSnapshotsToKeep(_) => latest_ts,
     };
+    let uuid_cutoff = DateTime::from_timestamp_millis(cutoff.timestamp_millis()).unwrap_or(cutoff);
 
     listed_v2_files
         .into_iter()
@@ -218,13 +219,13 @@ fn filter_expired_virtual_column_v2_candidates(
                     // writer with `segment_block_timestamp < latest_ts` is rejected on commit
                     // or rebase by `TableSnapshot::try_new` (`SnapshotTimestampConflict`),
                     // while any writer that can still commit has `ts >= latest_ts`.
-                    ts < cutoff
+                    ts < uuid_cutoff
                 }
                 Ok(Some(ts)) => {
                     // Legacy non-`h` sidecars were stamped with wall-clock `Uuid::now_v7()`
                     // without a future commit lease, so preserve them for
                     // `ASSUMPTION_MAX_TXN_DURATION` just like legacy blocks and indexes.
-                    ts < cutoff && ts + ASSUMPTION_MAX_TXN_DURATION < now
+                    ts < uuid_cutoff && ts + ASSUMPTION_MAX_TXN_DURATION < now
                 }
                 Ok(None) => false,
                 Err(error) => {

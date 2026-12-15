@@ -579,6 +579,10 @@ impl FuseTable {
             Err(err) => return Err(err.into()),
         };
 
+        // UUID v7 encodes millisecond precision; floor sub-millisecond cutoffs so an
+        // object created later within the same millisecond is never treated as expired.
+        let uuid_cutoff = DateTime::from_timestamp_millis(before_timestamp.timestamp_millis())
+            .unwrap_or(before_timestamp);
         let mut files = Vec::new();
         let mut skipped_unexpired = false;
         while let Some(entry) = lister.try_next().await? {
@@ -592,7 +596,7 @@ impl FuseTable {
             let last_part = path.rsplit('/').next().unwrap_or_default();
             if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
                 match try_extract_uuid_v7_timestamp_from_path(path) {
-                    Ok(Some(ts)) if ts < before_timestamp => files.push(path.to_string()),
+                    Ok(Some(ts)) if ts < uuid_cutoff => files.push(path.to_string()),
                     Ok(Some(_)) => {
                         skipped_unexpired = true;
                         continue;
