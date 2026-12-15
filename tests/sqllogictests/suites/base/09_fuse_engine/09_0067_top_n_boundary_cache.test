@@ -254,14 +254,14 @@ select i, id from typed where i <> 3 and id % 3 <> 0 order by i desc, id limit 3
 4 14
 4 19
 
-query TI
+query RI
 select d, id from typed where d <> 0.5 and id % 3 <> 0 order by d, id desc limit 3
 ----
 0.00 80
 0.00 70
 0.00 65
 
-query TI
+query RI
 select d, id from typed where d <> 0.5 and id % 3 <> 0 order by d, id desc limit 3
 ----
 0.00 80
