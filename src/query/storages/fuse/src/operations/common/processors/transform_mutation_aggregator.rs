@@ -58,7 +58,6 @@ use databend_storages_common_table_meta::meta::decode_column_hll;
 use databend_storages_common_table_meta::meta::encode_column_hll;
 use databend_storages_common_table_meta::meta::merge_column_hll_mut;
 use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
-use databend_storages_common_table_meta::table::ClusterType;
 use itertools::Itertools;
 use log::debug;
 use log::info;
@@ -83,14 +82,11 @@ use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
-use crate::statistics::MAX_CLUSTER_PREFIX_SEGMENTS;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
-use crate::statistics::pure_linear_cluster_prefix;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::reducers::reduce_block_metas;
 use crate::statistics::same_partition;
-use crate::statistics::same_partition_and_pure_cluster_prefix;
 use crate::statistics::sort_by_cluster_stats;
 
 /// Metadata carried with one block until its output segment is written.
@@ -553,88 +549,23 @@ impl TableMutationAggregator {
             });
         }
 
-        let use_pure_cluster_prefix = self.write_segment_ctx.partition_key_count == 0
-            && !matches!(self.write_segment_ctx.kind, MutationKind::Recluster)
-            && self
-                .write_segment_ctx
-                .cluster_key_info
-                .as_ref()
-                .is_some_and(|info| info.cluster_type == ClusterType::Linear);
-
         let mut partition_groups: Vec<Vec<PendingSegmentBlock>> = Vec::new();
         for block in merged_blocks {
-            let same_group = partition_groups
+            if partition_groups
                 .last()
                 .and_then(|group| group.last())
-                .is_some_and(|previous| {
-                    if use_pure_cluster_prefix {
-                        same_partition_and_pure_cluster_prefix(
-                            previous.block_meta.partition_stats.as_ref(),
-                            block.block_meta.partition_stats.as_ref(),
-                            self.write_segment_ctx.partition_key_count,
-                            self.write_segment_ctx.partition_key_id,
-                            previous.block_meta.cluster_stats.as_ref(),
-                            previous.block_meta.row_count,
-                            block.block_meta.cluster_stats.as_ref(),
-                            block.block_meta.row_count,
-                            self.write_segment_ctx.cluster_key_info.as_ref(),
-                        )
-                    } else {
-                        same_partition(
-                            previous.block_meta.partition_stats.as_ref(),
-                            block.block_meta.partition_stats.as_ref(),
-                            self.write_segment_ctx.partition_key_count,
-                            self.write_segment_ctx.partition_key_id,
-                        )
-                    }
-                });
-            if !same_group {
+                .is_none_or(|previous| {
+                    !same_partition(
+                        previous.block_meta.partition_stats.as_ref(),
+                        block.block_meta.partition_stats.as_ref(),
+                        self.write_segment_ctx.partition_key_count,
+                        self.write_segment_ctx.partition_key_id,
+                    )
+                })
+            {
                 partition_groups.push(Vec::new());
             }
             partition_groups.last_mut().unwrap().push(block);
-        }
-
-        if use_pure_cluster_prefix && partition_groups.len() > MAX_CLUSTER_PREFIX_SEGMENTS {
-            let cluster_key_info = self.write_segment_ctx.cluster_key_info.as_ref();
-            let mut pure_groups: Vec<(u64, Vec<PendingSegmentBlock>)> = Vec::new();
-            let mut overflow_blocks: Vec<PendingSegmentBlock> = Vec::new();
-            for group in partition_groups {
-                let is_pure = group.first().is_some_and(|b| {
-                    pure_linear_cluster_prefix(
-                        b.block_meta.cluster_stats.as_ref(),
-                        b.block_meta.row_count,
-                        cluster_key_info,
-                    )
-                    .is_some()
-                });
-                if is_pure {
-                    let rows: u64 = group.iter().map(|b| b.block_meta.row_count).sum();
-                    pure_groups.push((rows, group));
-                } else {
-                    overflow_blocks.extend(group);
-                }
-            }
-            let keep_pure = MAX_CLUSTER_PREFIX_SEGMENTS.saturating_sub(1);
-            if pure_groups.len() > keep_pure {
-                pure_groups.sort_by_key(|a| std::cmp::Reverse(a.0));
-                for (_, group) in pure_groups.drain(keep_pure..) {
-                    overflow_blocks.extend(group);
-                }
-            }
-            partition_groups = pure_groups.into_iter().map(|(_, g)| g).collect();
-            if !overflow_blocks.is_empty() {
-                if let Some(info) = cluster_key_info {
-                    let id = info.cluster_key_id();
-                    overflow_blocks.sort_by(|a, b| {
-                        sort_by_cluster_stats(
-                            a.block_meta.cluster_stats.as_ref(),
-                            b.block_meta.cluster_stats.as_ref(),
-                            id,
-                        )
-                    });
-                }
-                partition_groups.push(overflow_blocks);
-            }
         }
 
         let mut tasks = Vec::new();

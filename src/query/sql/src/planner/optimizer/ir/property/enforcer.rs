@@ -154,6 +154,17 @@ impl PropertyEnforcer {
                         build_key_data_type.clone(),
                         cast_rules,
                     )
+                    .or_else(|| {
+                        (probe_key_data_type.is_nullable() != build_key_data_type.is_nullable())
+                            .then(|| {
+                                common_super_type(
+                                    probe_key_data_type.wrap_nullable(),
+                                    build_key_data_type.wrap_nullable(),
+                                    cast_rules,
+                                )
+                            })
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         ErrorCode::IllegalDataType(format!(
                             "Cannot find common type for probe key {:?} and build key {:?}",

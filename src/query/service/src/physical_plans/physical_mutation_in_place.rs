@@ -59,6 +59,7 @@ use databend_common_sql::plans::DedupMode;
 use databend_common_sql::plans::InPlaceUpdate;
 use databend_common_sql::plans::MatchedEvaluator;
 use databend_common_sql::plans::Mutation;
+use databend_common_sql::plans::SourceLazyTable;
 use databend_common_sql::plans::UnmatchedEvaluator;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
@@ -82,11 +83,14 @@ use super::CommitType;
 use super::mutation_guard::build_matched_pre_filter;
 use super::physical_mutation::PREDICATE_COLUMN_INDEX;
 use super::physical_mutation::build_block_id_shuffle_exchange;
+use super::physical_mutation::build_source_row_fetch_all;
+use super::physical_mutation::build_source_row_fetch_split;
 use super::physical_mutation::generate_update_list;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::Filter;
 use crate::physical_plans::MutationBuildInfo;
+use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::format::MutationInPlaceFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -126,6 +130,13 @@ pub struct MutationInPlace {
     /// `MixedMatched` only: drops the matched rows that no matched clause takes. A
     /// `MatchedOnly` input is filtered before the shuffle instead.
     pub matched_guard: Option<RemoteExpr>,
+    /// True when `MutationSplit` (and branched source `RowFetch`) already ran upstream,
+    /// producing interleaved `[matched_0, unmatched_0, ...]` lanes.
+    #[serde(default)]
+    pub pre_split: bool,
+    /// Schema of the matched lanes (populated when branched source `RowFetch` runs upstream).
+    #[serde(default)]
+    pub matched_schema: Option<DataSchemaRef>,
     pub spec: InPlaceUpdateSpec,
     pub unmatched: UnMatchedExprs,
     pub unmatched_schema: DataSchemaRef,
@@ -199,7 +210,22 @@ impl IPhysicalPlan for MutationInPlace {
 
         let mixed = matches!(self.strategy, MutationStrategy::MixedMatched);
         let matched_lanes = if mixed {
-            self.build_split(builder)?
+            if self.pre_split {
+                let width = builder.main_pipeline.output_len();
+                if width < 2 || !width.is_multiple_of(2) {
+                    return Err(ErrorCode::Internal(format!(
+                        "in-place pre-split expects an even number of lanes, got {width}"
+                    )));
+                }
+                let lanes = width / 2;
+                let rule = (0..width)
+                    .map(|index| index / 2 + (index % 2) * lanes)
+                    .collect();
+                builder.main_pipeline.reorder_inputs(rule);
+                lanes
+            } else {
+                self.build_split(builder)?
+            }
         } else {
             builder.main_pipeline.output_len()
         };
@@ -258,7 +284,10 @@ impl MutationInPlace {
         let max_io = settings.get_max_storage_io_requests()? as usize;
         let ctx = builder.ctx.clone();
         let func_ctx = builder.func_ctx.clone();
-        let input_schema = self.input.output_schema()?;
+        let input_schema = match &self.matched_schema {
+            Some(schema) => schema.clone(),
+            None => self.input.output_schema()?,
+        };
         // `_row_id` is sorted as UInt64: a matched row has one, also out of an outer join.
         let row_id = input_schema.field(self.payload[0]);
         let mut operators = vec![];
@@ -552,6 +581,7 @@ impl PhysicalPlanBuilder {
     /// Builds the `MutationInPlace` plan of a MERGE INTO or UPDATE ... FROM over its built
     /// input, then the commit. With `all_matched_guarded`, the rows that no matched clause takes
     /// are dropped before they are sorted, see [`build_matched_pre_filter`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_mutation_in_place(
         &self,
         mut plan: PhysicalPlan,
@@ -560,8 +590,10 @@ impl PhysicalPlanBuilder {
         table: &dyn Table,
         mutation_build_info: MutationBuildInfo,
         all_matched_guarded: bool,
+        active_source_lazy_tables: &[SourceLazyTable],
     ) -> Result<PhysicalPlan> {
         let Mutation {
+            bind_context,
             matched_evaluators,
             unmatched_evaluators,
             target_table_index,
@@ -572,11 +604,12 @@ impl PhysicalPlanBuilder {
             ..
         } = mutation;
         let target = InPlaceTarget::try_create(table, mutation)?;
+        let pre_input_schema = plan.output_schema()?;
         let matched_guard = if all_matched_guarded {
             build_matched_pre_filter(
                 &self.ctx.get_function_context()?,
                 matched_evaluators,
-                plan.output_schema()?.as_ref(),
+                pre_input_schema.as_ref(),
             )?
         } else {
             None
@@ -593,13 +626,36 @@ impl PhysicalPlanBuilder {
                 .iter()
                 .filter(|column| **column != *row_id_index && !target.fields.contains_key(column)),
         );
+        let mut unmatched_needed_cols = ColumnSet::new();
+        for evaluator in unmatched_evaluators {
+            if let Some(cond) = &evaluator.condition {
+                cond.collect_used_columns(&mut unmatched_needed_cols);
+            }
+            for val in &evaluator.values {
+                val.collect_used_columns(&mut unmatched_needed_cols);
+            }
+        }
 
-        let matched_guard = match strategy {
+        let mut matched_guard = match strategy {
             // Every row is matched: the rows no clause takes, and the columns only the guard
-            // reads, are dropped before the shuffle.
+            // reads, are dropped before the shuffle. When source RowFetch is active, preserve
+            // the source `_row_id` columns instead of lazy payload columns not yet fetched.
             MutationStrategy::MatchedOnly => {
                 if let Some(guard) = matched_guard {
-                    plan = filter_to_payload(plan, guard, &payload_columns)?;
+                    let mut pre_fetch_columns: Vec<Symbol> = payload_columns
+                        .iter()
+                        .copied()
+                        .filter(|col| pre_input_schema.has_field(&col.to_string()))
+                        .collect();
+                    for src in active_source_lazy_tables {
+                        if src.lazy_columns.iter().any(|c| {
+                            used_columns.contains(c) && !pre_input_schema.has_field(&c.to_string())
+                        }) && !pre_fetch_columns.contains(&src.row_id_index)
+                        {
+                            pre_fetch_columns.push(src.row_id_index);
+                        }
+                    }
+                    plan = filter_to_payload(plan, guard, &pre_fetch_columns)?;
                 }
                 None
             }
@@ -610,16 +666,67 @@ impl PhysicalPlanBuilder {
         let input_schema = plan.output_schema()?;
         let row_id_offset = input_schema.index_of(&row_id_index.to_string())?;
         if *distributed && *row_id_shuffle {
-            plan = build_block_id_shuffle_exchange(plan, input_schema.clone(), row_id_offset)?;
+            plan = build_block_id_shuffle_exchange(
+                plan,
+                bind_context,
+                input_schema.clone(),
+                *row_id_index,
+                row_id_offset,
+            )?;
+        }
+
+        let mut matched_schema = input_schema.clone();
+        let mut unmatched_schema = input_schema;
+        let mut pre_split = false;
+        match strategy {
+            MutationStrategy::MatchedOnly => {
+                (plan, matched_schema) = build_source_row_fetch_all(
+                    plan,
+                    &self.metadata,
+                    matched_schema,
+                    active_source_lazy_tables,
+                    &used_columns,
+                )?;
+                unmatched_schema = matched_schema.clone();
+            }
+            MutationStrategy::MixedMatched => {
+                let needs_source_fetch = active_source_lazy_tables.iter().any(|src| {
+                    src.lazy_columns.iter().any(|c| {
+                        (used_columns.contains(c) || unmatched_needed_cols.contains(c))
+                            && !matched_schema.has_field(&c.to_string())
+                    })
+                });
+                if needs_source_fetch {
+                    plan = PhysicalPlan::new(MutationSplit {
+                        input: plan,
+                        split_index: row_id_offset,
+                        has_row_fetch: false,
+                        matched_guard: matched_guard.take(),
+                        meta: PhysicalPlanMeta::new("MutationSplit"),
+                    });
+                    (plan, matched_schema, unmatched_schema, _) = build_source_row_fetch_split(
+                        plan,
+                        &self.metadata,
+                        matched_schema,
+                        unmatched_schema,
+                        row_id_offset,
+                        active_source_lazy_tables,
+                        &used_columns,
+                        &unmatched_needed_cols,
+                    )?;
+                    pre_split = true;
+                }
+            }
+            _ => {}
         }
 
         let payload = payload_columns
             .iter()
-            .map(|column| input_schema.index_of(&column.to_string()))
+            .map(|column| matched_schema.index_of(&column.to_string()))
             .collect::<Result<Vec<_>>>()?;
         let payload_fields = payload
             .iter()
-            .map(|position| input_schema.field(*position).clone())
+            .map(|position| matched_schema.field(*position).clone())
             .collect();
         let spec = self.in_place_update_spec(
             &target,
@@ -630,7 +737,7 @@ impl PhysicalPlanBuilder {
             &payload_columns,
             payload_fields,
         )?;
-        let unmatched = self.in_place_unmatched_exprs(unmatched_evaluators, &input_schema)?;
+        let unmatched = self.in_place_unmatched_exprs(unmatched_evaluators, &unmatched_schema)?;
         let segments = mutation_build_info
             .table_snapshot
             .segments()
@@ -648,9 +755,11 @@ impl PhysicalPlanBuilder {
             row_id_offset,
             payload,
             matched_guard,
+            pre_split,
+            matched_schema: Some(matched_schema),
             spec,
             unmatched,
-            unmatched_schema: input_schema,
+            unmatched_schema,
             segments,
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
         });

@@ -77,6 +77,10 @@ pub struct RowFetch {
     /// UPDATE...FROM). Not applicable to SELECT+LIMIT where the exchange would
     /// destroy sort order.
     pub enable_block_id_repartition: bool,
+    /// Optional target `_row_id` column offset used to preserve `MutationSplit` even (matched) /
+    /// odd (unmatched) port parity when repartitioning post-split `RowFetch` lanes by block_id.
+    #[serde(default)]
+    pub split_row_id_col_offset: Option<usize>,
     #[serde(default)]
     pub branch: RowFetchBranch,
     /// Optional explicit branch schema before this RowFetch (used when sibling MatchedOnly /
@@ -191,6 +195,7 @@ impl IPhysicalPlan for RowFetch {
             need_wrap_nullable: self.need_wrap_nullable,
             cache_policy: self.cache_policy,
             enable_block_id_repartition: self.enable_block_id_repartition,
+            split_row_id_col_offset: self.split_row_id_col_offset,
             branch: self.branch,
             base_input_schema: self.base_input_schema.clone(),
             stat_info: self.stat_info.clone(),
@@ -235,12 +240,44 @@ impl IPhysicalPlan for RowFetch {
                 builder.main_pipeline.add_transform(processor)?;
             }
             RowFetchBranch::MatchedAndUnmatched => {
-                // MixedMatched path: MutationSplit is upstream. Fetch on both matched (even)
-                // and unmatched (odd) ports without repartitioning so port interleaving stays intact.
+                // MixedMatched path: MutationSplit is upstream. Repartition by block_id while
+                // preserving even (matched) vs odd (unmatched) port parity when enabled.
+                if self.enable_block_id_repartition
+                    && max_threads > 1
+                    && builder
+                        .settings
+                        .get_enable_mutation_block_id_repartition()?
+                    && let Some(split_offset) = self.split_row_id_col_offset
+                {
+                    let width = builder.main_pipeline.output_len();
+                    if width >= 2 && width.is_multiple_of(2) {
+                        let exchange = Arc::new(BlockIdPartitionExchange::create_branched(
+                            self.row_id_col_offset,
+                            split_offset,
+                        ));
+                        builder.main_pipeline.exchange(width, exchange)?;
+                    }
+                }
                 builder.main_pipeline.add_transform(processor)?;
             }
             RowFetchBranch::MatchedOnly | RowFetchBranch::UnmatchedOnly => {
                 // MixedMatched path: MutationSplit is upstream.
+                if self.enable_block_id_repartition
+                    && max_threads > 1
+                    && builder
+                        .settings
+                        .get_enable_mutation_block_id_repartition()?
+                    && let Some(split_offset) = self.split_row_id_col_offset
+                {
+                    let width = builder.main_pipeline.output_len();
+                    if width >= 2 && width.is_multiple_of(2) {
+                        let exchange = Arc::new(BlockIdPartitionExchange::create_branched(
+                            self.row_id_col_offset,
+                            split_offset,
+                        ));
+                        builder.main_pipeline.exchange(width, exchange)?;
+                    }
+                }
                 let fetch_even = matches!(self.branch, RowFetchBranch::MatchedOnly);
                 let output_len = builder.main_pipeline.output_len();
                 let mut pipe_items = Vec::with_capacity(output_len);

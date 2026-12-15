@@ -30,9 +30,9 @@ use crate::ColumnSet;
 use crate::IndexType;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::cost::row_width::BASE_ROW_BYTES;
 use crate::optimizer::cost::row_width::combine_join_rows;
 use crate::optimizer::cost::row_width::estimate_row_width;
-use crate::optimizer::cost::row_width::row_width_factor;
 use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
@@ -67,13 +67,16 @@ pub struct DPhpyOptimizer {
 #[derive(Clone)]
 struct DPhypNodeState {
     s_expr: SExpr,
-    payload_bytes: f64,
+    /// Per-relation excess projected row bytes beyond `BASE_ROW_BYTES` (`(row_bytes - 512).max(0)`).
+    /// Summing narrow (`<= 512 B`) base relations stays `0.0`, keeping standard multi-way star/snowflake
+    /// join plans (e.g. TPC-H / TPC-DS) identical while scaling wide VARIANT / wide-schema relations.
+    wide_excess_bytes: f64,
     base_rows: Option<f64>,
     precise_cardinality: Option<u64>,
 }
 
 struct BaseRelationCostMeta {
-    payload_bytes: f64,
+    wide_excess_bytes: f64,
     base_rows: Option<f64>,
     precise_cardinality: Option<u64>,
 }
@@ -97,8 +100,17 @@ impl DPhypJoinOrderModel<'_> {
         est
     }
 
+    #[inline]
+    fn node_width_factor(wide_excess_bytes: f64) -> f64 {
+        if !wide_excess_bytes.is_finite() || wide_excess_bytes <= 0.0 {
+            1.0
+        } else {
+            1.0 + wide_excess_bytes / BASE_ROW_BYTES
+        }
+    }
+
     fn node_build_weight(node: &JoinNode<DPhypNodeState>) -> f64 {
-        Self::effective_node_rows(node) * row_width_factor(16.0 + node.state().payload_bytes)
+        Self::effective_node_rows(node) * Self::node_width_factor(node.state().wide_excess_bytes)
     }
 
     fn join_s_expr(
@@ -156,7 +168,7 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
             self.join_relations[relation].cardinality(self.stat_context)?,
             DPhypNodeState {
                 s_expr: self.join_relations[relation].s_expr(),
-                payload_bytes: meta.payload_bytes,
+                wide_excess_bytes: meta.wide_excess_bytes,
                 base_rows: meta.base_rows,
                 precise_cardinality: meta.precise_cardinality,
             },
@@ -178,7 +190,7 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         };
         Ok((stat.cardinality, DPhypNodeState {
             s_expr,
-            payload_bytes: left.state().payload_bytes + right.state().payload_bytes,
+            wide_excess_bytes: left.state().wide_excess_bytes + right.state().wide_excess_bytes,
             base_rows: combine_join_rows(
                 join_type,
                 left.state().base_rows,
@@ -198,8 +210,8 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         if edge_refs.is_empty() {
             Ok(left.cardinality() * right.cardinality())
         } else {
-            let out_row_bytes = 16.0 + left.state().payload_bytes + right.state().payload_bytes;
-            Ok(cardinality * row_width_factor(out_row_bytes) + left.cost() + right.cost())
+            let out_wide_excess = left.state().wide_excess_bytes + right.state().wide_excess_bytes;
+            Ok(cardinality * Self::node_width_factor(out_wide_excess) + left.cost() + right.cost())
         }
     }
 
@@ -233,13 +245,19 @@ impl DPhpyOptimizer {
 
     /// Process children of a node in parallel
     async fn new_children(&mut self, s_expr: &SExpr) -> Result<SExpr> {
-        let child_req = self.required_columns.as_ref().map(|req| {
-            s_expr
-                .plan()
-                .derive_children_required_columns(s_expr.children.len(), req)
-        });
-        let left_req = child_req.as_ref().and_then(|v| v.first()).cloned();
-        let right_req = child_req.as_ref().and_then(|v| v.get(1)).cloned();
+        let (left_req, right_req) = if matches!(s_expr.plan(), RelOperator::Sequence(_)) {
+            (None, self.required_columns.clone())
+        } else {
+            let child_req = self.required_columns.as_ref().map(|req| {
+                s_expr
+                    .plan()
+                    .derive_children_required_columns(s_expr.children.len(), req)
+            });
+            (
+                child_req.as_ref().and_then(|v| v.first()).cloned(),
+                child_req.as_ref().and_then(|v| v.get(1)).cloned(),
+            )
+        };
 
         // Parallel process children: start a new dphyp for each child.
         let left_expr = s_expr.children[0].clone();
@@ -696,7 +714,9 @@ impl DPhpyOptimizer {
             )
             .await?
         } else {
-            if let Some(req) = self.required_columns.take() {
+            if matches!(s_expr.plan(), RelOperator::MaterializedCTE(_)) {
+                self.required_columns = None;
+            } else if let Some(req) = self.required_columns.take() {
                 self.required_columns = s_expr
                     .plan()
                     .derive_children_required_columns(1, &req)
@@ -827,7 +847,7 @@ impl DPhpyOptimizer {
             let sum = summarize_s_expr(&rel_expr_node);
             let width = estimate_row_width(&live_cols, Some(&stat), &sum);
             relation_meta.push(BaseRelationCostMeta {
-                payload_bytes: width.payload_bytes,
+                wide_excess_bytes: (width.row_bytes - BASE_ROW_BYTES).max(0.0),
                 base_rows: sum.base_rows,
                 precise_cardinality: stat.statistics.precise_cardinality,
             });

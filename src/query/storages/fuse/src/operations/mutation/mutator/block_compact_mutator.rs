@@ -28,6 +28,7 @@ use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::Scalar;
 use databend_common_metrics::storage::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -56,8 +57,9 @@ use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
+use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
-use crate::statistics::same_partition_and_pure_cluster_prefix;
+use crate::statistics::same_partition;
 use crate::statistics::sort_by_cluster_stats;
 
 type CompactTask = (usize, Vec<RetainedBlockMeta>, Option<VirtualColumnLayout>);
@@ -132,7 +134,10 @@ impl BlockCompactMutator {
         let segments_io =
             SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
         let mut checker = SegmentCompactChecker::new(self.thresholds);
-        checker.cluster_key_info = self.cluster_key_info.clone();
+        checker.cluster_key_id = self
+            .cluster_key_info
+            .as_ref()
+            .map(ClusterKeyInfo::cluster_key_id);
         checker.partition_key_count = self.partition_key_count;
         checker.partition_key_id = self.partition_key_id;
 
@@ -375,7 +380,7 @@ pub enum CompactLimitState {
 
 pub struct SegmentCompactChecker {
     thresholds: BlockThresholds,
-    cluster_key_info: Option<ClusterKeyInfo>,
+    cluster_key_id: Option<u32>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     segments: Vec<(SegmentIndex, Arc<CompactSegmentInfo>)>,
@@ -391,7 +396,7 @@ impl SegmentCompactChecker {
             segments: vec![],
             total_block_count: 0,
             thresholds,
-            cluster_key_info: None,
+            cluster_key_id: None,
             partition_key_count: 0,
             partition_key_id: None,
             compacted_segment_cnt: 0,
@@ -440,16 +445,11 @@ impl SegmentCompactChecker {
 
         let mut output = Vec::new();
         if let Some((_, previous)) = self.segments.last()
-            && !same_partition_and_pure_cluster_prefix(
+            && !same_partition(
                 previous.summary.partition_stats.as_ref(),
                 segment.summary.partition_stats.as_ref(),
                 self.partition_key_count,
                 self.partition_key_id,
-                previous.summary.cluster_stats.as_ref(),
-                previous.summary.row_count,
-                segment.summary.cluster_stats.as_ref(),
-                segment.summary.row_count,
-                self.cluster_key_info.as_ref(),
             )
         {
             output.push(std::mem::take(&mut self.segments));
@@ -800,27 +800,26 @@ impl CompactTaskBuilder {
         }
 
         let mut tasks = VecDeque::new();
-        let mut previous_block: Option<&BlockMeta> = None;
+        let mut previous_partition: Option<Vec<Scalar>> = None;
+        let mut seen_block = false;
         for block in blocks.iter() {
             let block_meta = &block.block_meta;
-            if let Some(previous) = previous_block
-                && !same_partition_and_pure_cluster_prefix(
-                    previous.partition_stats.as_ref(),
-                    block_meta.partition_stats.as_ref(),
-                    self.partition_key_count,
-                    self.partition_key_id,
-                    previous.cluster_stats.as_ref(),
-                    previous.row_count,
-                    block_meta.cluster_stats.as_ref(),
-                    block_meta.row_count,
-                    self.cluster_key_info.as_ref(),
-                )
+            let current_partition = partition_values(
+                block_meta.partition_stats.as_ref(),
+                self.partition_key_count,
+                self.partition_key_id,
+            );
+            if seen_block
+                && self.partition_key_count != 0
+                && (current_partition.is_none()
+                    || previous_partition.as_deref() != current_partition)
             {
                 self.flush_pending(&mut tasks, &mut unchanged_blocks, &mut block_idx);
-                // The tail-merging optimization is local to one partition or pure cluster prefix.
+                // The tail-merging optimization is local to one partition.
                 tail_merge_source = TailMergeSource::None;
             }
-            previous_block = Some(block_meta.as_ref());
+            previous_partition = current_partition.map(<[Scalar]>::to_vec);
+            seen_block = true;
 
             if self.is_empty() {
                 if !self.can_start_compact(block_meta) {

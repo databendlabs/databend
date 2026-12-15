@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 
 use super::row_width::SubtreeSummary;
 use super::row_width::estimate_row_width;
-use super::row_width::walk_m;
-use super::row_width::walk_p;
-use super::row_width::walk_s;
+use super::row_width::summarize_memo_group;
+use super::row_width::summarize_p_expr;
+use super::row_width::summarize_s_expr;
 use crate::optimizer::ir::*;
 use crate::plans::*;
 use crate::*;
@@ -87,14 +87,30 @@ pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, join: &Join) -> Resu
             }),
         RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
     };
-    let mut sum = SubtreeSummary::default();
-    sum.base_rows = match r {
-        RelExpr::PExpr { expr } => expr.child(1).ok().and_then(|x| walk_p(x, &mut sum)),
-        RelExpr::SExpr { expr } => expr.child(1).ok().and_then(|x| walk_s(x, &mut sum)),
-        RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
-            .children
-            .get(1)
-            .and_then(|&g| walk_m(memo, g, &mut HashSet::new(), &mut sum)),
+    let sum = match r {
+        RelExpr::PExpr { expr } => Cow::Owned(
+            expr.child(1)
+                .ok()
+                .map(summarize_p_expr)
+                .unwrap_or_default(),
+        ),
+        RelExpr::SExpr { expr } => Cow::Owned(
+            expr.child(1)
+                .ok()
+                .map(summarize_s_expr)
+                .unwrap_or_default(),
+        ),
+        RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => {
+            if let Some(&g) = expr.children.get(1) {
+                let cached = summarize_memo_group(memo, g);
+                let cs = required_build_cols
+                    .as_ref()
+                    .unwrap_or(&bprop.output_columns);
+                let mem = s.get_max_memory_usage()?;
+                return Ok(eval_budget(join.join_type, cs, &bstat, &cached, mem));
+            }
+            Cow::Owned(SubtreeSummary::default())
+        }
     };
     let cs = required_build_cols
         .as_ref()
@@ -105,6 +121,8 @@ pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, join: &Join) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use databend_common_expression::types::*;
 
     use super::super::row_width::row_width_factor;
@@ -231,5 +249,63 @@ mod tests {
         // Unprojected VARIANT column does not inflate row width.
         let est_key_only = estimate_row_width(&ColumnSet::from([s1]), None, &s_measured);
         assert_eq!(row_width_factor(est_key_only.row_bytes), 1.0);
+        // Small measured VARIANT / virtual column (e.g. 100 B table row) respects measured size.
+        let mut s_small_variant = SubtreeSummary::default();
+        s_small_variant
+            .column_types
+            .extend([(s1, Number(NumberDataType::Int64)), (s2, Variant)]);
+        s_small_variant.column_widths.insert(s2, (100.0, 92.0));
+        let est_small_var = estimate_row_width(&c12, None, &s_small_variant);
+        assert_eq!(row_width_factor(est_small_var.row_bytes), 1.0);
+
+        // JSON subfield extraction (`get_by_keypath` -> Nullable(Variant)) stays narrow instead of
+        // inflating to a 4 KB root document.
+        let src_var = ColumnBindingBuilder::new(
+            "raw_data".to_string(),
+            s2,
+            Box::new(Variant),
+            Visibility::Visible,
+        )
+        .build();
+        let s3 = Symbol::new(3);
+        let extract = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "get_by_keypath".to_string(),
+            params: vec![],
+            arguments: vec![
+                ScalarExpr::BoundColumnRef(BoundColumnRef {
+                    span: None,
+                    column: src_var,
+                }),
+                ScalarExpr::ConstantExpr(crate::plans::ConstantExpr {
+                    span: None,
+                    value: databend_common_expression::Scalar::String("id".to_string()),
+                }),
+            ],
+            return_type: Box::new(Nullable(Box::new(Variant))),
+        });
+        let eval = SExpr::create_unary(
+            EvalScalar {
+                items: vec![ScalarItem {
+                    scalar: extract,
+                    index: s3,
+                }],
+            },
+            Arc::new(SExpr::create_leaf(Scan {
+                columns: ColumnSet::from([s2]),
+                ..Default::default()
+            })),
+        );
+        let eval_sum = summarize_s_expr(&eval);
+        let est_sub = estimate_row_width(&ColumnSet::from([s3]), None, &eval_sum);
+        assert_eq!(row_width_factor(est_sub.row_bytes), 1.0);
+
+        // Memo per-group summary cache returns the exact same Arc across repeated queries.
+        let mut memo = Memo::new(StatContext::without_settings(Default::default()));
+        memo.init(eval).unwrap();
+        let root_id = memo.root.unwrap();
+        let first = summarize_memo_group(&memo, root_id);
+        let second = summarize_memo_group(&memo, root_id);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }

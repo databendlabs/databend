@@ -33,20 +33,17 @@ use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableSchema;
 use databend_common_expression::compare_scalars;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::aggregates::eval_aggr;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_storages_common_index::statistics_to_domain;
-use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
 use databend_storages_common_table_meta::meta::valid_cluster_stats_hilbert_minmax;
-use databend_storages_common_table_meta::table::ClusterType;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_DISTANCE;
 use log::warn;
@@ -233,17 +230,6 @@ impl ClusterStatsGenerator {
 
     pub fn is_linear(&self) -> bool {
         matches!(self.layout, ClusterStatsLayout::Linear)
-    }
-
-    /// Physical column offset of the leading linear cluster key when this table is
-    /// unpartitioned, linear-clustered, and has a bucketing-eligible leading key type.
-    pub fn linear_prefix_key_offset(&self) -> Option<usize> {
-        if !self.partition_key_index.is_empty() || !self.is_linear() {
-            return None;
-        }
-        let offset = self.stats_keys.first()?.offset;
-        let field = self.out_fields.get(offset)?;
-        is_supported_linear_prefix_key_type(field.data_type()).then_some(offset)
     }
 
     pub fn is_hilbert(&self) -> bool {
@@ -541,86 +527,6 @@ pub(crate) fn partition_values(
         .filter(|stats| stats.partition_key_id == Some(partition_key_id))
         .map(|stats| stats.values.as_slice())
         .filter(|values| values.len() == partition_key_count)
-}
-
-/// Minimum row count for a single-value leading linear cluster key (`min[0] == max[0]`)
-/// to be treated as a pure cluster-prefix block/segment worth isolating across segments
-/// and compaction boundaries. Tiny single-row or few-row fragments on high-cardinality
-/// keys remain free to coalesce and compact normally.
-pub const MIN_PURE_CLUSTER_PREFIX_ROWS: u64 = 64;
-
-/// Upper bound on distinct pure linear cluster-prefix segments emitted by a single write
-/// or kept open simultaneously in segment serialization.
-pub const MAX_CLUSTER_PREFIX_SEGMENTS: usize = 32;
-
-fn is_supported_linear_prefix_key_type(data_type: &DataType) -> bool {
-    match data_type.remove_nullable() {
-        DataType::Boolean
-        | DataType::String
-        | DataType::Date
-        | DataType::Timestamp
-        | DataType::TimestampNtz
-        | DataType::TimestampTz
-        | DataType::Decimal(_) => true,
-        DataType::Number(num_ty) => {
-            !matches!(num_ty, NumberDataType::Float32 | NumberDataType::Float64)
-        }
-        _ => false,
-    }
-}
-
-/// Returns the single leading linear cluster-key value when a block or segment is pure on
-/// the first cluster key (`ClusterType::Linear`, matching `cluster_key_id`, `row_count >=
-/// MIN_PURE_CLUSTER_PREFIX_ROWS`, non-empty bounds, and `min[0] == max[0]`).
-///
-/// For high-cardinality keys (`min[0] != max[0]`) or tiny fragments (`row_count < 64`),
-/// this returns `None` so callers behave identically to unbucketed writes and compaction.
-pub(crate) fn pure_linear_cluster_prefix<'a>(
-    stats: Option<&'a ClusterStatistics>,
-    row_count: u64,
-    cluster_key_info: Option<&ClusterKeyInfo>,
-) -> Option<&'a Scalar> {
-    if row_count < MIN_PURE_CLUSTER_PREFIX_ROWS {
-        return None;
-    }
-    let info = cluster_key_info?;
-    if info.cluster_type != ClusterType::Linear {
-        return None;
-    }
-    let stats = stats.filter(|s| s.cluster_key_id == info.cluster_key_id())?;
-    let min = stats.min().first()?;
-    let max = stats.max().first()?;
-    (min == max).then_some(min)
-}
-
-/// Returns true if two blocks or segments belong to the same physical partition and, for
-/// unpartitioned linear-clustered tables, have the same pure leading cluster prefix
-/// (including `None == None` for mixed or high-cardinality blocks).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn same_partition_and_pure_cluster_prefix(
-    left_partition: Option<&PartitionStatistics>,
-    right_partition: Option<&PartitionStatistics>,
-    partition_key_count: usize,
-    partition_key_id: Option<u32>,
-    left_cluster: Option<&ClusterStatistics>,
-    left_row_count: u64,
-    right_cluster: Option<&ClusterStatistics>,
-    right_row_count: u64,
-    cluster_key_info: Option<&ClusterKeyInfo>,
-) -> bool {
-    if !same_partition(
-        left_partition,
-        right_partition,
-        partition_key_count,
-        partition_key_id,
-    ) {
-        return false;
-    }
-    if partition_key_count != 0 {
-        return true;
-    }
-    pure_linear_cluster_prefix(left_cluster, left_row_count, cluster_key_info)
-        == pure_linear_cluster_prefix(right_cluster, right_row_count, cluster_key_info)
 }
 
 pub(crate) fn same_partition(
@@ -1350,96 +1256,5 @@ mod tests {
         assert_eq!(state.column_min_max[&10], (Some(int32_scalar(1)), None));
         assert!(!state.column_min_max.contains_key(&20));
         Ok(())
-    }
-
-    #[test]
-    fn test_pure_linear_cluster_prefix_and_boundary() {
-        let linear = ClusterKeyInfo::new((7, "(dt, id)".to_string()), ClusterType::Linear);
-        let hilbert = ClusterKeyInfo::new((7, "(x, y)".to_string()), ClusterType::Hilbert);
-        let pure_m1 = ClusterStatistics::new(
-            7,
-            vec![int32_scalar(202601), int32_scalar(1)],
-            vec![int32_scalar(202601), int32_scalar(999)],
-            0,
-        );
-        let pure_m2 = ClusterStatistics::new(
-            7,
-            vec![int32_scalar(202602), int32_scalar(1)],
-            vec![int32_scalar(202602), int32_scalar(999)],
-            0,
-        );
-        let mixed = ClusterStatistics::new(
-            7,
-            vec![int32_scalar(202601), int32_scalar(1)],
-            vec![int32_scalar(202602), int32_scalar(999)],
-            0,
-        );
-
-        assert_eq!(
-            pure_linear_cluster_prefix(Some(&pure_m1), MIN_PURE_CLUSTER_PREFIX_ROWS, Some(&linear)),
-            Some(&int32_scalar(202601))
-        );
-        assert_eq!(
-            pure_linear_cluster_prefix(
-                Some(&pure_m1),
-                MIN_PURE_CLUSTER_PREFIX_ROWS - 1,
-                Some(&linear)
-            ),
-            None
-        );
-        assert_eq!(
-            pure_linear_cluster_prefix(Some(&pure_m1), 1000, Some(&hilbert)),
-            None
-        );
-        assert_eq!(
-            pure_linear_cluster_prefix(Some(&mixed), 1000, Some(&linear)),
-            None
-        );
-
-        assert!(same_partition_and_pure_cluster_prefix(
-            None,
-            None,
-            0,
-            None,
-            Some(&pure_m1),
-            1000,
-            Some(&pure_m1),
-            500,
-            Some(&linear),
-        ));
-        assert!(!same_partition_and_pure_cluster_prefix(
-            None,
-            None,
-            0,
-            None,
-            Some(&pure_m1),
-            1000,
-            Some(&pure_m2),
-            1000,
-            Some(&linear),
-        ));
-        assert!(!same_partition_and_pure_cluster_prefix(
-            None,
-            None,
-            0,
-            None,
-            Some(&pure_m1),
-            1000,
-            Some(&mixed),
-            1000,
-            Some(&linear),
-        ));
-        // Tiny single-row fragments on high-cardinality keys remain mergeable.
-        assert!(same_partition_and_pure_cluster_prefix(
-            None,
-            None,
-            0,
-            None,
-            Some(&pure_m1),
-            1,
-            Some(&pure_m2),
-            1,
-            Some(&linear),
-        ));
     }
 }

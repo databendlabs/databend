@@ -25,7 +25,6 @@ use databend_common_pipeline::basic::create_resize_item;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::blocks::CastSchemaBranch;
-use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::blocks::TransformBranchedCastSchema;
 use databend_common_pipeline_transforms::blocks::build_cast_exprs;
 use databend_common_pipeline_transforms::columns::TransformAddComputedColumns;
@@ -37,7 +36,6 @@ use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_pipeline_transforms::processors::create_dummy_item;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::ClusterPrefixCompactBuilder;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
 
 use crate::pipelines::PipelineBuilder;
@@ -228,38 +226,6 @@ impl PipelineBuilder {
 
         // we should avoid too much little block write, because for s3 write, there are too many
         // little blocks, it will cause high latency.
-        let input_schema: Arc<DataSchema> =
-            DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()).into();
-        let num_input_columns = input_schema.num_fields();
-        let cluster_stats_gen =
-            table.get_cluster_stats_gen(self.ctx.clone(), 0, block_thresholds, input_schema)?;
-        let prefix_key_offset = if !table.use_hash_write_distribution() {
-            cluster_stats_gen.linear_prefix_key_offset()
-        } else {
-            None
-        };
-
-        if prefix_key_offset.is_some() && !cluster_stats_gen.eval_operators.is_empty() {
-            let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let func_ctx2 = cluster_stats_gen.func_ctx.clone();
-            let mut builder = self
-                .main_pipeline
-                .try_create_transform_pipeline_builder_with_len(
-                    move || {
-                        Ok(CompoundBlockOperator::new(
-                            eval_operators.clone(),
-                            func_ctx2.clone(),
-                            num_input_columns,
-                        ))
-                    },
-                    transform_len,
-                )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            self.main_pipeline.add_pipe(builder.finalize());
-        }
-
         let mut origin_len = transform_len;
         let mut resize_len = 1;
         let mut pipe_items = Vec::with_capacity(2);
@@ -273,24 +239,12 @@ impl PipelineBuilder {
             .add_pipe(Pipe::create(origin_len, resize_len, pipe_items));
 
         let mut builder = self.main_pipeline.add_transform_with_specified_len(
-            move |transform_input_port, transform_output_port| {
-                if let Some(key_offset) = prefix_key_offset {
-                    Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                        transform_input_port,
-                        transform_output_port,
-                        ClusterPrefixCompactBuilder::new(
-                            block_thresholds,
-                            key_offset,
-                            num_input_columns,
-                        ),
-                    )))
-                } else {
-                    Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                        transform_input_port,
-                        transform_output_port,
-                        BlockCompactBuilder::new(block_thresholds),
-                    )))
-                }
+            |transform_input_port, transform_output_port| {
+                Ok(ProcessorPtr::create(AccumulatingTransformer::create(
+                    transform_input_port,
+                    transform_output_port,
+                    BlockCompactBuilder::new(block_thresholds),
+                )))
             },
             1,
         )?;
@@ -323,23 +277,13 @@ impl PipelineBuilder {
         self.main_pipeline.add_pipe(builder.finalize());
 
         // cluster sort
-        if prefix_key_offset.is_some() {
-            table.cluster_gen_for_append_with_specified_len_pre_evaluated(
-                self.ctx.clone(),
-                &mut self.main_pipeline,
-                block_thresholds,
-                transform_len,
-                need_match,
-            )?;
-        } else {
-            table.cluster_gen_for_append_with_specified_len(
-                self.ctx.clone(),
-                &mut self.main_pipeline,
-                block_thresholds,
-                transform_len,
-                need_match,
-            )?;
-        }
+        table.cluster_gen_for_append_with_specified_len(
+            self.ctx.clone(),
+            &mut self.main_pipeline,
+            block_thresholds,
+            transform_len,
+            need_match,
+        )?;
         Ok(())
     }
 }

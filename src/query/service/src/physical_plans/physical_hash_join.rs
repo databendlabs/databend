@@ -678,12 +678,21 @@ impl PhysicalPlanBuilder {
         {
             let probe_expr = probe_key.as_expr(&BUILTIN_FUNCTIONS);
             let build_expr = build_key.as_expr(&BUILTIN_FUNCTIONS);
-            let common_ty = common_super_type(
-                probe_expr.data_type().clone(),
-                build_expr.data_type().clone(),
-                cast_rules,
-            )
-            .ok_or_else(|| {
+            let probe_ty = probe_expr.data_type();
+            let build_ty = build_expr.data_type();
+            let common_ty = common_super_type(probe_ty.clone(), build_ty.clone(), cast_rules)
+                .or_else(|| {
+                    (probe_ty.is_nullable() != build_ty.is_nullable())
+                        .then(|| {
+                            common_super_type(
+                                probe_ty.wrap_nullable(),
+                                build_ty.wrap_nullable(),
+                                cast_rules,
+                            )
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
                 ErrorCode::IllegalDataType(format!(
                     "Cannot find common type for probe key {:?} and build key {:?}",
                     probe_expr, build_expr

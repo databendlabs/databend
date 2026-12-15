@@ -574,18 +574,20 @@ impl Join {
         let right_stat = rel_expr.derive_cardinality_child(1, &stat_ctx)?;
         let right_prop = rel_expr.derive_relational_prop_child(1)?;
         let summarize_child =
-            |child_idx: usize| -> crate::optimizer::cost::row_width::SubtreeSummary {
+            |child_idx: usize| -> Arc<crate::optimizer::cost::row_width::SubtreeSummary> {
                 match rel_expr {
-                    RelExpr::PExpr { expr } => expr
-                        .child(child_idx)
-                        .ok()
-                        .map(crate::optimizer::cost::row_width::summarize_p_expr)
-                        .unwrap_or_default(),
-                    RelExpr::SExpr { expr } => expr
-                        .child(child_idx)
-                        .ok()
-                        .map(crate::optimizer::cost::row_width::summarize_s_expr)
-                        .unwrap_or_default(),
+                    RelExpr::PExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_p_expr)
+                            .unwrap_or_default(),
+                    ),
+                    RelExpr::SExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_s_expr)
+                            .unwrap_or_default(),
+                    ),
                     RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
                         .children
                         .get(child_idx)

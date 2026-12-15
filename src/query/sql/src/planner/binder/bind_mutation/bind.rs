@@ -382,10 +382,7 @@ impl Binder {
             s_expr.plan(),
             RelOperator::Mutation(m) if m.mutation_type == MutationType::Merge
         ) {
-            if matches!(
-                s_expr.plan(),
-                RelOperator::Mutation(m) if m.in_place.is_none()
-            ) && self.ctx.get_settings().get_enable_merge_into_row_fetch()?
+            if self.ctx.get_settings().get_enable_merge_into_row_fetch()?
                 && let Some(child_arc) = s_expr.children.first().cloned()
             {
                 let mut child = Arc::unwrap_or_clone(child_arc);

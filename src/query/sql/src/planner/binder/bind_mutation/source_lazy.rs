@@ -119,10 +119,26 @@ fn collect_preserved_source_scans(
 }
 
 /// Collect every column actively referenced by operators inside the MERGE input subtree
-/// (join keys, filter predicates, eval expressions, window/sort keys, UDF inputs, etc.).
+/// (join keys, filter predicates, non-identity eval expressions, window/sort keys, UDF inputs, etc.).
 fn collect_input_eager_columns(expr: &SExpr, eager: &mut ColumnSet) {
-    for scalar in expr.plan().scalar_expr_iter() {
-        scalar.collect_used_columns(eager);
+    match expr.plan() {
+        RelOperator::EvalScalar(eval) => {
+            for item in &eval.items {
+                // Skip pure identity pass-through projections emitted by `SELECT *` / subqueries.
+                if matches!(
+                    &item.scalar,
+                    crate::ScalarExpr::BoundColumnRef(c) if c.column.index == item.index
+                ) {
+                    continue;
+                }
+                item.scalar.collect_used_columns(eager);
+            }
+        }
+        other => {
+            for scalar in other.scalar_expr_iter() {
+                scalar.collect_used_columns(eager);
+            }
+        }
     }
     match expr.plan() {
         RelOperator::Sort(sort) => {

@@ -16,7 +16,6 @@ use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -54,10 +53,8 @@ use crate::io::TableMetaLocationGenerator;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
 use crate::statistics::ColumnHLLAccumulator;
-use crate::statistics::MAX_CLUSTER_PREFIX_SEGMENTS;
 use crate::statistics::RowOrientedSegmentBuilder;
 use crate::statistics::partition_values;
-use crate::statistics::pure_linear_cluster_prefix;
 
 const DEFAULT_MAX_OPEN_PARTITIONS_ROW: usize = 256;
 const DEFAULT_MAX_OPEN_PARTITIONS_COLUMN: usize = 32;
@@ -141,7 +138,6 @@ pub struct TransformSerializeSegment<B: SegmentBuilder> {
     meta_locations: TableMetaLocationGenerator,
     table_schema: TableSchemaRef,
     open_segments: HashMap<Vec<Scalar>, PartitionSegmentState<B>>,
-    seen_cluster_prefixes: HashSet<Scalar>,
     total_buffered_blocks: usize,
     next_seq: u64,
     max_open_partitions: usize,
@@ -201,7 +197,6 @@ impl<B: SegmentBuilder> TransformSerializeSegment<B> {
             meta_locations: table.meta_location_generator().clone(),
             table_schema: table.schema(),
             open_segments: HashMap::new(),
-            seen_cluster_prefixes: HashSet::new(),
             total_buffered_blocks: 0,
             next_seq: 0,
             max_open_partitions,
@@ -346,19 +341,6 @@ impl<B: SegmentBuilder> Processor for TransformSerializeSegment<B> {
                     ));
                 };
                 next_partition.to_vec()
-            } else if let Some(prefix) = pure_linear_cluster_prefix(
-                extended_block_meta.block_meta.cluster_stats.as_ref(),
-                extended_block_meta.block_meta.row_count,
-                self.cluster_key_info.as_ref(),
-            ) {
-                if self.seen_cluster_prefixes.contains(prefix) {
-                    vec![prefix.clone()]
-                } else if self.seen_cluster_prefixes.len() < MAX_CLUSTER_PREFIX_SEGMENTS {
-                    self.seen_cluster_prefixes.insert(prefix.clone());
-                    vec![prefix.clone()]
-                } else {
-                    Vec::new()
-                }
             } else {
                 Vec::new()
             };
@@ -661,7 +643,6 @@ mod tests {
             meta_locations: TableMetaLocationGenerator::new("test".to_string()),
             table_schema,
             open_segments: HashMap::new(),
-            seen_cluster_prefixes: HashSet::new(),
             total_buffered_blocks: 0,
             next_seq: 0,
             max_open_partitions,

@@ -54,7 +54,7 @@ use crate::operations::CompactOptions;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::reducers::generate_virtual_column_statistics;
 use crate::statistics::reducers::merge_statistics_mut;
-use crate::statistics::same_partition_and_pure_cluster_prefix;
+use crate::statistics::same_partition;
 use crate::statistics::sort_by_cluster_stats;
 
 // A segment taking part in compaction: base snapshot index, summary, location.
@@ -364,16 +364,11 @@ impl<'a> SegmentCompactor<'a> {
             )));
         }
         if let Some((_, previous, _)) = self.fragmented_segments.last()
-            && !same_partition_and_pure_cluster_prefix(
+            && !same_partition(
                 previous.summary.partition_stats.as_ref(),
                 segment_info.summary.partition_stats.as_ref(),
                 self.partition_key_count,
                 self.partition_key_id,
-                previous.summary.cluster_stats.as_ref(),
-                previous.summary.row_count,
-                segment_info.summary.cluster_stats.as_ref(),
-                segment_info.summary.row_count,
-                self.cluster_key_info.as_ref(),
             )
         {
             self.compact_fragments().await?;

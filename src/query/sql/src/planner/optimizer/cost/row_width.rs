@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_expression::types::*;
 
@@ -27,7 +28,7 @@ use crate::*;
 /// rows (such as VARIANT, wide STRING/BINARY, or wide schemas >= 512 B) scale linearly.
 pub(crate) const BASE_ROW_BYTES: f64 = 512.0;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct SubtreeSummary {
     pub(crate) column_types: HashMap<Symbol, DataType>,
     /// Exact per-column uncompressed bytes (`in_memory_size / num_rows`) when recorded
@@ -41,12 +42,32 @@ pub(crate) struct SubtreeSummary {
     pub(crate) base_rows: Option<f64>,
 }
 
+impl SubtreeSummary {
+    fn merge_from(&mut self, child: &SubtreeSummary) {
+        self.has_filter |= child.has_filter;
+        self.has_join |= child.has_join;
+        for (&col, ty) in &child.column_types {
+            self.column_types.entry(col).or_insert_with(|| ty.clone());
+        }
+        for (&col, &exact) in &child.exact_col_bytes {
+            self.exact_col_bytes
+                .entry(col)
+                .and_modify(|v| *v = v.max(exact))
+                .or_insert(exact);
+        }
+        for (&col, &width) in &child.column_widths {
+            self.column_widths
+                .entry(col)
+                .and_modify(|v| *v = (v.0.max(width.0), v.1.max(width.1)))
+                .or_insert(width);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowWidthEstimate {
     /// Total estimated row bytes including 16 B row header (and wide-row floor).
     pub(crate) row_bytes: f64,
-    /// Projected payload bytes excluding the 16 B row header.
-    pub(crate) payload_bytes: f64,
     pub(crate) is_wide: bool,
 }
 
@@ -168,23 +189,80 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
 }
 
 fn propagate_scalar_alias(target: Symbol, scalar: &ScalarExpr, sum: &mut SubtreeSummary) {
+    let target_ty = scalar.data_type().into_owned();
     sum.column_types
         .entry(target)
-        .or_insert_with(|| scalar.data_type().into_owned());
-    if let ScalarExpr::BoundColumnRef(col_ref) = scalar {
-        let src = col_ref.column.index;
-        if let Some(&exact) = sum.exact_col_bytes.get(&src) {
+        .or_insert_with(|| target_ty.clone());
+    match scalar {
+        ScalarExpr::BoundColumnRef(col_ref) => {
+            let src = col_ref.column.index;
+            if let Some(&exact) = sum.exact_col_bytes.get(&src) {
+                sum.exact_col_bytes
+                    .entry(target)
+                    .and_modify(|v| *v = v.max(exact))
+                    .or_insert(exact);
+            }
+            if let Some(&width) = sum.column_widths.get(&src) {
+                sum.column_widths
+                    .entry(target)
+                    .and_modify(|v| *v = (v.0.max(width.0), v.1.max(width.1)))
+                    .or_insert(width);
+            }
+        }
+        ScalarExpr::CastExpr(cast) => {
+            if ty_width(&target_ty).1 != 0
+                && let ScalarExpr::BoundColumnRef(col_ref) = cast.argument.as_ref()
+            {
+                let src = col_ref.column.index;
+                if let Some(&exact) = sum.exact_col_bytes.get(&src) {
+                    sum.exact_col_bytes
+                        .entry(target)
+                        .and_modify(|v| *v = v.max(exact))
+                        .or_insert(exact);
+                }
+                if let Some(&width) = sum.column_widths.get(&src) {
+                    sum.column_widths
+                        .entry(target)
+                        .and_modify(|v| *v = (v.0.max(width.0), v.1.max(width.1)))
+                        .or_insert(width);
+                }
+            }
+        }
+        ScalarExpr::FunctionCall(fc)
+            if matches!(
+                fc.func_name.as_str(),
+                "get" | "get_ignore_case" | "get_path" | "get_by_keypath"
+            ) =>
+        {
+            // Subfield extraction from a VARIANT/JSON column yields a leaf field rather than a
+            // full 4 KB root document; cap by the source column width and 64 B subfield estimate.
+            let parent_col = fc.arguments.first().and_then(|arg| match arg {
+                ScalarExpr::BoundColumnRef(c) => Some(c.column.index),
+                _ => None,
+            });
+            let subfield_bytes = parent_col
+                .and_then(|src| {
+                    sum.exact_col_bytes
+                        .get(&src)
+                        .copied()
+                        .or_else(|| sum.column_widths.get(&src).map(|w| w.1))
+                })
+                .map_or(64.0, |b| b.clamp(8.0, 64.0));
             sum.exact_col_bytes
                 .entry(target)
-                .and_modify(|v| *v = v.max(exact))
-                .or_insert(exact);
+                .and_modify(|v| *v = v.max(subfield_bytes))
+                .or_insert(subfield_bytes);
+            if let Some(src) = parent_col
+                && let Some(&width) = sum.column_widths.get(&src)
+            {
+                let capped = (width.0.min(64.0), width.1.min(64.0));
+                sum.column_widths
+                    .entry(target)
+                    .and_modify(|v| *v = (v.0.max(capped.0), v.1.max(capped.1)))
+                    .or_insert(capped);
+            }
         }
-        if let Some(&width) = sum.column_widths.get(&src) {
-            sum.column_widths
-                .entry(target)
-                .and_modify(|v| *v = (v.0.max(width.0), v.1.max(width.1)))
-                .or_insert(width);
-        }
+        _ => {}
     }
 }
 
@@ -427,33 +505,50 @@ pub(crate) fn walk_s(expr: &SExpr, sum: &mut SubtreeSummary) -> Option<f64> {
 }
 
 #[recursive::recursive]
-pub(crate) fn walk_m(
+fn summarize_memo_group_visited(
     memo: &Memo,
     group_id: IndexType,
     visited: &mut HashSet<IndexType>,
-    sum: &mut SubtreeSummary,
-) -> Option<f64> {
+) -> Arc<SubtreeSummary> {
     use MemoOperator::*;
     use PhysicalRelOperator::Exchange;
-    if !visited.insert(group_id) {
-        return None;
+    let Ok(group) = memo.group(group_id) else {
+        return Arc::new(SubtreeSummary::default());
+    };
+    if let Some(cached) = group.subtree_summary.get() {
+        return cached.clone();
     }
-    let m_exprs = &memo.group(group_id).ok()?.m_exprs;
+    if !visited.insert(group_id) {
+        return Arc::new(SubtreeSummary::default());
+    }
+    let m_exprs = &group.m_exprs;
     let is_exchange = |e: &MExpr| matches!(&e.plan, Physical(p) if matches!(**p, Exchange(_)));
     let logical = m_exprs.iter().find(|e| e.plan.is_logical());
     let chosen = logical
         .or_else(|| m_exprs.iter().find(|e| !is_exchange(e)))
-        .or(m_exprs.first())?;
-    let res = match &chosen.plan {
-        Logical(op) => walk_logical_op(op.as_ref(), &chosen.children, sum, &mut |&c, s| {
-            walk_m(memo, c, visited, s)
-        }),
-        Physical(op) => walk_physical_op(op.as_ref(), &chosen.children, sum, &mut |&c, s| {
-            walk_m(memo, c, visited, s)
-        }),
-    };
+        .or(m_exprs.first());
+    let mut sum = SubtreeSummary::default();
+    if let Some(chosen) = chosen {
+        let base_rows = match &chosen.plan {
+            Logical(op) => walk_logical_op(op.as_ref(), &chosen.children, &mut sum, &mut |&c, s| {
+                let child_sum = summarize_memo_group_visited(memo, c, visited);
+                s.merge_from(&child_sum);
+                child_sum.base_rows
+            }),
+            Physical(op) => {
+                walk_physical_op(op.as_ref(), &chosen.children, &mut sum, &mut |&c, s| {
+                    let child_sum = summarize_memo_group_visited(memo, c, visited);
+                    s.merge_from(&child_sum);
+                    child_sum.base_rows
+                })
+            }
+        };
+        sum.base_rows = base_rows;
+    }
     visited.remove(&group_id);
-    res
+    let summary = Arc::new(sum);
+    let _ = group.subtree_summary.set(summary.clone());
+    summary
 }
 
 pub(crate) fn summarize_s_expr(expr: &SExpr) -> SubtreeSummary {
@@ -468,10 +563,13 @@ pub(crate) fn summarize_p_expr(expr: &PExpr) -> SubtreeSummary {
     sum
 }
 
-pub(crate) fn summarize_memo_group(memo: &Memo, group_id: IndexType) -> SubtreeSummary {
-    let mut sum = SubtreeSummary::default();
-    sum.base_rows = walk_m(memo, group_id, &mut HashSet::new(), &mut sum);
-    sum
+pub(crate) fn summarize_memo_group(memo: &Memo, group_id: IndexType) -> Arc<SubtreeSummary> {
+    if let Ok(group) = memo.group(group_id)
+        && let Some(cached) = group.subtree_summary.get()
+    {
+        return cached.clone();
+    }
+    summarize_memo_group_visited(memo, group_id, &mut HashSet::new())
 }
 
 pub(crate) fn estimate_row_width(
@@ -505,8 +603,7 @@ pub(crate) fn estimate_row_width(
                     (b, 0.0)
                 } else {
                     let b = match kind {
-                        1 => var_bytes(w),
-                        2 => w.max(var_col_bytes),
+                        1 | 2 => var_bytes(w),
                         _ => w,
                     };
                     (b, if kind == 2 { avg_row_bytes } else { 0.0 })
@@ -526,11 +623,7 @@ pub(crate) fn estimate_row_width(
     }
     let row_bytes = (16.0 + payload_bytes).max(max_wide_row);
     let is_wide = wide || row_bytes >= 512.0;
-    RowWidthEstimate {
-        row_bytes,
-        payload_bytes,
-        is_wide,
-    }
+    RowWidthEstimate { row_bytes, is_wide }
 }
 
 /// Effective row count for cost/order decisions. Guards against stale-max filter estimates
