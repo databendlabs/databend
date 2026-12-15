@@ -68,6 +68,7 @@ use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterPtr;
 use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::common::requires_local_write;
 use crate::physical_plans::AggregateFinal;
 use crate::physical_plans::ConstantTableScan;
 use crate::physical_plans::DistributedInsertSelect;
@@ -177,7 +178,10 @@ pub fn build_insert_select_physical_plan(
     };
     let input_prepared = input_prepared || needs_pk_route;
 
+    // A write that must stay on this node goes above the Merge, the query still runs on the
+    // cluster.
     if table.support_distributed_insert()
+        && !requires_local_write(&table_info)
         && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
         && exchange.kind == FragmentKind::Merge
     {
@@ -595,7 +599,8 @@ impl Interpreter for InsertInterpreter {
                     let select_schema = plan.schema();
                     let insert_schema = self.plan.dest_schema();
                     let cast_needed = self.check_schema_cast(plan)?;
-                    let distributed = self.ctx.get_cluster().get_nodes().len() > 1;
+                    let distributed = self.ctx.get_cluster().get_nodes().len() > 1
+                        && !requires_local_write(table1.get_table_info());
                     let (select_plan, input_prepared) = if distributed {
                         if table1.support_distributed_insert()
                             && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
