@@ -149,9 +149,6 @@ impl OptimizerPipeline {
 
     /// Logs the total duration and the slowest passes, with the counters they report.
     fn log_durations(&self, total: Duration, durations: &[Duration]) {
-        if !log::log_enabled!(log::Level::Info) {
-            return;
-        }
         const SLOWEST: usize = 5;
         let mut order = (0..durations.len()).collect::<Vec<_>>();
         order.sort_by(|a, b| durations[*b].cmp(&durations[*a]));
