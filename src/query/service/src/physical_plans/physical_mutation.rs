@@ -1277,7 +1277,9 @@ pub(super) fn build_source_row_fetch_split(
             .lazy_columns
             .iter()
             .copied()
-            .filter(|c| matched_needed_cols.contains(c) && !matched_schema.has_field(&c.to_string()))
+            .filter(|c| {
+                matched_needed_cols.contains(c) && !matched_schema.has_field(&c.to_string())
+            })
             .collect();
         let u_cols: ColumnSet = src
             .lazy_columns

@@ -21,8 +21,8 @@ use databend_common_exception::Result;
 
 use crate::ColumnSet;
 use crate::IndexType;
-use crate::optimizer::cost::row_width::SubtreeSummary;
 use crate::optimizer::cost::CostContext;
+use crate::optimizer::cost::row_width::SubtreeSummary;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::expr::MExpr;
 use crate::optimizer::ir::property::RelationalProperty;

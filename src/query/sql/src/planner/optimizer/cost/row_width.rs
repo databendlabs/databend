@@ -530,11 +530,13 @@ fn summarize_memo_group_visited(
     let mut sum = SubtreeSummary::default();
     if let Some(chosen) = chosen {
         let base_rows = match &chosen.plan {
-            Logical(op) => walk_logical_op(op.as_ref(), &chosen.children, &mut sum, &mut |&c, s| {
-                let child_sum = summarize_memo_group_visited(memo, c, visited);
-                s.merge_from(&child_sum);
-                child_sum.base_rows
-            }),
+            Logical(op) => {
+                walk_logical_op(op.as_ref(), &chosen.children, &mut sum, &mut |&c, s| {
+                    let child_sum = summarize_memo_group_visited(memo, c, visited);
+                    s.merge_from(&child_sum);
+                    child_sum.base_rows
+                })
+            }
             Physical(op) => {
                 walk_physical_op(op.as_ref(), &chosen.children, &mut sum, &mut |&c, s| {
                     let child_sum = summarize_memo_group_visited(memo, c, visited);

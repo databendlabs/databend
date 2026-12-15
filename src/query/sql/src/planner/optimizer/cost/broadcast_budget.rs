@@ -88,18 +88,12 @@ pub(crate) fn eval_bcast(c: &dyn TableContext, r: &RelExpr, join: &Join) -> Resu
         RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
     };
     let sum = match r {
-        RelExpr::PExpr { expr } => Cow::Owned(
-            expr.child(1)
-                .ok()
-                .map(summarize_p_expr)
-                .unwrap_or_default(),
-        ),
-        RelExpr::SExpr { expr } => Cow::Owned(
-            expr.child(1)
-                .ok()
-                .map(summarize_s_expr)
-                .unwrap_or_default(),
-        ),
+        RelExpr::PExpr { expr } => {
+            Cow::Owned(expr.child(1).ok().map(summarize_p_expr).unwrap_or_default())
+        }
+        RelExpr::SExpr { expr } => {
+            Cow::Owned(expr.child(1).ok().map(summarize_s_expr).unwrap_or_default())
+        }
         RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => {
             if let Some(&g) = expr.children.get(1) {
                 let cached = summarize_memo_group(memo, g);

@@ -694,11 +694,11 @@ impl PhysicalPlanBuilder {
                         .flatten()
                 })
                 .ok_or_else(|| {
-                ErrorCode::IllegalDataType(format!(
-                    "Cannot find common type for probe key {:?} and build key {:?}",
-                    probe_expr, build_expr
-                ))
-            })?;
+                    ErrorCode::IllegalDataType(format!(
+                        "Cannot find common type for probe key {:?} and build key {:?}",
+                        probe_expr, build_expr
+                    ))
+                })?;
             *probe_key = check_cast(
                 probe_expr.span(),
                 false,
