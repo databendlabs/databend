@@ -73,6 +73,7 @@ use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
 
+use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
@@ -956,11 +957,9 @@ where A: super::TypeCheckAdapter
             };
         }
 
-        let mut arena = CoreExprArena::with_aggregate_function_registry(
-            self.func_ctx.week_start as u64,
-            self.adapter.aggregate_function_registry(),
-            self.name_resolution_ctx,
-        );
+        // The expanded body is bound on its own, see `SqlUdfParameterSubstitution`.
+        let ast_pool = AstPool::new();
+        let mut arena = self.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(&expr)?;
         if !self.lambda_params.is_empty() {
             arena.reject_lambda_body_nodes(0)?;
@@ -1038,7 +1037,8 @@ where A: super::TypeCheckAdapter
         // list is kept rather than turned into one. A UDF called in the body is
         // checked when it is bound.
         type_checker.binding_udf_body = true;
-        let mut arena = type_checker.core_expr_arena();
+        let ast_pool = AstPool::new();
+        let mut arena = type_checker.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(&expr)?;
         if arena.contains_subquery(root) {
             return Err(ErrorCode::SemanticError(format!(
@@ -1541,7 +1541,8 @@ pub(crate) fn sql_udf_aggregates(
     load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
     depth: usize,
 ) -> Result<bool> {
-    let mut arena = CoreExprArena::new(0, name_resolution_ctx);
+    let ast_pool = AstPool::new();
+    let mut arena = CoreExprArena::new(&ast_pool, 0, name_resolution_ctx);
     let root = arena.lower_ast_expr(body)?;
     let mut aggregating = HashSet::new();
     for name in arena.udf_call_names(root) {

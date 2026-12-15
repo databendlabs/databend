@@ -50,6 +50,7 @@ use super::grouped_select::SelectItemForms;
 use super::grouped_select::SelectItems;
 use super::select_clauses::SelectClauses;
 use super::select_clauses::SelectItemSource;
+use crate::AstPool;
 use crate::ColumnEntry;
 use crate::NameResolutionContext;
 use crate::Symbol;
@@ -348,10 +349,11 @@ impl Binder {
     /// [`Self::bind_select_list`].
     pub fn normalize_select_list<'a>(
         &mut self,
+        ast_pool: &'a AstPool,
         input_context: &mut BindContext,
         select_list: &'a [SelectTarget],
     ) -> Result<SelectList<'a>> {
-        let clauses = self.lower_select_clauses(input_context, SelectClauses {
+        let clauses = self.lower_select_clauses(ast_pool, input_context, SelectClauses {
             select_list,
             ..Default::default()
         })?;

@@ -976,6 +976,7 @@ mod tests {
     use parking_lot::RwLock;
 
     use super::*;
+    use crate::AstPool;
     use crate::Metadata;
     use crate::NameResolutionContext;
     use crate::Symbol;
@@ -1034,7 +1035,8 @@ mod tests {
         with_context_checker(&mut context, |checker| {
             let tokens = tokenize_sql("CAST([abs(1)] AS DATE)")?;
             let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-            let mut arena = checker.core_expr_arena();
+            let ast_pool = AstPool::new();
+            let mut arena = checker.core_expr_arena(&ast_pool);
             let root = arena.lower_ast_expr(&expr)?;
             let (result, form) = checker.with_own_grouping_key_memo(|checker| {
                 assert!(checker.is_grouping_key_candidate(&arena, root));
@@ -1073,7 +1075,8 @@ mod tests {
             for (sql, ungrouped) in [("abs(1) + 1", false), ("number + 1", true)] {
                 let tokens = tokenize_sql(sql)?;
                 let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-                let mut arena = checker.core_expr_arena();
+                let ast_pool = AstPool::new();
+                let mut arena = checker.core_expr_arena(&ast_pool);
                 let root = arena.lower_ast_expr(&expr)?;
                 let (result, forms) = checker.with_own_grouping_key_memo(|checker| {
                     assert!(checker.is_grouping_key_candidate(&arena, root));
@@ -1101,7 +1104,8 @@ mod tests {
         with_checker(|checker| {
             let tokens = tokenize_sql("number + 1")?;
             let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-            let mut arena = checker.core_expr_arena();
+            let ast_pool = AstPool::new();
+            let mut arena = checker.core_expr_arena(&ast_pool);
             let root = arena.lower_ast_expr(&expr)?;
             let (result, _) =
                 checker.with_match_mode(0, |checker| checker.resolve_core_bound(&arena, root));
@@ -1151,7 +1155,8 @@ mod tests {
                 ] {
                     let tokens = tokenize_sql(sql)?;
                     let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-                    let mut arena = checker.core_expr_arena();
+                    let ast_pool = AstPool::new();
+                    let mut arena = checker.core_expr_arena(&ast_pool);
                     let root = arena.lower_ast_expr(&expr)?;
                     let bound = checker.with_own_grouping_key_memo(|checker| {
                         checker.resolve_core_bound(&arena, root)

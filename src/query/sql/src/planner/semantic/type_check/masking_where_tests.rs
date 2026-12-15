@@ -35,6 +35,7 @@ use databend_common_storages_basic::NullTable;
 use databend_common_users::security_policy_cache::CachedSecurityPolicy;
 use parking_lot::RwLock;
 
+use super::AstPool;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
@@ -156,7 +157,9 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
     };
     // The SELECT item that the WHERE alias `email_alias` stands for.
     let email_expr = ast("v['secret']")?;
-    let mut arena = CoreExprArena::for_adapter(&adapter, &NameResolutionContext::default())?;
+    let ast_pool = AstPool::new();
+    let mut arena =
+        CoreExprArena::for_adapter(&ast_pool, &adapter, &NameResolutionContext::default())?;
     let email_root = arena.lower_ast_expr(&email_expr)?;
     let email_original = [("email_alias".to_string(), email_root)];
     let resolve = |context: &mut BindContext,

@@ -40,6 +40,7 @@ use databend_common_users::UserApiProvider;
 
 use super::aggregate::LoweredGroupBy;
 use super::project::select_item_name;
+use crate::AstPool;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::planner::binder::AliasLookup;
@@ -242,9 +243,12 @@ impl<'a> SelectClauseExprs<'a> {
 
 impl Binder {
     /// Lower the clauses of a SELECT after FROM and collect its items. Stars
-    /// are expanded, which binds the columns; nothing else is bound.
+    /// are expanded, which binds the columns; nothing else is bound. The named
+    /// windows of `input_context` are lowered with them, their expressions
+    /// moved into `ast_pool`, a handle to the pool of the statement.
     pub(crate) fn lower_select_clauses<'a>(
         &self,
+        ast_pool: &'a AstPool,
         input_context: &BindContext,
         written: SelectClauses<'a>,
     ) -> Result<SelectClauseExprs<'a>> {
@@ -258,6 +262,7 @@ impl Binder {
         } = written;
         let mut clauses = SelectClauseExprs {
             arena: CoreExprArena::for_adapter(
+                ast_pool,
                 &FullTypeCheckAdapter::new(self.ctx.clone())?,
                 &self.name_resolution_ctx,
             )?,
@@ -335,6 +340,17 @@ impl Binder {
         for order in order_by {
             let root = clauses.arena.lower_ast_expr(&order.expr)?;
             clauses.order_by.push(root);
+        }
+        // The named windows, which the binder resolved from the WINDOW clause
+        // into ASTs of its own, are lowered with the clauses, in name order.
+        let mut named_windows = input_context
+            .window_definitions
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect::<Vec<_>>();
+        named_windows.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for (name, spec) in named_windows {
+            clauses.arena.lower_named_window(name, spec)?;
         }
         Ok(clauses)
     }

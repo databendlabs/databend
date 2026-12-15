@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod aggregate_rewriter;
+mod ast_pool;
 mod async_function_rewriter;
 mod count_set_ops;
 mod distinct_to_groupby;
@@ -27,6 +28,7 @@ mod view_rewriter;
 mod window_check;
 
 pub use aggregate_rewriter::AggregateRewriter;
+pub use ast_pool::AstPool;
 pub(crate) use async_function_rewriter::AsyncFunctionRewriter;
 pub use count_set_ops::CountSetOps;
 pub use distinct_to_groupby::DistinctToGroupBy;

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -393,7 +394,8 @@ impl Binder {
 
         let (s_expr, from_context) = self.bind_select_from(bind_context, stmt)?;
         // The clauses after FROM are lowered once, and bound from these nodes.
-        let clauses = self.lower_select_clauses(&from_context, SelectClauses {
+        let ast_pool = self.ast_pool.share();
+        let clauses = self.lower_select_clauses(&ast_pool, &from_context, SelectClauses {
             select_list: &stmt.select_list,
             selection: stmt.selection.as_ref(),
             group_by: stmt.group_by.as_ref(),

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
@@ -25,6 +27,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use smallvec::smallvec;
 
+use super::AstPool;
 use super::CoreDisplayExprArg;
 use super::CoreDisplayExprArgs;
 use super::CoreExpr;
@@ -51,17 +54,28 @@ use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
 impl<'a> CoreExprArena<'a> {
-    pub(super) fn new(week_start: u64, name_resolution_ctx: &NameResolutionContext) -> Self {
-        Self::with_aggregate_function_registry(week_start, &AGGR_REGISTRY, name_resolution_ctx)
+    pub(super) fn new(
+        ast_pool: &'a AstPool,
+        week_start: u64,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Self {
+        Self::with_aggregate_function_registry(
+            ast_pool,
+            week_start,
+            &AGGR_REGISTRY,
+            name_resolution_ctx,
+        )
     }
 
     /// An arena for expressions that `adapter` type checks with
-    /// `name_resolution_ctx`.
+    /// `name_resolution_ctx`, in a statement whose pool is `ast_pool`.
     pub(crate) fn for_adapter<A: TypeCheckAdapter>(
+        ast_pool: &'a AstPool,
         adapter: &A,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Result<Self> {
         Ok(Self::with_aggregate_function_registry(
+            ast_pool,
             adapter.function_context()?.week_start as u64,
             adapter.aggregate_function_registry(),
             name_resolution_ctx,
@@ -69,18 +83,27 @@ impl<'a> CoreExprArena<'a> {
     }
 
     pub(super) fn with_aggregate_function_registry(
+        ast_pool: &'a AstPool,
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Self {
         Self {
+            ast_pool,
             nodes: Vec::new(),
+            named_windows: HashMap::new(),
             week_start,
             reads_session_context: false,
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
         }
+    }
+
+    /// The pool that the binders of the subqueries in the nodes move the ASTs
+    /// they build into.
+    pub(crate) fn ast_pool(&self) -> &'a AstPool {
+        self.ast_pool
     }
 
     #[recursive::recursive]
@@ -738,8 +761,15 @@ where A: TypeCheckAdapter
                     .map(|child_expr| self.resolve_core(arena, child_expr))
                     .transpose()?
                     .map(|resolved| *resolved);
-                self.resolve_subquery(*span, *typ, subquery, child_expr, compare_op.clone())
-                    .map_err(|err| with_semantic_span(err, *span))
+                self.resolve_subquery(
+                    arena.ast_pool(),
+                    *span,
+                    *typ,
+                    subquery,
+                    child_expr,
+                    compare_op.clone(),
+                )
+                .map_err(|err| with_semantic_span(err, *span))
             }
             CoreExpr::AggregateWindowFunction {
                 display_name,
@@ -850,13 +880,15 @@ mod tests {
     fn assert_sql_lowers_to(sql: &str, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         check(&arena, root);
     }
 
     fn assert_expr_lowers_to(expr: &Expr, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(expr).unwrap();
         check(&arena, root);
     }
@@ -864,7 +896,8 @@ mod tests {
     fn assert_sql_lower_error_contains(sql: &str, expected: &str) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let err = match arena.lower_ast_expr(&expr) {
             Ok(_) => panic!("expected lower to fail for `{sql}`"),
             Err(err) => err,

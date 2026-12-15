@@ -306,6 +306,7 @@ mod tests {
     use databend_common_ast::parser::tokenize_sql;
 
     use super::*;
+    use crate::AstPool;
 
     /// `(contains_grouping_aggregate, contains_aggregate_outside_windows,
     /// contains_aggregate)` of `sql`, with `my_udaf` a user-defined aggregate
@@ -313,7 +314,8 @@ mod tests {
     fn facts(sql: &str) -> (bool, bool, bool) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         let names = HashSet::from(["my_udaf".to_string()]);
         let name_resolution_ctx = NameResolutionContext::default();
@@ -370,7 +372,8 @@ mod tests {
         )
         .unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         let mut columns = arena
             .select_alias_candidates(root)

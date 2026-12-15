@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -45,6 +46,7 @@ use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
 use smallvec::SmallVec;
 use tokio::runtime::Handle;
 
+use super::AstPool;
 use super::name_resolution::NameResolutionContext;
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -112,8 +114,16 @@ type CoreDisplayExprArg = (String, CoreExprId);
 type CoreDisplayExprArgs = SmallVec<[CoreDisplayExprArg; 4]>;
 type CoreUdfCallArgs = SmallVec<[(String, CoreExprId); 4]>;
 
+/// The lowered expressions of a query block, or of a definition bound on its
+/// own, such as the body of a SQL UDF.
 pub struct CoreExprArena<'a> {
+    /// The pool of the statement, which the binders of the subqueries in the
+    /// nodes move the ASTs they build into.
+    ast_pool: &'a AstPool,
     nodes: Vec<CoreExpr<'a>>,
+    /// The named windows of the query block, by normalized name, lowered with
+    /// its clauses, see `lower_named_window`.
+    named_windows: HashMap<String, window::CoreWindowSpec<'a>>,
     week_start: u64,
     /// Whether lowering read the session, such as `week_start` for `date_trunc(week, ...)`.
     reads_session_context: bool,
@@ -527,8 +537,11 @@ pub trait TypeCheckAdapter: Clone + Sized {
         Err(missing_type_check_adapter_dependency("stage resolver"))
     }
 
+    /// Bind `subquery`, whose ASTs built while binding are moved into
+    /// `ast_pool`, the pool of the query that contains it.
     fn bind_subquery(
         &self,
+        _ast_pool: &AstPool,
         _parent_context: &BindContext,
         _name_resolution_ctx: &NameResolutionContext,
         _metadata: MetadataRef,

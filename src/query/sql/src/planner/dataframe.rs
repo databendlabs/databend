@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
@@ -160,9 +161,10 @@ impl Dataframe {
 
     fn select_targets(mut self, select_list: &[SelectTarget]) -> Result<Self> {
         let bind_context = &mut self.bind_context;
-        let select_list = self
-            .binder
-            .normalize_select_list(bind_context, select_list)?;
+        let ast_pool = self.binder.ast_pool.share();
+        let select_list =
+            self.binder
+                .normalize_select_list(&ast_pool, bind_context, select_list)?;
 
         let select_info = self.binder.analyze_projection(bind_context, &select_list)?;
 
@@ -195,12 +197,13 @@ impl Dataframe {
             alias: None,
         }];
 
-        let clauses = self
-            .binder
-            .lower_select_clauses(&self.bind_context, SelectClauses {
-                select_list: &select_list,
-                ..Default::default()
-            })?;
+        let ast_pool = self.binder.ast_pool.share();
+        let clauses =
+            self.binder
+                .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
+                    select_list: &select_list,
+                    ..Default::default()
+                })?;
         let (select_list, _) = self.binder.bind_grouped_select_list(
             &mut self.bind_context,
             &clauses,
@@ -232,14 +235,15 @@ impl Dataframe {
             })
             .collect();
 
-        let clauses = self
-            .binder
-            .lower_select_clauses(&self.bind_context, SelectClauses {
-                select_list: &select_list,
-                group_by: Some(&groupby),
-                having: having.as_ref(),
-                ..Default::default()
-            })?;
+        let ast_pool = self.binder.ast_pool.share();
+        let clauses =
+            self.binder
+                .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
+                    select_list: &select_list,
+                    group_by: Some(&groupby),
+                    having: having.as_ref(),
+                    ..Default::default()
+                })?;
         let udafs = self
             .binder
             .analyze_select_aggregates(&self.bind_context, &clauses)?
@@ -299,9 +303,12 @@ impl Dataframe {
     }
 
     pub fn distinct_target(mut self, select_list: Vec<SelectTarget>) -> Result<Self> {
-        let mut select_list = self
-            .binder
-            .normalize_select_list(&mut self.bind_context, select_list.as_slice())?;
+        let ast_pool = self.binder.ast_pool.share();
+        let mut select_list = self.binder.normalize_select_list(
+            &ast_pool,
+            &mut self.bind_context,
+            select_list.as_slice(),
+        )?;
         self.binder
             .analyze_aggregate_select(&mut self.bind_context, &mut select_list)?;
         let mut select_info = self
@@ -364,13 +371,14 @@ impl Dataframe {
                 nulls_first,
             });
         }
-        let clauses = self
-            .binder
-            .lower_select_clauses(&self.bind_context, SelectClauses {
-                select_list: &select_list,
-                order_by: &order,
-                ..Default::default()
-            })?;
+        let ast_pool = self.binder.ast_pool.share();
+        let clauses =
+            self.binder
+                .lower_select_clauses(&ast_pool, &self.bind_context, SelectClauses {
+                    select_list: &select_list,
+                    order_by: &order,
+                    ..Default::default()
+                })?;
         let mut forms = SelectItemForms::new(&clauses);
         let select_list =
             self.binder

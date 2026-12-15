@@ -20,6 +20,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use unicase::Ascii;
 
+use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
@@ -117,8 +118,11 @@ where A: TypeCheckAdapter
         self.binding_table_key = binding;
     }
 
-    pub(super) fn core_expr_arena(&self) -> CoreExprArena<'a> {
+    /// An arena for expressions that this type checker binds, in a statement
+    /// whose pool is `ast_pool`.
+    pub(super) fn core_expr_arena<'p>(&self, ast_pool: &'p AstPool) -> CoreExprArena<'p> {
         CoreExprArena::with_aggregate_function_registry(
+            ast_pool,
             self.func_ctx.week_start as u64,
             self.adapter.aggregate_function_registry(),
             self.name_resolution_ctx,
@@ -179,7 +183,10 @@ where A: TypeCheckAdapter
 
     #[recursive::recursive]
     pub fn resolve(&mut self, expr: &Expr) -> Result<Box<(ScalarExpr, DataType)>> {
-        let mut arena = self.core_expr_arena();
+        // An expression bound on its own, such as a DDL expression or a
+        // masking policy, has a pool of its own.
+        let ast_pool = AstPool::new();
+        let mut arena = self.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(expr)?;
         self.resolve_checked_core(&arena, root)
     }

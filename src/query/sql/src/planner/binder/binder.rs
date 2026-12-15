@@ -43,6 +43,7 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_storages_common_table_meta::table::is_stream_name;
 
 use super::Any;
+use crate::AstPool;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::DefinitionScope;
@@ -91,6 +92,9 @@ pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<Vec<MVInfo>>>;
 /// - Build `Metadata`
 #[derive(Clone)]
 pub struct Binder {
+    /// The pool of the statement, which owns the ASTs built while binding it.
+    /// The binders of a statement share it, see `with_ast_pool`.
+    pub(crate) ast_pool: AstPool,
     pub ctx: Arc<dyn TableContext>,
     pub dialect: Dialect,
     pub catalogs: Arc<CatalogManager>,
@@ -175,6 +179,7 @@ impl Binder {
             .get_enable_materialized_view_rewrite()
             .unwrap_or(true);
         Binder {
+            ast_pool: AstPool::new(),
             ctx,
             dialect,
             catalogs,
@@ -189,6 +194,13 @@ impl Binder {
             enable_materialized_view_rewrite,
             subquery_executor: None,
         }
+    }
+
+    /// Share `ast_pool`, the pool of the statement that this binder binds a
+    /// part of, such as a subquery.
+    pub(crate) fn with_ast_pool(mut self, ast_pool: AstPool) -> Self {
+        self.ast_pool = ast_pool;
+        self
     }
 
     pub fn with_definition_scope(mut self, scope: DefinitionScope) -> Self {
