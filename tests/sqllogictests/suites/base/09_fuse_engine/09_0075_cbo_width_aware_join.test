@@ -49,7 +49,7 @@ SELECT w.id, n.tag, w.payload
 FROM wide_feed w
 JOIN narrow_keys n ON w.id = n.id
 ----
-<slt:ignore>TableScan(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>TableScan(Probe)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>
 
 query II
 SELECT count(*), sum(w.id + n.tag)
@@ -67,7 +67,7 @@ SELECT w.id, n.tag
 FROM wide_feed w
 JOIN narrow_keys n ON w.id = n.id
 ----
-<slt:ignore>TableScan(Build)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>TableScan(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
 
 # Narrow-table deadband: two narrow tables keep pure row-count build selection.
 statement ok
@@ -84,7 +84,7 @@ SELECT a.id, a.code, b.tag
 FROM narrow_small a
 JOIN narrow_keys b ON a.id = b.id
 ----
-<slt:ignore>TableScan(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_small<slt:ignore>TableScan(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
+<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_small<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_keys<slt:ignore>
 
 statement ok
 UNSET enable_compact_after_write
