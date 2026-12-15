@@ -264,22 +264,22 @@ select v['d']::string, v['d']::int from t2;
 
 # A subquery of a grouped SELECT still reads virtual columns.
 query T
-explain select a, (select max(get(v, 'd')) from t2) from t2 group by a
+explain select number, (select max(get(v, 'd')) from t2) from numbers(10) group by number
 ----
 EvalScalar
-├── output columns: [t2.a (#0), (SELECT max(get(v, 'd')) FROM t2) (#6)]
-├── expressions: [scalar_subquery_5 (#5)]
-├── estimated rows: 1.00
+├── output columns: [numbers.number (#0), (SELECT max(get(v, 'd')) FROM t2) (#5)]
+├── expressions: [scalar_subquery_4 (#4)]
+├── estimated rows: 3.33
 └── HashJoin
-    ├── output columns: [t2.a (#0), max(get(v, 'd')) (#5)]
+    ├── output columns: [numbers.number (#0), max(get(v, 'd')) (#4)]
     ├── join type: LEFT SINGLE
     ├── build keys: []
     ├── probe keys: []
     ├── keys is null equal: []
     ├── filters: []
-    ├── estimated rows: 1.00
+    ├── estimated rows: 3.33
     ├── AggregateFinal(Build)
-    │   ├── output columns: [max(get(v, 'd')) (#5)]
+    │   ├── output columns: [max(get(v, 'd')) (#4)]
     │   ├── group by: []
     │   ├── aggregate functions: [max(v['d'])]
     │   ├── estimated rows: 1.00
@@ -290,7 +290,7 @@ EvalScalar
     │       └── TableScan
     │           ├── table: default.test_virtual_db.t2
     │           ├── scan id: 1
-    │           ├── output columns: [v['d'] (#4)]
+    │           ├── output columns: [v['d'] (#3)]
     │           ├── read rows: 1
     │           ├── read size: < 1 KiB
     │           ├── partitions total: 1
@@ -300,25 +300,24 @@ EvalScalar
     │           ├── virtual columns: [v['d']]
     │           └── estimated rows: 1.00
     └── AggregateFinal(Probe)
-        ├── output columns: [t2.a (#0)]
-        ├── group by: [a]
+        ├── output columns: [numbers.number (#0)]
+        ├── group by: [number]
         ├── aggregate functions: []
-        ├── estimated rows: 1.00
+        ├── estimated rows: 3.33
         └── AggregatePartial
-            ├── group by: [a]
+            ├── group by: [number]
             ├── aggregate functions: []
-            ├── estimated rows: 1.00
+            ├── estimated rows: 3.33
             └── TableScan
-                ├── table: default.test_virtual_db.t2
+                ├── table: default.system.numbers
                 ├── scan id: 0
-                ├── output columns: [a (#0)]
-                ├── read rows: 1
+                ├── output columns: [number (#0)]
+                ├── read rows: 10
                 ├── read size: < 1 KiB
                 ├── partitions total: 1
                 ├── partitions scanned: 1
-                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
-                └── estimated rows: 1.00
+                └── estimated rows: 10.00
 
 # Typed virtual-column pruning uses the final query type even when the JSONB
 # materialization uses UInt64 physically. Two inserts create two blocks with
