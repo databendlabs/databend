@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod column_oriented_segment;
+mod column_sum;
 pub mod compression;
 mod current;
 pub mod format;
@@ -27,6 +28,7 @@ mod v2;
 mod v3;
 mod v4;
 mod versions;
+pub use column_sum::*;
 pub use compression::Compression;
 // table meta types of current version
 pub use current::*;

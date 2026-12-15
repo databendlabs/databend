@@ -115,6 +115,7 @@ impl DeserializeDataTransform {
         ctx: Arc<dyn TableContext>,
         block_reader: Arc<BlockReader>,
         plan: &DataSourcePlan,
+        bounded: Option<PrewhereInfo>,
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         virtual_reader: Arc<Option<VirtualColumnReader>>,
@@ -130,13 +131,10 @@ impl DeserializeDataTransform {
         output_schema.remove_internal_fields();
         let output_schema: DataSchema = (&output_schema).into();
 
-        let prewhere_info = plan
-            .push_downs
-            .as_ref()
-            .and_then(|p| p.prewhere.as_ref())
-            .cloned();
+        let has_bound = bounded.is_some();
+        let prewhere_info = bounded.or_else(|| plan.push_downs.as_ref()?.prewhere.clone());
         let all_true_reader = match &prewhere_info {
-            Some(prewhere_info) if virtual_reader.is_none() => {
+            Some(prewhere_info) if virtual_reader.is_none() && !has_bound => {
                 Some(block_reader.change_projection(prewhere_info.output_columns.clone())?)
             }
             _ => None,

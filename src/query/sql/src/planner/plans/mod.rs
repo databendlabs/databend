@@ -90,6 +90,7 @@ pub use mutation::INSERT_NAME;
 pub use mutation::InPlaceUpdate;
 pub use mutation::MatchedEvaluator;
 pub use mutation::Mutation;
+pub use mutation::SourceLazyTable;
 pub use mutation::UPDATE_NAME;
 pub use mutation::UnmatchedEvaluator;
 pub use mutation::all_matched_clauses_guarded;

@@ -65,7 +65,7 @@ default-members = [
 # Workspace dependencies
 [workspace.dependencies]
 databend-common-ast = { path = "src/query/ast" }
-databend-common-ast-visit-derive = { path = "src/query/ast/visit_derive" }
+databend-common-ast-visit-derive = { path = "src/query/ast/visit_derive", version = "0.1.0" }
 databend-common-base = { path = "src/common/base" }
 databend-common-building = { path = "src/common/building" }
 databend-common-cache = { path = "src/common/cache" }
@@ -668,7 +668,7 @@ databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-m
 map-api = { git = "https://github.com/databendlabs/map-api", tag = "v0.5.1" }
 # dev: v0.2.0 plus the reqwest rustls fix (datafuse-extras/paimon-rust#1).
 paimon = { git = "https://github.com/datafuse-extras/paimon-rust", branch = "dev" }
-parquet = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "221c744" }
+parquet = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "8ea9852" }
 recursive = { git = "https://github.com/datafuse-extras/recursive.git", rev = "16e433a" }
 reqwest-hickory-resolver = { git = "https://github.com/datafuse-extras/reqwest-hickory-resolver", rev = "5ad03257a3c702d34b9643878efb5a3536323d2d" }
 # Explicit unit return type in PromiseFuture::poll is required by never-type fallback.

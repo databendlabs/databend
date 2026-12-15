@@ -162,6 +162,11 @@ pub trait RuntimeScanFilter: Send + Sync {
 
     fn recheck_notified(&self) -> RuntimeScanFilterFuture;
 
+    /// Snapshot before execution, for a fixed row predicate on the preferred key.
+    fn initial_boundary(&self) -> Option<Scalar> {
+        None
+    }
+
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {
         None
     }
@@ -373,6 +378,10 @@ impl RuntimeScanFilter for RuntimeTopNFilter {
 
     fn recheck_notified(&self) -> RuntimeScanFilterFuture {
         self.boundary.recheck.notified()
+    }
+
+    fn initial_boundary(&self) -> Option<Scalar> {
+        self.boundary.boundary()
     }
 
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {

@@ -93,6 +93,9 @@ impl StatementSettingsCollector {
 }
 
 impl Visitor for StatementSettingsCollector {
+    type Error = !;
+    type Break = ();
+
     fn visit_statement(&mut self, stmt: &Statement) -> std::result::Result<VisitControl, !> {
         self.collect_statement(stmt);
         Ok(VisitControl::Continue)

@@ -28,9 +28,6 @@
 //!   and the bytes of the values are never looked at. The pages are walked by their headers
 //!   (see [`page_header`]), so the bytes of a page that is skipped are never decompressed either.
 
-use std::io::BufReader;
-use std::io::Cursor;
-use std::io::Read;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -38,6 +35,7 @@ use arrow_array::StringViewArray;
 use arrow_buffer::Buffer as ArrowBuffer;
 use arrow_buffer::NullBuffer;
 use arrow_buffer::ScalarBuffer;
+use bytes::Buf;
 use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -73,19 +71,23 @@ pub fn read_string_lengths_chunk(
     let Some(codec) = Codec::of(compression) else {
         return Ok(None);
     };
-    let parts = page_header::chunk_parts(&chunk);
-    let Some(pages) = page_header::pages(&parts) else {
+    let Some(pages) = page_header::pages(&page_header::chunk_parts(&chunk)) else {
         return Ok(None);
     };
     let mut lengths = Lengths::new(num_rows, nullable);
+    let mut remaining = chunk;
+    let mut offset = 0;
     for page in &pages {
         let header = &page.header;
-        if page.data.start > page.data.end || page.data.end > chunk.len() {
-            return Ok(None);
-        }
-        // Slice one page at a time so multi-chunk buffers (from split remote reads or local FS
-        // reads) never flatten the entire column chunk at once.
-        let payload = chunk.slice(page.data.clone()).to_bytes();
+        // pages() validated these ranges. Advance in order instead of walking the parts
+        // from the start for each page. Only join payloads that cross a part boundary.
+        remaining.advance(page.data.start - offset);
+        offset = page.data.start;
+        let body = remaining.slice(..page.data.len());
+        let payload = match body.clone().next() {
+            Some(bytes) if bytes.len() == body.len() => bytes,
+            _ => body.to_bytes(),
+        };
         let read = match header.page_type {
             // Index pages carry no values.
             page_header::INDEX_PAGE => true,
@@ -187,6 +189,10 @@ impl Lz4 {
 
     fn ensure(&mut self, n: usize) -> Result<&[u8]> {
         let target = n.min(self.len);
+        // Delta lengths make many small requests inside the same decoded prefix.
+        if self.out.len() >= target {
+            return Ok(&self.out);
+        }
         let goal = window(self.out.len(), target, self.len);
         while self.out.len() < goal && !self.done {
             self.token()?;
@@ -277,8 +283,15 @@ impl Lz4 {
 
 /// A Zstandard payload, decompressed from its start on demand by a decoder that keeps the
 /// state of the frames it has read, so that a longer prefix does not decompress the start again.
+///
+/// The decoder reads `input` in place and writes after the end of `out`, which is not zeroed
+/// first. Asked for the whole payload at once, as a dictionary page is, it is given room for all
+/// of it, and Zstandard then decompresses the frame in one pass into `out`.
 struct Zstd {
-    decoder: zstd::stream::read::Decoder<'static, BufReader<Cursor<Bytes>>>,
+    decoder: zstd::stream::raw::Decoder<'static>,
+    input: Bytes,
+    /// The offset in `input` of the next byte to decompress.
+    ip: usize,
     out: Vec<u8>,
     /// The length of the decompressed payload.
     len: usize,
@@ -286,24 +299,34 @@ struct Zstd {
 
 impl Zstd {
     fn new(input: Bytes, len: usize) -> Result<Zstd> {
-        let decoder = zstd::stream::read::Decoder::new(Cursor::new(input))?;
         Ok(Zstd {
-            decoder,
+            decoder: zstd::stream::raw::Decoder::new()?,
+            input,
+            ip: 0,
             out: Vec::new(),
             len,
         })
     }
 
     fn ensure(&mut self, n: usize) -> Result<&[u8]> {
+        use zstd::stream::raw::InBuffer;
+        use zstd::stream::raw::Operation;
+        use zstd::stream::raw::OutBuffer;
+
         let target = n.min(self.len);
-        let goal = window(self.out.len(), target, self.len);
-        while self.out.len() < goal {
-            let produced = self.out.len();
-            self.out.resize(goal, 0);
-            let read = self.decoder.read(&mut self.out[produced..])?;
-            self.out.truncate(produced + read);
-            if read == 0 {
-                break;
+        if self.out.len() < target {
+            let goal = window(self.out.len(), target, self.len);
+            self.out.reserve_exact(goal - self.out.len());
+            while self.out.len() < goal {
+                let produced = self.out.len();
+                let mut input = InBuffer::around(&self.input[self.ip..]);
+                let mut output = OutBuffer::around_pos(&mut self.out, produced);
+                self.decoder.run(&mut input, &mut output)?;
+                let written = output.pos() - produced;
+                self.ip += input.pos();
+                if written == 0 && input.pos() == 0 {
+                    break;
+                }
             }
         }
         if self.out.len() < target {
@@ -585,10 +608,6 @@ impl StringLengths {
 
 /// Appends the lengths of the `num_values` PLAIN encoded values of `data`, each after its length.
 fn plain_lengths(data: &[u8], num_values: usize, lengths: &mut Vec<u32>) -> Result<()> {
-    // How far ahead the values are fetched: each length is at the end of the previous value, so
-    // the loads of the lengths depend on each other, and the page was just decompressed out of
-    // the caches.
-    const PREFETCH_DISTANCE: usize = 1024;
     // Each value takes at least the 4 bytes of its length.
     lengths.reserve(num_values.min(data.len() / 4));
     let mut pos = 0;
@@ -597,7 +616,7 @@ fn plain_lengths(data: &[u8], num_values: usize, lengths: &mut Vec<u32>) -> Resu
         if start > data.len() {
             return Err(error("truncated values"));
         }
-        prefetch(data.as_ptr().wrapping_add(pos + PREFETCH_DISTANCE));
+        prefetch_length(data, pos);
         let len = u32::from_le_bytes(data[pos..start].try_into().unwrap());
         pos = start + len as usize;
         lengths.push(len);
@@ -643,8 +662,18 @@ fn delta_lengths(payload: &mut Payload, start: usize, num: usize) -> Result<(Vec
         let widths = payload.ensure(pos + mini_blocks)?;
         let widths = widths
             .get(pos..pos + mini_blocks)
-            .ok_or_else(|| error("truncated delta block"))?
-            .to_vec();
+            .ok_or_else(|| error("truncated delta block"))?;
+        // Parquet normally uses four mini-blocks. Avoid an allocation per
+        // 128 lengths, while allowing other block sizes.
+        let mut local = [0u8; 8];
+        let large;
+        let widths = if mini_blocks <= local.len() {
+            local[..mini_blocks].copy_from_slice(widths);
+            &local[..mini_blocks]
+        } else {
+            large = widths.to_vec();
+            &large[..]
+        };
         pos += mini_blocks;
         let in_block = (num - lengths.len()).min(block_size);
         for (i, width) in widths.iter().enumerate() {
@@ -682,6 +711,33 @@ fn unpack(
         return Err(error("delta bit width beyond 32"));
     }
     let mask = (1u64 << width).wrapping_sub(1);
+    // Eight deltas end on a byte boundary. For common widths a single
+    // word pair holds all eight; retain checked prefix sums for bad input.
+    let mut data = data;
+    let mut count = count;
+    if width <= 16 {
+        while count >= 8 {
+            let mut block = [0; 16];
+            block[..width].copy_from_slice(
+                data.get(..width)
+                    .ok_or_else(|| error("truncated mini block"))?,
+            );
+            data = &data[width..];
+            let mut bits = u128::from_le_bytes(block);
+            let mut group = [0u32; 8];
+            for length in &mut group {
+                let delta = (bits as u64 & mask) as i64;
+                bits >>= width;
+                *value = value
+                    .checked_add(min_delta)
+                    .and_then(|v| v.checked_add(delta))
+                    .ok_or_else(|| error("length beyond 64 bits"))?;
+                *length = u32::try_from(*value).map_err(|_| error("length beyond 32 bits"))?;
+            }
+            lengths.extend_from_slice(&group);
+            count -= 8;
+        }
+    }
     let mut bit = 0;
     for _ in 0..count {
         let byte = bit / 8;
@@ -725,10 +781,11 @@ fn zigzag(payload: &mut Payload, pos: &mut usize) -> Result<i64> {
     Ok((v >> 1) as i64 ^ -((v & 1) as i64))
 }
 
-/// Hint to fetch the line holding `ptr` into the caches. Never faults, even on invalid
-/// addresses.
+/// Each PLAIN length is at the end of the previous value, so the loads depend on each other.
 #[inline(always)]
-fn prefetch(ptr: *const u8) {
+pub(super) fn prefetch_length(data: &[u8], pos: usize) {
+    const PREFETCH_DISTANCE: usize = 1024;
+    let ptr = data.as_ptr().wrapping_add(pos + PREFETCH_DISTANCE);
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::_MM_HINT_T0;
@@ -882,6 +939,34 @@ mod tests {
     }
 
     #[test]
+    fn test_delta_groups_and_tail() {
+        for width in 0..=32usize {
+            for count in 1..=33usize {
+                let mut data = vec![0u8; (count * width).div_ceil(8)];
+                let mut expected = vec![42u32];
+                for i in 0..count {
+                    let delta = ((i * 17 + 3) as u64) & ((1u64 << width) - 1);
+                    for bit in 0..width {
+                        let pos = i * width + bit;
+                        data[pos / 8] |= (((delta >> bit) & 1) as u8) << (pos % 8);
+                    }
+                    expected.push(expected.last().unwrap() - 1 + delta as u32);
+                }
+                let mut actual = vec![42u32];
+                let mut value = 42;
+                unpack(&data, width, count, -1, &mut value, &mut actual).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(value, *expected.last().unwrap() as i64);
+                if data.pop().is_some() {
+                    assert!(unpack(&data, width, count, 0, &mut 0, &mut Vec::new()).is_err());
+                }
+            }
+        }
+        assert!(unpack(&[0; 8], 8, 8, -1, &mut 0, &mut Vec::new()).is_err());
+        assert!(unpack(&[1; 8], 8, 8, i64::MAX, &mut 0, &mut Vec::new()).is_err());
+    }
+
+    #[test]
     fn test_read_invalid_string_lengths_chunk() {
         let values: Vec<_> = (0..1000).map(|i| Some(format!("value-{i}"))).collect();
         let chunk = column_chunk(
@@ -947,6 +1032,64 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn test_zstd_empty_frame_before_values() {
+        let mut frames = zstd::bulk::compress(&[], 1).unwrap();
+        frames.extend(zstd::bulk::compress(b"payload", 1).unwrap());
+        let mut decoder = Zstd::new(frames.into(), 7).unwrap();
+        assert_eq!(decoder.ensure(7).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn test_split_payloads() {
+        let values: Vec<_> = (0..1000).map(|i| Some(format!("value-{i}"))).collect();
+        for compression in [
+            Compression::ZSTD(ZstdLevel::default()),
+            Compression::LZ4_RAW,
+        ] {
+            let chunk = column_chunk(
+                &values,
+                false,
+                WriterVersion::PARQUET_2_0,
+                compression,
+                true,
+                256,
+                Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            );
+            let data = chunk.to_bytes();
+            for size in [3, 257, 4096] {
+                let parts: Buffer = (0..data.len())
+                    .step_by(size)
+                    .map(|p| data.slice(p..(p + size).min(data.len())))
+                    .collect();
+                let decoded = read_string_lengths_chunk(parts, compression, values.len(), false)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    decoded
+                        .lengths
+                        .iter()
+                        .zip(&values)
+                        .all(|(&len, value)| len as usize == value.as_ref().unwrap().len())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_lz4_reuses_decoded_prefix() {
+        // One literal, a long overlapping match and a trailing literal sequence.
+        let mut input = vec![0x1f, b'x', 1, 0];
+        input.extend([255; 33]);
+        input.extend([0, 0x50, b'a', b'b', b'c', b'd', b'e']);
+        let len = 1 + 19 + 33 * 255 + 5;
+        let mut decoder = Lz4::new(input.into(), len);
+        let first = decoder.ensure(1).unwrap().len();
+        assert!(first < len);
+        assert_eq!(decoder.ensure(2).unwrap().len(), first);
+        assert_eq!(&decoder.ensure(len).unwrap()[first..], b"abcde");
     }
 
     #[test]

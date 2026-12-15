@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "databend-common-ast"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "databend-common-ast-visit-derive",
  "databend_educe",
@@ -10796,7 +10796,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "58.4.0"
-source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=221c744#221c74437cbf8064a8b94c733f4815e2633e098c"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=8ea9852#8ea985265e2fd97c924cd4f0cb61c7462e9ee524"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",

@@ -77,6 +77,7 @@ impl Join for OuterRightHashJoin {
                 prepared.probed_rows,
                 None,
                 prepared.both_batch_limit,
+                prepared.scan_map_marked,
             )),
             Some(filter_executor) => Ok(OuterRightHashJoinStream::<true>::create(
                 prepared.probe_block,
@@ -86,6 +87,7 @@ impl Join for OuterRightHashJoin {
                 prepared.probed_rows,
                 Some(filter_executor),
                 prepared.both_batch_limit,
+                prepared.scan_map_marked,
             )),
         }
     }
@@ -100,7 +102,7 @@ impl Join for OuterRightHashJoin {
         self.finished = true;
         let batch_limit = self.basic_hash_join.build_batch_limit();
 
-        Ok(Some(OuterRightHashJoinFinalStream::create(
+        Ok(Some(OuterRightHashJoinFinalStream::<false>::create(
             batch_limit,
             self.basic_hash_join.desc.clone(),
             self.basic_hash_join.state.clone(),
@@ -108,6 +110,8 @@ impl Join for OuterRightHashJoin {
     }
 }
 
+/// Probes with a right outer join and marks matched build rows in `scan_map`, unless
+/// `scan_map_marked` says the probe stream has marked them already.
 struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     desc: Arc<HashJoinDesc>,
     probe_data_block: DataBlock,
@@ -116,6 +120,7 @@ struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     probed_rows: &'a mut ProbedRows,
     filter_executor: Option<&'a mut FilterExecutor>,
     batch_limit: BatchRowLimit,
+    scan_map_marked: bool,
 }
 
 unsafe impl<'a, const CONJUNCT: bool> Send for OuterRightHashJoinStream<'a, CONJUNCT> {}
@@ -160,9 +165,11 @@ impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJU
 
             let Some(filter_executor) = CONJUNCT.then_some(self.filter_executor.as_mut()).flatten()
             else {
-                for row_ptr in &self.probed_rows.matched_build {
-                    self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
-                        [row_ptr.row_index as usize] = 1;
+                if !self.scan_map_marked {
+                    for row_ptr in &self.probed_rows.matched_build {
+                        self.join_state.scan_map.as_mut()[row_ptr.chunk_index as usize]
+                            [row_ptr.row_index as usize] = 1;
+                    }
                 }
                 return Ok(Some(data_block));
             };
@@ -196,6 +203,7 @@ impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
         probed_rows: &'a mut ProbedRows,
         filter_executor: Option<&'a mut FilterExecutor>,
         batch_limit: BatchRowLimit,
+        scan_map_marked: bool,
     ) -> Box<dyn JoinStream + 'a> {
         Box::new(OuterRightHashJoinStream::<'a, CONJUNCT> {
             desc,
@@ -205,11 +213,14 @@ impl<'a, const CONJUNCT: bool> OuterRightHashJoinStream<'a, CONJUNCT> {
             probe_keys_stream,
             filter_executor,
             batch_limit,
+            scan_map_marked,
         })
     }
 }
 
-struct OuterRightHashJoinFinalStream<'a> {
+/// Emits the build rows not marked in `scan_map`, with NULL probe columns. With
+/// `NULLABLE_BUILD` (full join), the build columns are nullable as well.
+pub(super) struct OuterRightHashJoinFinalStream<'a, const NULLABLE_BUILD: bool> {
     batch_limit: BatchRowLimit,
     desc: Arc<HashJoinDesc>,
     join_state: Arc<BasicHashJoinState>,
@@ -219,7 +230,9 @@ struct OuterRightHashJoinFinalStream<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> JoinStream for OuterRightHashJoinFinalStream<'a> {
+impl<'a, const NULLABLE_BUILD: bool> JoinStream
+    for OuterRightHashJoinFinalStream<'a, NULLABLE_BUILD>
+{
     fn next(&mut self) -> Result<Option<DataBlock>> {
         self.join_state.collect_scan_rows::<0>(
             &mut self.scan_progress,
@@ -234,6 +247,10 @@ impl<'a> JoinStream for OuterRightHashJoinFinalStream<'a> {
         let num_rows = self.scan_idx.len();
         let probe_block = null_block(&self.types, num_rows);
         let build_block = self.join_state.take_build_block(self.scan_idx.as_slice());
+        let build_block = match NULLABLE_BUILD {
+            true => build_block.map(|block| wrap_nullable_block(&block)),
+            false => build_block,
+        };
         self.scan_idx.clear();
 
         let out = final_result_block(&self.desc, probe_block, build_block, num_rows);
@@ -242,7 +259,7 @@ impl<'a> JoinStream for OuterRightHashJoinFinalStream<'a> {
     }
 }
 
-impl<'a> OuterRightHashJoinFinalStream<'a> {
+impl<'a, const NULLABLE_BUILD: bool> OuterRightHashJoinFinalStream<'a, NULLABLE_BUILD> {
     pub fn create(
         batch_limit: BatchRowLimit,
         desc: Arc<HashJoinDesc>,
@@ -258,7 +275,7 @@ impl<'a> OuterRightHashJoinFinalStream<'a> {
             .map(|(_, field)| field.data_type().clone())
             .collect();
 
-        Box::new(OuterRightHashJoinFinalStream::<'a> {
+        Box::new(OuterRightHashJoinFinalStream::<'a, NULLABLE_BUILD> {
             desc,
             types,
             batch_limit,
