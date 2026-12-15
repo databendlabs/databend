@@ -1,0 +1,149 @@
+# run-with-settings: enable_experimental_new_join=0
+# run-with-settings: force_join_data_spill=1
+# run-with-settings: max_threads=4, max_block_size=2
+
+# A scalar subquery becomes a single join: each outer row joins at most one
+# subquery row, and a second row is an error.
+
+statement ok
+create or replace table single_outer(k int null, x int null);
+
+statement ok
+insert into single_outer values (1, 10), (2, 20), (3, 30), (4, 40), (NULL, 50);
+
+statement ok
+create or replace table single_sub(k int null, v int null);
+
+statement ok
+insert into single_sub values (1, 100), (2, 200), (2, 201), (3, 300), (NULL, 1);
+
+# More subquery rows than outer rows, so that join reorder builds the outer side.
+statement ok
+insert into single_sub select number + 1000, number + 1000 from numbers(1000);
+
+# Without reorder the outer query is the probe side: LEFT SINGLE.
+statement ok
+set disable_join_reorder = 1;
+
+# Each outer row matches at most one subquery row.
+query II
+select k, (select v from single_sub s where s.k = o.k and s.k <> 2) r from single_outer o order by k nulls last
+----
+1 100
+2 NULL
+3 300
+4 NULL
+NULL NULL
+
+# Key 2 matches two subquery rows.
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.k = o.k) r from single_outer o order by k nulls last
+
+# The correlated condition leaves one row for key 2.
+query II
+select k, (select v from single_sub s where s.k = o.k and s.v < o.x * 10 + 1) r from single_outer o order by k nulls last
+----
+1 100
+2 200
+3 300
+4 NULL
+NULL NULL
+
+# The correlated condition keeps both rows of key 2.
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.k = o.k and s.v < o.x * 10 + 2) r from single_outer o order by k nulls last
+
+# IS NOT NULL converts the single join to an inner join that keeps the check.
+query II
+select * from (select k, (select v from single_sub s where s.k = o.k and s.k <> 2) r from single_outer o) q where q.r is not null order by k
+----
+1 100
+3 300
+
+query error 1001.*Scalar subquery can't return more than one row
+select * from (select k, (select v from single_sub s where s.k = o.k) r from single_outer o) q where q.r is not null order by k
+
+# The outer predicate keeps only v = 201 of key 2, but the subquery still returned two rows.
+query error 1001.*Scalar subquery can't return more than one row
+select * from (select k, x, (select v from single_sub s where s.k = o.k) r from single_outer o) q where q.r > q.x * 10 order by k
+
+# Without an equality, the correlated range keeps one row per outer row.
+query II
+select k, (select v from single_sub s where s.v >= o.x * 10 and s.v < o.x * 10 + 1) r from single_outer o order by k nulls last
+----
+1 100
+2 200
+3 300
+4 NULL
+NULL NULL
+
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.v >= o.x * 10 and s.v < o.x * 10 + 2) r from single_outer o order by k nulls last
+
+# With reorder the smaller outer query is the build side: RIGHT SINGLE.
+statement ok
+set disable_join_reorder = 0;
+
+# Each outer row matches at most one subquery row.
+query II
+select k, (select v from single_sub s where s.k = o.k and s.k <> 2) r from single_outer o order by k nulls last
+----
+1 100
+2 NULL
+3 300
+4 NULL
+NULL NULL
+
+# Key 2 matches two subquery rows.
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.k = o.k) r from single_outer o order by k nulls last
+
+# The correlated condition leaves one row for key 2.
+query II
+select k, (select v from single_sub s where s.k = o.k and s.v < o.x * 10 + 1) r from single_outer o order by k nulls last
+----
+1 100
+2 200
+3 300
+4 NULL
+NULL NULL
+
+# The correlated condition keeps both rows of key 2.
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.k = o.k and s.v < o.x * 10 + 2) r from single_outer o order by k nulls last
+
+# IS NOT NULL converts the single join to an inner join that keeps the check.
+query II
+select * from (select k, (select v from single_sub s where s.k = o.k and s.k <> 2) r from single_outer o) q where q.r is not null order by k
+----
+1 100
+3 300
+
+query error 1001.*Scalar subquery can't return more than one row
+select * from (select k, (select v from single_sub s where s.k = o.k) r from single_outer o) q where q.r is not null order by k
+
+# The outer predicate keeps only v = 201 of key 2, but the subquery still returned two rows.
+query error 1001.*Scalar subquery can't return more than one row
+select * from (select k, x, (select v from single_sub s where s.k = o.k) r from single_outer o) q where q.r > q.x * 10 order by k
+
+# Without an equality, the correlated range keeps one row per outer row.
+query II
+select k, (select v from single_sub s where s.v >= o.x * 10 and s.v < o.x * 10 + 1) r from single_outer o order by k nulls last
+----
+1 100
+2 200
+3 300
+4 NULL
+NULL NULL
+
+query error 1001.*Scalar subquery can't return more than one row
+select k, (select v from single_sub s where s.v >= o.x * 10 and s.v < o.x * 10 + 2) r from single_outer o order by k nulls last
+
+statement ok
+unset disable_join_reorder;
+
+statement ok
+drop table single_outer;
+
+statement ok
+drop table single_sub;

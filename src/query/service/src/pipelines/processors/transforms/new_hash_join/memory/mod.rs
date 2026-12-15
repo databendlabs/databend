@@ -21,6 +21,7 @@ mod left_join_anti;
 mod left_join_semi;
 mod right_join;
 mod right_join_semi;
+mod single_row;
 
 pub use basic_state::BasicHashJoinState;
 pub use full_join::OuterFullHashJoin;
