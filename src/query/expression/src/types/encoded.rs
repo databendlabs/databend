@@ -446,6 +446,16 @@ impl DictColumn {
         let Column::String(values) = &self.values else {
             return None;
         };
+        // On a full scan of a reused dictionary, evaluate a tight loop over
+        // values and map the results in bulk. A sliced column can retain a
+        // much larger dictionary, so keep lazy evaluation for sparse inputs.
+        if rows.is_none() && values.len() <= self.len() / 2 {
+            return Some(self.match_values(None, |key| {
+                // SAFETY: match_values iterates the dictionary in bounds.
+                let value = unsafe { values.index_unchecked(key) };
+                pattern.compare(value.as_bytes()) ^ not
+            }));
+        }
         // Cache by dictionary index, so repeated keys do not match again: 0 not matched yet,
         // 1 false, 2 true. Values no row references are never matched.
         let mut dict_matches = vec![0u8; values.len()];

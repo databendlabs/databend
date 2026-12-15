@@ -90,6 +90,73 @@ fn is_internal(table_info: &TableInfo) -> bool {
         && !FuseTable::is_table_attached(&table_info.meta.options)
 }
 
+/// Add the restored TopN bound to the original filter, including ties.
+///
+/// The bound applies to a key whose comparison agrees with the TopN order.
+/// Floats are left out: the row encoding of a multi-key sort orders `-NaN`
+/// first, while comparisons order every NaN last.
+pub(super) fn bounded_prewhere(
+    ctx: &dyn TableContext,
+    plan: &DataSourcePlan,
+    schema: &TableSchema,
+) -> Option<PrewhereInfo> {
+    let push = plan.push_downs.as_ref()?;
+    let mut info = push.prewhere.clone()?;
+    let (runtime, order) = ctx
+        .get_runtime_scan_filters(plan.scan_id)
+        .preferred_filter()?;
+    let bound = runtime.initial_boundary()?;
+    let (key, asc, nulls_first) = push.order_by.first()?;
+    let key = key.as_expr(&BUILTIN_FUNCTIONS);
+    let Expr::ColumnRef(col) = &key else {
+        return None;
+    };
+    let key_type = col.data_type.remove_nullable();
+    let filter = info.filter.as_expr(&BUILTIN_FUNCTIONS);
+    // Do not introduce a new early column. A nullable key with NULLS FIRST
+    // needs an explicit null branch, so leave that scan unchanged.
+    if (*asc, *nulls_first) != (order.asc, order.nulls_first)
+        || schema.column_id_of(&col.id).ok()? != order.column_id
+        || !bounded_key_type(&key_type)
+        || bound.as_ref().infer_data_type() != key_type
+        || (col.data_type.is_nullable() && *nulls_first)
+        || filter.column_refs().get(&col.id) != Some(&col.data_type)
+    {
+        return None;
+    }
+    let compare = if *asc {
+        local_fn!("lte")
+    } else {
+        local_fn!("gte")
+    };
+    let predicate = compare
+        .call(vec![
+            key,
+            Expr::Constant(databend_common_expression::Constant {
+                span: None,
+                scalar: bound,
+                data_type: key_type,
+            }),
+        ])
+        .ok()?;
+    info.filter = conjunction(vec![filter, predicate]).ok()?.as_remote_expr();
+    Some(info)
+}
+
+/// The key types with TopN statistics whose comparison orders values as a sort does.
+fn bounded_key_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Number(number) => !number.is_float(),
+        DataType::Decimal(_)
+        | DataType::String
+        | DataType::Date
+        | DataType::Timestamp
+        | DataType::TimestampTz
+        | DataType::TimestampNtz => true,
+        _ => false,
+    }
+}
+
 /// The keys of a prewhere filter, or `None` if its results cannot be cached: a
 /// non-deterministic filter, a filter on virtual or internal columns.
 pub fn condition_keys(
