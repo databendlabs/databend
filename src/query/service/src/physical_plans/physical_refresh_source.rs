@@ -251,6 +251,7 @@ impl IPhysicalPlan for RefreshSource {
                     max_threads,
                 )?;
                 // Stage 2 (Sync CPU): decompress + zero-copy virtual-column Parquet build.
+                let location_generator = fuse_table.meta_location_generator().clone();
                 let table_meta_timestamps = *table_meta_timestamps;
                 builder.main_pipeline.add_block_meta_transformer(|| {
                     BuildVirtualColumnTransform::create(
@@ -260,6 +261,7 @@ impl IPhysicalPlan for RefreshSource {
                         write_settings.clone(),
                         builder_template.clone(),
                         segment_layouts.clone(),
+                        location_generator.clone(),
                         table_meta_timestamps,
                     )
                 });

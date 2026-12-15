@@ -378,9 +378,10 @@ impl StreamBlockBuilder {
         }
         let virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-                let virtual_column_state = virtual_column_builder.finalize_with_timestamps(
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
                     &self.properties.write_settings,
                     &block_location,
+                    &self.properties.meta_locations,
                     Some(self.properties.table_meta_timestamps),
                 )?;
                 Some(virtual_column_state)

@@ -50,6 +50,7 @@ use super::plan::VirtualColumnRefreshPartInfo;
 use crate::BlockReadResult;
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
+use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnState;
 use crate::io::WriteSettings;
@@ -106,6 +107,7 @@ pub(super) fn build_virtual_column_state(
     segment_idx: usize,
     write_settings: &WriteSettings,
     block_location: &Location,
+    location_generator: &TableMetaLocationGenerator,
     table_meta_timestamps: Option<TableMetaTimestamps>,
     block: DataBlock,
 ) -> Result<VirtualColumnState> {
@@ -117,7 +119,12 @@ pub(super) fn build_virtual_column_state(
     };
     vc_builder.add_block(&block)?;
     drop(block);
-    vc_builder.finalize_with_timestamps(write_settings, block_location, table_meta_timestamps)
+    vc_builder.finalize_for_table(
+        write_settings,
+        block_location,
+        location_generator,
+        table_meta_timestamps,
+    )
 }
 
 /// Writes non-empty serialized `_vb_v2` Parquet bytes to object storage,
@@ -214,10 +221,12 @@ pub struct BuildVirtualColumnTransform {
     write_settings: WriteSettings,
     builder_template: VirtualColumnBuilder,
     segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+    location_generator: TableMetaLocationGenerator,
     table_meta_timestamps: Option<TableMetaTimestamps>,
 }
 
 impl BuildVirtualColumnTransform {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: Arc<dyn TableContext>,
         block_reader: Arc<BlockReader>,
@@ -225,6 +234,7 @@ impl BuildVirtualColumnTransform {
         write_settings: WriteSettings,
         builder_template: VirtualColumnBuilder,
         segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+        location_generator: TableMetaLocationGenerator,
         table_meta_timestamps: Option<TableMetaTimestamps>,
     ) -> Self {
         Self {
@@ -234,6 +244,7 @@ impl BuildVirtualColumnTransform {
             write_settings,
             builder_template,
             segment_layouts,
+            location_generator,
             table_meta_timestamps,
         }
     }
@@ -276,6 +287,7 @@ impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnTransfo
             index.segment_idx,
             &self.write_settings,
             &block_meta.location,
+            &self.location_generator,
             self.table_meta_timestamps,
             block,
         )?;
@@ -393,12 +405,14 @@ mod tests {
             jb(r#"{"hot":1,"cold":"x"}"#),
             jb(r#"{"hot":2}"#),
         ])]);
+        let clone_location_generator = TableMetaLocationGenerator::new("1/200".to_string());
         let state = build_virtual_column_state(
             &template,
             &layouts,
             0,
             &write_settings,
-            &("1/b/b0.parquet".to_string(), 0),
+            &("1/100/_b/b0.parquet".to_string(), 0),
+            &clone_location_generator,
             None,
             block,
         )?;
@@ -406,6 +420,11 @@ mod tests {
         let vc = draft.virtual_columns.unwrap();
         assert_eq!(vc.virtual_column_metas.len(), 1);
         assert_eq!(vc.virtual_column_metas[0].name, "cold");
+        assert!(
+            vc.virtual_location.0.starts_with("1/200/_vb_v2/"),
+            "clone refresh must write under clone prefix, got {}",
+            vc.virtual_location.0
+        );
         let stored = operator.read(&vc.virtual_location.0).await?;
         assert_eq!(stored.len() as u64, vc.virtual_column_size);
 
@@ -417,7 +436,8 @@ mod tests {
             &layouts,
             99,
             &write_settings,
-            &("1/b/b1.parquet".to_string(), 0),
+            &("1/100/_b/b1.parquet".to_string(), 0),
+            &clone_location_generator,
             None,
             scalar_block,
         )?;

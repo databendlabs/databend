@@ -571,6 +571,33 @@ impl VirtualColumnBuilder {
         location: &Location,
         table_meta_timestamps: Option<TableMetaTimestamps>,
     ) -> Result<VirtualColumnState> {
+        self.finalize_inner(write_settings, location, None, table_meta_timestamps)
+    }
+
+    #[async_backtrace::framed]
+    pub fn finalize_for_table(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<VirtualColumnState> {
+        self.finalize_inner(
+            write_settings,
+            location,
+            Some(location_generator),
+            table_meta_timestamps,
+        )
+    }
+
+    #[async_backtrace::framed]
+    fn finalize_inner(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        location_generator: Option<&TableMetaLocationGenerator>,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<VirtualColumnState> {
         let source_count = self.variant_fields.len();
         let source_tapes = std::mem::replace(
             &mut self.source_tapes,
@@ -831,14 +858,15 @@ impl VirtualColumnBuilder {
         )?;
         let data = opendal::Buffer::from(payload);
         let data_size = data.len() as u64;
-        let virtual_column_location = match table_meta_timestamps {
-            Some(timestamps) => {
+        let virtual_column_location = match (location_generator, table_meta_timestamps) {
+            (Some(generator), timestamps) => generator.gen_table_virtual_block_location(timestamps),
+            (None, Some(timestamps)) => {
                 TableMetaLocationGenerator::gen_virtual_block_location_with_timestamps(
                     &location.0,
                     timestamps,
                 )
             }
-            None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
+            (None, None) => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
         };
 
         info!(

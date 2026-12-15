@@ -42,7 +42,6 @@ use opendal::Operator;
 use super::refresh::add_refresh_commit_pipeline;
 use crate::FuseTable;
 use crate::RetentionPolicy;
-use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
 use crate::io::FuseCaches;
 use crate::io::SegmentInfoReader;
@@ -113,31 +112,7 @@ pub async fn do_vacuum_virtual_column(
 }
 
 #[async_backtrace::framed]
-pub async fn probe_virtual_column_files(
-    fuse_table: &FuseTable,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let operator = fuse_table.get_operator();
-    let table_data_prefix = fuse_table
-        .meta_location_generator()
-        .prefix()
-        .trim_start_matches('/');
-    let v1_prefix = format!(
-        "{}/{}/",
-        table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1
-    );
-    let v2_prefix = format!("{}/{}/", table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX);
-
-    let mut v1_files = Vec::new();
-    let mut v2_files = Vec::new();
-    tokio::try_join!(
-        collect_virtual_locations(&operator, &v1_prefix, &mut v1_files),
-        collect_virtual_locations(&operator, &v2_prefix, &mut v2_files),
-    )?;
-    Ok((v1_files, v2_files))
-}
-
-#[async_backtrace::framed]
-pub async fn cleanup_unreferenced_virtual_column_v2_files(
+async fn cleanup_unreferenced_virtual_column_v2_files(
     ctx: Arc<dyn TableContext>,
     fuse_table: &FuseTable,
     listed_v2_files: Vec<String>,
@@ -283,11 +258,13 @@ pub async fn cleanup_vacuum_virtual_column_files(
 
     // List candidate `_vb_v2` objects BEFORE reloading the latest table snapshot
     // graph (`T_list <= T_snapshot`) and apply the same writer-lease filter used by
-    // lock-free vacuum so concurrent uncommitted INSERTs (`acquire_commit_lock = false`)
+    // lock-free vacuum so concurrent uncommitted INSERT statements (`acquire_commit_lock = false`)
     // never lose their freshly uploaded sidecars.
     let mut all_virtual_locations = Vec::new();
-    let v2_prefix = format!("{}/{}/", table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX);
-    collect_virtual_locations(&operator, &v2_prefix, &mut all_virtual_locations).await?;
+    let v2_prefix = fuse_table
+        .meta_location_generator()
+        .virtual_block_location_prefix();
+    collect_virtual_locations(&operator, v2_prefix, &mut all_virtual_locations).await?;
     cleanup_unreferenced_virtual_column_v2_files(ctx, fuse_table, all_virtual_locations).await
 }
 

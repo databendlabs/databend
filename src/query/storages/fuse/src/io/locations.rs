@@ -84,6 +84,7 @@ pub struct TableMetaLocationGenerator {
     vector_index_location_prefix: String,
     vector_index_v2_location_prefix: String,
     spatial_index_location_prefix: String,
+    virtual_block_location_prefix: String,
     segment_statistics_location_prefix: String,
     segment_zone_map_location_prefix: String,
 }
@@ -110,6 +111,12 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_VECTOR_INDEX_PREFIX_V2);
         let spatial_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SPATIAL_INDEX_PREFIX);
+        let trimmed_prefix = prefix.trim_start_matches('/');
+        let virtual_block_location_prefix = if trimmed_prefix.is_empty() {
+            format!("{}/", FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
+        } else {
+            format!("{}/{}/", trimmed_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
+        };
         let segment_statistics_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);
         let segment_zone_map_location_prefix =
@@ -129,6 +136,7 @@ impl TableMetaLocationGenerator {
             vector_index_location_prefix,
             vector_index_v2_location_prefix,
             spatial_index_location_prefix,
+            virtual_block_location_prefix,
             segment_statistics_location_prefix,
             segment_zone_map_location_prefix,
         }
@@ -161,6 +169,10 @@ impl TableMetaLocationGenerator {
 
     pub fn block_spatial_index_prefix(&self) -> &str {
         &self.spatial_index_location_prefix
+    }
+
+    pub fn virtual_block_location_prefix(&self) -> &str {
+        &self.virtual_block_location_prefix
     }
 
     pub fn segment_location_prefix(&self) -> &str {
@@ -353,6 +365,34 @@ impl TableMetaLocationGenerator {
 
     pub fn gen_last_snapshot_hint_location(&self) -> String {
         format!("{}/{}", self.prefix, FUSE_TBL_LAST_SNAPSHOT_HINT_V2)
+    }
+
+    /// Generates an immutable `_vb_v2` sidecar location under this table's own storage prefix.
+    /// Writing under the target table's prefix ensures clone `REFRESH VIRTUAL COLUMN` never
+    /// places clone-leased sidecars inside an ancestor table's `_vb_v2/` namespace.
+    pub fn gen_table_virtual_block_location(
+        &self,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> String {
+        match table_meta_timestamps {
+            Some(timestamps) => {
+                let generation = uuid_from_date_time(timestamps.segment_block_timestamp);
+                format!(
+                    "{}{}{}.parquet",
+                    self.virtual_block_location_prefix,
+                    VACUUM2_OBJECT_KEY_PREFIX,
+                    generation.as_simple(),
+                )
+            }
+            None => {
+                let generation = Uuid::now_v7();
+                format!(
+                    "{}{}.parquet",
+                    self.virtual_block_location_prefix,
+                    generation.as_simple(),
+                )
+            }
+        }
     }
 
     /// Generates an immutable location for one virtual-column sidecar generation.
@@ -670,6 +710,35 @@ mod tests {
             generator
                 .gen_vector_index_v2_location("version", timestamps)
                 .0
+        );
+    }
+
+    #[test]
+    fn test_clone_virtual_block_location_uses_target_table_prefix() {
+        use chrono::Duration;
+        use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
+
+        let source_gen = TableMetaLocationGenerator::new("1/100".to_string());
+        let clone_gen = TableMetaLocationGenerator::new("1/200".to_string());
+        let timestamps = TableMetaTimestamps::new(None, Duration::hours(1));
+        let (source_block, _) = source_gen.gen_block_location(timestamps).0;
+        assert!(source_block.starts_with("1/100/_b/"));
+
+        let clone_sidecar = clone_gen.gen_table_virtual_block_location(Some(timestamps));
+        assert!(
+            clone_sidecar.starts_with(clone_gen.virtual_block_location_prefix()),
+            "{clone_sidecar}"
+        );
+        assert!(
+            clone_sidecar.starts_with("1/200/_vb_v2/h"),
+            "{clone_sidecar}"
+        );
+        let ts = try_extract_uuid_v7_timestamp_from_path(&clone_sidecar)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.timestamp_millis(),
+            timestamps.segment_block_timestamp.timestamp_millis()
         );
     }
 }

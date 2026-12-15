@@ -106,6 +106,22 @@ statement ok
 CREATE TABLE t_vc_clone CLONE t_vc_src
 
 statement ok
+CREATE TABLE t_vc_clone_refreshed CLONE t_vc_src
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_clone_refreshed OVERWRITE
+
+# Clone refresh on an inherited source block must place its new `_vb_v2/` sidecar under the
+# clone's own storage prefix (matching its segment_location) rather than the source block's prefix.
+query I
+SELECT count()
+FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+WHERE split_part(block_location, '/', 2) <> split_part(virtual_location, '/', 2)
+  AND split_part(segment_location, '/', 2) = split_part(virtual_location, '/', 2)
+----
+1
+
+statement ok
 TRUNCATE TABLE t_vc_src
 
 # ----------------------------------------------------------------------
@@ -395,6 +411,20 @@ SELECT count() FROM t_vc_src
 ----
 0
 
+query I
+SELECT count() FROM fuse_virtual_column_parquet_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+----
+1
+
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_clone_refreshed ORDER BY id
+----
+1 alpha
+2 beta
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_clone_refreshed OVERWRITE
+
 # Verify Case 3: dropped index files (`_i_i_v2/`, `_i_v_v2/`, `_i_s/`) and tombstones reclaimed.
 query I
 SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_idx/%/_i_i_v2/%'
@@ -572,6 +602,22 @@ query I
 VACUUM VIRTUAL COLUMN FROM t_vc_src
 ----
 0
+
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_clone_refreshed
+----
+0
+
+query I
+SELECT count() FROM fuse_virtual_column_parquet_meta('db_03_vacuum_all_complete', 't_vc_clone_refreshed')
+----
+1
+
+query IT
+SELECT id, v['k']::VARCHAR FROM t_vc_clone_refreshed ORDER BY id
+----
+1 alpha
+2 beta
 
 query I
 SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete', 't_clone_src')
