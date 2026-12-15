@@ -727,11 +727,6 @@ impl PrivilegeAccess {
 
         match self.ctx.get_catalog(catalog_name).await {
             Ok(catalog) => {
-                // Built-in table functions are bound in the system database. Ordinary
-                // tables with the same name must still be checked against their grants.
-                if db_name == "system" && catalog.exists_table_function(table_name) {
-                    return self.validate_table_function_access(table_name).await;
-                }
                 // to keep compatibility with the legacy privileges which granted by table name,
                 // we'd both check the privileges by name and id.
                 // we'll completely move to the id side in the future.
@@ -844,7 +839,6 @@ impl PrivilegeAccess {
         table_name: &str,
     ) -> Result<Option<(u64, u64)>> {
         // Keep special databases, temporary tables and external catalogs on their existing path.
-        // Table functions are bound in `system`; a regular table with the same name is not one.
         if catalog_name != CATALOG_DEFAULT
             || matches!(db_name, "system" | "information_schema")
             || self
@@ -2185,6 +2179,13 @@ impl AccessChecker for PrivilegeAccess {
                         let catalog_table = table.table();
                         let db_name = table.database();
                         let table_name = table.name();
+                        // Built-in table functions are bound in the system database. Whether an entry
+                        // is one is decided by how it was bound, not by its name: a table named after
+                        // a function, in `system` or elsewhere, must still be checked against its grants.
+                        if table.is_source_of_table_function() {
+                            self.validate_table_function_access(table_name).await?;
+                            continue;
+                        }
                         let bound_table_id = catalog_table.get_id();
                         if !checked_tables.insert((catalog_name, db_name, table_name, bound_table_id)) {
                             continue;

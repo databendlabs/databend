@@ -1,0 +1,22 @@
+=== system table named after a table function ===
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Select] is required on 'default'.'system'.'task_history' for user 'tf_denied'@'%' with roles [public]
+Error: APIError: QueryFailed: [1063]Permission denied: privilege [Select] is required on 'default'.'system'.'task_history' for user 'tf_denied'@'%' with roles [public]
+3
+=== vacuum table functions without privilege ===
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+Error: APIError: QueryFailed: [1063]SUPER privilege is required
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+Error: APIError: QueryFailed: [1063]SUPER privilege is required
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+Error: APIError: QueryFailed: [1063]SUPER privilege is required
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+Error: APIError: QueryFailed: [1063]SUPER privilege is required
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+=== table owner ===
+1
+Error: APIError: QueryFailed: [1063]SUPER privilege or ownership is required on table default.tf_priv.t
+=== db owner ===
+1
+=== super ===
+1
+1

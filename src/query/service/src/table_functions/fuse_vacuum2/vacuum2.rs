@@ -36,7 +36,15 @@ pub(crate) async fn vacuum_table(
     let table = catalog
         .get_table(&ctx.get_tenant(), database_name, table_name)
         .await?;
-    let table = FuseTable::try_from_table(table.as_ref()).map_err(|_| {
+    vacuum_resolved_table(ctx, table.as_ref(), respect_flash_back).await
+}
+
+pub(crate) async fn vacuum_resolved_table(
+    ctx: &Arc<dyn TableContext>,
+    table: &dyn Table,
+    respect_flash_back: bool,
+) -> Result<()> {
+    let table = FuseTable::try_from_table(table).map_err(|_| {
         ErrorCode::StorageOther("Invalid table engine, only fuse table is supported")
     })?;
 

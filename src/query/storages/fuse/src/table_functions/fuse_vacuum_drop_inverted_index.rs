@@ -40,6 +40,7 @@ use crate::FuseTable;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleTableFunc;
 use crate::table_functions::TableArgs;
+use crate::table_functions::get_vacuum_target;
 pub struct FuseVacuumDropInvertedIndex {
     args: FuseVacuumDropInvertedIndexArgs,
 }
@@ -94,14 +95,14 @@ impl SimpleTableFunc for FuseVacuumDropInvertedIndex {
         let duration = Duration::days(ctx.get_settings().get_data_retention_time_in_days()? as i64);
         let retention_time = chrono::Utc::now() - duration;
         let tenant = ctx.get_tenant();
-        let table = match &self.args.database_table {
-            Some((database_name, table_name)) => Some(
-                catalog
-                    .get_table(&tenant, database_name, table_name)
-                    .await?,
-            ),
-            None => None,
-        };
+        let table = get_vacuum_target(
+            ctx.as_ref(),
+            self.args
+                .database_table
+                .as_ref()
+                .map(|(database_name, table_name)| (database_name.as_str(), table_name.as_str())),
+        )
+        .await?;
         let table_id = table.map(|t| t.get_id());
 
         let reply = catalog
