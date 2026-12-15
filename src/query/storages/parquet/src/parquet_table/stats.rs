@@ -170,6 +170,7 @@ mod tests {
             min: Scalar::Number(NumberScalar::Int64(min)),
             max: Scalar::Number(NumberScalar::Int64(max)),
             distinct_of_values: ndv,
+            sum: None,
             null_count: nulls,
             in_memory_size: 800,
         }
@@ -235,6 +236,7 @@ mod tests {
             min: Scalar::Null,
             max: Scalar::Null,
             distinct_of_values: ndv,
+            sum: None,
             null_count: 100,
             in_memory_size: 0,
         };

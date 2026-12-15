@@ -70,6 +70,8 @@ struct StatisticsColumn {
     id: ColumnId,
     name: String,
     spacing_unit: f64,
+    /// Whether the column is a field of the table, not one nested in a Tuple.
+    top_level: bool,
 }
 
 /// Persisted column statistics are collected per *leaf* column, keyed by the leaf's
@@ -208,6 +210,7 @@ impl CollectStatisticsOptimizer {
                                 column_name,
                                 data_type,
                                 virtual_expr,
+                                path_indices,
                                 ..
                             }) => {
                                 total_table_columns += 1;
@@ -221,6 +224,7 @@ impl CollectStatisticsOptimizer {
                                         spacing_unit: Statistics::histogram_spacing_unit(
                                             &logical_type,
                                         ),
+                                        top_level: path_indices.is_none(),
                                     })
                                 } else {
                                     None
@@ -278,6 +282,10 @@ impl CollectStatisticsOptimizer {
                         col_stat.cloned().map(|basic| ScanColumnStatistics {
                             basic,
                             histogram_spacing_unit: column.spacing_unit,
+                            sum: column
+                                .top_level
+                                .then(|| column_statistics_provider.column_sum(column.id))
+                                .flatten(),
                         }),
                     );
                     let histogram = column_statistics_provider.histogram(column.id);

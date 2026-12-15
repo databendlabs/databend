@@ -631,6 +631,7 @@ impl StatsApplier<'_> {
                             histogram_spacing_unit: Statistics::histogram_spacing_unit(
                                 &column.data_type(),
                             ),
+                            sum: None,
                         }),
                     );
                 }

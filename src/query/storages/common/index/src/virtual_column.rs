@@ -59,6 +59,7 @@ impl VirtualColumnStat {
             null_count: self.null_count,
             in_memory_size: 0,
             distinct_of_values: None,
+            sum: None,
         }
     }
 }

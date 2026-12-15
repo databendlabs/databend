@@ -149,7 +149,13 @@ impl ColStatBuilder {
         self.null_count.push(stat.null_count);
         self.in_memory_size.push(stat.in_memory_size);
         self.distinct_of_values.push(stat.distinct_of_values);
-        self.summary = merge_column_statistics([&self.summary, stat]);
+        self.summary = if self.null_count.len() == 1 {
+            // The first block: merging it with the initial statistics would drop its
+            // sum, which is only known if the sum of every input is.
+            merge_column_statistics([stat])
+        } else {
+            merge_column_statistics([&self.summary, stat])
+        };
     }
 }
 
