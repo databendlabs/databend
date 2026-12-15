@@ -111,7 +111,7 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_VECTOR_INDEX_PREFIX_V2);
         let spatial_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SPATIAL_INDEX_PREFIX);
-        let trimmed_prefix = prefix.trim_start_matches('/');
+        let trimmed_prefix = prefix.trim_matches('/');
         let virtual_block_location_prefix = if trimmed_prefix.is_empty() {
             format!("{}/", FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
         } else {
@@ -740,5 +740,19 @@ mod tests {
             ts.timestamp_millis(),
             timestamps.segment_block_timestamp.timestamp_millis()
         );
+
+        for (prefix, expected) in [
+            ("", "_vb_v2/"),
+            ("/", "_vb_v2/"),
+            ("/1/100", "1/100/_vb_v2/"),
+            ("1/100/", "1/100/_vb_v2/"),
+        ] {
+            let generator = TableMetaLocationGenerator::new(prefix.to_string());
+            assert_eq!(
+                generator.virtual_block_location_prefix(),
+                expected,
+                "{prefix}"
+            );
+        }
     }
 }

@@ -249,12 +249,16 @@ pub async fn cleanup_vacuum_virtual_column_files(
     let table_data_prefix = fuse_table
         .meta_location_generator()
         .prefix()
-        .trim_start_matches('/');
+        .trim_matches('/');
 
-    let v1_prefix = format!(
-        "{}/{}/",
-        table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1
-    );
+    let v1_prefix = if table_data_prefix.is_empty() {
+        format!("{}/", FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1)
+    } else {
+        format!(
+            "{}/{}/",
+            table_data_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1
+        )
+    };
     operator.remove_all(&v1_prefix).await?;
 
     // List candidate `_vb_v2` objects BEFORE reloading the latest table snapshot
@@ -294,7 +298,10 @@ async fn collect_referenced_virtual_locations(
         for segment in segments {
             for block_meta in segment?.block_metas()?.into_iter() {
                 if let Some(virtual_block_meta) = &block_meta.virtual_block_meta {
-                    let virtual_location = virtual_block_meta.virtual_location.0.as_str();
+                    let virtual_location = virtual_block_meta
+                        .virtual_location
+                        .0
+                        .trim_start_matches('/');
                     if !virtual_location.is_empty() {
                         referenced_virtual_locations.insert(virtual_location.to_string());
                     }

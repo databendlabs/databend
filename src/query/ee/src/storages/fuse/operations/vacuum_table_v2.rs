@@ -342,7 +342,10 @@ pub async fn do_vacuum2(
                     protected_spatial_locations.insert(path.clone());
                 }
                 if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
-                    let path = virtual_block_meta.virtual_location.0.as_str();
+                    let path = virtual_block_meta
+                        .virtual_location
+                        .0
+                        .trim_start_matches('/');
                     if path.starts_with(target_virtual_block_prefix) {
                         protected_virtual_locations.insert(path.to_owned());
                     }
@@ -582,6 +585,14 @@ pub async fn do_vacuum2(
     Ok(())
 }
 
+/// UUID v7 object names encode millisecond precision; floor `gc_root_timestamp` to the
+/// same millisecond boundary as `FuseTable::vacuum2_until_prefix` so objects written later
+/// within the same millisecond are never treated as older than `gc_root`.
+fn uuid_v7_cutoff(gc_root_timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(gc_root_timestamp.timestamp_millis())
+        .unwrap_or(gc_root_timestamp)
+}
+
 /// Removes user dictionary objects under `prefix` that no current index definition references.
 ///
 /// Fresh UUID-v7 objects are kept even if their index has not committed yet.
@@ -593,6 +604,7 @@ async fn purge_inverted_index_dict_objects(
     gc_root_timestamp: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -615,7 +627,7 @@ async fn purge_inverted_index_dict_objects(
             continue;
         }
         match try_extract_uuid_v7_timestamp_from_path(entry.path()) {
-            Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+            Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
             Ok(_) => continue,
             Err(error) => {
                 warn!(
@@ -656,6 +668,7 @@ async fn purge_vector_index_objects(
     gc_root_meta_ts: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -671,7 +684,7 @@ async fn purge_vector_index_objects(
         }
         if !legacy {
             match try_extract_uuid_v7_timestamp_from_path(entry.path()) {
-                Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
                 Ok(_) => continue,
                 Err(error) => {
                     warn!(
@@ -723,8 +736,13 @@ async fn purge_spatial_index_objects(
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
     let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let is_fs = operator.info().scheme() == opendal::Scheme::Fs.into_static();
-    let mut lister = operator.lister(prefix).await?;
+    let mut lister = match operator.lister(prefix).await {
+        Ok(lister) => lister,
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
 
@@ -750,7 +768,7 @@ async fn purge_spatial_index_objects(
         let last_part = path.rsplit('/').next().unwrap_or_default();
         if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
             match try_extract_uuid_v7_timestamp_from_path(path) {
-                Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
                 Ok(_) => continue,
                 Err(error) => {
                     warn!(
@@ -801,6 +819,7 @@ async fn purge_virtual_column_objects(
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
     let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let is_fs = operator.info().scheme() == opendal::Scheme::Fs.into_static();
     let mut lister = match operator.lister(prefix).await {
         Ok(lister) => lister,
@@ -832,7 +851,7 @@ async fn purge_virtual_column_objects(
         let last_part = path.rsplit('/').next().unwrap_or_default();
         if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
             match try_extract_uuid_v7_timestamp_from_path(path) {
-                Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
                 Ok(_) => continue,
                 Err(error) => {
                     warn!(
@@ -876,6 +895,7 @@ async fn purge_inverted_index_v2_objects(
     gc_root_meta_ts: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -913,7 +933,7 @@ async fn purge_inverted_index_v2_objects(
                 continue;
             }
         };
-        if object_timestamp >= gc_root_timestamp {
+        if object_timestamp >= uuid_cutoff {
             continue;
         }
         if !is_gc_candidate_segment_block(&entry, operator, gc_root_meta_ts).await? {
@@ -1421,6 +1441,94 @@ mod tests {
                 assert!(dal.exists(path).await?);
             }
             assert_eq!(dal.read(&recent).await?.to_vec(), content);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn sub_millisecond_gc_root_preserves_same_ms_recursive_index_objects()
+        -> anyhow::Result<()> {
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let query_ctx = fixture.new_query_ctx().await?;
+            let ctx: Arc<dyn TableContext> = query_ctx;
+            let dal = Operator::new(Memory::default())?.finish();
+
+            let base_ms = Utc
+                .with_ymd_and_hms(2025, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid base timestamp");
+            let sub_ms_gc_root = base_ms + chrono::Duration::microseconds(500);
+            let old_uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(
+                base_ms - chrono::Duration::milliseconds(1),
+            );
+            let same_ms_uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(
+                base_ms + chrono::Duration::microseconds(900),
+            );
+
+            let inv_prefix = "1/2/_i_i_v2/";
+            let inv_old = format!("{inv_prefix}v1/h{}.index", old_uuid.simple());
+            let inv_same_ms = format!("{inv_prefix}v1/h{}.index", same_ms_uuid.simple());
+
+            let vec_prefix = "1/2/_i_v_v2/";
+            let vec_old = format!("{vec_prefix}v1/h{}.index", old_uuid.simple());
+            let vec_same_ms = format!("{vec_prefix}v1/h{}.index", same_ms_uuid.simple());
+
+            let dict_prefix = "1/2/_i_i_d/";
+            let dict_old = format!("{dict_prefix}h{}.csv", old_uuid.simple());
+            let dict_same_ms = format!("{dict_prefix}h{}.csv", same_ms_uuid.simple());
+
+            for path in [
+                &inv_old,
+                &inv_same_ms,
+                &vec_old,
+                &vec_same_ms,
+                &dict_old,
+                &dict_same_ms,
+            ] {
+                dal.write(path, vec![1]).await?;
+            }
+
+            let empty = HashSet::new();
+            let future_meta_ts = Utc::now() + chrono::Duration::days(4);
+            assert_eq!(
+                purge_inverted_index_v2_objects(
+                    &dal,
+                    &ctx,
+                    inv_prefix,
+                    &empty,
+                    sub_ms_gc_root,
+                    future_meta_ts,
+                )
+                .await?,
+                1
+            );
+            assert_eq!(
+                purge_vector_index_objects(
+                    &dal,
+                    &ctx,
+                    vec_prefix,
+                    false,
+                    &empty,
+                    sub_ms_gc_root,
+                    future_meta_ts,
+                )
+                .await?,
+                1
+            );
+            assert_eq!(
+                purge_inverted_index_dict_objects(&dal, &ctx, dict_prefix, &empty, sub_ms_gc_root)
+                    .await?,
+                1
+            );
+
+            for removed in [&inv_old, &vec_old, &dict_old] {
+                assert!(!dal.exists(removed).await?, "expected {removed} removed");
+            }
+            for preserved in [&inv_same_ms, &vec_same_ms, &dict_same_ms] {
+                assert!(
+                    dal.exists(preserved).await?,
+                    "expected same-ms {preserved} preserved"
+                );
+            }
             Ok(())
         }
 

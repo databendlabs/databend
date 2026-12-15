@@ -642,6 +642,58 @@ SELECT count() FROM t_clone
 ----
 2
 
+# Cross-clone spatial replace + drop: when source drops its only spatial index while a clone
+# replaces its spatial index with a new version, source must retain both `_i_s/` and its own
+# spatial tombstone until the clone drops its spatial index (then VACUUM ALL sweeps source `_i_s/`).
+statement ok
+CREATE TABLE t_spa_clone_src (
+    id INT,
+    geom GEOMETRY,
+    SPATIAL INDEX idx_spa_c (geom)
+)
+
+statement ok
+INSERT INTO t_spa_clone_src VALUES
+    (1, TO_GEOMETRY('POINT(10 10)')),
+    (2, TO_GEOMETRY('POINT(80 80)'))
+
+statement ok
+CREATE TABLE t_spa_clone CLONE t_spa_clone_src
+
+statement ok
+DROP SPATIAL INDEX idx_spa_c ON t_spa_clone_src
+
+statement ok
+CREATE OR REPLACE SPATIAL INDEX idx_spa_c ON t_spa_clone(geom)
+
+statement ok
+VACUUM ALL
+
+query I
+SELECT id FROM t_spa_clone WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+statement ok
+DROP SPATIAL INDEX idx_spa_c ON t_spa_clone
+
+statement ok
+VACUUM ALL
+
+statement ok
+CREATE ASYNC SPATIAL INDEX idx_spa_c2 ON t_spa_clone_src(geom)
+
+query I
+SELECT id FROM t_spa_clone_src WHERE ST_INTERSECTS(geom, TO_GEOMETRY('POLYGON((5 5, 15 5, 15 15, 5 15, 5 5))'))
+----
+1
+
+statement ok
+DROP TABLE t_spa_clone
+
+statement ok
+DROP TABLE t_spa_clone_src
+
 # Cleanup
 statement ok
 REMOVE @stage_vacuum_all_complete

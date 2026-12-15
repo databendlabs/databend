@@ -68,11 +68,12 @@ struct ActiveIndexSet {
     inverted_legacy_prefixes: HashSet<(String, String)>,
     vector_versions: HashSet<String>,
     spatial_versions: HashSet<String>,
-    has_spatial: bool,
+    owner_has_spatial: bool,
+    descendant_has_spatial: bool,
 }
 
 impl ActiveIndexSet {
-    fn record(&mut self, index: &TableIndex) {
+    fn record(&mut self, index: &TableIndex, is_owner: bool) {
         match index.index_type {
             TableIndexType::Inverted => {
                 // V2 uses the full version; V1 directories use the index name and seven version
@@ -86,7 +87,11 @@ impl ActiveIndexSet {
                 self.vector_versions.insert(index.version.clone());
             }
             TableIndexType::Spatial => {
-                self.has_spatial = true;
+                if is_owner {
+                    self.owner_has_spatial = true;
+                } else {
+                    self.descendant_has_spatial = true;
+                }
                 self.spatial_versions.insert(index.version.clone());
             }
             TableIndexType::Ngram | TableIndexType::Bloom => {}
@@ -108,11 +113,10 @@ impl ActiveIndexSet {
                         .contains(&(index_name.to_owned(), short_version))
             }
             MarkedDeletedIndexType::VECTOR => !self.vector_versions.contains(index_version),
-            // A dropped spatial index tombstone is reclaimable as soon as no active table/clone
-            // references that version. Physical `_i_s/` deletion is gated separately on
-            // `!self.has_spatial`, because `_i_s/` is shared across all spatial indexes on the
-            // table (when another spatial index remains active, `do_vacuum2` cleans superseded
-            // per-block `_i_s/` files).
+            // A dropped spatial index tombstone is eligible once no active table/clone references
+            // that version. Physical `_i_s/` deletion is gated separately on `owner_has_spatial`
+            // and `descendant_has_spatial`, because `_i_s/` is shared across all spatial indexes
+            // on the table.
             MarkedDeletedIndexType::SPATIAL => !self.spatial_versions.contains(index_version),
             MarkedDeletedIndexType::NGRAM
             | MarkedDeletedIndexType::BLOOM
@@ -296,8 +300,36 @@ async fn vacuum_dropped_table_indexes_for_table(
     }
 
     let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? else {
-        // Skip vacuuming indexes of dropped tables - this will be handled by the vacuum drop table operation
-        info!("skip vacuuming indexes of dropped table: {}", table_id);
+        // `DROP TABLE` and `DROP DATABASE` retain `TableMeta` until `gc_drop_tables` runs
+        // after storage deletion, and table IDs are never reused. A missing `TableMeta` means
+        // the table was already permanently GCed (for example prior to an upgrade that began
+        // cleaning tombstones in `gc_drop_tables`), so `VACUUM ALL` removes expired orphans.
+        if only_inverted {
+            info!("skip vacuuming indexes of dropped table: {}", table_id);
+            return Ok(Vec::new());
+        }
+        let retention_time = scan_time - session_duration;
+        let expired_pairs: Vec<(String, String)> = candidate_indexes
+            .into_iter()
+            .filter(|(_, _, index_meta)| {
+                if session_duration.is_zero() {
+                    index_meta.dropped_on <= retention_time
+                } else {
+                    index_meta.dropped_on < retention_time
+                }
+            })
+            .map(|(index_name, index_version, _)| (index_name, index_version))
+            .collect();
+        if !expired_pairs.is_empty() {
+            info!(
+                "cleaning {} orphaned dropped-index tombstones for permanently GCed table {}",
+                expired_pairs.len(),
+                table_id
+            );
+            catalog
+                .remove_marked_deleted_table_indexes(tenant, table_id, &expired_pairs)
+                .await?;
+        }
         return Ok(Vec::new());
     };
     if table_meta.data.drop_on.is_some() {
@@ -347,7 +379,7 @@ async fn vacuum_dropped_table_indexes_for_table(
     // the last descendant DROP; this does not provide a lease for in-flight queries.
     let mut active_indexes = ActiveIndexSet::default();
     for index in table_info.meta.indexes.values() {
-        active_indexes.record(index);
+        active_indexes.record(index, true);
     }
 
     let group_id = parse_clone_group_id(&table_info.meta.options)?;
@@ -369,7 +401,7 @@ async fn vacuum_dropped_table_indexes_for_table(
                     return false;
                 }
                 for index in meta.data.indexes.values() {
-                    active_indexes.record(index);
+                    active_indexes.record(index, false);
                 }
                 true
             });
@@ -450,8 +482,13 @@ async fn vacuum_dropped_table_indexes_for_table(
                 true,
             ),
             MarkedDeletedIndexType::SPATIAL => {
-                if active_indexes.has_spatial {
+                if active_indexes.owner_has_spatial {
                     (0, true)
+                } else if active_indexes.descendant_has_spatial {
+                    // Keep `<owner>/_i_s/` while any clone descendant still has an active spatial
+                    // index, AND retain the owner's tombstone so `<owner>/_i_s/` is swept once
+                    // descendants drop their spatial index or are dropped.
+                    (0, false)
                 } else if let Some(complete) = spatial_sweep_complete {
                     (0, complete)
                 } else {
@@ -612,21 +649,18 @@ mod tests {
     #[test]
     fn test_active_index_set_reclaimability() {
         let mut active = ActiveIndexSet::default();
-        active.record(&make_table_index(
-            "inv_a",
-            "abcdef1000000000",
-            TableIndexType::Inverted,
-        ));
-        active.record(&make_table_index(
-            "vec_a",
-            "vec_v2_live",
-            TableIndexType::Vector,
-        ));
-        active.record(&make_table_index(
-            "spa_a",
-            "spa_v2_live",
-            TableIndexType::Spatial,
-        ));
+        active.record(
+            &make_table_index("inv_a", "abcdef1000000000", TableIndexType::Inverted),
+            true,
+        );
+        active.record(
+            &make_table_index("vec_a", "vec_v2_live", TableIndexType::Vector),
+            true,
+        );
+        active.record(
+            &make_table_index("spa_a", "spa_v2_live", TableIndexType::Spatial),
+            true,
+        );
 
         // Inverted: exact version and same-name 7-char legacy prefix are protected.
         assert!(!active.is_reclaimable(
@@ -655,11 +689,33 @@ mod tests {
         assert!(!active.is_reclaimable("vec_a", "vec_v2_live", &MarkedDeletedIndexType::VECTOR));
         assert!(active.is_reclaimable("vec_a", "vec_v1_old", &MarkedDeletedIndexType::VECTOR));
 
-        // Spatial: active version protected; replaced old version is reclaimable as a tombstone
-        // while `has_spatial` remains true to prevent wiping `_i_s/`.
-        assert!(active.has_spatial);
+        // Spatial on owner: active version protected; replaced old version tombstone can retire
+        // because `owner_has_spatial` ensures future REFRESH/DROP on owner manages `_i_s/`.
+        assert!(active.owner_has_spatial);
+        assert!(!active.descendant_has_spatial);
         assert!(!active.is_reclaimable("spa_a", "spa_v2_live", &MarkedDeletedIndexType::SPATIAL));
         assert!(active.is_reclaimable("spa_a", "spa_v1_old", &MarkedDeletedIndexType::SPATIAL));
+
+        // Spatial active ONLY on a clone descendant: owner's old spatial tombstone must stay
+        // deferred (`!owner_has_spatial && descendant_has_spatial`) so `<owner>/_i_s/` is swept
+        // once the descendant later drops its spatial index or is dropped.
+        let mut descendant_only = ActiveIndexSet::default();
+        descendant_only.record(
+            &make_table_index("spa_a", "spa_v2_clone", TableIndexType::Spatial),
+            false,
+        );
+        assert!(!descendant_only.owner_has_spatial);
+        assert!(descendant_only.descendant_has_spatial);
+        assert!(descendant_only.is_reclaimable(
+            "spa_a",
+            "spa_v1_owner",
+            &MarkedDeletedIndexType::SPATIAL
+        ));
+        assert!(!descendant_only.is_reclaimable(
+            "spa_a",
+            "spa_v2_clone",
+            &MarkedDeletedIndexType::SPATIAL
+        ));
 
         // Bloom/Ngram/Aggregating tombstones are always reclaimable.
         assert!(active.is_reclaimable("b", "v1", &MarkedDeletedIndexType::BLOOM));
