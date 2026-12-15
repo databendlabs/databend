@@ -18,24 +18,18 @@ use std::time::Duration;
 
 use backoff::ExponentialBackoff;
 use backoff::ExponentialBackoffBuilder;
-use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::SingleColumnMeta;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-
-use crate::FuseStorageFormat;
-use crate::io::BlockReader;
 
 const OCC_DEFAULT_BACKOFF_INIT_DELAY_MS: Duration = Duration::from_millis(5);
 const OCC_DEFAULT_BACKOFF_MAX_DELAY_MS: Duration = Duration::from_millis(20 * 1000);
@@ -123,38 +117,6 @@ pub fn ensure_legacy_block(block_meta: &BlockMeta, operation: &str) -> Result<()
         )));
     }
     Ok(())
-}
-
-pub async fn read_block(
-    storage_format: FuseStorageFormat,
-    reader: &BlockReader,
-    block_meta: &BlockMeta,
-    read_settings: &ReadSettings,
-) -> Result<DataBlock> {
-    let merged_io_read_result = reader
-        .read_files_by_merge_io(read_settings, &block_meta.data_files(), &None)
-        .await?;
-
-    // deserialize block data
-    // cpu intensive task, send them to dedicated thread pool
-    let block_meta_ptr = block_meta.clone();
-    let reader = reader.clone();
-
-    GlobalIORuntime::instance()
-        .spawn(async move {
-            let column_chunks = merged_io_read_result.columns_chunks()?;
-            reader.deserialize_files(
-                block_meta_ptr.row_count as usize,
-                &block_meta_ptr.data_files(),
-                column_chunks,
-                &storage_format,
-            )
-        })
-        .await
-        .map_err(|e| {
-            ErrorCode::Internal("unexpected, failed to read block for merge into")
-                .add_message_back(e.to_string())
-        })?
 }
 
 /// Check the shared access gate for table-ref operations.

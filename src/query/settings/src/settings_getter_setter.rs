@@ -448,6 +448,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? == 2)
     }
 
+    pub fn get_enable_partitioned_count_distinct(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partitioned_count_distinct")? != 0)
+    }
+
     pub fn get_join_spilling_memory_ratio(&self) -> Result<usize> {
         Ok(self.try_get_u64("join_spilling_memory_ratio")? as usize)
     }
@@ -518,6 +522,10 @@ impl Settings {
 
     pub fn get_enable_mutation_block_id_repartition(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_mutation_block_id_repartition")? != 0)
+    }
+
+    pub fn get_enable_mutation_in_place_update(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_mutation_in_place_update")? != 0)
     }
 
     pub fn get_max_cte_recursive_depth(&self) -> Result<usize> {

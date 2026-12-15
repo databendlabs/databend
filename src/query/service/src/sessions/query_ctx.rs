@@ -1272,18 +1272,15 @@ mod tests {
         let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
         assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
-        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
         assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
         assert_eq!(sem_a.io.available_permits(), 2);
-        assert_eq!(sem_a.decode.available_permits(), 3);
         assert_eq!(sem_a.in_flight.available_permits(), 5);
 
-        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
-        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
-        assert!(sem_b.decode.try_acquire().is_err());
-        drop((p1, p2, p3));
+        // Two independent RowFetch operators in one query must obey one aggregate io/in-flight cap.
+        let p1 = sem_a.io.clone().try_acquire_owned().unwrap();
+        let p2 = sem_b.io.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.io.try_acquire().is_err());
+        drop((p1, p2));
 
         Ok(())
     }

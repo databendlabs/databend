@@ -1,0 +1,141 @@
+# run-with-settings: enable_experimental_new_join=0
+# run-with-settings: force_join_data_spill=1
+# run-with-settings: max_threads=4, max_block_size=2
+
+statement ok
+create or replace table full_t1(a int null, x int null);
+
+statement ok
+create or replace table full_t2(a int null, y int null);
+
+statement ok
+create or replace table full_empty(a int null, y int null);
+
+statement ok
+insert into full_t1 values (1, 10), (1, 20), (2, 30), (3, 40), (NULL, 50), (5, NULL);
+
+statement ok
+insert into full_t2 values (1, 15), (2, 5), (2, 35), (4, 1), (NULL, 2), (5, NULL);
+
+# NULL keys never match and come out on their own side.
+query IIII
+select full_t1.a, full_t1.x, full_t2.a, full_t2.y from full_t1 full join full_t2 on full_t1.a = full_t2.a
+order by full_t1.a nulls last, full_t1.x nulls last, full_t2.a nulls last, full_t2.y nulls last;
+----
+1 10 1 15
+1 20 1 15
+2 30 2 5
+2 30 2 35
+3 40 NULL NULL
+5 NULL 5 NULL
+NULL 50 NULL NULL
+NULL NULL 4 1
+NULL NULL NULL 2
+
+# A row whose key matches but fails the non-equi condition for every row of the other side is
+# unmatched: full_t1 (1, 10) and full_t2 (2, 35), (5, NULL).
+query IIII
+select full_t1.a, full_t1.x, full_t2.a, full_t2.y from full_t1 full join full_t2 on full_t1.a = full_t2.a and full_t1.x > full_t2.y
+order by full_t1.a nulls last, full_t1.x nulls last, full_t2.a nulls last, full_t2.y nulls last;
+----
+1 10 NULL NULL
+1 20 1 15
+2 30 2 5
+3 40 NULL NULL
+5 NULL NULL NULL
+NULL 50 NULL NULL
+NULL NULL 2 35
+NULL NULL 4 1
+NULL NULL 5 NULL
+NULL NULL NULL 2
+
+# Same joins on string keys.
+query IIII
+select full_t1.a, full_t1.x, full_t2.a, full_t2.y from full_t1 full join full_t2 on full_t1.a::string = full_t2.a::string and full_t1.x > full_t2.y
+order by full_t1.a nulls last, full_t1.x nulls last, full_t2.a nulls last, full_t2.y nulls last;
+----
+1 10 NULL NULL
+1 20 1 15
+2 30 2 5
+3 40 NULL NULL
+5 NULL NULL NULL
+NULL 50 NULL NULL
+NULL NULL 2 35
+NULL NULL 4 1
+NULL NULL 5 NULL
+NULL NULL NULL 2
+
+# No column of either side is projected.
+query II
+select
+    (select count(*) from full_t1 full join full_t2 on full_t1.a = full_t2.a),
+    (select count(*) from full_t1 full join full_t2 on full_t1.a = full_t2.a and full_t1.x > full_t2.y);
+----
+9 10
+
+# One side empty.
+query IIII
+select full_t1.a, full_t1.x, full_empty.a, full_empty.y from full_t1 full join full_empty on full_t1.a = full_empty.a
+order by full_t1.a nulls last, full_t1.x nulls last;
+----
+1 10 NULL NULL
+1 20 NULL NULL
+2 30 NULL NULL
+3 40 NULL NULL
+5 NULL NULL NULL
+NULL 50 NULL NULL
+
+query IIII
+select full_empty.a, full_empty.y, full_t1.a, full_t1.x from full_empty full join full_t1 on full_t1.a = full_empty.a
+order by full_t1.a nulls last, full_t1.x nulls last;
+----
+NULL NULL 1 10
+NULL NULL 1 20
+NULL NULL 2 30
+NULL NULL 3 40
+NULL NULL 5 NULL
+NULL NULL NULL 50
+
+query I
+select count(*) from full_empty e1 full join full_empty e2 on e1.a = e2.a;
+----
+0
+
+# No equi condition: every full_t1 row with x > 2 matches, and only the NULL y of full_t2 stays
+# unmatched, as does the NULL x of full_t1.
+query III
+select count(*), count(full_t1.x), count(full_t2.y) from full_t1 full join full_t2 on full_t1.x > full_t2.y;
+----
+23 21 21
+
+query IIII
+select full_t1.a, full_t1.x, full_t2.a, full_t2.y from full_t1 full join full_t2 on full_t1.x > full_t2.y
+where full_t1.x is null or full_t2.y is null
+order by full_t1.a nulls last, full_t2.a nulls last;
+----
+5 NULL NULL NULL
+NULL NULL 5 NULL
+
+# Many build chunks, scanned by several processors in the final phase.
+query III
+select count(*), count(l.number), count(r.number)
+from (select number from numbers(10000)) l
+full join (select number * 2 as number from numbers(8000)) r on l.number = r.number;
+----
+13000 10000 8000
+
+query III
+select count(*), count(l.number), count(r.number)
+from (select number from numbers(10000)) l
+full join (select number * 2 as number from numbers(8000)) r on l.number = r.number and l.number % 3 <> 0;
+----
+14667 10000 8000
+
+statement ok
+drop table full_t1;
+
+statement ok
+drop table full_t2;
+
+statement ok
+drop table full_empty;

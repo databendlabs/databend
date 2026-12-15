@@ -275,17 +275,19 @@ impl IPhysicalPlan for HashJoin {
         let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
 
         // Joins without anything to hash stream all pairs on this executor.
-        if desc.single_to_inner.is_none()
-            && !desc.probes_all_pairs()
+        if !desc.probes_all_pairs()
             && matches!(
                 self.join_type,
                 JoinType::Inner
                     | JoinType::Left
+                    | JoinType::LeftSingle
                     | JoinType::LeftSemi
                     | JoinType::LeftAnti
                     | JoinType::Right
+                    | JoinType::RightSingle
                     | JoinType::RightSemi
                     | JoinType::RightAnti
+                    | JoinType::Full
             )
             && experimental_new_join
         {
@@ -678,17 +680,26 @@ impl PhysicalPlanBuilder {
         {
             let probe_expr = probe_key.as_expr(&BUILTIN_FUNCTIONS);
             let build_expr = build_key.as_expr(&BUILTIN_FUNCTIONS);
-            let common_ty = common_super_type(
-                probe_expr.data_type().clone(),
-                build_expr.data_type().clone(),
-                cast_rules,
-            )
-            .ok_or_else(|| {
-                ErrorCode::IllegalDataType(format!(
-                    "Cannot find common type for probe key {:?} and build key {:?}",
-                    probe_expr, build_expr
-                ))
-            })?;
+            let probe_ty = probe_expr.data_type();
+            let build_ty = build_expr.data_type();
+            let common_ty = common_super_type(probe_ty.clone(), build_ty.clone(), cast_rules)
+                .or_else(|| {
+                    (probe_ty.is_nullable() != build_ty.is_nullable())
+                        .then(|| {
+                            common_super_type(
+                                probe_ty.wrap_nullable(),
+                                build_ty.wrap_nullable(),
+                                cast_rules,
+                            )
+                        })
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    ErrorCode::IllegalDataType(format!(
+                        "Cannot find common type for probe key {:?} and build key {:?}",
+                        probe_expr, build_expr
+                    ))
+                })?;
             *probe_key = check_cast(
                 probe_expr.span(),
                 false,
