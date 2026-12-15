@@ -110,6 +110,8 @@ struct GcRootSnapshotCtx {
     /// Table snapshot statistics files referenced by protected snapshots, clones, or tags.
     /// `None` when the owner's intermediate snapshot walk was incomplete, deferring `_ts/` GC.
     protected_table_statistics: Option<HashSet<String>>,
+    /// Candidate `_ts/` files before `gc_root_timestamp` already listed during root selection.
+    table_statistics_candidates: Vec<String>,
     snapshots_to_gc: Vec<String>,
 }
 
@@ -141,6 +143,7 @@ pub async fn do_vacuum2(
         protected_segments,
         protected_segment_zone_maps,
         protected_table_statistics,
+        table_statistics_candidates,
         snapshots_to_gc,
     }) = vacuum_base_snapshot_phase(fuse_table, &ctx, respect_flash_back).await?
     else {
@@ -151,16 +154,27 @@ pub async fn do_vacuum2(
     let table_info = fuse_table.get_table_info();
 
     let start = std::time::Instant::now();
-    let segments_before_gc_root = fuse_table
-        .list_files_until_timestamp(
-            fuse_table
-                .meta_location_generator()
-                .segment_location_prefix(),
+    let target_segment_prefix = fuse_table
+        .meta_location_generator()
+        .segment_location_prefix();
+    let segment_zone_map_prefix = fuse_table
+        .meta_location_generator()
+        .segment_zone_map_location_prefix();
+    let (segment_entries, segment_zone_map_entries) = futures_util::try_join!(
+        fuse_table.list_files_until_timestamp(
+            target_segment_prefix,
             gc_root_timestamp,
             false,
             Some(gc_root_meta_ts),
-        )
-        .await?
+        ),
+        fuse_table.list_files_until_timestamp(
+            segment_zone_map_prefix,
+            gc_root_timestamp,
+            false,
+            Some(gc_root_meta_ts),
+        ),
+    )?;
+    let segments_before_gc_root = segment_entries
         .into_iter()
         .map(|v| v.path().to_owned())
         .collect::<Vec<_>>();
@@ -169,15 +183,12 @@ pub async fn do_vacuum2(
         "Listed segments before gc_root for table {}, elapsed: {:?}, segment_dir: {:?}, gc_root_timestamp: {:?}, segments: {:?}",
         table_info.desc,
         start.elapsed(),
-        fuse_table.meta_location_generator().segment_location_prefix(),
+        target_segment_prefix,
         gc_root_timestamp,
         slice_summary(&segments_before_gc_root)
     ));
 
     let start = std::time::Instant::now();
-    let target_segment_prefix = fuse_table
-        .meta_location_generator()
-        .segment_location_prefix();
     let protected_seg_paths = protected_segments
         .iter()
         .map(|(path, _)| path)
@@ -203,14 +214,8 @@ pub async fn do_vacuum2(
     // prefix) and referenced only by snapshots, so the same selection applies:
     // everything before the gc root that no protected snapshot points to.
     let start = std::time::Instant::now();
-    let prefix = fuse_table
-        .meta_location_generator()
-        .segment_zone_map_location_prefix();
     let mut segment_zone_maps_to_gc = Vec::new();
-    for entry in fuse_table
-        .list_files_until_timestamp(prefix, gc_root_timestamp, false, Some(gc_root_meta_ts))
-        .await?
-    {
+    for entry in segment_zone_map_entries {
         if !protected_segment_zone_maps.contains(entry.path()) {
             segment_zone_maps_to_gc.push(entry.path().to_owned());
         }
@@ -225,24 +230,13 @@ pub async fn do_vacuum2(
     let start = std::time::Instant::now();
     let mut table_statistics_to_gc = Vec::new();
     if let Some(protected_table_statistics) = protected_table_statistics {
-        let table_statistics_prefix = fuse_table
-            .meta_location_generator()
-            .snapshot_statistics_location_prefix();
-        for entry in fuse_table
-            .list_files_until_timestamp(
-                table_statistics_prefix,
-                gc_root_timestamp,
-                false,
-                Some(gc_root_meta_ts),
-            )
-            .await?
-        {
-            if !protected_table_statistics.contains(entry.path()) {
-                table_statistics_to_gc.push(entry.path().to_owned());
+        for path in table_statistics_candidates {
+            if !protected_table_statistics.contains(&path) {
+                table_statistics_to_gc.push(path);
             }
         }
         ctx.set_status_info(&format!(
-            "Listed table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
+            "Filtered table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
             table_info.desc,
             start.elapsed(),
             slice_summary(&table_statistics_to_gc)
@@ -373,100 +367,8 @@ pub async fn do_vacuum2(
         protected_inverted_index_locations.len(),
     ));
 
-    let start = std::time::Instant::now();
-    let removed_inverted_index_v2 = purge_inverted_index_v2_objects(
-        fuse_table.get_operator_ref(),
-        &ctx,
-        target_inverted_index_prefix,
-        &protected_inverted_index_locations,
-        gc_root_timestamp,
-        gc_root_meta_ts,
-    )
-    .await?;
-    ctx.set_status_info(&format!(
-        "Removed unreferenced inverted-index V2 objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_inverted_index_v2,
-    ));
-
-    // Column-oriented segments do not carry `vector_index_metas` yet. Never sweep
-    // the namespace based on an incomplete reference set.
-    let start = std::time::Instant::now();
-    let mut removed_vector_index = 0;
-    if !fuse_table.is_column_oriented() {
-        for (prefix, legacy) in [
-            (target_vector_index_prefix, false),
-            (target_legacy_vector_index_prefix, true),
-        ] {
-            removed_vector_index += purge_vector_index_objects(
-                fuse_table.get_operator_ref(),
-                &ctx,
-                prefix,
-                legacy,
-                &protected_vector_locations,
-                gc_root_timestamp,
-                gc_root_meta_ts,
-            )
-            .await?;
-        }
-    }
-    ctx.set_status_info(&format!(
-        "Removed unreferenced vector-index objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_vector_index,
-    ));
-
-    // Column-oriented segments do not carry `spatial_index_location` yet. Never sweep
-    // the namespace based on an incomplete reference set.
-    let start = std::time::Instant::now();
-    let removed_spatial_index = if !fuse_table.is_column_oriented() {
-        purge_spatial_index_objects(
-            fuse_table.get_operator_ref(),
-            &ctx,
-            target_spatial_index_prefix,
-            &protected_spatial_locations,
-            gc_root_timestamp,
-            gc_root_meta_ts,
-        )
-        .await?
-    } else {
-        0
-    };
-    ctx.set_status_info(&format!(
-        "Removed unreferenced spatial-index objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_spatial_index,
-    ));
-
-    // Column-oriented segments do not carry `virtual_block_meta` yet. Never sweep
-    // the namespace based on an incomplete reference set.
-    let start = std::time::Instant::now();
-    let removed_virtual_column = if !fuse_table.is_column_oriented() {
-        purge_virtual_column_objects(
-            fuse_table.get_operator_ref(),
-            &ctx,
-            target_virtual_block_prefix,
-            &protected_virtual_locations,
-            gc_root_timestamp,
-            gc_root_meta_ts,
-        )
-        .await?
-    } else {
-        0
-    };
-    ctx.set_status_info(&format!(
-        "Removed unreferenced virtual-column objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_virtual_column,
-    ));
-
     // User dictionaries are referenced by index definitions in the table meta, not by snapshots:
     // pruning always tokenizes with the dictionary of the current index definition.
-    let start = std::time::Instant::now();
     let protected_dictionaries = table_info
         .meta
         .indexes
@@ -478,20 +380,105 @@ pub async fn do_vacuum2(
                 .cloned()
         })
         .collect::<HashSet<_>>();
-    let removed_dictionaries = purge_inverted_index_dict_objects(
-        fuse_table.get_operator_ref(),
-        &ctx,
-        fuse_table
-            .meta_location_generator()
-            .inverted_index_dict_location_prefix(),
-        &protected_dictionaries,
-        gc_root_timestamp,
-    )
-    .await?;
+
+    // Sweep all disjoint derived-object prefixes concurrently so empty namespaces overlap
+    // into a single object-store LIST round-trip while still completing before segment and
+    // snapshot removal. Column-oriented segments do not carry vector/spatial/virtual-column
+    // block metas yet, so those three namespaces are skipped for column-oriented tables.
+    let start = std::time::Instant::now();
+    let operator = fuse_table.get_operator_ref();
+    let is_column_oriented = fuse_table.is_column_oriented();
+    let target_dict_prefix = fuse_table
+        .meta_location_generator()
+        .inverted_index_dict_location_prefix();
+    let (
+        removed_inverted_index_v2,
+        removed_vector_index,
+        removed_spatial_index,
+        removed_virtual_column,
+        removed_dictionaries,
+    ) = futures_util::try_join!(
+        purge_inverted_index_v2_objects(
+            operator,
+            &ctx,
+            target_inverted_index_prefix,
+            &protected_inverted_index_locations,
+            gc_root_timestamp,
+            gc_root_meta_ts,
+        ),
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                let (v2, legacy) = futures_util::try_join!(
+                    purge_vector_index_objects(
+                        operator,
+                        &ctx,
+                        target_vector_index_prefix,
+                        false,
+                        &protected_vector_locations,
+                        gc_root_timestamp,
+                        gc_root_meta_ts,
+                    ),
+                    purge_vector_index_objects(
+                        operator,
+                        &ctx,
+                        target_legacy_vector_index_prefix,
+                        true,
+                        &protected_vector_locations,
+                        gc_root_timestamp,
+                        gc_root_meta_ts,
+                    ),
+                )?;
+                Ok(v2 + legacy)
+            }
+        },
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                purge_spatial_index_objects(
+                    operator,
+                    &ctx,
+                    target_spatial_index_prefix,
+                    &protected_spatial_locations,
+                    gc_root_timestamp,
+                    gc_root_meta_ts,
+                )
+                .await
+            }
+        },
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                purge_virtual_column_objects(
+                    operator,
+                    &ctx,
+                    target_virtual_block_prefix,
+                    &protected_virtual_locations,
+                    gc_root_timestamp,
+                    gc_root_meta_ts,
+                )
+                .await
+            }
+        },
+        purge_inverted_index_dict_objects(
+            operator,
+            &ctx,
+            target_dict_prefix,
+            &protected_dictionaries,
+            gc_root_timestamp,
+        ),
+    )?;
     ctx.set_status_info(&format!(
-        "Removed unreferenced inverted-index user dictionaries for table {}, elapsed: {:?}, removed: {}",
+        "Removed unreferenced index/virtual-column objects for table {}, elapsed: {:?}, inverted_v2: {}, vector: {}, spatial: {}, virtual_column: {}, dictionaries: {}",
         table_info.desc,
         start.elapsed(),
+        removed_inverted_index_v2,
+        removed_vector_index,
+        removed_spatial_index,
+        removed_virtual_column,
         removed_dictionaries,
     ));
 
@@ -1295,6 +1282,7 @@ async fn vacuum_base_snapshot_phase(
         protected_segments,
         protected_segment_zone_maps,
         protected_table_statistics,
+        table_statistics_candidates: selection.table_statistics_candidates,
         snapshots_to_gc: selection.snapshots_to_gc,
     }))
 }

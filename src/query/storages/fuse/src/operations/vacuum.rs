@@ -117,6 +117,9 @@ pub struct SnapshotGcSelection {
     /// `None` when the intermediate snapshot chain between head and `gc_root` could
     /// not be walked completely, in which case `_ts/` GC must be deferred.
     pub protected_table_statistics: Option<HashSet<String>>,
+    /// Candidate `_ts/` files older than `gc_root` discovered before deciding whether
+    /// an intermediate snapshot history walk is needed.
+    pub table_statistics_candidates: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1182,7 +1185,8 @@ impl FuseTable {
         let version = TableMetaLocationGenerator::snapshot_version(&latest_location);
         let mut protected_table_statistics = HashSet::new();
         protected_table_statistics.extend(latest_snapshot.table_statistics_location());
-        let mut stats_mark_complete = true;
+        let latest_snapshot_for_stats = latest_snapshot.clone();
+        let mut need_intermediate_stats_walk = false;
         let (gc_root_path, selected_root) = if is_vacuum_all {
             (latest_location, Some((latest_snapshot, version)))
         } else if let Some(lvt) = respect_flash_back {
@@ -1229,23 +1233,9 @@ impl FuseTable {
                 info!("gc_root {} is not v7", gc_root_path);
                 return Ok(None);
             }
-            // Protect table statistics referenced by every retained intermediate snapshot
-            // between `latest_snapshot` and `gc_root` (for example under
-            // `ByNumOfSnapshotsToKeep` or after `FLASHBACK`). If the walk cannot prove
-            // it reached `gc_root`, defer `_ts/` GC rather than sweep with a partial mark.
-            let caches = FuseCaches::instance();
-            let snapshot_cache = caches.snapshots.with_policy(ctx.cache_policy());
-            let abort_checker = ctx.clone().get_abort_checker();
-            stats_mark_complete = collect_intermediate_table_statistics(
-                &snapshot_cache,
-                op.clone(),
-                self.meta_location_generator(),
-                latest_snapshot.as_ref(),
-                gc_root_id,
-                &mut protected_table_statistics,
-                || abort_checker.try_check_aborting(),
-            )
-            .await?;
+            // Defer walking retained intermediate snapshots until after `_ts/` is probed:
+            // tables without expired `_ts/` candidates skip the serial history walk completely.
+            need_intermediate_stats_walk = latest_snapshot_for_stats.snapshot_id != gc_root_id;
             (gc_root_path, None)
         };
 
@@ -1319,10 +1309,44 @@ impl FuseTable {
                 let timestamp = gc_root.timestamp.ok_or_else(|| {
                     ErrorCode::Internal(format!("GC root {} has no timestamp", gc_root_path))
                 })?;
-                let protected_table_statistics = stats_mark_complete.then(|| {
-                    protected_table_statistics.extend(gc_root.table_statistics_location());
-                    protected_table_statistics
-                });
+                protected_table_statistics.extend(gc_root.table_statistics_location());
+                let table_statistics_prefix = self
+                    .meta_location_generator()
+                    .snapshot_statistics_location_prefix();
+                let table_statistics_candidates: Vec<String> = self
+                    .list_files_until_timestamp(
+                        table_statistics_prefix,
+                        timestamp,
+                        false,
+                        Some(gc_root_meta_ts),
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|entry| entry.path().to_owned())
+                    .collect();
+                let has_unprotected_stats_candidates = table_statistics_candidates
+                    .iter()
+                    .any(|path| !protected_table_statistics.contains(path));
+                let stats_mark_complete =
+                    if need_intermediate_stats_walk && has_unprotected_stats_candidates {
+                        let caches = FuseCaches::instance();
+                        let snapshot_cache = caches.snapshots.with_policy(ctx.cache_policy());
+                        let abort_checker = ctx.clone().get_abort_checker();
+                        collect_intermediate_table_statistics(
+                            &snapshot_cache,
+                            op.clone(),
+                            self.meta_location_generator(),
+                            latest_snapshot_for_stats.as_ref(),
+                            gc_root.snapshot_id,
+                            &mut protected_table_statistics,
+                            || abort_checker.try_check_aborting(),
+                        )
+                        .await?
+                    } else {
+                        true
+                    };
+                let protected_table_statistics =
+                    stats_mark_complete.then_some(protected_table_statistics);
                 Ok(Some(SnapshotGcSelection {
                     gc_root,
                     snapshots_to_gc,
@@ -1330,6 +1354,7 @@ impl FuseTable {
                     gc_root_path,
                     gc_root_lvt: LeastVisibleTime::new(timestamp),
                     protected_table_statistics,
+                    table_statistics_candidates,
                 }))
             }
             Err(e) => {
