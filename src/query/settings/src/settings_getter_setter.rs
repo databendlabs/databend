@@ -615,6 +615,28 @@ impl Settings {
         }
     }
 
+    /// Effective non-zero post-stop retention baseline (`changes` -> `[query.settings]` ->
+    /// `[query]` config -> 60s), skipping `0` since `0` only disables running-query poll kills.
+    pub fn get_http_handler_nonzero_result_timeout_secs(&self) -> Result<u64> {
+        const KEY: &str = "http_handler_result_timeout_secs";
+        if let Some(v) = self.changes.get(KEY) {
+            let secs = v.value.as_u64()?;
+            if secs > 0 {
+                return Ok(secs);
+            }
+        }
+        if let Some(v) = self.configs.get(KEY) {
+            let secs = v.as_u64()?;
+            if secs > 0 {
+                return Ok(secs);
+            }
+        }
+        Ok(GlobalConfig::try_get_instance()
+            .map(|conf| conf.query.common.http_handler_result_timeout_secs)
+            .filter(|&secs| secs > 0)
+            .unwrap_or(60))
+    }
+
     pub fn get_query_result_cache_ttl_secs(&self) -> Result<u64> {
         self.try_get_u64("query_result_cache_ttl_secs")
     }
