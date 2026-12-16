@@ -86,15 +86,11 @@ impl<S: DataProcessorStrategy> TransformWindowPartitionCollect<S> {
         }
 
         let prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024);
 
         let sort_block_size = settings.get_window_partition_sort_block_size()? as usize;
         let buffer = WindowPartitionBuffer::new(
             ctx,
             prefix,
-            writer_pool_bytes,
             partitions.len(),
             sort_block_size,
             memory_settings,

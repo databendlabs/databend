@@ -93,6 +93,11 @@ impl GlobalServices {
         // 1. global config init.
         GlobalConfig::init(config, version)?;
 
+        let num_cpus = match config.query.common.num_cpus {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            num_cpus => num_cpus as usize,
+        };
+
         #[cfg(feature = "python-udf")]
         databend_query_script_udf_support::PythonWorkerManager::init(
             databend_query_script_udf_support::PythonWorkerConfig {
@@ -110,11 +115,7 @@ impl GlobalServices {
                     config.query.common.python_udf_worker_idle_timeout_secs,
                 ),
             }
-            .resolve_limits(if config.query.common.num_cpus == 0 {
-                std::thread::available_parallelism().map_or(1, usize::from)
-            } else {
-                config.query.common.num_cpus as usize
-            })?,
+            .resolve_limits(num_cpus)?,
         )?;
 
         compress::GLOBAL_ENCODER.set_compress(config.meta.compress_values());
@@ -150,7 +151,7 @@ impl GlobalServices {
         // 4. cluster discovery init.
         ClusterDiscovery::init(config, version).await?;
 
-        SpillsBufferPool::init(&config.spill)?;
+        SpillsBufferPool::init(&config.spill, num_cpus)?;
         // TODO(xuanwo):
         //
         // This part is a bit complex because catalog are used widely in different

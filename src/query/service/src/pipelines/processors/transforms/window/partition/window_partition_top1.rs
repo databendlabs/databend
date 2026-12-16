@@ -707,8 +707,7 @@ mod tests {
                 mb = mb.with_max_memory_usage(0).with_spill_unit_size(8 << 10);
             }
             let pfx = ctx.query_id_spill_prefix();
-            let mut buf =
-                WindowPartitionBuffer::new(ctx.clone(), pfx, 4 << 20, 1, 256, mb.build())?;
+            let mut buf = WindowPartitionBuffer::new(ctx.clone(), pfx, 1, 256, mb.build())?;
             let tn = Some((1, WindowPartitionTopNFunc::RowNumber));
             let mut top1 = WindowPartitionTop1::try_new(1, &schema, &[0], &sort, tn).unwrap();
             if spill {
@@ -889,14 +888,8 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(8 << 10)
             .build();
-        let mut buf = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 << 20,
-            4,
-            256,
-            mb,
-        )?;
+        let mut buf =
+            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 4, 256, mb)?;
         let mut top1 = WindowPartitionTop1::try_new(4, &schema, &[0], &sort, tn).unwrap();
         // Set min_spill so hash table metadata + block size exceeds min_spill in all 4 slots.
         top1.min_spill = 64;

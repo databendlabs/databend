@@ -24,7 +24,6 @@ use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::processors::AccumulatingTransform;
 use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::Rows;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::operations::read::top_n_boundary_cache::insert_top_n_boundary;
 use databend_common_storages_parquet::ReadSettings;
@@ -34,7 +33,6 @@ use super::TopNCandidates;
 use super::split_block;
 use crate::sessions::QueryContext;
 use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 
@@ -61,7 +59,6 @@ pub struct TransformPartialTopN<R: Rows> {
     memory_settings: MemorySettings,
     spill_schema: DataSchemaRef,
     location_prefix: String,
-    writer_pool_bytes: usize,
     read_settings: ReadSettings,
     spilled: Vec<SpilledCandidates>,
     ctx: Arc<QueryContext>,
@@ -84,7 +81,6 @@ impl<R: Rows> TransformPartialTopN<R> {
         max_block_size: usize,
         memory_settings: MemorySettings,
         spill_schema: DataSchemaRef,
-        writer_pool_bytes: usize,
         read_settings: ReadSettings,
         runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
         boundary_cache_key: Option<String>,
@@ -97,7 +93,6 @@ impl<R: Rows> TransformPartialTopN<R> {
             memory_settings,
             spill_schema,
             location_prefix: ctx.query_id_spill_prefix(),
-            writer_pool_bytes,
             read_settings,
             spilled: vec![],
             ctx,
@@ -154,13 +149,12 @@ impl<R: Rows> TransformPartialTopN<R> {
         let buffer_pool = SpillsBufferPool::instance();
 
         let path = format!("{}/{}", self.location_prefix, GlobalUniq::unique());
-        let mut writer =
-            buffer_pool.writer(operator, path.clone(), self.writer_pool_bytes, target)?;
+        let mut writer = buffer_pool.writer(operator, path.clone(), target)?;
         writer.write(block.consume_convert_to_full())?;
         let (written, row_groups) = writer.close()?;
 
         self.ctx
-            .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
+            .add_split_spill_file(&path, Layout::Parquet, written);
 
         if !row_groups.is_empty() {
             self.spilled.push(SpilledCandidates { path, row_groups });

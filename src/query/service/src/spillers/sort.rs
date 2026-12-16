@@ -29,6 +29,7 @@ use opendal::Operator;
 use super::Location;
 use super::SpillTarget;
 use super::SpillsBufferPool;
+use super::async_buffer::spill_object_path;
 use super::record_read_profile;
 use super::record_write_profile;
 use super::serialize::Layout;
@@ -47,7 +48,6 @@ struct SortStorage {
     buffer_pool: Arc<SpillsBufferPool>,
     memory_settings: MemorySettings,
     use_parquet: bool,
-    writer_pool_bytes: usize,
     target: SpillTarget,
 }
 
@@ -58,9 +58,6 @@ impl SortSpillerImpl {
         Ok(Self(Arc::new(SortStorage {
             memory_settings: MemorySettings::from_sort_settings(&ctx)?,
             use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
             operator: data_operator.spill_operator(),
             target: SpillTarget::from_storage_params(data_operator.spill_params()),
             buffer_pool: SpillsBufferPool::instance(),
@@ -80,18 +77,13 @@ impl SortSpiller for SortSpillerImpl {
             storage.ctx.query_id_spill_prefix(),
             GlobalUniq::unique()
         );
-        let mut writer = storage.buffer_pool.buffer_writer(
-            storage.operator.clone(),
-            path.clone(),
-            storage.writer_pool_bytes,
-        )?;
+        let mut writer = storage
+            .buffer_pool
+            .buffer_writer(storage.operator.clone(), path.clone());
         let (layout, size) = serialize_blocks(vec![block], storage.use_parquet, &mut writer)?;
         writer.close()?;
         // Publish only after the background writer has closed the complete file.
-        storage
-            .ctx
-            .add_spill_file(Location::Remote(path.clone()), layout);
-        storage.ctx.incr_spill_progress(1, size);
+        storage.ctx.add_split_spill_file(&path, layout, size);
         record_write_profile(storage.target, start.elapsed(), size);
         Ok(path)
     }
@@ -102,10 +94,18 @@ impl SortSpiller for SortSpillerImpl {
             .ctx
             .get_spill_layout(&Location::Remote(path.to_owned()))
             .ok_or_else(|| ErrorCode::Internal(format!("Missing sort spill layout: {path}")))?;
+        // All objects of the file were recorded when it was written.
+        let paths = (0..)
+            .map(|index| spill_object_path(path, index))
+            .take_while(|path| {
+                let location = Location::Remote(path.clone());
+                storage.ctx.get_spill_layout(&location).is_some()
+            })
+            .collect();
         Ok(SortReader {
             receiver: storage
                 .buffer_pool
-                .read_buffer(storage.operator.clone(), path.to_owned()),
+                .read_buffer(storage.operator.clone(), paths),
             layout,
             target: storage.target,
         })
