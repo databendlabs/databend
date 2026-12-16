@@ -173,9 +173,8 @@ where A: TypeCheckAdapter
             }
             #[cfg(debug_assertions)]
             let effects = after_aggregate.then(|| type_checker.phase_effects());
-            let Some(mut scalar) = type_checker.resolve_pre_aggregate_node(arena, root)? else {
-                return Ok(None);
-            };
+            let deref!((mut scalar, _)) = type_checker
+                .with_item_form_binding(|checker| checker.resolve_checked_core(arena, root))?;
             #[cfg(debug_assertions)]
             if let Some(effects) = effects {
                 debug_assert_eq!(
