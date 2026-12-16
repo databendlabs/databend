@@ -230,7 +230,6 @@ mod interpreter_view_drop;
 mod interpreter_virtual_column_refresh;
 mod interpreter_virtual_column_vacuum;
 mod query_executor;
-mod scalar_subquery;
 pub(crate) mod util;
 
 pub use access::ManagementModeAccess;

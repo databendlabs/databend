@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod scalar_subquery;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,7 +32,7 @@ use futures_util::TryStreamExt;
 
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::common::QueryFinishHooks;
-use crate::interpreters::scalar_subquery::eval_scalar_subquery;
+use crate::interpreters::query_executor::scalar_subquery::eval_scalar_subquery;
 use crate::physical_plans::PhysicalPlan;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelinePullingExecutor;
