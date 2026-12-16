@@ -330,6 +330,7 @@ impl MatchedBlockUploadTask {
                 let entries = vec![MutationLogEntry::ReplacedBlock {
                     index,
                     block_meta: Arc::new(meta),
+                    ttl_filtered: false,
                 }];
                 Ok((
                     MutationLogs {

@@ -293,6 +293,7 @@ impl ReplaceBlockMutationTask {
                     entries: vec![MutationLogEntry::ReplacedBlock {
                         index: self.index.clone(),
                         block_meta: Arc::new(extended_block_meta),
+                        ttl_filtered: false,
                     }],
                     logical_updated_rows: 0,
                     logical_deleted_rows,

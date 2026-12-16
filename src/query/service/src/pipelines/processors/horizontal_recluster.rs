@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -71,6 +73,7 @@ use databend_common_storages_fuse::io::FuseLowLevelBlockReader;
 use databend_common_storages_fuse::io::FuseLowLevelFullRowReader;
 use databend_common_storages_fuse::operations::ReclusterIndexInput;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -101,6 +104,24 @@ struct ReclusterMergeConfig {
     minimum_batch: bool,
     lineage: bool,
     emit_order: bool,
+    ttl: Option<ReclusterMergeTtl>,
+}
+
+/// Removes expired rows as the inputs are read, so they are neither merged nor spilled.
+#[derive(Clone)]
+struct ReclusterMergeTtl {
+    filter: TransformTtlFilter,
+    /// The rows removed from the inputs of one group merge.
+    removed: Arc<AtomicUsize>,
+}
+
+impl ReclusterMergeTtl {
+    fn new(filter: TransformTtlFilter) -> Self {
+        Self {
+            filter,
+            removed: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 /// Source ordinals always refer to original task inputs, including after spill.
@@ -277,84 +298,102 @@ where R::Converter: Send
         if let Some(head) = self.head.take() {
             return Ok((Some(head), false));
         }
-        let mut block = match &mut self.merge_input {
-            ReclusterMergeInput::Spill(paths) => {
-                let Some(path) = paths.pop_front() else {
-                    return Ok((None, false));
-                };
-                let mut block = self.spiller.reader(&path)?.read()?;
-                let key = block.get_last_column().clone();
-                block.pop_columns(1);
-                let batch = self.validate_batch(block, key)?;
-                return Ok((Some(batch), false));
-            }
-            ReclusterMergeInput::Original {
-                input_block,
-                reader,
-                position,
-            } => {
-                if *position == input_block.meta.row_count as usize {
-                    if let Some(reader) = reader.take() {
-                        reader.finish()?;
+        let mut block = loop {
+            let block = match &mut self.merge_input {
+                ReclusterMergeInput::Spill(paths) => {
+                    let Some(path) = paths.pop_front() else {
+                        return Ok((None, false));
+                    };
+                    let mut block = self.spiller.reader(&path)?.read()?;
+                    let key = block.get_last_column().clone();
+                    block.pop_columns(1);
+                    let batch = self.validate_batch(block, key)?;
+                    return Ok((Some(batch), false));
+                }
+                ReclusterMergeInput::Original {
+                    input_block,
+                    reader,
+                    position,
+                } => {
+                    if *position == input_block.meta.row_count as usize {
+                        if let Some(reader) = reader.take() {
+                            reader.finish()?;
+                        }
+                        return Ok((None, false));
                     }
-                    return Ok((None, false));
-                }
-                if reader.is_none() {
-                    let options = FuseLowLevelBlockReadOptions::new(
-                        self.merge_config.table.get_operator(),
-                        self.merge_config.schema.clone(),
-                        input_block.meta.clone(),
-                    )
-                    .with_default_values(self.merge_config.defaults.clone())
-                    .with_stream_table_version(self.merge_config.table.get_table_info().ident.seq)
-                    .with_window_rows(self.merge_config.batch_rows)
-                    .with_max_prefetch(1)
-                    .with_merge_io(self.merge_config.read_settings);
-                    let block_reader = FuseLowLevelBlockReader::create(options)?;
-                    let mut reopened = block_reader.read_full_rows()?;
-                    // Skip the decoded prefix when reopening a recovered stream.
-                    let mut skipped = 0;
-                    while skipped < *position {
-                        self.merge_config.abort_checker.try_check_aborting()?;
-                        let rows = (*position - skipped).min(self.merge_config.batch_rows);
-                        reopened.read(rows, false)?.ok_or_else(|| {
-                            ErrorCode::ParquetFileInvalid("premature EOF reopening recluster input")
-                        })?;
-                        skipped += rows;
+                    if reader.is_none() {
+                        let options = FuseLowLevelBlockReadOptions::new(
+                            self.merge_config.table.get_operator(),
+                            self.merge_config.schema.clone(),
+                            input_block.meta.clone(),
+                        )
+                        .with_default_values(self.merge_config.defaults.clone())
+                        .with_stream_table_version(
+                            self.merge_config.table.get_table_info().ident.seq,
+                        )
+                        .with_window_rows(self.merge_config.batch_rows)
+                        .with_max_prefetch(1)
+                        .with_merge_io(self.merge_config.read_settings);
+                        let block_reader = FuseLowLevelBlockReader::create(options)?;
+                        let mut reopened = block_reader.read_full_rows()?;
+                        // Skip the decoded prefix when reopening a recovered stream.
+                        let mut skipped = 0;
+                        while skipped < *position {
+                            self.merge_config.abort_checker.try_check_aborting()?;
+                            let rows = (*position - skipped).min(self.merge_config.batch_rows);
+                            reopened.read(rows, false)?.ok_or_else(|| {
+                                ErrorCode::ParquetFileInvalid(
+                                    "premature EOF reopening recluster input",
+                                )
+                            })?;
+                            skipped += rows;
+                        }
+                        *reader = Some(reopened);
                     }
-                    *reader = Some(reopened);
+                    let minimum = self.merge_config.minimum_batch;
+                    let Some(block) = reader
+                        .as_mut()
+                        .expect("initialized reader")
+                        .read(self.merge_config.batch_rows, minimum)?
+                    else {
+                        reader.take().expect("initialized reader").finish()?;
+                        return Ok((None, false));
+                    };
+                    let progress = self.merge_config.ctx.get_scan_progress();
+                    progress.incr(&ProgressValues {
+                        rows: block.num_rows(),
+                        bytes: block.memory_size(),
+                    });
+                    let rows = block.num_rows();
+                    let mut block = self.merge_config.eval.transform(block)?.maybe_gc();
+                    if self.merge_config.lineage {
+                        let start = u32::try_from(*position)
+                            .map_err(|_| ErrorCode::BadArguments("input_block row exceeds u32"))?;
+                        let end = u32::try_from(*position + rows)
+                            .map_err(|_| ErrorCode::BadArguments("input_block row exceeds u32"))?;
+                        block.add_column(UInt32Type::from_data(vec![input_block.ordinal; rows]));
+                        block.add_column(UInt32Type::from_data((start..end).collect::<Vec<_>>()));
+                    }
+                    *position += rows;
+                    if *position == input_block.meta.row_count as usize {
+                        // Release reader buffers before the final batch is consumed.
+                        reader.take().expect("initialized reader").finish()?;
+                    }
+                    block
                 }
-                let minimum = self.merge_config.minimum_batch;
-                let Some(block) = reader
-                    .as_mut()
-                    .expect("initialized reader")
-                    .read(self.merge_config.batch_rows, minimum)?
-                else {
-                    reader.take().expect("initialized reader").finish()?;
-                    return Ok((None, false));
-                };
-                let progress = self.merge_config.ctx.get_scan_progress();
-                progress.incr(&ProgressValues {
-                    rows: block.num_rows(),
-                    bytes: block.memory_size(),
-                });
-                let rows = block.num_rows();
-                let mut block = self.merge_config.eval.transform(block)?.maybe_gc();
-                if self.merge_config.lineage {
-                    let start = u32::try_from(*position)
-                        .map_err(|_| ErrorCode::BadArguments("input_block row exceeds u32"))?;
-                    let end = u32::try_from(*position + rows)
-                        .map_err(|_| ErrorCode::BadArguments("input_block row exceeds u32"))?;
-                    block.add_column(UInt32Type::from_data(vec![input_block.ordinal; rows]));
-                    block.add_column(UInt32Type::from_data((start..end).collect::<Vec<_>>()));
-                }
-                *position += rows;
-                if *position == input_block.meta.row_count as usize {
-                    // Release reader buffers before the final batch is consumed.
-                    reader.take().expect("initialized reader").finish()?;
-                }
-                block
+            };
+            // Number source rows before filtering to preserve index lineage.
+            let Some(ttl) = &self.merge_config.ttl else {
+                break block;
+            };
+            let rows = block.num_rows();
+            let block = ttl.filter.filter(block)?;
+            ttl.removed
+                .fetch_add(rows - block.num_rows(), Ordering::Relaxed);
+            if !block.is_empty() {
+                break block;
             }
+            self.merge_config.abort_checker.try_check_aborting()?;
         };
         let rows = self.converter.convert(&block)?;
         let keys = rows.to_column();
@@ -438,6 +477,16 @@ where R::Converter: Send
         let forced_spill = settings.get_force_sort_data_spill()?;
         Ok(!forced_spill && self.spiller.memory_settings().check_spill())
     }
+
+    /// Whether the output and the expired rows add up to the inputs.
+    fn rows_match(&self) -> bool {
+        let removed = self
+            .merge_config
+            .ttl
+            .as_ref()
+            .map_or(0, |ttl| ttl.removed.load(Ordering::Relaxed));
+        self.output_rows + removed == self.expected_rows
+    }
 }
 
 impl<R: Rows + 'static> ReclusterMergeExecution for ReclusterExternalMerge<R>
@@ -455,7 +504,7 @@ where R::Converter: Send
                 self.output_rows += block.num_rows();
             }
             if merger.is_finished() {
-                if self.output_rows != self.expected_rows {
+                if !self.rows_match() {
                     return Err(ErrorCode::Internal(
                         "recluster merge output row count mismatch",
                     ));
@@ -532,7 +581,7 @@ where R::Converter: Send
         if !self.force_initial && self.completed.is_empty() && self.pending.len() <= self.fan_in {
             let mut merge_streams = self.pending.drain(..).collect::<Vec<_>>();
             if merge_streams.is_empty() {
-                if self.output_rows != self.expected_rows {
+                if !self.rows_match() {
                     return Err(ErrorCode::Internal(
                         "empty recluster merge lost merge_input rows",
                     ));
@@ -631,6 +680,8 @@ pub struct HorizontalReclusterSource {
 
 impl HorizontalReclusterSource {
     /// Build parallel group mergers followed by one nonblocking input-port merger.
+    /// `ttl` removes the expired rows as the inputs are read.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_pipeline(
         ctx: Arc<QueryContext>,
         pipeline: &mut Pipeline,
@@ -639,8 +690,9 @@ impl HorizontalReclusterSource {
         stats: &ClusterStatsGenerator,
         lineage: bool,
         max_groups: usize,
+        ttl: Option<TransformTtlFilter>,
     ) -> Result<()> {
-        let merge_factory = ReclusterMergeFactory::prepare(ctx, table, task, stats, lineage)?;
+        let merge_factory = ReclusterMergeFactory::prepare(ctx, table, task, stats, lineage, ttl)?;
         let settings = merge_factory.merge_config.ctx.get_settings();
         let fixed = settings.get_enable_fixed_rows_sort()?;
         let groups = max_groups.min(merge_factory.input_blocks.len()).max(1);
@@ -685,6 +737,7 @@ impl ReclusterMergeFactory {
         task: &ReclusterTask,
         stats: &ClusterStatsGenerator,
         lineage: bool,
+        ttl: Option<TransformTtlFilter>,
     ) -> Result<Self> {
         let settings = ctx.get_settings();
         let schema = table.schema_with_stream();
@@ -808,6 +861,7 @@ impl ReclusterMergeFactory {
             minimum_batch,
             lineage,
             emit_order: false,
+            ttl: ttl.map(ReclusterMergeTtl::new),
         };
         Ok(Self {
             merge_config,
@@ -848,6 +902,8 @@ impl ReclusterMergeFactory {
         for (input_blocks, rows) in partitions.into_iter().zip(group_rows) {
             let mut config = self.merge_config.clone();
             config.emit_order = true;
+            // Each group checks its own rows.
+            config.ttl = config.ttl.map(|ttl| ReclusterMergeTtl::new(ttl.filter));
             let fan_in = self.fan_in.min(input_blocks.len().max(2));
             factories.push(Self {
                 merge_config: config,
@@ -1027,6 +1083,7 @@ mod tests {
             minimum_batch: fan_in != 16,
             lineage,
             emit_order: false,
+            ttl: None,
         };
         let spiller = SortSpillerImpl::new(ctx.clone())?;
         let mut probe = ReclusterMergeStream::<R>::new(
@@ -1510,6 +1567,7 @@ mod tests {
             kind: ReclusterTaskKind::MergeBlocks,
             overlap_depth: blocks.len(),
             virtual_column_layout: None,
+            ttl_filter: false,
             inverted_index_sources: blocks
                 .iter()
                 .map(|(_, block)| block.inverted_index_metas.clone().unwrap_or_default())
@@ -1594,7 +1652,7 @@ mod tests {
                         })
                         .collect(),
                 );
-                state.set_lineage(lineage);
+                state.set_lineage(lineage, 0);
             }
             pipeline.add_accumulating_transformer(move || {
                 TransformReclusterIndexMerge::new(state.clone())

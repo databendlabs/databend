@@ -436,6 +436,7 @@ impl BlockIndexMerge for InvertedIndexMerge {
         let options = MergeOptions {
             threads: context.threads,
             max_live_writer_bytes: context.max_live_writer_bytes,
+            removed_rows: context.removed_rows,
             ..Default::default()
         };
         let sizes = merge_sources_parallel(

@@ -181,6 +181,7 @@ impl AsyncTransform for WriteTableIndexTransform {
         Ok(MutationLogs {
             entries: vec![MutationLogEntry::ReplacedBlock {
                 index: part.index,
+                ttl_filtered: false,
                 block_meta: Arc::new(ExtendedBlockMeta {
                     block_meta: updated,
                     draft_virtual_block_meta: None,

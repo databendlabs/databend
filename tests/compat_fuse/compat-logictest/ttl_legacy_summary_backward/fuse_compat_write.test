@@ -1,0 +1,51 @@
+# Before #21267, COMPACT SEGMENT of a block from before ADD COLUMN and one from after
+# it writes a summary with the second block's `expires` only (#21244).
+
+statement ok
+SET enable_compact_after_write = 0;
+
+statement ok
+DROP TABLE IF EXISTS compat_ttl_compact;
+
+statement ok
+CREATE TABLE compat_ttl_compact (id INT);
+
+statement ok
+INSERT INTO compat_ttl_compact VALUES (1);
+
+statement ok
+ALTER TABLE compat_ttl_compact ADD COLUMN expires TIMESTAMP NULL DEFAULT NULL;
+
+statement ok
+INSERT INTO compat_ttl_compact VALUES (2, '2000-01-01 00:00:00');
+
+statement ok
+OPTIMIZE TABLE compat_ttl_compact COMPACT SEGMENT;
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('default', 'compat_ttl_compact');
+----
+1 2
+
+statement ok
+DROP TABLE IF EXISTS compat_ttl_recluster;
+
+statement ok
+CREATE TABLE compat_ttl_recluster (id INT) CLUSTER BY (id);
+
+statement ok
+INSERT INTO compat_ttl_recluster VALUES (1);
+
+statement ok
+ALTER TABLE compat_ttl_recluster ADD COLUMN expires TIMESTAMP NULL DEFAULT NULL;
+
+statement ok
+INSERT INTO compat_ttl_recluster VALUES (2, '2000-01-01 00:00:00');
+
+statement ok
+OPTIMIZE TABLE compat_ttl_recluster COMPACT SEGMENT;
+
+query II
+SELECT count(*), sum(block_count) FROM fuse_segment('default', 'compat_ttl_recluster');
+----
+1 2

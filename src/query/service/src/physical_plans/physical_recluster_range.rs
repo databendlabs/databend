@@ -18,6 +18,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -40,6 +41,7 @@ use databend_common_catalog::table_context::TableContextQueryState;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockIndex;
+use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ChunkIndex;
 use databend_common_expression::DataBlock;
@@ -47,7 +49,9 @@ use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableDataType;
+use databend_common_expression::local_block_meta_serde;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
@@ -63,7 +67,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::EmptySink;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline_transforms::AccumulatingTransform;
-use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddStreamColumns;
@@ -83,6 +86,7 @@ use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
@@ -174,11 +178,21 @@ fn encode_bucket_ids(
         .collect())
 }
 
+/// Phase A reports deletions independently of the surviving rows, even if none survive.
+#[derive(Debug)]
+struct RangeDeletedRows(u64);
+
+local_block_meta_serde!(RangeDeletedRows);
+
+#[typetag::serde(name = "recluster_range_deleted_rows")]
+impl BlockMetaInfo for RangeDeletedRows {}
+
 struct ReclusterRangeScatter {
     converter: VariableRowConverter,
     split_keys: Arc<[Vec<u8>]>,
     bucket_to_partition: Vec<u64>,
     num_partitions: usize,
+    local_partition: usize,
     salt: AtomicUsize,
 }
 
@@ -188,17 +202,20 @@ impl ReclusterRangeScatter {
         split_keys: Arc<[Vec<u8>]>,
         node_channels: &[usize],
         num_buckets: usize,
+        local_node: usize,
     ) -> Result<Self> {
-        let num_partitions: usize = node_channels.iter().sum();
-        if num_partitions == 0 {
-            return Err(ErrorCode::Internal("ReclusterRangeScatter needs channels"));
+        if node_channels.get(local_node).is_none_or(|&n| n == 0) {
+            return Err(ErrorCode::Internal(
+                "ReclusterRangeScatter needs a local channel",
+            ));
         }
         let eff = (split_keys.len() + 1).max(1).min(num_buckets.max(1));
         Ok(Self {
             converter: VariableRowConverter::new(key_desc)?,
             split_keys,
             bucket_to_partition: build_bucket_to_partition(node_channels, eff),
-            num_partitions,
+            num_partitions: node_channels.iter().sum(),
+            local_partition: node_channels[..local_node].iter().sum(),
             salt: AtomicUsize::new(0),
         })
     }
@@ -224,6 +241,19 @@ impl FlightScatter for ReclusterRangeScatter {
         }
         let u32_idx: Vec<u32> = idx.into_iter().map(|i| i as u32).collect();
         block.scatter(&u32_idx, self.num_partitions)
+    }
+    fn route_meta_block(&self, block: DataBlock) -> Result<Option<Vec<DataBlock>>> {
+        if block
+            .get_meta()
+            .and_then(RangeDeletedRows::downcast_ref_from)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        // Only one local sink counts this source's deletions. Never broadcast the count.
+        let mut parts = vec![DataBlock::empty(); self.num_partitions];
+        parts[self.local_partition] = block;
+        Ok(Some(parts))
     }
     fn scatter_indices(&self, block: &DataBlock) -> Result<Option<Vec<u64>>> {
         let n = block.num_rows();
@@ -259,7 +289,7 @@ struct ReclusterRangeInjector {
 impl ExchangeInjector for ReclusterRangeInjector {
     fn flight_scatter(
         &self,
-        _: &Arc<QueryContext>,
+        ctx: &Arc<QueryContext>,
         ex: &DataExchange,
     ) -> Result<Arc<Box<dyn FlightScatter>>> {
         let DataExchange::GlobalShuffleExchange(ex) = ex else {
@@ -267,6 +297,12 @@ impl ExchangeInjector for ReclusterRangeInjector {
                 "ReclusterRange cannot shuffle {ex:?}"
             )));
         };
+        let local_id = &ctx.get_cluster().local_id;
+        let local_node = ex
+            .destination_channels
+            .iter()
+            .position(|(id, _)| id == local_id)
+            .ok_or_else(|| ErrorCode::Internal(format!("node {local_id} missing")))?;
         let counts: Vec<_> = ex
             .destination_channels
             .iter()
@@ -277,6 +313,7 @@ impl ExchangeInjector for ReclusterRangeInjector {
             self.split_keys.clone(),
             &counts,
             self.num_buckets,
+            local_node,
         )?)))
     }
     fn global_shuffle_schema(&self, _: &DataSchemaRef) -> DataSchemaRef {
@@ -293,19 +330,36 @@ impl ExchangeInjector for ReclusterRangeInjector {
     }
 }
 
-struct SliceWideBlocks(usize);
+struct SliceWideBlocks {
+    max_bytes: usize,
+    deleted_rows: Option<Arc<AtomicU64>>,
+}
+
 impl AccumulatingTransform for SliceWideBlocks {
     const NAME: &'static str = "SliceWideBlocks";
     fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
         let (n, mem) = (block.num_rows(), block.memory_size());
-        if n <= 1 || mem <= self.0 {
+        if n <= 1 || mem <= self.max_bytes {
             return Ok(vec![block]);
         }
-        let step = n.div_ceil(mem.div_ceil(self.0).max(2)).max(1);
+        let step = n.div_ceil(mem.div_ceil(self.max_bytes).max(2)).max(1);
         Ok((0..n)
             .step_by(step)
             .map(|s| block.slice(s..(s + step).min(n)))
             .collect())
+    }
+
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        if output && let Some(rows) = &self.deleted_rows {
+            // Other streams may still be filtering; the last one drains the remainder.
+            let n = rows.swap(0, Ordering::Relaxed);
+            if n != 0 {
+                return Ok(vec![DataBlock::empty_with_meta(
+                    RangeDeletedRows(n).boxed(),
+                )]);
+            }
+        }
+        Ok(vec![])
     }
 }
 
@@ -344,6 +398,8 @@ pub struct ReclusterRangeSource {
     pub split_keys: Vec<Vec<u8>>,
     pub num_buckets: usize,
     pub output_schema: DataSchemaRef,
+    #[serde(default)]
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -419,7 +475,7 @@ impl IPhysicalPlan for ReclusterRangeSource {
         if table.change_tracking_enabled() {
             let sctx = StreamContext::try_create(
                 builder.ctx.get_function_context()?,
-                schema,
+                schema.clone(),
                 self.table_info.ident.seq,
                 false,
                 false,
@@ -428,19 +484,26 @@ impl IPhysicalPlan for ReclusterRangeSource {
                 .main_pipeline
                 .add_transformer(|| TransformAddStreamColumns::new(sctx.clone()));
         }
+        // Preserve original row numbers for change tracking before removing expired rows.
+        let mut deleted_rows = None;
+        if let Some(ttl) = &self.ttl {
+            let filter = TransformTtlFilter::try_create(stats_gen.func_ctx.clone(), ttl, &schema)?;
+            deleted_rows = Some(filter.deleted_rows());
+            builder.main_pipeline.add_transformer(|| filter.clone());
+        }
         if !stats_gen.eval_operators.is_empty() {
             let (ops, fctx) = (stats_gen.eval_operators.clone(), stats_gen.func_ctx.clone());
             builder.main_pipeline.add_transformer(move || {
                 CompoundBlockOperator::new(ops.clone(), fctx.clone(), num_cols)
             });
         }
-        builder.main_pipeline.add_transform(|i, o| {
-            Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                i,
-                o,
-                SliceWideBlocks(48 << 20),
-            )))
-        })
+        builder
+            .main_pipeline
+            .add_accumulating_transformer(|| SliceWideBlocks {
+                max_bytes: 48 << 20,
+                deleted_rows: deleted_rows.clone(),
+            });
+        Ok(())
     }
 }
 
@@ -467,6 +530,8 @@ pub struct ReclusterRangeSink {
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default)]
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -532,7 +597,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
         };
 
         let mut index_merge: Option<Arc<ReclusterIndexMergeState>> = None;
-        if self.use_lineage_gather
+        let deleted_rows = if self.use_lineage_gather
             && stats_gen.vector_operator().is_none()
             && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
             && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
@@ -555,6 +620,14 @@ impl IPhysicalPlan for ReclusterRangeSink {
             metrics_inc_recluster_block_bytes_to_read(local_bytes);
             metrics_inc_recluster_row_nums_to_read(local_rows);
             let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
+            let ttl = self
+                .ttl
+                .as_ref()
+                .map(|ttl| {
+                    TransformTtlFilter::try_create(stats_gen.func_ctx.clone(), ttl, &table.schema())
+                })
+                .transpose()?;
+            let deleted_rows = ttl.as_ref().map(TransformTtlFilter::deleted_rows);
             let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
             let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
             let query_mem = settings.get_max_memory_usage()? as usize;
@@ -612,7 +685,9 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 max_io,
                 num_serializers,
                 index_merge.clone(),
+                ttl,
             )?;
+            deleted_rows
         } else {
             self.input.build_pipeline(builder)?;
             if self.is_local && builder.main_pipeline.output_len() != max_threads {
@@ -652,7 +727,11 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .add_pipe(Pipe::create(num_workers, num_ser, vec![
                     create_resize_item(num_workers, num_ser),
                 ]));
-        }
+            shared
+                .ttl_filter
+                .as_ref()
+                .map(TransformTtlFilter::deleted_rows)
+        };
 
         let (vc_layout, qctx, ts) = (
             self.virtual_column_layout.clone(),
@@ -681,6 +760,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                     ts,
                 )?,
             }
+            .with_upstream_deleted_rows(deleted_rows.clone())
             .into_processor()
         })?;
         if let Some(index_merge) = index_merge {
@@ -823,6 +903,8 @@ struct TightDecodeWork {
 
 struct NodeReclusterState {
     cluster_stats_gen: ClusterStatsGenerator,
+    /// Filters tight blocks and counts both their deletions and those reported by Phase A.
+    ttl_filter: Option<TransformTtlFilter>,
     sort_schema: DataSchemaRef,
     arrow_schema: Arc<ArrowSchema>,
     split_keys: Arc<[Vec<u8>]>,
@@ -888,6 +970,13 @@ impl NodeReclusterState {
         num_workers: usize,
     ) -> Result<Arc<Self>> {
         let schema = table.schema_with_stream();
+        let ttl_filter = sink
+            .ttl
+            .as_ref()
+            .map(|ttl| {
+                TransformTtlFilter::try_create(cluster_stats_gen.func_ctx.clone(), ttl, &schema)
+            })
+            .transpose()?;
         let proj = Projection::Columns((0..schema.fields().len()).collect());
         let block_reader = BlockReader::create(
             ctx.clone(),
@@ -945,6 +1034,7 @@ impl NodeReclusterState {
         let conc = (num_workers / 2).clamp(2, 8);
         Ok(Arc::new(Self {
             cluster_stats_gen,
+            ttl_filter,
             arrow_schema: Arc::new(ArrowSchema::from(sort_schema.as_ref())),
             sort_schema,
             split_keys: Arc::from(sink.split_keys.clone()),
@@ -1348,13 +1438,18 @@ impl NodeReclusterState {
             data.columns_chunks()?,
             &pctx.storage_format,
         )?;
-        if block.is_empty() {
-            reservation.commit(0);
-        } else {
+        if !block.is_empty() {
             pctx.scan_progress.incr(&ProgressValues {
                 rows: block.num_rows(),
                 bytes: block.memory_size(),
             });
+        }
+        if let Some(ttl) = &self.ttl_filter {
+            block = ttl.filter(block)?;
+        }
+        if block.is_empty() {
+            reservation.commit(0);
+        } else {
             for op in &self.cluster_stats_gen.eval_operators {
                 block = op
                     .execute(&self.cluster_stats_gen.func_ctx, block)
@@ -1764,13 +1859,16 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     return Ok(Event::NeedData);
                 }
                 let mut block = self.input.pull_data().unwrap()?;
-                if let Some(meta) = block.take_meta()
-                    && let Some(raw) = RawFlightDataMeta::downcast_from(meta)
-                {
-                    self.shared
-                        .push_phase_a_frame(self.worker_id, raw.flight_data)?;
-                    self.input.set_need_data();
-                    return Ok(Event::NeedData);
+                if let Some(meta) = block.take_meta() {
+                    if let Some(rows) = RangeDeletedRows::downcast_ref_from(&meta) {
+                        let ttl = self.shared.ttl_filter.as_ref().ok_or_else(|| {
+                            ErrorCode::Internal("Range source reported deletions without a TTL")
+                        })?;
+                        ttl.add_deleted_rows(rows.0);
+                    } else if let Some(raw) = RawFlightDataMeta::downcast_from(meta) {
+                        self.shared
+                            .push_phase_a_frame(self.worker_id, raw.flight_data)?;
+                    }
                 }
                 if !block.is_empty() {
                     if self.shared.is_local {
@@ -2076,8 +2174,31 @@ mod tests {
         let splits = compute_split_keys(&mut keys, 4);
 
         let scatter =
-            ReclusterRangeScatter::try_create(key_desc, Arc::from(splits.clone()), &[2, 2], 4)
+            ReclusterRangeScatter::try_create(key_desc, Arc::from(splits.clone()), &[2, 2], 4, 1)
                 .unwrap();
+        // Streams can finish while others are still filtering. Route each count once,
+        // even when no data rows survive.
+        let deleted_rows = Arc::new(AtomicU64::new(7));
+        let [mut first, mut idle, mut last] = std::array::from_fn(|_| SliceWideBlocks {
+            max_bytes: 1024,
+            deleted_rows: Some(deleted_rows.clone()),
+        });
+        let route = |source: &mut SliceWideBlocks| {
+            let [count]: [_; 1] = source.on_finish(true).unwrap().try_into().unwrap();
+            let parts = scatter.route_meta_block(count).unwrap().unwrap();
+            parts
+                .iter()
+                .map(|b| {
+                    b.get_meta()
+                        .and_then(RangeDeletedRows::downcast_ref_from)
+                        .map(|m| m.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(route(&mut first), [None, None, Some(7), None]);
+        assert!(idle.on_finish(true).unwrap().is_empty());
+        deleted_rows.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(route(&mut last), [None, None, Some(3), None]);
         assert_eq!(
             scatter
                 .execute(blk.clone())

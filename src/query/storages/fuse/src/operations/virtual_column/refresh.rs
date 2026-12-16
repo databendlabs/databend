@@ -188,6 +188,7 @@ pub async fn commit_refresh_virtual_column(
                 continue;
             };
             mutation_entries.push(MutationLogEntry::ReplacedBlock {
+                ttl_filtered: false,
                 index: BlockMetaIndex {
                     segment_idx,
                     block_idx,

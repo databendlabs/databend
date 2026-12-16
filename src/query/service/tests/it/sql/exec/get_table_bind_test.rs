@@ -1453,79 +1453,86 @@ async fn test_materialize_ttl_requires_alter_not_delete() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_rejects_changed_definition() -> Result<()> {
+async fn test_materialize_ttl_revalidates_after_lock() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture
-        .execute_command("CREATE TABLE ttl_changed (ts TIMESTAMP) TTL ts")
+        .execute_command("CREATE TABLE ttl_lock (ts TIMESTAMP) TTL ts")
         .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_changed VALUES ('2000-01-01 00:00:00')")
-        .await?;
-
+    // The predicate sees the cached definition; taking the lock evicts it.
     let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_changed MATERIALIZE TTL")
-        .await?;
+    ctx.get_table("default", "default", "ttl_lock").await?;
     fixture
-        .execute_command("ALTER TABLE ttl_changed SET TTL ts + INTERVAL 1 DAY")
+        .execute_command("ALTER TABLE ttl_lock SET TTL ts + INTERVAL 30 DAY")
         .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    let err = match interpreter.execute(ctx).await {
-        Ok(stream) => match stream.try_collect::<Vec<_>>().await {
-            Ok(_) => panic!("stale TTL cleanup succeeded"),
-            Err(err) => err,
-        },
-        Err(err) => err,
-    };
-    assert!(err.message().contains("TTL definition changed"), "{err}");
-    // The aborted cleanup must not have removed the expired row.
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_changed")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(1)))
-    ));
+    let err = Planner::new(ctx)
+        .plan_sql("ALTER TABLE ttl_lock MATERIALIZE TTL")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNRESOLVABLE_CONFLICT, "{err}");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_allows_unchanged_definition() -> Result<()> {
+async fn test_materialize_ttl_revalidates_on_commit_retry() -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("CREATE TABLE ttl_unrelated (ts TIMESTAMP) TTL ts")
-        .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_unrelated VALUES ('2000-01-01 00:00:00')")
-        .await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_unrelated MATERIALIZE TTL")
-        .await?;
-    fixture
-        .execute_command("ALTER TABLE ttl_unrelated COMMENT = 'unrelated metadata update'")
-        .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    interpreter
-        .execute(ctx)
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_unrelated")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(0)))
-    ));
+    for (changes, conflict) in [
+        (
+            &["SET TTL ts + INTERVAL 1 DAY"][..],
+            Some("TTL definition changed"),
+        ),
+        // Same definition and column type, but the new ts has a different column id.
+        (
+            &[
+                "RENAME COLUMN ts TO old_ts",
+                "RENAME COLUMN next_ts TO ts",
+                "SET TTL ts",
+            ],
+            Some("TTL column changed"),
+        ),
+        (&["ADD COLUMN unrelated INT"], None),
+    ] {
+        fixture
+            .execute_command(
+                "CREATE OR REPLACE TABLE ttl_retry (ts TIMESTAMP, next_ts TIMESTAMP) TTL ts",
+            )
+            .await?;
+        fixture
+            .execute_command("INSERT INTO ttl_retry VALUES ('2000-01-01', '2099-01-01')")
+            .await?;
+        let ctx = fixture.new_query_ctx().await?;
+        ctx.get_settings()
+            .set_setting("enable_table_lock".into(), "0".into())?;
+        let (plan, _) = Planner::new(ctx.clone())
+            .plan_sql("ALTER TABLE ttl_retry MATERIALIZE TTL")
+            .await?;
+        for change in changes {
+            fixture
+                .execute_command(&format!("ALTER TABLE ttl_retry {change}"))
+                .await?;
+        }
+        let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
+        let result = match interpreter.execute(ctx).await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await,
+            Err(err) => Err(err),
+        };
+        if let Some(message) = conflict {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::UNRESOLVABLE_CONFLICT, "{err}");
+            assert!(err.message().contains(message), "{err}");
+        } else {
+            result?;
+        }
+        let blocks = fixture
+            .execute_query("SELECT count(*) FROM ttl_retry")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let remaining = u64::from(conflict.is_some());
+        assert_eq!(
+            blocks[0].get_by_offset(0).index(0),
+            Some(ScalarRef::Number(NumberScalar::UInt64(remaining)))
+        );
+    }
     Ok(())
 }
 
