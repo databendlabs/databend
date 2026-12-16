@@ -90,33 +90,36 @@ impl Rule for RulePushDownFilterJoin {
         }
 
         // Second, try to convert outer join to inner join
-        let inner_join = outer_join_to_inner_join(s_expr, self.metadata.clone(), &self.func_ctx)?;
-        let outer_to_inner = inner_join.is_some();
-        let s_expr = inner_join.as_ref().unwrap_or(s_expr);
+        let mut rewritten =
+            outer_join_to_inner_join(s_expr, self.metadata.clone(), &self.func_ctx)?;
 
         // Third, check if can convert mark join to semi join
-        let semi_join = convert_mark_to_semi_join(s_expr, self.metadata.clone())?;
-        let mark_to_semi = semi_join.is_some();
-        let s_expr = semi_join.as_ref().unwrap_or(s_expr);
-        if s_expr.plan().rel_op() != RelOp::Filter {
-            state.add_result(s_expr.clone());
-            return Ok(());
-        }
-        if s_expr
-            .plan()
-            .as_filter()
-            .is_some_and(|filter| filter.predicates.is_empty())
+        if let Some(semi_join) =
+            convert_mark_to_semi_join(rewritten.as_ref().unwrap_or(s_expr), self.metadata.clone())?
         {
-            state.add_result(s_expr.clone());
+            rewritten = Some(semi_join);
+        }
+        let current = rewritten.as_ref().unwrap_or(s_expr);
+        if current.plan().rel_op() != RelOp::Filter
+            || current
+                .plan()
+                .as_filter()
+                .is_some_and(|filter| filter.predicates.is_empty())
+        {
+            if let Some(rewritten) = rewritten {
+                state.add_result(rewritten);
+            }
             return Ok(());
         }
 
         // Finally, push down filter to join.
         let mut result =
-            match try_push_down_filter_join(s_expr, self.metadata.clone(), &self.func_ctx)? {
+            match try_push_down_filter_join(current, self.metadata.clone(), &self.func_ctx)? {
                 Some(result) => result,
-                None if outer_to_inner || mark_to_semi => s_expr.clone(),
-                None => return Ok(()),
+                None => match rewritten {
+                    Some(rewritten) => rewritten,
+                    None => return Ok(()),
+                },
             };
 
         result.set_applied_rule(&self.id());
