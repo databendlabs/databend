@@ -905,22 +905,22 @@ statement ok
 INSERT INTO pc_base VALUES (7);
 
 query I
-WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
 ----
 7
 
 query I
-WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
 ----
 7
 
 query I
-WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
 ----
 7
 
 query I
-WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
 ----
 7
 

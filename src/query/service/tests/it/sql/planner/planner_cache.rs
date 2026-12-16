@@ -372,13 +372,11 @@ async fn test_planner_cache_reuses_plans_for_the_same_tables() -> Result<()> {
         fixture.execute_command(sql).await?;
     }
 
-    // Planned in `pc_a`: a statement that names its tables in full, one that does not, and one
-    // whose CTE is named like a table.
+    // Planned in `pc_a`: a statement that names its tables in full, and one that does not.
     let qualified = "SELECT n FROM pc_a.t";
     let unqualified = "SELECT n FROM t";
-    let cte = "WITH t AS (SELECT n FROM pc_a.t) SELECT n FROM t";
     let mut cached = Vec::new();
-    for sql in [qualified, unqualified, cte] {
+    for sql in [qualified, unqualified] {
         let root = plan_root(&fixture, sql).await?;
         assert!(
             Arc::ptr_eq(&root, &plan_root(&fixture, sql).await?),
@@ -395,6 +393,14 @@ async fn test_planner_cache_reuses_plans_for_the_same_tables() -> Result<()> {
     ));
     let other = plan_root(&fixture, unqualified).await?;
     assert!(!Arc::ptr_eq(&cached[1], &other));
+    let cte = "WITH t AS (SELECT n FROM pc_a.t) SELECT n FROM t";
+    assert!(
+        Arc::ptr_eq(
+            &plan_root(&fixture, cte).await?,
+            &plan_root(&fixture, cte).await?
+        ),
+        "{cte} must be cached"
+    );
     fixture.execute_command("USE pc_a").await?;
     assert!(Arc::ptr_eq(
         &cached[1],
