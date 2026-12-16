@@ -5,7 +5,7 @@ set -euo pipefail
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CURDIR"/../../../shell_env.sh
 
-user=drop_user_stage_0031
+user=drop_user_stage_0000
 neighbor=${user}_neighbor
 password=stage_test_password
 new_password=new_stage_test_password
@@ -26,6 +26,12 @@ count_stage_files() {
 		--query="SELECT count(*) FROM list_stage(location => '@~')"
 }
 
+count_s3_objects() {
+	aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3api list-objects-v2 \
+		--bucket "$STORAGE_S3_BUCKET" --prefix "${STORAGE_S3_ROOT%/}/stage/user/$user/" \
+		--query 'KeyCount' --output text
+}
+
 cleanup
 trap cleanup EXIT
 bendsql_connect_root_null --query="
@@ -35,14 +41,17 @@ CREATE USER $neighbor IDENTIFIED BY '$password';
 write_stage_file "$user"
 write_stage_file "$neighbor"
 
-printf 'Before drop: '
+printf 'Stage files before drop: '
 count_stage_files "$user" "$password"
+printf 'S3 objects before drop: '
+count_s3_objects
 
-bendsql_connect_root_null --query="
-DROP USER $user;
-DROP USER IF EXISTS $user;
-CREATE USER $user IDENTIFIED BY '$new_password';
-"
+bendsql_connect_root_null --query="DROP USER $user; DROP USER IF EXISTS $user;"
+
+printf 'S3 objects after drop: '
+count_s3_objects
+
+bendsql_connect_root_null --query="CREATE USER $user IDENTIFIED BY '$new_password';"
 
 printf 'After recreating the user: '
 count_stage_files "$user" "$new_password"
