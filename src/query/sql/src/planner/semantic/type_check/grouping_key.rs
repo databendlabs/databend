@@ -433,17 +433,17 @@ where A: TypeCheckAdapter
         let Some(&(innermost, _)) = self.keyed_scopes().first() else {
             return false;
         };
-        let CoreExpr::ColumnRef { column, .. } = arena.get(base) else {
-            return true;
-        };
         innermost == 0
-            || match self.resolve_column_name(column) {
-                Ok(NameResolutionResult::Column(column)) => self
-                    .bind_context
-                    .symbol_owner(column.index)
-                    .is_some_and(|(position, _)| position >= innermost),
-                _ => true,
-            }
+            || arena
+                .grouping_key_column_refs(base)
+                .into_iter()
+                .any(|column| match self.resolve_column_name(column) {
+                    Ok(NameResolutionResult::Column(column)) => self
+                        .bind_context
+                        .symbol_owner(column.index)
+                        .is_some_and(|(position, _)| position >= innermost),
+                    _ => true,
+                })
     }
 
     pub(super) fn in_active_grouping_scope(&self) -> bool {
