@@ -27,7 +27,6 @@ use crate::optimizer::ir::StatInfo;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
@@ -126,7 +125,9 @@ impl Rule for RuleCommuteJoin {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let mut join: Join = s_expr.plan().clone().try_into()?;
+        let RelOperator::Join(join) = s_expr.plan() else {
+            return Ok(());
+        };
 
         if join.build_side_cache_info.is_some() {
             return Ok(());
@@ -170,10 +171,10 @@ impl Rule for RuleCommuteJoin {
             right_weight,
         );
         if need_commute {
+            let mut join = join.clone();
             // Swap the join conditions side
             for condition in join.equi_conditions.iter_mut() {
-                (condition.left, condition.right) =
-                    (condition.right.clone(), condition.left.clone());
+                std::mem::swap(&mut condition.left, &mut condition.right);
             }
             join.join_type = join.join_type.opposite();
             // Runtime filters are built from the old build side.
@@ -181,8 +182,8 @@ impl Rule for RuleCommuteJoin {
             join.single_to_inner = join.single_to_inner.map(|join_type| join_type.opposite());
             let mut result = SExpr::create_binary(
                 Arc::new(join.into()),
-                Arc::new(right_child.clone()),
-                Arc::new(left_child.clone()),
+                s_expr.right_child_arc(),
+                s_expr.left_child_arc(),
             );
             result.set_applied_rule(&self.id);
             state.add_result(result);

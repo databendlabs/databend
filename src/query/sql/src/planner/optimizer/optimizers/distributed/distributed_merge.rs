@@ -19,7 +19,6 @@ use databend_common_exception::Result;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::PExpr;
 use crate::plans::Exchange;
-use crate::plans::Join;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOp;
 pub struct BroadcastToShuffleOptimizer {
@@ -42,13 +41,12 @@ impl BroadcastToShuffleOptimizer {
     }
 
     pub fn optimize(&self, s_expr: &PExpr) -> Result<PExpr> {
-        let left_exchange_input = s_expr.child(0)?;
-
         let right_exchange = s_expr.child(1)?;
         assert_eq!(right_exchange.children.len(), 1);
-        let right_exchange_input = right_exchange.child(0)?;
 
-        let join: Join = s_expr.plan().clone().try_into()?;
+        let PhysicalRelOperator::Join(join) = s_expr.plan() else {
+            unreachable!("the matcher only accepts joins")
+        };
 
         let (left_conditions, right_conditions): (Vec<_>, Vec<_>) = join
             .equi_conditions
@@ -61,13 +59,13 @@ impl BroadcastToShuffleOptimizer {
                 Arc::new(PhysicalRelOperator::Exchange(Exchange::NodeToNodeHash(
                     left_conditions,
                 ))),
-                Arc::new(left_exchange_input.clone()),
+                s_expr.left_child_arc(),
             )),
             Arc::new(PExpr::create_unary(
                 Arc::new(PhysicalRelOperator::Exchange(Exchange::NodeToNodeHash(
                     right_conditions,
                 ))),
-                Arc::new(right_exchange_input.clone()),
+                right_exchange.unary_child_arc(),
             )),
         ];
         Ok(s_expr.replace_children(new_join_children))

@@ -34,15 +34,14 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::planner::binder::is_grouping_id_item;
-use crate::plans::Aggregate;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
-use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::LambdaFunc;
 use crate::plans::MaterializedCTE;
 use crate::plans::MaterializedCTERef;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarItem;
 use crate::plans::Sequence;
 use crate::plans::UnionAll;
@@ -98,9 +97,14 @@ impl Rule for RuleGroupingSetsToUnion {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let mut eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
-        let agg: Aggregate = s_expr.child(0)?.plan().clone().try_into()?;
-        let agg_input = s_expr.child(0)?.child(0)?;
+        let RelOperator::EvalScalar(eval_scalar) = s_expr.plan() else {
+            return Ok(());
+        };
+        let agg_expr = s_expr.child(0)?;
+        let RelOperator::Aggregate(agg) = agg_expr.plan() else {
+            return Ok(());
+        };
+        let agg_input = agg_expr.child(0)?;
         let agg_input_columns: Vec<Symbol> = RelExpr::with_s_expr(agg_input)
             .derive_relational_prop()?
             .output_columns
@@ -115,6 +119,7 @@ impl Rule for RuleGroupingSetsToUnion {
 
         if let Some(grouping_sets) = &agg.grouping_sets {
             if !grouping_sets.sets.is_empty() {
+                let mut eval_scalar = eval_scalar.clone();
                 if !eval_scalar
                     .items
                     .iter()
@@ -130,11 +135,11 @@ impl Rule for RuleGroupingSetsToUnion {
                 }
                 ensure_group_items_are_projected(
                     &mut eval_scalar,
-                    &agg,
+                    agg,
                     grouping_sets.grouping_id_index,
                 )?;
                 let output_indexes =
-                    union_output_indexes(&eval_scalar, &agg, grouping_sets.grouping_id_index);
+                    union_output_indexes(&eval_scalar, agg, grouping_sets.grouping_id_index);
 
                 let mut children = Vec::with_capacity(grouping_sets.sets.len());
 
@@ -152,7 +157,7 @@ impl Rule for RuleGroupingSetsToUnion {
 
                 let cte_materialized_sexpr = SExpr::create_unary(
                     MaterializedCTE::new(temp_cte_name.clone(), Some(channel_size as usize)),
-                    agg_input.clone(),
+                    agg_expr.unary_child_arc(),
                 );
 
                 let cte_consumer = SExpr::create_leaf(MaterializedCTERef {

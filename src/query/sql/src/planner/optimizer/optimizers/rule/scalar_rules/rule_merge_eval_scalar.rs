@@ -27,6 +27,7 @@ use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::LambdaFunc;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::VisitorMut;
@@ -195,19 +196,20 @@ impl Rule for RuleMergeEvalScalar {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let up_eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
-        let down_eval_scalar: EvalScalar = s_expr.child(0)?.plan().clone().try_into()?;
-        let rel_expr = RelExpr::with_s_expr(s_expr.child(0)?);
+        let RelOperator::EvalScalar(up_eval_scalar) = s_expr.plan() else {
+            return Ok(());
+        };
+        let down_expr = s_expr.child(0)?;
+        let RelOperator::EvalScalar(down_eval_scalar) = down_expr.plan() else {
+            return Ok(());
+        };
+        let rel_expr = RelExpr::with_s_expr(down_expr);
         let input_prop = rel_expr.derive_relational_prop_child(0)?;
-        if let Some(merged) = try_merge_eval_scalars(
-            &up_eval_scalar,
-            &down_eval_scalar,
-            &input_prop.output_columns,
-        )? {
-            let new_expr = SExpr::create_unary(
-                Arc::new(merged.into()),
-                Arc::new(s_expr.child(0)?.child(0)?.clone()),
-            );
+        if let Some(merged) =
+            try_merge_eval_scalars(up_eval_scalar, down_eval_scalar, &input_prop.output_columns)?
+        {
+            let new_expr =
+                SExpr::create_unary(Arc::new(merged.into()), down_expr.unary_child_arc());
             state.add_result(new_expr);
         }
 

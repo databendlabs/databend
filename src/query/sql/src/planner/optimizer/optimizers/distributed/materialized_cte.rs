@@ -46,10 +46,10 @@ impl MaterializedCTEDistributionOptimizer {
 
     /// Resolve materialized CTE placement after distribution properties are
     /// settled, but before Exchange-sensitive operators are split into stages.
-    pub fn optimize(&self, s_expr: &PExpr) -> Result<MaterializedCTEDistribution> {
+    pub fn optimize(&self, s_expr: PExpr) -> Result<MaterializedCTEDistribution> {
         let result = s_expr
             .accept(&mut SerialProducerRedistributor)?
-            .unwrap_or_else(|| s_expr.clone());
+            .unwrap_or(s_expr);
 
         let mut finder = SerialSequenceFinder::default();
         result.accept(&mut finder)?;
