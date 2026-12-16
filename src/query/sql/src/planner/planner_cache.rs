@@ -14,12 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use databend_common_ast::ast::CTE;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
@@ -129,8 +127,6 @@ impl Planner {
             dialect: self.ctx.get_settings().get_sql_dialect()?,
             name_resolution_ctx: name_resolution_ctx.clone(),
             table_names: vec![],
-            unqualified_names: vec![],
-            cte_names: HashSet::new(),
             cache_miss: false,
         };
         stmt.drive(&mut visitor);
@@ -152,15 +148,8 @@ impl Planner {
             .collect::<Vec<_>>();
 
         let func_ctx = self.ctx.get_function_context()?;
-        // A CTE read twice may be bound twice, its literals with the same spans. The optimizer may
-        // fold one copy into another constant, which replacing the literals would miss.
-        // One that is materialized, and so bound once, is no exception: `CTEFilterPushdownOptimizer`
-        // copies the filters of its readers into it, and keeps one of two that are equal.
-        let params = if visitor.reads_cte_twice() {
-            None
-        } else {
-            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
-        };
+        let params =
+            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
         let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
                 stmt,
@@ -505,17 +494,13 @@ impl Planner {
 /// statement may be cached. It only reads the statement: the tables are resolved afterwards,
 /// see [`Planner::resolve_read_tables`].
 #[derive(Visitor)]
-#[visitor(CTE(enter), TableReference(enter), FunctionCall(enter))]
+#[visitor(TableReference(enter), FunctionCall(enter))]
 struct TableRefVisitor {
     // The catalog and database of unqualified tables.
     default_namespace: (String, String),
     dialect: Dialect,
     name_resolution_ctx: NameResolutionContext,
     table_names: Vec<TableName>,
-    // Of the table references without a database, which may read a CTE.
-    unqualified_names: Vec<String>,
-    // The CTEs the statement defines, at any depth.
-    cte_names: HashSet<String>,
     cache_miss: bool,
 }
 
@@ -666,19 +651,6 @@ impl From<&TableMeta> for SecurityPolicySnapshot {
 }
 
 impl TableRefVisitor {
-    fn reads_cte_twice(&self) -> bool {
-        let mut read = HashSet::new();
-        self.unqualified_names
-            .iter()
-            .filter(|name| self.cte_names.contains(*name))
-            .any(|name| !read.insert(name))
-    }
-
-    fn enter_cte(&mut self, cte: &CTE) {
-        self.cte_names
-            .insert(normalize_identifier(&cte.alias.name, &self.name_resolution_ctx).name);
-    }
-
     fn enter_function_call(&mut self, func: &FunctionCall) {
         if self.cache_miss {
             return;
@@ -732,7 +704,6 @@ impl TableRefVisitor {
                 self.cache_miss = true;
                 return;
             }
-            let has_database = table.database.is_some();
             let table = TableIdentifier::new_in_namespace(
                 &self.name_resolution_ctx,
                 self.dialect,
@@ -742,9 +713,6 @@ impl TableRefVisitor {
                 &table.table,
                 &None,
             );
-            if !has_database {
-                self.unqualified_names.push(table.table_name());
-            }
             self.table_names.push(TableName {
                 catalog: table.catalog_name(),
                 database: table.database_name(),
