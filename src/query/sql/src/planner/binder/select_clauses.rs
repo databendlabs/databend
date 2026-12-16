@@ -443,6 +443,11 @@ impl Binder {
             let root = clauses.arena.lower_ast_expr(&order.expr)?;
             clauses.order_by.push(root);
         }
+        // Before the aggregates of the clauses are found, so that a UDAF
+        // called in a named window is one, see `analyze_select_aggregates`.
+        clauses
+            .arena
+            .lower_window_references(&input_context.window_definitions, &self.name_resolution_ctx);
         Ok(clauses)
     }
 }

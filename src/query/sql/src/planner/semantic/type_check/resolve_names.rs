@@ -30,7 +30,8 @@
 //! `grouping()` see the aliases that the type checker bound them with before
 //! names were resolved first. A node is in one scope: an expression of a
 //! query block is in one clause, except for a named window, whose definition
-//! is lowered where it is referred to and resolved there.
+//! is lowered where it is referred to, see
+//! `CoreExprArena::lower_window_references`, and resolved there.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -177,6 +178,8 @@ impl<'a> CoreExprArena<'a> {
         lambda_params: Vec<Vec<String>>,
         names: &NameResolutionContext,
     ) {
+        // A definition names no window.
+        self.lower_window_references(&Default::default(), names);
         let mut resolver = Resolver {
             namespace: Namespace::Definition(params),
             name_resolution_ctx: names,
@@ -375,46 +378,9 @@ impl<'a> CoreExprArena<'a> {
     }
 
     /// Resolve the window of the node at `id` if it is a window function. A
-    /// reference to a named window becomes the definition of the window,
-    /// lowered here, so that its names are resolved where it is referred to,
-    /// or the error finding or lowering it, reported where it is bound.
+    /// named window is lowered where it is referred to before names are
+    /// resolved, see `CoreExprArena::lower_window_references`.
     fn resolve_window(&mut self, resolver: &mut Resolver<'_>, id: CoreExprId) {
-        let window = match self.get(id) {
-            CoreExpr::AggregateWindowFunction { window, .. }
-            | CoreExpr::GeneralWindowFunction { window, .. } => &window.window,
-            CoreExpr::CountAllWindowFunction { window, .. } => window,
-            _ => return,
-        };
-        if let CoreWindow::WindowReference(written) = window {
-            let written = *written;
-            let name = normalize_identifier(written, resolver.name_resolution_ctx).name;
-            // A definition names no window.
-            let spec = match resolver.namespace {
-                Namespace::Query(scope) => scope
-                    .input
-                    .window_definitions
-                    .get(&name)
-                    .map(|spec| spec.value().clone()),
-                Namespace::Definition(_) => None,
-            };
-            let spec = match spec {
-                Some(spec) => self.lower_named_window(spec),
-                None => Err(ErrorCode::SyntaxException(format!(
-                    "Window definition {} not found",
-                    written.name
-                ))),
-            };
-            let resolved = match spec {
-                Ok(spec) => CoreWindow::WindowSpec(spec),
-                Err(err) => CoreWindow::Unresolved(err),
-            };
-            match self.get_mut(id) {
-                CoreExpr::AggregateWindowFunction { window, .. }
-                | CoreExpr::GeneralWindowFunction { window, .. } => window.window = resolved,
-                CoreExpr::CountAllWindowFunction { window, .. } => *window = resolved,
-                _ => unreachable!("the node is a window function"),
-            }
-        }
         let exprs = match self.get(id) {
             CoreExpr::AggregateWindowFunction { window, .. }
             | CoreExpr::GeneralWindowFunction { window, .. } => window_exprs(&window.window),

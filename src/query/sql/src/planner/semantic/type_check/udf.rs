@@ -797,11 +797,16 @@ where A: super::TypeCheckAdapter
             return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
         }
 
+        let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
         let suspended = udf.definition.is_aggregate() && self.suspend_grouping_key_scope();
         let arguments = args
             .iter()
             .map(|(display_name, arg)| {
-                let deref!((scalar, data_type)) = self.resolve_core(arena, *arg)?;
+                let deref!((scalar, data_type)) = if is_udaf {
+                    self.in_aggregate_arguments(|this| this.resolve_core(arena, *arg))?
+                } else {
+                    self.resolve_core(arena, *arg)?
+                };
                 Ok(UdfArgument {
                     display_name: display_name.clone(),
                     scalar,

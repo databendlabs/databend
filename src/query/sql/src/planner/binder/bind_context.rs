@@ -248,6 +248,11 @@ pub enum ExprContext {
     InSetReturningFunction,
     /// The arguments of an async function.
     InAsyncFunction,
+    /// The arguments of an aggregate function, or of a UDAF script, in a
+    /// clause that prefers aliases. They are evaluated before the aggregate,
+    /// so the checks of the clause, such as that HAVING has no set-returning
+    /// function, do not apply to them, see `TypeChecker::in_aggregate_arguments`.
+    InAggregateFunction,
 
     #[default]
     Unknown,
@@ -265,6 +270,7 @@ impl ExprContext {
             ExprContext::SelectClause | ExprContext::WhereClause | ExprContext::GroupClaue => {
                 NameOrder::ColumnsFirst
             }
+            ExprContext::InAggregateFunction => NameOrder::ColumnsOnly,
             _ => NameOrder::AliasesFirst,
         }
     }

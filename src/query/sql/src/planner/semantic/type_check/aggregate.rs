@@ -39,6 +39,7 @@ use super::CoreFunctionParams;
 use super::CoreOrderByExprs;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use crate::binder::ExprContext;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
 use crate::plans::CastExpr;
@@ -287,6 +288,22 @@ where A: TypeCheckAdapter
 
     /// Ordered child traversal only. Keep widening before WITHIN GROUP keys,
     /// and preserve the existing argument alias/context transitions on errors.
+    /// Run `f`, which binds the arguments of an aggregate function or a UDAF
+    /// script. In a clause that prefers aliases, they are bound in
+    /// `ExprContext::InAggregateFunction`: the arguments are evaluated before
+    /// the aggregate, where the clause's own checks do not apply, e.g. a
+    /// set-returning function in `HAVING sum(unnest(...))`.
+    pub(super) fn in_aggregate_arguments<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let context = self.bind_context.expr_context;
+        if !context.name_order().prefers_aliases() {
+            return f(self);
+        }
+        self.bind_context.expr_context = ExprContext::InAggregateFunction;
+        let result = f(self);
+        self.bind_context.expr_context = context;
+        result
+    }
+
     fn resolve_aggregate_arguments(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -321,7 +338,8 @@ where A: TypeCheckAdapter
         // Which aliases the arguments see is decided where their names are
         // resolved, see `NameOrder::in_aggregate_arguments`.
         self.in_aggregate_function = true;
-        let arguments_result = self.resolve_expr_args(arena, args);
+        let arguments_result =
+            self.in_aggregate_arguments(|this| this.resolve_expr_args(arena, args));
         self.in_aggregate_function = false;
         let (mut arguments, mut arg_types) = arguments_result?;
 
@@ -330,7 +348,8 @@ where A: TypeCheckAdapter
         let sort_descs = order_by
             .iter()
             .map(|order_by| {
-                let deref!((scalar_expr, _)) = self.resolve_core(arena, order_by.expr)?;
+                let deref!((scalar_expr, _)) =
+                    self.in_aggregate_arguments(|this| this.resolve_core(arena, order_by.expr))?;
 
                 Ok(AggregateFunctionScalarSortDesc {
                     expr: scalar_expr,

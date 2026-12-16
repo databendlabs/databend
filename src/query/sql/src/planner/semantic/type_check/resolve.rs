@@ -266,6 +266,7 @@ where A: TypeCheckAdapter
             );
             return;
         }
+        arena.lower_window_references(&self.bind_context.window_definitions, self.session_names);
         // Whether a UDF is a UDAF script decides only which aliases its
         // arguments see, so it is loaded only where they see some.
         let sees_aliases = match &env.aliases {

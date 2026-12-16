@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use dashmap::DashMap;
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
@@ -42,7 +43,9 @@ use super::CoreOrderByExpr;
 use super::CoreOrderByExprs;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use crate::NameResolutionContext;
 use crate::binder::ExprContext;
+use crate::planner::semantic::normalize_identifier;
 use crate::plans::CastExpr;
 use crate::plans::LagLeadFunction;
 use crate::plans::NthValueFunction;
@@ -185,6 +188,55 @@ impl<'a> CoreExprArena<'a> {
     /// to, with its expressions moved into the pool of the arena. A definition
     /// never names another window: the binder resolves it, see
     /// `Binder::analyze_window_definition`.
+    /// Replace each reference to a named window in the arena, in the nodes
+    /// lowered so far and in those that the definitions add, with the
+    /// definition in `definitions`, lowered there, so that its names are
+    /// resolved and its calls classified where it is referred to; or with
+    /// the error finding or lowering it, reported where the window function
+    /// is bound.
+    pub(crate) fn lower_window_references(
+        &mut self,
+        definitions: &DashMap<String, WindowSpec>,
+        names: &NameResolutionContext,
+    ) {
+        let mut index = 0;
+        while index < self.nodes.len() {
+            let id = CoreExprId { index };
+            index += 1;
+            let written = match self.get(id) {
+                CoreExpr::AggregateWindowFunction { window, .. }
+                | CoreExpr::GeneralWindowFunction { window, .. } => match &window.window {
+                    CoreWindow::WindowReference(written) => *written,
+                    _ => continue,
+                },
+                CoreExpr::CountAllWindowFunction {
+                    window: CoreWindow::WindowReference(written),
+                    ..
+                } => *written,
+                _ => continue,
+            };
+            let name = normalize_identifier(written, names).name;
+            let spec = definitions.get(&name).map(|spec| spec.value().clone());
+            let resolved = match spec {
+                Some(spec) => self.lower_named_window(spec),
+                None => Err(ErrorCode::SyntaxException(format!(
+                    "Window definition {} not found",
+                    written.name
+                ))),
+            };
+            let resolved = match resolved {
+                Ok(spec) => CoreWindow::WindowSpec(spec),
+                Err(err) => CoreWindow::Unresolved(err),
+            };
+            match self.get_mut(id) {
+                CoreExpr::AggregateWindowFunction { window, .. }
+                | CoreExpr::GeneralWindowFunction { window, .. } => window.window = resolved,
+                CoreExpr::CountAllWindowFunction { window, .. } => *window = resolved,
+                _ => unreachable!("the node is a window function"),
+            }
+        }
+    }
+
     pub(super) fn lower_named_window(&mut self, spec: WindowSpec) -> Result<CoreWindowSpec<'a>> {
         let WindowSpec {
             existing_window_name,
