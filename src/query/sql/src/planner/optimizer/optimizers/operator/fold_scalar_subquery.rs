@@ -17,6 +17,7 @@ use std::sync::Arc;
 use async_recursion::async_recursion;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::table::DistributionLevel;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionKind;
@@ -176,12 +177,13 @@ impl FoldScalarSubqueryOptimizer {
         {
             Ok(Some(blocks)) => blocks,
             Ok(None) => return Ok(None),
-            // A failed attempt falls back to the join unless the statement itself was aborted.
+            // A failed attempt falls back to the join, unless the statement was aborted or ran out
+            // of time, which must not be retried with a fresh budget.
             Err(err) => {
-                return match table_ctx.check_aborting() {
-                    Ok(()) => Ok(None),
-                    Err(_) => Err(err),
-                };
+                if err.code() == ErrorCode::QUERY_TIMEOUT || table_ctx.check_aborting().is_err() {
+                    return Err(err);
+                }
+                return Ok(None);
             }
         };
         let Some(value) = extract_single_scalar(&blocks) else {
@@ -381,7 +383,6 @@ mod tests {
 
     use databend_common_catalog::table::Table;
     use databend_common_catalog::table_context::TableContextSettings;
-    use databend_common_exception::ErrorCode;
     use databend_common_expression::BlockEntry;
     use databend_common_expression::Column;
     use databend_common_expression::TableDataType;
@@ -437,7 +438,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_fold_scalar_subquery_falls_back() -> Result<()> {
+    async fn test_fold_scalar_subquery_failures() -> Result<()> {
         let ctx = LiteTableContext::create().await?;
         let metadata = Metadata::default_ref();
         let make_scan = |col_name: &str| {
@@ -524,10 +525,26 @@ mod tests {
                 .clone();
         opt_ctx.set_output_columns(Some(ColumnSet::from([left_sym, right_sym])));
         let unchanged = FoldScalarSubqueryOptimizer::new(opt_ctx)
-            .optimize(single_join)
+            .optimize(single_join.clone())
             .await?;
         assert_eq!(err_mock.calls.load(Ordering::SeqCst), 1);
         assert!(!is_constant_dummy_scan(unchanged.right_child()));
+
+        // A timed-out execution fails the statement instead of retrying it as a join.
+        let timeout_mock = Arc::new(MockScalarExecutor {
+            calls: AtomicUsize::new(0),
+            result: Err(ErrorCode::QueryTimeout("timeout")),
+        });
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .set_sample_executor(Some(timeout_mock.clone()))
+                .clone();
+        opt_ctx.set_output_columns(Some(ColumnSet::from([left_sym, right_sym])));
+        let err = FoldScalarSubqueryOptimizer::new(opt_ctx)
+            .optimize(single_join)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::QUERY_TIMEOUT);
 
         Ok(())
     }
