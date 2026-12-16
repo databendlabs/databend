@@ -52,7 +52,6 @@ use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::binder::AggregateRewriter;
-use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
 use crate::binder::ItemValues;
@@ -101,17 +100,25 @@ pub(super) struct PhaseEffects {
 }
 
 impl CoreExprArena<'_> {
-    /// What the column references under `id` refer to.
-    pub(super) fn grouping_key_references(&self, id: CoreExprId) -> Vec<Result<&ResolvedRef>> {
-        let mut references = Vec::new();
+    /// What the column references under `id` refer to, under the nodes that
+    /// `grouping_key_children` walks, as they are walked, so that a caller
+    /// may stop at the first it needs. The SELECT items that aggregate
+    /// facts walk differ, see `CoreExprArena::depends_on_aggregate`: they
+    /// include lambda bodies and window functions.
+    pub(super) fn grouping_key_references(
+        &self,
+        id: CoreExprId,
+    ) -> impl Iterator<Item = Result<&ResolvedRef>> {
         let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            if let Some(reference) = self.resolved_ref(id) {
-                references.push(reference);
+        std::iter::from_fn(move || {
+            while let Some(id) = pending.pop() {
+                pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
+                if let Some(reference) = self.resolved_ref(id) {
+                    return Some(reference);
+                }
             }
-            pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
-        }
-        references
+            None
+        })
     }
 }
 
@@ -389,7 +396,7 @@ where A: TypeCheckAdapter
         // pre-aggregate forms of the items they refer to.
         let values = match &self.select_items {
             Some(_) => ItemValues::PreAggregate,
-            None => AliasLookup::all(&[]).values(),
+            None => ItemValues::empty(),
         };
         let item_values = std::mem::replace(&mut self.item_values, values);
         let result = f(self);
@@ -426,7 +433,6 @@ where A: TypeCheckAdapter
         innermost == 0
             || arena
                 .grouping_key_references(base)
-                .into_iter()
                 .any(|reference| match reference {
                     Ok(ResolvedRef::Column(column)) => self
                         .bind_context

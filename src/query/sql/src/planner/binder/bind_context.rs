@@ -214,6 +214,13 @@ pub(crate) enum ItemValues<'a> {
     PreAggregate,
 }
 
+impl ItemValues<'_> {
+    /// No item, where no name refers to one.
+    pub(crate) fn empty() -> Self {
+        ItemValues::Bound(&[])
+    }
+}
+
 /// Where an unqualified name can be found: the input columns of its query
 /// block, its SELECT aliases, or the input columns of the enclosing query
 /// blocks, nearest first.

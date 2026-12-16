@@ -44,7 +44,7 @@
 //!   resolve as in the SELECT list, as in Snowflake: `k + 1` is the key
 //!   `a + 1` with `SELECT a AS k`, however either is written. An alias of the
 //!   column of its name, `a` or `a AS a`, is the column. Only the aliases of
-//!   the SELECT of the keys expand.
+//!   the SELECT of the keys expand, see `item_column`.
 //! - A part without columns is no key of an enclosing SELECT.
 
 use std::collections::HashMap;
@@ -137,9 +137,17 @@ impl NodeTag {
     }
 }
 
+/// The SELECT items, by position, that an alias to expand refers to.
 struct AliasReference {
-    name: String,
     positions: SmallVec<[usize; 2]>,
+}
+
+/// The name written at the column reference `id`, for diagnostics.
+fn written_name(arena: &CoreExprArena<'_>, id: CoreExprId) -> String {
+    match arena.get(id) {
+        CoreExpr::ColumnRef { column, .. } => column.column.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
@@ -558,18 +566,26 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// The column that the SELECT item at `position` is, if it is one: a
-    /// column reference, or a column that `*` expands to. A reference to the
-    /// item is the column.
+    /// The column that the SELECT item at `position` is, if it is a column
+    /// named as its item, `a` or `a AS a`, or a column that `*` expands to:
+    /// its alias is a name of the column, so a reference to the item is the
+    /// column, in the keys of any SELECT. Another item, `a AS k` too, stands
+    /// for its value, and its alias expands only for the keys of its own
+    /// SELECT, see `alias_reference`: in a subquery, `k + 1` is `k` plus one,
+    /// not a key `a + 1` of the enclosing SELECT. A cast over the column,
+    /// which takes its name, is no column.
     fn item_column(&self, position: usize) -> Option<Symbol> {
         let items = self.select_items.as_ref()?.exprs();
-        match &items.item(position).source {
+        let item = items.item(position);
+        match &item.source {
             SelectItemSource::Star {
                 scalar: ScalarExpr::BoundColumnRef(_),
                 column,
             } => Some(*column),
             SelectItemSource::Expr { root, .. } => match items.arena().resolved_ref(*root) {
-                Some(Ok(ResolvedRef::Column(binding))) => Some(binding.index),
+                Some(Ok(ResolvedRef::Column(binding))) if binding.column_name == item.alias => {
+                    Some(binding.index)
+                }
                 _ => None,
             },
             SelectItemSource::Star { .. } => None,
@@ -580,19 +596,17 @@ where A: TypeCheckAdapter
         let ResolvedRef::Items(items) = arena.resolved_ref(id)?.ok()? else {
             return None;
         };
-        // For diagnostics only: the items are referred to by position.
-        let CoreExpr::ColumnRef { column, .. } = arena.get(id) else {
+        // Items that are columns of their names are those columns, see
+        // `item_column`.
+        if items
+            .iter()
+            .all(|item| self.item_column(item.position()).is_some())
+        {
             return None;
-        };
-        let name = column.column.to_string();
-        let positions = items
-            .iter()
-            .map(|item| item.position())
-            .collect::<SmallVec<_>>();
-        let columns = positions
-            .iter()
-            .all(|position| self.item_column(*position).is_some());
-        (!columns).then_some(AliasReference { name, positions })
+        }
+        Some(AliasReference {
+            positions: items.iter().map(|item| item.position()).collect(),
+        })
     }
 
     /// Rejects the first node out of the domain, also in the item of an alias.
@@ -644,7 +658,7 @@ where A: TypeCheckAdapter
                 Some(first) if first != part => {
                     return Err(ErrorCode::SemanticError(format!(
                         "column {} reference or alias is ambiguous, please use another alias name",
-                        alias.name
+                        written_name(arena, id)
                     ))
                     .set_span(node_span(arena.get(id))));
                 }
@@ -652,7 +666,10 @@ where A: TypeCheckAdapter
             }
         }
         result.ok_or_else(|| {
-            ErrorCode::Internal(format!("alias {} names no SELECT item", alias.name))
+            ErrorCode::Internal(format!(
+                "alias {} names no SELECT item",
+                written_name(arena, id)
+            ))
         })
     }
 

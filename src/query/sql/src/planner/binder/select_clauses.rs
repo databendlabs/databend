@@ -123,11 +123,8 @@ pub(crate) enum SelectItemSource<'a> {
 
 impl<'a> SelectClauseExprs<'a> {
     /// The positions that GROUP BY ALL stands for: those of the items that
-    /// contain no aggregate function and refer to no earlier item that does.
-    /// A name refers to the items it is resolved to, see `resolve_names`: an
-    /// item sees the aliases of the items before it, after the input columns,
-    /// and a lambda body sees none. Of several items with the alias, the last
-    /// is the one referred to.
+    /// contain no aggregate function and refer to no earlier item that does,
+    /// see `CoreExprArena::depends_on_aggregate`.
     pub(crate) fn group_by_all(
         &self,
         names: &NameResolutionContext,
@@ -143,14 +140,13 @@ impl<'a> SelectClauseExprs<'a> {
             let aggregate = match item.source {
                 SelectItemSource::Star { .. } => false,
                 SelectItemSource::Expr { root, .. } => {
-                    self.arena.contains_aggregate(root, &udafs)
-                        || self.arena.item_references(root).into_iter().any(|items| {
-                            items
-                                .iter()
-                                .map(|item| item.position())
-                                .max()
-                                .is_some_and(|item| aggregates[item])
-                        })
+                    self.arena.depends_on_aggregate(root, &udafs, |item| {
+                        debug_assert!(
+                            item.position() < position,
+                            "an item refers by alias only to the items before it"
+                        );
+                        aggregates[item.position()]
+                    })
                 }
             };
             aggregates.push(aggregate);

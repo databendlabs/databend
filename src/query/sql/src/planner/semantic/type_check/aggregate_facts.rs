@@ -22,6 +22,7 @@
 //! nodes the type checker binds, so no clause is bound early.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
@@ -75,11 +76,9 @@ impl<'a> CoreExprArena<'a> {
         root: CoreExprId,
         udafs: &UdafNames<'_>,
     ) -> bool {
-        let mut found = false;
-        self.visit_outside_subqueries(root, &mut |expr, region| {
-            found |= !region.in_window_spec && !region.in_lambda_body && is_aggregate(expr, udafs);
-        });
-        found
+        self.any_outside_subqueries(root, |expr, region| {
+            !region.in_window_spec && !region.in_lambda_body && is_aggregate(expr, udafs)
+        })
     }
 
     /// Whether the expression calls an aggregate function outside subqueries,
@@ -89,40 +88,43 @@ impl<'a> CoreExprArena<'a> {
         root: CoreExprId,
         udafs: &UdafNames<'_>,
     ) -> bool {
-        let mut found = false;
-        self.visit_outside_subqueries(root, &mut |expr, region| {
-            found |= !region.in_window && !region.in_lambda_body && is_aggregate(expr, udafs);
-        });
-        found
+        self.any_outside_subqueries(root, |expr, region| {
+            !region.in_window && !region.in_lambda_body && is_aggregate(expr, udafs)
+        })
     }
 
-    /// Whether the expression is evaluated after the aggregate of its SELECT:
-    /// it calls an aggregate function or `grouping()` outside subqueries,
-    /// also in the arguments of a window function.
-    pub(crate) fn contains_aggregate(&self, root: CoreExprId, udafs: &UdafNames<'_>) -> bool {
-        let mut found = false;
-        self.visit_outside_subqueries(root, &mut |expr, _| {
-            found |= is_aggregate(expr, udafs)
-                || matches!(expr, CoreExpr::Call { func_name, .. } if func_name.eq_ignore_ascii_case("grouping"));
-        });
-        found
-    }
-
-    /// The SELECT items that the column references outside subqueries refer
-    /// to, as their names are resolved, see `resolve_names.rs`.
-    pub(crate) fn item_references(&self, root: CoreExprId) -> Vec<&SmallVec<[SelectItemId; 2]>> {
-        let mut references = Vec::new();
-        self.visit_outside_subqueries(root, &mut |expr, _| {
-            if let CoreExpr::ColumnRef {
+    /// Whether the SELECT item at `root` is evaluated after the aggregate of
+    /// its SELECT: it calls an aggregate function or `grouping()` outside
+    /// subqueries, also in the arguments of a window function, or refers by
+    /// alias to an item that is, which `aggregate_item` tells of the item a
+    /// name refers to. One walk, which stops at the first such node.
+    ///
+    /// A name refers to the last of the items with its alias, as the items
+    /// it sees are resolved in order, see `AliasLookup`. An item sees the
+    /// aliases of the items before it only, but for the arguments of
+    /// `grouping()`, which see those of GROUP BY: the walk stops at the call,
+    /// visited before its arguments, so `aggregate_item` is only asked of an
+    /// item before `root`.
+    pub(crate) fn depends_on_aggregate(
+        &self,
+        root: CoreExprId,
+        udafs: &UdafNames<'_>,
+        mut aggregate_item: impl FnMut(SelectItemId) -> bool,
+    ) -> bool {
+        self.any_outside_subqueries(root, |expr, _| match expr {
+            CoreExpr::ColumnRef {
                 resolved: Some(resolved),
                 ..
-            } = expr
-                && let Ok(ResolvedRef::Items(items)) = resolved.as_ref()
-            {
-                references.push(items);
-            }
-        });
-        references
+            } => match resolved.as_ref() {
+                Ok(ResolvedRef::Items(items)) => items
+                    .iter()
+                    .copied()
+                    .max_by_key(|item| item.position())
+                    .is_some_and(&mut aggregate_item),
+                _ => false,
+            },
+            expr => is_aggregate_or_grouping(expr, udafs),
+        })
     }
 
     /// The name of the node if it is a bare name: an unqualified column
@@ -144,33 +146,47 @@ impl<'a> CoreExprArena<'a> {
 
     /// Whether the expression has a subquery, also in a lambda body.
     pub(crate) fn contains_subquery(&self, root: CoreExprId) -> bool {
-        let mut found = false;
-        self.visit_outside_subqueries(root, &mut |expr, _| {
-            found |= matches!(expr, CoreExpr::Subquery { .. });
-        });
-        found
+        self.any_outside_subqueries(root, |expr, _| matches!(expr, CoreExpr::Subquery { .. }))
     }
 
     /// The names of the calls of user-defined functions outside subqueries.
     pub(crate) fn udf_call_names(&self, root: CoreExprId) -> Vec<&'a Identifier> {
         let mut names = Vec::new();
-        self.visit_outside_subqueries(root, &mut |expr, _| {
+        // Never breaks.
+        let _ = self.visit_outside_subqueries(root, &mut |expr, _| {
             if let CoreExpr::UdfCall { name, .. } = expr {
                 names.push(*name);
             }
+            ControlFlow::Continue(())
         });
         names
     }
 
+    /// Whether `found` holds of a node outside subqueries, visited before
+    /// its children, see `visit_outside_subqueries`.
+    fn any_outside_subqueries(
+        &self,
+        root: CoreExprId,
+        mut found: impl FnMut(&CoreExpr<'a>, Region) -> bool,
+    ) -> bool {
+        self.visit_outside_subqueries(root, &mut |expr, region| match found(expr, region) {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+
+    /// Visit the nodes under `root` outside subqueries, each before its
+    /// children, until `visit` breaks.
     fn visit_outside_subqueries<'s>(
         &'s self,
         root: CoreExprId,
-        visit: &mut impl FnMut(&'s CoreExpr<'a>, Region),
-    ) {
+        visit: &mut impl FnMut(&'s CoreExpr<'a>, Region) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let mut pending = vec![(root, Region::default())];
         while let Some((id, region)) = pending.pop() {
             let expr = self.get(id);
-            visit(expr, region);
+            visit(expr, region)?;
             let window = Region {
                 in_window: true,
                 ..region
@@ -226,7 +242,15 @@ impl<'a> CoreExprArena<'a> {
                 expr => pending.extend(children(expr).into_iter().map(|id| (id, region))),
             }
         }
+        ControlFlow::Continue(())
     }
+}
+
+/// Whether the node calls an aggregate function or `grouping()`, which are
+/// evaluated after the aggregate.
+fn is_aggregate_or_grouping(expr: &CoreExpr<'_>, udafs: &UdafNames<'_>) -> bool {
+    is_aggregate(expr, udafs)
+        || matches!(expr, CoreExpr::Call { func_name, .. } if func_name.eq_ignore_ascii_case("grouping"))
 }
 
 /// Whether the node calls an aggregate function, i.e. is evaluated by the
@@ -330,7 +354,7 @@ mod tests {
         (
             arena.contains_grouping_aggregate(root, &udafs),
             arena.contains_aggregate_outside_windows(root, &udafs),
-            arena.contains_aggregate(root, &udafs),
+            arena.depends_on_aggregate(root, &udafs, |_| false),
         )
     }
 
