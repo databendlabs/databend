@@ -18,6 +18,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
+use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -35,6 +36,8 @@ use databend_common_settings::Settings;
 use databend_common_sql::plans::JoinType;
 use ethnum::U256;
 
+use super::left_join_mark::build_mark_nulls;
+use super::mark::non_null_keys;
 use super::single_row::SingleRowProbeStream;
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::BasicHashJoinState;
@@ -61,6 +64,9 @@ pub(crate) struct PreparedProbe<'a> {
     pub desc: Arc<HashJoinDesc>,
     pub state: Arc<BasicHashJoinState>,
     pub probe_block: DataBlock,
+    /// For a mark join that takes NULL marks from its key, the probe rows whose key is not NULL
+    /// (`None` when no key is NULL).
+    pub non_null_keys: Option<Bitmap>,
     pub probe_stream: Box<dyn ProbeStream + 'a>,
     pub probed_rows: &'a mut ProbedRows,
     pub filter_executor: Option<&'a mut FilterExecutor>,
@@ -140,6 +146,10 @@ impl BasicHashJoin {
         };
 
         let mut keys = DataBlock::new(probe_keys, data.num_rows());
+        let non_null_keys = match self.desc.mark_nulls_from_key {
+            true => non_null_keys(keys.get_by_offset(0)),
+            false => None,
+        };
         let valids = self.desc.build_valids_by_keys(&keys)?;
         self.desc.remove_keys_nullable(&mut keys);
         let probe_block = data.project(&self.desc.probe_projection);
@@ -195,6 +205,7 @@ impl BasicHashJoin {
             desc,
             state,
             probe_block,
+            non_null_keys,
             probe_stream,
             probed_rows: probe_result,
             filter_executor: filter_executor.as_mut(),
@@ -287,6 +298,11 @@ impl BasicHashJoin {
                 let scan_maps = self.state.scan_map.as_mut();
                 std::mem::swap(&mut scan_maps[chunk_index], &mut flags);
 
+                if self.desc.join_type == JoinType::LeftMark {
+                    self.state.mark_nulls.as_mut()[chunk_index] =
+                        build_mark_nulls(&self.desc, &keys_block, num_rows);
+                }
+
                 if let Some(id_blk) = row_id_block {
                     let mut ids = id_blk
                         .get_by_offset(0)
@@ -367,8 +383,10 @@ impl BasicHashJoin {
         }
 
         let unique_entry = matches!(self.desc.join_type, JoinType::InnerAny | JoinType::LeftAny)
-            || (matches!(self.desc.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-                && self.desc.other_predicate.is_none());
+            || (matches!(
+                self.desc.join_type,
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightMark
+            ) && self.desc.other_predicate.is_none());
 
         let build_num_rows = *self.state.build_rows.deref();
         *self.state.hash_table.as_mut() = match (self.method.clone(), unique_entry) {

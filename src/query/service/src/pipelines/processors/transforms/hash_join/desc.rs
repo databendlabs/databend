@@ -61,6 +61,11 @@ pub struct HashJoinDesc {
     pub(crate) marker_join_desc: MarkJoinDesc,
     /// Whether the Join are derived from correlated subquery.
     pub(crate) from_correlated_subquery: bool,
+    /// See [`mark_nulls_from_key`].
+    pub(crate) mark_nulls_from_key: bool,
+    /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
+    /// mark NULL unless another pair makes it true.
+    pub(crate) mark_condition: Option<Expr>,
     pub(crate) runtime_filter: RuntimeFiltersDesc,
 
     pub(crate) build_projection: BTreeSet<usize>,
@@ -138,6 +143,20 @@ pub(crate) fn probes_all_pairs(
     }
 }
 
+/// Whether the NULL keys of a mark join make marks NULL rather than false.
+///
+/// Only the join of an uncorrelated `x IN (subquery)` compares in its key. A row without a match is
+/// then NULL when its key is NULL or the subquery has a NULL key, unless the subquery is empty.
+/// Other mark joins join on the correlation of the subquery, or compare in their condition, and
+/// find NULL marks only from the condition of their pairs. The plan does not record which subquery
+/// a mark join comes from, so it is told by the shape decorrelation gives the join.
+fn mark_nulls_from_key(join: &HashJoin) -> bool {
+    join.join_type.is_mark_join()
+        && !join.from_correlated_subquery
+        && join.non_equi_conditions.is_empty()
+        && join.build_keys.len() == 1
+}
+
 impl HashJoinDesc {
     pub(crate) fn probes_all_pairs(&self) -> bool {
         probes_all_pairs(
@@ -172,6 +191,11 @@ impl HashJoinDesc {
                 // marker_index: join.marker_index,
             },
             from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: mark_nulls_from_key(join),
+            mark_condition: match join.join_type.is_mark_join() {
+                true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
+                false => None,
+            },
             single_to_inner: join.single_to_inner,
             runtime_filter: (&join.runtime_filter).into(),
             probe_to_build: join.probe_to_build.clone(),
