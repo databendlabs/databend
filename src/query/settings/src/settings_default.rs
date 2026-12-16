@@ -316,6 +316,9 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                // 0 is only supported by servers v1.2.979 and later. An older server kills such a
+                // query right after its first response and reports `result_timeout_secs = 0`,
+                // which makes clients that pace heartbeats by it send them without pause.
                 ("http_handler_result_timeout_secs", DefaultSettingValue {
                     value: {
                         let result_timeout_secs = global_conf
@@ -324,7 +327,7 @@ impl DefaultSettings {
                             .unwrap_or(60);
                         UserSettingValue::UInt64(result_timeout_secs)
                     },
-                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 means a running query is never killed for missing polls and uses the global or server timeout after it stops; larger session timeouts are also capped by the global or server timeout once execution stops without an active multi-page cursor.",
+                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 (server v1.2.979 and later only) means a running query is never killed for missing polls and keeps its result for the global or server timeout after it stops.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
