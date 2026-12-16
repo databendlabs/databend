@@ -460,6 +460,15 @@ fn eval_binary_to_string_with_format(
     }
 }
 
+// WHATWG maps Latin-1 to Windows-1252. Canal-JSON needs a one-to-one mapping
+// in both directions, including bytes 0x80..0x9F.
+fn is_latin1(label: &str) -> bool {
+    let label = label.trim_ascii();
+    label.eq_ignore_ascii_case("latin1")
+        || label.eq_ignore_ascii_case("latin-1")
+        || label.eq_ignore_ascii_case("iso-8859-1")
+}
+
 /// Resolve a charset label (WHATWG encoding label, case-insensitive) such as `utf-8`, `gbk`,
 /// `gb18030`, `big5`, `shift_jis`, `euc-kr`, `windows-1252`, `utf-16le`.
 fn resolve_charset(label: &str) -> Result<&'static Encoding, String> {
@@ -492,6 +501,15 @@ fn eval_decode_charset(
     charset: &str,
     ctx: &mut EvalContext,
 ) -> Value<StringType> {
+    if is_latin1(charset) {
+        return try_vectorize_with_row_builder_1_arg::<BinaryType, StringType, String>(
+            PartialEvalPolicy::EvaluateAll,
+            |val, output, _| {
+                output.put_char_iter(val.iter().copied().map(char::from));
+                Ok(())
+            },
+        )(val, ctx);
+    }
     let encoding = match resolve_charset(charset) {
         Ok(encoding) => encoding,
         Err(message) => return conversion_error(matches!(val, Value::Column(_)), ctx, &message),
@@ -515,6 +533,9 @@ fn eval_encode_charset(
     charset: &str,
     ctx: &mut EvalContext,
 ) -> Value<BinaryType> {
+    if is_latin1(charset) {
+        return eval_latin1_bytes(val, ctx);
+    }
     let encoding = match resolve_charset(charset) {
         Ok(encoding) => encoding,
         Err(message) => return conversion_error(matches!(val, Value::Column(_)), ctx, &message),
@@ -557,6 +578,24 @@ fn eval_utf8_bytes_nullable(val: Value<StringType>) -> Value<NullableType<Binary
             Value::Column(NullableColumn::new(col.into(), validity))
         }
     }
+}
+
+fn eval_latin1_bytes(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BinaryType> {
+    try_vectorize_string_to_binary(
+        |col| col.total_bytes_len(),
+        |val, output, _| {
+            for ch in val.chars() {
+                let byte = u8::try_from(ch).map_err(|_| {
+                    format!(
+                        "character U+{:04X} cannot be encoded as latin1",
+                        u32::from(ch)
+                    )
+                })?;
+                output.data.push(byte);
+            }
+            Ok::<_, String>(())
+        },
+    )(val, ctx)
 }
 
 fn eval_unhex(val: Value<StringType>, ctx: &mut EvalContext) -> Value<BinaryType> {
