@@ -21,6 +21,7 @@ use std::sync::LazyLock;
 use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::With;
 use databend_common_ast::parser::Dialect;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
@@ -127,6 +128,7 @@ impl Planner {
             dialect: self.ctx.get_settings().get_sql_dialect()?,
             name_resolution_ctx: name_resolution_ctx.clone(),
             table_names: vec![],
+            has_cte: false,
             cache_miss: false,
         };
         stmt.drive(&mut visitor);
@@ -148,8 +150,11 @@ impl Planner {
             .collect::<Vec<_>>();
 
         let func_ctx = self.ctx.get_function_context()?;
-        let params =
-            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx);
+        let params = if visitor.has_cte {
+            None
+        } else {
+            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
+        };
         let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
                 stmt,
@@ -494,13 +499,14 @@ impl Planner {
 /// statement may be cached. It only reads the statement: the tables are resolved afterwards,
 /// see [`Planner::resolve_read_tables`].
 #[derive(Visitor)]
-#[visitor(TableReference(enter), FunctionCall(enter))]
+#[visitor(TableReference(enter), FunctionCall(enter), With(enter))]
 struct TableRefVisitor {
     // The catalog and database of unqualified tables.
     default_namespace: (String, String),
     dialect: Dialect,
     name_resolution_ctx: NameResolutionContext,
     table_names: Vec<TableName>,
+    has_cte: bool,
     cache_miss: bool,
 }
 
@@ -651,6 +657,10 @@ impl From<&TableMeta> for SecurityPolicySnapshot {
 }
 
 impl TableRefVisitor {
+    fn enter_with(&mut self, _: &With) {
+        self.has_cte = true;
+    }
+
     fn enter_function_call(&mut self, func: &FunctionCall) {
         if self.cache_miss {
             return;

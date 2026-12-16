@@ -952,6 +952,39 @@ WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
 8
 
 statement ok
+CREATE TABLE pc_u(a INT, b INT);
+
+statement ok
+INSERT INTO pc_u VALUES (1, 1), (4, 4);
+
+query II
+WITH pc_c AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_c WHERE k < 5 AND m < 5 ORDER BY k, m
+----
+1 1
+1 1
+4 4
+4 4
+
+query II
+WITH pc_c AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_c WHERE k < 5 AND m < 3 ORDER BY k, m
+----
+1 1
+1 1
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c WHERE n < 8 UNION ALL SELECT n FROM pc_c WHERE n < 8 ORDER BY n
+----
+7
+7
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c WHERE n < 8 UNION ALL SELECT n FROM pc_c WHERE n < 9 ORDER BY n
+----
+7
+7
+8
+
+statement ok
 SET enable_planner_cache = 0;
 
 query IT
