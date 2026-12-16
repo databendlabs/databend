@@ -651,6 +651,32 @@ pub enum ClientState {
     Closed(ClientStateClosed),
 }
 
+impl ClientState {
+    fn update_access(
+        &mut self,
+        now: Instant,
+        is_polling: bool,
+        drained: bool,
+        has_active_cursor: bool,
+    ) -> bool {
+        match self {
+            ClientState::LastAccess {
+                ts,
+                is_polling: polling,
+                is_drained,
+                has_active_cursor: active_cursor,
+            } if !*is_drained => {
+                *ts = now;
+                *polling = is_polling;
+                *is_drained = drained;
+                *active_cursor = (*active_cursor || has_active_cursor) && !drained;
+                drained
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ClientStateClosed {
     ts: Instant,
@@ -752,6 +778,20 @@ impl HttpQuery {
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
         http_ctx.try_set_worksheet_session(&req.session).await?;
+        let server_result_timeout_secs = match http_ctx
+            .session
+            .get_settings()
+            .changes()
+            .get("http_handler_result_timeout_secs")
+        {
+            Some(change) => change.value.as_u64()?,
+            None => {
+                GlobalConfig::instance()
+                    .query
+                    .common
+                    .http_handler_result_timeout_secs
+            }
+        };
         let (session, ctx) = http_ctx
             .create_session(&req.session, SessionType::HTTPQuery)
             .await?;
@@ -778,12 +818,7 @@ impl HttpQuery {
 
         let settings = session.get_settings();
         let result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
-        let stopped_result_timeout_secs = result_timeout_secs.min(
-            GlobalConfig::instance()
-                .query
-                .common
-                .http_handler_result_timeout_secs,
-        );
+        let stopped_result_timeout_secs = result_timeout_secs.min(server_result_timeout_secs);
         let timeout_notify = Arc::new(Notify::new());
         let stopped_notify =
             (stopped_result_timeout_secs < result_timeout_secs).then(|| timeout_notify.clone());
@@ -828,12 +863,27 @@ impl HttpQuery {
         })
     }
 
+    fn effective_result_timeout_secs(
+        &self,
+        state: &ResponseState,
+        data: Option<&ResponseData>,
+    ) -> u64 {
+        let is_drained = data.is_none_or(|d| d.next_page_no.is_none());
+        let has_active_cursor = data.is_some_and(|d| d.next_page_no.is_some_and(|n| n > 0));
+        if is_drained || (state.state.is_stopped() && !has_active_cursor) {
+            self.stopped_result_timeout_secs
+        } else {
+            self.result_timeout_secs
+        }
+    }
+
     #[async_backtrace::framed]
     #[fastrace::trace(name = "HttpQuery::get_response_page",properties = {"page_no": "{page_no}"})]
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session().await?;
+        let result_timeout_secs = self.effective_result_timeout_secs(&state, data.as_ref());
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -841,7 +891,7 @@ impl HttpQuery {
             session,
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             session_id: self.client_session_id.clone().unwrap_or_default(),
-            result_timeout_secs: self.result_timeout_secs,
+            result_timeout_secs,
         })
     }
 
@@ -856,7 +906,7 @@ impl HttpQuery {
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             state,
             session: None,
-            result_timeout_secs: self.result_timeout_secs,
+            result_timeout_secs: self.stopped_result_timeout_secs,
         }
     }
 
@@ -1063,28 +1113,13 @@ impl HttpQuery {
     }
 
     pub fn update_expire_time(&self, is_polling: bool, drained: bool, has_active_cursor: bool) {
-        let now = Instant::now();
-        let notify = {
-            let mut t = self.client_state.lock();
-            match &mut *t {
-                ClientState::LastAccess {
-                    ts,
-                    is_polling: polling,
-                    is_drained,
-                    has_active_cursor: active_cursor,
-                } if !*is_drained => {
-                    *ts = now;
-                    *polling = is_polling;
-                    *is_drained = drained;
-                    if !is_polling {
-                        *active_cursor = has_active_cursor;
-                    }
-                    drained && self.stopped_result_timeout_secs < self.result_timeout_secs
-                }
-                _ => false,
-            }
-        };
-        if notify {
+        let became_drained = self.client_state.lock().update_access(
+            Instant::now(),
+            is_polling,
+            drained,
+            has_active_cursor,
+        );
+        if became_drained && self.stopped_result_timeout_secs < self.result_timeout_secs {
             self.timeout_notify.notify_one();
         }
     }
@@ -1596,5 +1631,39 @@ mod tests {
         let active_cursor = make_resp(Some(Some(1)));
         assert!(!active_cursor.is_data_drained());
         assert!(active_cursor.has_active_cursor());
+    }
+
+    #[test]
+    fn client_state_preserves_active_cursor_across_out_of_order_polls() {
+        let t0 = Instant::now();
+        let mut state = ClientState::LastAccess {
+            ts: t0,
+            is_polling: true,
+            is_drained: false,
+            has_active_cursor: false,
+        };
+
+        // Newer page-0 response advances cursor to next_page_no = 1.
+        assert!(!state.update_access(t0 + Duration::from_secs(1), false, false, true));
+        // Overlapping older empty page-0 response (has_active_cursor = false) must not clear it.
+        assert!(!state.update_access(t0 + Duration::from_secs(2), false, false, false));
+        // Starting the next page poll must also keep has_active_cursor = true.
+        assert!(!state.update_access(t0 + Duration::from_secs(3), true, false, false));
+        assert!(matches!(state, ClientState::LastAccess {
+            is_polling: true,
+            is_drained: false,
+            has_active_cursor: true,
+            ..
+        }));
+
+        // Draining clears has_active_cursor and notifies once; subsequent updates are ignored.
+        assert!(state.update_access(t0 + Duration::from_secs(4), false, true, false));
+        assert!(matches!(state, ClientState::LastAccess {
+            is_polling: false,
+            is_drained: true,
+            has_active_cursor: false,
+            ..
+        }));
+        assert!(!state.update_access(t0 + Duration::from_secs(5), false, true, false));
     }
 }

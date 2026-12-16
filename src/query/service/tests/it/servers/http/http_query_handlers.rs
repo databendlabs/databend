@@ -1063,8 +1063,8 @@ async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyho
     }));
     let (status, result, _) = abandoned.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(result.result_timeout_secs, Some(3600));
     let abandoned_stats = result.stats_uri.clone().unwrap();
-    assert_eq!(abandoned.status().await.inflight_queries_count, 1);
 
     wait_query_counts(&mut abandoned, (0, 0)).await;
     wait_query_removed(&abandoned, &abandoned_stats).await?;
@@ -1082,7 +1082,7 @@ async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyho
     wait_query_counts(&mut failed, (0, 0)).await;
     wait_query_removed(&failed, &failed_stats).await?;
 
-    // 3. Drained query whose client never calls /final also expires using the server default.
+    // 3. Drained query whose client never calls /final advertises and uses the capped timeout.
     let mut drained = TestHttpQueryRequest::new(serde_json::json!({
         "sql": "SELECT 1",
         "pagination": {"wait_time_secs": 5},
@@ -1091,7 +1091,7 @@ async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyho
     let (status, result, _) = drained.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK, "{result:?}");
     assert_eq!(result.next_uri, result.final_uri);
-    assert_eq!(drained.status().await.inflight_queries_count, 1);
+    assert_eq!(result.result_timeout_secs, Some(1));
 
     wait_query_counts(&mut drained, (0, 0)).await;
 
@@ -1106,11 +1106,54 @@ async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyho
     let final_uri = result.final_uri.clone().unwrap();
     let stats_uri = result.stats_uri.clone().unwrap();
 
-    let (status, _, _) = finalized.do_request(Method::GET, &final_uri).await?;
+    let (status, final_resp, _) = finalized.do_request(Method::GET, &final_uri).await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(final_resp.unwrap().result_timeout_secs, Some(1));
     assert_eq!(finalized.status().await.inflight_queries_count, 0);
 
     wait_query_removed(&finalized, &stats_uri).await?;
+
+    // 5. SET GLOBAL raises the post-stop cap above the static config, and polling page 0 after
+    // expiry returns the documented 400 closed-for-timed-out response before tombstone removal.
+    let ep = create_endpoint()?;
+    let (status, set_resp) =
+        post_sql_to_endpoint(&ep, "SET GLOBAL http_handler_result_timeout_secs = 3", 5).await?;
+    assert_eq!(status, StatusCode::OK, "{set_resp:?}");
+    get_uri_checked(&ep, set_resp.final_uri.as_ref().unwrap()).await?;
+
+    let mut global_capped = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT sleep(0.2)",
+        "pagination": {"wait_time_secs": 0},
+        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
+    }));
+    let (status, result, _) = global_capped.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let page0_uri = result.next_uri.clone().unwrap();
+    let global_stats = result.stats_uri.clone().unwrap();
+    assert!(page0_uri.ends_with("/page/0"), "{page0_uri}");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, _, body) = global_capped.do_request(Method::GET, &global_stats).await?;
+            let state: serde_json::Value = serde_json::from_str(&body)?;
+            if state["state"] == "Succeeded" {
+                break anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+
+    // 1.5s after stop exceeds the 1s static config but stays inside the 3s global cap.
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(global_capped.status().await.inflight_queries_count, 1);
+
+    wait_query_counts(&mut global_capped, (0, 0)).await;
+    let (status, _, body) = global_capped.do_request(Method::GET, &page0_uri).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("is closed for timed out"), "{body}");
+
+    wait_query_removed(&global_capped, &global_stats).await?;
 
     Ok(())
 }
@@ -1130,6 +1173,7 @@ async fn test_active_cursor_keeps_large_session_timeout() -> anyhow::Result<()> 
     let (status, result, _) = req.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK, "{result:?}");
     assert_eq!(result.data.len(), 1);
+    assert_eq!(result.result_timeout_secs, Some(60));
     assert!(result.next_uri.as_deref().unwrap().ends_with("/page/1"));
 
     // Execution finishes while pages 1..2 remain unread.
@@ -1143,6 +1187,7 @@ async fn test_active_cursor_keeps_large_session_timeout() -> anyhow::Result<()> 
     assert_eq!(status, StatusCode::OK);
     let page1 = page1.unwrap();
     assert_eq!(page1.data.len(), 1);
+    assert_eq!(page1.result_timeout_secs, Some(60));
     assert!(page1.next_uri.as_deref().unwrap().ends_with("/page/2"));
 
     // Polling page 1 preserves active-cursor state across subsequent pauses.
@@ -1152,15 +1197,18 @@ async fn test_active_cursor_keeps_large_session_timeout() -> anyhow::Result<()> 
     let page2 = page2.unwrap();
     assert_eq!(page2.data.len(), 1);
 
-    // Drain to the final URI without calling /final; once drained, it expires on the 1s cap.
+    // Drain to the final URI without calling /final; once drained, it advertises and uses 1s cap.
+    let mut last_resp = page2;
     while req
         .next_uri
         .as_deref()
         .is_some_and(|uri| uri.contains("/page/"))
     {
-        let (status, _, _) = req.fetch_next().await?;
+        let (status, resp, _) = req.fetch_next().await?;
         assert_eq!(status, StatusCode::OK);
+        last_resp = resp.unwrap();
     }
+    assert_eq!(last_resp.result_timeout_secs, Some(1));
     wait_query_counts(&mut req, (0, 0)).await;
 
     Ok(())

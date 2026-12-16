@@ -324,7 +324,7 @@ impl DefaultSettings {
                             .unwrap_or(60);
                         UserSettingValue::UInt64(result_timeout_secs)
                     },
-                    desc: "Set the timeout in seconds that a http query session expires without any polls.",
+                    desc: "Set the timeout in seconds that an HTTP query expires without polls or heartbeats; once execution stops without an active multi-page cursor, idle retention is capped by the global/server timeout.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
