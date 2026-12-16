@@ -648,6 +648,13 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
                 (false, false) => parts.strict_greater_count,
                 (false, true) => parts.strict_greater_count + parts.equality_count,
             };
+            let ndv = self.bucket.num_distinct();
+            if Op::INCLUDE_EQUAL && ndv > 0.0 && parts.value_count >= ndv.max(1.0) * 8.0 {
+                let min_selectivity = 1.0 / ndv.max(1.0);
+                if selected_value_count / parts.value_count < min_selectivity {
+                    return StatEstimate::exact(self.num_values() * min_selectivity);
+                }
+            }
             return StatEstimate::exact(
                 selected_value_count * (self.num_values() / parts.value_count),
             );
@@ -822,14 +829,21 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             if !Op::INCLUDE_EQUAL && cmp_max == Equal {
                 return estimate_ndv_true_count(stat.ndv, true, *non_null_cardinality);
             }
+            let domain_count = max_value - min_value + 1.0;
             let selected_values = if Op::INCLUDE_EQUAL {
                 numeric_literal - min_value + 1.0
             } else {
                 numeric_literal - min_value
             };
-            return Some(StatEstimate::exact(
-                (selected_values / (max_value - min_value + 1.0)) * *non_null_cardinality,
-            ));
+            let mut selectivity = selected_values / domain_count;
+            if Op::INCLUDE_EQUAL
+                && let Some(ndv) = stat.ndv.expected
+                && ndv > 0.0
+                && domain_count >= ndv.max(1.0) * 8.0
+            {
+                selectivity = selectivity.max((1.0 / ndv.max(1.0)).min(1.0));
+            }
+            return Some(StatEstimate::exact(selectivity * *non_null_cardinality));
         }
 
         if Op::INCLUDE_EQUAL {
@@ -842,10 +856,15 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             if cmp_max == Equal {
                 return estimate_ndv_true_count(stat.ndv, false, *non_null_cardinality);
             }
-            return Some(StatEstimate::exact(
-                ((max_value - numeric_literal + 1.0) / (max_value - min_value + 1.0))
-                    * *non_null_cardinality,
-            ));
+            let domain_count = max_value - min_value + 1.0;
+            let mut selectivity = (max_value - numeric_literal + 1.0) / domain_count;
+            if let Some(ndv) = stat.ndv.expected
+                && ndv > 0.0
+                && domain_count >= ndv.max(1.0) * 8.0
+            {
+                selectivity = selectivity.max((1.0 / ndv.max(1.0)).min(1.0));
+            }
+            return Some(StatEstimate::exact(selectivity * *non_null_cardinality));
         }
 
         match (cmp_min, cmp_max) {
@@ -2905,6 +2924,29 @@ mod tests {
                 prop_assert_eq!(sparse.get_bit(index), validity[index] && dense_result);
             }
         }
+    }
+
+    #[test]
+    fn test_sparse_discrete_histogram_partial_bucket_uses_ndv_equality_mass() {
+        // Sparse microsecond-timestamp bucket: 1 distinct value over 1e11 microseconds, 428M rows.
+        let bucket = TypedHistogramBucket::new(0_i64, 100_000_000_000_i64, 428_000_000.0, 1.0);
+        let at_upper = 100_000_000_000_i64;
+        let gte = HistogramBucketComparison::<_, GteOp> {
+            bucket: &bucket,
+            constant: &at_upper,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((gte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
+
+        let at_lower = 0_i64;
+        let lte = HistogramBucketComparison::<_, LteOp> {
+            bucket: &bucket,
+            constant: &at_lower,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((lte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
     }
 
     #[test]

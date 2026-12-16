@@ -54,12 +54,46 @@ pub(super) fn limit_matched_io_operator(op: Operator, max_io_requests: usize) ->
     op.layer(ConcurrentLimitLayer::new(max_io_requests.max(1)))
 }
 
+pub fn is_remote_object_storage(op: &Operator) -> bool {
+    !matches!(op.info().scheme(), "fs" | "memory" | "moka")
+}
+
 pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 2, 32)
 }
 
 pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 4, 64)
+}
+
+/// Prefetch pipeline width for in-place block patching. On remote object storage with
+/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 64
+/// concurrent block prefetches so network bandwidth stays saturated alongside uploads.
+pub fn compute_in_place_prefetch_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote && max_threads >= 8 && max_io_requests >= 64 {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 4, 64)
+    } else {
+        compute_matched_prefetch_width(max_threads, max_io_requests)
+    }
+}
+
+/// Upload pipeline width for in-place block patching. On remote object storage with
+/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 96
+/// concurrent block uploads (with separate GET/PUT concurrency limiters).
+pub fn compute_in_place_upload_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote && max_threads >= 8 && max_io_requests >= 64 {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
+    } else {
+        compute_matched_upload_width(max_threads, max_io_requests)
+    }
 }
 
 #[derive(Clone)]
@@ -183,6 +217,7 @@ pub(crate) type UploadPayload = (
     Option<ByteBudgetPermit>,
     bool,
     Option<Arc<Progress>>,
+    bool,
 );
 
 pub(crate) enum MatchedBlockUploadTask {
@@ -330,6 +365,7 @@ impl MatchedBlockUploadTask {
                     permit,
                     concurrent,
                     write_progress,
+                    partial_hll,
                 ) = *u;
                 let meta = if concurrent {
                     BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
@@ -358,10 +394,18 @@ impl MatchedBlockUploadTask {
                 }
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                let entries = vec![MutationLogEntry::ReplacedBlock {
-                    index,
-                    block_meta: Arc::new(meta),
-                }];
+                let entry = if partial_hll {
+                    MutationLogEntry::ReplacedBlockPartialHll {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                } else {
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                };
+                let entries = vec![entry];
                 Ok((
                     MutationLogs {
                         entries,
@@ -388,7 +432,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit, true, None)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit, true, None, false)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -688,7 +732,7 @@ mod tests {
                         b"bf",
                     );
                     let task = MatchedBlockUploadTask::Upload(
-                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1, None)),
+                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1, None, false)),
                         BatchCompletion(Some(b)),
                     );
                     let (_, c) = task.write_down().await.unwrap();
@@ -739,6 +783,7 @@ mod tests {
                 None,
                 false,
                 Some(progress.clone()),
+                false,
             )),
             BatchCompletion(None),
         );
@@ -760,6 +805,7 @@ mod tests {
                 None,
                 false,
                 Some(progress.clone()),
+                false,
             )),
             BatchCompletion(None),
         );

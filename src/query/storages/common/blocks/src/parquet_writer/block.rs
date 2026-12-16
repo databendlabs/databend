@@ -22,13 +22,16 @@
 //! file offsets, and the footer is appended — producing the `Vec<Bytes>` payload the fuse write
 //! path forwards straight to opendal.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_schema::FieldRef;
 use arrow_schema::Schema;
 use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use parquet::arrow::ARROW_SCHEMA_META_KEY;
 use parquet::arrow::ArrowSchemaConverter;
@@ -37,6 +40,8 @@ use parquet::arrow::arrow_writer::compute_leaves;
 #[allow(deprecated)]
 use parquet::arrow::arrow_writer::get_column_writers;
 use parquet::arrow::encode_arrow_schema;
+use parquet::basic::Compression as ParquetCompression;
+use parquet::basic::Encoding as ParquetEncoding;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::FileMetaData;
 use parquet::file::metadata::KeyValue;
@@ -215,6 +220,289 @@ impl BlockParquetWriter {
         } = self;
         assemble_parquet(&arrow_schema, props, state.unwrap(), num_rows)
     }
+}
+
+/// A single Parquet leaf column chunk already encoded and compressed into Parquet pages
+/// (starting at relative offset 0), ready to be spliced zero-copy into a single-row-group
+/// Parquet file without re-encoding or re-compressing.
+#[derive(Clone, Debug)]
+pub struct PreEncodedColumnChunk {
+    pub data: Vec<Bytes>,
+    pub compression: ParquetCompression,
+    pub encodings: Vec<ParquetEncoding>,
+    pub compressed_size: i64,
+    pub uncompressed_size: i64,
+    pub num_values: i64,
+    pub data_page_offset: i64,
+    pub dictionary_page_offset: Option<i64>,
+}
+
+/// Encodes a single top-level single-leaf column (`field` + `entry`) into a
+/// [`PreEncodedColumnChunk`] using `props`. Used for re-encoding individual touched pages during
+/// in-place block patching.
+pub fn encode_single_leaf_column(
+    field: FieldRef,
+    entry: BlockEntry,
+    num_rows: usize,
+    props: WriterPropertiesPtr,
+) -> Result<PreEncodedColumnChunk> {
+    let single_schema = Arc::new(Schema::new(vec![field]));
+    let pq_schema = ArrowSchemaConverter::new()
+        .with_coerce_types(props.coerce_types())
+        .convert(&single_schema)?;
+    #[allow(deprecated)]
+    let mut writers = get_column_writers(&pq_schema, &props, &single_schema)?;
+    if writers.len() != 1 {
+        return Err(ErrorCode::Internal(format!(
+            "encode_single_leaf_column expected 1 leaf, got {}",
+            writers.len()
+        )));
+    }
+    let mut writer = writers.pop().unwrap();
+    if num_rows > 0 {
+        let block = DataBlock::new(vec![entry], num_rows);
+        let batch = block.to_record_batch_with_arrow_schema(&single_schema)?;
+        let batch_size = batch.get_array_memory_size();
+        let write_slice = |writer: &mut ArrowColumnWriter, b: &RecordBatch| -> Result<()> {
+            let mut leaves = compute_leaves(&single_schema.fields()[0], b.column(0))?;
+            if leaves.len() != 1 {
+                return Err(ErrorCode::Internal(
+                    "encode_single_leaf_column leaf mismatch",
+                ));
+            }
+            writer.write(&leaves.pop().unwrap())?;
+            Ok(())
+        };
+        if batch_size <= MAX_BATCH_MEMORY_SIZE || num_rows == 1 {
+            write_slice(&mut writer, &batch)?;
+        } else {
+            let rows_per_chunk = (((num_rows as f64) * (MAX_BATCH_MEMORY_SIZE as f64)
+                / batch_size as f64)
+                .ceil() as usize)
+                .max(1);
+            let mut offset = 0;
+            while offset < num_rows {
+                let length = rows_per_chunk.min(num_rows - offset);
+                let chunk = batch.slice(offset, length);
+                write_slice(&mut writer, &chunk)?;
+                offset += length;
+            }
+        }
+    }
+    let (data, close) = writer.close()?.into_parts();
+    let meta = close.metadata;
+    Ok(PreEncodedColumnChunk {
+        data,
+        compression: meta.compression(),
+        encodings: meta.encodings().collect(),
+        compressed_size: meta.compressed_size(),
+        uncompressed_size: meta.uncompressed_size(),
+        num_values: meta.num_values(),
+        data_page_offset: meta.data_page_offset(),
+        dictionary_page_offset: meta.dictionary_page_offset(),
+    })
+}
+
+/// Assembles a single-row-group Parquet file where each top-level field in `arrow_schema` either
+/// supplies all of its Parquet leaf chunks via `passthrough_leaves` (zero-copy raw bytes) or is
+/// encoded on the fly from `encoded_fields` (`field_idx -> BlockEntry`).
+pub fn assemble_parquet_with_passthrough(
+    arrow_schema: &Schema,
+    props: WriterPropertiesPtr,
+    num_rows: usize,
+    mut passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
+    mut encoded_fields: HashMap<usize, BlockEntry>,
+) -> Result<SerializedParquet> {
+    let schema_descr: SchemaDescPtr = Arc::new(
+        ArrowSchemaConverter::new()
+            .with_coerce_types(props.coerce_types())
+            .convert(arrow_schema)?,
+    );
+    let num_leaves = schema_descr.num_columns();
+    let mut payload: Vec<Bytes> = Vec::with_capacity(num_leaves + 2);
+    payload.push(Bytes::from_static(PARQUET_MAGIC));
+    let mut file_offset = PARQUET_MAGIC.len() as i64;
+    let mut column_chunks = Vec::with_capacity(num_leaves);
+    let mut total_uncompressed: i64 = 0;
+
+    let flat_schema = num_leaves == arrow_schema.fields().len();
+    let mut leaf_idx = 0usize;
+    for (field_idx, field) in arrow_schema.fields().iter().enumerate() {
+        let mut single_cache = None;
+        let field_leaf_count = if flat_schema {
+            1
+        } else {
+            let single_schema = Arc::new(Schema::new(vec![field.clone()]));
+            let single_pq_schema = ArrowSchemaConverter::new()
+                .with_coerce_types(props.coerce_types())
+                .convert(&single_schema)?;
+            let count = single_pq_schema.num_columns();
+            single_cache = Some((single_schema, single_pq_schema));
+            count
+        };
+        let all_passthrough =
+            (leaf_idx..leaf_idx + field_leaf_count).all(|i| passthrough_leaves.contains_key(&i));
+
+        if all_passthrough {
+            for i in leaf_idx..leaf_idx + field_leaf_count {
+                let pre = passthrough_leaves.remove(&i).unwrap();
+                let write_offset = file_offset;
+                let mut written_bytes = 0i64;
+                for chunk in pre.data {
+                    written_bytes += chunk.len() as i64;
+                    file_offset += chunk.len() as i64;
+                    if !chunk.is_empty() {
+                        payload.push(chunk);
+                    }
+                }
+                let compressed_size = if pre.compressed_size > 0 {
+                    pre.compressed_size
+                } else {
+                    written_bytes
+                };
+                total_uncompressed += pre.uncompressed_size;
+                let builder = ColumnChunkMetaData::builder(schema_descr.column(i))
+                    .set_compression(pre.compression)
+                    .set_encodings(pre.encodings)
+                    .set_total_compressed_size(compressed_size)
+                    .set_total_uncompressed_size(pre.uncompressed_size)
+                    .set_num_values(pre.num_values)
+                    .set_data_page_offset(write_offset + pre.data_page_offset)
+                    .set_dictionary_page_offset(
+                        pre.dictionary_page_offset.map(|o| write_offset + o),
+                    );
+                column_chunks.push(builder.build()?);
+            }
+        } else {
+            let (single_schema, single_pq_schema) = match single_cache {
+                Some(pair) => pair,
+                None => {
+                    let single_schema = Arc::new(Schema::new(vec![field.clone()]));
+                    let single_pq_schema = ArrowSchemaConverter::new()
+                        .with_coerce_types(props.coerce_types())
+                        .convert(&single_schema)?;
+                    (single_schema, single_pq_schema)
+                }
+            };
+            let entry = encoded_fields.remove(&field_idx).ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "missing encoded column entry for field {} (index {field_idx})",
+                    field.name()
+                ))
+            })?;
+            #[allow(deprecated)]
+            let mut writers = get_column_writers(&single_pq_schema, &props, &single_schema)?;
+            if num_rows > 0 {
+                let block = DataBlock::new(vec![entry], num_rows);
+                let batch = block.to_record_batch_with_arrow_schema(&single_schema)?;
+                let batch_size = batch.get_array_memory_size();
+                let write_slice =
+                    |writers: &mut [ArrowColumnWriter], b: &RecordBatch| -> Result<()> {
+                        let leaves = compute_leaves(&single_schema.fields()[0], b.column(0))?;
+                        if leaves.len() != writers.len() {
+                            return Err(ErrorCode::Internal("encoded field leaf count mismatch"));
+                        }
+                        for (w, leaf) in writers.iter_mut().zip(leaves.iter()) {
+                            w.write(leaf)?;
+                        }
+                        Ok(())
+                    };
+                if batch_size <= MAX_BATCH_MEMORY_SIZE || num_rows == 1 {
+                    write_slice(&mut writers, &batch)?;
+                } else {
+                    let rows_per_chunk = (((num_rows as f64) * (MAX_BATCH_MEMORY_SIZE as f64)
+                        / batch_size as f64)
+                        .ceil() as usize)
+                        .max(1);
+                    let mut offset = 0;
+                    while offset < num_rows {
+                        let length = rows_per_chunk.min(num_rows - offset);
+                        let chunk = batch.slice(offset, length);
+                        write_slice(&mut writers, &chunk)?;
+                        offset += length;
+                    }
+                }
+            }
+            for (local_i, writer) in writers.into_iter().enumerate() {
+                let (data, close) = writer.close()?.into_parts();
+                let metadata = close.metadata;
+                let write_offset = file_offset;
+                let map_offset = |x: i64| x + write_offset;
+                for chunk in data {
+                    file_offset += chunk.len() as i64;
+                    if !chunk.is_empty() {
+                        payload.push(chunk);
+                    }
+                }
+                total_uncompressed += metadata.uncompressed_size();
+                let mut builder =
+                    ColumnChunkMetaData::builder(schema_descr.column(leaf_idx + local_i))
+                        .set_compression(metadata.compression())
+                        .set_encodings_mask(*metadata.encodings_mask())
+                        .set_total_compressed_size(metadata.compressed_size())
+                        .set_total_uncompressed_size(metadata.uncompressed_size())
+                        .set_num_values(metadata.num_values())
+                        .set_data_page_offset(map_offset(metadata.data_page_offset()))
+                        .set_dictionary_page_offset(
+                            metadata.dictionary_page_offset().map(map_offset),
+                        )
+                        .set_unencoded_byte_array_data_bytes(
+                            metadata.unencoded_byte_array_data_bytes(),
+                        );
+                if let Some(rep_hist) = metadata.repetition_level_histogram() {
+                    builder = builder.set_repetition_level_histogram(Some(rep_hist.clone()));
+                }
+                if let Some(def_hist) = metadata.definition_level_histogram() {
+                    builder = builder.set_definition_level_histogram(Some(def_hist.clone()));
+                }
+                if let Some(statistics) = metadata.statistics() {
+                    builder = builder.set_statistics(statistics.clone());
+                }
+                if let Some(page_encoding_stats) = metadata.page_encoding_stats() {
+                    builder = builder.set_page_encoding_stats(page_encoding_stats.clone());
+                }
+                column_chunks.push(builder.build()?);
+            }
+        }
+        leaf_idx += field_leaf_count;
+    }
+
+    let row_group = RowGroupMetaData::builder(schema_descr.clone())
+        .set_column_metadata(column_chunks)
+        .set_total_byte_size(total_uncompressed)
+        .set_num_rows(num_rows as i64)
+        .set_ordinal(0)
+        .build()?;
+
+    let mut key_value_metadata: Vec<KeyValue> = props
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
+        .collect();
+    key_value_metadata.push(KeyValue {
+        key: ARROW_SCHEMA_META_KEY.to_string(),
+        value: Some(encode_arrow_schema(arrow_schema)),
+    });
+
+    let file_metadata = FileMetaData::new(
+        props.writer_version().as_num(),
+        num_rows as i64,
+        Some(props.created_by().to_string()),
+        Some(key_value_metadata),
+        schema_descr,
+        None,
+    );
+    let metadata = ParquetMetaDataBuilder::new(file_metadata)
+        .set_row_groups(vec![row_group])
+        .build();
+
+    let mut footer = Vec::new();
+    ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
+    payload.push(Bytes::from(footer));
+
+    Ok(SerializedParquet { payload, metadata })
 }
 
 /// Assemble a single-row-group parquet file from closed column chunks, pushing their compressed

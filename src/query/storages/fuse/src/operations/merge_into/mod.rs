@@ -19,6 +19,8 @@ pub use mutator::InPlacePatchShared;
 pub use mutator::InPlaceUpdateSpec;
 pub use mutator::MatchedAggregator;
 pub use mutator::MatchedAggregatorConfig;
+pub use mutator::compute_in_place_prefetch_width;
+pub use mutator::compute_in_place_upload_width;
 pub use mutator::compute_matched_prefetch_width;
 pub use mutator::compute_matched_upload_width;
 pub use processors::BlockIdPartitionExchange;

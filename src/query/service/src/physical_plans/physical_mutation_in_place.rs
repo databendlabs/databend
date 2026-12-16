@@ -76,8 +76,8 @@ use databend_common_storages_fuse::operations::TransformInPlacePrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
-use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
-use databend_common_storages_fuse::operations::compute_matched_upload_width;
+use databend_common_storages_fuse::operations::compute_in_place_prefetch_width;
+use databend_common_storages_fuse::operations::compute_in_place_upload_width;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -373,7 +373,8 @@ impl MutationInPlace {
                     .add_accumulating_transformer(|| TransformBlockTaskPacker::create(&self.spec));
 
                 // Each task goes to the first worker that takes one.
-                let width = compute_matched_prefetch_width(max_threads, max_io);
+                let is_remote = shared.is_remote_storage();
+                let width = compute_in_place_prefetch_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
                     .map(|_| TransformInPlacePrefetch::into_pipe_item(shared.clone()))
@@ -390,7 +391,7 @@ impl MutationInPlace {
                     })
                     .collect::<Result<_>>()?;
                 pipeline.add_pipe(Pipe::create(max_threads, max_threads, items));
-                let width = compute_matched_upload_width(max_threads, max_io);
+                let width = compute_in_place_upload_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
                     .map(|_| TransformMatchedBlockUpload::into_pipe_item())

@@ -58,10 +58,7 @@ impl PreparedMutation {
         // compute accurate projected row widths (especially with lazy MERGE columns).
         opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
         if mutation.mutation_type == MutationType::Merge
-            && matches!(
-                mutation.strategy,
-                MutationStrategy::MixedMatched | MutationStrategy::NotMatchedOnly
-            )
+            && mutation.strategy == MutationStrategy::MixedMatched
         {
             opt_ctx.set_merge_target_table_index(Some(mutation.target_table_index));
         }

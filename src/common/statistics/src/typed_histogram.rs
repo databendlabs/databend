@@ -176,6 +176,7 @@ where T: Copy + Ord + Into<i128>
     /// restricted to the same range. The same contract applies to
     /// `restrict_float_buckets` and `restrict_bytes_buckets`.
     pub fn restrict_discrete_buckets(&self, min: T, max: T) -> Option<Self> {
+        let is_point = min == max;
         let mut buckets = Vec::new();
         for bucket in &self.buckets {
             let bucket_min = *bucket.lower_bound();
@@ -195,6 +196,7 @@ where T: Copy + Ord + Into<i128>
                 new_max.into(),
                 bucket.num_values() * self.row_scale,
                 bucket.expected_distinct_after_row_scale(self.row_scale),
+                is_point,
             );
             buckets.push(TypedHistogramBucket::new(
                 new_min,
@@ -399,7 +401,15 @@ fn float_overlap_counts(
     if bucket_width <= 0.0 {
         return (num_values, num_distinct);
     }
-    let selectivity = overlap_width / bucket_width;
+    let mut selectivity = overlap_width / bucket_width;
+    if num_distinct > 0.0 {
+        // A point restriction (`x >= c AND x <= c`) or narrow slice within a
+        // sparse bucket still carries at least one distinct value's equality mass.
+        let min_selectivity = 1.0 / num_distinct.max(1.0);
+        if selectivity < min_selectivity {
+            selectivity = min_selectivity;
+        }
+    }
     debug_assert!(
         (0.0..=1.0).contains(&selectivity),
         "invalid float bucket overlap selectivity: {selectivity:?}"
@@ -414,6 +424,7 @@ fn discrete_overlap_counts(
     new_max: i128,
     num_values: f64,
     num_distinct: f64,
+    is_point: bool,
 ) -> (f64, f64) {
     let bucket_count = bucket_max - bucket_min + 1;
     if bucket_count <= 0 {
@@ -427,6 +438,16 @@ fn discrete_overlap_counts(
         (0.0..=1.0).contains(&selectivity),
         "invalid discrete bucket overlap selectivity: {selectivity:?}"
     );
+    let very_sparse = bucket_count >= num_distinct.max(1.0) * 8.0;
+    if num_distinct > 0.0 && num_distinct < bucket_count && (is_point || very_sparse) {
+        // Sparse discrete buckets (e.g., microsecond timestamps with few distinct
+        // values) must not collapse a point restriction `[c, c]` or narrow boundary
+        // slice below one distinct value's equality share (`1 / max(num_distinct, 1)`).
+        let min_selectivity = 1.0 / num_distinct.max(1.0);
+        if selectivity < min_selectivity {
+            return (num_values * min_selectivity, num_distinct * min_selectivity);
+        }
+    }
     let scale_count = |count| overlap_count * (count / bucket_count);
     (scale_count(num_values), scale_count(num_distinct))
 }
@@ -1203,5 +1224,43 @@ mod tests {
 
         assert!(!left.has_intersection(&right));
         assert_eq!(left.intersection(&right), None);
+    }
+
+    #[test]
+    fn test_sparse_discrete_and_float_point_restriction_preserves_equality_mass() {
+        // 10 distinct timestamps across 10 days (~8.64e11 us), 4.28B rows total.
+        let micros_per_day = 86_400_i64 * 1_000_000;
+        let histogram = TypedHistogramBuilder::from_ndv::<i64>(
+            10,
+            4_280_000_000,
+            Some((0, 10 * micros_per_day)),
+            100,
+            micros_per_day as f64,
+        )
+        .unwrap();
+        let point = 5 * micros_per_day;
+        let restricted = histogram.restrict_discrete_buckets(point, point).unwrap();
+        assert!(
+            (restricted.num_values() - 428_000_000.0).abs() < 1.0,
+            "expected ~428M rows for point range on 10-NDV timestamp, got {}",
+            restricted.num_values()
+        );
+        assert!(
+            (restricted.ndv().expected.unwrap() - 1.0).abs() < 1e-6,
+            "expected 1 distinct value, got {:?}",
+            restricted.ndv()
+        );
+
+        let float_hist = TypedHistogram::new(vec![TypedHistogramBucket::new(
+            OrderedFloat(0.0),
+            OrderedFloat(100.0),
+            1000.0,
+            10.0,
+        )]);
+        let float_point = float_hist
+            .restrict_float_buckets(OrderedFloat(50.0), OrderedFloat(50.0))
+            .unwrap();
+        assert!((float_point.num_values() - 100.0).abs() < 1e-9);
+        assert!((float_point.ndv().expected.unwrap() - 1.0).abs() < 1e-9);
     }
 }

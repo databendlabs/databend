@@ -84,7 +84,7 @@ pub struct BloomRuntimeFilterRef {
     pub sample_rows: u64,
 }
 
-fn project_rf(
+pub(super) fn project_rf(
     e: &RuntimeFilterEntry,
     use_exact: bool,
     sc: &DataSchema,
@@ -2101,6 +2101,63 @@ impl FilterEvaluator<'_> {
         let selection = and_selection(filter_bitmap, runtime_filter_bitmap);
         Ok(and_selection(selection, index_selection))
     }
+}
+
+/// Evaluates `runtime_filters` over a lightweight Phase-1 block (containing only the filter key
+/// columns) without mutating `RuntimeFilterStats`, returning `false` only when all rows are
+/// rejected and the remaining columns / virtual sidecar read can be skipped completely.
+pub(super) fn eval_runtime_filters_any_match(
+    runtime_filters: &[BloomRuntimeFilterRef],
+    func_ctx: &FunctionContext,
+    block: &DataBlock,
+    num_rows: usize,
+) -> Result<bool> {
+    if num_rows == 0 {
+        return Ok(false);
+    }
+    let evaluator = Evaluator::new(block, func_ctx, &BUILTIN_FUNCTIONS);
+    let eval_c = |e: &Expr<FieldIndex>, enc| -> Result<_> {
+        let v = evaluator
+            .partial_run(e, None, &mut EvaluateOptions::default(), enc)
+            .map_err(|err| Evaluator::map_err(err, e))?;
+        Ok(v.convert_to_full_column(e.data_type(), num_rows))
+    };
+    let mut combined: Option<MutableBitmap> = None;
+    for runtime_filter in runtime_filters {
+        if runtime_filter.stats.bloom_disabled() {
+            continue;
+        }
+        let bitmap = match &runtime_filter.kind {
+            RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
+                ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
+            }
+            RuntimeFilterPredicateRef::Exact {
+                probe_exprs,
+                filter,
+            } => {
+                let cols = probe_exprs
+                    .iter()
+                    .map(|e| eval_c(e, false))
+                    .collect::<Result<Vec<_>>>()?;
+                filter
+                    .filter_columns(&cols, num_rows)?
+                    .into_mut()
+                    .right_or_else(|b| b.iter().collect())
+            }
+        };
+        let next = match combined {
+            Some(acc) => {
+                let rhs: Bitmap = bitmap.into();
+                acc & &rhs
+            }
+            None => bitmap,
+        };
+        if next.null_count() == next.len() {
+            return Ok(false);
+        }
+        combined = Some(next);
+    }
+    Ok(true)
 }
 
 fn eval_runtime_filters(

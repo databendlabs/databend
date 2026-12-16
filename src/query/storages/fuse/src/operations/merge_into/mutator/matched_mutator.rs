@@ -505,6 +505,7 @@ impl AggregationContext {
             upload_permit,
             self.concurrent_upload,
             None,
+            false,
         );
         Ok(MatchedBlockUploadTask::Upload(
             Box::new(payload),

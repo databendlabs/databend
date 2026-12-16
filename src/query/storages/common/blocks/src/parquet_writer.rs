@@ -39,6 +39,9 @@ use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 
 pub use self::block::BlockParquetWriter;
+pub use self::block::PreEncodedColumnChunk;
+pub use self::block::assemble_parquet_with_passthrough;
+pub use self::block::encode_single_leaf_column;
 pub use self::bulk::BulkBlockParquetWriter;
 pub use self::bulk::ChunkedWriteBuffer;
 pub use self::bulk::DEFAULT_CHUNK_SIZE;

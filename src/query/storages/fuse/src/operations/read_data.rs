@@ -101,6 +101,37 @@ impl FuseTable {
         Ok(std::cmp::max(max_threads, max_io_requests))
     }
 
+    pub(crate) fn adjust_io_request_for_plan(
+        &self,
+        ctx: &Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+    ) -> Result<usize> {
+        let base = self.adjust_io_request(ctx)?;
+        let is_remote = !matches!(self.operator.info().scheme(), "fs" | "memory" | "moka");
+        if !is_remote {
+            return Ok(base);
+        }
+        let settings = ctx.get_settings();
+        let max_threads = settings.get_max_threads()? as usize;
+        let max_io_requests = settings.get_max_storage_io_requests()? as usize;
+        if max_threads < 8 || max_io_requests < 64 {
+            return Ok(base);
+        }
+        let max_mem = settings.get_max_memory_usage()?;
+        if max_mem > 0 && max_mem < 8 * 1024 * 1024 * 1024 {
+            return Ok(base);
+        }
+        let projected_cols = plan.schema().num_fields();
+        let target = if projected_cols <= 8 {
+            base.saturating_mul(4).min(256)
+        } else if projected_cols <= 24 {
+            base.saturating_mul(2).min(128)
+        } else {
+            base
+        };
+        Ok(target)
+    }
+
     fn build_data_readers(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -161,7 +192,7 @@ impl FuseTable {
         self.check_format_supported()?;
         let (block_reader, virtual_reader) = self.build_data_readers(ctx.clone(), plan, policy)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
 
         build_fuse_read_transform_pipeline(
             ctx,
@@ -187,7 +218,7 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<()> {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
         self.do_read_data_with_parallelism(
             ctx,
             plan,

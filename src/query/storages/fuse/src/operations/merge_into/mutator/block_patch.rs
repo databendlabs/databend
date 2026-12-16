@@ -114,7 +114,7 @@ pub(super) fn full_column(entry: &BlockEntry) -> Column {
     entry.to_column().decode_owned()
 }
 
-fn cast_column(
+pub(super) fn cast_column(
     entry: &BlockEntry,
     num_rows: usize,
     data_type: &DataType,
@@ -147,7 +147,7 @@ fn cast_column(
 /// `base` with the rows `src` points at in `patches` replaced: row `i` of the result is row
 /// `src[i].row_index` of `base` if `src[i].chunk_index` is 0, else of
 /// `patches[src[i].chunk_index - 1]`.
-fn patch_column(
+pub(super) fn patch_column(
     base: Column,
     patches: impl Iterator<Item = Column>,
     data_type: &DataType,
@@ -160,14 +160,14 @@ fn patch_column(
 
 /// [`InPlaceUpdateSpec`] resolved against the table.
 pub(crate) struct PatchSpec {
-    wrap_row_id: bool,
-    target_columns: Vec<(usize, bool)>,
-    ops: MatchedOps,
+    pub(super) wrap_row_id: bool,
+    pub(super) target_columns: Vec<(usize, bool)>,
+    pub(super) ops: MatchedOps,
     /// (field of `schema_with_stream()`, position in the stored block, stored type).
-    update_columns: Vec<(FieldIndex, usize, DataType)>,
-    computed_columns: Vec<(usize, Expr, DataType)>,
-    cluster_key_positions: Vec<usize>,
-    func_ctx: FunctionContext,
+    pub(super) update_columns: Vec<(FieldIndex, usize, DataType)>,
+    pub(super) computed_columns: Vec<(usize, Expr, DataType)>,
+    pub(super) cluster_key_positions: Vec<usize>,
+    pub(super) func_ctx: FunctionContext,
 }
 
 impl PatchSpec {
@@ -343,27 +343,40 @@ impl BlockPatch {
 
         let num_rows = self.stored.num_rows();
         let mut entries = self.stored.take_columns();
-        let written = spec
-            .update_columns
+        let mut changed_columns = BTreeSet::new();
+        let mut prev_cluster_cols = Vec::new();
+        let updated_positions: Vec<usize> = self
+            .state
             .iter()
-            .map(|(_, position, _)| *position)
-            .chain(
-                spec.computed_columns
-                    .iter()
-                    .map(|(position, _, _)| *position),
-            )
-            .collect::<BTreeSet<_>>();
-        let stored_columns = written
-            .iter()
-            .map(|position| (*position, entries[*position].clone()))
-            .collect::<Vec<_>>();
+            .enumerate()
+            .filter_map(|(row, state)| (*state == UPDATED).then_some(row))
+            .collect();
+
         for (k, (_, position, data_type)) in spec.update_columns.iter().enumerate() {
+            let unchanged = updated_positions.iter().all(|&row| {
+                let ptr = self.src[row];
+                let patch_entry = self.updates[ptr.chunk_index as usize - 1].get_by_offset(k);
+                match (
+                    entries[*position].index(row),
+                    patch_entry.index(ptr.row_index as usize),
+                ) {
+                    (Some(old), Some(new)) => same_value(old, new),
+                    _ => false,
+                }
+            });
+            if unchanged {
+                continue;
+            }
+            if spec.cluster_key_positions.contains(position) {
+                prev_cluster_cols.push((*position, entries[*position].clone()));
+            }
             let base = full_column(&entries[*position]);
             let patches = self
                 .updates
                 .iter()
                 .map(|update| update.get_by_offset(k).to_column());
             entries[*position] = patch_column(base, patches, data_type, &self.src).into();
+            changed_columns.insert(*position);
         }
 
         if !spec.computed_columns.is_empty() && updated_rows > 0 {
@@ -391,20 +404,24 @@ impl BlockPatch {
                     .run(expr)?
                     .convert_to_full_column(data_type, updated_rows)
                     .decode_owned();
+                let unchanged = updated.iter().enumerate().all(|(i, &row)| {
+                    match (entries[*position].index(row as usize), value.index(i)) {
+                        (Some(old), Some(new)) => same_value(old, new),
+                        _ => false,
+                    }
+                });
+                if unchanged {
+                    continue;
+                }
+                if spec.cluster_key_positions.contains(position)
+                    && !prev_cluster_cols.iter().any(|(p, _)| p == position)
+                {
+                    prev_cluster_cols.push((*position, entries[*position].clone()));
+                }
                 let base = full_column(&entries[*position]);
                 entries[*position] =
                     patch_column(base, std::iter::once(value), data_type, &src).into();
-            }
-        }
-
-        let mut changed_columns = written;
-        let mut prev_cluster_cols = Vec::new();
-        for (position, stored) in stored_columns {
-            if same_updated_values(&stored, &entries[position], &self.state) {
-                entries[position] = stored;
-                changed_columns.remove(&position);
-            } else if spec.cluster_key_positions.contains(&position) {
-                prev_cluster_cols.push((position, stored));
+                changed_columns.insert(*position);
             }
         }
         let mut cluster_key_changed = !prev_cluster_cols.is_empty();
@@ -566,6 +583,7 @@ fn evaluated_cluster_keys_changed(
 
 /// Whether `patched` holds the value of `stored` in every updated row, as the same
 /// representation: two NULLs are the same, two floats are the same if their bits are.
+#[cfg(test)]
 fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) -> bool {
     state
         .iter()
@@ -580,7 +598,7 @@ fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) 
 /// Whether `left` and `right` are stored the same. `==` is not: it holds for `-0.0` and `0.0`,
 /// for a `TIMESTAMP_TZ` instant at two offsets, for `1 month` and `30 days`, and for two JSON
 /// encodings of one value.
-fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
+pub(super) fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
     match (left, right) {
         (ScalarRef::Null, ScalarRef::Null)
         | (ScalarRef::EmptyArray, ScalarRef::EmptyArray)

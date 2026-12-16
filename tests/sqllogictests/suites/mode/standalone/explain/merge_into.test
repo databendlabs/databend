@@ -509,18 +509,16 @@ CommitSink
         ├── unmatched insert: [condition: None, insert into (a,b) values(t2.a (#0),t2.b (#1))]
         └── HashJoin
             ├── output columns: [t2.a (#0), t2.b (#1)]
-            ├── join type: RIGHT ANTI
-            ├── build keys: [t2.a (#0)]
-            ├── probe keys: [t1.a (#4)]
+            ├── join type: LEFT ANTI
+            ├── build keys: [t1.a (#4)]
+            ├── probe keys: [t2.a (#0)]
             ├── keys is null equal: [false]
             ├── filters: []
-            ├── build join filters:
-            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#4)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.prune_source_cols
-            │   ├── scan id: 0
-            │   ├── output columns: [a (#0), b (#1)]
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#4), _row_id (#6)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -528,15 +526,14 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_target
-                ├── scan id: 1
-                ├── output columns: [a (#4), _row_id (#6)]
+                ├── table: default.default.prune_source_cols
+                ├── scan id: 0
+                ├── output columns: [a (#0), b (#1)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
-                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 query T
@@ -550,18 +547,16 @@ CommitSink
         ├── unmatched insert: [condition: None, insert into (a,b) values(1,'x')]
         └── HashJoin
             ├── output columns: []
-            ├── join type: RIGHT ANTI
-            ├── build keys: [t2.a (#0)]
-            ├── probe keys: [t1.a (#4)]
+            ├── join type: LEFT ANTI
+            ├── build keys: [t1.a (#4)]
+            ├── probe keys: [t2.a (#0)]
             ├── keys is null equal: [false]
             ├── filters: []
-            ├── build join filters:
-            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#4)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.prune_source_cols
-            │   ├── scan id: 0
-            │   ├── output columns: [a (#0)]
+            │   ├── table: default.default.column_only_optimization_target
+            │   ├── scan id: 1
+            │   ├── output columns: [a (#4), _row_id (#6)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -569,15 +564,14 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_target
-                ├── scan id: 1
-                ├── output columns: [a (#4), _row_id (#6)]
+                ├── table: default.default.prune_source_cols
+                ├── scan id: 0
+                ├── output columns: [a (#0)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
-                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 query T

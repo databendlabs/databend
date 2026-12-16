@@ -104,6 +104,25 @@ impl VirtualBlockReadResult {
 }
 
 impl VirtualColumnReader {
+    /// Returns the source columns that will be skipped from the base Parquet block if the
+    /// virtual sidecar read succeeds, allowing base and sidecar reads to run concurrently.
+    pub fn planned_ignore_column_ids(
+        &self,
+        virtual_block_meta: Option<&VirtualBlockMetaIndex>,
+    ) -> Option<HashSet<ColumnId>> {
+        let meta = virtual_block_meta?;
+        if meta.fields.is_empty()
+            || meta.ignored_source_column_ids.is_empty()
+            || !meta
+                .fields
+                .values()
+                .all(|plan| validate_read_plan(plan, &meta.read_slots))
+        {
+            return None;
+        }
+        Some(meta.ignored_source_column_ids.clone())
+    }
+
     pub async fn read_parquet_data_by_merge_io(
         &self,
         read_settings: &ReadSettings,

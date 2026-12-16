@@ -459,6 +459,68 @@ impl BlockReader {
             _ => Column::concat_columns(columns),
         }
     }
+
+    /// Precomputes [`FieldLevels`] for decoding projected field `index` alone (no dictionary
+    /// hints), so repeated single-field page decodes avoid re-walking the full table schema.
+    pub fn single_field_levels(
+        &self,
+        index: usize,
+    ) -> databend_common_exception::Result<FieldLevels> {
+        let mut dfs_ids: Vec<usize> = self.projected_schema.fields[index]
+            .leaf_column_ids()
+            .into_iter()
+            .map(|id| self.parquet_read_schema.column_id_to_dfs_id[&id])
+            .collect();
+        dfs_ids.sort_unstable();
+        Ok(parquet_to_arrow_field_levels(
+            &self.parquet_read_schema.parquet_schema,
+            ProjectionMask::leaves(&self.parquet_read_schema.parquet_schema, dfs_ids),
+            Some(self.parquet_read_schema.arrow_schema.fields()),
+        )?)
+    }
+
+    /// Like [`Self::decode_field_pages`], using precomputed [`FieldLevels`] from
+    /// [`Self::single_field_levels`] to avoid per-block schema projection overhead.
+    pub fn decode_field_pages_with_levels(
+        &self,
+        index: usize,
+        field_levels: &FieldLevels,
+        max_rows: usize,
+        chunks: &[(ColumnId, Buffer, Compression)],
+    ) -> databend_common_exception::Result<Column> {
+        let data_type: DataType = self.projected_schema.fields[index].data_type().into();
+        let default_codec = chunks.first().map_or(Compression::None, |c| c.2);
+        let mut builder = RowGroupImplBuilder::new(
+            max_rows,
+            &self.parquet_read_schema.parquet_schema,
+            ParquetCompression::from(default_codec),
+        );
+        for (column_id, buf, codec) in chunks {
+            let dfs_id = self.parquet_read_schema.column_id_to_dfs_id[column_id];
+            builder.add_column_chunk_with_compression(
+                dfs_id,
+                buf.clone(),
+                ParquetCompression::from(*codec),
+            );
+        }
+        let row_group = Box::new(builder.build());
+        let reader = ParquetRecordBatchReader::try_new_with_row_groups(
+            field_levels,
+            row_group.as_ref(),
+            max_rows.max(1),
+            None,
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        for batch in reader {
+            let array = super::column_by_name(&batch?, &self.parquet_name_paths[index]);
+            columns.push(Column::from_arrow_rs(array, &data_type)?);
+        }
+        match columns.len() {
+            0 => Ok(ColumnBuilder::with_capacity(&data_type, 0).build()),
+            1 => Ok(columns.pop().unwrap()),
+            _ => Column::concat_columns(columns),
+        }
+    }
 }
 
 #[cfg(test)]
