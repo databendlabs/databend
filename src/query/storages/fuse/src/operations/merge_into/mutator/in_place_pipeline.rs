@@ -271,13 +271,16 @@ impl InPlacePatchShared {
         for run in runs {
             patch.apply(spec, run)?;
         }
+        let cluster_stats_gen = &self.block_builder.cluster_stats_gen;
+        let has_matching_origin_stats =
+            cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref());
         let Some(PatchedBlock {
             block,
             updated_rows,
             deleted_rows,
             cluster_key_changed,
             changed_columns,
-        }) = patch.finish(spec)?
+        }) = patch.finish(spec, Some((cluster_stats_gen, has_matching_origin_stats)))?
         else {
             return Ok(None);
         };

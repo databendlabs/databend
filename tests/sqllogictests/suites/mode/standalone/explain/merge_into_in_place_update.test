@@ -1,5 +1,5 @@
-## EXPLAIN of MERGE INTO with enable_mutation_in_place_update = 1. The target scan reads only
-## the ON columns and _row_id; MutationInPlace replaces the RowFetch-based nodes.
+## EXPLAIN of MERGE INTO with default enable_mutation_in_place_update = 1. The target scan reads
+## only the ON columns and _row_id; MutationInPlace replaces the RowFetch-based nodes.
 
 statement ok
 CREATE OR REPLACE DATABASE test_explain_in_place_update
@@ -18,9 +18,6 @@ CREATE TABLE src(id INT, v INT, op STRING)
 
 statement ok
 INSERT INTO src VALUES (2, 200, 'update'), (3, 0, 'insert')
-
-statement ok
-set enable_mutation_in_place_update = 1
 
 query T
 EXPLAIN MERGE INTO t USING src ON t.id = src.id WHEN MATCHED AND src.op = 'delete' THEN DELETE WHEN MATCHED THEN UPDATE SET t.v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v, src.op)

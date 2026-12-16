@@ -129,6 +129,17 @@ JOIN v_constructed_variants v ON l.id = v.id
 ----
 <slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.narrow_small<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_large<slt:ignore>
 
+# Equi LEFT OUTER JOIN from a smaller wide streaming view (1000 rows, ~3.5 KiB VARIANT payload)
+# into a much larger narrow target table (15000 rows, 16 B) must commute to RIGHT OUTER so the
+# smaller preserved side stays on Build and pushes runtime join filters into the large target scan.
+query T
+EXPLAIN
+SELECT w.id, l.val, w.payload
+FROM wide_feed w
+LEFT JOIN narrow_large l ON w.id = l.id
+----
+<slt:ignore>join type: RIGHT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0075_cbo.wide_feed<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0075_cbo.narrow_large<slt:ignore>
+
 statement ok
 UNSET enable_compact_after_write
 

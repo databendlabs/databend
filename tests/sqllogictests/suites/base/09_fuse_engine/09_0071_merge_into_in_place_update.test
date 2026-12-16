@@ -609,7 +609,7 @@ SELECT count(DISTINCT _block_name) FROM i
 ----
 2
 
-## Virtual columns:
+## Virtual columns: stays in place.
 statement ok
 CREATE OR REPLACE TABLE j(id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = true
 
@@ -630,7 +630,7 @@ SELECT id, v['a'] FROM j ORDER BY id
 query I
 SELECT count(DISTINCT _block_name) FROM j
 ----
-2
+1
 
 ## Change tracking: the stream columns of each row are those of the copy-on-write path.
 statement ok

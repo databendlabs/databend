@@ -18,6 +18,7 @@ use databend_common_exception::Result;
 
 use crate::ColumnSet;
 use crate::optimizer::cost::row_width::build_weight;
+use crate::optimizer::cost::row_width::outer_preserved_build_weight;
 use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
@@ -160,8 +161,21 @@ impl Rule for RuleCommuteJoin {
         };
         let left_sum = summarize_s_expr(left_child);
         let right_sum = summarize_s_expr(right_child);
-        let left_weight = build_weight(&left_stat, &left_cols, &left_sum);
-        let right_weight = build_weight(&right_stat, &right_cols, &right_sum);
+        let has_equi_rf = join.equi_conditions.iter().any(|c| !c.is_null_equal);
+        let (left_weight, right_weight) = match join.join_type {
+            JoinType::Left if has_equi_rf => (
+                outer_preserved_build_weight(&left_stat, &left_cols, &left_sum),
+                build_weight(&right_stat, &right_cols, &right_sum),
+            ),
+            JoinType::Right if has_equi_rf => (
+                build_weight(&left_stat, &left_cols, &left_sum),
+                outer_preserved_build_weight(&right_stat, &right_cols, &right_sum),
+            ),
+            _ => (
+                build_weight(&left_stat, &left_cols, &left_sum),
+                build_weight(&right_stat, &right_cols, &right_sum),
+            ),
+        };
         let need_commute = should_commute(
             join.join_type,
             &left_stat,

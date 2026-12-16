@@ -1,4 +1,7 @@
 statement ok
+set enable_mutation_in_place_update = 0;
+
+statement ok
 set enable_distributed_merge_into = 1;
 
 statement ok

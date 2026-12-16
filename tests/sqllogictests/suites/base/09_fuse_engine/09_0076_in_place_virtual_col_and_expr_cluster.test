@@ -1,0 +1,207 @@
+## Default-on MutationInPlace coverage for:
+## 1. Tables with enable_virtual_column = true (with and without refreshed _vb_v2 sidecars).
+## 2. Tables with expression CLUSTER BY (e.g. DATE_TRUNC(MONTH, ts), id) preserving clustering
+##    level > 0 when updated rows stay in the same evaluated bucket, and re-sorting to level 0
+##    when an updated row crosses into a different evaluated bucket.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0076_ip_vc_cluster
+
+statement ok
+CREATE DATABASE db_09_0076_ip_vc_cluster
+
+statement ok
+USE db_09_0076_ip_vc_cluster
+
+statement ok
+SET enable_compact_after_write = 0
+
+# Verify enable_mutation_in_place_update is enabled by default without manual SET.
+query I
+SELECT value::INT FROM system.settings WHERE name = 'enable_mutation_in_place_update'
+----
+1
+
+# 1. Virtual-column table uses MutationInPlace by default, preserves block count, and works
+#    seamlessly across MERGE INTO, UPDATE ... FROM, and REFRESH VIRTUAL COLUMN.
+statement ok
+CREATE TABLE vc_target (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    title VARCHAR,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vc_target VALUES
+    (1, 10, 'a', parse_json('{"cat":"books","price":100}')),
+    (2, 10, 'b', parse_json('{"cat":"tech","price":200}')),
+    (3, 10, 'c', parse_json('{"cat":"home","price":300}'))
+
+statement ok
+INSERT INTO vc_target VALUES
+    (4, 10, 'd', parse_json('{"cat":"toys","price":400}')),
+    (5, 10, 'e', parse_json('{"cat":"auto","price":500}'))
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+statement ok
+CREATE TABLE vc_src (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    title VARCHAR,
+    payload VARIANT
+)
+
+statement ok
+INSERT INTO vc_src VALUES
+    (1, 5, 'stale', parse_json('{"cat":"stale","price":1}')),
+    (2, 20, 'b_v2', parse_json('{"cat":"tech_v2","price":250}')),
+    (6, 20, 'f_new', parse_json('{"cat":"music","price":600}'))
+
+query T
+EXPLAIN
+MERGE INTO vc_target t
+USING vc_src s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, title = s.title, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, title, payload) VALUES (s.id, s.ver, s.title, s.payload)
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+statement ok
+MERGE INTO vc_target t
+USING vc_src s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, title = s.title, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, title, payload) VALUES (s.id, s.ver, s.title, s.payload)
+
+# Reads before REFRESH VIRTUAL COLUMN must see updated & untouched JSON paths accurately.
+query IITTI
+SELECT id, ver, title, payload:cat::VARCHAR, payload:price::INT
+FROM vc_target
+ORDER BY id
+----
+1 10 a books 100
+2 20 b_v2 tech_v2 250
+3 10 c home 300
+4 10 d toys 400
+5 10 e auto 500
+6 20 f_new music 600
+
+# Block 1 was patched in place (still 2 base blocks + 1 new insert block = 3 blocks total, not 4).
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0076_ip_vc_cluster', 'vc_target') LIMIT 1
+----
+3
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+# UPDATE ... FROM on virtual-column table also runs in place by default.
+statement ok
+UPDATE vc_target t
+SET title = 'd_upd', payload = parse_json('{"cat":"toys_v2","price":450}')
+FROM (SELECT 4::BIGINT AS id) s
+WHERE t.id = s.id
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+query IITTI
+SELECT id, ver, title, payload:cat::VARCHAR, payload:price::INT
+FROM vc_target
+ORDER BY id
+----
+1 10 a books 100
+2 20 b_v2 tech_v2 250
+3 10 c home 300
+4 10 d_upd toys_v2 450
+5 10 e auto 500
+6 20 f_new music 600
+
+# 2. Expression CLUSTER BY (DATE_TRUNC(MONTH, ts), id):
+#    Same-month timestamp updates preserve clustering level > 0; cross-month updates re-sort and
+#    reset clustering level to 0.
+statement ok
+CREATE TABLE expr_clustered (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    val VARCHAR
+) CLUSTER BY (DATE_TRUNC(MONTH, ts), id)
+
+statement ok
+INSERT INTO expr_clustered VALUES
+    (1, '2026-01-05 10:00:00', 'v1'),
+    (3, '2026-01-10 10:00:00', 'v3')
+
+statement ok
+INSERT INTO expr_clustered VALUES
+    (2, '2026-01-08 10:00:00', 'v2'),
+    (4, '2026-02-02 10:00:00', 'v4')
+
+statement ok
+ALTER TABLE expr_clustered RECLUSTER FINAL
+
+query IB
+SELECT count(*), min(level) >= 1
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+----
+1 1
+
+# Same-month timestamp update on id=2 (2026-01-08 -> 2026-01-25): DATE_TRUNC(MONTH, ts) is still
+# 2026-01-01, so the block stays sorted and keeps its reclustered level >= 1!
+statement ok
+MERGE INTO expr_clustered t
+USING (SELECT 2::INT AS id, '2026-01-25 18:30:00'::TIMESTAMP AS ts, 'v2_jan'::VARCHAR AS val) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, val = s.val
+
+query IB
+SELECT count(*), min(level) >= 1
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+----
+1 1
+
+query ITT
+SELECT id, to_string(ts), val FROM expr_clustered ORDER BY id
+----
+1 2026-01-05 10:00:00.000000 v1
+2 2026-01-25 18:30:00.000000 v2_jan
+3 2026-01-10 10:00:00.000000 v3
+4 2026-02-02 10:00:00.000000 v4
+
+# Cross-month timestamp update on id=2 (2026-01-25 -> 2026-03-15): DATE_TRUNC(MONTH, ts) changes
+# from 2026-01-01 to 2026-03-01, so the block is re-sorted and its clustering level resets to 0
+# with updated max cluster key [2026-03-01, 2].
+statement ok
+MERGE INTO expr_clustered t
+USING (SELECT 2::INT AS id, '2026-03-15 09:00:00'::TIMESTAMP AS ts, 'v2_mar'::VARCHAR AS val) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, val = s.val
+
+query IIT
+SELECT count(*), min(level), max
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+GROUP BY max
+----
+1 0 ['2026-03-01', 2]
+
+query ITT
+SELECT id, to_string(ts), val FROM expr_clustered ORDER BY id
+----
+1 2026-01-05 10:00:00.000000 v1
+2 2026-03-15 09:00:00.000000 v2_mar
+3 2026-01-10 10:00:00.000000 v3
+4 2026-02-02 10:00:00.000000 v4
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_09_0076_ip_vc_cluster

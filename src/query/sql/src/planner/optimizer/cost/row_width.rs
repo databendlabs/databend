@@ -825,3 +825,27 @@ pub(crate) fn build_weight(st: &StatInfo, cols: &ColumnSet, sum: &SubtreeSummary
     let width = estimate_row_width(cols, Some(st), sum);
     eff_rows * row_width_factor(width.row_bytes)
 }
+
+/// Width-weighted build cost for the preserved side of an equi outer join (`LEFT` / `RIGHT`).
+///
+/// Building on the preserved side (`RIGHT OUTER`) hashes only the join keys while keeping wide
+/// non-key columns in block buffers by `Arc`, and enables runtime join filters (`bloom`,
+/// `inlist`, `min_max`) against the null-supplying probe table—which `LEFT OUTER` forfeits
+/// completely. Damp non-key width excess logarithmically so a smaller wide streaming view still
+/// builds and filters a much larger narrow target table, while narrow tables (`width_factor == 1.0`)
+/// stay identical to [`build_weight`].
+pub(crate) fn outer_preserved_build_weight(
+    st: &StatInfo,
+    cols: &ColumnSet,
+    sum: &SubtreeSummary,
+) -> f64 {
+    let eff_rows = effective_cost_rows(st, sum);
+    let width = estimate_row_width(cols, Some(st), sum);
+    let wf = row_width_factor(width.row_bytes);
+    let damped_wf = if wf <= 1.0 {
+        1.0
+    } else {
+        1.0 + (wf - 1.0).ln_1p()
+    };
+    eff_rows * damped_wf
+}

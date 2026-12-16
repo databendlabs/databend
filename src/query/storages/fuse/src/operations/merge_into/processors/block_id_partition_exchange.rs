@@ -15,6 +15,7 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use databend_common_catalog::plan::split_prefix;
 use databend_common_catalog::plan::split_row_id;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -60,8 +61,13 @@ impl BlockIdPartitionExchange {
 
     #[inline(always)]
     fn partition_index(row_id: u64, n: usize) -> u16 {
-        let (prefix, _) = split_row_id(row_id);
-        (prefix % n as u64) as u16
+        let (seg_id, block_id) = split_prefix(split_row_id(row_id).0);
+        // `prefix = (seg_id << NUM_BLOCK_ID_BITS) | block_id`, so raw `prefix % n` drops `seg_id`
+        // whenever `n` is a power of two <= 2^NUM_BLOCK_ID_BITS (routing every 1-block segment to
+        // lane 0). Multiplying `seg_id` by a prime coprime to every `1 <= n <= u16::MAX` spreads
+        // multi-segment blocks evenly across all lanes while preserving per-block locality.
+        let mixed = seg_id.wrapping_mul(2_654_435_789).wrapping_add(block_id);
+        (mixed % n as u64) as u16
     }
 
     fn fill_base_partitions(&self, data_block: &DataBlock, m: usize, out: &mut Vec<u16>) {
@@ -173,6 +179,23 @@ mod tests {
         // Unmatched rows (null col 1) only land on odd lanes (1, 3): b2->(0*2+1)=1, b0->(0*2+1)=1
         assert_eq!(parts[1].num_rows(), 2);
         assert_eq!(parts[3].num_rows(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_segment_single_block_spreads_across_power_of_two_lanes() -> Result<()> {
+        // 16 distinct 1-block segments (`block_id == 0`) must distribute 1-to-1 across all 16
+        // lanes rather than colliding onto lane 0 via `(seg_id << NUM_BLOCK_ID_BITS) % 16 == 0`.
+        let row_ids: Vec<u64> = (0..16_u64)
+            .map(|seg| (compute_row_id_prefix(seg, 0) << 31) | 1)
+            .collect();
+        let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(row_ids)]);
+        let exchange = BlockIdPartitionExchange::create(0);
+        let parts = exchange.partition(block, 16)?;
+        assert_eq!(parts.len(), 16);
+        for (lane, part) in parts.iter().enumerate() {
+            assert_eq!(part.num_rows(), 1, "lane {lane} should receive 1 segment");
+        }
         Ok(())
     }
 }
