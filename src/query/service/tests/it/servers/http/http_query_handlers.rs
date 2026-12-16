@@ -1034,6 +1034,138 @@ async fn test_final_releases_inflight_query() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn wait_query_removed(req: &TestHttpQueryRequest, stats_uri: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, _, _) = req.do_request(Method::GET, stats_uri).await?;
+            if status == StatusCode::NOT_FOUND {
+                break anyhow::Ok(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyhow::Result<()> {
+    let config = ConfigBuilder::create()
+        .http_handler_result_timeout(1u64)
+        .build();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    // 1. Query abandoned while still running (before page 0) with a huge session timeout.
+    // Once execution stops, the timeout watcher wakes up and expires it using the server default.
+    let mut abandoned = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT sleep(0.2)",
+        "pagination": {"wait_time_secs": 0},
+        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
+    }));
+    let (status, result, _) = abandoned.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let abandoned_stats = result.stats_uri.clone().unwrap();
+    assert_eq!(abandoned.status().await.inflight_queries_count, 1);
+
+    wait_query_counts(&mut abandoned, (0, 0)).await;
+    wait_query_removed(&abandoned, &abandoned_stats).await?;
+
+    // 2. Query that fails during planning/start without /final also wakes the watcher and expires.
+    let mut failed = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT * FROM nonexistent_timeout_test_table",
+        "pagination": {"wait_time_secs": 0},
+        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
+    }));
+    let (status, result, _) = failed.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let failed_stats = result.stats_uri.clone().unwrap();
+
+    wait_query_counts(&mut failed, (0, 0)).await;
+    wait_query_removed(&failed, &failed_stats).await?;
+
+    // 3. Drained query whose client never calls /final also expires using the server default.
+    let mut drained = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT 1",
+        "pagination": {"wait_time_secs": 5},
+        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
+    }));
+    let (status, result, _) = drained.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(result.next_uri, result.final_uri);
+    assert_eq!(drained.status().await.inflight_queries_count, 1);
+
+    wait_query_counts(&mut drained, (0, 0)).await;
+
+    // 4. Finalizing a query with a huge session timeout wakes the watcher to remove its tombstone.
+    let mut finalized = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT 1",
+        "pagination": {"wait_time_secs": 5},
+        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
+    }));
+    let (status, result, _) = finalized.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let final_uri = result.final_uri.clone().unwrap();
+    let stats_uri = result.stats_uri.clone().unwrap();
+
+    let (status, _, _) = finalized.do_request(Method::GET, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(finalized.status().await.inflight_queries_count, 0);
+
+    wait_query_removed(&finalized, &stats_uri).await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn test_active_cursor_keeps_large_session_timeout() -> anyhow::Result<()> {
+    let config = ConfigBuilder::create()
+        .http_handler_result_timeout(1u64)
+        .build();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    let mut req = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT * FROM numbers(3)",
+        "pagination": {"wait_time_secs": 5, "max_rows_per_page": 1},
+        "session": {"settings": {"http_handler_result_timeout_secs": "60"}},
+    }));
+    let (status, result, _) = req.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    assert_eq!(result.data.len(), 1);
+    assert!(result.next_uri.as_deref().unwrap().ends_with("/page/1"));
+
+    // Execution finishes while pages 1..2 remain unread.
+    wait_query_counts(&mut req, (0, 1)).await;
+
+    // Wait longer than the 1s server default; the active cursor must stay alive.
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(req.status().await.inflight_queries_count, 1);
+
+    let (status, page1, _) = req.fetch_next().await?;
+    assert_eq!(status, StatusCode::OK);
+    let page1 = page1.unwrap();
+    assert_eq!(page1.data.len(), 1);
+    assert!(page1.next_uri.as_deref().unwrap().ends_with("/page/2"));
+
+    // Polling page 1 preserves active-cursor state across subsequent pauses.
+    sleep(Duration::from_secs(2)).await;
+    let (status, page2, _) = req.fetch_next().await?;
+    assert_eq!(status, StatusCode::OK);
+    let page2 = page2.unwrap();
+    assert_eq!(page2.data.len(), 1);
+
+    // Drain to the final URI without calling /final; once drained, it expires on the 1s cap.
+    while req
+        .next_uri
+        .as_deref()
+        .is_some_and(|uri| uri.contains("/page/"))
+    {
+        let (status, _, _) = req.fetch_next().await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    wait_query_counts(&mut req, (0, 0)).await;
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_system_tables() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;

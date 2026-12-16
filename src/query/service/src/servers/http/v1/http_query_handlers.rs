@@ -636,7 +636,7 @@ async fn query_page_handler(
                 );
                 Err(query_id_closed(&query_id, st.reason))
             } else {
-                query.update_expire_time(true, false).await;
+                query.update_expire_time(true, false, false);
                 let resp = query.get_response_page(page_no).await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
@@ -656,9 +656,7 @@ async fn query_page_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: resp.state.arrow_features.clone(),
                 };
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                query.update_expire_time(false, resp.is_data_drained(), resp.has_active_cursor());
                 Ok(QueryResponse::from_internal(
                     query_id, resp, false, encoding,
                 ))
@@ -822,9 +820,7 @@ pub(crate) async fn query_handler(
                     "Initial response for query_id={}, state={:?}, rows={}, next_page={:?}",
                     query.id, resp.state.state, rows, next_page
                 );
-                query
-                    .update_expire_time(false, resp.is_data_drained())
-                    .await;
+                query.update_expire_time(false, resp.is_data_drained(), resp.has_active_cursor());
                 Ok(QueryResponse::from_internal(
                     query.id.to_string(),
                     resp,

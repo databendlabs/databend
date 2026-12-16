@@ -165,6 +165,7 @@ impl HttpQueryManager {
 
         let self_clone = self.clone();
         let query_id_clone = query.id.clone();
+        let timeout_notify = query.timeout_notify.clone();
 
         // downgrade to weak reference
         // it may cannot destroy with final or kill when we hold ref of Arc<HttpQuery>
@@ -178,7 +179,7 @@ impl HttpQueryManager {
                         None => {
                             break;
                         }
-                        Some(query) => query.check_timeout().await,
+                        Some(query) => query.check_timeout(),
                     };
 
                     match expire_res {
@@ -189,7 +190,10 @@ impl HttpQueryManager {
                                 .ok();
                         }
                         TimeoutResult::Sleep(t) => {
-                            sleep(t).await;
+                            tokio::select! {
+                                _ = sleep(t) => {}
+                                _ = timeout_notify.notified() => {}
+                            }
                         }
                         TimeoutResult::Remove => {
                             let mut queries = self_clone.queries.write();
