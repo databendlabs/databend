@@ -118,8 +118,9 @@ pub(crate) async fn check_replay_safe(
         Some(params) => planner.parse_sql_with_params(sql, params),
         None => planner.parse_sql(sql),
     };
-    // Parsing depends only on this request, so the original did not parse
-    // either and never ran. Starting it returns the parse error.
+    // Assume the parser version and effective parsing settings are unchanged
+    // between attempts. Then the original failed to parse too. Let the normal
+    // start path report the parse error instead of masking it with 1136.
     let Ok(extras) = parsed else {
         return Ok(());
     };

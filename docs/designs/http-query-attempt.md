@@ -39,11 +39,16 @@ only if running it twice is harmless. The handler decides before it starts the
 query and answers no when in doubt, so a refused retry gets `1136` as the
 response to its POST, whatever its `wait_time_secs`. A failure to restore the
 session or to resolve a name it reads is answered with `1136` too: it says
-nothing about the original. A statement that does not parse is started as
-usual and fails with its syntax error, because parsing depends only on the
-request, so the original did not run either. So is a retry whose sticky node
-is no longer in the cluster, where a first send gets `SessionNodeLost`; its
-attempt and query ID are validated as on a live node first.
+nothing about the original. A retry whose sticky node has left the cluster
+also gets `1136`, where a first send gets `SessionNodeLost`. The server first
+validates the attempt and query ID as it would on a live node.
+
+If a retry fails to parse, the normal start path reports the parse error
+rather than hiding an actionable syntax error behind `1136`. This assumes
+that the parser version and effective parsing settings (`sql_dialect`,
+`max_set_operator_count`) are unchanged between attempts. During a rolling
+upgrade or after a change to global or user settings, the retry may report
+a parse error even though the original statement ran.
 
 Refusing must leave the session as it was. A retry in an active transaction is
 refused before the stored transaction is touched, and a worksheet retry whose
