@@ -286,6 +286,8 @@ impl CascadesOptimizer {
             .map(|(index, required_prop)| Ok(Arc::new(self.find_best_plan(*index, required_prop)?)))
             .collect::<Result<Vec<_>>>()?;
 
+        // Every expression of a group has the statistics of the group, which the memo derived
+        // already; sharing them spares the physical plan builder deriving them again.
         let result = PExpr::create(
             m_expr
                 .plan
@@ -295,7 +297,7 @@ impl CascadesOptimizer {
             children,
             None,
             None,
-            None,
+            Some(group.stat_info.clone()),
         );
 
         Ok(result)

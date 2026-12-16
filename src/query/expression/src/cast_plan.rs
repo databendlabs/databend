@@ -339,8 +339,7 @@ fn cast_function_call(
         [sig_type] if sig_type == arg_type => (vec![], function.signature.return_type.clone()),
         [DataType::Generic(0)] => {
             let return_type = Substitution::equation(0, arg_type.clone())
-                .apply(&function.signature.return_type)
-                .ok()?;
+                .apply(&function.signature.return_type)?;
             (vec![arg_type.clone()], return_type)
         }
         _ => return None,
@@ -383,7 +382,7 @@ pub(crate) fn resolve_registered_cast(
         .get(function_name)
         .into_iter()
         .flatten()
-        .map(|(_, id)| CastOverload::Builtin(*id))
+        .map(|(id, _)| CastOverload::Builtin(id.id()))
         .chain(
             fn_registry
                 .factories

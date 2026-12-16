@@ -149,12 +149,20 @@ impl Aggregate {
 
     pub fn derive_agg_stats(&self, stat_info: Arc<StatInfo>) -> Result<Arc<StatInfo>> {
         let column_stats = &stat_info.statistics.column_stats;
+        // Of the input columns, only the group keys are output, see `derive_relational_prop`,
+        // so the stats of the others are not carried.
+        let key_stats = || -> ColumnStatSet {
+            self.group_items
+                .iter()
+                .filter_map(|item| Some((item.index, column_stats.get(&item.index)?.clone())))
+                .collect()
+        };
         if self.group_items.is_empty() {
             return Ok(Arc::new(StatInfo {
                 cardinality: 1.0,
                 statistics: Statistics {
                     precise_cardinality: Some(1),
-                    column_stats: column_stats.clone(),
+                    column_stats: Default::default(),
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                 },
@@ -174,14 +182,14 @@ impl Aggregate {
                 cardinality: fallback_group_count(column_stats, keys(), stat_info.cardinality),
                 statistics: Statistics {
                     precise_cardinality: None,
-                    column_stats: column_stats.clone(),
+                    column_stats: key_stats(),
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                 },
             }));
         };
 
-        let mut column_stats = stat_info.statistics.column_stats.clone();
+        let mut column_stats = key_stats();
         for item in self.group_items.iter() {
             let item_stat = column_stats.get_mut(&item.index).unwrap();
             if self.group_items.len() == 1 {

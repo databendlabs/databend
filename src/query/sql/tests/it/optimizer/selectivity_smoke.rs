@@ -242,13 +242,13 @@ fn reflected_static_derive_stat_smoke_cases() -> (BTreeSet<String>, Vec<DeriveSt
         .funcs
         .values()
         .flat_map(|funcs| funcs.iter())
-        .filter_map(|(func, id)| match &func.eval {
+        .filter_map(|(id, func)| match &func.eval {
             FunctionEval::Scalar {
                 derive_stat: Some(_),
                 ..
             } => {
                 function_names.insert(func.signature.name.clone());
-                build_derive_stat_smoke_case(func, *id)
+                build_derive_stat_smoke_case(func, id.id())
             }
             _ => None,
         })
@@ -426,7 +426,7 @@ fn reflected_comparison_smoke_cases() -> Vec<SmokeComparisonCase> {
                 .map(|funcs| (*func_name, funcs))
         })
         .flat_map(|(func_name, funcs)| {
-            funcs.iter().filter_map(move |(func, _)| {
+            funcs.iter().filter_map(move |(_, func)| {
                 let args = &func.signature.args_type;
                 if args.len() != 2 || args[0] != args[1] {
                     return None;
