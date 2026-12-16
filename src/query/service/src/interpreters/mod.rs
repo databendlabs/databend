@@ -231,6 +231,7 @@ mod interpreter_virtual_column_refresh;
 mod interpreter_virtual_column_vacuum;
 pub(crate) mod util;
 
+pub(crate) use access::Accessor;
 pub use access::ManagementModeAccess;
 pub(crate) use access::validate_stage_write_access;
 pub use common::InterpreterQueryLog;
