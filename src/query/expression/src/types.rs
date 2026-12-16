@@ -70,6 +70,7 @@ use serde::Serialize;
 
 pub use self::OpaqueColumn;
 pub use self::OpaqueColumnBuilder;
+pub use self::PersistedScalar as AggregateFunctionParam;
 pub use self::any::AnyType;
 pub use self::array::ArrayColumn;
 pub use self::array::ArrayType;
@@ -130,10 +131,11 @@ use crate::values::Scalar;
 
 pub type GenericMap = [DataType];
 
-/// Aggregate function parameters persisted through an explicitly tagged protobuf representation.
-/// Rust enum ordering and serde layouts are not part of the on-disk format.
+/// Metadata scalars. Table metas persist them through an explicitly tagged protobuf
+/// representation. Snapshots persist their serde layout in table schemas, and nodes exchange
+/// it in bincode, so the variants keep their order and names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FrozenAPI)]
-pub enum AggregateFunctionParam {
+pub enum PersistedScalar {
     Null,
     Number(NumberScalar),
     Decimal(DecimalScalar),
@@ -145,12 +147,12 @@ pub enum AggregateFunctionParam {
     Binary(Vec<u8>),
     String(String),
     Bitmap(Vec<u8>),
-    Tuple(Vec<AggregateFunctionParam>),
+    Tuple(Vec<PersistedScalar>),
     Variant(Vec<u8>),
     Geometry(Vec<u8>),
 }
 
-impl AggregateFunctionParam {
+impl PersistedScalar {
     pub fn interval_from_parts(months: i32, days: i32, microseconds: i64) -> Self {
         Self::Interval(months_days_micros::new(months, days, microseconds))
     }
@@ -160,7 +162,7 @@ impl AggregateFunctionParam {
     }
 }
 
-impl TryFrom<Scalar> for AggregateFunctionParam {
+impl TryFrom<Scalar> for PersistedScalar {
     type Error = ErrorCode;
 
     fn try_from(value: Scalar) -> Result<Self, Self::Error> {
@@ -186,7 +188,7 @@ impl TryFrom<Scalar> for AggregateFunctionParam {
             Scalar::Geometry(value) => Self::Geometry(value),
             value => {
                 return Err(ErrorCode::BadDataValueType(format!(
-                    "Aggregate function parameter type '{}' cannot be persisted",
+                    "Scalar type '{}' cannot be persisted",
                     value.as_ref().infer_data_type()
                 )));
             }
@@ -194,36 +196,36 @@ impl TryFrom<Scalar> for AggregateFunctionParam {
     }
 }
 
-impl From<AggregateFunctionParam> for Scalar {
-    fn from(value: AggregateFunctionParam) -> Self {
+impl From<PersistedScalar> for Scalar {
+    fn from(value: PersistedScalar) -> Self {
         match value {
-            AggregateFunctionParam::Null => Scalar::Null,
-            AggregateFunctionParam::Number(value) => Scalar::Number(value),
-            AggregateFunctionParam::Decimal(value) => Scalar::Decimal(value),
-            AggregateFunctionParam::Timestamp(value) => Scalar::Timestamp(value),
-            AggregateFunctionParam::TimestampTz(value) => Scalar::TimestampTz(value),
-            AggregateFunctionParam::Date(value) => Scalar::Date(value),
-            AggregateFunctionParam::Interval(value) => Scalar::Interval(value),
-            AggregateFunctionParam::Boolean(value) => Scalar::Boolean(value),
-            AggregateFunctionParam::Binary(value) => Scalar::Binary(value),
-            AggregateFunctionParam::String(value) => Scalar::String(value),
-            AggregateFunctionParam::Bitmap(value) => Scalar::Bitmap(value),
-            AggregateFunctionParam::Tuple(values) => {
+            PersistedScalar::Null => Scalar::Null,
+            PersistedScalar::Number(value) => Scalar::Number(value),
+            PersistedScalar::Decimal(value) => Scalar::Decimal(value),
+            PersistedScalar::Timestamp(value) => Scalar::Timestamp(value),
+            PersistedScalar::TimestampTz(value) => Scalar::TimestampTz(value),
+            PersistedScalar::Date(value) => Scalar::Date(value),
+            PersistedScalar::Interval(value) => Scalar::Interval(value),
+            PersistedScalar::Boolean(value) => Scalar::Boolean(value),
+            PersistedScalar::Binary(value) => Scalar::Binary(value),
+            PersistedScalar::String(value) => Scalar::String(value),
+            PersistedScalar::Bitmap(value) => Scalar::Bitmap(value),
+            PersistedScalar::Tuple(values) => {
                 Scalar::Tuple(values.into_iter().map(Scalar::from).collect())
             }
-            AggregateFunctionParam::Variant(value) => Scalar::Variant(value),
-            AggregateFunctionParam::Geometry(value) => Scalar::Geometry(value),
+            PersistedScalar::Variant(value) => Scalar::Variant(value),
+            PersistedScalar::Geometry(value) => Scalar::Geometry(value),
         }
     }
 }
 
-impl Display for AggregateFunctionParam {
+impl Display for PersistedScalar {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         Display::fmt(&Scalar::from(self.clone()), formatter)
     }
 }
 
-impl Hash for AggregateFunctionParam {
+impl Hash for PersistedScalar {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         Scalar::from(self.clone()).hash(state)
     }
