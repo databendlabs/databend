@@ -74,6 +74,7 @@ use super::execute_state::ExecutorSessionState;
 use super::execute_state::Progresses;
 use super::result_cache_owner::load_result_cache_key;
 use super::result_cache_owner::save_result_cache_key;
+use super::sized_spsc::SendBlocked;
 use crate::servers::http::error::QueryError;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
@@ -702,10 +703,12 @@ pub struct HttpQuery {
     /// How long the query is kept without polls or heartbeats. Never 0: a session value of 0
     /// sets `kill_on_client_timeout` to false and uses the server default for post-stop retention.
     pub(crate) result_timeout_secs: u64,
-    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is never
-    /// killed for missing polls while running, and `result_timeout_secs` counts from its stop.
+    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is not
+    /// killed for missing polls while it runs and can go on without the client, and
+    /// `result_timeout_secs` counts from its stop or from when its full result buffer must be read.
     kill_on_client_timeout: bool,
     pub(crate) timeout_notify: Arc<Notify>,
+    result_send_blocked: SendBlocked,
 
     pub(crate) execute_state: Arc<Mutex<Executor>>,
 
@@ -805,6 +808,7 @@ impl HttpQuery {
         let stopped_notify = (!kill_on_client_timeout).then(|| timeout_notify.clone());
 
         let (page_manager, sender) = PageManager::create(&req.pagination);
+        let result_send_blocked = page_manager.send_blocked();
         let executor = Arc::new(Mutex::new(Executor {
             query_id: query_id.clone(),
             state: ExecuteState::Starting(ExecuteStarting {
@@ -830,6 +834,7 @@ impl HttpQuery {
             result_timeout_secs,
             kill_on_client_timeout,
             timeout_notify,
+            result_send_blocked,
 
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
@@ -1208,15 +1213,20 @@ impl HttpQuery {
     // return Duration to sleep
     pub fn check_timeout(&self) -> TimeoutResult {
         let client_state = *self.client_state.lock();
-        let stopped_at = match client_state {
+        // A query not killed while running waits for the client once it stops, or once its
+        // result buffer is full: it cannot go on until the client reads a page.
+        let wait_client_since = match client_state {
             ClientState::LastAccess {
                 is_drained: false, ..
-            } if !self.kill_on_client_timeout => self.execute_state.lock().stopped_at(),
+            } if !self.kill_on_client_timeout => {
+                let stopped_at = self.execute_state.lock().stopped_at();
+                stopped_at.or_else(|| self.result_send_blocked.since())
+            }
             _ => None,
         };
         check_timeout_state(
             client_state,
-            stopped_at,
+            wait_client_since,
             self.kill_on_client_timeout,
             self.result_timeout_secs,
             self.pagination.wait_time_secs as u64,
@@ -1271,11 +1281,13 @@ pub(crate) fn client_session_mismatch() -> poem::error::Error {
     )
 }
 
-/// `stopped_at` is only given for a query with `kill_on_client_timeout` off, which is not
-/// expired while running and keeps its result for `result_timeout_secs` after it stops.
+/// `wait_client_since` is only given for a query with `kill_on_client_timeout` off, which is not
+/// expired while it can go on without the client. It is when the query stopped, or when its full
+/// result buffer started waiting for the client to read; the query then expires
+/// `result_timeout_secs` after that or the last access, whichever is later.
 fn check_timeout_state(
     client_state: ClientState,
-    stopped_at: Option<Instant>,
+    wait_client_since: Option<Instant>,
     kill_on_client_timeout: bool,
     result_timeout_secs: u64,
     wait_time_secs: u64,
@@ -1288,12 +1300,12 @@ fn check_timeout_state(
             awaiting_first_read,
             is_drained,
         } => {
-            if !kill_on_client_timeout && !is_drained && stopped_at.is_none() {
-                // `http_handler_result_timeout_secs = 0`: never kill while running;
-                // `Executor::stop` / `fail_to_start` notifies the watcher on completion.
+            if !kill_on_client_timeout && !is_drained && wait_client_since.is_none() {
+                // `http_handler_result_timeout_secs = 0`: not killed while it can go on;
+                // checked again later, and `Executor::stop` / `fail_to_start` wake the watcher.
                 return TimeoutResult::Sleep(Duration::from_secs(result_timeout_secs));
             }
-            let since = stopped_at.map_or(ts, |stopped_at| ts.max(stopped_at));
+            let since = wait_client_since.map_or(ts, |since| ts.max(since));
             let mut expire_at = since + Duration::from_secs(result_timeout_secs);
             if readers > 0 || awaiting_first_read {
                 expire_at += Duration::from_secs(wait_time_secs);

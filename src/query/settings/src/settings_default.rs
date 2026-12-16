@@ -327,7 +327,7 @@ impl DefaultSettings {
                             .unwrap_or(60);
                         UserSettingValue::UInt64(result_timeout_secs)
                     },
-                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 (server v1.2.979 and later only; not allowed globally) means a running query is never killed for missing polls and keeps its result for the global or server timeout after it stops.",
+                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 (server v1.2.979 and later only; not allowed globally) means a running query is not killed for missing polls while it can go on without the client; once it stops, or its result buffer is full and waits to be read, it is kept for the global or server timeout.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

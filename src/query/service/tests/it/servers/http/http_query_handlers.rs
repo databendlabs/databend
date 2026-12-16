@@ -1136,7 +1136,20 @@ async fn test_result_timeout_zero_keeps_running_query() -> anyhow::Result<()> {
     wait_query_counts(&mut abandoned, (0, 0)).await;
     wait_query_removed(&abandoned, &abandoned_stats).await?;
 
-    // 3. A global 0 is rejected: it would keep every abandoned query of the tenant running.
+    // 3. An abandoned timeout = 0 query whose result buffer is full cannot go on without the
+    // client, so it is killed once the 1s server default passes after the buffer filled.
+    let mut full_buffer = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT * FROM numbers(100000000)",
+        "pagination": {"wait_time_secs": 0, "max_rows_in_buffer": 10, "max_rows_per_page": 5},
+        "session": {"settings": {"http_handler_result_timeout_secs": "0"}},
+    }));
+    let (status, result, _) = full_buffer.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let full_buffer_stats = result.stats_uri.clone().unwrap();
+    wait_query_counts(&mut full_buffer, (0, 0)).await;
+    wait_query_removed(&full_buffer, &full_buffer_stats).await?;
+
+    // 4. A global 0 is rejected: it would keep every abandoned query of the tenant running.
     let ep = create_endpoint()?;
     let (status, set_resp) =
         post_sql_to_endpoint(&ep, "SET GLOBAL http_handler_result_timeout_secs = 0", 30).await?;
