@@ -451,6 +451,7 @@ async fn write_new_snapshot_and_build_table_meta(
             insert_rows,
             insert_top_n,
             refresh_top_n,
+            table_meta_timestamps.segment_block_timestamp,
             CachePolicy::DEFAULT,
         )
         .await?;
