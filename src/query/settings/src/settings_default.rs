@@ -1133,7 +1133,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster and compaction.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1196,6 +1196,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),
+                }),
+                ("compact_newest_data_wait_secs", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(3600),
+                    desc: "Seconds after its last write during which the newest small blocks of a partition only merge among themselves in compaction, rather than into a full block; after the last write to the table when that block is in another segment. 0 disables the wait.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_distributed_recluster", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),

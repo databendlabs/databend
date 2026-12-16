@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::Thread;
 use databend_common_base::runtime::ThreadJoinHandle;
 use databend_common_catalog::plan::Partitions;
@@ -59,6 +60,7 @@ use crate::io::block_index::WrittenBlockIndexOutput;
 use crate::io::block_index::create_block_index_specs;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
+use crate::operations::mutation::CompactIndexTarget;
 
 /// Shared wave-level lineage across `LineageSource`, `ReclusterIndexMergeState`, and `RowMapping`
 /// so early lineage publication retains one copy per output instead of cloning full vectors.
@@ -70,6 +72,8 @@ pub struct ReclusterIndexInput {
     pub rows: Arc<Vec<ReclusterIndexRowRange>>,
     pub output_row: u64,
     pub merged_names: Vec<String>,
+    /// Set for a compaction output, which replaces a block; recluster appends its outputs.
+    pub compact: Option<CompactIndexTarget>,
 }
 
 local_block_meta_serde!(ReclusterIndexInput);
@@ -82,6 +86,8 @@ pub struct ReclusterIndexOutput {
     pub meta: ExtendedBlockMeta,
     pub output_row: u64,
     pub rows: Arc<Vec<ReclusterIndexRowRange>>,
+    /// Set for a compaction output, as on its [`ReclusterIndexInput`].
+    pub compact: Option<CompactIndexTarget>,
 }
 
 local_block_meta_serde!(ReclusterIndexOutput);
@@ -133,7 +139,25 @@ impl ReclusterIndexMergeInputs {
                 "recluster source index row count differs from task",
             ));
         }
-        if total_rows == 0 {
+        Self::try_create_from_sources(
+            table,
+            source_rows,
+            inverted_index_sources.iter().map(Vec::as_slice),
+            vector_build_threshold,
+        )
+    }
+
+    /// The merges of the indexes of sources of `source_rows` rows each, whose index metas
+    /// are `inverted_index_sources`; `None` when no index can be merged.
+    pub(crate) fn try_create_from_sources<'a>(
+        table: &FuseTable,
+        source_rows: Vec<u32>,
+        inverted_index_sources: impl ExactSizeIterator<Item = &'a [BlockIndexMeta]>,
+        vector_build_threshold: usize,
+    ) -> Result<Option<Self>> {
+        if inverted_index_sources.len() != source_rows.len()
+            || source_rows.iter().all(|&rows| rows == 0)
+        {
             return Ok(None);
         }
         let sources: Vec<_> = source_rows
@@ -292,7 +316,7 @@ impl ReclusterIndexMergeState {
                 return Err(ErrorCode::Internal("index merger output count mismatch"));
             }
             log::info!(
-                "recluster merged inverted index: name={}, sources={}, outputs={}",
+                "merged inverted index: name={}, sources={}, outputs={}",
                 index.index_name(),
                 self.inputs.source_rows.len(),
                 outputs.len()
@@ -310,6 +334,145 @@ impl ReclusterIndexMergeState {
         handle
             .join()
             .map_err(|_| ErrorCode::Internal("recluster index merge worker panicked"))?
+    }
+
+    /// Checks the sources of every index before the worker starts, and fails as opening
+    /// them does, as on a source whose index schema differs from the current definition.
+    /// As the worker does, only the first index stays open.
+    pub fn prepare_sources(&self) -> Result<()> {
+        let abort_checker = self.abort_checker.clone();
+        let check: BlockIndexMergeCheck = Arc::new(move || {
+            abort_checker
+                .try_check_aborting()
+                .map_err(|e| io::Error::new(io::ErrorKind::Interrupted, e.to_string()))
+        });
+        let mut indexes = self.inputs.indexes.iter();
+        if let Some(first) = indexes.next() {
+            first.prepare(&self.operator, self.threads, &check)?;
+        }
+        for index in indexes {
+            index.validate(&self.operator, self.threads, &check)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that `output`, one written block of the task, holds the rows its lineage
+    /// names.
+    pub fn check_output(&self, output: &ReclusterIndexOutput) -> Result<()> {
+        let mut rows = 0u64;
+        for origin in output.rows.iter() {
+            let source_rows = self
+                .inputs
+                .source_rows
+                .get(origin.source as usize)
+                .copied()
+                .ok_or_else(|| {
+                    ErrorCode::Internal("recluster index lineage source out of range")
+                })?;
+            if origin.rows.start >= origin.rows.end || origin.rows.end > source_rows {
+                return Err(ErrorCode::Internal(
+                    "recluster index lineage row range out of bounds",
+                ));
+            }
+            rows += u64::from(origin.rows.end - origin.rows.start);
+        }
+        if output.meta.block_meta.row_count > u64::from(u32::MAX) {
+            return Err(ErrorCode::MemoryExceedsLimit(
+                "recluster index output exceeds UInt32 doc count",
+            ));
+        }
+        if rows != output.meta.block_meta.row_count {
+            return Err(ErrorCode::Internal(
+                "recluster index lineage row count mismatch",
+            ));
+        }
+        self.abort_checker.try_check_aborting()
+    }
+
+    /// Checks that `outputs`, all written blocks of the task, hold every source row once
+    /// in output order and match the lineage published early, if any; then waits for the
+    /// merged indexes and records them in the outputs. Sorts `outputs` by output row.
+    pub fn finish_outputs(self: &Arc<Self>, outputs: &mut [ReclusterIndexOutput]) -> Result<()> {
+        self.abort_checker.try_check_aborting()?;
+        let expected: u64 = self.inputs.source_rows.iter().map(|&r| u64::from(r)).sum();
+        let actual_rows: u64 = outputs.iter().map(|o| o.meta.block_meta.row_count).sum();
+        if actual_rows != expected {
+            self.abort();
+            return Err(ErrorCode::Internal("recluster index merge lost input rows"));
+        }
+        outputs.sort_unstable_by_key(|o| o.output_row);
+        let mut next_row = 0u64;
+        for out in outputs.iter() {
+            if out.output_row != next_row {
+                self.abort();
+                return Err(ErrorCode::Internal(
+                    "recluster index output order has gaps or overlaps",
+                ));
+            }
+            next_row = next_row
+                .checked_add(out.meta.block_meta.row_count)
+                .ok_or_else(|| ErrorCode::Internal("recluster index output rows overflow"))?;
+        }
+        let mismatch = self
+            .lineage
+            .lock()
+            .unwrap()
+            .outputs
+            .as_ref()
+            .map(|expected| {
+                expected.len() != outputs.len()
+                    || expected
+                        .iter()
+                        .zip(outputs.iter())
+                        .any(|(e, o)| !Arc::ptr_eq(e, &o.rows) && **e != *o.rows)
+            });
+        match mismatch {
+            Some(true) => {
+                self.abort();
+                return Err(ErrorCode::Internal(
+                    "early recluster index lineage differs from written outputs",
+                ));
+            }
+            Some(false) => {}
+            None => {
+                let actual_lineage = Arc::new(outputs.iter().map(|o| o.rows.clone()).collect());
+                self.set_lineage(actual_lineage);
+            }
+        }
+        let all_written = self.wait_results()?;
+        for (index, written_list) in self.inputs.indexes.iter().zip(all_written) {
+            if written_list.len() != outputs.len() {
+                return Err(ErrorCode::Internal("index merger output count mismatch"));
+            }
+            for (out, written) in outputs.iter_mut().zip(written_list) {
+                index.apply_output(&mut out.meta.block_meta, written)?;
+            }
+        }
+        self.abort_checker.try_check_aborting()
+    }
+}
+
+/// Memory a query may still use for index merges: what is left under the process
+/// limit, capped by the query limit `query_mem`; 0 when neither is set.
+fn available_merge_memory(query_mem: usize) -> usize {
+    let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+    let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+    match (max_mem > 0, query_mem > 0) {
+        (true, true) => max_mem.saturating_sub(used_mem).min(query_mem),
+        (true, false) => max_mem.saturating_sub(used_mem),
+        (false, true) => query_mem,
+        (false, false) => 0,
+    }
+}
+
+/// Writer memory of each of `merges` index merges that run at once: a quarter of the
+/// memory left, split among them, at least 256 MiB; unlimited when no limit is set.
+pub fn index_merge_writer_budget(query_mem: usize, merges: usize) -> usize {
+    let task_budget = (available_merge_memory(query_mem) / 2) / merges.max(1);
+    if task_budget > 0 {
+        (task_budget / 2).max(256 << 20)
+    } else {
+        usize::MAX
     }
 }
 
@@ -348,35 +511,7 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
             .ok_or_else(|| {
                 ErrorCode::Internal("recluster index merge requires ReclusterIndexOutput")
             })?;
-        let mut rows = 0u64;
-        for origin in output.rows.iter() {
-            let source_rows = self
-                .state
-                .inputs
-                .source_rows
-                .get(origin.source as usize)
-                .copied()
-                .ok_or_else(|| {
-                    ErrorCode::Internal("recluster index lineage source out of range")
-                })?;
-            if origin.rows.start >= origin.rows.end || origin.rows.end > source_rows {
-                return Err(ErrorCode::Internal(
-                    "recluster index lineage row range out of bounds",
-                ));
-            }
-            rows += u64::from(origin.rows.end - origin.rows.start);
-        }
-        if output.meta.block_meta.row_count > u64::from(u32::MAX) {
-            return Err(ErrorCode::MemoryExceedsLimit(
-                "recluster index output exceeds UInt32 doc count",
-            ));
-        }
-        if rows != output.meta.block_meta.row_count {
-            return Err(ErrorCode::Internal(
-                "recluster index lineage row count mismatch",
-            ));
-        }
-        self.state.abort_checker.try_check_aborting()?;
+        self.state.check_output(&output)?;
         self.outputs.push(output);
         Ok(vec![])
     }
@@ -388,75 +523,7 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
             self.outputs.clear();
             return Ok(vec![]);
         }
-        self.state.abort_checker.try_check_aborting()?;
-        let expected: u64 = self
-            .state
-            .inputs
-            .source_rows
-            .iter()
-            .map(|&r| u64::from(r))
-            .sum();
-        let actual_rows: u64 = self
-            .outputs
-            .iter()
-            .map(|o| o.meta.block_meta.row_count)
-            .sum();
-        if actual_rows != expected {
-            self.state.abort();
-            return Err(ErrorCode::Internal("recluster index merge lost input rows"));
-        }
-        self.outputs.sort_unstable_by_key(|o| o.output_row);
-        let mut next_row = 0u64;
-        for out in &self.outputs {
-            if out.output_row != next_row {
-                self.state.abort();
-                return Err(ErrorCode::Internal(
-                    "recluster index output order has gaps or overlaps",
-                ));
-            }
-            next_row = next_row
-                .checked_add(out.meta.block_meta.row_count)
-                .ok_or_else(|| ErrorCode::Internal("recluster index output rows overflow"))?;
-        }
-        let mismatch = self
-            .state
-            .lineage
-            .lock()
-            .unwrap()
-            .outputs
-            .as_ref()
-            .map(|expected| {
-                expected.len() != self.outputs.len()
-                    || expected
-                        .iter()
-                        .zip(&self.outputs)
-                        .any(|(e, o)| !Arc::ptr_eq(e, &o.rows) && **e != *o.rows)
-            });
-        match mismatch {
-            Some(true) => {
-                self.state.abort();
-                return Err(ErrorCode::Internal(
-                    "early recluster index lineage differs from written outputs",
-                ));
-            }
-            Some(false) => {}
-            None => {
-                let actual_lineage =
-                    Arc::new(self.outputs.iter().map(|o| o.rows.clone()).collect());
-                self.state.set_lineage(actual_lineage);
-            }
-        }
-
-        let all_written = self.state.wait_results()?;
-        for (index, written_list) in self.state.inputs.indexes.iter().zip(all_written) {
-            if written_list.len() != self.outputs.len() {
-                return Err(ErrorCode::Internal("index merger output count mismatch"));
-            }
-            for (out, written) in self.outputs.iter_mut().zip(written_list) {
-                index.apply_output(&mut out.meta.block_meta, written)?;
-            }
-        }
-        self.state.abort_checker.try_check_aborting()?;
+        self.state.finish_outputs(&mut self.outputs)?;
         Ok(self
             .outputs
             .drain(..)

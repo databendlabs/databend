@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_base::runtime::Runtime;
@@ -26,7 +25,6 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
@@ -36,10 +34,12 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
+use databend_common_storages_fuse::operations::CompactIndexMerger;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
 use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
 use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
+use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
@@ -63,7 +63,6 @@ pub struct CompactSource {
     pub meta: PhysicalPlanMeta,
     pub parts: Partitions,
     pub table_info: TableInfo,
-    pub column_ids: HashSet<ColumnId>,
     pub table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -86,7 +85,6 @@ impl IPhysicalPlan for CompactSource {
             meta: self.meta.clone(),
             parts: self.parts.clone(),
             table_info: self.table_info.clone(),
-            column_ids: self.column_ids.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
         })
     }
@@ -191,19 +189,31 @@ impl IPhysicalPlan for CompactSource {
                 stream_ctx.clone(),
             )
         });
-        add_aggregate_state_reaggregate_transform(
+        let reaggregates = add_aggregate_state_reaggregate_transform(
             &mut builder.main_pipeline,
             table.engine(),
             table.schema().as_ref(),
         )?;
 
-        // sort
-        let cluster_stats_gen = table.cluster_gen_for_append(
+        // Re-aggregation merges rows, so the outputs have no lineage and index them again.
+        let index_merger = if reaggregates {
+            None
+        } else {
+            CompactIndexMerger::try_create(
+                builder.ctx.clone(),
+                table,
+                self.table_meta_timestamps,
+                max_threads,
+            )?
+        };
+        let cluster_stats_gen = table.cluster_gen_for_compact(
             builder.ctx.clone(),
             &mut builder.main_pipeline,
             thresholds,
-            None,
+            index_merger.clone(),
         )?;
+        // Any free serializer can take the next block, even from the same task.
+        builder.main_pipeline.resize(max_threads, true)?;
         builder.main_pipeline.add_transform(|input, output| {
             let proc = TransformSerializeBlock::try_create(
                 builder.ctx.clone(),
@@ -216,6 +226,12 @@ impl IPhysicalPlan for CompactSource {
             )?;
             proc.into_processor()
         })?;
+        if index_merger.is_some() {
+            builder.main_pipeline.try_resize(1)?;
+            builder
+                .main_pipeline
+                .add_accumulating_transformer(TransformCompactIndexJoin::default);
+        }
 
         if is_lazy {
             builder.main_pipeline.try_resize(1)?;
@@ -274,7 +290,6 @@ impl PhysicalPlanBuilder {
         let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
             parts,
             table_info: table_info.clone(),
-            column_ids: snapshot.schema.to_leaf_column_id_set(),
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });

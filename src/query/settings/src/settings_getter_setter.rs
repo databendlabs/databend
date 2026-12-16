@@ -911,6 +911,10 @@ impl Settings {
         self.try_get_u64("compact_max_block_selection")
     }
 
+    pub fn get_compact_newest_data_wait_secs(&self) -> Result<u64> {
+        self.try_get_u64("compact_newest_data_wait_secs")
+    }
+
     pub fn get_ddl_column_type_nullable(&self) -> Result<bool> {
         Ok(self.try_get_u64("ddl_column_type_nullable")? != 0)
     }

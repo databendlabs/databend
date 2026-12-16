@@ -405,6 +405,7 @@ impl IndexMerge {
             rows: outputs[output].clone(),
             output_row,
             merged_names: self.merged_names.clone(),
+            compact: None,
         })
     }
 }

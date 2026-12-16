@@ -13,27 +13,30 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
-use std::vec;
 
+use chrono::Utc;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::Runtime;
+use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::RetainedBlockMeta;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Scalar;
 use databend_common_metrics::storage::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::PartitionStatistics;
+use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
@@ -41,6 +44,10 @@ use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
+use super::compact_planner::PlanBlock;
+use super::compact_planner::PlanSlot;
+use super::compact_planner::UnitPlan;
+use super::compact_planner::plan_unit;
 use crate::TableContext;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
@@ -50,21 +57,23 @@ use crate::io::read::read_segment_stats;
 use crate::operations::CompactOptions;
 use crate::operations::acquire_task_permit;
 use crate::operations::common::BlockMetaIndex;
-use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::CompactBlockPartInfo;
 use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::SegmentIndex;
 use crate::statistics::ColumnDefaults;
+use crate::statistics::effective_cluster_level;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
-use crate::statistics::same_partition;
 use crate::statistics::sort_by_cluster_stats;
 
-type CompactTask = (usize, Vec<RetainedBlockMeta>, Option<VirtualColumnLayout>);
-
-#[derive(Clone)]
+/// Selects and plans block compaction.
+///
+/// The segments of the latest snapshot are taken from the newest, within the segment
+/// and imperfect block limits, into units by [`UnitCollector`]: consecutive segments of
+/// one partition that are not stable (all blocks perfect and at least
+/// `block_per_segment` blocks). Each unit is planned on its own by [`plan_unit`].
 pub struct BlockCompactMutator {
     pub ctx: Arc<dyn TableContext>,
     pub operator: Operator,
@@ -125,27 +134,29 @@ impl BlockCompactMutator {
             "[BLOCK-COMPACT] Compaction limits configured - segments: {}, blocks: {}",
             num_segment_limit, num_block_limit
         );
-
-        // Status.
         self.ctx
             .set_status_info("[BLOCK-COMPACT] Building compact tasks");
 
         let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
         let segments_io =
             SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
-        let mut checker = SegmentCompactChecker::new(self.thresholds);
-        checker.cluster_key_id = self
-            .cluster_key_info
-            .as_ref()
-            .map(ClusterKeyInfo::cluster_key_id);
-        checker.partition_key_count = self.partition_key_count;
-        checker.partition_key_id = self.partition_key_id;
+        let chunk_size = max_threads.max(1) * 4;
+        let wait = settings.get_compact_newest_data_wait_secs()?;
+        let quiet = wait == 0
+            || snapshot.timestamp.is_none_or(|committed| {
+                let age = Utc::now().signed_duration_since(committed).num_seconds();
+                age >= i64::try_from(wait).unwrap_or(i64::MAX)
+            });
+        let mut collector = UnitCollector::new(
+            self.thresholds,
+            self.partition_key_count,
+            self.partition_key_id,
+            num_segment_limit,
+            num_block_limit as u64,
+            quiet,
+        );
 
         let mut segment_idx = 0;
-        let mut is_end = false;
-        let mut stop_after_next = false;
-        let mut lazy_parts = Vec::new();
-        let chunk_size = max_threads * 4;
         for chunk in segment_locations.chunks(chunk_size) {
             // Read the segments information in parallel.
             let mut segment_infos = segments_io
@@ -174,36 +185,13 @@ impl BlockCompactMutator {
                 });
             }
 
-            // Check the segment to be compacted.
-            // Size of compacted segment should be in range R == [threshold, 2 * threshold]
             for (segment_idx, compact_segment) in segment_infos.into_iter() {
-                let segments_vec = checker.add(segment_idx, compact_segment);
-                for segments in segments_vec {
-                    checker.generate_part(segments, &mut lazy_parts);
-                }
-
-                if stop_after_next {
-                    is_end = true;
+                collector.add(segment_idx, compact_segment);
+                if collector.done {
                     break;
-                }
-
-                match checker.is_limit_reached(num_segment_limit, num_block_limit) {
-                    CompactLimitState::Continue => {}
-                    CompactLimitState::ReachedBlockLimit => {
-                        // When the block limit is reached, we allow one more iteration
-                        // to include the next segment in compaction.
-                        // This "+1" behavior ensures that previously un-compacted segments
-                        // near the boundary are not skipped due to strict block counting.
-                        stop_after_next = true;
-                    }
-                    CompactLimitState::ReachedSegmentLimit => {
-                        is_end = true;
-                        break;
-                    }
                 }
             }
 
-            // Status.
             {
                 let status = format!(
                     "[BLOCK-COMPACT] Processed segment files: {}/{}, elapsed: {:?}",
@@ -213,57 +201,52 @@ impl BlockCompactMutator {
                 );
                 self.ctx.set_status_info(&status);
             }
-
-            if is_end || segment_idx >= num_segment_limit {
+            if collector.done {
                 break;
             }
         }
+        let units = collector.finish();
 
-        // finalize the compaction.
-        checker.finalize(&mut lazy_parts);
-
-        // Status.
         let elapsed_time = start.elapsed();
         self.ctx.set_status_info(&format!(
-            "[BLOCK-COMPACT] Built lazy compact parts: {}, segments to compact: {}, elapsed: {:?}",
-            lazy_parts.len(),
-            checker.compacted_segment_cnt,
+            "[BLOCK-COMPACT] Built compact units: {}, elapsed: {:?}",
+            units.len(),
             elapsed_time
         ));
         metrics_inc_compact_block_build_lazy_part_milliseconds(elapsed_time.as_millis() as u64);
 
         let cluster = self.ctx.get_cluster();
-        let partitions =
-            if cluster.is_empty() || lazy_parts.len() < cluster.nodes.len() * max_threads {
-                Partitions::create(
-                    PartitionsShuffleKind::Mod,
-                    BlockCompactMutator::build_compact_tasks(
-                        self.ctx.clone(),
-                        self.operator.clone(),
-                        self.cluster_key_info.clone(),
-                        self.partition_key_count,
-                        self.partition_key_id,
-                        self.thresholds,
-                        self.virtual_column_layout_policy,
-                        lazy_parts,
-                        Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
-                    )
-                    .await?,
+        // Distribute planning only when there is at least one unit per worker thread.
+        let partitions = if cluster.is_empty() || units.len() < cluster.nodes.len() * max_threads {
+            Partitions::create(
+                PartitionsShuffleKind::Mod,
+                BlockCompactMutator::build_compact_tasks(
+                    self.ctx.clone(),
+                    self.operator.clone(),
+                    self.cluster_key_info.clone(),
+                    self.partition_key_count,
+                    self.partition_key_id,
+                    self.thresholds,
+                    self.virtual_column_layout_policy,
+                    units,
+                    Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
                 )
-            } else {
-                Partitions::create(
-                    PartitionsShuffleKind::Mod,
-                    lazy_parts
-                        .into_iter()
-                        .map(|part| {
-                            CompactLazyPartInfo::create(part.segment_indices, part.compact_segments)
-                        })
-                        .collect(),
-                )
-            };
+                .await?,
+            )
+        } else {
+            Partitions::create(
+                PartitionsShuffleKind::Mod,
+                units
+                    .into_iter()
+                    .map(|unit| Arc::new(Box::new(unit) as Box<dyn PartInfo>))
+                    .collect(),
+            )
+        };
         Ok(partitions)
     }
 
+    /// Plans `units` into the parts of the compaction: the rewrite tasks, and the layout
+    /// of each segment written again.
     #[async_backtrace::framed]
     #[allow(clippy::too_many_arguments)]
     pub async fn build_compact_tasks(
@@ -274,7 +257,7 @@ impl BlockCompactMutator {
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
-        lazy_parts: Vec<CompactLazyPartInfo>,
+        units: Vec<CompactLazyPartInfo>,
         column_defaults: Arc<ColumnDefaults>,
     ) -> Result<Vec<PartInfoPtr>> {
         let start = Instant::now();
@@ -282,663 +265,668 @@ impl BlockCompactMutator {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_concurrency = std::cmp::max(max_threads * 2, 10);
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
-        let cache_policy = ctx.cache_policy();
-        let total_segments: usize = lazy_parts.iter().map(|p| p.compact_segments.len()).sum();
-        let decode_runtime = (total_segments > 1)
-            .then(|| {
-                Runtime::with_worker_threads(
-                    max_threads.max(1).min(total_segments),
-                    Some("compact-block-meta".to_owned()),
-                )
-                .map(Arc::new)
-            })
-            .transpose()?;
-
-        let total_parts = lazy_parts.len();
-        let mut remain = total_parts % max_threads;
-        let batch_size = total_parts / max_threads;
-        let mut works = Vec::with_capacity(max_threads);
-        let mut lazy_parts = lazy_parts.into_iter();
-        let mut remaining_parts = total_parts;
-        while remaining_parts > 0 {
-            let gap_size = std::cmp::min(1, remain);
-            let current_batch_size = batch_size + gap_size;
-            remain -= gap_size;
-            remaining_parts -= current_batch_size;
-
-            let semaphore = semaphore.clone();
-            let decode_runtime = decode_runtime.clone();
-            let dal = dal.clone();
-
-            let cluster_key_info = cluster_key_info.clone();
-            let column_defaults = column_defaults.clone();
-            let batch = lazy_parts
-                .by_ref()
-                .take(current_batch_size)
-                .collect::<Vec<_>>();
-            works.push(async move {
-                let mut res = vec![];
-                for lazy_part in batch {
-                    let mut builder = CompactTaskBuilder::new(
-                        dal.clone(),
-                        cache_policy,
-                        cluster_key_info.clone(),
-                        partition_key_count,
-                        partition_key_id,
-                        thresholds,
-                        virtual_column_layout_policy,
-                        column_defaults.clone(),
-                    );
-                    let parts = builder
-                        .build_tasks(
-                            lazy_part.segment_indices,
-                            lazy_part.compact_segments,
-                            semaphore.clone(),
-                            decode_runtime.clone(),
-                        )
-                        .await?;
-                    res.extend(parts);
-                }
-                Ok::<_, ErrorCode>(res)
-            });
-        }
-
-        match futures::future::try_join_all(works).await {
-            Err(e) => Err(ErrorCode::StorageOther(format!(
-                "[BLOCK-COMPACT] Failed to build compact tasks: {}",
-                e
-            ))),
-            Ok(res) => {
-                let parts = res.into_iter().flatten().collect::<Vec<_>>();
-                // Status.
-                {
-                    let elapsed_time = start.elapsed();
-                    ctx.set_status_info(&format!(
-                        "[BLOCK-COMPACT] Built compact parts: {}, elapsed: {:?}",
-                        parts.len(),
-                        elapsed_time,
-                    ));
-                    metrics_inc_compact_block_build_task_milliseconds(
-                        elapsed_time.as_millis() as u64
-                    );
-                }
-                Ok(parts)
-            }
-        }
-    }
-}
-
-// CompactLimitState indicates the current compaction progress state.
-pub enum CompactLimitState {
-    /// Continue collecting more segments and blocks.
-    Continue,
-    /// Hit the block threshold — take one more segment before stopping.
-    ReachedBlockLimit,
-    /// Hit the segment threshold — stop immediately.
-    ReachedSegmentLimit,
-}
-
-pub struct SegmentCompactChecker {
-    thresholds: BlockThresholds,
-    cluster_key_id: Option<u32>,
-    partition_key_count: usize,
-    partition_key_id: Option<u32>,
-    segments: Vec<(SegmentIndex, Arc<CompactSegmentInfo>)>,
-    total_block_count: u64,
-
-    compacted_segment_cnt: usize,
-    compacted_imperfect_block_cnt: u64,
-}
-
-impl SegmentCompactChecker {
-    pub fn new(thresholds: BlockThresholds) -> Self {
-        Self {
-            segments: vec![],
-            total_block_count: 0,
+        let total_segments: usize = units.iter().map(|u| u.compact_segments.len()).sum();
+        let decode_runtime = Arc::new(Runtime::with_worker_threads(
+            max_threads.max(1).min(total_segments.max(1)),
+            Some("compact-block-meta".to_owned()),
+        )?);
+        let planner = UnitPlanner {
+            dal,
+            cache_policy: ctx.cache_policy(),
+            cluster_key_info,
+            partition_key_count,
+            partition_key_id,
             thresholds,
-            cluster_key_id: None,
-            partition_key_count: 0,
-            partition_key_id: None,
-            compacted_segment_cnt: 0,
-            compacted_imperfect_block_cnt: 0,
-        }
-    }
-
-    fn check_not_need_compact(&self, summary: &Statistics) -> bool {
-        if summary.block_count == 1 {
-            return true;
-        }
-
-        let avg_rows = (summary.row_count / summary.block_count) as usize;
-        let avg_uncompressed = (summary.uncompressed_byte_size / summary.block_count) as usize;
-        let avg_compressed = (summary.compressed_byte_size / summary.block_count) as usize;
-
-        summary.perfect_block_count == summary.block_count
-            && self
-                .thresholds
-                .check_perfect_block(avg_rows, avg_uncompressed, avg_compressed)
-    }
-
-    fn check_for_compact(&mut self, segments: &[(SegmentIndex, Arc<CompactSegmentInfo>)]) -> bool {
-        if segments.is_empty() {
-            return false;
-        }
-
-        if segments.len() == 1 && self.check_not_need_compact(&segments[0].1.summary) {
-            return false;
-        }
-
-        self.compacted_segment_cnt += segments.len();
-        self.compacted_imperfect_block_cnt += segments
-            .iter()
-            .map(|(_, info)| info.summary.block_count - info.summary.perfect_block_count)
-            .sum::<u64>();
-        true
-    }
-
-    pub fn add(
-        &mut self,
-        idx: SegmentIndex,
-        segment: Arc<CompactSegmentInfo>,
-    ) -> Vec<Vec<(SegmentIndex, Arc<CompactSegmentInfo>)>> {
-        let block_per_segment = self.thresholds.block_per_segment as u64;
-
-        let mut output = Vec::new();
-        if let Some((_, previous)) = self.segments.last()
-            && !same_partition(
-                previous.summary.partition_stats.as_ref(),
-                segment.summary.partition_stats.as_ref(),
-                self.partition_key_count,
-                self.partition_key_id,
-            )
-        {
-            output.push(std::mem::take(&mut self.segments));
-            self.total_block_count = 0;
-        }
-
-        self.total_block_count += segment.summary.block_count;
-        self.segments.push((idx, segment));
-
-        if self.total_block_count < block_per_segment {
-            return output;
-        }
-
-        let mut threshold_output = if self.total_block_count >= 2 * block_per_segment {
-            let trivial = vec![self.segments.pop().unwrap()];
-            if self.segments.is_empty() {
-                vec![trivial]
-            } else {
-                vec![std::mem::take(&mut self.segments), trivial]
-            }
-        } else {
-            vec![std::mem::take(&mut self.segments)]
+            virtual_column_layout_policy,
+            column_defaults,
+            newest_data_wait_secs: ctx.get_settings().get_compact_newest_data_wait_secs()?,
         };
 
-        self.total_block_count = 0;
-        output.append(&mut threshold_output);
-        output
-    }
+        let handles = units
+            .into_iter()
+            .map(|unit| planner.plan(unit, semaphore.clone(), decode_runtime.clone()));
+        let parts = futures::future::try_join_all(handles)
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "[BLOCK-COMPACT] Failed to build compact tasks: {}",
+                    e
+                ))
+            })?
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
 
-    pub fn generate_part(
-        &mut self,
-        segments: Vec<(SegmentIndex, Arc<CompactSegmentInfo>)>,
-        parts: &mut Vec<CompactLazyPartInfo>,
-    ) {
-        if !segments.is_empty() && self.check_for_compact(&segments) {
-            let (segment_indices, compact_segments) = segments.into_iter().unzip();
-            parts.push(CompactLazyPartInfo {
-                segment_indices,
-                compact_segments,
-            });
-        }
-    }
-
-    pub fn finalize(&mut self, parts: &mut Vec<CompactLazyPartInfo>) {
-        let final_segments = std::mem::take(&mut self.segments);
-        self.generate_part(final_segments, parts);
-    }
-
-    /// Check if compaction limit is reached.
-    pub fn is_limit_reached(
-        &self,
-        num_segment_limit: usize,
-        num_block_limit: usize,
-    ) -> CompactLimitState {
-        // Stop immediately if the number of compacted segments reaches limit
-        if self.compacted_segment_cnt + self.segments.len() >= num_segment_limit {
-            return CompactLimitState::ReachedSegmentLimit;
-        }
-
-        // Count the total number of imperfect blocks (those that still need compaction).
-        let compacted_imperfect_block_cnt =
-            self.segments
-                .iter()
-                .fold(self.compacted_imperfect_block_cnt, |mut acc, (_, info)| {
-                    acc += info.summary.block_count - info.summary.perfect_block_count;
-                    acc
-                });
-        // If the imperfect block count exceeds the limit, signal "take one more".
-        if compacted_imperfect_block_cnt >= num_block_limit as u64 {
-            CompactLimitState::ReachedBlockLimit
-        } else {
-            CompactLimitState::Continue
-        }
+        let elapsed_time = start.elapsed();
+        ctx.set_status_info(&format!(
+            "[BLOCK-COMPACT] Built compact parts: {}, elapsed: {:?}",
+            parts.len(),
+            elapsed_time,
+        ));
+        metrics_inc_compact_block_build_task_milliseconds(elapsed_time.as_millis() as u64);
+        Ok(parts)
     }
 }
 
-struct CompactTaskBuilder {
+/// The partition its statistics tell: no values without PARTITION BY, `None` when the
+/// statistics do not tell.
+fn partition_of(
+    stats: Option<&PartitionStatistics>,
+    partition_key_count: usize,
+    partition_key_id: Option<u32>,
+) -> Option<&[Scalar]> {
+    if partition_key_count == 0 {
+        return Some(&[]);
+    }
+    partition_values(stats, partition_key_count, partition_key_id)
+}
+
+/// Collects units in snapshot scan order, with clustered batches sorted by key.
+///
+/// A unit is consecutive segments of one partition that are not stable, up to about
+/// `block_per_segment` output blocks; a stable segment ends it. A unit that does not
+/// make a segment of its own borrows one stable segment next to it, the older if any, so
+/// that its blocks can merge into a full block or its segment into a full one; the unit
+/// that starts at the first segment of its partition does so only once the table is
+/// `quiet`. A stable segment is lent to one unit.
+struct UnitCollector {
+    thresholds: BlockThresholds,
+    partition_key_count: usize,
+    partition_key_id: Option<u32>,
+    segment_limit: usize,
+    block_limit: u64,
+    /// No write started within `compact_newest_data_wait_secs`. Known and accepted: the
+    /// snapshot time only approximates block ages, so the last blocks of a long write may
+    /// still wait in the planner while their segment is laid out with the stable one once.
+    quiet: bool,
+    /// Keep an entry even after lending a stable segment: the partition has been seen.
+    partitions: HashMap<Vec<Scalar>, PartitionState>,
+    units: Vec<CompactLazyPartInfo>,
+    taken_segments: usize,
+    taken_imperfect_blocks: u64,
+    /// The imperfect block limit is reached: one more segment is taken, so that the
+    /// segments near the limit are not left apart.
+    one_more: bool,
+    /// A limit is reached: the segments older than the last one are not read.
+    done: bool,
+}
+
+/// A segment of the snapshot, with its index.
+type IndexedSegment = (SegmentIndex, Arc<CompactSegmentInfo>);
+
+#[derive(Default)]
+struct PartitionState {
+    open: Option<OpenUnit>,
+    /// The last stable neighbor, unless already lent.
+    newer_stable: Option<IndexedSegment>,
+    /// Index in `units` of a size-limited unit that can take a small remainder.
+    cut: Option<usize>,
+}
+
+struct OpenUnit {
+    /// In scan order.
+    segments: Vec<IndexedSegment>,
+    newest: bool,
+    newer_stable: Option<IndexedSegment>,
+    /// Size of its segments, and their blocks.
+    size: BlockSize,
+    block_count: usize,
+}
+
+impl UnitCollector {
+    fn new(
+        thresholds: BlockThresholds,
+        partition_key_count: usize,
+        partition_key_id: Option<u32>,
+        segment_limit: usize,
+        block_limit: u64,
+        quiet: bool,
+    ) -> Self {
+        Self {
+            thresholds,
+            partition_key_count,
+            partition_key_id,
+            segment_limit,
+            block_limit,
+            quiet,
+            partitions: HashMap::new(),
+            units: Vec::new(),
+            taken_segments: 0,
+            taken_imperfect_blocks: 0,
+            one_more: false,
+            done: false,
+        }
+    }
+
+    /// A segment of only perfect blocks and at least `block_per_segment` of them. The
+    /// perfect count was taken with the thresholds of the write, so its blocks must also
+    /// be full on average under the current ones.
+    fn is_stable(&self, segment: &CompactSegmentInfo) -> bool {
+        let summary = &segment.summary;
+        let blocks = summary.block_count.max(1);
+        summary.perfect_block_count == summary.block_count
+            && summary.block_count as usize >= self.thresholds.block_per_segment.max(1)
+            && self.thresholds.is_full(BlockSize::new(
+                (summary.row_count / blocks) as usize,
+                (summary.uncompressed_byte_size / blocks) as usize,
+                (summary.compressed_byte_size / blocks) as usize,
+            ))
+    }
+
+    /// Blocks `unit` would hold once compacted, about: as many full blocks as its data
+    /// makes, at most its blocks. It may count more than the plan, which keeps full blocks
+    /// whole and fills small ones block by block, so a unit may end with fewer than
+    /// `block_per_segment` blocks.
+    fn blocks_after(&self, unit: &OpenUnit) -> usize {
+        let (blocks, _) = self.thresholds.compact_split(unit.size);
+        blocks.min(unit.block_count)
+    }
+
+    /// The partition of `segment`; `None` when its statistics do not tell, which makes it
+    /// a unit alone, planned by the partitions of its blocks.
+    fn partition_key(&self, segment: &CompactSegmentInfo) -> Option<Vec<Scalar>> {
+        partition_of(
+            segment.summary.partition_stats.as_ref(),
+            self.partition_key_count,
+            self.partition_key_id,
+        )
+        .map(<[Scalar]>::to_vec)
+    }
+
+    fn take(&mut self, segment: &CompactSegmentInfo) {
+        self.taken_segments += 1;
+        self.taken_imperfect_blocks += segment
+            .summary
+            .block_count
+            .saturating_sub(segment.summary.perfect_block_count);
+        if self.taken_segments >= self.segment_limit {
+            self.done = true;
+        } else if self.taken_imperfect_blocks >= self.block_limit {
+            self.one_more = true;
+        }
+    }
+
+    fn emit(&mut self, segments: Vec<IndexedSegment>, newest: bool) {
+        let (segment_indices, compact_segments) = segments.into_iter().unzip();
+        self.units.push(CompactLazyPartInfo {
+            segment_indices,
+            compact_segments,
+            newest,
+        });
+    }
+
+    /// Close a unit at a size limit, stable neighbor or end of scan.
+    /// Returns whether the unit borrowed `older`.
+    fn close(
+        &mut self,
+        cut: Option<usize>,
+        mut unit: OpenUnit,
+        older: Option<IndexedSegment>,
+    ) -> bool {
+        let small = self.blocks_after(&unit) < self.thresholds.block_per_segment;
+        if let Some(position) = cut
+            && small
+        {
+            let newer = &mut self.units[position];
+            for (index, segment) in unit.segments {
+                newer.segment_indices.push(index);
+                newer.compact_segments.push(segment);
+            }
+            return false;
+        }
+        let borrows = small && (!unit.newest || self.quiet);
+        let mut lent = false;
+        if borrows {
+            match (older, unit.newer_stable.take()) {
+                (Some(older), _) => {
+                    unit.segments.push(older);
+                    lent = true;
+                }
+                // The oldest data of the partition: borrow the newer one instead.
+                (None, Some(newer)) if !self.done => unit.segments.insert(0, newer),
+                _ => {}
+            }
+        }
+        self.emit(unit.segments, unit.newest);
+        lent
+    }
+
+    fn add(&mut self, index: SegmentIndex, segment: Arc<CompactSegmentInfo>) {
+        debug_assert!(!self.done);
+        let last = self.one_more;
+        self.add_segment(index, segment);
+        if last {
+            self.done = true;
+        }
+    }
+
+    fn add_segment(&mut self, index: SegmentIndex, segment: Arc<CompactSegmentInfo>) {
+        let stable = self.is_stable(&segment);
+        let Some(key) = self.partition_key(&segment) else {
+            if !stable {
+                self.take(&segment);
+                self.emit(vec![(index, segment)], false);
+            }
+            return;
+        };
+        let previous = self.partitions.remove(&key);
+        let first = previous.is_none();
+        let mut state = previous.unwrap_or_default();
+
+        if stable {
+            let lent = state.open.take().is_some_and(|unit| {
+                self.close(state.cut.take(), unit, Some((index, segment.clone())))
+            });
+            state.newer_stable = (!lent).then_some((index, segment));
+            self.partitions.insert(key, state);
+            return;
+        }
+
+        // A unit of `block_per_segment` blocks ends before the next segment.
+        if state
+            .open
+            .as_ref()
+            .is_some_and(|unit| self.blocks_after(unit) >= self.thresholds.block_per_segment)
+        {
+            let unit = state.open.take().unwrap();
+            self.close(state.cut.take(), unit, None);
+            state.cut = Some(self.units.len() - 1);
+        }
+        let summary = &segment.summary;
+        let size = BlockSize::new(
+            summary.row_count as usize,
+            summary.uncompressed_byte_size as usize,
+            summary.compressed_byte_size as usize,
+        );
+        let block_count = summary.block_count as usize;
+        let unit = state.open.get_or_insert_with(|| OpenUnit {
+            segments: Vec::new(),
+            newest: first,
+            newer_stable: state.newer_stable.take(),
+            size: BlockSize::default(),
+            block_count: 0,
+        });
+        self.take(&segment);
+        unit.segments.push((index, segment));
+        unit.size += size;
+        unit.block_count += block_count;
+        self.partitions.insert(key, state);
+    }
+
+    fn finish(mut self) -> Vec<CompactLazyPartInfo> {
+        for state in std::mem::take(&mut self.partitions).into_values() {
+            if let Some(unit) = state.open {
+                self.close(state.cut, unit, None);
+            }
+        }
+        self.units
+            .sort_by_key(|unit| unit.segment_indices.first().copied());
+        self.units
+    }
+}
+
+/// Plans one unit into parts.
+struct UnitPlanner {
     dal: Operator,
-    // How the segment statistics are read: the policy of the compaction.
     cache_policy: CachePolicy,
     cluster_key_info: Option<ClusterKeyInfo>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     thresholds: BlockThresholds,
     virtual_column_layout_policy: VirtualColumnLayoutPolicy,
-
-    blocks: Vec<RetainedBlockMeta>,
-    total_rows: usize,
-    total_size: usize,
-    total_compressed: usize,
-    virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
     column_defaults: Arc<ColumnDefaults>,
+    /// Age window for a trailing run to wait instead of absorbing a full block; 0 disables it.
+    newest_data_wait_secs: u64,
 }
 
-enum TailMergeSource {
-    None,
-    UnchangedBlock(RetainedBlockMeta),
-    CompactTask,
+/// The persisted statistics of a segment, read block by block without copying them. As in
+/// `SegmentStatistics::align_to_blocks`, a list without one entry per block counts as empty.
+struct SegmentBlockStats {
+    stats: Arc<SegmentStatistics>,
+    block_count: usize,
 }
 
-impl CompactTaskBuilder {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        dal: Operator,
-        cache_policy: CachePolicy,
-        cluster_key_info: Option<ClusterKeyInfo>,
-        partition_key_count: usize,
-        partition_key_id: Option<u32>,
-        thresholds: BlockThresholds,
-        virtual_column_layout_policy: VirtualColumnLayoutPolicy,
-        column_defaults: Arc<ColumnDefaults>,
-    ) -> Self {
-        Self {
-            dal,
-            cache_policy,
-            cluster_key_info,
-            partition_key_count,
-            partition_key_id,
-            thresholds,
-            virtual_column_layout_policy,
-            blocks: vec![],
-            total_rows: 0,
-            total_size: 0,
-            total_compressed: 0,
-            virtual_schemas: Vec::new(),
-            column_defaults,
-        }
+impl SegmentBlockStats {
+    fn try_create(stats: Arc<SegmentStatistics>, block_count: usize) -> Result<Self> {
+        stats.check_block_count(block_count)?;
+        Ok(Self { stats, block_count })
     }
 
-    fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-
-    fn take_blocks(&mut self) -> Vec<RetainedBlockMeta> {
-        self.total_rows = 0;
-        self.total_size = 0;
-        self.total_compressed = 0;
-        std::mem::take(&mut self.blocks)
-    }
-
-    fn add(&mut self, block: &RetainedBlockMeta) -> (bool, bool) {
-        let block_meta = &block.block_meta;
-        let total_rows = self.total_rows + block_meta.row_count as usize;
-        let total_size = self.total_size + block_meta.block_size as usize;
-        let total_compressed = self.total_compressed + block_meta.file_size as usize;
-        if !self.check_large_enough(total_rows, total_size, total_compressed) {
-            // blocks < N
-            self.blocks.push(block.clone());
-            self.total_rows = total_rows;
-            self.total_size = total_size;
-            self.total_compressed = total_compressed;
-            (false, false)
-        } else if self.check_for_compact(total_rows, total_size, total_compressed) {
-            // N <= blocks < 2N
-            self.blocks.push(block.clone());
-            (false, true)
+    fn hll(&self, block: usize) -> RawBlockHLL {
+        if self.stats.block_hlls.len() == self.block_count {
+            self.stats.block_hlls[block].clone()
         } else {
-            // blocks >= 2N
-            (true, !self.is_empty())
+            RawBlockHLL::default()
         }
     }
 
-    fn check_large_enough(
-        &self,
-        total_rows: usize,
-        total_size: usize,
-        total_compressed: usize,
-    ) -> bool {
-        self.thresholds.check_large_enough(total_rows, total_size)
-            || total_compressed >= self.thresholds.min_compressed_per_block
-    }
-
-    fn check_for_compact(
-        &self,
-        total_rows: usize,
-        total_size: usize,
-        total_compressed: usize,
-    ) -> bool {
-        self.thresholds.check_for_compact(total_rows, total_size)
-            && total_compressed < 2 * self.thresholds.min_compressed_per_block
-    }
-
-    fn build_task(
-        &self,
-        tasks: &mut VecDeque<CompactTask>,
-        unchanged_blocks: &mut Vec<(BlockIndex, RetainedBlockMeta)>,
-        block_idx: &mut BlockIndex,
-        blocks: Vec<RetainedBlockMeta>,
-    ) -> TailMergeSource {
-        let index = *block_idx;
-        *block_idx += 1;
-
-        if blocks.len() == 1 {
-            let block = blocks[0].clone();
-            unchanged_blocks.push((index, block.clone()));
-            TailMergeSource::UnchangedBlock(block)
+    fn top_n(&self, block: usize) -> BlockTopN {
+        if self.stats.block_top_ns.len() == self.block_count {
+            self.stats.block_top_ns[block].clone()
         } else {
-            let mut planner = VirtualColumnLayoutPlanner::create(self.virtual_column_layout_policy);
-            let mut grouped = HashMap::<usize, Vec<&BlockMeta>>::new();
-            for block in &blocks {
-                grouped
-                    .entry(block.virtual_schema_index)
-                    .or_default()
-                    .push(block.block_meta.as_ref());
-            }
-            for (schema_index, blocks) in grouped {
-                planner.add_blocks(self.virtual_schemas[schema_index].as_deref(), blocks);
-            }
-            let layout = planner.build();
-            tasks.push_back((index, blocks, layout));
-            TailMergeSource::CompactTask
+            BlockTopN::default()
         }
     }
+}
 
-    fn can_start_compact(&self, block_meta: &BlockMeta) -> bool {
-        let Some(cluster_key_info) = self.cluster_key_info.as_ref() else {
-            return true;
-        };
-        match block_meta.cluster_stats.as_ref() {
-            Some(stats) if stats.cluster_key_id == cluster_key_info.cluster_key_id() => {
-                stats.level == 0
-            }
-            _ => true,
-        }
-    }
+/// A decoded segment and its snapshot index.
+struct UnitSegment {
+    index: SegmentIndex,
+    info: Arc<CompactSegmentInfo>,
+    blocks: Vec<Arc<BlockMeta>>,
+}
 
-    fn flush_pending(
-        &mut self,
-        tasks: &mut VecDeque<CompactTask>,
-        unchanged_blocks: &mut Vec<(BlockIndex, RetainedBlockMeta)>,
-        block_idx: &mut BlockIndex,
-    ) -> TailMergeSource {
-        if self.is_empty() {
-            TailMergeSource::None
-        } else {
-            let blocks = self.take_blocks();
-            self.build_task(tasks, unchanged_blocks, block_idx, blocks)
-        }
-    }
-
-    // Select the row_count >= min_rows_per_block or block_size >= max_bytes_per_block
-    // as the perfect_block condition(N for short). Gets a set of segments, iterates
-    // through the blocks, and finds the blocks >= N and blocks < 2N as a task.
-    async fn build_tasks(
-        &mut self,
-        segment_indices: Vec<usize>,
-        compact_segments: Vec<Arc<CompactSegmentInfo>>,
+impl UnitPlanner {
+    async fn plan(
+        &self,
+        unit: CompactLazyPartInfo,
         semaphore: Arc<Semaphore>,
-        decode_runtime: Option<Arc<Runtime>>,
+        decode_runtime: Arc<Runtime>,
     ) -> Result<Vec<PartInfoPtr>> {
-        let mut block_idx = 0;
-        // Tracks the last output that can be merged back with the final tail.
-        let mut tail_merge_source = TailMergeSource::None;
-        let mut unchanged_blocks = Vec::new();
-        let mut removed_segment_summary = Statistics::default();
+        let newest = unit.newest;
+        let segments = self.decode(unit, &semaphore, decode_runtime).await?;
+        let (layout, blocks) = self.plan_blocks(&segments);
+        let plan = plan_unit(&blocks, segments.len(), newest, &self.thresholds);
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        let segment_stats = self
+            .read_stats(&segments, &layout, &plan, &semaphore)
+            .await?;
+        self.place(&segments, &layout, &segment_stats, &plan)
+    }
 
-        // Fetch optional segment statistics files concurrently on GlobalIORuntime (pure IO),
-        // then decode `block_metas()` and align statistics in parallel on `decode_runtime`.
-        let runtime = GlobalIORuntime::instance();
-        let segments: Vec<Arc<CompactSegmentInfo>> = compact_segments.into_iter().rev().collect();
-        let mut stats_handlers = Vec::new();
-        for (idx, segment) in segments.iter().enumerate() {
-            if let Some(loc) = segment.summary.additional_stats_loc() {
+    /// Decode block metadata in parallel and return segments in reverse scan order.
+    async fn decode(
+        &self,
+        unit: CompactLazyPartInfo,
+        semaphore: &Arc<Semaphore>,
+        decode_runtime: Arc<Runtime>,
+    ) -> Result<Vec<UnitSegment>> {
+        let mut handles = Vec::with_capacity(unit.compact_segments.len());
+        for (index, info) in unit
+            .segment_indices
+            .into_iter()
+            .zip(unit.compact_segments)
+            .rev()
+        {
+            let permit = acquire_task_permit(semaphore.clone()).await?;
+            handles.push(decode_runtime.spawn(async move {
+                let _permit = permit;
+                let blocks = info.block_metas()?;
+                Ok::<_, ErrorCode>(UnitSegment {
+                    index,
+                    info,
+                    blocks,
+                })
+            }));
+        }
+        futures::future::try_join_all(handles)
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "[BLOCK-COMPACT] Failed to decode segment block metas: {}",
+                    e
+                ))
+            })?
+            .into_iter()
+            .collect()
+    }
+
+    /// Build planner inputs and their source positions in write or cluster key order.
+    fn plan_blocks(&self, segments: &[UnitSegment]) -> (Vec<(usize, usize)>, Vec<PlanBlock>) {
+        let mut layout: Vec<(usize, usize)> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(seg, segment)| (0..segment.blocks.len()).map(move |blk| (seg, blk)))
+            .collect();
+        let cluster_key_id = self
+            .cluster_key_info
+            .as_ref()
+            .map(ClusterKeyInfo::cluster_key_id);
+        if let Some(id) = cluster_key_id {
+            layout.sort_by(|a, b| {
+                sort_by_cluster_stats(
+                    segments[a.0].blocks[a.1].cluster_stats.as_ref(),
+                    segments[b.0].blocks[b.1].cluster_stats.as_ref(),
+                    id,
+                )
+            });
+        }
+        // A block is recent when written within the wait, by the time the writer recorded.
+        // A block without one was written by an old version, long ago; one written after
+        // now, by a node whose clock runs ahead, counts as recent.
+        let now = Utc::now();
+        let wait = i64::try_from(self.newest_data_wait_secs).unwrap_or(i64::MAX);
+        let recent = |meta: &BlockMeta| {
+            wait > 0
+                && meta
+                    .create_on
+                    .is_some_and(|written| now.signed_duration_since(written).num_seconds() < wait)
+        };
+        // A block is of a partition by its own statistics: a segment whose statistics do not
+        // tell, as one written before PARTITION BY, may hold rows of several. Consecutive
+        // blocks of one partition are planned together; a block of unknown partition is
+        // left as it is and separates its neighbors.
+        let mut blocks: Vec<PlanBlock> = Vec::with_capacity(layout.len());
+        let mut partition = 0;
+        let mut previous: Option<&[Scalar]> = None;
+        for &(seg, blk) in &layout {
+            let meta = &segments[seg].blocks[blk];
+            let values = partition_of(
+                meta.partition_stats.as_ref(),
+                self.partition_key_count,
+                self.partition_key_id,
+            );
+            if values.is_none() || values != previous {
+                partition += 1;
+            }
+            previous = values;
+            blocks.push(PlanBlock {
+                segment: seg,
+                size: meta.size(),
+                compactable: values.is_some()
+                    && effective_cluster_level(meta.cluster_stats.as_ref(), cluster_key_id) == 0,
+                partition,
+                recent: recent(meta),
+            });
+        }
+        (layout, blocks)
+    }
+
+    /// The block HLLs and top-n of the segments laid out again, for the blocks they keep.
+    async fn read_stats(
+        &self,
+        segments: &[UnitSegment],
+        layout: &[(usize, usize)],
+        plan: &UnitPlan,
+        semaphore: &Arc<Semaphore>,
+    ) -> Result<Vec<Option<SegmentBlockStats>>> {
+        let mut needed = vec![false; segments.len()];
+        for group in &plan.groups {
+            for slot in group.outputs.iter().flatten() {
+                if let PlanSlot::Kept(pos) = *slot {
+                    needed[layout[pos].0] = true;
+                }
+            }
+        }
+        let mut stats_handles = Vec::new();
+        for (seg, segment) in segments.iter().enumerate() {
+            if !needed[seg] {
+                continue;
+            }
+            if let Some(loc) = segment.info.summary.additional_stats_loc() {
                 let permit = acquire_task_permit(semaphore.clone()).await?;
-                let op = self.dal.clone();
+                let dal = self.dal.clone();
                 let cache_policy = self.cache_policy;
-                stats_handlers.push(runtime.spawn(async move {
+                stats_handles.push(GlobalIORuntime::instance().spawn(async move {
                     let _permit = permit;
-                    let stats = read_segment_stats(op, loc, cache_policy).await?;
-                    Ok::<_, ErrorCode>((idx, stats))
+                    let stats = read_segment_stats(dal, loc, cache_policy).await?;
+                    Ok::<_, ErrorCode>((seg, stats))
                 }));
             }
         }
-        let fetched_stats = futures::future::try_join_all(stats_handlers)
+        let mut segment_stats: Vec<Option<SegmentBlockStats>> =
+            (0..segments.len()).map(|_| None).collect();
+        for res in futures::future::try_join_all(stats_handles)
             .await
             .map_err(|e| {
                 ErrorCode::StorageOther(format!(
                     "[BLOCK-COMPACT] Failed to read segment statistics: {}",
                     e
                 ))
-            })?;
-        let mut stats_by_idx = vec![None; segments.len()];
-        for res in fetched_stats {
-            let (idx, stats) = res?;
-            stats_by_idx[idx] = Some(stats);
+            })?
+        {
+            let (seg, stats) = res?;
+            segment_stats[seg] = Some(SegmentBlockStats::try_create(
+                stats,
+                segments[seg].blocks.len(),
+            )?);
         }
 
-        let decoded = if let Some(rt) = decode_runtime {
-            let mut decode_handlers = Vec::with_capacity(segments.len());
-            for (segment, maybe_stats) in segments.into_iter().zip(stats_by_idx) {
-                let permit = acquire_task_permit(semaphore.clone()).await?;
-                decode_handlers.push(rt.spawn(async move {
-                    let _permit = permit;
-                    decode_segment_blocks(segment, maybe_stats)
-                }));
+        Ok(segment_stats)
+    }
+
+    /// The parts of `plan`: a task for each rewrite, and the layout of each segment written
+    /// again, with the blocks it keeps.
+    fn place(
+        &self,
+        segments: &[UnitSegment],
+        layout: &[(usize, usize)],
+        segment_stats: &[Option<SegmentBlockStats>],
+        plan: &UnitPlan,
+    ) -> Result<Vec<PartInfoPtr>> {
+        let virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>> = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .info
+                    .summary
+                    .virtual_segment_schema
+                    .clone()
+                    .map(Arc::new)
+            })
+            .collect();
+        let retained = |pos: usize, virtual_schema_index: usize| {
+            let (seg, blk) = layout[pos];
+            let stats = segment_stats[seg].as_ref();
+            RetainedBlockMeta {
+                block_meta: segments[seg].blocks[blk].clone(),
+                hll: stats.map(|s| s.hll(blk)),
+                top_n: stats.map(|s| s.top_n(blk)),
+                virtual_schema_index,
             }
-            futures::future::try_join_all(decode_handlers)
-                .await
-                .map_err(|e| {
-                    ErrorCode::StorageOther(format!(
-                        "[BLOCK-COMPACT] Failed to decode segment block metas: {}",
-                        e
-                    ))
-                })?
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            segments
-                .into_iter()
-                .zip(stats_by_idx)
-                .map(|(segment, maybe_stats)| decode_segment_blocks(segment, maybe_stats))
-                .collect::<Result<Vec<_>>>()?
         };
 
-        let mut blocks = Vec::new();
-        for (segment, seg_blocks, hlls) in decoded {
-            merge_statistics_mut(
-                &mut removed_segment_summary,
-                &self
-                    .column_defaults
-                    .segment_summary(&segment.summary, &seg_blocks),
-                self.cluster_key_info.as_ref(),
-            );
-
-            let virtual_schema_index = self.virtual_schemas.len();
-            self.virtual_schemas
-                .push(segment.summary.virtual_segment_schema.clone().map(Arc::new));
-            blocks.extend(seg_blocks.into_iter().enumerate().map(|(idx, block_meta)| {
-                RetainedBlockMeta {
-                    block_meta,
-                    hll: hlls.as_ref().and_then(|v| v.block_hlls.get(idx)).cloned(),
-                    top_n: hlls.as_ref().and_then(|v| v.block_top_ns.get(idx)).cloned(),
-                    virtual_schema_index,
+        // Place the outputs and the kept blocks into the segments of each group.
+        let mut task_outputs: Vec<Vec<Option<BlockMetaIndex>>> = plan
+            .tasks
+            .iter()
+            .map(|task| vec![None; task.outputs])
+            .collect();
+        let mut extras = Vec::new();
+        let mut removed_segment_indexes = Vec::new();
+        let mut removed_segment_summary = Statistics::default();
+        for group in &plan.groups {
+            let indexes: Vec<SegmentIndex> = group
+                .segments
+                .iter()
+                .map(|&seg| segments[seg].index)
+                .collect();
+            for (output, slots) in group.outputs.iter().enumerate() {
+                let segment_index = indexes[output];
+                // The virtual schemas of the segments the kept blocks come from.
+                let mut schema_of_segment = HashMap::new();
+                let mut local_schemas = Vec::new();
+                let mut unchanged_blocks = Vec::new();
+                for (block_idx, slot) in slots.iter().enumerate() {
+                    match *slot {
+                        PlanSlot::Kept(pos) => {
+                            let seg = layout[pos].0;
+                            let schema_index = *schema_of_segment.entry(seg).or_insert_with(|| {
+                                local_schemas.push(virtual_schemas[seg].clone());
+                                local_schemas.len() - 1
+                            });
+                            unchanged_blocks.push((block_idx, retained(pos, schema_index)));
+                        }
+                        PlanSlot::Output { task, piece } => {
+                            task_outputs[task][piece] = Some(BlockMetaIndex {
+                                segment_idx: segment_index,
+                                block_idx,
+                            });
+                        }
+                    }
                 }
-            }));
+                extras.push(CompactExtraInfo::create(
+                    segment_index,
+                    unchanged_blocks,
+                    local_schemas,
+                    Vec::new(),
+                    Statistics::default(),
+                ));
+            }
+            removed_segment_indexes.extend_from_slice(&indexes[group.outputs.len()..]);
+            for &seg in &group.segments {
+                let segment = &segments[seg];
+                merge_statistics_mut(
+                    &mut removed_segment_summary,
+                    &self
+                        .column_defaults
+                        .segment_summary(&segment.info.summary, &segment.blocks),
+                    self.cluster_key_info.as_ref(),
+                );
+            }
         }
-
-        if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
-            let default_cluster_key = cluster_key_info.cluster_key_id();
-            // sort ascending.
-            blocks.sort_by(|a, b| {
-                sort_by_cluster_stats(
-                    a.block_meta.cluster_stats.as_ref(),
-                    b.block_meta.cluster_stats.as_ref(),
-                    default_cluster_key,
-                )
-            });
-        }
-
-        let mut tasks = VecDeque::new();
-        let mut previous_partition: Option<Vec<Scalar>> = None;
-        let mut seen_block = false;
-        for block in blocks.iter() {
-            let block_meta = &block.block_meta;
-            let current_partition = partition_values(
-                block_meta.partition_stats.as_ref(),
-                self.partition_key_count,
-                self.partition_key_id,
-            );
-            if seen_block
-                && self.partition_key_count != 0
-                && (current_partition.is_none()
-                    || previous_partition.as_deref() != current_partition)
-            {
-                self.flush_pending(&mut tasks, &mut unchanged_blocks, &mut block_idx);
-                // The tail-merging optimization is local to one partition.
-                tail_merge_source = TailMergeSource::None;
+        // The first segment written carries what the unit removes; with none, a removal.
+        match extras.first_mut() {
+            Some(first) => {
+                first.removed_segment_indexes = removed_segment_indexes;
+                first.removed_segment_summary = removed_segment_summary;
             }
-            previous_partition = current_partition.map(<[Scalar]>::to_vec);
-            seen_block = true;
-
-            if self.is_empty() {
-                if !self.can_start_compact(block_meta) {
-                    // Reclustered blocks can be carried by an existing compact group,
-                    // but they should not start one by themselves.
-                    let blocks = vec![block.clone()];
-                    tail_merge_source =
-                        self.build_task(&mut tasks, &mut unchanged_blocks, &mut block_idx, blocks);
-                    continue;
-                }
-            }
-
-            let (unchanged, need_take) = self.add(block);
-            if need_take {
-                tail_merge_source =
-                    self.flush_pending(&mut tasks, &mut unchanged_blocks, &mut block_idx);
-            }
-            if unchanged {
-                let blocks = vec![block.clone()];
-                tail_merge_source =
-                    self.build_task(&mut tasks, &mut unchanged_blocks, &mut block_idx, blocks);
+            None => {
+                let segment_index = removed_segment_indexes.remove(0);
+                extras.push(CompactExtraInfo::create(
+                    segment_index,
+                    Vec::new(),
+                    Vec::new(),
+                    removed_segment_indexes,
+                    removed_segment_summary,
+                ));
             }
         }
 
-        if !self.is_empty() {
-            let tail = self.take_blocks();
-            let mut blocks = match tail_merge_source {
-                TailMergeSource::None => Vec::new(),
-                TailMergeSource::UnchangedBlock(block) => {
-                    unchanged_blocks.pop();
-                    vec![block]
-                }
-                TailMergeSource::CompactTask => {
-                    tasks.pop_back().map_or_else(Vec::new, |(_, v, _)| v)
-                }
-            };
-
-            let (total_rows, total_size, total_compressed) =
-                blocks
-                    .iter()
-                    .chain(tail.iter())
-                    .fold((0, 0, 0), |mut acc, x| {
-                        acc.0 += x.block_meta.row_count as usize;
-                        acc.1 += x.block_meta.block_size as usize;
-                        acc.2 += x.block_meta.file_size as usize;
-                        acc
-                    });
-            if self.check_for_compact(total_rows, total_size, total_compressed) {
-                blocks.extend(tail);
-                self.build_task(&mut tasks, &mut unchanged_blocks, &mut block_idx, blocks);
-            } else {
-                // blocks >= 2N
-                if !blocks.is_empty() {
-                    self.build_task(&mut tasks, &mut unchanged_blocks, &mut block_idx, blocks);
-                }
-                self.build_task(&mut tasks, &mut unchanged_blocks, &mut block_idx, tail);
+        let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(plan.tasks.len() + extras.len());
+        for (task, outputs) in plan.tasks.iter().zip(task_outputs) {
+            let outputs = outputs
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ErrorCode::Internal("compact task output without a segment"))?;
+            let mut blocks = Vec::with_capacity(task.inputs.len());
+            // The virtual column layout of the output, from the schemas of its inputs.
+            let mut planner = VirtualColumnLayoutPlanner::create(self.virtual_column_layout_policy);
+            let mut grouped = HashMap::<usize, Vec<&BlockMeta>>::new();
+            for &pos in &task.inputs {
+                let (seg, blk) = layout[pos];
+                let block = &segments[seg].blocks[blk];
+                blocks.push(block.clone());
+                grouped.entry(seg).or_default().push(block.as_ref());
             }
-        }
-
-        if tasks.is_empty() {
-            let target_segments =
-                (unchanged_blocks.len() / self.thresholds.block_per_segment).max(1);
-            if segment_indices.len() <= target_segments {
-                // Neither a data rewrite nor metadata reduction.
-                return Ok(Vec::new());
+            for (seg, blocks) in grouped {
+                planner.add_blocks(virtual_schemas[seg].as_deref(), blocks);
             }
-        }
-
-        let mut removed_segment_indexes = segment_indices;
-        let segment_idx = removed_segment_indexes.pop().unwrap();
-        let mut partitions: Vec<PartInfoPtr> = Vec::with_capacity(tasks.len() + 1);
-        for (block_idx, blocks, virtual_column_layout) in tasks.into_iter() {
-            let blocks = blocks.into_iter().map(|block| block.block_meta).collect();
-            partitions.push(Arc::new(Box::new(CompactBlockPartInfo::CompactTaskInfo(
-                CompactTaskInfo::create(
+            parts.push(Arc::new(Box::new(CompactBlockPartInfo::CompactTaskInfo(
+                CompactTaskInfo {
                     blocks,
-                    BlockMetaIndex {
-                        segment_idx,
-                        block_idx,
-                    },
-                    virtual_column_layout,
-                ),
+                    outputs,
+                    virtual_column_layout: planner.build(),
+                },
             ))));
         }
-
-        if unchanged_blocks.is_empty() {
-            self.virtual_schemas.clear();
+        for extra in extras {
+            parts.push(Arc::new(Box::new(CompactBlockPartInfo::CompactExtraInfo(
+                extra,
+            ))));
         }
-        partitions.push(Arc::new(Box::new(CompactBlockPartInfo::CompactExtraInfo(
-            CompactExtraInfo::create(
-                segment_idx,
-                unchanged_blocks,
-                std::mem::take(&mut self.virtual_schemas),
-                removed_segment_indexes,
-                removed_segment_summary,
-            ),
-        ))));
-        Ok(partitions)
+        Ok(parts)
     }
-}
-
-type DecodedCompactSegment = (
-    Arc<CompactSegmentInfo>,
-    Vec<Arc<BlockMeta>>,
-    Option<SegmentStatistics>,
-);
-
-fn decode_segment_blocks(
-    segment: Arc<CompactSegmentInfo>,
-    maybe_stats: Option<Arc<SegmentStatistics>>,
-) -> Result<DecodedCompactSegment> {
-    let seg_blocks = segment.block_metas()?;
-    let hlls = match maybe_stats {
-        Some(stats) => {
-            let mut stats = Arc::unwrap_or_clone(stats);
-            stats.align_to_blocks(seg_blocks.len())?;
-            Some(stats)
-        }
-        None => None,
-    };
-    Ok((segment, seg_blocks, hlls))
 }

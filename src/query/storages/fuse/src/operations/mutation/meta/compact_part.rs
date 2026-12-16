@@ -34,14 +34,18 @@ use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
 
-/// Compact segment part information.
+/// Segments planned together in scan order. A segment with unknown partition
+/// stands alone; otherwise all segments belong to the same partition.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone)]
 pub struct CompactLazyPartInfo {
     pub segment_indices: Vec<SegmentIndex>,
     pub compact_segments: Vec<Arc<CompactSegmentInfo>>,
+    /// Whether this unit started at the first segment scanned for its partition.
+    /// The planner checks the age of the trailing run separately.
+    pub newest: bool,
 }
 
-#[typetag::serde(name = "compact_lazy")]
+#[typetag::serde(name = "compact_unit")]
 impl PartInfo for CompactLazyPartInfo {
     fn as_any(&self) -> &dyn Any {
         self
@@ -64,18 +68,6 @@ impl PartInfo for CompactLazyPartInfo {
     }
 }
 
-impl CompactLazyPartInfo {
-    pub fn create(
-        segment_indices: Vec<SegmentIndex>,
-        compact_segments: Vec<Arc<CompactSegmentInfo>>,
-    ) -> PartInfoPtr {
-        Arc::new(Box::new(CompactLazyPartInfo {
-            segment_indices,
-            compact_segments,
-        }))
-    }
-}
-
 /// Compact block part information.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub enum CompactBlockPartInfo {
@@ -83,7 +75,7 @@ pub enum CompactBlockPartInfo {
     CompactTaskInfo(CompactTaskInfo),
 }
 
-#[typetag::serde(name = "compact_part_info")]
+#[typetag::serde(name = "compact_part")]
 impl PartInfo for CompactBlockPartInfo {
     fn as_any(&self) -> &dyn Any {
         self
@@ -113,6 +105,9 @@ impl CompactBlockPartInfo {
     }
 }
 
+/// A segment a compaction writes again: the blocks it keeps, by position. The rewrite
+/// tasks write the other positions. The first extras of a unit also carries the segments
+/// the unit removes.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct CompactExtraInfo {
     pub segment_index: SegmentIndex,
@@ -147,26 +142,15 @@ impl CompactExtraInfo {
     }
 }
 
+/// Rewrites consecutive blocks into at most `outputs.len()` blocks.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct CompactTaskInfo {
     pub blocks: Vec<Arc<BlockMeta>>,
-    pub index: BlockMetaIndex,
+    pub outputs: Vec<BlockMetaIndex>,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
 }
 
 impl CompactTaskInfo {
-    pub fn create(
-        blocks: Vec<Arc<BlockMeta>>,
-        index: BlockMetaIndex,
-        virtual_column_layout: Option<VirtualColumnLayout>,
-    ) -> Self {
-        CompactTaskInfo {
-            blocks,
-            index,
-            virtual_column_layout,
-        }
-    }
-
     fn hash(&self) -> u64 {
         let mut s = DefaultHasher::new();
         self.blocks[0].location.0.hash(&mut s);
