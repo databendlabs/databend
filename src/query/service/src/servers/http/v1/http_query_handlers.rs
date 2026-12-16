@@ -750,6 +750,7 @@ pub(crate) async fn query_handler(
             if let Some(query) = http_query_manager.get_query(&ctx.query_id) {
                 query.check_owner(ctx)?;
                 info!("get retry to start query: {}", ctx.query_id);
+                query.update_expire_time(true, false, false);
                 let resp = query.get_response_page(0).await.map_err(|err| {
                     info!(
                         "/query/{}/page/{} - get response page error (reason: {})",
@@ -769,6 +770,7 @@ pub(crate) async fn query_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: resp.state.arrow_features.clone(),
                 };
+                query.update_expire_time(false, resp.is_data_drained(), resp.has_active_cursor());
                 return Ok(QueryResponse::from_internal(
                     ctx.query_id.clone(),
                     resp,

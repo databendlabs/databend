@@ -625,7 +625,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         drop_guard(move || {
             debug!("Drop session {}", self.id.clone());
-            SessionManager::instance().destroy_session(&self.id.clone());
+            if let Some(session_mgr) = SessionManager::try_instance() {
+                session_mgr.destroy_session(&self.id);
+            }
         })
     }
 }
