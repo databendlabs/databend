@@ -385,3 +385,69 @@ impl TableContextVariables for QueryContext {
         self.shared.session.session_ctx.get_all_variables()
     }
 }
+
+/// RAII guard isolating `QueryContext` side effects (`ResultCacheState`, `unload_callbacked`,
+/// pruned partition stats, and pre-execution `total_scan_values`) during speculative
+/// planning-time subquery execution.
+pub(crate) struct SubqueryContextGuard<'a> {
+    ctx: &'a QueryContext,
+    prev_shas: Vec<String>,
+    prev_extras: Vec<String>,
+    prev_cacheable: bool,
+    prev_total_scan: ProgressValues,
+    prev_unload_callbacked: bool,
+    executed: bool,
+    committed: bool,
+}
+
+impl QueryContext {
+    pub(crate) fn begin_speculative_subquery(&self) -> SubqueryContextGuard<'_> {
+        SubqueryContextGuard {
+            ctx: self,
+            prev_shas: self.result_cache_state().partitions_shas(),
+            prev_extras: self.result_cache_state().cache_key_extras(),
+            prev_cacheable: self.result_cache_state().cacheable(),
+            prev_total_scan: self.get_total_scan_value(),
+            prev_unload_callbacked: self.shared.unload_callbacked.load(Ordering::Acquire),
+            executed: false,
+            committed: false,
+        }
+    }
+}
+
+impl SubqueryContextGuard<'_> {
+    pub(crate) fn mark_executed(&mut self) {
+        self.executed = true;
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SubqueryContextGuard<'_> {
+    fn drop(&mut self) {
+        // Always restore `partitions_shas`, `unload_callbacked`, and pruned stats: folded source
+        // tables register their snapshot invalidation key consistently via `DummyTableScan` on
+        // both plan-cache miss and hit, and the outer query still needs its own unload hook.
+        self.ctx
+            .result_cache_state()
+            .replace_partitions_shas(std::mem::take(&mut self.prev_shas));
+        self.ctx
+            .shared
+            .unload_callbacked
+            .store(self.prev_unload_callbacked, Ordering::Release);
+        self.ctx.clear_pruned_partitions_stats();
+        if !self.committed {
+            self.ctx
+                .result_cache_state()
+                .replace_cache_key_extras(std::mem::take(&mut self.prev_extras));
+            self.ctx
+                .result_cache_state()
+                .set_cacheable(self.prev_cacheable);
+            if !self.executed {
+                self.ctx.shared.total_scan_values.set(&self.prev_total_scan);
+            }
+        }
+    }
+}

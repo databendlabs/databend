@@ -54,7 +54,6 @@ use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::executor::PipelinePullingExecutor;
-use crate::schedulers::AdmissionSlot;
 use crate::schedulers::ServiceQueryExecutor;
 use crate::sessions::AcquireQueueGuard;
 use crate::sessions::QueriesQueueManager;
@@ -372,14 +371,12 @@ async fn plan_sql(
     acquire_queue: bool,
     params: Option<&serde_json::Value>,
 ) -> Result<(Plan, PlanExtras, AcquireQueueGuard)> {
-    let admission_slot: AdmissionSlot = Arc::new(tokio::sync::Mutex::new(None));
-    let executor_ctx = QueryContext::create_from(ctx.as_ref());
-    let executor = if acquire_queue {
-        ServiceQueryExecutor::with_admission_slot(executor_ctx, admission_slot.clone())
-    } else {
-        ServiceQueryExecutor::new(executor_ctx)
-    };
-    let mut planner = Planner::new_with_query_executor(ctx.clone(), Arc::new(executor));
+    let mut planner = Planner::new_with_query_executor(
+        ctx.clone(),
+        Arc::new(ServiceQueryExecutor::new(QueryContext::create_from(
+            ctx.as_ref(),
+        ))),
+    );
 
     let extras = match params {
         Some(params) => planner.parse_sql_with_params(sql, params)?,
@@ -400,25 +397,13 @@ async fn plan_sql(
         // See PR https://github.com/databendlabs/databend/pull/16632
         let query_entry = QueryEntry::create_entry(&ctx, true)?;
         let guard = QueriesQueueManager::instance().acquire(query_entry).await?;
-        *admission_slot.lock().await = Some(guard);
         let plan = plan_stmt(&ctx, &mut planner, &extras.statement).await?;
-        let guard = admission_slot
-            .lock()
-            .await
-            .take()
-            .unwrap_or_else(|| AcquireQueueGuard::create(vec![]));
         Ok((plan, extras, guard))
     } else {
-        // No lock is needed, plan the statement first, then acquire the queue guard unless
-        // planning already admitted an eager scalar subquery.
+        // No lock is needed, plan the statement first, then acquire the queue guard.
         let plan = plan_stmt(&ctx, &mut planner, &extras.statement).await?;
-        let guard = match admission_slot.lock().await.take() {
-            Some(guard) => guard,
-            None => {
-                let query_entry = QueryEntry::create(&ctx, &plan)?;
-                QueriesQueueManager::instance().acquire(query_entry).await?
-            }
-        };
+        let query_entry = QueryEntry::create(&ctx, &plan)?;
+        let guard = QueriesQueueManager::instance().acquire(query_entry).await?;
         Ok((plan, extras, guard))
     }
 }

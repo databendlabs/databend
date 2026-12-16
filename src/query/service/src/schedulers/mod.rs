@@ -17,3 +17,5 @@ mod scheduler;
 
 pub use fragments::*;
 pub use scheduler::*;
+
+pub use crate::interpreters::ServiceQueryExecutor;

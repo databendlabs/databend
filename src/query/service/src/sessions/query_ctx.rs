@@ -16,7 +16,7 @@
 databend_common_tracing::register_module_tag!("[QUERY-CTX]");
 
 mod context;
-mod state;
+pub(crate) mod state;
 mod table;
 
 use std::any::Any;
@@ -595,10 +595,6 @@ impl QueryContext {
         self.shared.set_executor(weak_ptr)
     }
 
-    pub fn set_total_scan_value(&self, value: ProgressValues) {
-        self.shared.total_scan_values.set(&value);
-    }
-
     pub fn finish_round_executor(&self, cause: ErrorCode) {
         self.shared.finish_round_executor(cause)
     }
@@ -905,14 +901,6 @@ impl QueryContext {
         self.shared
             .unload_callbacked
             .fetch_or(true, Ordering::SeqCst)
-    }
-
-    pub(crate) fn unload_callbacked(&self) -> bool {
-        self.shared.unload_callbacked.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_unload_callbacked(&self, val: bool) {
-        self.shared.unload_callbacked.store(val, Ordering::Release);
     }
 
     pub fn should_log_runtime_filters(&self) -> bool {

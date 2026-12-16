@@ -229,9 +229,10 @@ mod interpreter_view_describe;
 mod interpreter_view_drop;
 mod interpreter_virtual_column_refresh;
 mod interpreter_virtual_column_vacuum;
+mod query_executor;
+mod scalar_subquery;
 pub(crate) mod util;
 
-pub(crate) use access::Accessor;
 pub use access::ManagementModeAccess;
 pub(crate) use access::validate_stage_write_access;
 pub use common::InterpreterQueryLog;
@@ -371,3 +372,4 @@ pub use interpreter_view_create::CreateViewInterpreter;
 pub use interpreter_view_drop::DropViewInterpreter;
 pub use interpreter_virtual_column_refresh::RefreshVirtualColumnInterpreter;
 pub use interpreter_virtual_column_vacuum::VacuumVirtualColumnInterpreter;
+pub use query_executor::ServiceQueryExecutor;
