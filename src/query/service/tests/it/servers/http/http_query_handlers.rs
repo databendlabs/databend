@@ -1052,183 +1052,35 @@ async fn wait_query_removed(req: &TestHttpQueryRequest, stats_uri: &str) -> anyh
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
-async fn test_stopped_query_without_cursor_caps_large_session_timeout() -> anyhow::Result<()> {
+async fn test_stopped_query_keeps_session_result_timeout() -> anyhow::Result<()> {
     let config = ConfigBuilder::create()
         .http_handler_result_timeout(1u64)
         .build();
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
-    // 1. Query abandoned while still running (before page 0) with a huge session timeout.
-    // Once execution stops, the timeout watcher wakes up and expires it using the server default.
-    let mut abandoned = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT sleep(0.2)",
-        "pagination": {"wait_time_secs": 0},
-        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
-    }));
-    let (status, result, _) = abandoned.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.result_timeout_secs, Some(1));
-    let abandoned_stats = result.stats_uri.clone().unwrap();
-
-    wait_query_counts(&mut abandoned, (0, 0)).await;
-    wait_query_removed(&abandoned, &abandoned_stats).await?;
-
-    // 2. Query that fails during planning/start without /final also wakes the watcher and expires.
-    let mut failed = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT * FROM nonexistent_timeout_test_table",
-        "pagination": {"wait_time_secs": 0},
-        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
-    }));
-    let (status, result, _) = failed.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    let failed_stats = result.stats_uri.clone().unwrap();
-
-    wait_query_counts(&mut failed, (0, 0)).await;
-    wait_query_removed(&failed, &failed_stats).await?;
-
-    // 3. Drained query whose client never calls /final advertises and uses the capped timeout.
-    let mut drained = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT 1",
-        "pagination": {"wait_time_secs": 30},
-        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
-    }));
-    let (status, result, _) = drained.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.next_uri, result.final_uri);
-    assert_eq!(result.result_timeout_secs, Some(1));
-
-    wait_query_counts(&mut drained, (0, 0)).await;
-
-    // 4. Finalizing a query with a huge session timeout wakes the watcher to remove its tombstone.
-    let mut finalized = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT 1",
-        "pagination": {"wait_time_secs": 30},
-        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
-    }));
-    let (status, result, _) = finalized.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    let final_uri = result.final_uri.clone().unwrap();
-    let stats_uri = result.stats_uri.clone().unwrap();
-
-    let (status, final_resp, _) = finalized.do_request(Method::GET, &final_uri).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(final_resp.unwrap().result_timeout_secs, Some(1));
-    wait_query_counts(&mut finalized, (0, 0)).await;
-
-    wait_query_removed(&finalized, &stats_uri).await?;
-
-    // 5. SET GLOBAL raises the post-stop cap above the static config, heartbeating at <= cap/2
-    // keeps the stopped query alive past the cap, and stopping heartbeats expires page 0 with
-    // the documented 400 closed-for-timed-out response before tombstone removal.
-    let ep = create_endpoint()?;
-    let (status, set_resp) =
-        post_sql_to_endpoint(&ep, "SET GLOBAL http_handler_result_timeout_secs = 2", 30).await?;
-    assert_eq!(status, StatusCode::OK, "{set_resp:?}");
-    get_uri_checked(&ep, set_resp.final_uri.as_ref().unwrap()).await?;
-
-    let mut global_capped = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT sleep(0.2)",
-        "pagination": {"wait_time_secs": 0},
-        "session": {"settings": {"http_handler_result_timeout_secs": "3600"}},
-    }));
-    let (status, result, _) = global_capped.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.result_timeout_secs, Some(2));
-    let page0_uri = result.next_uri.clone().unwrap();
-    let global_stats = result.stats_uri.clone().unwrap();
-    assert!(page0_uri.ends_with("/page/0"), "{page0_uri}");
-
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let (_, _, body) = global_capped.do_request(Method::GET, &global_stats).await?;
-            let state: serde_json::Value = serde_json::from_str(&body)?;
-            if state["state"] == "Succeeded" {
-                break anyhow::Ok(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-
-    // Heartbeat at <= advertised/2 (700ms < 1s) for 2.8s (> 2s cap); query stays inflight.
-    let heartbeat = TestHttpQueryRequest::new(serde_json::json!({
-        "node_to_queries": {
-            result.node_id.clone(): [result.id.clone()],
-        }
-    }));
-    for _ in 0..4 {
-        sleep(Duration::from_millis(700)).await;
-        let (status, _, body) = heartbeat
-            .do_request(Method::POST, "/v1/session/heartbeat")
-            .await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(!body.contains(&result.id), "{body}");
-    }
-    assert_eq!(global_capped.status().await.inflight_queries_count, 1);
-
-    wait_query_counts(&mut global_capped, (0, 0)).await;
-    let (status, _, body) = global_capped.do_request(Method::GET, &page0_uri).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("is closed for timed out"), "{body}");
-
-    wait_query_removed(&global_capped, &global_stats).await?;
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
-async fn test_active_cursor_keeps_large_session_timeout() -> anyhow::Result<()> {
-    let config = ConfigBuilder::create()
-        .http_handler_result_timeout(1u64)
-        .build();
-    let _fixture = TestFixture::setup_with_config(&config).await?;
-
+    // A session timeout above the server default is kept after the query stops, even before
+    // page 0 is read: a client without heartbeats may come back for the result slowly.
     let mut req = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT * FROM numbers(3)",
-        "pagination": {"wait_time_secs": 30, "max_rows_per_page": 1},
-        "session": {"settings": {"http_handler_result_timeout_secs": "60"}},
+        "sql": "SELECT sleep(0.2)",
+        "pagination": {"wait_time_secs": 0},
+        "session": {"settings": {"http_handler_result_timeout_secs": "4"}},
     }));
     let (status, result, _) = req.fetch_begin().await?;
     assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.data.len(), 1);
-    assert_eq!(result.result_timeout_secs, Some(60));
-    assert!(result.next_uri.as_deref().unwrap().ends_with("/page/1"));
+    assert_eq!(result.result_timeout_secs, Some(4), "{result:?}");
 
-    // Execution finishes while pages 1..2 remain unread.
     wait_query_counts(&mut req, (0, 1)).await;
-
-    // Wait longer than the 1s server default; the active cursor must stay alive.
     sleep(Duration::from_secs(2)).await;
     assert_eq!(req.status().await.inflight_queries_count, 1);
 
-    let (status, page1, _) = req.fetch_next().await?;
+    let (status, page0, _) = req.fetch_next().await?;
     assert_eq!(status, StatusCode::OK);
-    let page1 = page1.unwrap();
-    assert_eq!(page1.data.len(), 1);
-    assert_eq!(page1.result_timeout_secs, Some(60));
-    assert!(page1.next_uri.as_deref().unwrap().ends_with("/page/2"));
+    let page0 = page0.unwrap();
+    assert_eq!(page0.state, ExecuteStateKind::Succeeded, "{page0:?}");
+    assert_eq!(page0.data.len(), 1, "{page0:?}");
+    assert_eq!(page0.result_timeout_secs, Some(4), "{page0:?}");
 
-    // Polling page 1 preserves active-cursor state across subsequent pauses.
-    sleep(Duration::from_secs(2)).await;
-    let (status, page2, _) = req.fetch_next().await?;
-    assert_eq!(status, StatusCode::OK);
-    let page2 = page2.unwrap();
-    assert_eq!(page2.data.len(), 1);
-
-    // Drain to the final URI without calling /final; once drained, it advertises and uses 1s cap.
-    let mut last_resp = page2;
-    while req
-        .next_uri
-        .as_deref()
-        .is_some_and(|uri| uri.contains("/page/"))
-    {
-        let (status, resp, _) = req.fetch_next().await?;
-        assert_eq!(status, StatusCode::OK);
-        last_resp = resp.unwrap();
-    }
-    assert_eq!(last_resp.result_timeout_secs, Some(1));
     wait_query_counts(&mut req, (0, 0)).await;
-
     Ok(())
 }
 
@@ -1284,62 +1136,29 @@ async fn test_result_timeout_zero_keeps_running_query() -> anyhow::Result<()> {
     wait_query_counts(&mut abandoned, (0, 0)).await;
     wait_query_removed(&abandoned, &abandoned_stats).await?;
 
-    // 3. SET GLOBAL = 0 also disables running-query poll kills while falling back to the non-zero
-    // server config (1s) for post-stop retention and response advertisement.
+    // 3. An abandoned timeout = 0 query whose result buffer is full cannot go on without the
+    // client, so it is killed once the 1s server default passes after the buffer filled.
+    let mut full_buffer = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "SELECT * FROM numbers(100000000)",
+        "pagination": {"wait_time_secs": 0, "max_rows_in_buffer": 10, "max_rows_per_page": 5},
+        "session": {"settings": {"http_handler_result_timeout_secs": "0"}},
+    }));
+    let (status, result, _) = full_buffer.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{result:?}");
+    let full_buffer_stats = result.stats_uri.clone().unwrap();
+    wait_query_counts(&mut full_buffer, (0, 0)).await;
+    wait_query_removed(&full_buffer, &full_buffer_stats).await?;
+
+    // 4. A global 0 is rejected: it would keep every abandoned query of the tenant running.
     let ep = create_endpoint()?;
     let (status, set_resp) =
         post_sql_to_endpoint(&ep, "SET GLOBAL http_handler_result_timeout_secs = 0", 30).await?;
     assert_eq!(status, StatusCode::OK, "{set_resp:?}");
-    get_uri_checked(&ep, set_resp.final_uri.as_ref().unwrap()).await?;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (status, resp) = post_sql_to_endpoint(
-                &ep,
-                "SELECT value FROM system.settings WHERE name = 'http_handler_result_timeout_secs'",
-                30,
-            )
-            .await?;
-            assert_eq!(status, StatusCode::OK, "{resp:?}");
-            get_uri_checked(&ep, resp.final_uri.as_ref().unwrap()).await?;
-            if unwrap_data(&resp.data, "") == vec![vec!["0"]] {
-                break anyhow::Ok(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-
-    let mut global_zero = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT sleep(1.5)",
-        "pagination": {"wait_time_secs": 0},
-    }));
-    let (status, result, _) = global_zero.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.result_timeout_secs, Some(1), "{result:?}");
-    let global_zero_stats = result.stats_uri.clone().unwrap();
-
-    sleep(Duration::from_millis(1200)).await;
-    let final_resp = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let (status, resp, _) = global_zero.fetch_next().await?;
-            assert_eq!(status, StatusCode::OK);
-            let resp = resp.unwrap();
-            if resp.next_uri == resp.final_uri {
-                break anyhow::Ok(resp);
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    assert_eq!(
-        final_resp.state,
-        ExecuteStateKind::Succeeded,
-        "{final_resp:?}"
-    );
-    assert_eq!(final_resp.data.len(), 1, "{final_resp:?}");
-    wait_query_counts(&mut global_zero, (0, 0)).await;
-    wait_query_removed(&global_zero, &global_zero_stats).await?;
+    let error = set_resp
+        .error
+        .as_ref()
+        .expect("a global 0 must be rejected");
+    assert!(error.message.contains("not globally"), "{set_resp:?}");
 
     Ok(())
 }

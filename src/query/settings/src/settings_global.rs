@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_config::GlobalConfig;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSetting;
 use databend_common_meta_app::principal::UserSettingValue;
@@ -54,6 +55,12 @@ impl Settings {
     pub async fn set_global_setting(&self, k: String, v: String) -> Result<()> {
         DefaultSettings::check_setting_scope(&k, SettingScope::Global)?;
         let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        // A global 0 would let every abandoned HTTP query of the tenant run to completion.
+        if key == "http_handler_result_timeout_secs" && value == UserSettingValue::UInt64(0) {
+            return Err(ErrorCode::WrongValueForVariable(
+                "http_handler_result_timeout_secs = 0 is only allowed for a session or a query, not globally",
+            ));
+        }
         // A session or config value of `key` still takes precedence in this session.
         self.apply_change(key.clone(), ChangeValue {
             value: value.clone(),
