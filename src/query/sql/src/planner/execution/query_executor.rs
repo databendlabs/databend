@@ -19,8 +19,13 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::QuerySpecificValues;
+use databend_common_expression::Scalar;
 
 use crate::DefinitionScope;
+use crate::IndexType;
+use crate::MetadataRef;
+use crate::Symbol;
+use crate::optimizer::ir::PlannedQuery;
 
 #[async_trait]
 pub trait QueryExecutor: Send + Sync {
@@ -39,6 +44,19 @@ pub trait QueryExecutor: Send + Sync {
             ));
         }
         self.execute_query_with_sql_string(sql).await
+    }
+
+    /// Execute a locally-planned scalar subquery bounded by `Limit(2)` and return its folded
+    /// scalar value (`Some(Scalar::Null)` for 0 rows, `Some(val)` for 1 row), or `None` when
+    /// folding should be skipped (e.g. >1 rows, over scan budget, privilege failure, or error).
+    async fn execute_scalar_subquery(
+        &self,
+        _planned: PlannedQuery,
+        _metadata: MetadataRef,
+        _output_column: Symbol,
+        _source_tables: &[IndexType],
+    ) -> Result<Option<Scalar>> {
+        Ok(None)
     }
 }
 
@@ -75,5 +93,17 @@ impl QueryExecutor for RecordingQueryExecutor {
     ) -> Result<Vec<DataBlock>> {
         self.query_specific_values.record();
         self.inner.execute_query_in_scope(sql, scope).await
+    }
+
+    async fn execute_scalar_subquery(
+        &self,
+        planned: PlannedQuery,
+        metadata: MetadataRef,
+        output_column: Symbol,
+        source_tables: &[IndexType],
+    ) -> Result<Option<Scalar>> {
+        self.inner
+            .execute_scalar_subquery(planned, metadata, output_column, source_tables)
+            .await
     }
 }

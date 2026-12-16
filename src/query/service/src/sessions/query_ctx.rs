@@ -595,6 +595,10 @@ impl QueryContext {
         self.shared.set_executor(weak_ptr)
     }
 
+    pub fn set_total_scan_value(&self, value: ProgressValues) {
+        self.shared.total_scan_values.set(&value);
+    }
+
     pub fn finish_round_executor(&self, cause: ErrorCode) {
         self.shared.finish_round_executor(cause)
     }

@@ -34,6 +34,7 @@ use crate::optimizer::optimizers::CommonSubexpressionOptimizer;
 use crate::optimizer::optimizers::DPhpyOptimizer;
 use crate::optimizer::optimizers::EliminateSelfJoinOptimizer;
 use crate::optimizer::optimizers::operator::DeduplicateJoinConditionOptimizer;
+use crate::optimizer::optimizers::operator::FoldScalarSubqueryOptimizer;
 use crate::optimizer::optimizers::operator::HeavyHitterAggregateOptimizer;
 use crate::optimizer::optimizers::operator::PullUpFilterOptimizer;
 use crate::optimizer::optimizers::operator::RuleNormalizeAggregateOptimizer;
@@ -346,6 +347,9 @@ pub(super) async fn query_logical_pipeline(
         .add(CollectStatisticsOptimizer::new(opt_ctx.clone()))
         // Normalize aggregate, it should be executed before physical lowering.
         .add(RuleNormalizeAggregateOptimizer::new())
+        // Fold small uncorrelated scalar subqueries to constants so RuleEliminateConstantJoin
+        // can remove the LeftSingle join and unlock filter pushdown, pruning, and Prewhere.
+        .add(FoldScalarSubqueryOptimizer::new(opt_ctx.clone()))
         // Use ON conditions before pull-up turns inner joins into filters over cross joins.
         .add(SimplifyOuterJoinOptimizer)
         // Pull up and infer filter.
