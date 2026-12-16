@@ -907,6 +907,14 @@ impl QueryContext {
             .fetch_or(true, Ordering::SeqCst)
     }
 
+    pub(crate) fn unload_callbacked(&self) -> bool {
+        self.shared.unload_callbacked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_unload_callbacked(&self, val: bool) {
+        self.shared.unload_callbacked.store(val, Ordering::Release);
+    }
+
     pub fn should_log_runtime_filters(&self) -> bool {
         self.shared.runtime_filter_state.should_log()
     }

@@ -275,10 +275,10 @@ impl QueryExecutor for ServiceQueryExecutor {
         }
         let sub_ctx = QueryContext::create_from(&self.ctx);
 
-        // Enforce privilege checks scoped to the subquery's tables before reading storage.
+        // Enforce privilege checks before reading storage during planning.
         let rbac_plan = Plan::Query {
             s_expr: Box::new(QueryPlan::Planned(planned.clone())),
-            metadata: metadata.read().subset_tables(source_tables),
+            metadata: metadata.clone(),
             bind_context: Box::new(BindContext::new()),
             rewrite_kind: None,
             formatted_ast: None,
@@ -319,92 +319,82 @@ impl QueryExecutor for ServiceQueryExecutor {
         }
 
         let mut state_guard = SubqueryStateGuard::new(&sub_ctx);
+        let outcome = async {
+            let exec_metadata = Arc::new(RwLock::new(metadata.read().clone()));
+            let mut builder = PhysicalPlanBuilder::new(exec_metadata, sub_ctx.clone(), false);
+            let physical_plan = builder
+                .build_query(&planned, ColumnSet::from([output_column]))
+                .await
+                .ok()?;
+            if physical_plan.is_distributed_plan() {
+                return None;
+            }
 
-        let exec_metadata = Arc::new(RwLock::new(metadata.read().clone()));
-        let mut builder = PhysicalPlanBuilder::new(exec_metadata, sub_ctx.clone(), false);
-        let physical_plan = match builder
-            .build_query(&planned, ColumnSet::from([output_column]))
-            .await
-        {
-            Ok(plan) => plan,
-            Err(_) => {
+            let mut sources = Vec::new();
+            physical_plan.get_all_data_source(&mut sources);
+            let (mut total_parts, mut total_rows, mut total_bytes) = (0usize, 0usize, 0usize);
+            for (_, source) in &sources {
+                if matches!(
+                    source.parts.kind,
+                    PartitionsShuffleKind::BroadcastCluster
+                        | PartitionsShuffleKind::BroadcastWarehouse
+                ) {
+                    return None;
+                }
+                total_parts = total_parts
+                    .saturating_add(source.parts.len().max(source.statistics.partitions_scanned));
+                total_rows = total_rows.saturating_add(source.statistics.read_rows);
+                total_bytes = total_bytes.saturating_add(source.statistics.read_bytes);
+            }
+            if total_parts > MAX_SCALAR_SUBQUERY_PARTITIONS
+                || total_rows > MAX_SCALAR_SUBQUERY_ROWS
+                || total_bytes > MAX_SCALAR_SUBQUERY_BYTES
+            {
+                return None;
+            }
+
+            let col_idx = physical_plan
+                .output_schema()
+                .ok()?
+                .index_of(&output_column.to_string())
+                .ok()?;
+
+            state_guard.mark_executed();
+            let blocks = ServiceQueryExecutor::new(sub_ctx.clone())
+                .execute_query_with_physical_plan(&physical_plan)
+                .await
+                .ok()?;
+            let scalar = extract_single_scalar(&blocks, col_idx)?;
+            (scalar.as_ref().memory_size() <= MAX_FOLDED_SCALAR_BYTES).then_some(scalar)
+        }
+        .await;
+
+        match outcome {
+            Some(scalar) => {
+                state_guard.commit();
+                Ok(Some(scalar))
+            }
+            None => {
                 drop(state_guard);
                 if let Err(err) = sub_ctx.check_aborting() {
                     return Err(err.with_context("scalar subquery aborted"));
                 }
-                return Ok(None);
+                Ok(None)
             }
-        };
-
-        if physical_plan.is_distributed_plan() {
-            return Ok(None);
         }
-
-        let mut sources = Vec::new();
-        physical_plan.get_all_data_source(&mut sources);
-        let (mut total_parts, mut total_rows, mut total_bytes) = (0usize, 0usize, 0usize);
-        for (_, source) in &sources {
-            if matches!(
-                source.parts.kind,
-                PartitionsShuffleKind::BroadcastCluster | PartitionsShuffleKind::BroadcastWarehouse
-            ) {
-                return Ok(None);
-            }
-            total_parts = total_parts
-                .saturating_add(source.parts.len().max(source.statistics.partitions_scanned));
-            total_rows = total_rows.saturating_add(source.statistics.read_rows);
-            total_bytes = total_bytes.saturating_add(source.statistics.read_bytes);
-        }
-        if total_parts > MAX_SCALAR_SUBQUERY_PARTITIONS
-            || total_rows > MAX_SCALAR_SUBQUERY_ROWS
-            || total_bytes > MAX_SCALAR_SUBQUERY_BYTES
-        {
-            return Ok(None);
-        }
-
-        let Ok(output_schema) = physical_plan.output_schema() else {
-            return Ok(None);
-        };
-        let Ok(col_idx) = output_schema.index_of(&output_column.to_string()) else {
-            return Ok(None);
-        };
-
-        state_guard.mark_executed();
-        let blocks = match ServiceQueryExecutor::new(sub_ctx.clone())
-            .execute_query_with_physical_plan(&physical_plan)
-            .await
-        {
-            Ok(blocks) => blocks,
-            Err(_) => {
-                drop(state_guard);
-                if let Err(err) = sub_ctx.check_aborting() {
-                    return Err(err.with_context("scalar subquery aborted"));
-                }
-                return Ok(None);
-            }
-        };
-
-        let Some(scalar) = extract_single_scalar(&blocks, col_idx) else {
-            return Ok(None);
-        };
-        if scalar.as_ref().memory_size() > MAX_FOLDED_SCALAR_BYTES {
-            return Ok(None);
-        }
-
-        state_guard.commit();
-        Ok(Some(scalar))
     }
 }
 
-/// Restores shared query-context side effects (`ResultCacheState`, pruned partition stats, and
-/// pre-execution `total_scan_value`) on any non-folding exit, while keeping RAP `cache_key_extras`
-/// and `cacheable` updates when folding commits.
+/// Restores shared query-context side effects (`ResultCacheState`, `unload_callbacked`, pruned
+/// partition stats, and pre-execution `total_scan_value`) on any non-folding exit, while keeping
+/// RAP `cache_key_extras` and `cacheable` updates when folding commits.
 struct SubqueryStateGuard<'a> {
     ctx: &'a QueryContext,
     prev_shas: Vec<String>,
     prev_extras: Vec<String>,
     prev_cacheable: bool,
     prev_total_scan: databend_common_base::base::ProgressValues,
+    prev_unload_callbacked: bool,
     executed: bool,
     committed: bool,
 }
@@ -417,6 +407,7 @@ impl<'a> SubqueryStateGuard<'a> {
             prev_extras: ctx.result_cache_state().cache_key_extras(),
             prev_cacheable: ctx.result_cache_state().cacheable(),
             prev_total_scan: ctx.get_total_scan_value(),
+            prev_unload_callbacked: ctx.unload_callbacked(),
             executed: false,
             committed: false,
         }
@@ -427,33 +418,30 @@ impl<'a> SubqueryStateGuard<'a> {
     }
 
     fn commit(mut self) {
-        // Always restore `partitions_shas`: folded source tables register their snapshot
-        // invalidation key consistently via `DummyTableScan` on both plan-cache miss and hit.
-        self.ctx
-            .result_cache_state()
-            .replace_partitions_shas(std::mem::take(&mut self.prev_shas));
-        self.ctx.clear_pruned_partitions_stats();
         self.committed = true;
     }
 }
 
 impl Drop for SubqueryStateGuard<'_> {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
+        // Always restore `partitions_shas`, `unload_callbacked`, and pruned stats: folded source
+        // tables register their snapshot invalidation key consistently via `DummyTableScan` on both
+        // plan-cache miss and hit, and the outer query still needs its own pipeline unload hook.
         self.ctx
             .result_cache_state()
             .replace_partitions_shas(std::mem::take(&mut self.prev_shas));
-        self.ctx
-            .result_cache_state()
-            .replace_cache_key_extras(std::mem::take(&mut self.prev_extras));
-        self.ctx
-            .result_cache_state()
-            .set_cacheable(self.prev_cacheable);
+        self.ctx.set_unload_callbacked(self.prev_unload_callbacked);
         self.ctx.clear_pruned_partitions_stats();
-        if !self.executed {
-            self.ctx.set_total_scan_value(self.prev_total_scan.clone());
+        if !self.committed {
+            self.ctx
+                .result_cache_state()
+                .replace_cache_key_extras(std::mem::take(&mut self.prev_extras));
+            self.ctx
+                .result_cache_state()
+                .set_cacheable(self.prev_cacheable);
+            if !self.executed {
+                self.ctx.set_total_scan_value(self.prev_total_scan.clone());
+            }
         }
     }
 }

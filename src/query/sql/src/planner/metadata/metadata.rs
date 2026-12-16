@@ -34,7 +34,6 @@ use databend_common_expression::display::display_tuple_field_name;
 use databend_common_expression::is_stream_column_id;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use jsonb::keypath::OwnedKeyPaths;
 use parking_lot::RwLock;
 
@@ -107,9 +106,6 @@ pub struct Metadata {
     /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
     /// preserved so query result cache invalidation still tracks mutations on those tables.
     folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
-    /// Set when `FoldScalarSubqueryOptimizer` folds an uncorrelated scalar subquery into a
-    /// constant, disabling parameterized plan-cache reuse (whole-statement cache still applies).
-    has_folded_scalar_subquery: bool,
 }
 
 impl Metadata {
@@ -131,25 +127,6 @@ impl Metadata {
         self.tables.as_slice()
     }
 
-    /// Build a lightweight metadata containing only `table_indexes` (plus any `VIEW` entries
-    /// if any selected table was expanded from a view) for scoped privilege checks.
-    pub fn subset_tables(&self, table_indexes: &[IndexType]) -> MetadataRef {
-        let has_view_source = table_indexes.iter().any(|&idx| {
-            self.tables
-                .get(idx)
-                .is_some_and(TableEntry::is_source_of_view)
-        });
-        let mut subset = Metadata::default();
-        for (idx, entry) in self.tables.iter().enumerate() {
-            if table_indexes.contains(&idx)
-                || (has_view_source && entry.table().engine().eq_ignore_ascii_case(VIEW_ENGINE))
-            {
-                subset.tables.push(entry.clone());
-            }
-        }
-        Arc::new(RwLock::new(subset))
-    }
-
     pub fn add_folded_source_tables(&mut self, indexes: &[IndexType]) {
         self.folded_source_table_indexes
             .extend(indexes.iter().copied());
@@ -157,14 +134,6 @@ impl Metadata {
 
     pub fn folded_source_table_indexes(&self) -> &std::collections::BTreeSet<IndexType> {
         &self.folded_source_table_indexes
-    }
-
-    pub fn mark_folded_scalar_subquery(&mut self) {
-        self.has_folded_scalar_subquery = true;
-    }
-
-    pub fn has_folded_scalar_subquery(&self) -> bool {
-        self.has_folded_scalar_subquery
     }
 
     /// Return the logical source table IDs referenced by the query.

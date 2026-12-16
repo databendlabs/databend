@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
@@ -50,7 +49,6 @@ use crate::plans::ScalarItem;
 /// to standard filter pushdown, partition pruning, and Prewhere.
 pub struct FoldScalarSubqueryOptimizer {
     opt_ctx: Arc<OptimizerContext>,
-    memo: HashMap<(SExpr, Symbol), Option<SExpr>>,
     folded_count: usize,
 }
 
@@ -58,7 +56,6 @@ impl FoldScalarSubqueryOptimizer {
     pub fn new(opt_ctx: Arc<OptimizerContext>) -> Self {
         Self {
             opt_ctx,
-            memo: HashMap::new(),
             folded_count: 0,
         }
     }
@@ -97,7 +94,13 @@ impl FoldScalarSubqueryOptimizer {
             let right = if right_used.len() == 1 {
                 let sym = *right_used.iter().next().unwrap();
                 let right_folded = self.fold_expr(right_orig, &ColumnSet::from([sym])).await?;
-                self.try_fold_scalar_subquery(right_folded, sym).await?
+                match self.try_fold_scalar_subquery(&right_folded, sym).await? {
+                    Some(folded) => {
+                        self.folded_count += 1;
+                        folded
+                    }
+                    None => right_folded,
+                }
             } else {
                 self.fold_expr(right_orig, &child_required[1]).await?
             };
@@ -113,27 +116,24 @@ impl FoldScalarSubqueryOptimizer {
         Ok(s_expr.replace_children(new_children))
     }
 
-    async fn try_fold_scalar_subquery(&mut self, right: SExpr, sym: Symbol) -> Result<SExpr> {
-        if is_constant_dummy_scan(&right) {
-            return Ok(right);
-        }
-
-        let key = (right.clone(), sym);
-        if let Some(cached) = self.memo.get(&key) {
-            return Ok(cached.clone().unwrap_or(right));
+    async fn try_fold_scalar_subquery(&self, right: &SExpr, sym: Symbol) -> Result<Option<SExpr>> {
+        if is_constant_dummy_scan(right) {
+            return Ok(None);
         }
 
         let metadata = self.opt_ctx.get_metadata();
-        if !is_foldable_subquery(&right, &metadata) {
-            self.memo.insert(key, None);
-            return Ok(right);
+        if !is_foldable_subquery(right, &metadata) {
+            return Ok(None);
+        }
+
+        let source_tables = DummyTableScan::collect_source_tables(right);
+        if source_tables.is_empty() {
+            return Ok(None);
         }
 
         let Some(executor) = self.opt_ctx.get_sample_executor() else {
-            return Ok(right);
+            return Ok(None);
         };
-
-        let source_tables = DummyTableScan::collect_source_tables(&right);
 
         let table_ctx = self.opt_ctx.get_table_ctx();
         let sub_opt_ctx = OptimizerContext::new(
@@ -146,23 +146,12 @@ impl FoldScalarSubqueryOptimizer {
         sub_opt_ctx.set_output_columns(Some(ColumnSet::from([sym])));
 
         let mut rule_opt = RecursiveRuleOptimizer::new(sub_opt_ctx.clone(), &DEFAULT_REWRITE_RULES);
-        let rewritten = match rule_opt.optimize(right.clone()).await {
-            Ok(expr) => expr,
-            Err(_) => {
-                self.memo.insert(key, None);
-                return Ok(right);
-            }
+        let Ok(rewritten) = rule_opt.optimize(right.clone()).await else {
+            return Ok(None);
         };
 
         if is_constant_dummy_scan(&rewritten) {
-            {
-                let mut meta = metadata.write();
-                meta.mark_folded_scalar_subquery();
-                meta.add_folded_source_tables(&source_tables);
-            }
-            self.folded_count += 1;
-            self.memo.insert(key, Some(rewritten.clone()));
-            return Ok(rewritten);
+            return Ok(None);
         }
 
         let limited = rewritten.build_unary(Limit {
@@ -172,28 +161,19 @@ impl FoldScalarSubqueryOptimizer {
             lazy_columns: ColumnSet::new(),
         });
 
-        let planned = match PhysicalPlanner::new(sub_opt_ctx).plan_local(limited).await {
-            Ok(planned) => planned,
-            Err(_) => {
-                self.memo.insert(key, None);
-                return Ok(right);
-            }
+        let Ok(planned) = PhysicalPlanner::new(sub_opt_ctx).plan_local(limited).await else {
+            return Ok(None);
         };
 
         let Some(value) = executor
             .execute_scalar_subquery(planned, metadata.clone(), sym, &source_tables)
             .await?
         else {
-            self.memo.insert(key, None);
-            return Ok(right);
+            return Ok(None);
         };
 
         let target_type = metadata.read().column(sym).data_type().wrap_nullable();
-        {
-            let mut meta = metadata.write();
-            meta.mark_folded_scalar_subquery();
-            meta.add_folded_source_tables(&source_tables);
-        }
+        metadata.write().add_folded_source_tables(&source_tables);
         let folded = SExpr::create_unary(
             Arc::new(
                 EvalScalar {
@@ -212,9 +192,7 @@ impl FoldScalarSubqueryOptimizer {
             ))),
         );
 
-        self.folded_count += 1;
-        self.memo.insert(key, Some(folded.clone()));
-        Ok(folded)
+        Ok(Some(folded))
     }
 }
 
@@ -301,15 +279,13 @@ fn is_foldable_subquery(s_expr: &SExpr, metadata: &MetadataRef) -> bool {
             {
                 return false;
             }
-            scan.push_down_predicates
+            debug_assert!(scan.push_down_predicates.is_none() && scan.prewhere.is_none());
+            scan.secure_predicates
                 .iter()
                 .flatten()
-                .chain(scan.secure_predicates.iter().flatten())
-                .chain(scan.prewhere.iter().flat_map(|p| p.predicates.iter()))
                 .all(scalar_is_foldable)
         }
         RelOperator::DummyTableScan(_)
-        | RelOperator::ConstantTableScan(_)
         | RelOperator::Sort(_)
         | RelOperator::TopN(_)
         | RelOperator::Limit(_) => true,
@@ -369,18 +345,14 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use databend_common_catalog::table::Table;
-    use databend_common_catalog::table_args::TableArgs;
     use databend_common_catalog::table_context::TableContextSettings;
     use databend_common_exception::ErrorCode;
-    use databend_common_expression::Column;
     use databend_common_expression::DataBlock;
-    use databend_common_expression::DataField;
-    use databend_common_expression::DataSchemaRefExt;
     use databend_common_expression::Scalar;
-    use databend_common_expression::types::DataType;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchemaRefExt;
     use databend_common_expression::types::NumberDataType;
-    use databend_common_expression::types::NumberScalar;
-    use databend_common_expression::types::number::NumberColumn;
     use databend_common_meta_app::schema::TableInfo;
     use databend_common_meta_app::schema::TableMeta;
     use databend_common_sql_test_support::LiteTableContext;
@@ -389,38 +361,19 @@ mod tests {
     use crate::Metadata;
     use crate::optimizer::ir::PlannedQuery;
     use crate::planner::QueryExecutor;
-    use crate::plans::ConstantTableScan;
-    use crate::plans::Filter;
-    use crate::plans::FunctionCall;
-    use crate::plans::JoinEquiCondition;
     use crate::plans::Scan;
 
-    struct DummyTestTable {
+    struct DummyFuseTable {
         info: TableInfo,
-        dist: DistributionLevel,
-        has_args: bool,
     }
 
-    impl Table for DummyTestTable {
+    impl Table for DummyFuseTable {
         fn as_any(&self) -> &dyn Any {
             self
         }
 
         fn get_table_info(&self) -> &TableInfo {
             &self.info
-        }
-
-        fn distribution_level(&self) -> DistributionLevel {
-            match self.dist {
-                DistributionLevel::Local => DistributionLevel::Local,
-                DistributionLevel::Cluster => DistributionLevel::Cluster,
-                DistributionLevel::Warehouse => DistributionLevel::Warehouse,
-            }
-        }
-
-        fn table_args(&self) -> Option<TableArgs> {
-            self.has_args
-                .then(|| TableArgs::new_positioned(vec![Scalar::String("arg".to_string())]))
         }
     }
 
@@ -447,152 +400,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_scalar_is_foldable_and_helpers() -> Result<()> {
-        let lit = ScalarExpr::ConstantExpr(ConstantExpr {
-            span: None,
-            value: Scalar::Number(NumberScalar::Int64(1)),
-        });
-        assert!(scalar_is_foldable(&lit));
-
-        let plus: ScalarExpr =
-            FunctionCall::new(None, "plus", vec![], vec![lit.clone(), lit.clone()])?.into();
-        assert!(scalar_is_foldable(&plus));
-
-        let rand_call: ScalarExpr = FunctionCall::new(None, "rand", vec![], vec![])?.into();
-        assert!(!scalar_is_foldable(&rand_call));
-
-        let agg = ScalarExpr::AggregateFunction(crate::plans::AggregateFunction {
-            span: None,
-            func_name: "max".to_string(),
-            distinct: false,
-            params: vec![],
-            args: vec![lit.clone()],
-            return_type: Box::new(DataType::Number(NumberDataType::Int64).wrap_nullable()),
-            sort_descs: vec![],
-            display_name: "max(1)".to_string(),
-        });
-        assert!(scalar_is_foldable(&agg));
-
-        let base_join = Join {
-            join_type: JoinType::LeftSingle,
-            ..Join::default()
-        };
-        assert!(is_unconditional_left_single(&base_join));
-        assert!(!is_unconditional_left_single(&Join {
-            from_correlated_subquery: true,
-            ..base_join.clone()
-        }));
-        assert!(!is_unconditional_left_single(&Join {
-            is_lateral: true,
-            ..base_join.clone()
-        }));
-        assert!(!is_unconditional_left_single(&Join {
-            equi_conditions: vec![JoinEquiCondition {
-                left: lit.clone(),
-                right: lit.clone(),
-                is_null_equal: false,
-            }],
-            ..base_join
-        }));
-
-        let nested_dummy = SExpr::create_unary(
-            Arc::new(
-                EvalScalar {
-                    items: vec![ScalarItem {
-                        scalar: lit,
-                        index: Symbol::new(0),
-                    }],
-                }
-                .into(),
-            ),
-            Arc::new(SExpr::create_leaf(Arc::new(
-                DummyTableScan::with_source_tables(vec![3, 1]).into(),
-            ))),
-        );
-        assert!(is_constant_dummy_scan(&nested_dummy));
-        assert_eq!(DummyTableScan::collect_source_tables(&nested_dummy), vec![
-            1, 3
-        ]);
-
-        // Reject warehouse-broadcast tables (e.g. system.processes) and side-effecting table functions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_fold_scalar_subquery_abort_and_fallback() -> Result<()> {
+        let ctx = LiteTableContext::create().await?;
         let metadata = Metadata::default_ref();
-        let make_scan = |engine: &str, dist: DistributionLevel, has_args: bool| {
+        let make_scan = |col_name: &str| {
+            let schema = TableSchemaRefExt::create(vec![TableField::new(
+                col_name,
+                TableDataType::Number(NumberDataType::Int64),
+            )]);
             let info = TableInfo {
                 meta: TableMeta {
-                    engine: engine.to_string(),
+                    engine: "FUSE".to_string(),
+                    schema,
                     ..TableMeta::default()
                 },
                 ..TableInfo::default()
             };
-            let idx = metadata.write().add_table(
+            let table_idx = metadata.write().add_table(
                 "default".to_string(),
                 "default".to_string(),
-                Arc::new(DummyTestTable {
-                    info,
-                    dist,
-                    has_args,
-                }),
+                Arc::new(DummyFuseTable { info }),
                 None,
                 false,
                 false,
                 None,
             );
-            SExpr::create_leaf(Arc::new(
+            let sym = metadata.write().add_base_table_column(
+                col_name.to_string(),
+                TableDataType::Number(NumberDataType::Int64),
+                table_idx,
+                None,
+                0,
+                Some(0),
+                None,
+            );
+            let scan = SExpr::create_leaf(Arc::new(
                 Scan {
-                    table_index: idx,
+                    table_index: table_idx,
+                    columns: ColumnSet::from([sym]),
                     ..Scan::default()
                 }
                 .into(),
-            ))
+            ));
+            (scan, sym)
         };
-        assert!(is_foldable_subquery(
-            &make_scan("FUSE", DistributionLevel::Cluster, false),
-            &metadata
-        ));
-        assert!(!is_foldable_subquery(
-            &make_scan("SystemNumbers", DistributionLevel::Cluster, true),
-            &metadata
-        ));
-        assert!(!is_foldable_subquery(
-            &make_scan("SystemProcesses", DistributionLevel::Warehouse, false),
-            &metadata
-        ));
-        assert!(!is_foldable_subquery(
-            &make_scan("SendNotification", DistributionLevel::Local, true),
-            &metadata
-        ));
-        Ok(())
-    }
 
-    fn const_scan(sym: Symbol, values: &[i64]) -> SExpr {
-        let ty = DataType::Number(NumberDataType::Int64);
-        let schema = DataSchemaRefExt::create(vec![DataField::new(&sym.to_string(), ty)]);
-        let col = Column::Number(NumberColumn::Int64(values.to_vec().into()));
-        SExpr::create_leaf(Arc::new(
-            ConstantTableScan {
-                values: vec![col],
-                num_rows: values.len(),
-                schema,
-                columns: ColumnSet::from([sym]),
-            }
-            .into(),
-        ))
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_fold_scalar_subquery_unit_isolation() -> Result<()> {
-        let ctx = LiteTableContext::create().await?;
-        let metadata = Metadata::default_ref();
-        let left_sym = metadata
-            .write()
-            .add_derived_column("l".to_string(), DataType::Number(NumberDataType::Int64));
-        let right_sym = metadata
-            .write()
-            .add_derived_column("r".to_string(), DataType::Number(NumberDataType::Int64));
-
-        let left = const_scan(left_sym, &[1, 2]);
-        let right = const_scan(right_sym, &[10, 20]);
+        let (left, left_sym) = make_scan("l");
+        let (right, right_sym) = make_scan("r");
         let single_join = SExpr::create_binary(
             Arc::new(
                 Join {
@@ -601,63 +456,28 @@ mod tests {
                 }
                 .into(),
             ),
-            Arc::new(left.clone()),
-            Arc::new(right.clone()),
+            Arc::new(left),
+            Arc::new(right),
         );
 
-        // 1. Dead filter (`WHERE false`) skips folding and never invokes the executor.
-        let mock = Arc::new(MockScalarExecutor {
+        // 1. Non-abort `Ok(None)` leaves the join untouched and records no folded source tables.
+        let skip_mock = Arc::new(MockScalarExecutor {
             calls: AtomicUsize::new(0),
-            result: Ok(Some(Scalar::Number(NumberScalar::Int64(10)))),
+            result: Ok(None),
         });
         let opt_ctx =
             OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
-                .set_sample_executor(Some(mock.clone()))
+                .set_sample_executor(Some(skip_mock.clone()))
                 .clone();
         opt_ctx.set_output_columns(Some(ColumnSet::from([left_sym, right_sym])));
-        let dead = single_join.clone().build_unary(Filter {
-            predicates: vec![
-                ConstantExpr {
-                    span: None,
-                    value: Scalar::Boolean(false),
-                }
-                .into(),
-            ],
-        });
-        let _ = FoldScalarSubqueryOptimizer::new(opt_ctx)
-            .optimize(dead)
+        let unchanged = FoldScalarSubqueryOptimizer::new(opt_ctx)
+            .optimize(single_join.clone())
             .await?;
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(skip_mock.calls.load(Ordering::SeqCst), 1);
+        assert!(!is_constant_dummy_scan(unchanged.right_child()));
+        assert!(metadata.read().folded_source_table_indexes().is_empty());
 
-        // 2. Identical (right, sym) folded twice in one pass hits memo and executes once.
-        let dup_join = SExpr::create_binary(
-            Arc::new(
-                Join {
-                    join_type: JoinType::Cross,
-                    ..Join::default()
-                }
-                .into(),
-            ),
-            Arc::new(single_join.clone()),
-            Arc::new(single_join.clone()),
-        );
-        let dedup_mock = Arc::new(MockScalarExecutor {
-            calls: AtomicUsize::new(0),
-            result: Ok(Some(Scalar::Number(NumberScalar::Int64(42)))),
-        });
-        let opt_ctx =
-            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
-                .set_sample_executor(Some(dedup_mock.clone()))
-                .clone();
-        opt_ctx.set_output_columns(Some(ColumnSet::from([left_sym, right_sym])));
-        let folded = FoldScalarSubqueryOptimizer::new(opt_ctx)
-            .optimize(dup_join)
-            .await?;
-        assert_eq!(dedup_mock.calls.load(Ordering::SeqCst), 1);
-        assert!(is_constant_dummy_scan(folded.left_child().right_child()));
-        assert!(is_constant_dummy_scan(folded.right_child().right_child()));
-
-        // 3. Abort error propagates out of FoldScalarSubqueryOptimizer.
+        // 2. Abort error propagates out of FoldScalarSubqueryOptimizer.
         let abort_mock = Arc::new(MockScalarExecutor {
             calls: AtomicUsize::new(0),
             result: Err(ErrorCode::AbortedQuery("killed")),
