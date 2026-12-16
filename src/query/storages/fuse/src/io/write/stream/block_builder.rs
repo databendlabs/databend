@@ -378,8 +378,12 @@ impl StreamBlockBuilder {
         }
         let virtual_column_state =
             if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-                let virtual_column_state = virtual_column_builder
-                    .finalize(&self.properties.write_settings, &block_location)?;
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                    &self.properties.write_settings,
+                    &block_location,
+                    &self.properties.meta_locations,
+                    Some(self.properties.table_meta_timestamps),
+                )?;
                 Some(virtual_column_state)
             } else {
                 None
@@ -431,7 +435,7 @@ impl StreamBlockBuilder {
                 let spatial_index_location = self
                     .properties
                     .meta_locations
-                    .block_spatial_index_location();
+                    .block_spatial_index_location(self.properties.table_meta_timestamps);
                 let spatial_result = spatial_index_builder.finalize(&spatial_index_location)?;
                 (spatial_result.index_state, spatial_result.spatial_stats)
             } else {

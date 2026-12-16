@@ -115,6 +115,7 @@ impl FuseTable {
             ctx,
             operator,
             locations,
+            table_meta_timestamps,
             active_vector_versions,
             processed,
             total_blocks,

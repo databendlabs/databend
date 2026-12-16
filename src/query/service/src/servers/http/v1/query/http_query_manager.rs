@@ -28,9 +28,11 @@ use databend_common_base::runtime::GlobalControlRuntime;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::tenant::Tenant;
 use databend_storages_common_session::TxnManagerRef;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use tokio::sync::OwnedMutexGuard;
 use tokio::time::sleep;
 
 use crate::servers::http::v1::HttpQueryContext;
@@ -38,6 +40,9 @@ use crate::servers::http::v1::query::http_query::ClientStateClosed;
 use crate::servers::http::v1::query::http_query::HttpQuery;
 use crate::servers::http::v1::query::http_query::ServerInfo;
 use crate::servers::http::v1::query::http_query::TimeoutResult;
+use crate::servers::http::v1::query::http_query::client_session_mismatch;
+use crate::servers::http::v1::query::http_query::query_owner_mismatch;
+use crate::servers::http::v1::query::page_manager::PageManager;
 
 #[derive(Clone, Debug, Copy, Eq, PartialEq)]
 pub enum CloseReason {
@@ -56,34 +61,112 @@ impl Display for CloseReason {
     }
 }
 
+/// Who may see a query ID while it is reserved, as [`HttpQuery::check_owner`]
+/// and [`HttpQuery::check_client_session_id`] check once it is registered.
+#[derive(Clone)]
+pub(crate) struct QueryOwner {
+    pub(crate) tenant: Tenant,
+    pub(crate) user_name: String,
+    pub(crate) client_session_id: Option<String>,
+}
+
+impl QueryOwner {
+    pub(crate) fn of(ctx: &HttpQueryContext) -> Self {
+        QueryOwner {
+            tenant: ctx.authenticated_tenant.clone(),
+            user_name: ctx.user_name.clone(),
+            client_session_id: ctx.client_session_id.clone(),
+        }
+    }
+
+    pub(crate) fn check(&self, ctx: &HttpQueryContext, check_session: bool) -> poem::Result<()> {
+        if self.tenant != ctx.authenticated_tenant || self.user_name != ctx.user_name {
+            return Err(query_owner_mismatch());
+        }
+        if check_session && self.client_session_id != ctx.client_session_id {
+            return Err(client_session_mismatch());
+        }
+        Ok(())
+    }
+}
+
+enum QueryEntry {
+    Preparing(QueryOwner),
+    Registered(Arc<HttpQuery>),
+}
+
+pub(crate) enum QueryStart {
+    Reserved(QueryReservation),
+    Existing(Arc<HttpQuery>),
+    Preparing(QueryOwner),
+}
+
+pub(crate) struct QueryReservation {
+    manager: Arc<HttpQueryManager>,
+    query_id: String,
+    registered: bool,
+}
+
+impl QueryReservation {
+    /// Starts and publishes the query. The returned page manager guard is
+    /// taken before publishing, so a retried submission cannot read or
+    /// advance pages until the caller has read page 0.
+    pub(crate) fn start(
+        &mut self,
+        mut query: HttpQuery,
+        sql: String,
+        params: Option<serde_json::Value>,
+        require_read_only: bool,
+    ) -> Result<(Arc<HttpQuery>, OwnedMutexGuard<PageManager>)> {
+        // Nobody else can hold the lock of an unpublished query.
+        let page_manager =
+            query.page_manager.clone().try_lock_owned().map_err(|_| {
+                ErrorCode::Internal("page manager of an unpublished query is locked")
+            })?;
+        // No await between spawning execution and publishing the query.
+        query.start_query(sql, params, require_read_only)?;
+        Ok((self.register(query), page_manager))
+    }
+
+    fn register(&mut self, query: HttpQuery) -> Arc<HttpQuery> {
+        debug_assert_eq!(query.id, self.query_id);
+        let query = Arc::new(query);
+        {
+            let mut queries = self.manager.queries.write();
+            let entry = queries.entries.get_mut(&self.query_id).unwrap();
+            debug_assert!(matches!(entry, QueryEntry::Preparing(_)));
+            *entry = QueryEntry::Registered(query.clone());
+            queries.num_active_queries += 1;
+        }
+        self.registered = true;
+        self.manager.schedule_query_expiration(&query);
+        query
+    }
+}
+
+impl Drop for QueryReservation {
+    fn drop(&mut self) {
+        if !self.registered {
+            // Preparation failed or the request was canceled before execution was spawned.
+            let entry = self.manager.queries.write().entries.remove(&self.query_id);
+            debug_assert!(matches!(entry, Some(QueryEntry::Preparing(_))));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Queries {
-    active: HashMap<String, Arc<HttpQuery>>,
+    entries: HashMap<String, QueryEntry>,
     num_active_queries: u64,
     last_query_end_at: Option<u64>,
 }
 
 impl Queries {
-    pub(crate) fn get(&self, query_id: &str) -> Option<Arc<HttpQuery>> {
-        self.active.get(query_id).cloned()
-    }
-
-    pub(crate) fn insert(&mut self, query: Arc<HttpQuery>) -> Result<()> {
-        let query_id = query.id.clone();
-        if self.active.contains_key(&query_id) {
-            let err = ErrorCode::BadArguments(format!(
-                "fail to start query: query_id {query_id} already exists"
-            ));
-            return Err(err);
-        } else {
-            self.num_active_queries += 1;
-            self.active.insert(query.id.clone(), query);
+    fn get(&self, query_id: &str) -> Option<Arc<HttpQuery>> {
+        match self.entries.get(query_id) {
+            Some(QueryEntry::Registered(query)) => Some(query.clone()),
+            _ => None,
         }
-        return Ok(());
-    }
-
-    pub(crate) fn remove(&mut self, query_id: &str) -> Option<Arc<HttpQuery>> {
-        self.active.remove(query_id)
     }
 
     pub(crate) fn close(
@@ -93,7 +176,7 @@ impl Queries {
         now: u64,
         ctx: Option<&HttpQueryContext>,
     ) -> poem::error::Result<(Option<Arc<HttpQuery>>, Option<ClientStateClosed>)> {
-        let q = self.active.get(query_id).cloned();
+        let q = self.get(query_id);
         if let Some(q) = q {
             // Authorize and mark closed under the same queries write lock. Only
             // the server-side timeout task closes queries without a request context.
@@ -159,16 +242,31 @@ impl HttpQueryManager {
         self.queries.read().get(query_id)
     }
 
-    #[async_backtrace::framed]
-    pub async fn add_query(self: &Arc<Self>, query: Arc<HttpQuery>) -> Result<Arc<HttpQuery>> {
-        self.queries.write().insert(query.clone())?;
+    pub(crate) fn reserve_query(self: &Arc<Self>, query_id: &str, owner: QueryOwner) -> QueryStart {
+        let mut queries = self.queries.write();
+        match queries.entries.get(query_id) {
+            Some(QueryEntry::Preparing(owner)) => QueryStart::Preparing(owner.clone()),
+            Some(QueryEntry::Registered(query)) => QueryStart::Existing(query.clone()),
+            None => {
+                queries
+                    .entries
+                    .insert(query_id.to_owned(), QueryEntry::Preparing(owner));
+                QueryStart::Reserved(QueryReservation {
+                    manager: self.clone(),
+                    query_id: query_id.to_owned(),
+                    registered: false,
+                })
+            }
+        }
+    }
 
+    fn schedule_query_expiration(self: &Arc<Self>, query: &Arc<HttpQuery>) {
         let self_clone = self.clone();
         let query_id_clone = query.id.clone();
 
         // downgrade to weak reference
         // it may cannot destroy with final or kill when we hold ref of Arc<HttpQuery>
-        let http_query_weak = Arc::downgrade(&query);
+        let http_query_weak = Arc::downgrade(query);
 
         GlobalControlRuntime::instance()
             .runtime()
@@ -193,14 +291,13 @@ impl HttpQueryManager {
                         }
                         TimeoutResult::Remove => {
                             let mut queries = self_clone.queries.write();
-                            queries.remove(&query_id_clone);
+                            queries.entries.remove(&query_id_clone);
                             log::info!("Query {query_id_clone} removed");
                             break;
                         }
                     }
                 }
             });
-        Ok(query)
     }
 
     #[async_backtrace::framed]

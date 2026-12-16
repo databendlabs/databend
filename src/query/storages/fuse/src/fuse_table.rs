@@ -21,10 +21,13 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use async_channel::Receiver;
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::TimeDelta;
+use chrono::Utc;
 use databend_common_ast::ast::Expr as AstExpr;
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_base::runtime::GlobalIORuntime;
@@ -108,8 +111,10 @@ use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::TableSnapshotStatistics;
+use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::parse_storage_prefix;
+use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
 use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::ClusterType;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_TYPE;
@@ -134,6 +139,8 @@ use databend_storages_common_table_meta::table::analyze_top_n_size_from_options;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
 use log::info;
+use log::warn;
+use opendal::ErrorKind;
 use opendal::Operator;
 use parking_lot::Mutex;
 use sha2::Digest;
@@ -508,6 +515,184 @@ impl FuseTable {
                 DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
             ),
         }
+    }
+
+    pub async fn remove_inverted_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        index_name: &str,
+        index_version: &str,
+    ) -> Result<u64> {
+        let prefixes = [
+            loc_gen.gen_specific_inverted_index_prefix(index_name, index_version),
+            loc_gen.gen_specific_inverted_index_v2_prefix(index_version),
+        ];
+        Self::remove_index_files_under_prefixes(ctx, op, &prefixes, |_| true, |_| {}).await
+    }
+
+    pub async fn remove_vector_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        index_version: &str,
+    ) -> Result<u64> {
+        // Delete only version-isolated V2 vector index bundles (`_i_v_v2/<version>/`).
+        // Legacy combined `_i_v/` files are reclaimed per-block by `do_vacuum2` so live
+        // legacy blocks cannot hit 404 in `check_index_current` if a new index is created later.
+        let prefixes = [loc_gen.gen_specific_vector_index_v2_prefix(index_version)];
+        let vector_meta_cache = &FuseCaches::instance().index_metas.vector;
+        Self::remove_index_files_under_prefixes(
+            ctx,
+            op,
+            &prefixes,
+            |_| true,
+            |path| {
+                vector_meta_cache.evict(path);
+            },
+        )
+        .await
+    }
+
+    /// Returns `(removed_files, complete)` where `complete` is `false` when any
+    /// timestamp-filtered `_i_s/` objects remain at or after `before_timestamp`,
+    /// signalling callers to retain the dropped-index tombstone for retry.
+    pub async fn remove_spatial_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        before_timestamp: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        // `_i_s/` is shared across all spatial index definitions on a table. Only delete
+        // objects created strictly before `before_timestamp` (captured before verifying the
+        // table has no active spatial index) so a concurrent `CREATE SPATIAL INDEX` + write
+        // cannot lose its newly built `_i_s/` files.
+        const DELETE_CHUNK_SIZE: usize = 1000;
+        let prefix = loc_gen.block_spatial_index_prefix();
+        info!(
+            "remove_spatial_index_files: {}, before_timestamp={}",
+            prefix, before_timestamp
+        );
+        let mut lister = match op.lister_with(prefix).recursive(true).await {
+            Ok(lister) => lister,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((0, true)),
+            Err(err) => return Err(err.into()),
+        };
+
+        // UUID v7 encodes millisecond precision; floor sub-millisecond cutoffs so an
+        // object created later within the same millisecond is never treated as expired.
+        let uuid_cutoff = DateTime::from_timestamp_millis(before_timestamp.timestamp_millis())
+            .unwrap_or(before_timestamp);
+        let mut files = Vec::new();
+        let mut skipped_unexpired = false;
+        while let Some(entry) = lister.try_next().await? {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove spatial index files aborted while listing"));
+            }
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let last_part = path.rsplit('/').next().unwrap_or_default();
+            if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
+                match try_extract_uuid_v7_timestamp_from_path(path) {
+                    Ok(Some(ts)) if ts < uuid_cutoff => files.push(path.to_string()),
+                    Ok(Some(_)) => {
+                        skipped_unexpired = true;
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(err) => {
+                        warn!(
+                            "skip spatial index object with unparsable UUID during dropped index vacuum: path={}, error={}",
+                            path, err
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                let last_modified = match entry.metadata().last_modified() {
+                    Some(ts) => Some(ts),
+                    None => match op.stat(path).await {
+                        Ok(meta) => meta.last_modified(),
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    },
+                };
+                if let Some(lm) = last_modified {
+                    let lm = DateTime::<Utc>::from(SystemTime::from(lm));
+                    if lm >= before_timestamp {
+                        skipped_unexpired = true;
+                        continue;
+                    }
+                }
+                files.push(path.to_string());
+            }
+        }
+
+        if files.is_empty() {
+            return Ok((0, !skipped_unexpired));
+        }
+        let len = files.len() as u64;
+        let table_files = TableFiles::create(ctx.clone(), op.clone());
+        let spatial_meta_cache = &FuseCaches::instance().index_metas.spatial;
+        for chunk in files.chunks(DELETE_CHUNK_SIZE) {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove spatial index files aborted while deleting"));
+            }
+            for path in chunk {
+                spatial_meta_cache.evict(path);
+            }
+            table_files.remove_file_in_batch(chunk).await?;
+        }
+        Ok((len, !skipped_unexpired))
+    }
+
+    async fn remove_index_files_under_prefixes<P, F>(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        prefixes: &[String],
+        should_remove: P,
+        evict: F,
+    ) -> Result<u64>
+    where
+        P: Fn(&str) -> bool,
+        F: Fn(&str),
+    {
+        const DELETE_CHUNK_SIZE: usize = 1000;
+        let mut files = HashSet::new();
+        for prefix in prefixes {
+            info!("remove_index_files: {}", prefix);
+            let mut lister = match op.lister_with(prefix).recursive(true).await {
+                Ok(lister) => lister,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            while let Some(entry) = lister.try_next().await? {
+                if let Err(err) = ctx.check_aborting() {
+                    return Err(err.with_context("remove index files aborted while listing"));
+                }
+                if !entry.metadata().is_dir() && should_remove(entry.path()) {
+                    files.insert(entry.path().to_string());
+                }
+            }
+        }
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let files = files.into_iter().collect::<Vec<_>>();
+        let len = files.len() as u64;
+        let table_files = TableFiles::create(ctx.clone(), op.clone());
+        for chunk in files.chunks(DELETE_CHUNK_SIZE) {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove index files aborted while deleting"));
+            }
+            for path in chunk {
+                evict(path);
+            }
+            table_files.remove_file_in_batch(chunk).await?;
+        }
+        Ok(len)
     }
 
     pub fn parse_storage_prefix_from_table_info(table_info: &TableInfo) -> Result<String> {
@@ -1802,29 +1987,42 @@ impl Table for FuseTable {
         index_name: String,
         index_version: String,
     ) -> Result<u64> {
-        let prefixes = [
-            self.meta_location_generator
-                .gen_specific_inverted_index_prefix(&index_name, &index_version),
-            self.meta_location_generator
-                .gen_specific_inverted_index_v2_prefix(&index_version),
-        ];
-        let op = &self.operator;
-        let mut files = std::collections::HashSet::new();
-        for prefix in prefixes {
-            info!("remove_inverted_index_files: {}", prefix);
-            let mut lister = op.lister_with(&prefix).recursive(true).await?;
-            while let Some(entry) = lister.try_next().await? {
-                if !entry.metadata().is_dir() {
-                    files.insert(entry.path().to_string());
-                }
-            }
-        }
-        let files = files.into_iter().collect::<Vec<_>>();
-        let len = files.len() as u64;
-        TableFiles::create(ctx, self.operator.clone())
-            .remove_file_in_batch(&files)
-            .await?;
-        Ok(len)
+        Self::remove_inverted_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            &index_name,
+            &index_version,
+        )
+        .await
+    }
+
+    async fn remove_vector_index_files(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        index_version: String,
+    ) -> Result<u64> {
+        Self::remove_vector_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            &index_version,
+        )
+        .await
+    }
+
+    async fn remove_spatial_index_files(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        before_timestamp: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        Self::remove_spatial_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            before_timestamp,
+        )
+        .await
     }
 }
 

@@ -56,6 +56,7 @@ pub use result_cache::result_cache_key;
 pub use stream::build_update_stream_reqs;
 pub(crate) use table::check_expected_table_id;
 pub use table::check_referenced_computed_columns;
+pub(crate) use table::requires_local_write;
 pub use table::stored_computed_column_references;
 pub use worker::get_worker_client_config;
 

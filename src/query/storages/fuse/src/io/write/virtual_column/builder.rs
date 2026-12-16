@@ -54,6 +54,7 @@ use databend_storages_common_table_meta::meta::DraftVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use jsonb::keypath::OwnedKeyPath;
@@ -560,6 +561,33 @@ impl VirtualColumnBuilder {
         write_settings: &WriteSettings,
         location: &Location,
     ) -> Result<VirtualColumnState> {
+        self.finalize_inner(write_settings, location, None, None)
+    }
+
+    #[async_backtrace::framed]
+    pub fn finalize_for_table(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<VirtualColumnState> {
+        self.finalize_inner(
+            write_settings,
+            location,
+            Some(location_generator),
+            table_meta_timestamps,
+        )
+    }
+
+    #[async_backtrace::framed]
+    fn finalize_inner(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        location_generator: Option<&TableMetaLocationGenerator>,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<VirtualColumnState> {
         let source_count = self.variant_fields.len();
         let source_tapes = std::mem::replace(
             &mut self.source_tapes,
@@ -820,8 +848,10 @@ impl VirtualColumnBuilder {
         )?;
         let data = opendal::Buffer::from(payload);
         let data_size = data.len() as u64;
-        let virtual_column_location =
-            TableMetaLocationGenerator::gen_virtual_block_location(&location.0);
+        let virtual_column_location = match location_generator {
+            Some(generator) => generator.gen_table_virtual_block_location(table_meta_timestamps),
+            None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
+        };
 
         info!(
             "Generated virtual column data for block {}: virtual_columns={}, extracted_paths={}, rows={}, bytes={}",
