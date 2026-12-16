@@ -107,6 +107,9 @@ pub struct Metadata {
     /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
     /// preserved so query result cache invalidation still tracks mutations on those tables.
     folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
+    /// Set when `FoldScalarSubqueryOptimizer` folds an uncorrelated scalar subquery into a
+    /// constant, disabling parameterized plan-cache reuse (whole-statement cache still applies).
+    has_folded_scalar_subquery: bool,
 }
 
 impl Metadata {
@@ -154,6 +157,14 @@ impl Metadata {
 
     pub fn folded_source_table_indexes(&self) -> &std::collections::BTreeSet<IndexType> {
         &self.folded_source_table_indexes
+    }
+
+    pub fn mark_folded_scalar_subquery(&mut self) {
+        self.has_folded_scalar_subquery = true;
+    }
+
+    pub fn has_folded_scalar_subquery(&self) -> bool {
+        self.has_folded_scalar_subquery
     }
 
     /// Return the logical source table IDs referenced by the query.

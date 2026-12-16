@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use async_recursion::async_recursion;
 use databend_common_catalog::plan::DataSourceInfo;
+use databend_common_catalog::table::DistributionLevel;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionKind;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -154,6 +155,11 @@ impl FoldScalarSubqueryOptimizer {
         };
 
         if is_constant_dummy_scan(&rewritten) {
+            {
+                let mut meta = metadata.write();
+                meta.mark_folded_scalar_subquery();
+                meta.add_folded_source_tables(&source_tables);
+            }
             self.folded_count += 1;
             self.memo.insert(key, Some(rewritten.clone()));
             return Ok(rewritten);
@@ -183,6 +189,11 @@ impl FoldScalarSubqueryOptimizer {
         };
 
         let target_type = metadata.read().column(sym).data_type().wrap_nullable();
+        {
+            let mut meta = metadata.write();
+            meta.mark_folded_scalar_subquery();
+            meta.add_folded_source_tables(&source_tables);
+        }
         let folded = SExpr::create_unary(
             Arc::new(
                 EvalScalar {
@@ -281,8 +292,11 @@ fn is_foldable_subquery(s_expr: &SExpr, metadata: &MetadataRef) -> bool {
                 return false;
             };
             let table = entry.table();
-            if table.is_stream()
+            if !table.engine().eq_ignore_ascii_case("FUSE")
+                || table.table_args().is_some()
+                || table.is_stream()
                 || table.is_stage_table()
+                || matches!(table.distribution_level(), DistributionLevel::Warehouse)
                 || !matches!(table.get_data_source_info(), DataSourceInfo::TableSource(_))
             {
                 return false;
@@ -309,24 +323,10 @@ fn is_foldable_subquery(s_expr: &SExpr, metadata: &MetadataRef) -> bool {
             .iter()
             .chain(agg.aggregate_functions.iter())
             .all(|item| scalar_is_foldable(&item.scalar)),
+        // Allow only already-folded nested uncorrelated scalar joins (eliminated by
+        // RuleEliminateConstantJoin in the subquery rewrite pass); reject real multi-table joins.
         RelOperator::Join(join) => {
-            !join.is_lateral
-                && join.spatial_join.is_none()
-                && join
-                    .equi_conditions
-                    .iter()
-                    .all(|c| scalar_is_foldable(&c.left) && scalar_is_foldable(&c.right))
-                && join.non_equi_conditions.iter().all(scalar_is_foldable)
-        }
-        RelOperator::UnionAll(union) => {
-            union.cte_scan_names.is_empty()
-                && union.logical_recursive_cte_id.is_none()
-                && union
-                    .left_outputs
-                    .iter()
-                    .chain(union.right_outputs.iter())
-                    .filter_map(|(_, expr)| expr.as_ref())
-                    .all(scalar_is_foldable)
+            is_unconditional_left_single(join) && is_constant_dummy_scan(s_expr.right_child())
         }
         _ => false,
     };
@@ -364,9 +364,12 @@ fn scalar_is_foldable(expr: &ScalarExpr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use databend_common_catalog::table::Table;
+    use databend_common_catalog::table_args::TableArgs;
     use databend_common_catalog::table_context::TableContextSettings;
     use databend_common_exception::ErrorCode;
     use databend_common_expression::Column;
@@ -378,6 +381,8 @@ mod tests {
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::number::NumberColumn;
+    use databend_common_meta_app::schema::TableInfo;
+    use databend_common_meta_app::schema::TableMeta;
     use databend_common_sql_test_support::LiteTableContext;
 
     use super::*;
@@ -388,6 +393,36 @@ mod tests {
     use crate::plans::Filter;
     use crate::plans::FunctionCall;
     use crate::plans::JoinEquiCondition;
+    use crate::plans::Scan;
+
+    struct DummyTestTable {
+        info: TableInfo,
+        dist: DistributionLevel,
+        has_args: bool,
+    }
+
+    impl Table for DummyTestTable {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn get_table_info(&self) -> &TableInfo {
+            &self.info
+        }
+
+        fn distribution_level(&self) -> DistributionLevel {
+            match self.dist {
+                DistributionLevel::Local => DistributionLevel::Local,
+                DistributionLevel::Cluster => DistributionLevel::Cluster,
+                DistributionLevel::Warehouse => DistributionLevel::Warehouse,
+            }
+        }
+
+        fn table_args(&self) -> Option<TableArgs> {
+            self.has_args
+                .then(|| TableArgs::new_positioned(vec![Scalar::String("arg".to_string())]))
+        }
+    }
 
     struct MockScalarExecutor {
         calls: AtomicUsize,
@@ -479,6 +514,54 @@ mod tests {
         assert_eq!(DummyTableScan::collect_source_tables(&nested_dummy), vec![
             1, 3
         ]);
+
+        // Reject warehouse-broadcast tables (e.g. system.processes) and side-effecting table functions.
+        let metadata = Metadata::default_ref();
+        let make_scan = |engine: &str, dist: DistributionLevel, has_args: bool| {
+            let info = TableInfo {
+                meta: TableMeta {
+                    engine: engine.to_string(),
+                    ..TableMeta::default()
+                },
+                ..TableInfo::default()
+            };
+            let idx = metadata.write().add_table(
+                "default".to_string(),
+                "default".to_string(),
+                Arc::new(DummyTestTable {
+                    info,
+                    dist,
+                    has_args,
+                }),
+                None,
+                false,
+                false,
+                None,
+            );
+            SExpr::create_leaf(Arc::new(
+                Scan {
+                    table_index: idx,
+                    ..Scan::default()
+                }
+                .into(),
+            ))
+        };
+        assert!(is_foldable_subquery(
+            &make_scan("FUSE", DistributionLevel::Cluster, false),
+            &metadata
+        ));
+        assert!(!is_foldable_subquery(
+            &make_scan("SystemNumbers", DistributionLevel::Cluster, true),
+            &metadata
+        ));
+        assert!(!is_foldable_subquery(
+            &make_scan("SystemProcesses", DistributionLevel::Warehouse, false),
+            &metadata
+        ));
+        assert!(!is_foldable_subquery(
+            &make_scan("SendNotification", DistributionLevel::Local, true),
+            &metadata
+        ));
         Ok(())
     }
 

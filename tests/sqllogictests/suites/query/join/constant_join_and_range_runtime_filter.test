@@ -384,6 +384,29 @@ SELECT id, (SELECT ts FROM t_wm WHERE name = 'a') FROM t_fact WHERE id = 1;
 ----
 1 2026-09-03 09:30:00.000000
 
+# Equality between a non-nullable integer expression and a folded scalar subquery preserves
+# Nullable(Boolean) projection typing across physical lowering.
+query B
+SELECT COUNT(*) = (SELECT COUNT(*) FROM t_wm) FROM t_fact;
+----
+0
+
+query B
+SELECT COUNT(*) = (SELECT COUNT(*) FROM t_fact) FROM t_fact;
+----
+1
+
+query B
+SELECT COUNT(*) = (SELECT id FROM t_cfg WHERE target = 'missing') FROM t_fact;
+----
+NULL
+
+query B
+SELECT id = (SELECT id FROM t_cfg WHERE target = 'b') FROM t_fact WHERE id IN (1, 2) ORDER BY id;
+----
+1
+0
+
 # Combined planner cache + query result cache: hit, distinct literal non-collision, and mutation invalidation.
 statement ok
 SET enable_planner_cache = 1;
@@ -424,6 +447,32 @@ UNSET enable_planner_cache;
 
 statement ok
 UNSET enable_query_result_cache;
+
+# Dual-referenced inline CTE sharing a literal span must not reuse a stale folded constant
+# across parameterized planner cache lookups.
+statement ok
+SET enable_auto_materialize_cte = 0;
+
+statement ok
+SET enable_planner_cache = 1;
+
+query I
+WITH w AS (SELECT ts FROM t_wm WHERE name = 'a')
+SELECT COUNT(*) FROM t_fact, w WHERE t_fact.ts < (SELECT ts FROM w);
+----
+6
+
+query I
+WITH w AS (SELECT ts FROM t_wm WHERE name = 'b')
+SELECT COUNT(*) FROM t_fact, w WHERE t_fact.ts < (SELECT ts FROM w);
+----
+4
+
+statement ok
+UNSET enable_auto_materialize_cte;
+
+statement ok
+UNSET enable_planner_cache;
 
 # Disabling FoldScalarSubqueryOptimizer via optimizer_skip_list preserves exact results.
 statement ok

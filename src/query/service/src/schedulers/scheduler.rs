@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
@@ -45,7 +46,10 @@ use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelinePullingExecutor;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
+use crate::sessions::AcquireQueueGuard;
+use crate::sessions::QueriesQueueManager;
 use crate::sessions::QueryContext;
+use crate::sessions::QueryEntry;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPartitionStats;
@@ -59,6 +63,7 @@ use crate::stream::PullingExecutorStream;
 const MAX_SCALAR_SUBQUERY_PARTITIONS: usize = 16;
 const MAX_SCALAR_SUBQUERY_ROWS: usize = 1_000_000;
 const MAX_SCALAR_SUBQUERY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FOLDED_SCALAR_BYTES: usize = 64 * 1024;
 
 /// Build query pipeline from physical plan.
 /// If plan is distributed plan it will build_distributed_pipeline
@@ -153,13 +158,50 @@ pub async fn build_distributed_pipeline(
         }
     }
 }
+/// Shared slot holding a query's queue admission permit across planning and execution.
+///
+/// Paths that acquire admission before planning pre-populate this slot so eager subquery
+/// execution reuses the permit without re-acquiring; paths that defer admission until after
+/// planning lazily populate it on the first heavy eager subquery and hand the permit back to
+/// `plan_sql`.
+pub(crate) type AdmissionSlot = Arc<tokio::sync::Mutex<Option<AcquireQueueGuard>>>;
+
 pub struct ServiceQueryExecutor {
     ctx: Arc<QueryContext>,
+    admission_slot: Option<AdmissionSlot>,
 }
 
 impl ServiceQueryExecutor {
     pub fn new(ctx: Arc<QueryContext>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            admission_slot: None,
+        }
+    }
+
+    pub(crate) fn with_admission_slot(
+        ctx: Arc<QueryContext>,
+        admission_slot: AdmissionSlot,
+    ) -> Self {
+        Self {
+            ctx,
+            admission_slot: Some(admission_slot),
+        }
+    }
+
+    async fn ensure_admitted(&self, is_heavy: bool) -> Result<()> {
+        if !is_heavy {
+            return Ok(());
+        }
+        let Some(slot) = &self.admission_slot else {
+            return Ok(());
+        };
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            let entry = QueryEntry::create_entry(&self.ctx, true)?;
+            *guard = Some(QueriesQueueManager::instance().acquire(entry).await?);
+        }
+        Ok(())
     }
 }
 
@@ -239,6 +281,18 @@ impl QueryExecutor for ServiceQueryExecutor {
             return Ok(None);
         }
 
+        // Acquire queue admission before scanning user tables during planning, reusing any
+        // permit already held for this statement.
+        let is_heavy = {
+            let meta = metadata.read();
+            source_tables.iter().any(|&idx| {
+                meta.tables().get(idx).is_some_and(|t| {
+                    t.database() != "system" && t.database() != "information_schema"
+                })
+            })
+        };
+        self.ensure_admitted(is_heavy).await?;
+
         {
             let meta = metadata.read();
             for &idx in source_tables {
@@ -253,24 +307,7 @@ impl QueryExecutor for ServiceQueryExecutor {
             }
         }
 
-        let prev_shas = sub_ctx.result_cache_state().partitions_shas();
-        let prev_extras = sub_ctx.result_cache_state().cache_key_extras();
-        let prev_cacheable = sub_ctx.result_cache_state().cacheable();
-        let prev_total_scan = sub_ctx.get_total_scan_value();
-
-        let rollback_all = |restore_scan: bool| {
-            sub_ctx
-                .result_cache_state()
-                .replace_partitions_shas(prev_shas.clone());
-            sub_ctx
-                .result_cache_state()
-                .replace_cache_key_extras(prev_extras.clone());
-            sub_ctx.result_cache_state().set_cacheable(prev_cacheable);
-            sub_ctx.clear_pruned_partitions_stats();
-            if restore_scan {
-                sub_ctx.set_total_scan_value(prev_total_scan.clone());
-            }
-        };
+        let mut state_guard = SubqueryStateGuard::new(&sub_ctx);
 
         let exec_metadata = Arc::new(RwLock::new(metadata.read().clone()));
         let mut builder = PhysicalPlanBuilder::new(exec_metadata, sub_ctx.clone(), false);
@@ -280,7 +317,7 @@ impl QueryExecutor for ServiceQueryExecutor {
         {
             Ok(plan) => plan,
             Err(_) => {
-                rollback_all(true);
+                drop(state_guard);
                 if let Err(err) = sub_ctx.check_aborting() {
                     return Err(err.with_context("scalar subquery aborted"));
                 }
@@ -288,15 +325,7 @@ impl QueryExecutor for ServiceQueryExecutor {
             }
         };
 
-        // Always restore `partitions_shas`: folded source tables register their snapshot
-        // invalidation key consistently via `DummyTableScan` on both plan-cache miss and hit.
-        sub_ctx
-            .result_cache_state()
-            .replace_partitions_shas(prev_shas.clone());
-        sub_ctx.clear_pruned_partitions_stats();
-
         if physical_plan.is_distributed_plan() {
-            rollback_all(true);
             return Ok(None);
         }
 
@@ -304,6 +333,12 @@ impl QueryExecutor for ServiceQueryExecutor {
         physical_plan.get_all_data_source(&mut sources);
         let (mut total_parts, mut total_rows, mut total_bytes) = (0usize, 0usize, 0usize);
         for (_, source) in &sources {
+            if matches!(
+                source.parts.kind,
+                PartitionsShuffleKind::BroadcastCluster | PartitionsShuffleKind::BroadcastWarehouse
+            ) {
+                return Ok(None);
+            }
             total_parts = total_parts
                 .saturating_add(source.parts.len().max(source.statistics.partitions_scanned));
             total_rows = total_rows.saturating_add(source.statistics.read_rows);
@@ -313,26 +348,24 @@ impl QueryExecutor for ServiceQueryExecutor {
             || total_rows > MAX_SCALAR_SUBQUERY_ROWS
             || total_bytes > MAX_SCALAR_SUBQUERY_BYTES
         {
-            rollback_all(true);
             return Ok(None);
         }
 
         let Ok(output_schema) = physical_plan.output_schema() else {
-            rollback_all(true);
             return Ok(None);
         };
         let Ok(col_idx) = output_schema.index_of(&output_column.to_string()) else {
-            rollback_all(true);
             return Ok(None);
         };
 
+        state_guard.mark_executed();
         let blocks = match ServiceQueryExecutor::new(sub_ctx.clone())
             .execute_query_with_physical_plan(&physical_plan)
             .await
         {
             Ok(blocks) => blocks,
             Err(_) => {
-                rollback_all(false);
+                drop(state_guard);
                 if let Err(err) = sub_ctx.check_aborting() {
                     return Err(err.with_context("scalar subquery aborted"));
                 }
@@ -340,12 +373,76 @@ impl QueryExecutor for ServiceQueryExecutor {
             }
         };
 
-        match extract_single_scalar(&blocks, col_idx) {
-            Some(scalar) => Ok(Some(scalar)),
-            None => {
-                rollback_all(false);
-                Ok(None)
-            }
+        let Some(scalar) = extract_single_scalar(&blocks, col_idx) else {
+            return Ok(None);
+        };
+        if scalar.as_ref().memory_size() > MAX_FOLDED_SCALAR_BYTES {
+            return Ok(None);
+        }
+
+        state_guard.commit();
+        Ok(Some(scalar))
+    }
+}
+
+/// Restores shared query-context side effects (`ResultCacheState`, pruned partition stats, and
+/// pre-execution `total_scan_value`) on any non-folding exit, while keeping RAP `cache_key_extras`
+/// and `cacheable` updates when folding commits.
+struct SubqueryStateGuard<'a> {
+    ctx: &'a QueryContext,
+    prev_shas: Vec<String>,
+    prev_extras: Vec<String>,
+    prev_cacheable: bool,
+    prev_total_scan: databend_common_base::base::ProgressValues,
+    executed: bool,
+    committed: bool,
+}
+
+impl<'a> SubqueryStateGuard<'a> {
+    fn new(ctx: &'a QueryContext) -> Self {
+        Self {
+            ctx,
+            prev_shas: ctx.result_cache_state().partitions_shas(),
+            prev_extras: ctx.result_cache_state().cache_key_extras(),
+            prev_cacheable: ctx.result_cache_state().cacheable(),
+            prev_total_scan: ctx.get_total_scan_value(),
+            executed: false,
+            committed: false,
+        }
+    }
+
+    fn mark_executed(&mut self) {
+        self.executed = true;
+    }
+
+    fn commit(mut self) {
+        // Always restore `partitions_shas`: folded source tables register their snapshot
+        // invalidation key consistently via `DummyTableScan` on both plan-cache miss and hit.
+        self.ctx
+            .result_cache_state()
+            .replace_partitions_shas(std::mem::take(&mut self.prev_shas));
+        self.ctx.clear_pruned_partitions_stats();
+        self.committed = true;
+    }
+}
+
+impl Drop for SubqueryStateGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.ctx
+            .result_cache_state()
+            .replace_partitions_shas(std::mem::take(&mut self.prev_shas));
+        self.ctx
+            .result_cache_state()
+            .replace_cache_key_extras(std::mem::take(&mut self.prev_extras));
+        self.ctx
+            .result_cache_state()
+            .set_cacheable(self.prev_cacheable);
+        self.ctx.clear_pruned_partitions_stats();
+        if !self.executed {
+            self.ctx.set_total_scan_value(self.prev_total_scan.clone());
         }
     }
 }
