@@ -1530,18 +1530,9 @@ fn raw_bytes_of_item(item: &DataItem) -> usize {
     }
 }
 
-/// The size of some columns of a block that a stage reads, which the scan reports for them.
-///
-/// The size in the block statistics is reported when every column has one, however many rows
-/// are decoded and in whatever form: a column kept encoded (see `enable_encoded_columns`) is
-/// smaller in memory than decoded, and each batch of a column kept with its Parquet dictionary
-/// holds the whole dictionary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChunkBytes {
-    /// The uncompressed size of the columns in the whole block, from their statistics. `None`
-    /// when one of the columns has none.
     stats: Option<usize>,
-    /// The size of the column chunks as they were read, before decoding.
     raw: usize,
 }
 
@@ -1567,18 +1558,14 @@ impl ChunkBytes {
         Self::new(part, chunks.keys(), raw_bytes_of_buffers(chunks))
     }
 
-    /// The size of the columns when no row of them is decoded.
     fn undecoded(&self) -> usize {
         self.stats.unwrap_or(self.raw)
     }
 
-    /// The size of the columns when all their rows are decoded, into `decoded_bytes`.
     fn decoded(&self, decoded_bytes: usize) -> usize {
         self.stats.unwrap_or(decoded_bytes)
     }
 
-    /// The size to report for the columns while they are decoded, of which `decoded_bytes`
-    /// are so far: at most what is reported once they are, so that the report never decreases.
     fn pending(&self, decoded_bytes: usize) -> usize {
         self.stats
             .map_or(decoded_bytes, |stats| decoded_bytes.min(stats))
@@ -1586,13 +1573,12 @@ impl ChunkBytes {
 }
 
 /// Estimate the uncompressed size of some columns for the whole block when
-/// only `decoded_rows` of them were materialized.
+/// only `decoded_rows` of them were materialized, by scaling `decoded_bytes`
+/// up to `total_rows`.
 ///
-/// The size of the columns in the block statistics is used when they have one: scaling
-/// `decoded_bytes` up to `total_rows` overstates it when a column keeps a Parquet dictionary,
-/// which is as large for a single decoded row as for the whole block. Otherwise `decoded_bytes`
-/// is scaled, and when nothing was decoded, the raw size of the chunks is used, so blocks
-/// whose rows are all filtered out still account for the data that was read for them.
+/// Falls back to `raw_bytes` (the size of the column chunks that were read)
+/// when nothing was decoded, so blocks whose rows are all filtered out still
+/// account for the data that was read for them.
 fn estimate_block_bytes(
     decoded_bytes: usize,
     decoded_rows: usize,

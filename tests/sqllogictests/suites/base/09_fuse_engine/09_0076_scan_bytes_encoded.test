@@ -4,10 +4,6 @@ create or replace database db_09_0076
 statement ok
 use db_09_0076
 
-# `s` has ten distinct values, so it is written with a Parquet dictionary, which an encoded scan
-# keeps whole however few rows it decodes. `a = 5` selects one row, and the selection is pushed
-# down to the decoder of `s`. The bytes scanned are those of the whole block, as without encoded
-# columns, not the dictionary scaled up to the rows of the block.
 statement ok
 create or replace table t (a int not null, s string not null) row_per_block = 10000
 
