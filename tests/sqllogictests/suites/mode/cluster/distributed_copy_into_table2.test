@@ -2,7 +2,7 @@ statement ok
 set enable_distributed_copy_into = 1;
 
 statement ok
-set global max_threads = 1;
+set max_threads = 1;
 
 statement ok
 set auto_compaction_imperfect_blocks_threshold = 3;

@@ -165,6 +165,7 @@ impl Transform for TransformPrepareReclusterIndex {
             rows,
             output_row,
             merged_names: self.merged_names.clone(),
+            compact: None,
         })))
     }
 }
@@ -1557,6 +1558,7 @@ mod tests {
                     meta: output,
                     rows,
                     output_row: u64::from(source_row) * 2,
+                    compact: None,
                 })));
             }
             written

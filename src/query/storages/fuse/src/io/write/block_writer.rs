@@ -25,6 +25,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockSize;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
@@ -168,6 +169,9 @@ pub struct BlockBuilder {
     pub serialize_hll: bool,
     /// Writes column group files, under the column group prefix, instead of block files.
     pub column_group_file: bool,
+    /// Reset partial blocks to level 0 so they remain compactable. Recluster preserves
+    /// the level because it tracks passes over the data.
+    pub demote_partial_level: bool,
 }
 
 impl BlockBuilder {
@@ -307,6 +311,16 @@ impl BlockBuilder {
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
         let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
+        let mut cluster_stats = cluster_stats;
+        if self.demote_partial_level
+            && let Some(stats) = cluster_stats.as_mut()
+            && !self
+                .cluster_stats_gen
+                .block_thresholds()
+                .is_full(BlockSize::new(row_count as usize, block_size, buffer.len()))
+        {
+            stats.level = 0;
+        }
         let block_meta = BlockMeta {
             row_count,
             block_size: block_size as u64,
