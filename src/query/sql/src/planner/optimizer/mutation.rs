@@ -57,6 +57,14 @@ impl PreparedMutation {
         // Seed required columns before logical passes so DPhyp and RuleCommuteJoin
         // compute accurate projected row widths (especially with lazy MERGE columns).
         opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
+        if mutation.mutation_type == MutationType::Merge
+            && matches!(
+                mutation.strategy,
+                MutationStrategy::MixedMatched | MutationStrategy::NotMatchedOnly
+            )
+        {
+            opt_ctx.set_merge_target_table_index(Some(mutation.target_table_index));
+        }
         let mut pipeline =
             query_logical_pipeline(opt_ctx.clone(), s_expr.child(0)?.clone(), None).await?;
         let input = pipeline.execute().await?;

@@ -173,7 +173,6 @@ pub fn row_fetch_processor(
     need_wrap_nullable: bool,
     cache_policy: CachePolicy,
     semaphores: RowFetchSemaphores,
-    reorder_by_block_id: bool,
 ) -> Result<RowFetcher> {
     let table = ctx.build_table_from_source_plan(source)?;
     let fuse_table = table
@@ -229,7 +228,6 @@ pub fn row_fetch_processor(
                     need_wrap_nullable,
                     fetched_data_types.clone(),
                     block_threshold,
-                    reorder_by_block_id,
                 ))
             }))
         }
@@ -343,8 +341,6 @@ pub struct TransformRowsFetcher<F: RowsFetcher> {
     stage: FetchStage<F>,
     row_id_col_offset: usize,
     need_wrap_nullable: bool,
-    reorder_by_block_id: bool,
-    input_grouped: bool,
     fetched_data_types: Vec<DataType>,
     fetch_row_ids: Vec<u64>,
     blocks: Vec<DataBlock>,
@@ -413,7 +409,6 @@ impl<F: RowsFetcher + Send + Sync + 'static> Processor for TransformRowsFetcher<
         }
         if self.input_port.has_data() {
             self.input_data = Some(self.input_port.pull_data().unwrap()?);
-            self.input_grouped = false;
             self.input_cursor = 0;
             self.scan_start_cursor = 0;
             self.discovered_cursor = 0;
@@ -550,15 +545,12 @@ impl<F: RowsFetcher + Send + Sync + 'static> TransformRowsFetcher<F> {
         need_wrap_nullable: bool,
         fetched_data_types: Vec<DataType>,
         block_threshold: BlockThreshold,
-        reorder_by_block_id: bool,
     ) -> ProcessorPtr {
         ProcessorPtr::create(Box::new(TransformRowsFetcher {
             fetcher,
             block_threshold,
             row_id_col_offset,
             need_wrap_nullable,
-            reorder_by_block_id,
-            input_grouped: false,
             fetched_data_types,
             input_port: input,
             output_port: output,
@@ -643,54 +635,9 @@ impl<'a> RowIdView<'a> {
     }
 }
 
-/// Stably groups rows of an incoming narrow pre-fetch `DataBlock` by `_row_id` block prefix when
-/// non-contiguous block prefixes are interleaved (common after `HashJoin`), so subsequent `10 MiB`
-/// output slices stream sequentially block-by-block instead of touching every block on every slice.
-fn group_input_by_block_id(data: DataBlock, col_offset: usize) -> Result<DataBlock> {
-    let n = data.num_rows();
-    if n <= 64 {
-        return Ok(data);
-    }
-    let fragmented = {
-        let row_ids = RowIdView::from_block(&data, col_offset, 0, n);
-        let mut seen = HashSet::new();
-        let mut prev = None;
-        let mut fragmented = false;
-        for idx in 0..n {
-            let key = row_ids.get(idx).map_or(u64::MAX, |rid| split_row_id(rid).0);
-            if Some(key) != prev {
-                if !seen.insert(key) {
-                    fragmented = true;
-                    break;
-                }
-                prev = Some(key);
-            }
-        }
-        fragmented
-    };
-    if !fragmented {
-        return Ok(data);
-    }
-    let perm = {
-        let row_ids = RowIdView::from_block(&data, col_offset, 0, n);
-        let mut perm: Vec<u32> = (0..n as u32).collect();
-        perm.sort_by_key(|&i| {
-            row_ids
-                .get(i as usize)
-                .map_or(u64::MAX, |rid| split_row_id(rid).0)
-        });
-        perm
-    };
-    data.take(perm.as_slice())
-}
-
 impl<F: RowsFetcher + Sync + Send + 'static> TransformRowsFetcher<F> {
     fn process_scan_input(&mut self) -> Result<()> {
-        if let Some(mut data) = self.input_data.take() {
-            if self.reorder_by_block_id && !self.input_grouped && self.input_cursor == 0 {
-                data = group_input_by_block_id(data, self.row_id_col_offset)?;
-                self.input_grouped = true;
-            }
+        if let Some(data) = self.input_data.take() {
             let num_rows = data.num_rows();
             if self.input_cursor < num_rows {
                 let fetched_columns_bytes = data.memory_size() / num_rows;
@@ -1131,7 +1078,6 @@ mod tests {
                     cur_rows: 0,
                     cur_bytes: 0,
                 },
-                false,
             );
             unsafe { ptr.as_any() }
                 .downcast_mut::<TransformRowsFetcher<TestFetcher>>()
@@ -1425,48 +1371,6 @@ mod tests {
                 .collect::<Result<Vec<_>>>()
         })?;
         assert!(ptrs.iter().all(|&p| p == ptrs[0] && p != 0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_group_input_by_block_id_clusters_interleaved_prefixes() -> Result<()> {
-        // 80 interleaved rows cycling across 4 distinct block prefixes (0..4):
-        // grouping must cluster each block's 20 rows contiguously while preserving
-        // intra-block relative payload order.
-        let mut rids = Vec::with_capacity(80);
-        let mut seqs = Vec::with_capacity(80);
-        for i in 0..80_u64 {
-            let prefix = databend_common_catalog::plan::compute_row_id_prefix(i % 4, 0);
-            rids.push(compute_row_id(prefix, i / 4));
-            seqs.push(i);
-        }
-        let block = DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(rids),
-            UInt64Type::from_data(seqs),
-        ]);
-        let grouped = group_input_by_block_id(block, 0)?;
-        assert_eq!(grouped.num_rows(), 80);
-        let out_rids = RowIdView::from_block(&grouped, 0, 0, 80);
-        let out_seqs = RowIdView::from_block(&grouped, 1, 0, 80);
-        let mut seen = HashSet::new();
-        let mut prev_prefix = None;
-        let mut prev_seq_in_run = None;
-        for idx in 0..80 {
-            let prefix = split_row_id(out_rids.get(idx).unwrap()).0;
-            let seq = out_seqs.get(idx).unwrap();
-            if Some(prefix) != prev_prefix {
-                assert!(
-                    seen.insert(prefix),
-                    "prefix {prefix} must form a single run"
-                );
-                prev_prefix = Some(prefix);
-                prev_seq_in_run = Some(seq);
-            } else {
-                assert!(seq > prev_seq_in_run.unwrap(), "stable intra-block order");
-                prev_seq_in_run = Some(seq);
-            }
-        }
-        assert_eq!(seen.len(), 4);
         Ok(())
     }
 }

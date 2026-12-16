@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
@@ -180,6 +182,7 @@ pub(crate) type UploadPayload = (
     (u64, u64),
     Option<ByteBudgetPermit>,
     bool,
+    Option<Arc<Progress>>,
 );
 
 pub(crate) enum MatchedBlockUploadTask {
@@ -318,13 +321,41 @@ impl MatchedBlockUploadTask {
         match self {
             Self::Log(logs, c) => Ok((logs, c)),
             Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit, concurrent) = *u;
+                let (
+                    dal,
+                    index,
+                    serialized,
+                    origin_num_rows,
+                    (upd, del),
+                    permit,
+                    concurrent,
+                    write_progress,
+                ) = *u;
                 let meta = if concurrent {
                     BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
                 } else {
                     BlockWriter::write_down(&dal, serialized).await?
                 };
                 drop(permit);
+                if let Some(write_progress) = write_progress
+                    && upd > 0
+                {
+                    let bytes =
+                        if let Some(draft_virtual_block_meta) = &meta.draft_virtual_block_meta {
+                            (meta.block_meta.block_size
+                                + draft_virtual_block_meta
+                                    .virtual_columns
+                                    .as_ref()
+                                    .map(|vc| vc.virtual_column_size)
+                                    .unwrap_or_default()) as usize
+                        } else {
+                            meta.block_meta.block_size as usize
+                        };
+                    write_progress.incr(&ProgressValues {
+                        rows: upd as usize,
+                        bytes,
+                    });
+                }
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
                 let entries = vec![MutationLogEntry::ReplacedBlock {
@@ -357,7 +388,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit, true)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit, true, None)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -657,7 +688,7 @@ mod tests {
                         b"bf",
                     );
                     let task = MatchedBlockUploadTask::Upload(
-                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1)),
+                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1, None)),
                         BatchCompletion(Some(b)),
                     );
                     let (_, c) = task.write_down().await.unwrap();
@@ -684,5 +715,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_upload_task_reports_write_progress_for_in_place_updates() {
+        let op = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+        let progress = Arc::new(Progress::create());
+        let idx = BlockMetaIndex {
+            segment_idx: 0,
+            block_idx: 0,
+        };
+        let mut ser = make_test_serialized("p.pq", b"pq", "p.bf", b"bf");
+        ser.block_meta.block_size = 512;
+        let task = MatchedBlockUploadTask::Upload(
+            Box::new((
+                op.clone(),
+                idx.clone(),
+                ser,
+                10,
+                (2, 1),
+                None,
+                false,
+                Some(progress.clone()),
+            )),
+            BatchCompletion(None),
+        );
+        task.write_down().await.unwrap();
+        let vals = progress.get_values();
+        assert_eq!(vals.rows, 2);
+        assert_eq!(vals.bytes, 512);
+
+        // Pure delete (upd == 0) does not increment write_progress.
+        let mut ser_del = make_test_serialized("d.pq", b"pq", "d.bf", b"bf");
+        ser_del.block_meta.block_size = 256;
+        let del_task = MatchedBlockUploadTask::Upload(
+            Box::new((
+                op,
+                idx,
+                ser_del,
+                10,
+                (0, 3),
+                None,
+                false,
+                Some(progress.clone()),
+            )),
+            BatchCompletion(None),
+        );
+        del_task.write_down().await.unwrap();
+        let vals = progress.get_values();
+        assert_eq!(vals.rows, 2);
+        assert_eq!(vals.bytes, 512);
     }
 }

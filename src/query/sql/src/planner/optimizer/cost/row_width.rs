@@ -849,28 +849,29 @@ pub(crate) fn build_weight(st: &StatInfo, cols: &ColumnSet, sum: &SubtreeSummary
     eff_rows * row_width_factor(width.row_bytes)
 }
 
-/// Width-weighted build cost for the preserved side of an equi outer join (`LEFT` / `RIGHT`).
+/// Linear-width memory budget check for pinning a `MERGE INTO` preserved `source`
+/// (`Right` / `RightAnti`) onto the hash-join build side without commuting to `Left` / `LeftAnti`.
 ///
-/// Building on the preserved side (`RIGHT OUTER`) hashes only the join keys while keeping wide
-/// non-key columns in block buffers by `Arc`, and enables runtime join filters (`bloom`,
-/// `inlist`, `min_max`) against the null-supplying probe table—which `LEFT OUTER` forfeits
-/// completely. Damp non-key width excess logarithmically so a smaller wide streaming view still
-/// builds and filters a much larger narrow target table, while narrow tables (`width_factor == 1.0`)
-/// stay identical to [`build_weight`].
-pub(crate) fn outer_preserved_build_weight(
+/// Uses `max_memory_usage / 4` (capped at `8 GiB`) when explicitly configured, or `4 GiB` when
+/// `max_memory_usage == 0`. Refuses unknown-cardinality sources (`est == 0` with neither
+/// `precise_cardinality` nor `base_rows`) and out-of-budget sources so CBO can commute safely.
+pub(crate) fn merge_source_fits_build_budget(
     st: &StatInfo,
     cols: &ColumnSet,
     sum: &SubtreeSummary,
-) -> f64 {
+    max_memory_usage: u64,
+) -> bool {
+    const GIB: u64 = 1 << 30;
+    let est = st.cardinality.max(0.0);
+    if est == 0.0 && st.statistics.precise_cardinality.is_none() && sum.base_rows.is_none() {
+        return false;
+    }
     let eff_rows = effective_cost_rows(st, sum);
     let width = estimate_row_width(cols, Some(st), sum);
-    let wf = row_width_factor(width.row_bytes);
-    let damped_wf = if wf <= 1.0 {
-        1.0
+    let cap = if max_memory_usage > 0 {
+        (max_memory_usage / 4).min(8 * GIB)
     } else {
-        const OUTER_BUILD_SOFT_CAP_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
-        let spill_excess = (eff_rows * width.row_bytes / OUTER_BUILD_SOFT_CAP_BYTES - 1.0).max(0.0);
-        (1.0 + 0.25 * (wf - 1.0).ln_1p() + spill_excess).min(wf)
+        4 * GIB
     };
-    eff_rows * damped_wf
+    eff_rows * width.row_bytes <= cap as f64
 }

@@ -17,8 +17,10 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 
 use crate::ColumnSet;
+use crate::IndexType;
+use crate::optimizer::cost::row_width::SubtreeSummary;
 use crate::optimizer::cost::row_width::build_weight;
-use crate::optimizer::cost::row_width::outer_preserved_build_weight;
+use crate::optimizer::cost::row_width::merge_source_fits_build_budget;
 use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
@@ -36,6 +38,31 @@ use crate::plans::RelOperator;
 fn contains_recursive_cte(expr: &SExpr) -> bool {
     matches!(expr.plan(), RelOperator::RecursiveCteScan(_))
         || expr.children().any(contains_recursive_cte)
+}
+
+pub(super) fn contains_table_index(expr: &SExpr, table_index: IndexType) -> bool {
+    matches!(expr.plan(), RelOperator::Scan(scan) if scan.table_index == table_index)
+        || expr
+            .children()
+            .any(|child| contains_table_index(child, table_index))
+}
+
+pub(super) fn keep_merge_preserved_source_build(
+    join: &Join,
+    left_child: &SExpr,
+    right_stat: &StatInfo,
+    right_cols: &ColumnSet,
+    right_sum: &SubtreeSummary,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
+) -> bool {
+    let Some(target_idx) = merge_target_table_index else {
+        return false;
+    };
+    matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
+        && !join.equi_conditions.is_empty()
+        && contains_table_index(left_child, target_idx)
+        && merge_source_fits_build_budget(right_stat, right_cols, right_sum, max_memory_usage)
 }
 
 fn should_commute(
@@ -94,21 +121,34 @@ pub struct RuleCommuteJoin {
     matchers: Vec<Matcher>,
     stat_context: StatContext,
     parent_required: Option<ColumnSet>,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
 }
 
 impl RuleCommuteJoin {
     pub fn new(stat_context: StatContext) -> Self {
-        Self::new_with_required_columns(stat_context, None)
+        Self::new_with_context(stat_context, None, None, 0)
     }
 
     pub fn new_with_required_columns(
         stat_context: StatContext,
         parent_required: Option<ColumnSet>,
     ) -> Self {
+        Self::new_with_context(stat_context, parent_required, None, 0)
+    }
+
+    pub fn new_with_context(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+        merge_target_table_index: Option<IndexType>,
+        max_memory_usage: u64,
+    ) -> Self {
         Self {
             id: RuleID::CommuteJoin,
             stat_context,
             parent_required,
+            merge_target_table_index,
+            max_memory_usage,
 
             // LogicalJoin
             // | \
@@ -161,21 +201,19 @@ impl Rule for RuleCommuteJoin {
         };
         let left_sum = summarize_s_expr(left_child);
         let right_sum = summarize_s_expr(right_child);
-        let has_equi_rf = join.equi_conditions.iter().any(|c| !c.is_null_equal);
-        let (left_weight, right_weight) = match join.join_type {
-            JoinType::Left if has_equi_rf => (
-                outer_preserved_build_weight(&left_stat, &left_cols, &left_sum),
-                build_weight(&right_stat, &right_cols, &right_sum),
-            ),
-            JoinType::Right if has_equi_rf => (
-                build_weight(&left_stat, &left_cols, &left_sum),
-                outer_preserved_build_weight(&right_stat, &right_cols, &right_sum),
-            ),
-            _ => (
-                build_weight(&left_stat, &left_cols, &left_sum),
-                build_weight(&right_stat, &right_cols, &right_sum),
-            ),
-        };
+        if keep_merge_preserved_source_build(
+            &join,
+            left_child,
+            &right_stat,
+            &right_cols,
+            &right_sum,
+            self.merge_target_table_index,
+            self.max_memory_usage,
+        ) {
+            return Ok(());
+        }
+        let left_weight = build_weight(&left_stat, &left_cols, &left_sum);
+        let right_weight = build_weight(&right_stat, &right_cols, &right_sum);
         let need_commute = should_commute(
             join.join_type,
             &left_stat,

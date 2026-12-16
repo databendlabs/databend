@@ -23,7 +23,6 @@ use crate::optimizer::cost::CostModel;
 use crate::optimizer::cost::row_width::build_weight;
 use crate::optimizer::cost::row_width::effective_cost_rows;
 use crate::optimizer::cost::row_width::estimate_row_width;
-use crate::optimizer::cost::row_width::outer_preserved_build_weight;
 use crate::optimizer::cost::row_width::row_width_factor;
 use crate::optimizer::cost::row_width::summarize_memo_group;
 use crate::optimizer::ir::MExpr;
@@ -144,12 +143,7 @@ impl DefaultCostModel {
             .as_ref()
             .unwrap_or(&build_group.relational_prop.output_columns);
         let build_sum = summarize_memo_group(memo, build_group_id);
-        let has_equi_rf = plan.equi_conditions.iter().any(|c| !c.is_null_equal);
-        let build_weighted_rows = if plan.join_type == JoinType::Right && has_equi_rf {
-            outer_preserved_build_weight(&build_group.stat_info, cs, &build_sum)
-        } else {
-            build_weight(&build_group.stat_info, cs, &build_sum)
-        };
+        let build_weighted_rows = build_weight(&build_group.stat_info, cs, &build_sum);
 
         let mut cost =
             build_weighted_rows * self.hash_table_per_row + probe_card * self.compute_per_row;

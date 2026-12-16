@@ -210,10 +210,6 @@ impl IPhysicalPlan for RowFetch {
         let semaphores = builder
             .ctx
             .get_row_fetch_semaphores(max_io_requests, max_threads);
-        let allow_repartition = self.enable_block_id_repartition
-            && builder
-                .settings
-                .get_enable_mutation_block_id_repartition()?;
         let processor = row_fetch_processor(
             builder.ctx.clone(),
             self.row_id_col_offset,
@@ -222,7 +218,6 @@ impl IPhysicalPlan for RowFetch {
             self.need_wrap_nullable,
             self.cache_policy,
             semaphores,
-            allow_repartition,
         )?;
 
         match self.branch {
@@ -232,7 +227,12 @@ impl IPhysicalPlan for RowFetch {
                 // Not applicable to SELECT+LIMIT: pipeline.exchange() merges partitions
                 // with non-deterministic output order, which would destroy the sort
                 // order produced by Sort+Limit.
-                if allow_repartition && max_threads > 1 {
+                if self.enable_block_id_repartition
+                    && max_threads > 1
+                    && builder
+                        .settings
+                        .get_enable_mutation_block_id_repartition()?
+                {
                     let exchange =
                         Arc::new(BlockIdPartitionExchange::create(self.row_id_col_offset));
                     builder.main_pipeline.exchange(max_threads, exchange)?;
@@ -242,8 +242,11 @@ impl IPhysicalPlan for RowFetch {
             RowFetchBranch::MatchedAndUnmatched => {
                 // MixedMatched path: MutationSplit is upstream. Repartition by block_id while
                 // preserving even (matched) vs odd (unmatched) port parity when enabled.
-                if allow_repartition
+                if self.enable_block_id_repartition
                     && max_threads > 1
+                    && builder
+                        .settings
+                        .get_enable_mutation_block_id_repartition()?
                     && let Some(split_offset) = self.split_row_id_col_offset
                 {
                     let width = builder.main_pipeline.output_len();
@@ -259,8 +262,11 @@ impl IPhysicalPlan for RowFetch {
             }
             RowFetchBranch::MatchedOnly | RowFetchBranch::UnmatchedOnly => {
                 // MixedMatched path: MutationSplit is upstream.
-                if allow_repartition
+                if self.enable_block_id_repartition
                     && max_threads > 1
+                    && builder
+                        .settings
+                        .get_enable_mutation_block_id_repartition()?
                     && let Some(split_offset) = self.split_row_id_col_offset
                 {
                     let width = builder.main_pipeline.output_len();

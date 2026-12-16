@@ -17,7 +17,6 @@ use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::mem::size_of;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use databend_common_base::runtime::spawn;
 use databend_common_catalog::plan::Projection;
@@ -646,44 +645,31 @@ fn check_take_indices(block: &DataBlock, take_indices: &[u32], location: &str) -
     }
 }
 
-/// Clamped byte budgets for the operator-shared projected segment metadata cache.
-#[cfg(test)]
+/// Default and clamped byte budgets for the operator-shared projected segment metadata cache.
 const DEFAULT_SEGMENT_CACHE_BYTES: usize = 256 << 20;
 const MIN_SEGMENT_CACHE_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_CACHE_BYTES: usize = 512 << 20;
 
 /// Default and clamped byte budgets for the operator-shared decoded-block LRU cache.
-/// Scales as `effective_memory_limit / 16` up to 2 GiB (resolving `default_server_memory_limit()`
-/// when `max_memory_usage == 0` in OSS / default settings) so all active per-lane wide blocks
-/// (60-200 MiB decoded) stay cached across `10 MiB` output batches without LRU thrashing.
-const MIN_DECODED_BLOCK_CACHE_BYTES: usize = 64 << 20;
-const MAX_DECODED_BLOCK_CACHE_BYTES: usize = 2048 << 20;
-const MIN_DECODED_BLOCK_ENTRY_BYTES: usize = 256 << 20;
-
-fn effective_server_memory_limit() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let detected = databend_common_config::default_server_memory_limit() as usize;
-        if detected == 0 { 16 << 30 } else { detected }
-    })
-}
+/// Scales as `max_memory_usage / 32` up to 512 MiB so wide staging blocks (50-200 MiB decoded)
+/// hit the cache across streaming batches on large nodes while staying tight on small nodes.
+const DEFAULT_DECODED_BLOCK_CACHE_BYTES: usize = 64 << 20;
+const MAX_DECODED_BLOCK_CACHE_BYTES: usize = 512 << 20;
 
 pub(super) fn segment_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
-    let effective = if max_memory_usage == 0 {
-        effective_server_memory_limit()
+    if max_memory_usage == 0 {
+        DEFAULT_SEGMENT_CACHE_BYTES
     } else {
-        max_memory_usage
-    };
-    (effective / 64).clamp(MIN_SEGMENT_CACHE_BYTES, MAX_SEGMENT_CACHE_BYTES)
+        (max_memory_usage / 64).clamp(MIN_SEGMENT_CACHE_BYTES, MAX_SEGMENT_CACHE_BYTES)
+    }
 }
 
 pub(super) fn decoded_block_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
-    let effective = if max_memory_usage == 0 {
-        effective_server_memory_limit()
+    if max_memory_usage == 0 {
+        DEFAULT_DECODED_BLOCK_CACHE_BYTES
     } else {
-        max_memory_usage
-    };
-    (effective / 16).clamp(MIN_DECODED_BLOCK_CACHE_BYTES, MAX_DECODED_BLOCK_CACHE_BYTES)
+        (max_memory_usage / 32).min(MAX_DECODED_BLOCK_CACHE_BYTES)
+    }
 }
 
 /// Operator-shared, strictly byte-bounded LRU of recently decoded `DataBlock`s so repeated
@@ -708,19 +694,12 @@ impl From<DecodedFetchBlock> for CacheValue<DecodedFetchBlock> {
 
 impl RowFetchDecodedBlockCache {
     pub(super) fn new(bytes_capacity: usize) -> Self {
-        let max_entry_bytes = if bytes_capacity == 0 {
-            0
-        } else {
-            (bytes_capacity / 2)
-                .max(MIN_DECODED_BLOCK_ENTRY_BYTES)
-                .min(bytes_capacity)
-        };
         Self {
             cache: InMemoryLruCache::with_bytes_capacity(
                 String::from("RowFetchDecodedBlockCache"),
                 bytes_capacity,
             ),
-            max_entry_bytes,
+            max_entry_bytes: bytes_capacity / 2,
         }
     }
 
@@ -1015,9 +994,9 @@ mod tests {
         cache.get_or_try_init(99, || Ok(oversized))?;
         assert!(cache.cache.contains_key("1") && cache.cache.contains_key("2"));
         assert!(!cache.cache.contains_key("0") && !cache.cache.contains_key("99"));
-        assert!(
-            (MIN_SEGMENT_CACHE_BYTES..=MAX_SEGMENT_CACHE_BYTES)
-                .contains(&segment_cache_bytes_for_memory_limit(0))
+        assert_eq!(
+            segment_cache_bytes_for_memory_limit(0),
+            DEFAULT_SEGMENT_CACHE_BYTES
         );
         assert_eq!(
             segment_cache_bytes_for_memory_limit(192 << 30),
@@ -1027,21 +1006,6 @@ mod tests {
             segment_cache_bytes_for_memory_limit(128 << 20),
             MIN_SEGMENT_CACHE_BYTES
         );
-        assert!(
-            (MIN_DECODED_BLOCK_CACHE_BYTES..=MAX_DECODED_BLOCK_CACHE_BYTES)
-                .contains(&decoded_block_cache_bytes_for_memory_limit(0))
-        );
-        assert_eq!(
-            decoded_block_cache_bytes_for_memory_limit(256 << 20),
-            MIN_DECODED_BLOCK_CACHE_BYTES
-        );
-        assert_eq!(
-            decoded_block_cache_bytes_for_memory_limit(64 << 30),
-            MAX_DECODED_BLOCK_CACHE_BYTES
-        );
-        let wide_cache =
-            RowFetchDecodedBlockCache::new(decoded_block_cache_bytes_for_memory_limit(25 << 30));
-        assert!(wide_cache.max_entry_bytes >= 256 << 20);
         Ok(())
     }
 

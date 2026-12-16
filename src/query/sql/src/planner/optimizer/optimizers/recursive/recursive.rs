@@ -330,9 +330,17 @@ impl RecursiveRuleOptimizer {
                     &mv_rule
                 }
                 PreparedRule::CommuteJoin => {
-                    commute_rule = RuleCommuteJoin::new_with_required_columns(
+                    let max_mem = self
+                        .ctx
+                        .get_table_ctx()
+                        .get_settings()
+                        .get_max_memory_usage()
+                        .unwrap_or(0);
+                    commute_rule = RuleCommuteJoin::new_with_context(
                         self.ctx.get_stat_context().clone(),
                         required_columns.cloned(),
+                        self.ctx.get_merge_target_table_index(),
+                        max_mem,
                     );
                     &commute_rule
                 }

@@ -200,6 +200,90 @@ SELECT id, to_string(ts), val FROM expr_clustered ORDER BY id
 3 2026-01-10 10:00:00.000000 v3
 4 2026-02-02 10:00:00.000000 v4
 
+# Part 4: MERGE INTO pins preserved `source` on Build (`RIGHT OUTER`) when its linear-width
+# estimated memory fits within budget, without altering ordinary SELECT LEFT/RIGHT JOIN cost
+# decisions and while falling back to CBO commutation when `source` exceeds `max_memory_usage / 4`.
+statement ok
+CREATE TABLE vc_merge_feed (
+    id BIGINT NOT NULL,
+    payload VARCHAR NOT NULL,
+    data VARIANT
+) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vc_merge_feed
+SELECT
+    number,
+    repeat('x', 3500),
+    parse_json(concat('{"s":"ok","tags":["a","b"],"f1":"v1","f2":"v2","f3":"v3","f4":"v4","blob":"', repeat('x', 3500), '"}'))
+FROM numbers(1000)
+
+statement ok
+CREATE TABLE merge_target_2200 (
+    id BIGINT NOT NULL,
+    payload VARCHAR,
+    v1 VARIANT,
+    v2 VARIANT,
+    v3 VARIANT,
+    v4 VARIANT,
+    v5 VARIANT
+)
+
+statement ok
+INSERT INTO merge_target_2200 (id)
+SELECT number FROM numbers(2200)
+
+statement ok
+CREATE OR REPLACE VIEW v_vc_merge_src AS
+SELECT
+    id,
+    payload,
+    TRY_CAST(OBJECT_CONSTRUCT('s', data['s']::STRING, 'f1', data['f1']::STRING) AS VARIANT) AS v1,
+    TRY_CAST(OBJECT_CONSTRUCT('f2', data['f2']::STRING, 'f3', data['f3']::STRING) AS VARIANT) AS v2,
+    TRY_CAST(OBJECT_CONSTRUCT('f4', data['f4']::STRING) AS VARIANT) AS v3,
+    TRY_CAST(array_transform(data['tags'], x -> OBJECT_CONSTRUCT('t', x::STRING)) AS VARIANT) AS v4,
+    TRY_CAST(array_transform(data['tags'], x -> x::STRING) AS VARIANT) AS v5
+FROM vc_merge_feed
+
+# (a) Default memory budget: MERGE INTO keeps `v_vc_merge_src` on Build (`RIGHT OUTER`).
+query T
+EXPLAIN
+MERGE INTO merge_target_2200 t
+USING v_vc_merge_src s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET payload = s.payload, v1 = s.v1, v2 = s.v2, v3 = s.v3, v4 = s.v4, v5 = s.v5
+WHEN NOT MATCHED THEN INSERT (id, payload, v1, v2, v3, v4, v5) VALUES (s.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5)
+----
+<slt:ignore>MutationInPlace<slt:ignore>join type: RIGHT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>
+
+# (b) Ordinary SELECT LEFT JOIN on the exact same tables is untouched by MERGE INTO pinning
+# (wide payload makes linear build_weight of 1000 rows >> 2200 narrow rows, staying LEFT OUTER).
+query T
+EXPLAIN
+SELECT s.id, t.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5
+FROM v_vc_merge_src s
+LEFT JOIN merge_target_2200 t ON s.id = t.id
+----
+<slt:ignore>join type: LEFT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>
+
+# (c) Tiny explicit `max_memory_usage` (512 KiB -> 128 KiB MERGE source cap): `v_vc_merge_src`
+# (~1000 rows * ~3.8 KiB) exceeds budget and safely commutes to `LEFT OUTER`.
+statement ok
+SET max_memory_usage = 524288
+
+query T
+EXPLAIN
+MERGE INTO merge_target_2200 t
+USING v_vc_merge_src s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET payload = s.payload, v1 = s.v1, v2 = s.v2, v3 = s.v3, v4 = s.v4, v5 = s.v5
+WHEN NOT MATCHED THEN INSERT (id, payload, v1, v2, v3, v4, v5) VALUES (s.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5)
+----
+<slt:ignore>MutationInPlace<slt:ignore>join type: LEFT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>
+
+statement ok
+UNSET max_memory_usage
+
 statement ok
 UNSET enable_compact_after_write
 

@@ -16,8 +16,15 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use super::rule_commute_join::contains_table_index;
+use super::rule_commute_join::keep_merge_preserved_source_build;
+use crate::ColumnSet;
+use crate::IndexType;
+use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
+use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -37,12 +44,20 @@ fn contains_recursive_cte(expr: &SExpr) -> bool {
 pub struct RuleCommuteJoinBaseTable {
     id: RuleID,
     matchers: Vec<Matcher>,
+    stat_context: Option<StatContext>,
+    parent_required: Option<ColumnSet>,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
 }
 
 impl RuleCommuteJoinBaseTable {
     pub fn new() -> Self {
         Self {
             id: RuleID::CommuteJoinBaseTable,
+            stat_context: None,
+            parent_required: None,
+            merge_target_table_index: None,
+            max_memory_usage: 0,
 
             // LogicalJoin
             // | \
@@ -52,6 +67,61 @@ impl RuleCommuteJoinBaseTable {
                 children: vec![Matcher::Leaf, Matcher::Leaf],
             }],
         }
+    }
+
+    pub fn new_with_context(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+        merge_target_table_index: Option<IndexType>,
+        max_memory_usage: u64,
+    ) -> Self {
+        Self {
+            stat_context: Some(stat_context),
+            parent_required,
+            merge_target_table_index,
+            max_memory_usage,
+            ..Self::new()
+        }
+    }
+
+    fn should_skip_merge_commute(
+        &self,
+        join: &Join,
+        left_child: &SExpr,
+        right_child: &SExpr,
+    ) -> Result<bool> {
+        let Some(target_idx) = self.merge_target_table_index else {
+            return Ok(false);
+        };
+        let Some(stat_context) = &self.stat_context else {
+            return Ok(false);
+        };
+        if !matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
+            || join.equi_conditions.is_empty()
+            || !contains_table_index(left_child, target_idx)
+        {
+            return Ok(false);
+        }
+        let right_rel_expr = RelExpr::with_s_expr(right_child);
+        let right_stat = right_rel_expr.derive_cardinality(stat_context)?;
+        let right_prop = right_rel_expr.derive_relational_prop()?;
+        let right_cols = if let Some(parent_req) = &self.parent_required {
+            let (_, mut rreq) = join.derive_children_required_columns(parent_req);
+            rreq.retain(|c| right_prop.output_columns.contains(c));
+            rreq
+        } else {
+            right_prop.output_columns.clone()
+        };
+        let right_sum = summarize_s_expr(right_child);
+        Ok(keep_merge_preserved_source_build(
+            join,
+            left_child,
+            &right_stat,
+            &right_cols,
+            &right_sum,
+            Some(target_idx),
+            self.max_memory_usage,
+        ))
     }
 }
 
@@ -73,6 +143,10 @@ impl Rule for RuleCommuteJoinBaseTable {
 
         // Skip if the children are not base tables.
         if left_child.plan.rel_op() == RelOp::Join || right_child.plan.rel_op() == RelOp::Join {
+            return Ok(());
+        }
+
+        if self.should_skip_merge_commute(&join, left_child, right_child)? {
             return Ok(());
         }
 

@@ -21,6 +21,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use ahash::AHashMap;
+use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::build_origin_block_row_num;
 use databend_common_catalog::plan::gen_mutation_stream_meta;
@@ -307,6 +308,12 @@ impl InPlacePatchShared {
         };
         if deleted_rows == 0 && changed_columns.is_empty() && self.stream_ctx.is_none() {
             // Every updated row keeps its stored values: the block is kept, the rows count.
+            if updated_rows > 0 {
+                self.ctx.get_write_progress().incr(&ProgressValues {
+                    rows: updated_rows as usize,
+                    bytes: 0,
+                });
+            }
             let logs = MutationLogs {
                 entries: vec![MutationLogEntry::DoNothing],
                 logical_updated_rows: updated_rows,
@@ -353,6 +360,7 @@ impl InPlacePatchShared {
                 (updated_rows, deleted_rows),
                 Some(upload_permit),
                 self.concurrent_upload,
+                Some(self.ctx.get_write_progress()),
             )),
             BatchCompletion(None),
         )))
