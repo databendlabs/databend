@@ -77,6 +77,9 @@ use crate::plans::VisitorMut as _;
 struct RemoveIdentifierQuote;
 
 impl VisitorMut for RemoveIdentifierQuote {
+    type Error = !;
+    type Break = ();
+
     fn visit_identifier(&mut self, ident: &mut Identifier) -> std::result::Result<VisitControl, !> {
         if !ident.is_hole() && !ident.is_variable() {
             ident.quote = None;
@@ -754,9 +757,7 @@ fn bind_grouped_star_item(
     } else if let Some(identities) = key_identities {
         identities
             .column_key(column)
-            .and_then(|key| aggregate_info.grouping_sets_key_output(key))
-    } else if !scalar.used_columns().is_empty() {
-        aggregate_info.lookup_grouping_key_output(&scalar)
+            .and_then(|key| aggregate_info.grouping_key_output(key))
     } else {
         None
     };

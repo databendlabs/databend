@@ -677,6 +677,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             self.statistics_rows,
                             &self.insert_top_n,
                             self.has_insert_top_n_input(),
+                            self.table_meta_timestamps.segment_block_timestamp,
                             self.ctx.cache_policy(),
                         )
                         .await?;
@@ -941,6 +942,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         self.statistics_rows,
                         &self.insert_top_n,
                         self.has_insert_top_n_input(),
+                        self.table_meta_timestamps.segment_block_timestamp,
                         self.ctx.cache_policy(),
                     )
                     .await?;

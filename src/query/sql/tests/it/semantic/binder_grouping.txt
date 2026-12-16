@@ -180,12 +180,24 @@ EvalScalar
                     └── limit: NONE
 
 
-=== constant_srf_inside_composite_key_cannot_expand_again ===
-description: A constant SRF hidden inside a composite key is rejected instead of expanding again above the aggregate.
+=== composite_constant_srf_key_written_again_reads_key_output ===
+description: A composite key with a constant SRF, written the same in the SELECT list, reads the key output instead of expanding the SRF again above the aggregate.
 sql: SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY unnest([1, 2]) + 10
-status: error
-code: 1065
-message: set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation; reference the group key by alias or position
+status: ok
+EvalScalar
+├── scalars: [unnest([1, 2]) + 10 (#3) AS (#3), COUNT(*) (#4) AS (#4)]
+└── Aggregate(Initial)
+    ├── group items: [plus(get(1)(unnest([1, 2]) (#2)), 10) AS (#3)]
+    ├── aggregate functions: [count() AS (#4)]
+    └── EvalScalar
+        ├── scalars: [plus(get(1)(unnest([1, 2]) (#2)), 10) AS (#3)]
+        └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(53..67), func_name: "unnest", params: [], arguments: [ConstantExpr(ConstantExpr { span: Some(60..66), value: Array(UInt8([1, 2])) })] }), index: 2 }] })
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
 
 === order_by_srf_inside_composite_key_cannot_expand_again ===
 description: An ORDER BY-only SRF cannot re-expand an input used inside a composite key.
@@ -448,7 +460,7 @@ Sort
 ├── limit: [NONE]
 └── EvalScalar
     ├── scalars: [t.b (#1) AS (#1), get(1)(unnest(array(t.b (#1), 1)) (#2)) AS (#3)]
-    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(36..50), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(43..49), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(7..8), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "b", column_name_lower: None, index: 1, data_type: Number(Int32), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(47..48), value: Number(1_u8) })] })] }), index: 2 }] })
+    └── ProjectSet(ProjectSet { srfs: [ScalarItem { scalar: FunctionCall(FunctionCall { span: Some(36..50), func_name: "unnest", params: [], arguments: [FunctionCall(FunctionCall { span: Some(43..49), func_name: "array", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(44..45), column: ColumnBinding { database_name: Some("default"), table_name: Some("t"), column_position: Some(2), table_index: Some(0), column_name: "b", column_name_lower: None, index: 1, data_type: Number(Int32), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(47..48), value: Number(1_u8) })] })] }), index: 2 }] })
         └── Aggregate(Initial)
             ├── group items: [t.b (#1) AS (#1)]
             ├── aggregate functions: []

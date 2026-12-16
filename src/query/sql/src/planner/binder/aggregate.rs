@@ -309,7 +309,12 @@ impl AggregateInfo {
 
     /// The output binding of the key whose input expression is exactly `expr`.
     pub fn lookup_grouping_key_output(&self, expr: &ScalarExpr) -> Option<ColumnBinding> {
-        let item = self.lookup_group_item(expr)?;
+        self.grouping_key_output(*self.group_items_map.get(expr)?)
+    }
+
+    /// The output binding of the key at `position` in the group items.
+    pub fn grouping_key_output(&self, position: usize) -> Option<ColumnBinding> {
+        let item = self.group_items.get(position)?;
         if let Some(sets) = &self.grouping_sets {
             return (item.index != sets.grouping_id_column.index)
                 .then(|| grouping_key_output_binding(item, "group_item", Visibility::Visible));
@@ -852,15 +857,6 @@ impl AggregateInfo {
         } else {
             ErrorCode::BadArguments("Arguments of grouping should be group by expressions")
         }
-    }
-
-    pub fn grouping_sets_key_output(&self, position: usize) -> Option<ColumnBinding> {
-        let item = self.group_items.get(position)?;
-        Some(grouping_key_output_binding(
-            item,
-            "group_item",
-            Visibility::Visible,
-        ))
     }
 
     /// `grouping()` over the keys at `positions` of the group items, computed
@@ -1441,6 +1437,9 @@ impl Binder {
         // rejected once the keys are checked for aggregate and window
         // functions, whose errors come first.
         let mut out_of_domain = None;
+        // What each ordinary key is written as, registered once dependent
+        // keys are pruned.
+        let mut ordinary_keys = vec![];
         for item in group_by.iter() {
             // An item that ROLLUP or CUBE repeats in sets is the key it is
             // bound to the first time.
@@ -1458,18 +1457,14 @@ impl Binder {
                     Self::group_item_alias_positions(arena, *root).ok_or((*root, name))
                 }
             };
-            // What a key of grouping sets is written as: its expression, or
-            // the SELECT items it names.
-            let written = if collect_grouping_sets {
-                match &positions {
-                    Ok((_, positions)) => positions
-                        .iter()
-                        .map(|position| WrittenKey::Item(*position))
-                        .collect(),
-                    Err((root, _)) => vec![WrittenKey::Expr(*root)],
-                }
-            } else {
-                vec![]
+            // What the key is written as: its expression, or the SELECT
+            // items it names.
+            let written: Vec<WrittenKey> = match &positions {
+                Ok((_, positions)) => positions
+                    .iter()
+                    .map(|position| WrittenKey::Item(*position))
+                    .collect(),
+                Err((root, _)) => vec![WrittenKey::Expr(*root)],
             };
             let (scalar, name, select_item_positions) = match positions {
                 Ok((span, positions)) => {
@@ -1510,20 +1505,22 @@ impl Binder {
             }
             let key =
                 agg_info.register_group_item(&self.metadata, scalar, name, collect_grouping_sets);
-            if let Some(build) = grouping_sets.as_deref_mut() {
-                if let Err(err) = self.add_grouping_sets_key(
-                    bind_context,
-                    select_items.reborrow(),
-                    group_by_aliases,
-                    &written,
-                    key,
-                    &mut build.identities,
-                )? {
-                    out_of_domain.get_or_insert(err);
-                }
-                build.bound.insert(item.site(), key);
-                build.add_to_set(key);
+            let Some(build) = grouping_sets.as_deref_mut() else {
+                ordinary_keys.push((written, agg_info.group_items[key].scalar.clone()));
+                continue;
+            };
+            if let Err(err) = self.add_key_identities(
+                bind_context,
+                select_items.reborrow(),
+                group_by_aliases,
+                &written,
+                key,
+                &mut build.identities,
+            )? {
+                out_of_domain.get_or_insert(err);
             }
+            build.bound.insert(item.site(), key);
+            build.add_to_set(key);
         }
         let new_keys = &bind_context.aggregate_info.group_items[first_new_key..];
 
@@ -1581,12 +1578,38 @@ impl Binder {
 
         bind_context.aggregate_info.replace_group_items(results);
 
+        let mut identities = GroupingKeyIdentities::ordinary();
+        for (written, scalar) in &ordinary_keys {
+            let Some(&key) = bind_context.aggregate_info.group_items_map.get(scalar) else {
+                // Pruned: the nodes written as it match the keys it is
+                // computed from.
+                continue;
+            };
+            let added = self.add_key_identities(
+                bind_context,
+                select_items.reborrow(),
+                group_by_aliases,
+                written,
+                key,
+                &mut identities,
+            )?;
+            if let Err(_out_of_domain) = added {
+                // Out of the domain of `identity.rs`, e.g. a subquery: unlike
+                // a key of grouping sets it is not rejected, but no node is
+                // matched to it. Only a SELECT item that GROUP BY names by
+                // position or alias reads it, see `Binder::bind_select_list`.
+            }
+        }
+        if let Some(scope) = &mut bind_context.grouping_key_scope {
+            scope.key_identities = Some(Arc::new(identities));
+        }
+
         Ok(())
     }
 
     /// The inner error rejects a key out of the domain, see
     /// `type_check/grouping_key/identity.rs`.
-    fn add_grouping_sets_key(
+    fn add_key_identities(
         &self,
         bind_context: &mut BindContext,
         select_items: SelectItems<'_>,
@@ -1612,10 +1635,10 @@ impl Binder {
         for written in written {
             let added = match written {
                 WrittenKey::Expr(root) => {
-                    type_checker.add_grouping_sets_key(arena, *root, key, identities)
+                    type_checker.add_key_identity(arena, *root, key, identities)
                 }
                 WrittenKey::Item(position) => {
-                    type_checker.add_grouping_sets_item_key(*position, key, identities)
+                    type_checker.add_item_key_identity(*position, key, identities)
                 }
             };
             if result.is_ok() {

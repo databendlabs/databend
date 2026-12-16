@@ -551,23 +551,10 @@ where A: TypeCheckAdapter
             .map(BoundScalar::into_pair)
     }
 
-    /// Shared entry for binding, including grouping-key input memoization.
-    /// Ordinary scalars carry facts from their children and cached input forms;
-    /// specialized producers derive facts from their bound result.
+    /// Shared entry for binding. Ordinary scalars carry facts from their
+    /// children; specialized producers derive facts from their bound result.
     #[recursive::recursive]
     pub(super) fn resolve_core_bound(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-    ) -> Result<BoundScalar> {
-        match self.grouping_key_input_scope() {
-            Some(scope) => self.resolve_grouping_key_form_node(arena, id, scope),
-            None => self.resolve_core_bound_node(arena, id),
-        }
-    }
-
-    /// Bind below the input memo boundary, still matching enclosing scopes.
-    pub(super) fn resolve_core_bound_node(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,

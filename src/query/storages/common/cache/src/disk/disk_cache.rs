@@ -708,11 +708,16 @@ fn delete_in_background(pool: Arc<DiskPool>, victims: Vec<String>) {
 fn set_aside_layout(tenant_root: &Path) -> Result<()> {
     let layout = tenant_root.join(LAYOUT_DIR);
     let aside = tenant_root.join(format!("{LAYOUT_DIR}.reset"));
-    if aside.exists() {
-        // Left by a reset that did not get to delete it.
-        fs::remove_dir_all(&aside).map_err(|e| {
-            ErrorCode::StorageOther(format!("failed to remove disk cache {aside:?}: {e}"))
-        })?;
+    // Left by a reset that did not get to delete it. The background deletion of an earlier
+    // cache over the same directory may be removing it at the same time.
+    match fs::remove_dir_all(&aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ErrorCode::StorageOther(format!(
+                "failed to remove disk cache {aside:?}: {e}"
+            )));
+        }
     }
     match fs::rename(&layout, &aside) {
         Ok(()) => Ok(()),

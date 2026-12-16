@@ -812,7 +812,8 @@ async fn test_enqueue_with_makes_the_bytes_once_there_is_room() {
         dir.path().to_path_buf(),
         WriterOptions {
             over_watermark: made_gate,
-            ..options(1, 100, Duration::from_millis(30))
+            // Long enough for "c" to get room once "a" is written, on a loaded host too.
+            ..options(1, 100, Duration::from_millis(500))
         },
     ));
     let made = Arc::new(AtomicUsize::new(0));

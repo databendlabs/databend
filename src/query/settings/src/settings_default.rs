@@ -324,7 +324,7 @@ impl DefaultSettings {
                             .unwrap_or(60);
                         UserSettingValue::UInt64(result_timeout_secs)
                     },
-                    desc: "Set the timeout in seconds that a http query session expires without any polls.",
+                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 means a running query is never killed for missing polls and uses the global or server timeout after it stops; larger session timeouts are also capped by the global or server timeout once execution stops without an active multi-page cursor.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -585,6 +585,13 @@ impl DefaultSettings {
                 ("enable_mutation_block_id_repartition", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enable local block_id repartition before row fetch in join-based mutations (MERGE INTO, UPDATE...FROM) to reduce duplicate block reads.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_mutation_in_place_update", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

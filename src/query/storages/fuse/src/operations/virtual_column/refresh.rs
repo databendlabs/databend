@@ -88,6 +88,9 @@ pub async fn prepare_refresh_virtual_column(
     let workers = (ctx.get_settings().get_max_threads()? as usize)
         .min(planned.parts.len())
         .max(1);
+    let table_meta_timestamps =
+        ctx.get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
+    let location_generator = fuse_table.meta_location_generator().clone();
     let segment_layouts = Arc::new(planned.segment_layouts);
     let presampled = planned.presampled_blocks;
 
@@ -98,6 +101,7 @@ pub async fn prepare_refresh_virtual_column(
                 operator,
                 write_settings,
                 builder_template,
+                location_generator,
                 segment_layouts,
                 presampled,
             ) = (
@@ -105,6 +109,7 @@ pub async fn prepare_refresh_virtual_column(
                 operator.clone(),
                 write_settings.clone(),
                 builder_template.clone(),
+                location_generator.clone(),
                 segment_layouts.clone(),
                 presampled.clone(),
             );
@@ -129,6 +134,8 @@ pub async fn prepare_refresh_virtual_column(
                     part.index.segment_idx,
                     &write_settings,
                     &part.block_meta.location,
+                    &location_generator,
+                    Some(table_meta_timestamps),
                     block,
                 )?;
                 let draft_virtual_block_meta =

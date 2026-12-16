@@ -137,6 +137,9 @@ pub(super) struct ParquetRowsFetcher {
     segment_reader: SegmentInfoReader,
     // Operator-shared, byte-bounded cache of projected per-segment block metadata.
     fetched_segments: Arc<RowFetchSegmentCache>,
+    // Operator-shared, byte-bounded LRU of recently decoded blocks so multi-batch
+    // streaming fetches on hot staging blocks skip repeated Parquet decode.
+    decoded_blocks: Arc<RowFetchDecodedBlockCache>,
 }
 
 enum RawSegmentMetaEntry {
@@ -151,6 +154,7 @@ enum RawSegmentMetaEntry {
 pub struct RawParquetMetaBatch(Vec<(u64, Vec<u64>, RawSegmentMetaEntry)>);
 
 struct RawBlockTaskResult {
+    block_id: u64,
     final_index: u32,
     metadata: Arc<RowsFetchMetadataImpl>,
     take_indices: Vec<u32>,
@@ -158,10 +162,14 @@ struct RawBlockTaskResult {
     _in_flight_permit: OwnedSemaphorePermit,
 }
 
+type PendingFetchTask = (u64, u32, Arc<RowsFetchMetadataImpl>, Vec<u32>);
+type CachedDecodedFetchHit = (u32, Arc<DataBlock>, Arc<RowsFetchMetadataImpl>, Vec<u32>);
+
 pub struct ParquetFetchState {
-    pending: VecDeque<(u32, Arc<RowsFetchMetadataImpl>, Vec<u32>)>,
+    pending: VecDeque<PendingFetchTask>,
     in_flight: AbortOnDropTasks<Result<RawBlockTaskResult>>,
     ready: Vec<RawBlockTaskResult>,
+    cached_hits: Vec<CachedDecodedFetchHit>,
     final_blocks: Vec<Option<DataBlock>>,
     final_indices: Vec<(u32, u32)>,
 }
@@ -229,17 +237,22 @@ impl RowsFetcher for ParquetRowsFetcher {
         }
 
         let num_blocks = tasks_indices.len();
-        let pending = tasks_indices
-            .into_iter()
-            .map(|(block_id, (final_index, take_indices))| {
-                (final_index, metadata[&block_id].clone(), take_indices)
-            })
-            .collect();
+        let mut pending = VecDeque::with_capacity(num_blocks);
+        let mut cached_hits = Vec::new();
+        for (block_id, (final_index, take_indices)) in tasks_indices {
+            let meta = metadata[&block_id].clone();
+            if let Some(block) = self.decoded_blocks.get(block_id) {
+                cached_hits.push((final_index, block, meta, take_indices));
+            } else {
+                pending.push_back((block_id, final_index, meta, take_indices));
+            }
+        }
 
         ParquetFetchState {
             pending,
             in_flight: AbortOnDropTasks::new(),
             ready: Vec::new(),
+            cached_hits,
             final_blocks: vec![None; num_blocks],
             final_indices,
         }
@@ -247,6 +260,9 @@ impl RowsFetcher for ParquetRowsFetcher {
 
     #[async_backtrace::framed]
     async fn poll_fetch_io(&self, state: &mut Self::FetchState) -> Result<()> {
+        if state.pending.is_empty() && state.in_flight.0.is_empty() {
+            return Ok(());
+        }
         // Two-layer cap: per-lane FuturesUnordered window + shared in_flight/io semaphores.
         // Only await `in_flight_semaphore` when this lane has no active reads so we never
         // hold permits while blocking for additional permits (deadlock-free across lanes).
@@ -264,7 +280,8 @@ impl RowsFetcher for ParquetRowsFetcher {
                     Err(_) => break,
                 }
             };
-            let (final_index, metadata, take_indices) = state.pending.pop_front().unwrap();
+            let (block_id, final_index, metadata, take_indices) =
+                state.pending.pop_front().unwrap();
             let settings = self.settings;
             let reader = self.reader.clone();
             let io_semaphore = self.semaphores.io.clone();
@@ -278,6 +295,7 @@ impl RowsFetcher for ParquetRowsFetcher {
                     .await?;
                 drop(io_permit);
                 Ok(RawBlockTaskResult {
+                    block_id,
                     final_index,
                     metadata,
                     take_indices,
@@ -303,21 +321,38 @@ impl RowsFetcher for ParquetRowsFetcher {
     }
 
     fn decode_ready_or_finish(&self, state: &mut Self::FetchState) -> Result<Option<DataBlock>> {
+        let cached_hits = std::mem::take(&mut state.cached_hits);
+        if !cached_hits.is_empty() {
+            let sliced = self.semaphores.decode_parallel(
+                cached_hits,
+                |(final_index, block, metadata, take_indices)| {
+                    check_take_indices(&block, &take_indices, &metadata.location)?;
+                    let taken = block.take(take_indices.as_slice())?;
+                    Ok((final_index, taken))
+                },
+            )?;
+            for (final_index, taken) in sliced {
+                state.final_blocks[final_index as usize] = Some(taken);
+            }
+        }
+
         let ready = std::mem::take(&mut state.ready);
         if !ready.is_empty() {
             let reader = &self.reader;
+            let decoded_blocks = &self.decoded_blocks;
             let decoded = self.semaphores.decode_parallel(ready, |raw| {
                 let RawBlockTaskResult {
+                    block_id,
                     final_index,
                     metadata,
                     take_indices,
                     chunk,
                     _in_flight_permit,
                 } = raw;
-                let block = Self::build_block(reader, &metadata, chunk)?;
+                let block = Arc::new(Self::build_block(reader, &metadata, chunk)?);
                 check_take_indices(&block, &take_indices, &metadata.location)?;
                 let taken = block.take(take_indices.as_slice())?;
-                drop(block);
+                decoded_blocks.insert(block_id, block);
                 drop(_in_flight_permit);
                 Ok((final_index, taken))
             })?;
@@ -365,6 +400,7 @@ impl ParquetRowsFetcher {
         max_io_requests: usize,
         semaphores: RowFetchSemaphores,
         fetched_segments: Arc<RowFetchSegmentCache>,
+        decoded_blocks: Arc<RowFetchDecodedBlockCache>,
     ) -> Self {
         let schema = table.schema();
         let operator = table.operator.clone();
@@ -383,6 +419,7 @@ impl ParquetRowsFetcher {
             semaphores,
             segment_cache,
             fetched_segments,
+            decoded_blocks,
         }
     }
 
@@ -613,11 +650,77 @@ const DEFAULT_SEGMENT_CACHE_BYTES: usize = 256 << 20;
 const MIN_SEGMENT_CACHE_BYTES: usize = 16 << 20;
 const MAX_SEGMENT_CACHE_BYTES: usize = 512 << 20;
 
+/// Default and clamped byte budgets for the operator-shared decoded-block LRU cache.
+/// Scales as `max_memory_usage / 32` up to 512 MiB so wide staging blocks (50-200 MiB decoded)
+/// hit the cache across streaming batches on large nodes while staying tight on small nodes.
+const DEFAULT_DECODED_BLOCK_CACHE_BYTES: usize = 64 << 20;
+const MAX_DECODED_BLOCK_CACHE_BYTES: usize = 512 << 20;
+
 pub(super) fn segment_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
     if max_memory_usage == 0 {
         DEFAULT_SEGMENT_CACHE_BYTES
     } else {
         (max_memory_usage / 64).clamp(MIN_SEGMENT_CACHE_BYTES, MAX_SEGMENT_CACHE_BYTES)
+    }
+}
+
+pub(super) fn decoded_block_cache_bytes_for_memory_limit(max_memory_usage: usize) -> usize {
+    if max_memory_usage == 0 {
+        DEFAULT_DECODED_BLOCK_CACHE_BYTES
+    } else {
+        (max_memory_usage / 32).min(MAX_DECODED_BLOCK_CACHE_BYTES)
+    }
+}
+
+/// Operator-shared, strictly byte-bounded LRU of recently decoded `DataBlock`s so repeated
+/// streaming batches (e.g. `10 MiB` output chunks from a few hot staging blocks) avoid
+/// redundant Parquet decompression and deserialization.
+pub(super) struct RowFetchDecodedBlockCache {
+    cache: InMemoryLruCache<DecodedFetchBlock>,
+    max_entry_bytes: usize,
+}
+
+struct DecodedFetchBlock {
+    block: Arc<DataBlock>,
+    bytes: usize,
+}
+
+impl From<DecodedFetchBlock> for CacheValue<DecodedFetchBlock> {
+    fn from(value: DecodedFetchBlock) -> Self {
+        let bytes = value.bytes;
+        CacheValue::new(value, bytes)
+    }
+}
+
+impl RowFetchDecodedBlockCache {
+    pub(super) fn new(bytes_capacity: usize) -> Self {
+        Self {
+            cache: InMemoryLruCache::with_bytes_capacity(
+                String::from("RowFetchDecodedBlockCache"),
+                bytes_capacity,
+            ),
+            max_entry_bytes: bytes_capacity / 2,
+        }
+    }
+
+    fn get(&self, block_id: u64) -> Option<Arc<DataBlock>> {
+        if self.max_entry_bytes == 0 {
+            return None;
+        }
+        self.cache
+            .get(block_id.to_string())
+            .map(|entry| entry.block.clone())
+    }
+
+    fn insert(&self, block_id: u64, block: Arc<DataBlock>) {
+        if self.max_entry_bytes == 0 {
+            return;
+        }
+        let bytes = block.memory_size().max(1);
+        if bytes <= self.max_entry_bytes {
+            self.cache
+                .insert(block_id.to_string(), DecodedFetchBlock { block, bytes });
+        }
     }
 }
 

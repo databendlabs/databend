@@ -45,13 +45,13 @@ pub(super) struct CoreAsyncFunctionArg {
 }
 
 pub(super) struct CoreDictGetFunction<'a> {
-    dictionary: &'a ColumnRef,
+    pub(super) dictionary: &'a ColumnRef,
     field: CoreAsyncFunctionArg,
     key: CoreAsyncFunctionArg,
 }
 
 pub(super) struct CoreReadFileFunction {
-    stage: Option<CoreAsyncFunctionArg>,
+    pub(super) stage: Option<CoreAsyncFunctionArg>,
     location: CoreAsyncFunctionArg,
 }
 

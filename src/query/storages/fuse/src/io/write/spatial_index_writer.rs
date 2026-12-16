@@ -94,7 +94,9 @@ impl BlockIndexSpec for SpatialIndexWriteSpec {
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         Ok(Box::new(SpatialIndexBlockWriter {
             builder: self.builder.clone(),
-            location: context.meta_locations.block_spatial_index_location(),
+            location: context
+                .meta_locations
+                .block_spatial_index_location(context.table_meta_timestamps),
         }))
     }
 }

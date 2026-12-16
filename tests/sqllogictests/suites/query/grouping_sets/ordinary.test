@@ -46,12 +46,73 @@ SELECT (SELECT max(a) FROM t) AS k, count(*) FROM t GROUP BY 1
 ----
 2 3
 
-# A lambda function is a key as written, like any expression.
+# A lambda function is a key as written, like any expression, whatever its
+# parameters are named.
 query TI rowsort
 SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)
 ----
 [2] 2
 [3] 1
+
+query TI rowsort
+SELECT array_transform([a], y -> y + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)
+----
+[2] 2
+[3] 1
+
+# Keys are matched as written, not as folded, as under grouping sets.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + (1 + 1), count(*) FROM t GROUP BY a + 2
+
+# Lambda keys in HAVING and ORDER BY.
+query T rowsort
+SELECT array_transform([b], x -> x + a) AS k FROM t GROUP BY array_transform([b], x -> x + a) HAVING array_transform([b], x -> x + a) <> [4]
+----
+[5]
+[7]
+
+query I
+SELECT count(*) FROM t GROUP BY array_transform([a], x -> x + 1) ORDER BY array_transform([a], x -> x + 1)[1]
+----
+2
+1
+
+query TI rowsort
+SELECT array_transform([1], x -> x + a), count(*) FROM t GROUP BY a
+----
+[2] 2
+[3] 1
+
+# `b` in a lambda body is `t.b`, not the alias.
+query II
+SELECT 1 AS b, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) HAVING array_transform([1], x -> x + b) = [2]
+----
+
+query III
+SELECT 1 AS b, t.b AS c, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) ORDER BY array_transform([1], x -> x + b)[1] DESC
+----
+1 20 1
+1 10 1
+
+# Session functions in keys.
+query TI rowsort
+SELECT concat(current_database(), a::STRING), count(*) FROM t GROUP BY concat(current_database(), a::STRING)
+----
+grouping_ordinary1 2
+grouping_ordinary2 1
+
+# UDF arguments match however they are written.
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_inc AS (x) -> x + 1
+
+query II rowsort
+SELECT grouping_ordinary_inc(t.a), count(*) FROM t GROUP BY grouping_ordinary_inc(a)
+----
+2 2
+3 1
+
+statement ok
+DROP FUNCTION grouping_ordinary_inc
 
 ## GROUP BY ALL
 
@@ -355,10 +416,12 @@ SELECT a, sum(b) FROM t
 statement error (?s)1065.*column "number" must appear in the GROUP BY clause
 SELECT a + 1, (SELECT number + count(*) FROM numbers(3)) FROM t GROUP BY a + 1
 
-# Binding takes the whole `get` chain, so the key `get(j, 'x')` in it is not
-# matched and `j` is ungrouped; grouping sets match it, see key_binding.test.
-statement error (?s)1065.*column "j" must appear in the GROUP BY clause
+# The key `get(j, 'x')` is matched inside the `get` chain, as with grouping
+# sets, see key_binding.test.
+query T
 SELECT get(get(j, 'x'), 'y') FROM (SELECT parse_json('{"x":{"y":7}}') AS j) s GROUP BY get(j, 'x')
+----
+7
 
 statement ok
 USE default

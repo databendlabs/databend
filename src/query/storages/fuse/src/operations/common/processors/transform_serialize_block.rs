@@ -601,7 +601,8 @@ impl Processor for TransformSerializeBlock {
                 group,
                 index,
             } => {
-                let merge_hll = std::mem::take(&mut self.pending_merge_hll);
+                let merge_hll = std::mem::take(&mut self.pending_merge_hll)
+                    || matches!(self.kind, MutationKind::MergeInto);
                 let (logical_updated_rows, logical_deleted_rows) =
                     std::mem::take(&mut self.pending_logical_change);
                 let extended_block_meta = match group {

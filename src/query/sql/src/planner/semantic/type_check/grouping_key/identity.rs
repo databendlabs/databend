@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The keys of grouping sets by how they are written.
+//! The keys of a grouped SELECT by how they are written.
 //!
 //! The identity of a node is a tag and the identities of its children, with
 //! names resolved to symbols; nothing is bound. The subtrees of the keys of a
@@ -22,9 +22,13 @@
 //!
 //! The domain is columns, literals, calls but `grouping()`, casts, tuples,
 //! arrays, maps, accesses with literal paths, IN lists and special functions
-//! that do not depend on the session. A key out of it is rejected, but for
-//! subqueries in a SELECT item that GROUP BY names by position or alias: the
-//! item reads the key output itself, and nothing is matched to it.
+//! that do not depend on the session. Ordinary keys also have set-returning,
+//! lambda, async, user-defined and session functions, and functions with
+//! parameters; a lambda parameter is identified by its position. An ordinary
+//! key out of the domain is only matched where its SELECT item is named. A
+//! key of grouping sets out of it is rejected, but for subqueries in a SELECT
+//! item that GROUP BY names by position or alias: the item reads the key
+//! output itself, and nothing is matched to it.
 //!
 //! Details:
 //! - `t.a + 1` is the key `a + 1`, `1 + a` is not, and `get(j, 'x')`, an
@@ -68,8 +72,10 @@ use super::super::special_function::SpecialFunction;
 use super::context_chain;
 use crate::IndexType;
 use crate::Symbol;
+use crate::binder::ExprContext;
 use crate::binder::ResolvedRef;
 use crate::binder::SelectItemSource;
+use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
@@ -94,6 +100,41 @@ enum NodeTag {
         not: bool,
     },
     Special(String),
+    // Only ordinary keys have the nodes below, see `NodeTag::is_ordinary_only`.
+    SetReturning(&'static str),
+    /// The children are the arguments, then the body.
+    Lambda {
+        func_name: &'static str,
+        params: usize,
+    },
+    /// A parameter of the lambda `depth` levels around, 0 for the innermost.
+    LambdaParam {
+        depth: usize,
+        index: usize,
+    },
+    Async(String),
+    Udf(String),
+    ScalarFunction {
+        func_name: &'static str,
+        params: Vec<String>,
+    },
+    Session(&'static str),
+}
+
+impl NodeTag {
+    /// The keys of grouping sets reject these nodes, see `key_binding.test`.
+    fn is_ordinary_only(&self) -> bool {
+        matches!(
+            self,
+            NodeTag::SetReturning(_)
+                | NodeTag::Lambda { .. }
+                | NodeTag::LambdaParam { .. }
+                | NodeTag::Async(_)
+                | NodeTag::Udf(_)
+                | NodeTag::ScalarFunction { .. }
+                | NodeTag::Session(_)
+        )
+    }
 }
 
 struct AliasReference {
@@ -152,9 +193,19 @@ pub struct GroupingKeyIdentities {
     keys: HashMap<PartId, usize>,
     /// SELECT item named by GROUP BY to position in the group items.
     item_keys: HashMap<usize, usize>,
+    /// Whether the keys are ordinary, which allows the nodes of
+    /// `NodeTag::is_ordinary_only`.
+    ordinary: bool,
 }
 
 impl GroupingKeyIdentities {
+    pub(crate) fn ordinary() -> Self {
+        Self {
+            ordinary: true,
+            ..Default::default()
+        }
+    }
+
     fn get(&self, node: &(NodeTag, PartChildren)) -> Option<PartId> {
         self.parts.get(node).copied()
     }
@@ -222,9 +273,20 @@ impl GroupingKeyIdentities {
     }
 }
 
-/// `None` for a function that depends on the session.
-fn special_function_tag(function: &SpecialFunction) -> Option<String> {
-    Some(match function {
+/// What identifies an async function besides its arguments.
+fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
+    match function {
+        CoreAsyncFunction::NextVal { sequence } => format!("nextval/{sequence}"),
+        CoreAsyncFunction::DictGet(function) => format!("dict_get/{}", function.dictionary),
+        CoreAsyncFunction::ReadFile(function) => {
+            format!("read_file/{}", function.stage.is_some())
+        }
+        CoreAsyncFunction::Sleep(_) => "sleep".to_string(),
+    }
+}
+
+fn special_function_tag(function: &SpecialFunction) -> NodeTag {
+    NodeTag::Special(match function {
         SpecialFunction::Coalesce { .. } => "coalesce".to_string(),
         SpecialFunction::Decode { .. } => "decode".to_string(),
         SpecialFunction::ArraySort {
@@ -247,13 +309,13 @@ fn special_function_tag(function: &SpecialFunction) -> Option<String> {
         } => format!("{func_name}/{ignore_nulls}"),
         SpecialFunction::DecodeString { func_name, .. }
         | SpecialFunction::Scalar { func_name, .. } => func_name.to_string(),
-        SpecialFunction::Namespace(_)
-        | SpecialFunction::Session(_)
-        | SpecialFunction::Auth(_)
-        | SpecialFunction::IsRoleInSession { .. }
-        | SpecialFunction::Timezone
-        | SpecialFunction::LastQueryId { .. }
-        | SpecialFunction::GetVariable { .. } => return None,
+        SpecialFunction::Namespace(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::Session(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::Auth(function) => return NodeTag::Session(function.name()),
+        SpecialFunction::IsRoleInSession { .. } => return NodeTag::Session("is_role_in_session"),
+        SpecialFunction::Timezone => return NodeTag::Session("timezone"),
+        SpecialFunction::LastQueryId { .. } => return NodeTag::Session("last_query_id"),
+        SpecialFunction::GetVariable { .. } => return NodeTag::Session("getvariable"),
     })
 }
 
@@ -373,11 +435,105 @@ where A: TypeCheckAdapter
                 std::iter::once(*expr).chain(list.iter().copied()).collect(),
             ),
             CoreExpr::SpecialFunction { function, .. } => (
-                NodeTag::Special(special_function_tag(function)?),
+                special_function_tag(function),
                 function.args().into_iter().collect(),
+            ),
+            CoreExpr::SetReturningFunction {
+                func_name, args, ..
+            } => (NodeTag::SetReturning(func_name), args.clone()),
+            CoreExpr::LambdaFunction {
+                func_name,
+                args,
+                lambda_params,
+                lambda_expr,
+                ..
+            } => (
+                NodeTag::Lambda {
+                    func_name,
+                    params: lambda_params.len(),
+                },
+                args.iter().copied().chain([*lambda_expr]).collect(),
+            ),
+            CoreExpr::AsyncFunction { function, .. } => (
+                NodeTag::Async(async_function_tag(function)),
+                function.args().into_iter().collect(),
+            ),
+            CoreExpr::UdfCall {
+                name,
+                args,
+                filter: None,
+                has_window: false,
+                ..
+            } => (
+                NodeTag::Udf(normalize_identifier(name, self.object_names()).name),
+                args.iter().map(|(_, arg)| *arg).collect(),
+            ),
+            CoreExpr::ScalarFunction {
+                func_name,
+                params,
+                args,
+                ..
+            } => (
+                NodeTag::ScalarFunction {
+                    func_name,
+                    params: params.iter().map(|(name, _)| name.clone()).collect(),
+                },
+                params
+                    .iter()
+                    .map(|(_, param)| *param)
+                    .chain(args.iter().copied())
+                    .collect(),
             ),
             _ => return None,
         })
+    }
+
+    /// The body of a lambda node, and its parameters, which the identity of
+    /// the body refers to by position, see `NodeTag::LambdaParam`.
+    fn lambda_body(arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<(CoreExprId, Vec<String>)> {
+        match arena.get(id) {
+            CoreExpr::LambdaFunction {
+                lambda_params,
+                lambda_expr,
+                ..
+            } => Some((*lambda_expr, lambda_params.clone())),
+            _ => None,
+        }
+    }
+
+    /// Run `f` on `child` of the node `id`, with the parameters in scope if
+    /// it is the body of a lambda. The names of the body are resolved, as a
+    /// lambda body sees them, see `resolve_names.rs`; the parameters only
+    /// give positions to the references to them, see `NodeTag::LambdaParam`.
+    fn with_identity_child<T>(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        child: CoreExprId,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some((_, params)) = Self::lambda_body(arena, id).filter(|(body, _)| *body == child)
+        else {
+            return f(self);
+        };
+        self.grouping_key.identity_lambda_params.push(params);
+        let result = f(self);
+        self.grouping_key.identity_lambda_params.pop();
+        result
+    }
+
+    /// The position of the parameter `name` of a lambda around the node whose
+    /// identity is computed, `None` for one of a lambda outside it.
+    fn identity_lambda_param(&self, name: &str) -> Option<NodeTag> {
+        self.grouping_key
+            .identity_lambda_params
+            .iter()
+            .rev()
+            .enumerate()
+            .find_map(|(depth, params)| {
+                let index = params.iter().position(|param| *param == name)?;
+                Some(NodeTag::LambdaParam { depth, index })
+            })
     }
 
     /// Other aliases are expanded before, see `alias_reference`. A computed
@@ -397,7 +553,8 @@ where A: TypeCheckAdapter
                 }
                 NodeTag::Column(first)
             }
-            ResolvedRef::LambdaParam(_) | ResolvedRef::Parameter(_) => return None,
+            ResolvedRef::LambdaParam(name) => self.identity_lambda_param(name)?,
+            ResolvedRef::Parameter(_) => return None,
         })
     }
 
@@ -449,7 +606,10 @@ where A: TypeCheckAdapter
         if let Some(alias) = self.alias_reference(arena, id) {
             return self.insert_alias_item_parts(arena, id, &alias, identities);
         }
-        let Some((tag, children)) = self.identity_node(arena, id) else {
+        let Some((tag, children)) = self
+            .identity_node(arena, id)
+            .filter(|(tag, _)| identities.ordinary || !tag.is_ordinary_only())
+        else {
             let expr = arena.get(id);
             return Err(ErrorCode::SemanticError(format!(
                 "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
@@ -459,7 +619,11 @@ where A: TypeCheckAdapter
         };
         let children = children
             .into_iter()
-            .map(|child| self.insert_grouping_key_parts(arena, child, identities))
+            .map(|child| {
+                self.with_identity_child(arena, id, child, |this| {
+                    this.insert_grouping_key_parts(arena, child, identities)
+                })
+            })
             .collect::<Result<PartChildren>>()?;
         Ok(identities.insert((tag, children)))
     }
@@ -516,7 +680,7 @@ where A: TypeCheckAdapter
         Ok(part)
     }
 
-    pub(crate) fn add_grouping_sets_key(
+    pub(crate) fn add_key_identity(
         &mut self,
         arena: &CoreExprArena<'_>,
         root: CoreExprId,
@@ -532,7 +696,7 @@ where A: TypeCheckAdapter
     /// `Binder::bind_select_list`. So an item with subqueries is a key too,
     /// with no parts: the subquery is evaluated once, and written again
     /// elsewhere it is no key.
-    pub(crate) fn add_grouping_sets_item_key(
+    pub(crate) fn add_item_key_identity(
         &mut self,
         position: usize,
         key: usize,
@@ -566,7 +730,9 @@ where A: TypeCheckAdapter
             Some((_, children)) => {
                 let mut found = false;
                 for child in children {
-                    found |= self.subqueries_out_of_domain(arena, child)?;
+                    found |= self.with_identity_child(arena, id, child, |this| {
+                        this.subqueries_out_of_domain(arena, child)
+                    })?;
                 }
                 Some(found)
             }
@@ -604,6 +770,9 @@ where A: TypeCheckAdapter
         scope: usize,
         memo: bool,
     ) -> Option<PartId> {
+        // In a lambda body, the identity of a node depends on the lambdas
+        // around it.
+        let memo = memo && self.grouping_key.identity_lambda_params.is_empty();
         if memo && let Some(part) = self.grouping_key_memo.parts.get(&(id.index, scope)) {
             return *part;
         }
@@ -621,7 +790,11 @@ where A: TypeCheckAdapter
             None => self.identity_node(arena, id).and_then(|(tag, children)| {
                 let children = children
                     .into_iter()
-                    .map(|child| self.grouping_key_part(arena, child, identities, scope, memo))
+                    .map(|child| {
+                        self.with_identity_child(arena, id, child, |this| {
+                            this.grouping_key_part(arena, child, identities, scope, memo)
+                        })
+                    })
                     .collect::<Option<PartChildren>>()?;
                 identities.get(&(tag, children))
             }),
@@ -721,7 +894,8 @@ where A: TypeCheckAdapter
             .bind_context
             .grouping_key_scope
             .as_ref()
-            .and_then(|scope| scope.key_identities.clone());
+            .and_then(|scope| scope.key_identities.clone())
+            .filter(|_| self.bind_context.aggregate_info.grouping_sets().is_some());
         args.iter()
             .map(|arg| {
                 let position = match &identities {
@@ -812,24 +986,41 @@ where A: TypeCheckAdapter
     }
 
     /// A node without columns refers to no enclosing SELECT, so it is no key
-    /// of one.
-    pub(super) fn grouping_sets_key_output(
+    /// of one, nor is a set-returning function. A set-returning function in
+    /// a key but no key itself cannot be evaluated again after the aggregate.
+    pub(super) fn grouping_key_output(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         scope: usize,
         identities: &GroupingKeyIdentities,
     ) -> Result<Option<BoundScalar>> {
-        let key = self
+        let is_srf = matches!(arena.get(id), CoreExpr::SetReturningFunction { .. });
+        // Binding rejects a set-returning function in these clauses, key or
+        // not.
+        let srf_rejected = matches!(
+            self.bind_context.expr_context,
+            ExprContext::WhereClause | ExprContext::HavingClause | ExprContext::QualifyClause
+        );
+        if is_srf && (scope != 0 || srf_rejected) {
+            return Ok(None);
+        }
+        let part = self
             .grouping_key_part(arena, id, identities, scope, true)
-            .filter(|part| scope == 0 || !identities.column_free[*part as usize])
-            .and_then(|part| identities.key(part));
+            .filter(|part| scope == 0 || !identities.column_free[*part as usize]);
+        let key = part.and_then(|part| identities.key(part));
+        if is_srf && part.is_some() && key.is_none() {
+            return Err(ErrorCode::SemanticError(
+                "set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation; reference the group key by alias or position",
+            )
+            .set_span(node_span(arena.get(id))));
+        }
         let Some(key) = key else {
-            return self.grouping_sets_path_key_output(arena, id, scope, identities);
+            return self.grouping_key_path_output(arena, id, scope, identities);
         };
         let Some(column) = context_chain(self.bind_context)
             .nth(scope)
-            .and_then(|context| context.aggregate_info.grouping_sets_key_output(key))
+            .and_then(|context| context.aggregate_info.grouping_key_output(key))
         else {
             return Ok(None);
         };
@@ -846,7 +1037,7 @@ where A: TypeCheckAdapter
     /// base itself matches, so this is not reached. Only the keys that end in
     /// the paths of this node are tried: binding `expr`, which may be an alias
     /// of an access, reads the others.
-    fn grouping_sets_path_key_output(
+    fn grouping_key_path_output(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -878,7 +1069,7 @@ where A: TypeCheckAdapter
         };
         let Some(column) = context_chain(self.bind_context)
             .nth(scope)
-            .and_then(|context| context.aggregate_info.grouping_sets_key_output(key))
+            .and_then(|context| context.aggregate_info.grouping_key_output(key))
         else {
             return Ok(None);
         };

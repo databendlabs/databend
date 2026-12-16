@@ -67,6 +67,10 @@ pub struct TempTblMgr {
 
     // Atomic CTAS tables that have not been published yet.
     staged_tables: HashMap<u64, TempTable>,
+
+    // AUTOINCREMENT counters by table id and column id, as offsets from the start value.
+    // Kept out of `TempTable`, which a transaction copies and writes back.
+    auto_increments: HashMap<u64, HashMap<u32, u64>>,
 }
 
 impl Default for TempTblMgr {
@@ -76,6 +80,7 @@ impl Default for TempTblMgr {
             id_to_table: HashMap::new(),
             staged_tables: HashMap::new(),
             next_id: TEMP_TBL_ID_BEGIN,
+            auto_increments: HashMap::new(),
         }
     }
 }
@@ -208,6 +213,7 @@ impl TempTblMgr {
                     let old_id = self.name_to_id.insert(desc.clone(), table_id);
                     if let Some(old_id) = old_id {
                         self.id_to_table.remove(&old_id);
+                        self.auto_increments.remove(&old_id);
                     }
                     self.id_to_table.insert(table_id, table);
                 }
@@ -256,6 +262,7 @@ impl TempTblMgr {
         table.table_name = req.name_ident.table_name.clone();
         if let Some(old_id) = self.name_to_id.insert(desc, req.table_id) {
             self.id_to_table.remove(&old_id);
+            self.auto_increments.remove(&old_id);
         }
         self.id_to_table.insert(req.table_id, table);
 
@@ -265,7 +272,54 @@ impl TempTblMgr {
     /// Discard a CTAS table that has not been published. This is idempotent and cannot remove a
     /// visible temporary table.
     fn abort_staged_table(&mut self, table_id: u64) -> Option<TempTable> {
-        self.staged_tables.remove(&table_id)
+        let table = self.staged_tables.remove(&table_id);
+        if table.is_some() {
+            self.auto_increments.remove(&table_id);
+        }
+        table
+    }
+
+    /// Allocates `count` AUTOINCREMENT values and returns the range `[start, end)`.
+    pub fn next_auto_increment(
+        &mut self,
+        table_id: u64,
+        column_id: u32,
+        start: u64,
+        step: i64,
+        count: u64,
+    ) -> Result<(u64, u64)> {
+        if self.table_by_id(table_id).is_none() {
+            return Err(ErrorCode::UnknownTable(format!(
+                "Temporary table {table_id} is not found in this session, its AUTOINCREMENT values can only be generated on the node that owns the session"
+            )));
+        }
+
+        let out_of_range = |context: String| {
+            ErrorCode::AutoIncrementError(format!(
+                "OutOfAutoIncrementRange: temporary table {table_id} column {column_id}: {context}"
+            ))
+        };
+        let delta = u64::try_from(step)
+            .ok()
+            .and_then(|step| count.checked_mul(step))
+            .ok_or_else(|| out_of_range(format!("step {step} * count {count} overflows")))?;
+
+        let counter = self
+            .auto_increments
+            .entry(table_id)
+            .or_default()
+            .entry(column_id)
+            .or_default();
+        let next = counter
+            .checked_add(delta)
+            .ok_or_else(|| out_of_range(format!("{counter} + {delta} overflows")))?;
+        let (Some(range_start), Some(range_end)) =
+            (start.checked_add(*counter), start.checked_add(next))
+        else {
+            return Err(out_of_range(format!("start {start} + {next} overflows")));
+        };
+        *counter = next;
+        Ok((range_start, range_end))
     }
 
     pub fn rename_table(&mut self, req: &RenameTableReq) -> Result<Option<RenameTableReply>> {
@@ -520,6 +574,7 @@ pub async fn drop_table_by_id(
                     Entry::Occupied(e) => {
                         let dir = parse_storage_prefix(&e.get().meta.options, *tb_id)?;
                         let table = e.remove();
+                        guard.auto_increments.remove(tb_id);
                         let table_meta = table.meta.clone();
                         let desc = TempTblMgr::temp_table_desc(&table.db_name, &table.table_name);
                         guard.name_to_id.remove(&desc).ok_or_else(|| {
@@ -544,6 +599,7 @@ pub async fn drop_table_by_id(
             match entry {
                 Entry::Occupied(e) => {
                     let table = e.remove();
+                    guard.auto_increments.remove(tb_id);
                     let desc = TempTblMgr::temp_table_desc(&table.db_name, &table.table_name);
                     guard.name_to_id.remove(&desc).ok_or_else(|| {
                         ErrorCode::Internal(format!(
@@ -605,6 +661,7 @@ pub async fn drop_all_temp_tables(
         guard.id_to_table.clear();
         guard.staged_tables.clear();
         guard.name_to_id.clear();
+        guard.auto_increments.clear();
         (fuse_table_data, mem_tbl_ids)
     };
 
@@ -710,6 +767,29 @@ mod tests {
             table_properties: None,
             table_partition: None,
         }
+    }
+
+    #[test]
+    fn test_auto_increment_requires_table_in_manager() -> Result<()> {
+        let mut mgr = TempTblMgr::default();
+        // A node running a fragment of another node's query has an empty manager.
+        assert!(
+            mgr.next_auto_increment(TEMP_TBL_ID_BEGIN, 0, 5, 1, 1)
+                .is_err()
+        );
+
+        let req = create_table_req("t", "FUSE", CreateOption::Create, false);
+        let old_id = mgr.create_table(req, "prefix".to_string())?.table_id;
+        assert_eq!(mgr.next_auto_increment(old_id, 0, 5, 2, 3)?, (5, 11));
+        assert_eq!(mgr.next_auto_increment(old_id, 0, 5, 2, 1)?, (11, 13));
+
+        // Replacing the table drops the counters of the old table.
+        let req = create_table_req("t", "FUSE", CreateOption::CreateOrReplace, false);
+        let new_id = mgr.create_table(req, "prefix".to_string())?.table_id;
+        assert!(mgr.next_auto_increment(old_id, 0, 5, 2, 1).is_err());
+        assert!(!mgr.auto_increments.contains_key(&old_id));
+        assert_eq!(mgr.next_auto_increment(new_id, 0, 5, 2, 1)?, (5, 7));
+        Ok(())
     }
 
     fn rename_table_req(table_name: &str, new_table_name: &str) -> RenameTableReq {
