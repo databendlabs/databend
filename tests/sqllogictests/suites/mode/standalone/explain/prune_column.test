@@ -125,72 +125,14 @@ HashJoin
 query T
 explain select t1.a from (select number + 1 as a, number + 1 as b from numbers(2)) as t1 where t1.a = (select count(*) from (select t2.a, t3.a from (select number + 1 as a, number + 1 as b, number + 1 as c, number + 1 as d from numbers(1)) as t2, (select number + 1 as a, number + 1 as b, number + 1 as c from numbers(1)) as t3 where t2.b = t3.b and t2.c = 1))
 ----
-HashJoin
+EvalScalar
 ├── output columns: [a (#1)]
-├── join type: INNER
-├── build keys: [scalar_subquery_12 (#12)]
-├── probe keys: [t1.a (#1)]
-├── keys is null equal: [false]
-├── filters: []
-├── build join filters:
-│   └── filter id:1, build key:scalar_subquery_12 (#12), probe targets:[numbers.number (#0) + 1@scan0], filter type:bloom,inlist,min_max
-├── estimated rows: 2.00
-├── AggregateFinal(Build)
-│   ├── output columns: [COUNT(*) (#12)]
-│   ├── group by: []
-│   ├── aggregate functions: [count()]
-│   ├── estimated rows: 1.00
-│   └── AggregatePartial
-│       ├── group by: []
-│       ├── aggregate functions: [count()]
-│       ├── estimated rows: 1.00
-│       └── HashJoin
-│           ├── output columns: []
-│           ├── join type: INNER
-│           ├── build keys: [t2.b (#5)]
-│           ├── probe keys: [t3.b (#10)]
-│           ├── keys is null equal: [false]
-│           ├── filters: []
-│           ├── build join filters:
-│           │   └── filter id:0, build key:t2.b (#5), probe targets:[numbers.number (#8) + 1@scan2], filter type:bloom,inlist,min_max
-│           ├── estimated rows: 0.20
-│           ├── EvalScalar(Build)
-│           │   ├── output columns: [b (#5)]
-│           │   ├── expressions: [numbers.number (#3) + 1]
-│           │   ├── estimated rows: 0.20
-│           │   └── Filter
-│           │       ├── output columns: [numbers.number (#3)]
-│           │       ├── filters: [numbers.number (#3) + 1 = 1]
-│           │       ├── estimated rows: 0.20
-│           │       └── TableScan
-│           │           ├── table: default.system.numbers
-│           │           ├── scan id: 1
-│           │           ├── output columns: [number (#3)]
-│           │           ├── read rows: 1
-│           │           ├── read size: < 1 KiB
-│           │           ├── partitions total: 1
-│           │           ├── partitions scanned: 1
-│           │           ├── push downs: [filters: [numbers.number (#3) + 1 = 1], limit: NONE]
-│           │           └── estimated rows: 1.00
-│           └── EvalScalar(Probe)
-│               ├── output columns: [b (#10)]
-│               ├── expressions: [numbers.number (#8) + 1]
-│               ├── estimated rows: 1.00
-│               └── TableScan
-│                   ├── table: default.system.numbers
-│                   ├── scan id: 2
-│                   ├── output columns: [number (#8)]
-│                   ├── read rows: 1
-│                   ├── read size: < 1 KiB
-│                   ├── partitions total: 1
-│                   ├── partitions scanned: 1
-│                   ├── push downs: [filters: [], limit: NONE]
-│                   ├── apply join filters: [#0]
-│                   └── estimated rows: 1.00
-└── EvalScalar(Probe)
-    ├── output columns: [a (#1)]
-    ├── expressions: [numbers.number (#0) + 1]
-    ├── estimated rows: 2.00
+├── expressions: [numbers.number (#0) + 1]
+├── estimated rows: 0.40
+└── Filter
+    ├── output columns: [numbers.number (#0)]
+    ├── filters: [numbers.number (#0) + 1 = 1]
+    ├── estimated rows: 0.40
     └── TableScan
         ├── table: default.system.numbers
         ├── scan id: 0
@@ -199,8 +141,7 @@ HashJoin
         ├── read size: < 1 KiB
         ├── partitions total: 1
         ├── partitions scanned: 1
-        ├── push downs: [filters: [], limit: NONE]
-        ├── apply join filters: [#1]
+        ├── push downs: [filters: [numbers.number (#0) + 1 = 1], limit: NONE]
         └── estimated rows: 2.00
 
 query T

@@ -993,39 +993,17 @@ TableScan
 query T
 EXPLAIN SELECT * FROM t1 WHERE a >= (SELECT a FROM t2 where a > 0);
 ----
-HashJoin
-├── output columns: [t1.a (#0)]
-├── join type: INNER
-├── build keys: []
-├── probe keys: []
-├── keys is null equal: []
-├── filters: [t1.a (#0) >= scalar_subquery_1 (#1)]
-├── build join filters:
-│   └── filter id:0, build key:scalar_subquery_1 (#1), probe targets:[t1.a (#0)@scan0], filter type:min_max, op:>=
-├── estimated rows: 4.00
-├── TableScan(Build)
-│   ├── table: default.default.t2
-│   ├── scan id: 1
-│   ├── output columns: [a (#1)]
-│   ├── read rows: 1
-│   ├── read size: < 1 KiB
-│   ├── partitions total: 1
-│   ├── partitions scanned: 1
-│   ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-│   ├── push downs: [filters: [is_true(t2.a (#1) > 0)], limit: NONE]
-│   └── estimated rows: 1.00
-└── TableScan(Probe)
-    ├── table: default.default.t1
-    ├── scan id: 0
-    ├── output columns: [a (#0)]
-    ├── read rows: 4
-    ├── read size: < 1 KiB
-    ├── partitions total: 1
-    ├── partitions scanned: 1
-    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-    ├── push downs: [filters: [], limit: NONE]
-    ├── apply join filters: [#0]
-    └── estimated rows: 4.00
+TableScan
+├── table: default.default.t1
+├── scan id: 0
+├── output columns: [a (#0)]
+├── read rows: 4
+├── read size: < 1 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+├── push downs: [filters: [is_true(t1.a (#0) >= 1)], limit: NONE]
+└── estimated rows: 4.00
 
 # The folded one-row aggregate join is eliminated and its bound is pushed into the scan.
 query T

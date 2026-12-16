@@ -292,6 +292,165 @@ DROP TABLE t_int_probe;
 statement ok
 DROP TABLE t_str_build;
 
+# 9. Uncorrelated scalar subquery folding (Issue #21440): Q1, Q2 (OR), NULL/0-row, >1-row,
+#    nested scalar subquery, view, SELECT-list, and combined planner + result cache invalidation.
+statement ok
+DROP VIEW IF EXISTS v_wm;
+
+statement ok
+DROP TABLE IF EXISTS t_wm;
+
+statement ok
+DROP TABLE IF EXISTS t_cfg;
+
+statement ok
+DROP TABLE IF EXISTS t_empty_outer;
+
+statement ok
+CREATE TABLE t_wm (name VARCHAR NOT NULL, ts TIMESTAMP NOT NULL);
+
+statement ok
+CREATE TABLE t_cfg (id INT NOT NULL, target VARCHAR NOT NULL);
+
+statement ok
+CREATE TABLE t_empty_outer (ts TIMESTAMP NOT NULL);
+
+statement ok
+INSERT INTO t_wm VALUES
+    ('a', '2026-09-03 09:30:00'),
+    ('b', '2026-09-03 10:48:00');
+
+statement ok
+INSERT INTO t_cfg VALUES (1, 'b');
+
+statement ok
+CREATE VIEW v_wm AS SELECT name, ts FROM t_wm;
+
+# Q1: single filtered uncorrelated scalar subquery.
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'a');
+----
+2
+
+# Q2: OR of two branches each containing a filtered uncorrelated scalar subquery.
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE (grp = 1 AND ts < (SELECT ts FROM t_wm WHERE name = 'a'))
+   OR (grp = 2 AND ts < (SELECT ts FROM t_wm WHERE name = 'b'));
+----
+4
+
+# 0-row scalar subquery evaluates to NULL in conjunctive WHERE, OR, and IS NULL.
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'missing');
+----
+0
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE (grp = 1 AND ts < (SELECT ts FROM t_wm WHERE name = 'missing'))
+   OR (grp = 2 AND ts < (SELECT ts FROM t_wm WHERE name = 'b'));
+----
+2
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE (SELECT ts FROM t_wm WHERE name = 'missing') IS NULL;
+----
+7
+
+# >1-row scalar subquery: non-empty outer raises cardinality error; empty outer returns 0 rows.
+query error 1001.*Scalar subquery can't return more than one row
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm);
+
+query I
+SELECT COUNT(*) FROM t_empty_outer WHERE ts < (SELECT ts FROM t_wm);
+----
+0
+
+# Nested uncorrelated scalar subquery, view over watermark table, and SELECT-list subquery.
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE ts < (SELECT ts FROM t_wm WHERE name = (SELECT target FROM t_cfg WHERE id = 1));
+----
+4
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM v_wm WHERE name = 'a');
+----
+2
+
+query IT
+SELECT id, (SELECT ts FROM t_wm WHERE name = 'a') FROM t_fact WHERE id = 1;
+----
+1 2026-09-03 09:30:00.000000
+
+# Combined planner cache + query result cache: hit, distinct literal non-collision, and mutation invalidation.
+statement ok
+SET enable_planner_cache = 1;
+
+statement ok
+SET enable_query_result_cache = 1;
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'a');
+----
+2
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'a');
+----
+2
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'b');
+----
+4
+
+statement ok
+UPDATE t_wm SET ts = '2026-09-03 11:30:00' WHERE name = 'a';
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'a');
+----
+6
+
+query I
+SELECT COUNT(*) FROM t_fact WHERE ts < (SELECT ts FROM t_wm WHERE name = 'a');
+----
+6
+
+statement ok
+UNSET enable_planner_cache;
+
+statement ok
+UNSET enable_query_result_cache;
+
+# Disabling FoldScalarSubqueryOptimizer via optimizer_skip_list preserves exact results.
+statement ok
+SET optimizer_skip_list = 'FoldScalarSubqueryOptimizer';
+
+query I
+SELECT COUNT(*) FROM t_fact
+WHERE (grp = 1 AND ts < (SELECT ts FROM t_wm WHERE name = 'a'))
+   OR (grp = 2 AND ts < (SELECT ts FROM t_wm WHERE name = 'b'));
+----
+4
+
+statement ok
+UNSET optimizer_skip_list;
+
+statement ok
+DROP VIEW v_wm;
+
+statement ok
+DROP TABLE t_wm;
+
+statement ok
+DROP TABLE t_cfg;
+
+statement ok
+DROP TABLE t_empty_outer;
+
 statement ok
 DROP TABLE t_fact;
 

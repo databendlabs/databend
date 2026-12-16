@@ -144,6 +144,128 @@ AggregateFinal
         ├── push downs: [filters: [CAST(rf_range_fact.k (#0) AS Int32 NULL) >= 5 and CAST(rf_range_fact.k (#0) AS Int32 NULL) <= 8], limit: NONE]
         └── estimated rows: 1.80
 
+# Filtered uncorrelated scalar subqueries fold to constants, eliminating HashJoin and unlocking
+# static partition pruning for both conjunctive (Q1) and disjunctive OR (Q2) predicates.
+statement ok
+INSERT INTO rf_range_fact VALUES (100, 10), (200, 20);
+
+query T
+EXPLAIN SELECT v FROM rf_range_fact
+WHERE k < (SELECT k FROM rf_range_dim WHERE name = 'a');
+----
+TableScan
+├── table: default.default.rf_range_fact
+├── scan id: 0
+├── output columns: [v (#1)]
+├── read rows: 3
+├── read size: < 1 KiB
+├── partitions total: 2
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [is_true(CAST(rf_range_fact.k (#0) AS Int32 NULL) < 5)], limit: NONE]
+└── estimated rows: 0.10
+
+query T
+EXPLAIN SELECT v FROM rf_range_fact
+WHERE (v = 10 AND k < (SELECT k FROM rf_range_dim WHERE name = 'a'))
+   OR (v = 20 AND k < (SELECT k FROM rf_range_dim WHERE name = 'b'));
+----
+TableScan
+├── table: default.default.rf_range_fact
+├── scan id: 0
+├── output columns: [v (#1)]
+├── read rows: 3
+├── read size: < 1 KiB
+├── partitions total: 2
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [rf_range_fact.v (#1) = 10 and CAST(rf_range_fact.k (#0) AS Int32 NULL) < 5 or rf_range_fact.v (#1) = 20 and CAST(rf_range_fact.k (#0) AS Int32 NULL) < 8], limit: NONE]
+└── estimated rows: 0.09
+
+# Multi-row scalar subquery skips folding so EXPLAIN still succeeds without cardinality error.
+query T
+EXPLAIN SELECT v FROM rf_range_fact
+WHERE k < (SELECT k FROM rf_range_dim);
+----
+HashJoin
+├── output columns: [rf_range_fact.v (#1)]
+├── join type: INNER
+├── build keys: []
+├── probe keys: []
+├── keys is null equal: []
+├── filters: [rf_range_fact.k (#0) < scalar_subquery_2 (#2)]
+├── build join filters:
+│   └── filter id:0, build key:scalar_subquery_2 (#2), probe targets:[rf_range_fact.k (#0)@scan0], filter type:min_max, op:<
+├── estimated rows: 5.00
+├── TableScan(Build)
+│   ├── table: default.default.rf_range_dim
+│   ├── scan id: 1
+│   ├── output columns: [k (#2)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: <slt:ignore>
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 2.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_range_fact
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#1)]
+    ├── read rows: 5
+    ├── read size: < 1 KiB
+    ├── partitions total: 2
+    ├── partitions scanned: 2
+    ├── pruning stats: <slt:ignore>
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 5.00
+
+# Skipping FoldScalarSubqueryOptimizer via optimizer_skip_list falls back to HashJoin + Range RF.
+statement ok
+SET optimizer_skip_list = 'FoldScalarSubqueryOptimizer';
+
+query T
+EXPLAIN SELECT v FROM rf_range_fact
+WHERE k < (SELECT k FROM rf_range_dim WHERE name = 'a');
+----
+HashJoin
+├── output columns: [rf_range_fact.v (#1)]
+├── join type: INNER
+├── build keys: []
+├── probe keys: []
+├── keys is null equal: []
+├── filters: [rf_range_fact.k (#0) < scalar_subquery_2 (#2)]
+├── build join filters:
+│   └── filter id:0, build key:scalar_subquery_2 (#2), probe targets:[rf_range_fact.k (#0)@scan0], filter type:min_max, op:<
+├── estimated rows: 2.50
+├── TableScan(Build)
+│   ├── table: default.default.rf_range_dim
+│   ├── scan id: 1
+│   ├── output columns: [k (#2)]
+│   ├── read rows: 2
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: <slt:ignore>
+│   ├── push downs: [filters: [rf_range_dim.name (#3) = 'a'], limit: NONE]
+│   └── estimated rows: 1.00
+└── TableScan(Probe)
+    ├── table: default.default.rf_range_fact
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#1)]
+    ├── read rows: 5
+    ├── read size: < 1 KiB
+    ├── partitions total: 2
+    ├── partitions scanned: 2
+    ├── pruning stats: <slt:ignore>
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 5.00
+
+statement ok
+UNSET optimizer_skip_list;
+
 statement ok
 drop table rf_range_fact;
 
