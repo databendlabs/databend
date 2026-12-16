@@ -572,15 +572,10 @@ impl ModifyTableColumnInterpreter {
                     target.missing_value = None;
                     continue;
                 }
-                if table_is_empty && changed_type {
-                    target.missing_value = None;
-                    continue;
-                }
-                // A write default never reinterprets older blocks. Decode in the
-                // original type before applying any metadata-compatible cast.
-                if !table_is_empty
-                    && (changed_default || changed_type && old_field.missing_value.is_some())
-                {
+                // A write default never reinterprets older blocks, also those CHANGES reads
+                // after the rows are deleted. Decode in the original type before applying any
+                // metadata-compatible cast.
+                if changed_default || changed_type && old_field.missing_value.is_some() {
                     let Some(mut value) =
                         default_expr_binder.get_stable_missing_scalar(old_field)?
                     else {
@@ -835,6 +830,7 @@ impl ModifyTableColumnInterpreter {
         build_table_rewrite_pipeline(
             self.ctx.clone(),
             table,
+            &self.plan.database,
             query_fields,
             table_info,
             insert_schema.into(),

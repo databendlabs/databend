@@ -296,6 +296,46 @@ ALTER TABLE ct ADD COLUMN token STRING DEFAULT uuid()
 statement ok
 UNSET VARIABLE ct_start
 
+# The value stored for the rows that lack a column does not depend on whether the table has
+# rows: CHANGES still reads the blocks of deleted rows, through the current schema. A type
+# change that only alters the metadata keeps the stored value, and ADD COLUMN stores one
+# value of now().
+statement ok
+CREATE TABLE ct_emptied (id INT) change_tracking = true
+
+statement ok
+INSERT INTO ct_emptied VALUES (1), (2)
+
+statement ok
+ALTER TABLE ct_emptied ADD COLUMN d DECIMAL(20, 2) DEFAULT 1.25
+
+statement ok
+ALTER TABLE ct_emptied MODIFY COLUMN d DECIMAL(20, 2) DEFAULT 2.50
+
+statement ok
+SET VARIABLE ct_emptied_start = (SELECT snapshot_id FROM fuse_snapshot('db_05_0072', 'ct_emptied') ORDER BY timestamp DESC LIMIT 1)
+
+statement ok
+DELETE FROM ct_emptied
+
+statement ok
+ALTER TABLE ct_emptied MODIFY COLUMN d DECIMAL(21, 2) DEFAULT 2.50
+
+statement ok
+ALTER TABLE ct_emptied ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement ok
+CREATE TABLE ct_emptied_ts AS SELECT ts FROM ct_emptied CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $ct_emptied_start) LIMIT 1
+
+query IRBT
+SELECT id, d, ts = (SELECT ts FROM ct_emptied_ts), change$action FROM ct_emptied CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $ct_emptied_start) ORDER BY id
+----
+1 1.25 1 DELETE
+2 1.25 1 DELETE
+
+statement ok
+UNSET VARIABLE ct_emptied_start
+
 # Boolean, map, vector, interval, bitmap, geo and JSON literals read the same in every session:
 # the rows need no stored value and no rewrite, also with change tracking. None of these values
 # can be stored for the rows, so a literal that is not recognized would need a rewrite and fail.
@@ -333,6 +373,13 @@ query BIBTTTII
 SELECT flags[1], m['a'], l2_distance(e, [1.5, -2]::VECTOR(2)) = 0, st_astext(g), st_astext(shapes[1]), to_string(spans[1]), bitmap_count(sets[1]), docs[1]['a']::INT FROM lit
 ----
 1 1 1 POINT(1 2) POINT(3 4) 1 day 2 1
+
+# ADD COLUMN evaluates the default once, also on an empty table that has no rows to rewrite.
+statement ok
+CREATE TABLE no_rows (id INT)
+
+statement error 1006
+ALTER TABLE no_rows ADD COLUMN c INT DEFAULT CAST(uuid() AS INT)
 
 statement ok
 DROP DATABASE db_05_0072

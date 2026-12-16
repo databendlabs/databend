@@ -522,14 +522,14 @@ impl Planner {
     pub async fn plan_table_rewrite(
         &self,
         source: Arc<dyn Table>,
+        database: &str,
         items: Vec<RewriteItem>,
     ) -> Result<Plan> {
         let info = source.get_table_info();
-        let database = info.database_name()?.to_string();
         let metadata = Arc::new(RwLock::new(Metadata::default()));
         let index = metadata.write().add_table(
             info.catalog().to_string(),
-            database.clone(),
+            database.to_string(),
             source,
             None,
             false,
@@ -546,7 +546,7 @@ impl Planner {
         .with_materialized_view_rewrite(false);
         let (mut scan, mut input) = binder.bind_base_table_with_policy(
             &BindContext::new(),
-            &database,
+            database,
             index,
             None,
             &None,

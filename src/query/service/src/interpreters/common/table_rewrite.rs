@@ -38,11 +38,12 @@ use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
-/// Build the pipeline that rewrites `source` into the schema of `table_info` and commits
-/// it as an overwrite of the base snapshot `prev_snapshot_id`.
+/// Build the pipeline that rewrites `source`, a table of `database`, into the schema of
+/// `table_info` and commits it as an overwrite of the base snapshot `prev_snapshot_id`.
 pub(crate) async fn build_table_rewrite_pipeline(
     ctx: Arc<QueryContext>,
     source: Arc<dyn Table>,
+    database: &str,
     items: Vec<RewriteItem>,
     table_info: TableInfo,
     new_schema: TableSchemaRef,
@@ -55,6 +56,7 @@ pub(crate) async fn build_table_rewrite_pipeline(
     let (mut insert_plan, new_table) = build_table_rewrite_physical_plan(
         ctx.clone(),
         source,
+        database,
         items,
         table_info,
         new_schema,
@@ -113,6 +115,7 @@ pub(crate) async fn build_table_rewrite_pipeline(
 pub async fn build_table_rewrite_physical_plan(
     ctx: Arc<QueryContext>,
     source: Arc<dyn Table>,
+    database: &str,
     items: Vec<RewriteItem>,
     table_info: TableInfo,
     new_schema: TableSchemaRef,
@@ -124,7 +127,7 @@ pub async fn build_table_rewrite_physical_plan(
         ));
     }
     let plan = Planner::new(ctx.clone())
-        .plan_table_rewrite(source, items)
+        .plan_table_rewrite(source, database, items)
         .await?;
     let select_schema = plan.schema();
 

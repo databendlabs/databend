@@ -57,6 +57,7 @@ async fn build_rewrite_plan(ctx: Arc<QueryContext>, db: &str, table: &str) -> Re
     let (plan, _) = build_table_rewrite_physical_plan(
         ctx,
         tbl,
+        db,
         items,
         table_info,
         new_schema,

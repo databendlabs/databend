@@ -381,3 +381,28 @@ SELECT `c``1`.1, `c``1`.2, `d``1` IS NOT NULL FROM `t``q`
 
 statement ok
 DROP TABLE `t``q`
+
+# The rewrite binds the source table in the database of the statement, whose name may
+# contain a dot.
+statement ok
+CREATE OR REPLACE DATABASE `db.05_0003`
+
+statement ok
+CREATE TABLE `db.05_0003`.t (id INT)
+
+statement ok
+INSERT INTO `db.05_0003`.t VALUES (1)
+
+statement ok
+ALTER TABLE `db.05_0003`.t MODIFY COLUMN id BIGINT
+
+statement ok
+ALTER TABLE `db.05_0003`.t ADD COLUMN u STRING DEFAULT uuid()
+
+query IB
+SELECT id, u IS NOT NULL FROM `db.05_0003`.t
+----
+1 1
+
+statement ok
+DROP DATABASE `db.05_0003`

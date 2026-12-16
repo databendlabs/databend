@@ -184,13 +184,14 @@ impl Interpreter for AddTableColumnInterpreter {
                     self.plan.field.name, self.plan.table
                 )));
             }
+            if field.default_expr().is_some() {
+                let _ = DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(&field)?;
+            }
             is_valid_column(field.name())?;
             let mut constant = None;
             let mut rewrite = matches!(field.computed_expr(), Some(ComputedExpr::Stored(_)));
-            if let Some(expr) = &self.plan.bound_default
-                && num_rows > 0
-            {
-                // The rows the snapshot holds get the value of this statement, if it has one.
+            if let Some(expr) = &self.plan.bound_default {
+                // Rows without the column read the value of this statement, if it has one.
                 let value =
                     DefaultExprBinder::try_new(self.ctx.clone())?.added_default(expr, &field)?;
                 match value {
@@ -203,8 +204,6 @@ impl Interpreter for AddTableColumnInterpreter {
                     },
                     _ => rewrite = true,
                 }
-            } else if field.default_expr().is_some() {
-                DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(&field)?;
             }
             table_info
                 .meta
@@ -240,6 +239,7 @@ impl Interpreter for AddTableColumnInterpreter {
                 let mut result = build_table_rewrite_pipeline(
                     self.ctx.clone(),
                     tbl,
+                    db_name,
                     items,
                     table_info,
                     Arc::new(insert),
