@@ -31,6 +31,7 @@ use databend_common_exception::Result;
 use databend_storages_common_session::TxnManagerRef;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 use crate::servers::http::v1::HttpQueryContext;
@@ -59,6 +60,7 @@ impl Display for CloseReason {
 #[derive(Default)]
 struct Queries {
     active: HashMap<String, Arc<HttpQuery>>,
+    pending: HashMap<String, Arc<Notify>>,
     num_active_queries: u64,
     last_query_end_at: Option<u64>,
 }
@@ -66,20 +68,6 @@ struct Queries {
 impl Queries {
     pub(crate) fn get(&self, query_id: &str) -> Option<Arc<HttpQuery>> {
         self.active.get(query_id).cloned()
-    }
-
-    pub(crate) fn insert(&mut self, query: Arc<HttpQuery>) -> Result<()> {
-        let query_id = query.id.clone();
-        if self.active.contains_key(&query_id) {
-            let err = ErrorCode::BadArguments(format!(
-                "fail to start query: query_id {query_id} already exists"
-            ));
-            return Err(err);
-        } else {
-            self.num_active_queries += 1;
-            self.active.insert(query.id.clone(), query);
-        }
-        return Ok(());
     }
 
     pub(crate) fn remove(&mut self, query_id: &str) -> Option<Arc<HttpQuery>> {
@@ -123,6 +111,49 @@ impl Queries {
     }
 }
 
+pub(crate) enum QuerySubmission {
+    Existing(Arc<HttpQuery>),
+    Reserved(QueryReservation),
+}
+
+/// An exclusive reservation held from before session restore until publication.
+/// A canceled request or a failed submission releases it without exposing a query.
+pub(crate) struct QueryReservation {
+    manager: Arc<HttpQueryManager>,
+    query_id: String,
+}
+
+impl QueryReservation {
+    pub(crate) fn start(
+        self,
+        query: HttpQuery,
+        sql: String,
+        params: Option<serde_json::Value>,
+    ) -> Result<Arc<HttpQuery>> {
+        assert_eq!(self.query_id, query.id);
+        // Start and publish without an await so request cancellation cannot leave
+        // an executing query without a record for retries to find.
+        query.start_query(sql, params)?;
+        let query = Arc::new(query);
+        {
+            let mut queries = self.manager.queries.write();
+            queries.active.insert(self.query_id.clone(), query.clone());
+            queries.num_active_queries += 1;
+        }
+        self.manager.watch_query_timeout(&query);
+        Ok(query)
+    }
+}
+
+impl Drop for QueryReservation {
+    fn drop(&mut self) {
+        let ready = self.manager.queries.write().pending.remove(&self.query_id);
+        if let Some(ready) = ready {
+            ready.notify_waiters();
+        }
+    }
+}
+
 pub struct HttpQueryManager {
     pub(crate) start_instant: Instant,
     pub(crate) server_info: ServerInfo,
@@ -159,16 +190,38 @@ impl HttpQueryManager {
         self.queries.read().get(query_id)
     }
 
-    #[async_backtrace::framed]
-    pub async fn add_query(self: &Arc<Self>, query: Arc<HttpQuery>) -> Result<Arc<HttpQuery>> {
-        self.queries.write().insert(query.clone())?;
+    pub(crate) async fn reserve_query_id(self: &Arc<Self>, query_id: &str) -> QuerySubmission {
+        loop {
+            let ready = {
+                let mut queries = self.queries.write();
+                if let Some(query) = queries.get(query_id) {
+                    return QuerySubmission::Existing(query);
+                }
+                if let Some(ready) = queries.pending.get(query_id) {
+                    // Capture the notification generation under the lock, before
+                    // the reservation can be released and notify its waiters.
+                    ready.clone().notified_owned()
+                } else {
+                    queries
+                        .pending
+                        .insert(query_id.to_owned(), Arc::new(Notify::new()));
+                    return QuerySubmission::Reserved(QueryReservation {
+                        manager: self.clone(),
+                        query_id: query_id.to_owned(),
+                    });
+                }
+            };
+            ready.await;
+        }
+    }
 
+    fn watch_query_timeout(self: &Arc<Self>, query: &Arc<HttpQuery>) {
         let self_clone = self.clone();
         let query_id_clone = query.id.clone();
 
         // downgrade to weak reference
         // it may cannot destroy with final or kill when we hold ref of Arc<HttpQuery>
-        let http_query_weak = Arc::downgrade(&query);
+        let http_query_weak = Arc::downgrade(query);
 
         GlobalControlRuntime::instance()
             .runtime()
@@ -200,7 +253,6 @@ impl HttpQueryManager {
                     }
                 }
             });
-        Ok(query)
     }
 
     #[async_backtrace::framed]

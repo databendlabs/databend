@@ -72,6 +72,7 @@ use super::query::ExecuteStateKind;
 use super::query::HttpQuery;
 use super::query::HttpQueryRequest;
 use super::query::HttpQueryResponseInternal;
+use super::query::QuerySubmission;
 use super::query::ResponseState;
 use super::query::execute_state::ARROW_FEATURE_NEGOTIATION_VERSION;
 use super::query::execute_state::LEGACY_ARROW_RESULT_VERSION;
@@ -748,8 +749,16 @@ pub(crate) async fn query_handler(
         let sql = req.sql.clone();
 
         let http_query_manager = HttpQueryManager::instance();
-        if ctx.is_query_id_from_client {
-            if let Some(query) = http_query_manager.get_query(&ctx.query_id) {
+        let reservation = match http_query_manager.reserve_query_id(&ctx.query_id).await {
+            QuerySubmission::Reserved(reservation) => reservation,
+            QuerySubmission::Existing(query) => {
+                if !ctx.is_query_id_from_client {
+                    return Err(HttpErrorCode::bad_request(ErrorCode::BadArguments(format!(
+                        "fail to start query: query_id {} already exists",
+                        ctx.query_id
+                    )))
+                    .into());
+                }
                 query.check_owner(ctx)?;
                 info!("get retry to start query: {}", ctx.query_id);
                 let resp = query.get_response_page(0).await.map_err(|err| {
@@ -777,8 +786,8 @@ pub(crate) async fn query_handler(
                     false,
                     encoding,
                 ));
-            };
-        }
+            }
+        };
 
         let arrow_result_version =
             negotiate_arrow_result_version(&req, query_result_format, ctx.user_agent.as_deref())
@@ -792,21 +801,15 @@ pub(crate) async fn query_handler(
                 ctx.set_fail();
                 Ok(req.fail_to_start_sql(err).into_response())
             }
-            Ok(mut query) => {
-                if let Err(err) = query.start_query(sql.clone(), req.params.take()).await {
-                    let err = err.display_with_sql(&sql);
-                    log_start_query_error(&err, &sql);
-                    ctx.set_fail();
-                    return Ok(req.fail_to_start_sql(err).into_response());
-                }
-
-                let query = Arc::new(query);
-                let query = match http_query_manager.add_query(query.clone()).await {
-                    Err(err) => {
-                        query.kill(err.clone()).await;
-                        return Err(HttpErrorCode::bad_request(err).into());
-                    }
+            Ok(query) => {
+                let query = match reservation.start(query, sql.clone(), req.params.take()) {
                     Ok(query) => query,
+                    Err(err) => {
+                        let err = err.display_with_sql(&sql);
+                        log_start_query_error(&err, &sql);
+                        ctx.set_fail();
+                        return Ok(req.fail_to_start_sql(err).into_response());
+                    }
                 };
                 let resp = get_initial_query_response(ctx, &query, &sql).await?;
                 if matches!(resp.state.state, ExecuteStateKind::Failed) {

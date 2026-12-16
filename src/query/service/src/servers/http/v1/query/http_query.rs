@@ -947,11 +947,7 @@ impl HttpQuery {
         Ok(response)
     }
 
-    pub async fn start_query(
-        &mut self,
-        sql: String,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
+    pub(super) fn start_query(&self, sql: String, params: Option<serde_json::Value>) -> Result<()> {
         let (block_sender, query_context, arrow_result_version, arrow_features) = {
             let state = &mut self.execute_state.lock().state;
             let ExecuteState::Starting(state) = state else {
@@ -1148,6 +1144,9 @@ impl HttpQuery {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures::poll;
     use headers::Authorization;
     use poem::Endpoint;
     use poem::EndpointExt;
@@ -1156,6 +1155,7 @@ mod tests {
 
     use super::CloseReason;
     use super::Duration;
+    use super::ExecuteState;
     use super::ExecuteStateKind;
     use super::HttpQuery;
     use super::HttpQueryContext;
@@ -1166,7 +1166,92 @@ mod tests {
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
     use crate::servers::http::middleware::HTTPSessionMiddleware;
+    use crate::servers::http::v1::query::QuerySubmission;
     use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_submission_waits_for_query_publication() -> anyhow::Result<()> {
+        #[poem::handler]
+        async fn run(ctx: &HttpQueryContext) -> poem::Result<()> {
+            let manager = HttpQueryManager::instance();
+            let QuerySubmission::Reserved(reservation) =
+                manager.reserve_query_id(&ctx.query_id).await
+            else {
+                panic!("expected a new query ID");
+            };
+            assert!(manager.get_query(&ctx.query_id).is_none());
+            let mut retry = std::pin::pin!(manager.reserve_query_id(&ctx.query_id));
+            assert!(poll!(&mut retry).is_pending());
+
+            // Dropping a pre-start reservation must wake waiting requests.
+            drop(reservation);
+            let QuerySubmission::Reserved(reservation) =
+                tokio::time::timeout(Duration::from_secs(1), retry)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected the canceled submission to release its query ID");
+            };
+            let mut retry = std::pin::pin!(manager.reserve_query_id(&ctx.query_id));
+            assert!(poll!(&mut retry).is_pending());
+
+            let req: HttpQueryRequest =
+                serde_json::from_value(serde_json::json!({"sql": "SELECT 1"})).unwrap();
+            let query = HttpQuery::try_create(ctx, &req, None, None)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            let worker_ctx = match &query.execute_state.lock().state {
+                ExecuteState::Starting(starting) => Arc::downgrade(&starting.ctx),
+                _ => panic!("the query must not start before consuming the reservation"),
+            };
+            let query = reservation
+                .start(query, req.sql, None)
+                .map_err(HttpErrorCode::server_error)?;
+            let QuerySubmission::Existing(replayed) =
+                tokio::time::timeout(Duration::from_secs(1), retry)
+                    .await
+                    .unwrap()
+            else {
+                panic!("the retry must see the published query, not start another one");
+            };
+            assert!(Arc::ptr_eq(&replayed, &query));
+            assert_eq!(manager.status().0, 1);
+
+            let response = query
+                .get_response_page(0)
+                .await
+                .map_err(HttpErrorCode::server_error)?;
+            assert_eq!(response.state.state, ExecuteStateKind::Succeeded);
+            // Keep the test globals alive until the worker drops its context.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while worker_ctx.upgrade().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("query worker did not release its context");
+            Ok(())
+        }
+
+        let _fixture = TestFixture::setup().await?;
+        let endpoint = run
+            .with(HTTPSessionMiddleware::create(
+                HttpHandlerKind::Query,
+                EndpointKind::StartQuery,
+            ))
+            .with(CookieJarManager::new());
+        let response = endpoint
+            .call(
+                Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/v1/query".parse()?)
+                    .typed_header(Authorization::basic("root", ""))
+                    .finish(),
+            )
+            .await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn final_does_not_save_an_unannounced_transaction() -> anyhow::Result<()> {
@@ -1177,7 +1262,7 @@ mod tests {
                 "pagination": {"wait_time_secs": 0},
             }))
             .unwrap();
-            let mut query = HttpQuery::try_create(ctx, &req, None, None)
+            let query = HttpQuery::try_create(ctx, &req, None, None)
                 .await
                 .map_err(HttpErrorCode::server_error)?;
 
@@ -1191,7 +1276,6 @@ mod tests {
             assert_eq!(first.session.unwrap().txn_state, Some(TxnState::AutoCommit));
             query
                 .start_query(req.sql, None)
-                .await
                 .map_err(HttpErrorCode::server_error)?;
             let state = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
