@@ -28,10 +28,10 @@ use databend_common_sql::optimizer::ir::QueryPlan;
 use databend_common_sql::plans::Plan;
 use parking_lot::RwLock;
 
-use crate::interpreters::access::Accessor;
-use crate::interpreters::query_executor::ServiceQueryExecutor;
+use crate::interpreters::Accessor;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::PhysicalPlanBuilder;
+use crate::schedulers::ServiceQueryExecutor;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryState;
 
