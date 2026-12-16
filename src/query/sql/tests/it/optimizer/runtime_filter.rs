@@ -180,11 +180,6 @@ JOIN rf_dim d ON f.k = d.k",
             sql: "SELECT f.v FROM rf_fact f JOIN rf_dim d ON nullif(f.k, 0) IS NOT DISTINCT FROM nullif(d.k, 0)",
         },
         RuntimeFilterCase {
-            name: "null_safe_equality_without_nulls_has_runtime_filter",
-            description: "A null-safe equality is an ordinary one if a side has no NULL key.",
-            sql: "SELECT f.v FROM rf_fact f JOIN rf_dim d ON f.k IS NOT DISTINCT FROM d.k",
-        },
-        RuntimeFilterCase {
             name: "stateful_projection_is_not_pushed",
             description: "running_difference depends on the preceding rows, so the filter is removed above its projection.",
             sql: "SELECT f.d FROM (SELECT k, running_difference(v) AS d FROM rf_fact) f

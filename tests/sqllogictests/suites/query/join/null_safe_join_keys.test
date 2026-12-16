@@ -270,6 +270,47 @@ drop table ns_b;
 statement ok
 drop table ns_c;
 
+# '1' and '1.0' both equal the number 1, but not each other.
+statement ok
+create or replace table ns_a(k string);
+
+statement ok
+create or replace table ns_b(k int);
+
+statement ok
+create or replace table ns_c(k string);
+
+statement ok
+insert into ns_a values ('1');
+
+statement ok
+insert into ns_b values (1);
+
+statement ok
+insert into ns_c values ('1.0'), ('1');
+
+statement ok
+set disable_join_reorder = 1;
+
+query TT
+select a.k, c.k from ns_a a
+join ns_b b on a.k = b.k
+join ns_c c on b.k = c.k and a.k is not distinct from c.k;
+----
+1 1
+
+statement ok
+unset disable_join_reorder;
+
+statement ok
+drop table ns_a;
+
+statement ok
+drop table ns_b;
+
+statement ok
+drop table ns_c;
+
 statement ok
 create or replace table ns_target(k int, g string, v int);
 

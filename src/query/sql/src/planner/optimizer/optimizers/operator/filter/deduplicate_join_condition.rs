@@ -16,10 +16,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::conversion::common_super_type_with_conversion;
 
 use crate::ScalarExpr;
 use crate::optimizer::Optimizer;
 use crate::optimizer::ir::SExpr;
+use crate::plans::JoinEquiCondition;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 
@@ -75,8 +77,9 @@ use crate::plans::RelOperator;
 // NULL-safe conditions (`IS NOT DISTINCT FROM`) accept a pair of NULLs that `=` rejects. So `=`
 // implies the NULL-safe condition, but not the reverse, and they are tracked in separate groups:
 // - `equal_group` merges the sides of `=` conditions only. It decides whether `=` is redundant.
-// - `null_safe_group` merges the sides of all conditions. It decides whether a NULL-safe
-//   condition is redundant.
+// - `null_safe_group` merges the sides of all conditions that compare the values themselves. It
+//   decides whether a NULL-safe condition is redundant. A lossy comparison is left out: the
+//   strings '1' and '1.0' both equal the number 1, but not each other.
 //
 #[derive(Clone)]
 pub struct DeduplicateJoinConditionOptimizer {
@@ -151,10 +154,11 @@ impl DeduplicateJoinConditionOptimizer {
 
             // If columns are already in the same group, the condition is redundant and can be
             // skipped. Otherwise, merge the two groups.
+            let is_new_null_safe =
+                !compares_values(&condition) || self.null_safe_group.union(left_idx, right_idx);
             let is_new = if condition.is_null_equal {
-                self.null_safe_group.union(left_idx, right_idx)
+                is_new_null_safe
             } else {
-                self.null_safe_group.union(left_idx, right_idx);
                 self.equal_group.union(left_idx, right_idx)
             };
             if is_new {
@@ -197,6 +201,15 @@ impl DeduplicateJoinConditionOptimizer {
         self.next_index += 1;
         idx
     }
+}
+
+/// Whether the casts of a comparison keep distinct values distinct on both sides.
+fn compares_values(condition: &JoinEquiCondition) -> bool {
+    common_super_type_with_conversion(
+        condition.left.data_type().as_ref(),
+        condition.right.data_type().as_ref(),
+    )
+    .is_some_and(|conversion| conversion.is_safe_for_equality_inference())
 }
 
 /// Union-Find over column indices

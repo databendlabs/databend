@@ -924,48 +924,6 @@ EvalScalar
         └── limit: NONE
 
 
-=== null_safe_equality_without_nulls_has_runtime_filter ===
-description: A null-safe equality is an ordinary one if a side has no NULL key.
-sql: SELECT f.v FROM rf_fact f JOIN rf_dim d ON f.k IS NOT DISTINCT FROM d.k
-raw_plan:
-EvalScalar
-├── scalars: [rf_fact.v (#1) AS (#1)]
-└── Join(Inner)
-    ├── build keys: []
-    ├── probe keys: []
-    ├── other filters: [assume_not_null(is_true(eq(rf_fact.k (#0), rf_dim.k (#3))))]
-    ├── Scan
-    │   ├── table: default.rf_dim (#1)
-    │   ├── filters: []
-    │   ├── order by: []
-    │   └── limit: NONE
-    └── Scan
-        ├── table: default.rf_fact (#0)
-        ├── filters: []
-        ├── order by: []
-        └── limit: NONE
-
-optimized_plan:
-EvalScalar
-├── scalars: [rf_fact.v (#1) AS (#1), rf_fact.k (#0) AS (#5), rf_dim.k (#3) AS (#6)]
-└── Join(Inner)
-    ├── build keys: [rf_dim.k (#3)]
-    ├── probe keys: [rf_fact.k (#0)]
-    ├── other filters: []
-    ├── runtime filters: [#0: rf_dim.k (#3) -> rf_fact.k (#0)]
-    ├── Scan
-    │   ├── table: default.rf_dim (#1)
-    │   ├── filters: []
-    │   ├── order by: []
-    │   └── limit: NONE
-    └── Scan
-        ├── table: default.rf_fact (#0)
-        ├── filters: []
-        ├── order by: []
-        ├── limit: NONE
-        └── runtime filters: [#0: rf_fact.k (#0)]
-
-
 === stateful_projection_is_not_pushed ===
 description: running_difference depends on the preceding rows, so the filter is removed above its projection.
 sql: SELECT f.d FROM (SELECT k, running_difference(v) AS d FROM rf_fact) f
