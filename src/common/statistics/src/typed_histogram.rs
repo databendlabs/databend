@@ -219,6 +219,7 @@ impl TypedHistogram<OrderedFloat<f64>> {
         min: OrderedFloat<f64>,
         max: OrderedFloat<f64>,
     ) -> Option<Self> {
+        let is_point = min == max;
         let mut buckets = Vec::new();
         for bucket in &self.buckets {
             let bucket_min = *bucket.lower_bound();
@@ -238,6 +239,7 @@ impl TypedHistogram<OrderedFloat<f64>> {
                 new_max,
                 bucket.num_values() * self.row_scale,
                 bucket.expected_distinct_after_row_scale(self.row_scale),
+                is_point,
             );
             buckets.push(TypedHistogramBucket::new(
                 new_min,
@@ -389,6 +391,7 @@ fn float_overlap_counts(
     new_max: OrderedFloat<f64>,
     num_values: f64,
     num_distinct: f64,
+    is_point: bool,
 ) -> (f64, f64) {
     // Buckets touching NaN or infinity have no usable width; keep the whole
     // bucket rather than scaling by an undefined selectivity.
@@ -402,9 +405,9 @@ fn float_overlap_counts(
         return (num_values, num_distinct);
     }
     let mut selectivity = overlap_width / bucket_width;
-    if num_distinct > 0.0 {
-        // A point restriction (`x >= c AND x <= c`) or narrow slice within a
-        // sparse bucket still carries at least one distinct value's equality mass.
+    if is_point && num_distinct > 0.0 {
+        // A point restriction (`x >= c AND x <= c`) within a bucket carries
+        // one distinct value's equality mass rather than collapsing to 0.
         let min_selectivity = 1.0 / num_distinct.max(1.0);
         if selectivity < min_selectivity {
             selectivity = min_selectivity;
@@ -438,7 +441,7 @@ fn discrete_overlap_counts(
         (0.0..=1.0).contains(&selectivity),
         "invalid discrete bucket overlap selectivity: {selectivity:?}"
     );
-    let very_sparse = bucket_count >= num_distinct.max(1.0) * 8.0;
+    let very_sparse = bucket_count >= num_distinct.max(1.0) * 10_000.0;
     if num_distinct > 0.0 && num_distinct < bucket_count && (is_point || very_sparse) {
         // Sparse discrete buckets (e.g., microsecond timestamps with few distinct
         // values) must not collapse a point restriction `[c, c]` or narrow boundary

@@ -98,9 +98,11 @@ use super::page_splice::TouchedPagesDecoded;
 use super::page_splice::build_non_dict_page_props;
 use super::page_splice::decode_touched_pages;
 use super::page_splice::evaluated_cluster_keys_changed_from_slices;
+use super::page_splice::partition_keys_preserved_from_slices;
 use super::page_splice::passthrough_chunk_from_raw;
 use super::page_splice::splice_bloom_index;
 use super::page_splice::splice_changed_column;
+use super::page_splice::verify_linear_cluster_order_and_stats;
 use super::row_offsets;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
@@ -207,7 +209,11 @@ impl InPlacePatchShared {
         // concurrent block+.bf prefetches never starve concurrent block+.bf uploads.
         let (prefetch_operator, upload_operator) = if is_remote && max_threads >= 8 && max_io >= 64
         {
-            let io_cap = max_io.saturating_mul(2);
+            let io_cap = if max_threads >= 16 {
+                max_io.saturating_mul(4)
+            } else {
+                max_io.saturating_mul(2)
+            };
             (
                 limit_matched_io_operator(table.get_operator(), io_cap),
                 limit_matched_io_operator(table.get_operator(), io_cap),
@@ -218,7 +224,12 @@ impl InPlacePatchShared {
         };
         let prefetch_width = compute_in_place_prefetch_width(max_threads, max_io, is_remote) as u64;
         let upload_width = compute_in_place_upload_width(max_threads, max_io, is_remote) as u64;
-        let (prefetch_budget_bytes, upload_budget_bytes) = if is_remote && max_mem >= (32 << 30) {
+        let (prefetch_budget_bytes, upload_budget_bytes) = if is_remote && max_mem >= (64 << 30) {
+            (
+                (prefetch_width * (24 << 20)).clamp(64 << 20, 2048 << 20),
+                (upload_width * (24 << 20)).clamp(128 << 20, 2560 << 20),
+            )
+        } else if is_remote && max_mem >= (32 << 30) {
             (
                 (prefetch_width * (24 << 20)).clamp(64 << 20, 1536 << 20),
                 (upload_width * (24 << 20)).clamp(128 << 20, 2048 << 20),
@@ -392,20 +403,88 @@ impl InPlacePatchShared {
             block_meta.file_size
         };
         let permit = self.prefetch_budget.acquire(prefetch_bytes).await?;
-        let (read, old_bloom) = if let Some(bf_path) = old_bloom_path {
-            let data_files = block_meta.data_files();
-            let data_fut =
-                self.block_reader
-                    .read_files_by_merge_io(&self.read_settings, &data_files, &None);
-            let bf_fut = self.prefetch_operator.read(&bf_path);
-            let (data_res, bf_res) = tokio::join!(data_fut, bf_fut);
-            (data_res?, bf_res.ok())
+        // On remote object storage, fetch the whole column-chunk span of a non-split turbo
+        // block in ONE single range GET instead of splitting into ~3–4 small range GETs via
+        // `read_files_by_merge_io` (eliminates redundant S3 TTFB round trips).
+        let single_file_span = if self.is_remote_storage
+            && self.can_turbo_block(&block_meta)
+            && block_meta.column_groups.is_empty()
+            && !block_meta.col_metas.is_empty()
+        {
+            let mut min_off = u64::MAX;
+            let mut max_end = 0u64;
+            let mut valid = true;
+            for col_meta in block_meta.col_metas.values() {
+                let (off, len) = col_meta.offset_length();
+                let Some(end) = off.checked_add(len) else {
+                    valid = false;
+                    break;
+                };
+                if len > 0 {
+                    min_off = min_off.min(off);
+                    max_end = max_end.max(end);
+                }
+            }
+            (valid && min_off < max_end && max_end <= block_meta.file_size)
+                .then_some((min_off, max_end))
         } else {
-            let read = self
-                .block_reader
-                .read_files_by_merge_io(&self.read_settings, &block_meta.data_files(), &None)
-                .await?;
-            (read, None)
+            None
+        };
+
+        let read_single_file = |min_off: u64, max_end: u64| {
+            let op = self.prefetch_operator.clone();
+            let path = block_meta.location.0.clone();
+            let col_metas = block_meta.col_metas.clone();
+            async move {
+                let buf = op.read_with(&path).range(min_off..max_end).await?;
+                let expected = (max_end - min_off) as usize;
+                if buf.len() != expected {
+                    return Err(ErrorCode::StorageOther(format!(
+                        "short single-file read for {path}: got {} bytes, expected {expected}",
+                        buf.len()
+                    )));
+                }
+                let mut col_ranges = HashMap::with_capacity(col_metas.len());
+                for (col_id, col_meta) in col_metas {
+                    let (off, len) = col_meta.offset_length();
+                    let range = if len == 0 {
+                        0..0
+                    } else {
+                        let start = (off - min_off) as usize;
+                        start..(start + len as usize)
+                    };
+                    col_ranges.insert(col_id, range);
+                }
+                Ok(BlockReadResult::from_single_file(path, buf, col_ranges))
+            }
+        };
+
+        let (read, old_bloom) = match (single_file_span, old_bloom_path) {
+            (Some((min_off, max_end)), Some(bf_path)) => {
+                let data_fut = read_single_file(min_off, max_end);
+                let bf_fut = self.prefetch_operator.read(&bf_path);
+                let (data_res, bf_res) = tokio::join!(data_fut, bf_fut);
+                (data_res?, bf_res.ok())
+            }
+            (Some((min_off, max_end)), None) => (read_single_file(min_off, max_end).await?, None),
+            (None, Some(bf_path)) => {
+                let data_files = block_meta.data_files();
+                let data_fut = self.block_reader.read_files_by_merge_io(
+                    &self.read_settings,
+                    &data_files,
+                    &None,
+                );
+                let bf_fut = self.prefetch_operator.read(&bf_path);
+                let (data_res, bf_res) = tokio::join!(data_fut, bf_fut);
+                (data_res?, bf_res.ok())
+            }
+            (None, None) => {
+                let read = self
+                    .block_reader
+                    .read_files_by_merge_io(&self.read_settings, &block_meta.data_files(), &None)
+                    .await?;
+                (read, None)
+            }
         };
         Ok(InPlacePrefetchedTask {
             index: BlockMetaIndex {
@@ -661,16 +740,10 @@ impl InPlacePatchShared {
             }
         }
 
-        // 6. If any stored computed column depends on a changed column, fall back cleanly.
+        // 6. Stored computed columns may depend on session context (e.g., timezone) even when
+        //    their referenced columns are unchanged; always evaluate them via `BlockPatch`.
         if !spec.computed_columns.is_empty() {
-            let computed_affected = spec.computed_columns.iter().any(|(_, expr, _)| {
-                expr.column_refs()
-                    .keys()
-                    .any(|col| changed_columns.contains(col))
-            });
-            if computed_affected {
-                fallback!();
-            }
+            fallback!();
         }
 
         // 7. Zero-change no-op fast path: no column value actually changed!
@@ -698,17 +771,107 @@ impl InPlacePatchShared {
             ))));
         }
 
-        // 8. Check partition keys and cluster keys (if changed, fall back to re-sort/re-extract).
+        // 8. Check partition keys and cluster keys.
         let cluster_stats_gen = &self.block_builder.cluster_stats_gen;
+        let updated_offsets_only: Vec<u32> = updated_rows.iter().map(|&(off, _, _)| off).collect();
+        let updated_sorted_idxs: Vec<u32> = updated_offsets_only
+            .iter()
+            .map(|o| offset_to_sorted[o])
+            .collect();
+
+        // Helper: load a stored column's BEFORE value on `updated_rows` (only touched pages).
+        let load_before_on_updated = |col_idx: usize| -> Result<Option<BlockEntry>> {
+            if let Some(td) = decoded_target_cols.get(&col_idx) {
+                let entry = match td {
+                    TargetColData::Touched(d) => {
+                        let idxs: Vec<u32> = updated_sorted_idxs
+                            .iter()
+                            .map(|&si| d.matched_mini_indices[si as usize])
+                            .collect();
+                        BlockEntry::Column(d.mini_col.clone()).take(idxs.as_slice())?
+                    }
+                    TargetColData::Full(c) => {
+                        BlockEntry::Column(c.clone()).take(updated_offsets_only.as_slice())?
+                    }
+                    TargetColData::Default(s) => BlockEntry::new_const_column(
+                        self.stored_types[col_idx].clone(),
+                        s.clone(),
+                        updated_rows.len(),
+                    ),
+                };
+                return Ok(Some(entry));
+            }
+            let (leaves, is_single) = &self.field_leaf_info[col_idx];
+            let all_present = leaves.iter().all(|(id, _)| {
+                block_meta.col_metas.contains_key(id) && raw_by_col_id.contains_key(id)
+            });
+            if !all_present {
+                return Ok(Some(BlockEntry::new_const_column(
+                    self.stored_types[col_idx].clone(),
+                    self.block_reader.default_value(col_idx).clone(),
+                    updated_rows.len(),
+                )));
+            }
+            if *is_single {
+                let col_id = leaves[0].0;
+                let Some(d) = decode_touched_pages(
+                    &self.block_reader,
+                    col_idx,
+                    &self.single_field_levels[col_idx],
+                    col_id,
+                    &raw_by_col_id[&col_id],
+                    block_meta.compression,
+                    &updated_offsets_only,
+                    origin_num_rows,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(
+                    BlockEntry::Column(d.mini_col.clone())
+                        .take(d.matched_mini_indices.as_slice())?,
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+
+        // Helper: load a stored column's AFTER value on `updated_rows`.
+        let load_after_on_updated = |col_idx: usize| -> Result<Option<BlockEntry>> {
+            if let Some(&k) = update_pos_to_k.get(&col_idx) {
+                let patch_src: Vec<RowPtr> = updated_rows
+                    .iter()
+                    .map(|&(_, chunk_idx, row_idx)| RowPtr {
+                        chunk_index: chunk_idx as u32,
+                        row_index: row_idx as u32,
+                    })
+                    .collect();
+                let patch_cols: Vec<Column> = updates
+                    .iter()
+                    .map(|u| u.get_by_offset(k).to_column())
+                    .collect();
+                let downcast = Column::take_downcast_column_vec(&patch_cols);
+                Ok(Some(
+                    Column::take_column_vec_indices(
+                        &downcast,
+                        self.stored_types[col_idx].clone(),
+                        &patch_src,
+                    )
+                    .into(),
+                ))
+            } else {
+                load_before_on_updated(col_idx)
+            }
+        };
+
         if !cluster_stats_gen.partition_key_index.is_empty() {
-            let matching_partition = block_meta.partition_stats.as_ref().is_some_and(|p| {
+            let Some(origin_partition_stats) = block_meta.partition_stats.as_ref().filter(|p| {
                 p.partition_key_id.is_some()
                     && p.partition_key_id == cluster_stats_gen.partition_key_id
-            });
-            if !matching_partition {
+            }) else {
                 fallback!();
-            }
-            let partition_affected = cluster_stats_gen
+            };
+            let partition_cols_touched = cluster_stats_gen
                 .partition_key_index
                 .iter()
                 .any(|idx| changed_columns.contains(idx))
@@ -718,10 +881,28 @@ impl InPlacePatchShared {
                         .any(|e| e.column_refs().keys().any(|c| changed_columns.contains(c))),
                     _ => true,
                 });
-            if partition_affected {
-                fallback!();
+            if partition_cols_touched {
+                // Evaluate ONLY the partition expression on updated rows (e.g., same-day
+                // `DATE_TRUNC(DAY, ts)` updates stay on the turbo path without falling back!).
+                let preserved = partition_keys_preserved_from_slices(
+                    cluster_stats_gen,
+                    origin_partition_stats,
+                    self.stored_schema.num_fields(),
+                    updated_rows.len(),
+                    &load_after_on_updated,
+                )?;
+                if !preserved {
+                    fallback!();
+                }
             }
         }
+
+        let mut turbo_cluster_stats =
+            if cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref()) {
+                block_meta.cluster_stats.clone()
+            } else {
+                None
+            };
 
         let changed_cluster_positions: Vec<usize> = spec
             .cluster_key_positions
@@ -730,52 +911,58 @@ impl InPlacePatchShared {
             .filter(|p| changed_columns.contains(p))
             .collect();
         if !changed_cluster_positions.is_empty() {
-            if !cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref()) {
+            let Some(origin_cluster_stats) = block_meta
+                .cluster_stats
+                .as_ref()
+                .filter(|s| cluster_stats_gen.matches_origin_cluster_key(Some(s)))
+            else {
                 fallback!();
-            }
-            let updated_offsets_only: Vec<u32> =
-                updated_rows.iter().map(|&(off, _, _)| off).collect();
-            let updated_sorted_idxs: Vec<u32> = updated_offsets_only
-                .iter()
-                .map(|o| offset_to_sorted[o])
-                .collect();
+            };
             let changed_cluster = evaluated_cluster_keys_changed_from_slices(
                 cluster_stats_gen,
                 &changed_cluster_positions,
                 self.stored_schema.num_fields(),
                 updated_rows.len(),
                 |col_idx| {
-                    let before_entry: BlockEntry = if let Some(td) =
-                        decoded_target_cols.get(&col_idx)
-                    {
-                        match td {
-                            TargetColData::Touched(d) => {
-                                let idxs: Vec<u32> = updated_sorted_idxs
-                                    .iter()
-                                    .map(|&si| d.matched_mini_indices[si as usize])
-                                    .collect();
-                                BlockEntry::Column(d.mini_col.clone()).take(idxs.as_slice())?
-                            }
-                            TargetColData::Full(c) => BlockEntry::Column(c.clone())
-                                .take(updated_offsets_only.as_slice())?,
-                            TargetColData::Default(s) => BlockEntry::new_const_column(
-                                self.stored_types[col_idx].clone(),
-                                s.clone(),
-                                updated_rows.len(),
-                            ),
-                        }
+                    let Some(before_entry) = load_before_on_updated(col_idx)? else {
+                        return Ok(None);
+                    };
+                    let after_entry = if update_pos_to_k.contains_key(&col_idx) {
+                        let Some(after) = load_after_on_updated(col_idx)? else {
+                            return Ok(None);
+                        };
+                        after
                     } else {
-                        // Unchanged column referenced by cluster expression: decode touched pages.
+                        before_entry.clone()
+                    };
+                    Ok(Some((before_entry, after_entry)))
+                },
+            )?;
+            if changed_cluster {
+                // For linear cluster keys (e.g., `CLUSTER BY (pk1, pk2, status, upd_dt)`),
+                // check whether updating tie-breaker columns preserves row sort order across
+                // the `{r-1, r, r+1}` neighborhood of every updated row.
+                let preserved_stats = verify_linear_cluster_order_and_stats(
+                    cluster_stats_gen,
+                    origin_cluster_stats,
+                    self.stored_schema.num_fields(),
+                    origin_num_rows,
+                    &updated_offsets_only,
+                    |col_idx, check_offsets| {
                         let (leaves, is_single) = &self.field_leaf_info[col_idx];
                         let all_present = leaves.iter().all(|(id, _)| {
                             block_meta.col_metas.contains_key(id) && raw_by_col_id.contains_key(id)
                         });
-                        if !all_present {
+                        let old_at_check: BlockEntry = if !all_present {
                             BlockEntry::new_const_column(
                                 self.stored_types[col_idx].clone(),
                                 self.block_reader.default_value(col_idx).clone(),
-                                updated_rows.len(),
+                                check_offsets.len(),
                             )
+                        } else if let Some(TargetColData::Full(c)) =
+                            decoded_target_cols.get(&col_idx)
+                        {
+                            BlockEntry::Column(c.clone()).take(check_offsets)?
                         } else if *is_single {
                             let col_id = leaves[0].0;
                             let Some(d) = decode_touched_pages(
@@ -785,7 +972,7 @@ impl InPlacePatchShared {
                                 col_id,
                                 &raw_by_col_id[&col_id],
                                 block_meta.compression,
-                                &updated_offsets_only,
+                                check_offsets,
                                 origin_num_rows,
                             )?
                             else {
@@ -795,35 +982,41 @@ impl InPlacePatchShared {
                                 .take(d.matched_mini_indices.as_slice())?
                         } else {
                             return Ok(None);
+                        };
+
+                        let Some(&k) = update_pos_to_k.get(&col_idx) else {
+                            return Ok(Some(old_at_check));
+                        };
+                        let mut patch_src = Vec::with_capacity(check_offsets.len());
+                        let mut u = 0usize;
+                        for (i, &off) in check_offsets.iter().enumerate() {
+                            while u < updated_rows.len() && updated_rows[u].0 < off {
+                                u += 1;
+                            }
+                            if u < updated_rows.len() && updated_rows[u].0 == off {
+                                patch_src.push(RowPtr {
+                                    chunk_index: updated_rows[u].1 as u32 + 1,
+                                    row_index: updated_rows[u].2 as u32,
+                                });
+                            } else {
+                                patch_src.push(RowPtr {
+                                    chunk_index: 0,
+                                    row_index: i as u32,
+                                });
+                            }
                         }
-                    };
-                    let after_entry = if let Some(&k) = update_pos_to_k.get(&col_idx) {
-                        let patch_src: Vec<RowPtr> = updated_rows
-                            .iter()
-                            .map(|&(_, chunk_idx, row_idx)| RowPtr {
-                                chunk_index: chunk_idx as u32,
-                                row_index: row_idx as u32,
-                            })
-                            .collect();
-                        let patch_cols: Vec<Column> = updates
-                            .iter()
-                            .map(|u| u.get_by_offset(k).to_column())
-                            .collect();
-                        let downcast = Column::take_downcast_column_vec(&patch_cols);
-                        Column::take_column_vec_indices(
-                            &downcast,
-                            self.stored_types[col_idx].clone(),
-                            &patch_src,
-                        )
-                        .into()
-                    } else {
-                        before_entry.clone()
-                    };
-                    Ok(Some((before_entry, after_entry)))
-                },
-            )?;
-            if changed_cluster {
-                fallback!();
+                        let base = old_at_check.to_column().decode_owned();
+                        let patches = updates.iter().map(|upd| upd.get_by_offset(k).to_column());
+                        Ok(Some(
+                            patch_column(base, patches, &self.stored_types[col_idx], &patch_src)
+                                .into(),
+                        ))
+                    },
+                )?;
+                let Some(new_stats) = preserved_stats else {
+                    fallback!();
+                };
+                turbo_cluster_stats = Some(new_stats);
             }
         }
 
@@ -1124,12 +1317,7 @@ impl InPlacePatchShared {
         let buffer = Buffer::from(payload);
         let new_block_size = (block_meta.block_size as i64 + block_size_delta).max(1) as u64;
 
-        let cluster_stats =
-            if cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref()) {
-                block_meta.cluster_stats.clone()
-            } else {
-                None
-            };
+        let cluster_stats = turbo_cluster_stats;
         let partition_stats = if cluster_stats_gen.partition_key_index.is_empty() {
             None
         } else {

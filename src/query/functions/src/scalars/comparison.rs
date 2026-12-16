@@ -649,7 +649,7 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
                 (false, true) => parts.strict_greater_count + parts.equality_count,
             };
             let ndv = self.bucket.num_distinct();
-            if Op::INCLUDE_EQUAL && ndv > 0.0 && parts.value_count >= ndv.max(1.0) * 8.0 {
+            if Op::INCLUDE_EQUAL && ndv > 0.0 && parts.value_count >= ndv.max(1.0) * 10_000.0 {
                 let min_selectivity = 1.0 / ndv.max(1.0);
                 if selected_value_count / parts.value_count < min_selectivity {
                     return StatEstimate::exact(self.num_values() * min_selectivity);
@@ -839,7 +839,7 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             if Op::INCLUDE_EQUAL
                 && let Some(ndv) = stat.ndv.expected
                 && ndv > 0.0
-                && domain_count >= ndv.max(1.0) * 8.0
+                && domain_count >= ndv.max(1.0) * 10_000.0
             {
                 selectivity = selectivity.max((1.0 / ndv.max(1.0)).min(1.0));
             }
@@ -860,7 +860,7 @@ impl<'s, 'a> IntegerRangeComparison<'s, 'a> {
             let mut selectivity = (max_value - numeric_literal + 1.0) / domain_count;
             if let Some(ndv) = stat.ndv.expected
                 && ndv > 0.0
-                && domain_count >= ndv.max(1.0) * 8.0
+                && domain_count >= ndv.max(1.0) * 10_000.0
             {
                 selectivity = selectivity.max((1.0 / ndv.max(1.0)).min(1.0));
             }

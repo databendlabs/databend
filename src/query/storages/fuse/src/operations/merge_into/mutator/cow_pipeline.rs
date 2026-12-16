@@ -67,14 +67,17 @@ pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) 
 }
 
 /// Prefetch pipeline width for in-place block patching. On remote object storage with
-/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 64
-/// concurrent block prefetches so network bandwidth stays saturated alongside uploads.
+/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 64 (or 96
+/// when `max_threads >= 16`) concurrent block prefetches so network bandwidth stays saturated
+/// alongside uploads.
 pub fn compute_in_place_prefetch_width(
     max_threads: usize,
     max_io_requests: usize,
     is_remote: bool,
 ) -> usize {
-    if is_remote && max_threads >= 8 && max_io_requests >= 64 {
+    if is_remote && max_threads >= 16 && max_io_requests >= 64 {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
+    } else if is_remote && max_threads >= 8 && max_io_requests >= 64 {
         matched_io_width(max_threads, max_io_requests.saturating_mul(2), 4, 64)
     } else {
         compute_matched_prefetch_width(max_threads, max_io_requests)
@@ -82,14 +85,16 @@ pub fn compute_in_place_prefetch_width(
 }
 
 /// Upload pipeline width for in-place block patching. On remote object storage with
-/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 96
-/// concurrent block uploads (with separate GET/PUT concurrency limiters).
+/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 96 (or 128
+/// when `max_threads >= 16`) concurrent block uploads (with separate GET/PUT limiters).
 pub fn compute_in_place_upload_width(
     max_threads: usize,
     max_io_requests: usize,
     is_remote: bool,
 ) -> usize {
-    if is_remote && max_threads >= 8 && max_io_requests >= 64 {
+    if is_remote && max_threads >= 16 && max_io_requests >= 64 {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 8, 128)
+    } else if is_remote && max_threads >= 8 && max_io_requests >= 64 {
         matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
     } else {
         compute_matched_upload_width(max_threads, max_io_requests)

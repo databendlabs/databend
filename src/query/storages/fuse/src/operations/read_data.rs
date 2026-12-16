@@ -122,9 +122,23 @@ impl FuseTable {
             return Ok(base);
         }
         let projected_cols = plan.schema().num_fields();
-        let target = if projected_cols <= 8 {
-            base.saturating_mul(4).min(256)
+        let high_mem = max_mem == 0 || max_mem >= 32 * 1024 * 1024 * 1024;
+        let very_high_mem = max_mem == 0 || max_mem >= 64 * 1024 * 1024 * 1024;
+        let target = if projected_cols <= 4 && max_threads >= 16 && high_mem {
+            base.saturating_mul(8).min(512)
+        } else if projected_cols <= 8 {
+            if max_threads >= 16 && high_mem {
+                base.saturating_mul(6).min(384)
+            } else {
+                base.saturating_mul(4).min(256)
+            }
         } else if projected_cols <= 24 {
+            if max_threads >= 16 && high_mem {
+                base.saturating_mul(3).min(192)
+            } else {
+                base.saturating_mul(2).min(128)
+            }
+        } else if max_threads >= 16 && very_high_mem {
             base.saturating_mul(2).min(128)
         } else {
             base

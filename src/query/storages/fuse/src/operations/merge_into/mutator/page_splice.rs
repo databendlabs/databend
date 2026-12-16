@@ -44,6 +44,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::compare_columns;
 use databend_common_expression::converts::arrow::table_schema_arrow_leaf_paths;
 use databend_common_expression::types::DataType;
 use databend_common_hashtable::RowPtr;
@@ -56,8 +57,10 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexBuilder;
 use databend_storages_common_index::BloomIndexType;
 use databend_storages_common_index::filters::BlockFilter;
+use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::TableCompression;
 use opendal::Buffer;
@@ -839,6 +842,265 @@ pub(super) fn evaluated_cluster_keys_changed_from_slices(
         }
     }
     Ok(false)
+}
+
+/// Evaluates `PARTITION BY` keys over ONLY the updated rows (`slice_len`) after the update and
+/// checks whether every updated row keeps the exact same partition key values as
+/// `origin_partition_stats` (for example, same-day timestamp updates under
+/// `PARTITION BY (DATE_TRUNC(DAY, ts))`).
+pub(super) fn partition_keys_preserved_from_slices(
+    generator: &ClusterStatsGenerator,
+    origin_partition_stats: &PartitionStatistics,
+    base_cols: usize,
+    slice_len: usize,
+    mut load_after: impl FnMut(usize) -> Result<Option<BlockEntry>>,
+) -> Result<bool> {
+    if generator.partition_key_index.len() != origin_partition_stats.values.len() {
+        return Ok(false);
+    }
+    if slice_len == 0 {
+        return Ok(true);
+    }
+    let needs_eval = generator
+        .partition_key_index
+        .iter()
+        .any(|&idx| idx >= base_cols);
+    let expected_base = if needs_eval {
+        let eb = generator
+            .out_fields
+            .len()
+            .saturating_sub(generator.extra_key_num);
+        if eb > base_cols {
+            return Ok(false);
+        }
+        eb
+    } else {
+        base_cols
+    };
+
+    let mut referenced = BTreeSet::new();
+    for &idx in &generator.partition_key_index {
+        if idx < expected_base {
+            referenced.insert(idx);
+        }
+    }
+    if needs_eval {
+        for op in &generator.eval_operators {
+            match op {
+                BlockOperator::Map {
+                    exprs,
+                    projections: None,
+                } => {
+                    for expr in exprs {
+                        for &col_id in expr.column_refs().keys() {
+                            if col_id < expected_base {
+                                referenced.insert(col_id);
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    let dummy = BlockEntry::new_const_column(DataType::Null, Scalar::Null, slice_len);
+    let mut after_cols = Vec::with_capacity(expected_base);
+    for col_idx in 0..expected_base {
+        if referenced.contains(&col_idx) {
+            let Some(after) = load_after(col_idx)? else {
+                return Ok(false);
+            };
+            after_cols.push(after);
+        } else {
+            after_cols.push(dummy.clone());
+        }
+    }
+
+    let evaluated = if needs_eval {
+        generator
+            .eval_operators
+            .iter()
+            .try_fold(DataBlock::new(after_cols, slice_len), |block, op| {
+                op.execute(&generator.func_ctx, block)
+            })?
+    } else {
+        DataBlock::new(after_cols, slice_len)
+    };
+
+    for (&part_idx, expected_val) in generator
+        .partition_key_index
+        .iter()
+        .zip(&origin_partition_stats.values)
+    {
+        if part_idx >= evaluated.num_columns() {
+            return Ok(false);
+        }
+        let col = evaluated.get_by_offset(part_idx);
+        for row in 0..slice_len {
+            let Some(actual) = col.index(row) else {
+                return Ok(false);
+            };
+            if !same_value(actual, expected_val.as_ref()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Verifies whether a linear-clustered block remains strictly sorted in identical row order after
+/// updating `updated_offsets`, by checking ONLY the neighborhood
+/// `{0, origin_num_rows - 1} ∪ {r - 1, r, r + 1 | r ∈ updated_offsets}` under the exact
+/// `compare_columns` ordering used by `DataBlock::sort`.
+///
+/// For example, under `CLUSTER BY (ite_item_id, sit_site_id, ite_item_status, aud_upd_dt)`,
+/// updating `ite_item_status` or `aud_upd_dt` on rows whose `(ite_item_id, sit_site_id)` strictly
+/// separates them from their neighbors never changes row order.
+///
+/// Returns `Ok(Some(cluster_stats))` when order is preserved (reusing `origin_stats` verbatim
+/// when the endpoints `[min, max]` are unchanged, else updating `[min, max]` at level `0`), or
+/// `Ok(None)` when the block must be re-sorted via the full fallback path.
+pub(super) fn verify_linear_cluster_order_and_stats(
+    generator: &ClusterStatsGenerator,
+    origin_stats: &ClusterStatistics,
+    base_cols: usize,
+    origin_num_rows: usize,
+    updated_offsets: &[u32],
+    mut load_after_at_offsets: impl FnMut(usize, &[u32]) -> Result<Option<BlockEntry>>,
+) -> Result<Option<ClusterStatistics>> {
+    if !generator.is_linear()
+        || generator.vector_operator().is_some()
+        || generator.stats_keys().is_empty()
+        || !generator.matches_origin_cluster_key(Some(origin_stats))
+        || origin_num_rows == 0
+    {
+        return Ok(None);
+    }
+
+    let needs_eval = !generator.eval_operators.is_empty()
+        && generator.stats_keys().iter().any(|k| k.offset >= base_cols);
+    let expected_base = if needs_eval {
+        let eb = generator
+            .out_fields
+            .len()
+            .saturating_sub(generator.extra_key_num);
+        if eb > base_cols {
+            return Ok(None);
+        }
+        eb
+    } else {
+        base_cols
+    };
+
+    let mut referenced = BTreeSet::new();
+    for key in generator.stats_keys() {
+        if key.offset < expected_base {
+            referenced.insert(key.offset);
+        }
+    }
+    if needs_eval {
+        for op in &generator.eval_operators {
+            match op {
+                BlockOperator::Map {
+                    exprs,
+                    projections: None,
+                } => {
+                    for expr in exprs {
+                        for &col_id in expr.column_refs().keys() {
+                            if col_id < expected_base {
+                                referenced.insert(col_id);
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    let last_row = (origin_num_rows - 1) as u32;
+    let mut check_offsets = Vec::with_capacity(updated_offsets.len() * 3 + 2);
+    check_offsets.push(0);
+    check_offsets.push(last_row);
+    for &r in updated_offsets {
+        if r > 0 {
+            check_offsets.push(r - 1);
+        }
+        check_offsets.push(r);
+        if r < last_row {
+            check_offsets.push(r + 1);
+        }
+    }
+    check_offsets.sort_unstable();
+    check_offsets.dedup();
+    let check_len = check_offsets.len();
+
+    let dummy = BlockEntry::new_const_column(DataType::Null, Scalar::Null, check_len);
+    let mut cols = Vec::with_capacity(expected_base);
+    for col_idx in 0..expected_base {
+        if referenced.contains(&col_idx) {
+            let Some(entry) = load_after_at_offsets(col_idx, &check_offsets)? else {
+                return Ok(None);
+            };
+            cols.push(entry);
+        } else {
+            cols.push(dummy.clone());
+        }
+    }
+
+    let evaluated = if needs_eval {
+        generator
+            .eval_operators
+            .iter()
+            .try_fold(DataBlock::new(cols, check_len), |block, op| {
+                op.execute(&generator.func_ctx, block)
+            })?
+    } else {
+        DataBlock::new(cols, check_len)
+    };
+
+    let mut sort_cols = Vec::with_capacity(generator.stats_keys().len());
+    for key in generator.stats_keys() {
+        if key.offset >= evaluated.num_columns() {
+            return Ok(None);
+        }
+        sort_cols.push(evaluated.get_by_offset(key.offset).to_column());
+    }
+
+    if check_len > 1 {
+        let perm = compare_columns(sort_cols, check_len)?;
+        if perm.len() != check_len || !perm.iter().enumerate().all(|(i, &p)| p as usize == i) {
+            return Ok(None);
+        }
+    }
+
+    // Order is strictly preserved! Recompute `[min, max]` from rows `0` and `origin_num_rows - 1`
+    // (which sit at `check_offsets[0]` and `check_offsets[check_len - 1]`).
+    let mut new_min = Vec::with_capacity(generator.stats_keys().len());
+    let mut new_max = Vec::with_capacity(generator.stats_keys().len());
+    for key in generator.stats_keys() {
+        let entry = evaluated.get_by_offset(key.offset);
+        let Some(first) = entry.index(0) else {
+            return Ok(None);
+        };
+        let Some(last) = entry.index(check_len - 1) else {
+            return Ok(None);
+        };
+        new_min.push(first.to_owned());
+        new_max.push(last.to_owned());
+    }
+
+    if new_min == origin_stats.min && new_max == origin_stats.max {
+        Ok(Some(origin_stats.clone()))
+    } else {
+        Ok(Some(ClusterStatistics::new(
+            origin_stats.cluster_key_id,
+            new_min,
+            new_max,
+            0,
+        )))
+    }
 }
 
 #[cfg(test)]

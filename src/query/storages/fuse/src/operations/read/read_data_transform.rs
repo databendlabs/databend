@@ -183,8 +183,7 @@ impl ReadDataTransform {
         if !matches!(
             self.read_block_context.storage_format(),
             FuseStorageFormat::Parquet
-        ) || !matches!(self.block_reader.projection, Projection::Columns(_))
-            || !self.two_phase_rf_gate.is_enabled()
+        ) || !self.two_phase_rf_gate.is_enabled()
         {
             return Ok(None);
         }

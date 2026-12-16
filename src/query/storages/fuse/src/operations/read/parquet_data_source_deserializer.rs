@@ -56,6 +56,7 @@ use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::BlockReader;
 use crate::io::RowSelection;
 use crate::io::VirtualColumnReader;
+use crate::io::VirtualParquetSchemaCache;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 
 pub struct DeserializeDataTransform {
@@ -73,6 +74,7 @@ pub struct DeserializeDataTransform {
     chunks: Vec<BlockSource>,
 
     virtual_reader: Arc<Option<VirtualColumnReader>>,
+    virtual_schema_cache: VirtualParquetSchemaCache,
 
     base_block_ids: Option<Scalar>,
     block_meta_options: BlockMetaOptions,
@@ -154,6 +156,7 @@ impl DeserializeDataTransform {
             parts: vec![],
             chunks: vec![],
             virtual_reader,
+            virtual_schema_cache: VirtualParquetSchemaCache::default(),
             base_block_ids: plan.base_block_ids.clone(),
             block_meta_options: plan.block_meta_options.clone(),
             prewhere_info,
@@ -245,13 +248,14 @@ impl DeserializeDataTransform {
             // `src_schema` describes the block `ReadState` returned, which leaves out the
             // columns only its early stage reads, followed by the virtual columns.
             data_block = virtual_reader
-                .deserialize_virtual_columns(
+                .deserialize_virtual_columns_with_cache(
                     data_block,
                     &self.src_schema,
                     read_res.virtual_data,
                     bitmap_selection
                         .as_ref()
                         .map(|bitmap| RowSelection::from(bitmap).selection),
+                    Some(&mut self.virtual_schema_cache),
                 )
                 .inspect_err(|error| {
                     log::warn!(
