@@ -1,0 +1,341 @@
+# `IS NOT DISTINCT FROM` between the two sides of a join is a join key.
+
+statement ok
+create or replace table ns_a(k int, g int, v int, j variant);
+
+statement ok
+create or replace table ns_b(k int, g int, v int, j variant, id int not null);
+
+statement ok
+insert into ns_a select number, number, number, number from numbers(10);
+
+statement ok
+insert into ns_b select number, number, number, number, number from numbers(5);
+
+# `=` implies the NULL-safe condition on the same columns, so only `=` is kept.
+query T
+explain select a.v from ns_a a join ns_b b on a.k is not distinct from b.k and a.g = b.g and a.k = b.k;
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: INNER
+├── build keys: [b.g (#5), b.k (#4)]
+├── probe keys: [a.g (#1), a.k (#0)]
+├── keys is null equal: [false, false]
+├── filters: []
+├── build join filters:
+│   ├── filter id:0, build key:b.g (#5), probe targets:[a.g (#1)@scan0], filter type:bloom,inlist,min_max
+│   └── filter id:1, build key:b.k (#4), probe targets:[a.k (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 5.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [k (#4), g (#5)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [k (#0), g (#1), v (#2)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0, #1]
+    └── estimated rows: 10.00
+
+
+# In WHERE, across a comma join. The remaining condition stays a filter.
+query T
+explain select a.v from ns_a a, ns_b b where b.k is not distinct from a.k and a.v < b.v;
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: INNER
+├── build keys: [b.k (#4)]
+├── probe keys: [a.k (#0)]
+├── keys is null equal: [true]
+├── filters: [a.v (#2) < b.v (#6)]
+├── build join filters:
+│   └── filter id:0, build key:b.v (#6), probe targets:[a.v (#2)@scan0], filter type:min_max, op:<
+├── estimated rows: 5.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [k (#4), v (#6)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#2)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 10.00
+
+
+# A side without NULL makes it an ordinary key.
+query T
+explain select a.v from ns_a a join ns_b b on a.k is not distinct from b.id;
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: INNER
+├── build keys: [CAST(b.id (#8) AS Int32 NULL)]
+├── probe keys: [a.k (#0)]
+├── keys is null equal: [false]
+├── filters: []
+├── build join filters:
+│   └── filter id:0, build key:CAST(b.id (#8) AS Int32 NULL), probe targets:[a.k (#0)@scan0], filter type:bloom,inlist,min_max
+├── estimated rows: 5.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [id (#8)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#2)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    ├── apply join filters: [#0]
+    └── estimated rows: 10.00
+
+
+# Outer join
+query T
+explain select a.v from ns_a a full join ns_b b on a.k is not distinct from b.k;
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: FULL OUTER
+├── build keys: [b.k (#4)]
+├── probe keys: [a.k (#0)]
+├── keys is null equal: [true]
+├── filters: []
+├── estimated rows: 10.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [k (#4)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#2)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10.00
+
+
+# NOT EXISTS
+query T
+explain select a.v from ns_a a where not exists (select 1 from ns_b b where b.k is not distinct from a.k);
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: LEFT ANTI
+├── build keys: [b.k (#4)]
+├── probe keys: [a.k (#0)]
+├── keys is null equal: [true]
+├── filters: []
+├── estimated rows: 5.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [k (#4)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [k (#0), v (#2)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10.00
+
+
+# Insert-only MERGE
+query T
+explain merge into ns_a a using ns_b b on a.k is not distinct from b.k and a.g is not distinct from b.g when not matched then insert (k) values (b.k);
+----
+CommitSink
+└── DataMutation
+    ├── target table: default.default.ns_a
+    └── MutationManipulate
+        ├── unmatched insert: [condition: None, insert into (k) values(b.k (#0))]
+        └── HashJoin
+            ├── output columns: [b.k (#0)]
+            ├── join type: RIGHT ANTI
+            ├── build keys: [b.k (#0), b.g (#1)]
+            ├── probe keys: [a.k (#5), a.g (#6)]
+            ├── keys is null equal: [true, true]
+            ├── filters: []
+            ├── estimated rows: 0.50
+            ├── TableScan(Build)
+            │   ├── table: default.default.ns_b
+            │   ├── scan id: 0
+            │   ├── output columns: [k (#0), g (#1)]
+            │   ├── read rows: 5
+            │   ├── read size: < 1 KiB
+            │   ├── partitions total: 1
+            │   ├── partitions scanned: 1
+            │   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+            │   ├── push downs: [filters: [], limit: NONE]
+            │   └── estimated rows: 5.00
+            └── TableScan(Probe)
+                ├── table: default.default.ns_a
+                ├── scan id: 1
+                ├── output columns: [k (#5), g (#6), _row_id (#9)]
+                ├── read rows: 10
+                ├── read size: < 1 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+                ├── push downs: [filters: [], limit: NONE]
+                └── estimated rows: 10.00
+
+
+# Equal variants can be encoded differently, so a variant is not a key.
+query T
+explain select a.v from ns_a a join ns_b b on a.j is not distinct from b.j;
+----
+HashJoin
+├── output columns: [a.v (#2)]
+├── join type: INNER
+├── build keys: []
+├── probe keys: []
+├── keys is null equal: []
+├── filters: [assume_not_null(CAST(if(CAST((NOT is_not_null(a.j (#3)) AND NOT is_not_null(b.j (#7))) AS Boolean NULL), true, is_true(a.j (#3) = b.j (#7))) AS Boolean NULL))]
+├── estimated rows: 25.00
+├── TableScan(Build)
+│   ├── table: default.default.ns_b
+│   ├── scan id: 1
+│   ├── output columns: [j (#7)]
+│   ├── read rows: 5
+│   ├── read size: < 1 KiB
+│   ├── partitions total: 1
+│   ├── partitions scanned: 1
+│   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+│   ├── push downs: [filters: [], limit: NONE]
+│   └── estimated rows: 5.00
+└── TableScan(Probe)
+    ├── table: default.default.ns_a
+    ├── scan id: 0
+    ├── output columns: [v (#2), j (#3)]
+    ├── read rows: 10
+    ├── read size: < 1 KiB
+    ├── partitions total: 1
+    ├── partitions scanned: 1
+    ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    ├── push downs: [filters: [], limit: NONE]
+    └── estimated rows: 10.00
+
+
+# The key is ordered by its selectivity like any other: the small tables are not cross joined.
+query T
+explain join select a.v from ns_a a, ns_b b, ns_a c where a.k is not distinct from b.k and b.g is not distinct from c.g;
+----
+HashJoin: INNER
+├── Build
+│   └── HashJoin: INNER
+│       ├── Build
+│       │   └── Scan: default.default.ns_b (#1) (read rows: 5)
+│       └── Probe
+│           └── Scan: default.default.ns_a (#2) (read rows: 10)
+└── Probe
+    └── Scan: default.default.ns_a (#0) (read rows: 10)
+
+
+# A negated comparison is not a key.
+query T
+explain select a.v from ns_a a join ns_b b on a.k is distinct from b.k;
+----
+Filter
+├── output columns: [a.v (#2)]
+├── filters: [assume_not_null(CAST(if(CAST((NOT is_not_null(a.k (#0)) AND NOT is_not_null(b.k (#4))) AS Boolean NULL), false, NOT is_true(a.k (#0) = b.k (#4))) AS Boolean NULL))]
+├── estimated rows: 10.00
+└── HashJoin
+    ├── output columns: [a.k (#0), a.v (#2), b.k (#4)]
+    ├── join type: CROSS
+    ├── build keys: []
+    ├── probe keys: []
+    ├── keys is null equal: []
+    ├── filters: []
+    ├── estimated rows: 50.00
+    ├── TableScan(Build)
+    │   ├── table: default.default.ns_b
+    │   ├── scan id: 1
+    │   ├── output columns: [k (#4)]
+    │   ├── read rows: 5
+    │   ├── read size: < 1 KiB
+    │   ├── partitions total: 1
+    │   ├── partitions scanned: 1
+    │   ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+    │   ├── push downs: [filters: [], limit: NONE]
+    │   └── estimated rows: 5.00
+    └── TableScan(Probe)
+        ├── table: default.default.ns_a
+        ├── scan id: 0
+        ├── output columns: [k (#0), v (#2)]
+        ├── read rows: 10
+        ├── read size: < 1 KiB
+        ├── partitions total: 1
+        ├── partitions scanned: 1
+        ├── pruning stats: [segments: <read cost: 1 ms, decompress cost: 1 ms, range pruning: 1 to 1 cost: 1 ms>, blocks: <range pruning: 1 to 1 cost: 1 ms>]
+        ├── push downs: [filters: [], limit: NONE]
+        └── estimated rows: 10.00
+
+
+statement ok
+drop table ns_a;
+
+statement ok
+drop table ns_b;

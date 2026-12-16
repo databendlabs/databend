@@ -216,7 +216,7 @@ fn satisfied_by_columns(columns: &ColumnSet, prop: &RelationalProperty) -> bool 
 /// - ALL: `true`, `false`: SELECT * FROM t(a), t1(b) ON a = b AND true
 /// - Left: `a = 1`
 /// - Right: `b = 1`
-/// - Both: `a = b`
+/// - Both: `a = b`, `a IS NOT DISTINCT FROM b`
 /// - Other: `a+b = 1`
 #[derive(Clone, Debug)]
 pub enum JoinPredicate<'a> {
@@ -240,6 +240,68 @@ fn fold_or_arguments(mut iter: impl Iterator<Item = ScalarExpr>) -> Result<Scala
         .into(),
         |acc, arg| Ok(FunctionCall::new(None, "or", vec![], vec![acc, arg])?.into()),
     )
+}
+
+/// A lowered `left IS NOT DISTINCT FROM right`.
+pub struct NullSafeEquality<'a> {
+    pub left: &'a ScalarExpr,
+    pub right: &'a ScalarExpr,
+    /// Whether a pair of NULLs is accepted. If not, the predicate accepts the same rows as `=`.
+    pub matches_nulls: bool,
+}
+
+impl<'a> NullSafeEquality<'a> {
+    /// Match the result of the type checker, which is
+    /// `assume_not_null(if(left IS NULL AND right IS NULL, true, is_true(left = right)))`, or
+    /// `assume_not_null(is_true(left = right))` if it knows that one side is not NULL.
+    pub fn match_scalar(scalar: &'a ScalarExpr) -> Option<Self> {
+        let [result] = call_arguments(scalar, "assume_not_null")?;
+        let (both_null, compare) = match call_arguments(result, "if") {
+            Some([both_null, both_null_result, compare]) => {
+                let ScalarExpr::ConstantExpr(ConstantExpr {
+                    value: Scalar::Boolean(true),
+                    ..
+                }) = both_null_result
+                else {
+                    return None;
+                };
+                (Some(both_null), compare)
+            }
+            None => (None, result),
+        };
+        let [equal] = call_arguments(compare, "is_true")?;
+        let [left, right] = call_arguments(equal, "eq")?;
+        if let Some(both_null) = both_null {
+            let [left_null, right_null] = call_arguments(both_null, "and")?;
+            if is_null_operand(left_null)? != left || is_null_operand(right_null)? != right {
+                return None;
+            }
+        }
+        Some(Self {
+            left,
+            right,
+            matches_nulls: both_null.is_some(),
+        })
+    }
+}
+
+fn call_arguments<'a, const N: usize>(
+    scalar: &'a ScalarExpr,
+    func_name: &str,
+) -> Option<&'a [ScalarExpr; N]> {
+    match scalar {
+        ScalarExpr::FunctionCall(func) if func.func_name == func_name => {
+            func.arguments.as_slice().try_into().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Return `x` of `x IS NULL`.
+fn is_null_operand(scalar: &ScalarExpr) -> Option<&ScalarExpr> {
+    let [is_not_null] = call_arguments(scalar, "not")?;
+    let [operand] = call_arguments(is_not_null, "is_not_null")?;
+    Some(operand)
 }
 
 impl<'a> JoinPredicate<'a> {
@@ -290,6 +352,19 @@ impl<'a> JoinPredicate<'a> {
                 };
             }
 
+            // Keep the comparison between the two sides in the join. It has no `eq` form, so it
+            // isn't an equality here; `NullSafeJoinKeyOptimizer` makes it a join key.
+            if let Some(equality) = NullSafeEquality::match_scalar(scalar) {
+                return Self::both_sides(
+                    equality.left,
+                    equality.right,
+                    false,
+                    left_prop,
+                    right_prop,
+                )
+                .unwrap_or(Self::Other(scalar));
+            }
+
             // Most join predicates are binary functions. `st_dwithin(left_geom, right_geom, d)`
             // is a special-case: the third argument is only a constant distance threshold, so
             // it should still be treated as a predicate between the first two join sides.
@@ -299,34 +374,46 @@ impl<'a> JoinPredicate<'a> {
                     && func.arguments[2].used_columns().is_empty())
             {
                 let is_equal_op = func.func_name.as_str() == "eq";
-                let left = &func.arguments[0];
-                let right = &func.arguments[1];
-                let left_used_columns = left.used_columns();
-                let right_used_columns = right.used_columns();
-
-                if satisfied_by_columns(&left_used_columns, left_prop)
-                    && satisfied_by_columns(&right_used_columns, right_prop)
-                {
-                    return Self::Both {
-                        left: Box::new(Cow::Borrowed(left)),
-                        right: Box::new(Cow::Borrowed(right)),
-                        is_equal_op,
-                    };
-                }
-
-                if satisfied_by_columns(&right_used_columns, left_prop)
-                    && satisfied_by_columns(&left_used_columns, right_prop)
-                {
-                    return Self::Both {
-                        left: Box::new(Cow::Borrowed(right)),
-                        right: Box::new(Cow::Borrowed(left)),
-                        is_equal_op,
-                    };
+                if let Some(predicate) = Self::both_sides(
+                    &func.arguments[0],
+                    &func.arguments[1],
+                    is_equal_op,
+                    left_prop,
+                    right_prop,
+                ) {
+                    return predicate;
                 }
             }
         }
 
         Self::Other(scalar)
+    }
+
+    /// Orient the operands of a comparison to the join sides, if each side provides one of them.
+    fn both_sides(
+        a: &'a ScalarExpr,
+        b: &'a ScalarExpr,
+        is_equal_op: bool,
+        left_prop: &RelationalProperty,
+        right_prop: &RelationalProperty,
+    ) -> Option<Self> {
+        let (a_columns, b_columns) = (a.used_columns(), b.used_columns());
+        let (left, right) = if satisfied_by_columns(&a_columns, left_prop)
+            && satisfied_by_columns(&b_columns, right_prop)
+        {
+            (a, b)
+        } else if satisfied_by_columns(&b_columns, left_prop)
+            && satisfied_by_columns(&a_columns, right_prop)
+        {
+            (b, a)
+        } else {
+            return None;
+        };
+        Some(Self::Both {
+            left: Box::new(Cow::Borrowed(left)),
+            right: Box::new(Cow::Borrowed(right)),
+            is_equal_op,
+        })
     }
 }
 

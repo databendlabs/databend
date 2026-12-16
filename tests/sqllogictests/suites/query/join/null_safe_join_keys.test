@@ -1,0 +1,499 @@
+# `IS NOT DISTINCT FROM` is a join key: NULL matches NULL, and nothing else does.
+# Every join type runs with both hash join implementations, in memory and spilled.
+#
+# run-with-settings: enable_experimental_new_join=1
+# run-with-settings: enable_experimental_new_join=0
+# run-with-settings: enable_experimental_new_join=1, force_join_data_spill=1
+# run-with-settings: enable_experimental_new_join=0, force_join_data_spill=1
+
+statement ok
+create or replace table ns_l(k int, g int, v int);
+
+statement ok
+create or replace table ns_r(k int, g int, v int);
+
+statement ok
+insert into ns_l values (1, 1, 10), (2, null, 20), (2, 2, 21), (null, 1, 30), (null, null, 31), (4, 4, 40);
+
+statement ok
+insert into ns_r values (1, 1, 100), (2, null, 200), (3, 3, 300), (null, 1, 400), (null, 1, 401), (null, null, 402);
+
+query II rowsort
+select l.v, r.v from ns_l l join ns_r r on l.k is not distinct from r.k;
+----
+10 100
+20 200
+21 200
+30 400
+30 401
+30 402
+31 400
+31 401
+31 402
+
+# The operands may be written in any order, in WHERE as well as in ON.
+query II rowsort
+select l.v, r.v from ns_l l, ns_r r where r.k is not distinct from l.k and l.g is not distinct from r.g;
+----
+10 100
+20 200
+30 400
+30 401
+31 402
+
+# An ordinary key still rejects NULL next to a NULL-safe one.
+query II rowsort
+select l.v, r.v from ns_l l join ns_r r on l.k = r.k and l.g is not distinct from r.g;
+----
+10 100
+20 200
+
+# Both conditions on the same columns: `=` is not redundant.
+query II rowsort
+select l.v, r.v from ns_l l join ns_r r on l.k is not distinct from r.k and l.k = r.k;
+----
+10 100
+20 200
+21 200
+
+query III rowsort
+select l.v, r.v, x.v
+from ns_l l
+join ns_r r on l.k is not distinct from r.k
+join ns_r x on r.k = x.k and l.k is not distinct from x.k;
+----
+10 100 100
+20 200 200
+21 200 200
+
+query II rowsort
+select l.v, r.v from ns_l l left join ns_r r on l.k is not distinct from r.k and l.g is not distinct from r.g;
+----
+10 100
+20 200
+21 NULL
+30 400
+30 401
+31 402
+40 NULL
+
+query II rowsort
+select l.v, r.v from ns_l l right join ns_r r on l.k is not distinct from r.k and l.g is not distinct from r.g;
+----
+10 100
+20 200
+30 400
+30 401
+31 402
+NULL 300
+
+query II rowsort
+select l.v, r.v from ns_l l full join ns_r r on l.k is not distinct from r.k and l.g is not distinct from r.g;
+----
+10 100
+20 200
+21 NULL
+30 400
+30 401
+31 402
+40 NULL
+NULL 300
+
+# A remaining condition is still checked for the pairs of one key.
+query II rowsort
+select l.v, r.v from ns_l l full join ns_r r on l.k is not distinct from r.k and l.v + 371 < r.v;
+----
+10 NULL
+20 NULL
+21 NULL
+30 402
+31 NULL
+40 NULL
+NULL 100
+NULL 200
+NULL 300
+NULL 400
+NULL 401
+
+query I rowsort
+select l.v from ns_l l left semi join ns_r r on l.k is not distinct from r.k;
+----
+10
+20
+21
+30
+31
+
+query I rowsort
+select l.v from ns_l l left anti join ns_r r on l.k is not distinct from r.k;
+----
+40
+
+query I rowsort
+select r.v from ns_l l right semi join ns_r r on l.k is not distinct from r.k;
+----
+100
+200
+400
+401
+402
+
+query I rowsort
+select r.v from ns_l l right anti join ns_r r on l.k is not distinct from r.k;
+----
+300
+
+query I rowsort
+select v from ns_l l where exists (select 1 from ns_r r where r.k is not distinct from l.k and r.g is not distinct from l.g);
+----
+10
+20
+30
+31
+
+query I rowsort
+select v from ns_l l where not exists (select 1 from ns_r r where r.k is not distinct from l.k and r.g is not distinct from l.g);
+----
+21
+40
+
+# The subquery result is a marker here, not a filter.
+query IB rowsort
+select v, exists (select 1 from ns_r r where r.k is not distinct from l.k) or v = 40 from ns_l l where g is not null;
+----
+10 1
+21 1
+30 1
+40 1
+
+# The condition is inside a correlated subquery that is flattened.
+query II rowsort
+select l.v, (select count(r2.v) from ns_r r1 left join ns_r r2 on r1.k is not distinct from r2.k where r1.g = l.g) from ns_l l;
+----
+10 7
+20 0
+21 0
+30 7
+31 0
+40 0
+
+# Two NULLs can't meet if one side has none.
+query II rowsort
+select l.v, r.v from ns_l l join (select k, v from ns_r where k is not null) r on l.k is not distinct from r.k;
+----
+10 100
+20 200
+21 200
+
+query II rowsort
+select l.v, r.number from ns_l l left join numbers(3) r on l.k is not distinct from r.number;
+----
+10 1
+20 2
+21 2
+30 NULL
+31 NULL
+40 NULL
+
+statement ok
+create or replace table ns_n(k int not null, v int);
+
+statement ok
+insert into ns_n values (1, 1000), (2, 2000), (0, 3000);
+
+query II rowsort
+select l.v, r.v from ns_l l full join ns_n r on l.k is not distinct from r.k;
+----
+10 1000
+20 2000
+21 2000
+30 NULL
+31 NULL
+40 NULL
+NULL 3000
+
+# The NULL key of an unmatched row is not a match.
+query II rowsort
+select r.v, n.v from ns_l l right join ns_r r on l.k = r.k join ns_n n on n.k is not distinct from l.k;
+----
+100 1000
+200 2000
+200 2000
+
+statement ok
+drop table ns_n;
+
+# An empty side has no NULL to match.
+query I rowsort
+select l.v from ns_l l left anti join (select * from ns_r where v > 1000) r on l.k is not distinct from r.k;
+----
+10
+20
+21
+30
+31
+40
+
+# The join order puts `b.k = c.k` above the two NULL-safe conditions that connect the same columns.
+# It is still needed to reject the NULL keys of ns_c.
+statement ok
+create or replace table ns_a(k int);
+
+statement ok
+create or replace table ns_b(k int);
+
+statement ok
+create or replace table ns_c(k int);
+
+statement ok
+insert into ns_a values (1), (null);
+
+statement ok
+insert into ns_b values (1), (null);
+
+statement ok
+insert into ns_c select if(number < 3, null, 1) from numbers(1000);
+
+query I
+select count(*) from ns_a a
+join ns_c c on a.k is not distinct from c.k
+join ns_b b on a.k is not distinct from b.k and b.k = c.k;
+----
+997
+
+statement ok
+drop table ns_a;
+
+statement ok
+drop table ns_b;
+
+statement ok
+drop table ns_c;
+
+statement ok
+create or replace table ns_target(k int, g string, v int);
+
+statement ok
+insert into ns_target values (1, 'a', 1), (1, null, 2), (null, 'a', 3), (null, null, 4);
+
+query II
+merge into ns_target t
+using (select * from (values (1, null, 20), (null, null, 40), (null, 'b', 50), (2, null, 60)) s(k, g, v)) s
+on t.k is not distinct from s.k and t.g is not distinct from s.g
+when matched then update set v = s.v
+when not matched then insert values (s.k, s.g, s.v);
+----
+2 2
+
+query ITI rowsort
+select * from ns_target;
+----
+1 NULL 20
+1 a 1
+2 NULL 60
+NULL NULL 40
+NULL a 3
+NULL b 50
+
+# Insert-only, the shape that deduplicates a source against its target.
+query I
+merge into ns_target t
+using (select * from (values (1, null, 20), (null, null, 40), (null, 'c', 70)) s(k, g, v)) s
+on t.k is not distinct from s.k and t.g is not distinct from s.g
+when not matched then insert values (s.k, s.g, s.v);
+----
+1
+
+statement ok
+drop table ns_target;
+
+# The join agrees with the same comparison written without `IS NOT DISTINCT FROM`, which is
+# evaluated for all pairs of rows, for every type. The values cover the pairs that are equal
+# without being the same bytes, and NULL.
+statement ok
+create or replace table ns_types(
+    id int,
+    i32 int,
+    i64 bigint,
+    u64 bigint unsigned,
+    f32 float,
+    f64 double,
+    dec decimal(10, 2),
+    dec_wide decimal(40, 4),
+    b boolean,
+    s string,
+    d date,
+    ts timestamp,
+    tz timestamp_tz,
+    arr array(int),
+    var variant
+);
+
+statement ok
+insert into ns_types values
+(1, 0, 0, 0, '-0.0', '-0.0', 0, 0, false, '', '1970-01-01', '1970-01-01 00:00:00', '2024-01-01 00:00:00 +0000', [], parse_json('0')),
+(2, 1, 1, 1, '0.0', '0.0', 1, 1, true, '1', '2024-01-01', '2024-01-01 00:00:00', '2024-01-01 01:00:00 +0100', [1], parse_json('1')),
+(3, 2, 2, 2, 'nan', 'nan', 2.5, 2.5, true, '1.0', '2024-01-02', '2024-01-01 00:00:01', '2024-01-02 00:00:00 +0000', [null], parse_json('1.0')),
+(4, -1, -1, 3, 'inf', 'inf', 2.5, 2.5001, false, 'a', '2024-01-02', '2024-01-02 00:00:00', '2024-01-02 00:00:00 +0000', [1, null], parse_json('"1"')),
+(5, null, null, null, null, null, null, null, null, null, null, null, null, null, null),
+(6, null, null, null, null, null, null, null, null, null, null, null, null, null, parse_json('null'));
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 is not distinct from r.i32)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 = r.i32 or (l.i32 is null and r.i32 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 is not distinct from r.i64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 = r.i64 or (l.i64 is null and r.i64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.u64 is not distinct from r.u64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.u64 = r.u64 or (l.u64 is null and r.u64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f32 is not distinct from r.f32)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f32 = r.f32 or (l.f32 is null and r.f32 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f64 is not distinct from r.f64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f64 = r.f64 or (l.f64 is null and r.f64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec is not distinct from r.dec)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec = r.dec or (l.dec is null and r.dec is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec_wide is not distinct from r.dec_wide)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec_wide = r.dec_wide or (l.dec_wide is null and r.dec_wide is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.b is not distinct from r.b)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.b = r.b or (l.b is null and r.b is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.s is not distinct from r.s)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.s = r.s or (l.s is null and r.s is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.d is not distinct from r.d)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.d = r.d or (l.d is null and r.d is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.ts is not distinct from r.ts)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.ts = r.ts or (l.ts is null and r.ts is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.tz is not distinct from r.tz)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.tz = r.tz or (l.tz is null and r.tz is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.arr is not distinct from r.arr)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.arr = r.arr or (l.arr is null and r.arr is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.var is not distinct from r.var)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.var = r.var or (l.var is null and r.var is null));
+----
+1
+
+# Keys of different types
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 is not distinct from r.i64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 = r.i64 or (l.i32 is null and r.i64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 is not distinct from r.u64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 = r.u64 or (l.i32 is null and r.u64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 is not distinct from r.u64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 = r.u64 or (l.i64 is null and r.u64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 is not distinct from r.f64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 = r.f64 or (l.i32 is null and r.f64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f32 is not distinct from r.f64)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f32 = r.f64 or (l.f32 is null and r.f64 is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 is not distinct from r.dec)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i64 = r.dec or (l.i64 is null and r.dec is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec is not distinct from r.dec_wide)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.dec = r.dec_wide or (l.dec is null and r.dec_wide is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f64 is not distinct from r.dec)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.f64 = r.dec or (l.f64 is null and r.dec is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.d is not distinct from r.ts)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.d = r.ts or (l.d is null and r.ts is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 is not distinct from r.var)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.i32 = r.var or (l.i32 is null and r.var is null));
+----
+1
+
+query B
+select (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.s is not distinct from r.var)
+     = (select sum(l.id * 100 + r.id) from ns_types l join ns_types r on l.s = r.var or (l.s is null and r.var is null));
+----
+1
+
+statement ok
+drop table ns_types;
+
+statement ok
+drop table ns_l;
+
+statement ok
+drop table ns_r;

@@ -494,9 +494,9 @@ optimized_plan:
 Filter
 ├── filters: [not(is_not_null(outer_to_anti_right.k (#3)))]
 └── Join(Left)
-    ├── build keys: []
-    ├── probe keys: []
-    ├── other filters: [assume_not_null(if(and(not(is_not_null(outer_to_anti_left.k (#0))), not(is_not_null(outer_to_anti_right.k (#3)))), true, is_true(eq(outer_to_anti_left.k (#0), outer_to_anti_right.k (#3)))))]
+    ├── build keys: [outer_to_anti_right.k (#3)]
+    ├── probe keys: [outer_to_anti_left.k (#0)]
+    ├── other filters: []
     ├── Scan
     │   ├── table: default.outer_to_anti_right (#1)
     │   ├── filters: []

@@ -177,6 +177,11 @@ JOIN rf_dim d ON f.k = d.k",
         RuntimeFilterCase {
             name: "null_safe_equality_has_no_runtime_filter",
             description: "A null-safe equality matches NULL keys, which a runtime filter would remove.",
+            sql: "SELECT f.v FROM rf_fact f JOIN rf_dim d ON nullif(f.k, 0) IS NOT DISTINCT FROM nullif(d.k, 0)",
+        },
+        RuntimeFilterCase {
+            name: "null_safe_equality_without_nulls_has_runtime_filter",
+            description: "A null-safe equality is an ordinary one if a side has no NULL key.",
             sql: "SELECT f.v FROM rf_fact f JOIN rf_dim d ON f.k IS NOT DISTINCT FROM d.k",
         },
         RuntimeFilterCase {

@@ -36,6 +36,7 @@ use crate::optimizer::optimizers::EliminateSelfJoinOptimizer;
 use crate::optimizer::optimizers::operator::DeduplicateJoinConditionOptimizer;
 use crate::optimizer::optimizers::operator::FoldScalarSubqueryOptimizer;
 use crate::optimizer::optimizers::operator::HeavyHitterAggregateOptimizer;
+use crate::optimizer::optimizers::operator::NullSafeJoinKeyOptimizer;
 use crate::optimizer::optimizers::operator::PullUpFilterOptimizer;
 use crate::optimizer::optimizers::operator::RuleNormalizeAggregateOptimizer;
 use crate::optimizer::optimizers::operator::RuleStatsAggregateOptimizer;
@@ -371,6 +372,8 @@ pub(super) async fn query_logical_pipeline(
         )
         // CTE filter pushdown optimization
         .add(CTEFilterPushdownOptimizer::new(opt_ctx.clone()))
+        // Use `IS NOT DISTINCT FROM` as a join key, before the keys decide the join order.
+        .add(NullSafeJoinKeyOptimizer)
         // Apply DPhyp algorithm for cost-based join reordering
         .add(DPhpyOptimizer::new(opt_ctx.clone()))
         // Eliminate self joins when possible
@@ -474,6 +477,7 @@ async fn get_optimized_memo(opt_ctx: Arc<OptimizerContext>, s_expr: SExpr) -> Re
             opt_ctx.clone(),
             &DEFAULT_REWRITE_RULES,
         ))
+        .add(NullSafeJoinKeyOptimizer)
         // Cost based join optimization still operates on logical aggregates.
         .add(DPhpyOptimizer::new(opt_ctx.clone()));
 
