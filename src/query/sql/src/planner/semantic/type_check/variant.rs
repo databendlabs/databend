@@ -293,7 +293,7 @@ where A: super::TypeCheckAdapter
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         let access = StaticVariantAccess::from_function_call(arena, func_name, args)?;
         // Binding only the base would skip arguments that refer to grouping key outputs.
-        if self.matches_grouping_keys() {
+        if self.matches_grouping_keys(arena, access.base) {
             return None;
         }
         let target = if access.string_result {

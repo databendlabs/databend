@@ -56,6 +56,7 @@ use crate::binder::AggregateRewriter;
 use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
+use crate::binder::NameResolutionResult;
 use crate::binder::SetReturningAnalyzer;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::ScalarExpr;
@@ -422,10 +423,27 @@ where A: TypeCheckAdapter
         }
     }
 
-    pub(super) fn matches_grouping_keys(&self) -> bool {
-        self.keyed_scopes()
-            .first()
-            .is_some_and(|(position, _)| *position == 0)
+    /// Whether an access over `base` may match keys. A key of an enclosing
+    /// SELECT is over its columns.
+    pub(super) fn matches_grouping_keys(
+        &self,
+        arena: &CoreExprArena<'_>,
+        base: CoreExprId,
+    ) -> bool {
+        let Some(&(innermost, _)) = self.keyed_scopes().first() else {
+            return false;
+        };
+        let CoreExpr::ColumnRef { column, .. } = arena.get(base) else {
+            return true;
+        };
+        innermost == 0
+            || match self.resolve_column_name(column) {
+                Ok(NameResolutionResult::Column(column)) => self
+                    .bind_context
+                    .symbol_owner(column.index)
+                    .is_some_and(|(position, _)| position >= innermost),
+                _ => true,
+            }
     }
 
     pub(super) fn in_active_grouping_scope(&self) -> bool {
