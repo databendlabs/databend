@@ -1136,62 +1136,16 @@ async fn test_result_timeout_zero_keeps_running_query() -> anyhow::Result<()> {
     wait_query_counts(&mut abandoned, (0, 0)).await;
     wait_query_removed(&abandoned, &abandoned_stats).await?;
 
-    // 3. SET GLOBAL = 0 also disables running-query poll kills while falling back to the non-zero
-    // server config (1s) for post-stop retention and response advertisement.
+    // 3. A global 0 is rejected: it would keep every abandoned query of the tenant running.
     let ep = create_endpoint()?;
     let (status, set_resp) =
         post_sql_to_endpoint(&ep, "SET GLOBAL http_handler_result_timeout_secs = 0", 30).await?;
     assert_eq!(status, StatusCode::OK, "{set_resp:?}");
-    get_uri_checked(&ep, set_resp.final_uri.as_ref().unwrap()).await?;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (status, resp) = post_sql_to_endpoint(
-                &ep,
-                "SELECT value FROM system.settings WHERE name = 'http_handler_result_timeout_secs'",
-                30,
-            )
-            .await?;
-            assert_eq!(status, StatusCode::OK, "{resp:?}");
-            get_uri_checked(&ep, resp.final_uri.as_ref().unwrap()).await?;
-            if unwrap_data(&resp.data, "") == vec![vec!["0"]] {
-                break anyhow::Ok(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-
-    let mut global_zero = TestHttpQueryRequest::new(serde_json::json!({
-        "sql": "SELECT sleep(1.5)",
-        "pagination": {"wait_time_secs": 0},
-    }));
-    let (status, result, _) = global_zero.fetch_begin().await?;
-    assert_eq!(status, StatusCode::OK, "{result:?}");
-    assert_eq!(result.result_timeout_secs, Some(1), "{result:?}");
-    let global_zero_stats = result.stats_uri.clone().unwrap();
-
-    sleep(Duration::from_millis(1200)).await;
-    let final_resp = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let (status, resp, _) = global_zero.fetch_next().await?;
-            assert_eq!(status, StatusCode::OK);
-            let resp = resp.unwrap();
-            if resp.next_uri == resp.final_uri {
-                break anyhow::Ok(resp);
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    assert_eq!(
-        final_resp.state,
-        ExecuteStateKind::Succeeded,
-        "{final_resp:?}"
-    );
-    assert_eq!(final_resp.data.len(), 1, "{final_resp:?}");
-    wait_query_counts(&mut global_zero, (0, 0)).await;
-    wait_query_removed(&global_zero, &global_zero_stats).await?;
+    let error = set_resp
+        .error
+        .as_ref()
+        .expect("a global 0 must be rejected");
+    assert!(error.message.contains("not globally"), "{set_resp:?}");
 
     Ok(())
 }
