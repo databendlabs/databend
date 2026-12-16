@@ -54,6 +54,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Notify;
 use tokio::sync::OwnedMutexGuard;
 
 use super::CloseReason;
@@ -144,8 +145,6 @@ impl Debug for HttpQueryRequest {
 const DEFAULT_MAX_ROWS_IN_BUFFER: usize = 5 * 1000 * 1000;
 const DEFAULT_MAX_ROWS_PER_PAGE: usize = 10000;
 const DEFAULT_WAIT_TIME_SECS: u32 = 10;
-/// Same as the default of `http_handler_result_timeout_secs` without a config.
-const DEFAULT_RESULT_TIMEOUT_SECS: u64 = 60;
 
 fn default_max_rows_in_buffer() -> usize {
     DEFAULT_MAX_ROWS_IN_BUFFER
@@ -617,6 +616,12 @@ impl HttpQueryResponseInternal {
             .map(|d| d.next_page_no.is_none())
             .unwrap_or(true)
     }
+
+    pub fn has_active_cursor(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| d.next_page_no.is_some_and(|n| n > 0))
+    }
 }
 
 /// See [`HttpQuery::begin_read`]. Dropping it, as when the request is
@@ -626,9 +631,9 @@ pub struct PageReader {
 }
 
 impl PageReader {
-    pub fn finish(mut self, drained: bool) {
+    pub fn finish(mut self, drained: bool, has_active_cursor: bool) {
         if let Some(query) = self.query.take() {
-            query.end_read(drained);
+            query.end_read(drained, has_active_cursor);
         }
     }
 }
@@ -636,7 +641,7 @@ impl PageReader {
 impl Drop for PageReader {
     fn drop(&mut self) {
         if let Some(query) = self.query.take() {
-            query.end_read(false);
+            query.end_read(false, false);
         }
     }
 }
@@ -654,9 +659,36 @@ pub enum ClientState {
         // 1. no longer update ts.
         // 2. heartbeat_handler should notify client that no need for heartbeat anymore.
         is_drained: bool,
+        has_active_cursor: bool,
     },
     // closed by client or server(timeout)
     Closed(ClientStateClosed),
+}
+
+impl ClientState {
+    fn end_read(&mut self, now: Instant, drained: bool, has_active_cursor: bool) -> bool {
+        match self {
+            ClientState::LastAccess {
+                ts,
+                readers,
+                awaiting_first_read,
+                is_drained,
+                has_active_cursor: active_cursor,
+            } => {
+                *readers = readers.saturating_sub(1);
+                *awaiting_first_read = false;
+                if !*is_drained {
+                    *ts = now;
+                    *is_drained = drained;
+                    *active_cursor = (*active_cursor || has_active_cursor) && !drained;
+                    drained
+                } else {
+                    false
+                }
+            }
+            ClientState::Closed(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -664,22 +696,23 @@ pub struct ClientStateClosed {
     ts: Instant,
     pub reason: CloseReason,
     is_drained: bool,
+    timeout_secs: u64,
 }
 
 impl ClientStateClosed {
-    pub(crate) fn error_code(&self, timeout: u64) -> ErrorCode {
+    pub(crate) fn error_code(&self) -> ErrorCode {
         match self.reason {
             CloseReason::Finalized => ErrorCode::ClosedQuery("closed by client"),
             CloseReason::Canceled => ErrorCode::QueryCanceledByClient("canceled by client"),
             CloseReason::TimedOut => ErrorCode::QueryResultTimeout(format!(
-                "timed out after {timeout} secs, drained = {}",
-                self.is_drained
+                "timed out after {} secs, drained = {}",
+                self.timeout_secs, self.is_drained
             )),
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TimeoutResult {
     Sleep(Duration),
     TimedOut,
@@ -701,11 +734,15 @@ pub struct HttpQuery {
 
     // cache only
     /// How long the query is kept without polls or heartbeats. Never 0: a session value of 0
-    /// sets `kill_on_client_timeout` to false and keeps the result for the server default.
+    /// sets `kill_on_client_timeout` to false and uses the server default for post-stop retention.
     pub(crate) result_timeout_secs: u64,
-    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is then not
-    /// killed for missing polls while it runs, and `result_timeout_secs` counts from its stop.
+    // Post-stop idle/tombstone cap so a large session timeout used for long execution
+    // does not keep finished queries inflight after execution ends without an active cursor.
+    stopped_result_timeout_secs: u64,
+    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is never
+    /// killed for missing polls while running, and post-stop retention uses `stopped_result_timeout_secs`.
     kill_on_client_timeout: bool,
+    pub(crate) timeout_notify: Arc<Notify>,
 
     pub(crate) execute_state: Arc<Mutex<Executor>>,
 
@@ -717,24 +754,6 @@ pub struct HttpQuery {
     /// Negotiated by the submission, see `submission_arrow_encoding`.
     arrow_result_version: Option<u64>,
     arrow_features: Option<ArrowFeatures>,
-}
-
-/// The result timeout of the server: the global value, then the config value, ignoring 0 since
-/// it does not limit a running query. A query with a session value of 0 keeps its result this long.
-fn server_result_timeout_secs(settings: &databend_common_settings::Settings) -> Result<u64> {
-    let global = match settings.changes().get("http_handler_result_timeout_secs") {
-        Some(change) if change.level != ScopeLevel::Session => Some(change.value.as_u64()?),
-        _ => None,
-    };
-    let config = GlobalConfig::instance()
-        .query
-        .common
-        .http_handler_result_timeout_secs;
-    Ok(global
-        .into_iter()
-        .chain([config])
-        .find(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_RESULT_TIMEOUT_SECS))
 }
 
 fn try_set_txn(
@@ -782,9 +801,10 @@ impl HttpQuery {
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
         http_ctx.try_set_worksheet_session(&req.session).await?;
-        // Read before the request's session settings replace the global value.
-        let server_result_timeout_secs =
-            server_result_timeout_secs(&http_ctx.session.get_settings())?;
+        let server_result_timeout_secs = http_ctx
+            .session
+            .get_settings()
+            .get_http_handler_nonzero_result_timeout_secs()?;
         let (session, ctx) = http_ctx
             .create_session(&req.session, SessionType::HTTPQuery)
             .await?;
@@ -809,6 +829,20 @@ impl HttpQuery {
             })
         };
 
+        let settings = session.get_settings();
+        let session_result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
+        let kill_on_client_timeout = session_result_timeout_secs != 0;
+        let result_timeout_secs = if kill_on_client_timeout {
+            session_result_timeout_secs
+        } else {
+            server_result_timeout_secs
+        };
+        let stopped_result_timeout_secs = result_timeout_secs.min(server_result_timeout_secs);
+        let timeout_notify = Arc::new(Notify::new());
+        let stopped_notify = (!kill_on_client_timeout
+            || stopped_result_timeout_secs < result_timeout_secs)
+            .then(|| timeout_notify.clone());
+
         let (page_manager, sender) = PageManager::create(&req.pagination);
         let executor = Arc::new(Mutex::new(Executor {
             query_id: query_id.clone(),
@@ -820,16 +854,8 @@ impl HttpQuery {
             }),
             last_session_conf: None,
             txn_saved: false,
+            stopped_notify,
         }));
-
-        let settings = session.get_settings();
-        let session_result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
-        let kill_on_client_timeout = session_result_timeout_secs != 0;
-        let result_timeout_secs = if kill_on_client_timeout {
-            session_result_timeout_secs
-        } else {
-            server_result_timeout_secs
-        };
 
         Ok(HttpQuery {
             id: query_id,
@@ -841,13 +867,16 @@ impl HttpQuery {
             execute_state: executor,
             page_manager: Arc::new(TokioMutex::new(page_manager)),
             result_timeout_secs,
+            stopped_result_timeout_secs,
             kill_on_client_timeout,
+            timeout_notify,
 
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
-                is_drained: false,
                 readers: 0,
                 awaiting_first_read: true,
+                is_drained: false,
+                has_active_cursor: false,
             })),
             temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
@@ -856,6 +885,15 @@ impl HttpQuery {
             arrow_result_version,
             arrow_features,
         })
+    }
+
+    fn effective_result_timeout_secs(&self, data: Option<&ResponseData>) -> u64 {
+        let has_active_cursor = data.is_some_and(|d| d.next_page_no.is_some_and(|n| n > 0));
+        if has_active_cursor {
+            self.result_timeout_secs
+        } else {
+            self.stopped_result_timeout_secs
+        }
     }
 
     #[async_backtrace::framed]
@@ -900,6 +938,7 @@ impl HttpQuery {
         let data = Some(self.get_page(page_manager, page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session(include_session).await?;
+        let result_timeout_secs = self.effective_result_timeout_secs(data.as_ref());
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -907,7 +946,7 @@ impl HttpQuery {
             session,
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             session_id: self.client_session_id.clone().unwrap_or_default(),
-            result_timeout_secs: self.result_timeout_secs,
+            result_timeout_secs,
         })
     }
 
@@ -922,7 +961,7 @@ impl HttpQuery {
             node_id: HttpQueryManager::instance().server_info.id.clone(),
             state,
             session: None,
-            result_timeout_secs: self.result_timeout_secs,
+            result_timeout_secs: self.stopped_result_timeout_secs,
         }
     }
 
@@ -1168,38 +1207,52 @@ impl HttpQuery {
         }
     }
 
-    fn end_read(&self, drained: bool) {
-        let mut t = self.client_state.lock();
-        if let ClientState::LastAccess {
-            ts,
-            readers,
-            awaiting_first_read,
-            is_drained,
-        } = &mut *t
-        {
-            *readers = readers.saturating_sub(1);
-            *awaiting_first_read = false;
-            if !*is_drained {
-                *ts = Instant::now();
-                *is_drained = drained;
-            }
+    fn end_read(&self, drained: bool, has_active_cursor: bool) {
+        let became_drained =
+            self.client_state
+                .lock()
+                .end_read(Instant::now(), drained, has_active_cursor);
+        if became_drained && self.stopped_result_timeout_secs < self.result_timeout_secs {
+            self.timeout_notify.notify_one();
         }
     }
 
     pub fn mark_closed(&self, reason: CloseReason) -> Option<ClientStateClosed> {
-        let mut t = self.client_state.lock();
-        match *t {
-            ClientState::Closed(_) => None,
-            ClientState::LastAccess { is_drained, .. } => {
-                let st = ClientStateClosed {
-                    ts: Instant::now(),
+        let stopped_at = matches!(reason, CloseReason::TimedOut)
+            .then(|| self.execute_state.lock().stopped_at())
+            .flatten();
+        let closed = {
+            let mut t = self.client_state.lock();
+            match *t {
+                ClientState::Closed(_) => None,
+                ClientState::LastAccess {
+                    ts,
                     is_drained,
-                    reason,
-                };
-                *t = ClientState::Closed(st);
-                Some(st)
+                    has_active_cursor,
+                    ..
+                } => {
+                    let st = ClientStateClosed {
+                        ts: Instant::now(),
+                        is_drained,
+                        reason,
+                        timeout_secs: effective_closed_timeout_secs(
+                            is_drained,
+                            has_active_cursor,
+                            ts,
+                            stopped_at,
+                            self.result_timeout_secs,
+                            self.stopped_result_timeout_secs,
+                        ),
+                    };
+                    *t = ClientState::Closed(st);
+                    Some(st)
+                }
             }
+        };
+        if closed.is_some() {
+            self.timeout_notify.notify_one();
         }
+        closed
     }
     pub fn check_closed(&self) -> Option<ClientStateClosed> {
         let t = self.client_state.lock();
@@ -1211,58 +1264,27 @@ impl HttpQuery {
     }
 
     // return Duration to sleep
-    #[async_backtrace::framed]
-    pub async fn check_timeout(&self) -> TimeoutResult {
-        // Not nested: this lock is released before `client_state` is locked.
-        let stopped_at = if self.kill_on_client_timeout {
-            None
-        } else {
-            self.execute_state.lock().stopped_at()
-        };
-        let now = Instant::now();
-        let expire_state = self.client_state.lock();
-        match *expire_state {
+    pub fn check_timeout(&self) -> TimeoutResult {
+        let client_state = *self.client_state.lock();
+        let stopped_at = match client_state {
             ClientState::LastAccess {
-                ts,
-                readers,
-                awaiting_first_read,
+                is_drained: false,
+                has_active_cursor,
                 ..
-            } => {
-                let ts = match (self.kill_on_client_timeout, stopped_at) {
-                    (true, _) => ts,
-                    // Not killed for missing polls while it runs; checked again for the stop.
-                    (false, None) => {
-                        return TimeoutResult::Sleep(Duration::from_secs(self.result_timeout_secs));
-                    }
-                    (false, Some(stopped_at)) => ts.max(stopped_at),
-                };
-                let mut expire_at = ts + Duration::from_secs(self.result_timeout_secs);
-                if readers > 0 || awaiting_first_read {
-                    expire_at += Duration::from_secs(self.pagination.wait_time_secs as u64);
-                }
-                if readers > 0 {
-                    // Never expires under a reader; checked again when one may be done.
-                    let retry = Duration::from_secs(self.result_timeout_secs.max(1));
-                    TimeoutResult::Sleep(expire_at.checked_duration_since(now).unwrap_or(retry))
-                } else if now >= expire_at {
-                    TimeoutResult::TimedOut
-                } else {
-                    TimeoutResult::Sleep(expire_at - now)
-                }
+            } if !self.kill_on_client_timeout || !has_active_cursor => {
+                self.execute_state.lock().stopped_at()
             }
-            ClientState::Closed(st) => {
-                let to = match st.reason {
-                    CloseReason::Finalized => self.result_timeout_secs.min(30),
-                    _ => self.result_timeout_secs,
-                };
-                let expire_at = st.ts + Duration::from_secs(to);
-                if now >= expire_at {
-                    TimeoutResult::Remove
-                } else {
-                    TimeoutResult::Sleep(expire_at - now)
-                }
-            }
-        }
+            _ => None,
+        };
+        check_timeout_state(
+            client_state,
+            stopped_at,
+            self.kill_on_client_timeout,
+            self.result_timeout_secs,
+            self.stopped_result_timeout_secs,
+            self.pagination.wait_time_secs as u64,
+            Instant::now(),
+        )
     }
 
     /// return true if no need to send heartbeat anymore
@@ -1312,6 +1334,91 @@ pub(crate) fn client_session_mismatch() -> poem::error::Error {
     )
 }
 
+fn effective_closed_timeout_secs(
+    is_drained: bool,
+    has_active_cursor: bool,
+    ts: Instant,
+    stopped_at: Option<Instant>,
+    result_timeout_secs: u64,
+    stopped_result_timeout_secs: u64,
+) -> u64 {
+    let capped = is_drained
+        || (!has_active_cursor
+            && stopped_at.is_some_and(|s| {
+                ts.max(s) + Duration::from_secs(stopped_result_timeout_secs)
+                    < ts + Duration::from_secs(result_timeout_secs)
+            }));
+    if capped {
+        stopped_result_timeout_secs
+    } else {
+        result_timeout_secs
+    }
+}
+
+fn check_timeout_state(
+    client_state: ClientState,
+    stopped_at: Option<Instant>,
+    kill_on_client_timeout: bool,
+    result_timeout_secs: u64,
+    stopped_result_timeout_secs: u64,
+    wait_time_secs: u64,
+    now: Instant,
+) -> TimeoutResult {
+    match client_state {
+        ClientState::LastAccess {
+            ts,
+            readers,
+            awaiting_first_read,
+            is_drained,
+            has_active_cursor,
+        } => {
+            if !kill_on_client_timeout && !is_drained && stopped_at.is_none() {
+                // `http_handler_result_timeout_secs = 0`: never kill while running;
+                // `Executor::stop` / `fail_to_start` notifies the watcher on completion.
+                return TimeoutResult::Sleep(Duration::from_secs(stopped_result_timeout_secs));
+            }
+            let mut expire_at = match (kill_on_client_timeout, stopped_at) {
+                (false, Some(stopped_at)) if !is_drained => {
+                    ts.max(stopped_at) + Duration::from_secs(stopped_result_timeout_secs)
+                }
+                _ => ts + Duration::from_secs(result_timeout_secs),
+            };
+            if is_drained {
+                expire_at = expire_at.min(ts + Duration::from_secs(stopped_result_timeout_secs));
+            } else if !has_active_cursor {
+                if let Some(stopped_at) = stopped_at {
+                    expire_at = expire_at
+                        .min(ts.max(stopped_at) + Duration::from_secs(stopped_result_timeout_secs));
+                }
+            }
+            if readers > 0 || awaiting_first_read {
+                expire_at += Duration::from_secs(wait_time_secs);
+            }
+            if readers > 0 {
+                // Never expires under a reader; checked again when one may be done.
+                let retry = Duration::from_secs(stopped_result_timeout_secs.max(1));
+                TimeoutResult::Sleep(expire_at.checked_duration_since(now).unwrap_or(retry))
+            } else if now >= expire_at {
+                TimeoutResult::TimedOut
+            } else {
+                TimeoutResult::Sleep(expire_at - now)
+            }
+        }
+        ClientState::Closed(st) => {
+            let to = match st.reason {
+                CloseReason::Finalized => stopped_result_timeout_secs.min(30),
+                CloseReason::Canceled | CloseReason::TimedOut => stopped_result_timeout_secs,
+            };
+            let expire_at = st.ts + Duration::from_secs(to);
+            if now >= expire_at {
+                TimeoutResult::Remove
+            } else {
+                TimeoutResult::Sleep(expire_at - now)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use headers::Authorization;
@@ -1320,6 +1427,9 @@ mod tests {
     use poem::Request;
     use poem::middleware::CookieJarManager;
 
+    use super::BlocksSerializer;
+    use super::ClientState;
+    use super::ClientStateClosed;
     use super::CloseReason;
     use super::Duration;
     use super::ExecuteStateKind;
@@ -1327,11 +1437,19 @@ mod tests {
     use super::HttpQueryContext;
     use super::HttpQueryManager;
     use super::HttpQueryRequest;
+    use super::HttpQueryResponseInternal;
+    use super::Instant;
+    use super::ResponseData;
+    use super::ResponseState;
+    use super::TimeoutResult;
     use super::TxnState;
+    use super::check_timeout_state;
+    use super::effective_closed_timeout_secs;
     use crate::servers::HttpHandlerKind;
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
     use crate::servers::http::middleware::HTTPSessionMiddleware;
+    use crate::servers::http::v1::query::page_manager::Page;
     use crate::test_kits::TestFixture;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1435,5 +1553,405 @@ mod tests {
         let logged = format!("{request:?}");
         assert!(logged.contains("SELECT id FROM t ORDER BY"), "{logged}");
         assert!(logged.contains("... (+1533 more)]) LIMIT 10"), "{logged}");
+    }
+
+    #[test]
+    fn check_timeout_state_caps_stopped_and_drained_without_active_cursor() {
+        let t0 = Instant::now();
+        let long_timeout = 43200;
+        let stopped_timeout = 240;
+        let wait = 10;
+        let access = |ts, readers, awaiting_first_read, is_drained, has_active_cursor| {
+            ClientState::LastAccess {
+                ts,
+                readers,
+                awaiting_first_read,
+                is_drained,
+                has_active_cursor,
+            }
+        };
+
+        // Running query keeps the full session timeout.
+        let running = access(t0, 0, false, false, false);
+        assert_eq!(
+            check_timeout_state(running, None, true, long_timeout, stopped_timeout, wait, t0),
+            TimeoutResult::Sleep(Duration::from_secs(long_timeout))
+        );
+        assert_eq!(
+            check_timeout_state(
+                access(t0, 1, false, false, false),
+                None,
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                t0,
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(long_timeout + wait))
+        );
+
+        // Stopped query without an active cursor caps idle time to stopped_timeout after stop.
+        let stopped_at = t0 + Duration::from_secs(1800);
+        assert_eq!(
+            check_timeout_state(
+                running,
+                Some(stopped_at),
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                stopped_at,
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(stopped_timeout))
+        );
+        assert_eq!(
+            check_timeout_state(
+                running,
+                Some(stopped_at),
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                stopped_at + Duration::from_secs(stopped_timeout),
+            ),
+            TimeoutResult::TimedOut
+        );
+
+        // Monotonic cap: stopping near the end of result_timeout_secs never extends expiry.
+        let late_stop = t0 + Duration::from_secs(long_timeout - 100);
+        assert_eq!(
+            check_timeout_state(
+                running,
+                Some(late_stop),
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                late_stop,
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(100))
+        );
+
+        // Heartbeat or access after stop advances expiry from ts.max(stopped_at).
+        let refreshed_ts = stopped_at + Duration::from_secs(100);
+        assert_eq!(
+            check_timeout_state(
+                access(refreshed_ts, 0, false, false, false),
+                Some(stopped_at),
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                refreshed_ts,
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(stopped_timeout))
+        );
+
+        // Drained query caps idle time to stopped_timeout from ts.
+        let drained = access(t0, 0, false, true, false);
+        assert_eq!(
+            check_timeout_state(drained, None, true, long_timeout, stopped_timeout, wait, t0),
+            TimeoutResult::Sleep(Duration::from_secs(stopped_timeout))
+        );
+        assert_eq!(
+            check_timeout_state(
+                drained,
+                None,
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                t0 + Duration::from_secs(stopped_timeout),
+            ),
+            TimeoutResult::TimedOut
+        );
+
+        // Stopped query with an active multi-page cursor keeps the full session timeout.
+        let check_at = t0 + Duration::from_secs(1000);
+        assert_eq!(
+            check_timeout_state(
+                access(t0, 0, false, false, true),
+                Some(t0 + Duration::from_secs(10)),
+                true,
+                long_timeout,
+                stopped_timeout,
+                wait,
+                check_at,
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(long_timeout - 1000))
+        );
+    }
+
+    #[test]
+    fn check_timeout_state_zero_timeout_never_kills_running_and_caps_after_stop() {
+        let t0 = Instant::now();
+        let stopped_timeout = 240;
+        let wait = 10;
+        let running = ClientState::LastAccess {
+            ts: t0,
+            readers: 0,
+            awaiting_first_read: false,
+            is_drained: false,
+            has_active_cursor: false,
+        };
+
+        // Never killed while running, even long past the server default.
+        assert_eq!(
+            check_timeout_state(
+                running,
+                None,
+                false,
+                stopped_timeout,
+                stopped_timeout,
+                wait,
+                t0 + Duration::from_secs(86400),
+            ),
+            TimeoutResult::Sleep(Duration::from_secs(stopped_timeout))
+        );
+
+        // Once stopped, expires after stopped_timeout from ts.max(stopped_at) regardless of cursor.
+        let stopped_at = t0 + Duration::from_secs(3600);
+        for has_active_cursor in [false, true] {
+            let state = ClientState::LastAccess {
+                ts: t0,
+                readers: 0,
+                awaiting_first_read: false,
+                is_drained: false,
+                has_active_cursor,
+            };
+            assert_eq!(
+                check_timeout_state(
+                    state,
+                    Some(stopped_at),
+                    false,
+                    stopped_timeout,
+                    stopped_timeout,
+                    wait,
+                    stopped_at,
+                ),
+                TimeoutResult::Sleep(Duration::from_secs(stopped_timeout))
+            );
+            assert_eq!(
+                check_timeout_state(
+                    state,
+                    Some(stopped_at),
+                    false,
+                    stopped_timeout,
+                    stopped_timeout,
+                    wait,
+                    stopped_at + Duration::from_secs(stopped_timeout),
+                ),
+                TimeoutResult::TimedOut
+            );
+        }
+    }
+
+    #[test]
+    fn check_timeout_state_preserves_short_session_timeout() {
+        let t0 = Instant::now();
+        let state = ClientState::LastAccess {
+            ts: t0,
+            readers: 0,
+            awaiting_first_read: false,
+            is_drained: false,
+            has_active_cursor: false,
+        };
+        // When result_timeout_secs <= server default, stopped_at never extends expiry past ts + 2s.
+        let stopped_at = t0 + Duration::from_secs(1);
+        assert_eq!(
+            check_timeout_state(state, Some(stopped_at), true, 2, 2, 2, stopped_at),
+            TimeoutResult::Sleep(Duration::from_secs(1))
+        );
+        assert_eq!(
+            check_timeout_state(
+                state,
+                Some(stopped_at),
+                true,
+                2,
+                2,
+                2,
+                t0 + Duration::from_secs(2)
+            ),
+            TimeoutResult::TimedOut
+        );
+    }
+
+    #[test]
+    fn check_timeout_state_caps_closed_tombstones() {
+        let t0 = Instant::now();
+        let finalized = ClientState::Closed(ClientStateClosed {
+            ts: t0,
+            reason: CloseReason::Finalized,
+            is_drained: true,
+            timeout_secs: 240,
+        });
+        assert_eq!(
+            check_timeout_state(finalized, None, true, 43200, 240, 10, t0),
+            TimeoutResult::Sleep(Duration::from_secs(30))
+        );
+        assert_eq!(
+            check_timeout_state(
+                finalized,
+                None,
+                true,
+                43200,
+                240,
+                10,
+                t0 + Duration::from_secs(30)
+            ),
+            TimeoutResult::Remove
+        );
+        assert_eq!(
+            check_timeout_state(finalized, None, true, 5, 5, 10, t0),
+            TimeoutResult::Sleep(Duration::from_secs(5))
+        );
+
+        for reason in [CloseReason::Canceled, CloseReason::TimedOut] {
+            let closed = ClientState::Closed(ClientStateClosed {
+                ts: t0,
+                reason,
+                is_drained: false,
+                timeout_secs: 240,
+            });
+            assert_eq!(
+                check_timeout_state(closed, None, true, 43200, 240, 10, t0),
+                TimeoutResult::Sleep(Duration::from_secs(240))
+            );
+            assert_eq!(
+                check_timeout_state(
+                    closed,
+                    None,
+                    true,
+                    43200,
+                    240,
+                    10,
+                    t0 + Duration::from_secs(240)
+                ),
+                TimeoutResult::Remove
+            );
+        }
+    }
+
+    #[test]
+    fn has_active_cursor_tracks_multipage_progress() {
+        let make_resp = |next_page_no: Option<Option<usize>>| HttpQueryResponseInternal {
+            data: next_page_no.map(|next_page_no| ResponseData {
+                page: Page {
+                    data: std::sync::Arc::new(BlocksSerializer::empty()),
+                },
+                next_page_no,
+            }),
+            session_id: String::new(),
+            session: None,
+            state: ResponseState {
+                has_result_set: Some(true),
+                schema: Default::default(),
+                response_settings: None,
+                arrow_result_version: None,
+                arrow_features: None,
+                running_time_ms: 0,
+                progresses: Default::default(),
+                state: ExecuteStateKind::Succeeded,
+                affect: None,
+                error: None,
+                warnings: vec![],
+            },
+            node_id: String::new(),
+            result_timeout_secs: 60,
+        };
+
+        let no_data = make_resp(None);
+        assert!(no_data.is_data_drained());
+        assert!(!no_data.has_active_cursor());
+
+        let drained = make_resp(Some(None));
+        assert!(drained.is_data_drained());
+        assert!(!drained.has_active_cursor());
+
+        let waiting_page_0 = make_resp(Some(Some(0)));
+        assert!(!waiting_page_0.is_data_drained());
+        assert!(!waiting_page_0.has_active_cursor());
+
+        let active_cursor = make_resp(Some(Some(1)));
+        assert!(!active_cursor.is_data_drained());
+        assert!(active_cursor.has_active_cursor());
+    }
+
+    #[test]
+    fn client_state_preserves_active_cursor_across_out_of_order_polls() {
+        let t0 = Instant::now();
+        let mut state = ClientState::LastAccess {
+            ts: t0,
+            readers: 2,
+            awaiting_first_read: true,
+            is_drained: false,
+            has_active_cursor: false,
+        };
+
+        // Newer page-0 response advances cursor to next_page_no = 1.
+        assert!(!state.end_read(t0 + Duration::from_secs(1), false, true));
+        // Overlapping older empty page-0 response (has_active_cursor = false) must not clear it.
+        assert!(!state.end_read(t0 + Duration::from_secs(2), false, false));
+        assert!(matches!(state, ClientState::LastAccess {
+            readers: 0,
+            awaiting_first_read: false,
+            is_drained: false,
+            has_active_cursor: true,
+            ..
+        }));
+
+        // Draining clears has_active_cursor and notifies once; subsequent updates are ignored.
+        assert!(state.end_read(t0 + Duration::from_secs(4), true, false));
+        assert!(matches!(state, ClientState::LastAccess {
+            readers: 0,
+            awaiting_first_read: false,
+            is_drained: true,
+            has_active_cursor: false,
+            ..
+        }));
+        assert!(!state.end_read(t0 + Duration::from_secs(5), true, false));
+    }
+
+    #[test]
+    fn closed_timeout_error_reports_applied_timeout_secs() {
+        let t0 = Instant::now();
+        let stopped_at = Some(t0 + Duration::from_secs(10));
+
+        // Running or active multi-page cursor uses the full session timeout.
+        assert_eq!(
+            effective_closed_timeout_secs(false, false, t0, None, 43200, 240),
+            43200
+        );
+        assert_eq!(
+            effective_closed_timeout_secs(false, true, t0, stopped_at, 43200, 240),
+            43200
+        );
+
+        // Stopped without an active cursor or drained uses the post-stop cap.
+        let capped_secs = effective_closed_timeout_secs(false, false, t0, stopped_at, 43200, 240);
+        assert_eq!(capped_secs, 240);
+        let closed = ClientStateClosed {
+            ts: t0 + Duration::from_secs(250),
+            reason: CloseReason::TimedOut,
+            is_drained: false,
+            timeout_secs: capped_secs,
+        };
+        assert_eq!(
+            closed.error_code().message(),
+            "timed out after 240 secs, drained = false"
+        );
+
+        let drained_secs = effective_closed_timeout_secs(true, false, t0, stopped_at, 43200, 240);
+        assert_eq!(drained_secs, 240);
+        let drained = ClientStateClosed {
+            ts: t0 + Duration::from_secs(240),
+            reason: CloseReason::TimedOut,
+            is_drained: true,
+            timeout_secs: drained_secs,
+        };
+        assert_eq!(
+            drained.error_code().message(),
+            "timed out after 240 secs, drained = true"
+        );
     }
 }

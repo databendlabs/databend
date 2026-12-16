@@ -41,6 +41,7 @@ use log::info;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
@@ -172,6 +173,7 @@ pub struct Executor {
     pub state: ExecuteState,
     pub(super) last_session_conf: Option<HttpSessionConf>,
     pub(super) txn_saved: bool,
+    pub(super) stopped_notify: Option<Arc<Notify>>,
 }
 
 // ExecutorSessionState is used to record the session state when the query is stopped.
@@ -351,17 +353,25 @@ impl Executor {
 
     pub(super) fn stopped_at(&self) -> Option<Instant> {
         match &self.state {
-            Starting(_) | Running(_) => None,
             Stopped(s) => Some(s.stopped_at),
+            Starting(_) | Running(_) => None,
         }
     }
 
     pub fn fail_to_start(this: &Arc<Mutex<Executor>>, stopped: ExecuteStopped) {
-        let mut guard = this.lock();
-        if let Starting(_) = &guard.state {
-            // Publish the failed transaction state before any page can return it.
-            stopped.session_state.txn_manager.lock().set_fail();
-            guard.state = Stopped(Box::new(stopped));
+        let notify = {
+            let mut guard = this.lock();
+            if let Starting(_) = &guard.state {
+                // Publish the failed transaction state before any page can return it.
+                stopped.session_state.txn_manager.lock().set_fail();
+                guard.state = Stopped(Box::new(stopped));
+                guard.stopped_notify.take()
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
     }
 
@@ -443,6 +453,11 @@ impl Executor {
         );
         guard.state = Stopped(Box::new(state));
         guard.save_active_txn();
+        let notify = guard.stopped_notify.take();
+        drop(guard);
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 }
 

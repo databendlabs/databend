@@ -263,6 +263,7 @@ impl HttpQueryManager {
     fn schedule_query_expiration(self: &Arc<Self>, query: &Arc<HttpQuery>) {
         let self_clone = self.clone();
         let query_id_clone = query.id.clone();
+        let timeout_notify = query.timeout_notify.clone();
 
         // downgrade to weak reference
         // it may cannot destroy with final or kill when we hold ref of Arc<HttpQuery>
@@ -276,7 +277,7 @@ impl HttpQueryManager {
                         None => {
                             break;
                         }
-                        Some(query) => query.check_timeout().await,
+                        Some(query) => query.check_timeout(),
                     };
 
                     match expire_res {
@@ -287,7 +288,10 @@ impl HttpQueryManager {
                                 .ok();
                         }
                         TimeoutResult::Sleep(t) => {
-                            sleep(t).await;
+                            tokio::select! {
+                                _ = sleep(t) => {}
+                                _ = timeout_notify.notified() => {}
+                            }
                         }
                         TimeoutResult::Remove => {
                             let mut queries = self_clone.queries.write();
@@ -314,7 +318,7 @@ impl HttpQueryManager {
         let (query, closed_state) = self.queries.write().close(query_id, reason, now, ctx)?;
         if let Some(q) = &query {
             if let Some(st) = closed_state {
-                q.kill(st.error_code(q.result_timeout_secs)).await;
+                q.kill(st.error_code()).await;
             }
         }
         Ok(query)
