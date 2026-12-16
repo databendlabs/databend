@@ -30,10 +30,9 @@ use databend_storages_common_io::ReadSettings;
 
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
-use crate::operations::ClusterStatsGenType;
+use crate::operations::CompactAssemblyMeta;
 use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
-use crate::operations::SerializeBlock;
 use crate::operations::SerializeDataMeta;
 
 pub struct CompactSource {
@@ -108,7 +107,7 @@ impl PrefetchAsyncSource for CompactSource {
                 Box::new(CompactSourceMeta::Concat {
                     read_res,
                     metas: task.blocks.clone(),
-                    index: task.index.clone(),
+                    outputs: task.outputs.clone(),
                     virtual_column_layout: task.virtual_column_layout.clone(),
                 })
             }
@@ -153,9 +152,10 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
             CompactSourceMeta::Concat {
                 read_res,
                 metas,
-                index,
+                outputs,
                 virtual_column_layout,
             } => {
+                let sources = metas.clone();
                 let blocks = read_res
                     .into_iter()
                     .zip(metas)
@@ -179,20 +179,14 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                // concat blocks.
+                // The sources in order; the assembly puts them in layout order and cuts them.
                 let block = DataBlock::concat(&blocks)?;
-
-                let meta = Box::new(SerializeDataMeta::SerializeBlock(
-                    SerializeBlock::create_with_virtual_layout(
-                        index,
-                        ClusterStatsGenType::Generally,
-                        0,
-                        0,
-                        virtual_column_layout,
-                    ),
-                ));
-                let new_block = block.add_meta(Some(meta))?;
-                Ok(vec![new_block])
+                let meta = Box::new(CompactAssemblyMeta {
+                    outputs,
+                    virtual_column_layout,
+                    sources,
+                });
+                Ok(vec![block.add_meta(Some(meta))?])
             }
             CompactSourceMeta::Extras(extra) => {
                 let meta = Box::new(SerializeDataMeta::CompactExtras(extra));

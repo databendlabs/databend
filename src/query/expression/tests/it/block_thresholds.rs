@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::even_pieces;
 
 fn default_thresholds() -> BlockThresholds {
     BlockThresholds::new(1000, 1_000_000, 100_000, 4)
@@ -257,4 +259,50 @@ fn test_recluster_output_thresholds_never_below_table() {
     let out = t.recluster_output_thresholds(2_000, 1);
     assert_eq!(out.min_rows_per_block, 1_600);
     assert_eq!(out.min_bytes_per_block, 800_000);
+}
+
+#[test]
+fn test_even_pieces() {
+    // Blocks: target 100, at least 80 a piece.
+    assert_eq!(even_pieces(0, 100, 80), 1);
+    assert_eq!(even_pieces(79, 100, 80), 1);
+    assert_eq!(even_pieces(130, 100, 80), 1);
+    assert_eq!(even_pieces(159, 100, 80), 1);
+    assert_eq!(even_pieces(160, 100, 80), 2);
+    assert_eq!(even_pieces(239, 100, 80), 2);
+    assert_eq!(even_pieces(250, 100, 80), 3);
+
+    // Segments: target and least alike, so every piece is in [B, 2B).
+    let b = 4;
+    for (total, pieces) in [(1, 1), (3, 1), (4, 1), (7, 1), (8, 2), (11, 2), (12, 3)] {
+        assert_eq!(even_pieces(total, b, b), pieces, "{total}");
+    }
+    for total in b..10 * b {
+        let pieces = even_pieces(total, b, b);
+        assert!(total.div_ceil(pieces) < 2 * b, "{total}");
+        assert!(total / pieces >= b, "{total}");
+    }
+}
+
+#[test]
+fn test_compact_split() {
+    let t = default_thresholds();
+    // Rows decide: 1700 rows of little bytes, two blocks of 850.
+    assert_eq!(t.compact_split(BlockSize::new(1700, 1000, 0)), (2, false));
+    assert_eq!(t.compact_split(BlockSize::new(1500, 1000, 0)), (1, false));
+    // Bytes decide when they are the larger share, whatever the rows.
+    assert_eq!(
+        t.compact_split(BlockSize::new(130, 1_700_000, 0)),
+        (2, true)
+    );
+    assert_eq!(
+        t.compact_split(BlockSize::new(130, 1_500_000, 0)),
+        (1, true)
+    );
+    assert_eq!(
+        t.compact_split(BlockSize::new(800, 2_500_000, 0)),
+        (3, true)
+    );
+    // Never more blocks than rows.
+    assert_eq!(t.compact_split(BlockSize::new(2, 9_000_000, 0)), (2, true));
 }

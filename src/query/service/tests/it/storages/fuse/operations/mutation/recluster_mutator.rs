@@ -559,7 +559,9 @@ async fn test_removed_segments_match_selected_blocks() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = ReclusterFixture::setup(1000).await?;
-    let thresholds = BlockThresholds::default();
+    // Three one-row blocks add up to a full block (3 rows), which recluster writes from
+    // small level-0 blocks; fewer rows are left to compaction.
+    let thresholds = BlockThresholds::new(3, 1 << 30, 1 << 30, 1000);
     let blocks = [(1, 3), (2, 4), (4, 5)]
         .map(|(min, max)| vec![make_recluster_block(0, min, max, 0, 1, 1, 1)]);
     let segments = fixture

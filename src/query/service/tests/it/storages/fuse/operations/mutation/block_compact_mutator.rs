@@ -298,7 +298,7 @@ pub async fn verify_compact_tasks(
                 }
             }
             CompactBlockPartInfo::CompactTaskInfo(task) => {
-                compact_segment_indices.insert(task.index.segment_idx);
+                compact_segment_indices.extend(task.outputs.iter().map(|index| index.segment_idx));
                 actual_blocks_number += task.blocks.len();
                 for b in &task.blocks {
                     actual_block_ids.insert(b.location.clone());

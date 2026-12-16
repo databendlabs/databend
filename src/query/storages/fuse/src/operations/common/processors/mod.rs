@@ -30,6 +30,7 @@ pub use recluster_inverted_index_merge::ReclusterIndexMergeState;
 pub use recluster_inverted_index_merge::ReclusterIndexOutput;
 pub use recluster_inverted_index_merge::ReclusterIndexRowRange;
 pub use recluster_inverted_index_merge::TransformReclusterIndexMerge;
+pub use recluster_inverted_index_merge::index_merge_writer_budget;
 mod transform_serialize_block;
 mod transform_serialize_segment;
 mod transform_vector_cluster;

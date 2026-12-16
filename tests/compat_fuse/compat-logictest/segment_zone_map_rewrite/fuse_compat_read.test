@@ -26,19 +26,26 @@ INSERT INTO compat_segment_zone_map VALUES (31, 'k'), (33, 'm')
 statement ok
 INSERT INTO compat_segment_zone_map VALUES (32, 'l'), (34, 'n')
 
-# FINAL merges everything that is left into one block and refreshes after it.
+# Recluster merges small blocks of level 0 only once they add up to a full block, and
+# leaves smaller ones to compaction: the six rows of level 0, two of them written by the
+# older query, make one under row_per_block 7.
+statement ok
+ALTER TABLE compat_segment_zone_map SET OPTIONS (row_per_block = 7)
+
+# FINAL merges them into one block and refreshes after it; the zone map covers this
+# segment and the two that the first reclusters wrote.
 statement ok
 OPTIMIZE TABLE compat_segment_zone_map RECLUSTER FINAL
 
 query BI
 SELECT segment_zone_map_location IS NOT NULL, segment_count FROM fuse_snapshot('default', 'compat_segment_zone_map') ORDER BY timestamp DESC LIMIT 1
 ----
-1 1
+1 3
 
 query T
 EXPLAIN SELECT id FROM compat_segment_zone_map WHERE id = 100
 ----
-<slt:ignore>zone map pruning: 1 to 0<slt:ignore>
+<slt:ignore>zone map pruning: 3 to 0<slt:ignore>
 
 query IT
 SELECT id, label FROM compat_segment_zone_map WHERE id = 1 OR id = 34 ORDER BY id

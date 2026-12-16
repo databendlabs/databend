@@ -54,14 +54,15 @@ select count(),sum(a) from t_compact_0
 statement ok
 alter table t_compact_0 cluster by(abs(a))
 
-# test compact and recluster
+# The blocks are full, so compaction leaves them; the snapshot count includes the one
+# ALTER TABLE CLUSTER BY wrote.
 statement ok
 optimize table t_compact_0 compact
 
 query I
 select count() from fuse_snapshot('default', 't_compact_0')
 ----
-6
+5
 
 query II
 select count(),sum(a) from t_compact_0

@@ -36,10 +36,12 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
+use databend_common_storages_fuse::operations::CompactIndexMerger;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
 use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
 use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
+use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
@@ -191,19 +193,32 @@ impl IPhysicalPlan for CompactSource {
                 stream_ctx.clone(),
             )
         });
-        add_aggregate_state_reaggregate_transform(
+        let reaggregates = add_aggregate_state_reaggregate_transform(
             &mut builder.main_pipeline,
             table.engine(),
             table.schema().as_ref(),
         )?;
 
-        // sort
-        let cluster_stats_gen = table.cluster_gen_for_append(
+        // Re-aggregation merges rows, so the outputs have no lineage and index them again.
+        let index_merger = if reaggregates {
+            None
+        } else {
+            CompactIndexMerger::try_create(
+                builder.ctx.clone(),
+                table,
+                self.table_meta_timestamps,
+                max_threads,
+            )?
+        };
+        let cluster_stats_gen = table.cluster_gen_for_compact(
             builder.ctx.clone(),
             &mut builder.main_pipeline,
             thresholds,
-            None,
+            index_merger.clone(),
         )?;
+        // Spread the blocks a task writes over the serializers.
+        let serializers = builder.main_pipeline.output_len().max(max_threads);
+        builder.main_pipeline.resize(serializers, true)?;
         builder.main_pipeline.add_transform(|input, output| {
             let proc = TransformSerializeBlock::try_create(
                 builder.ctx.clone(),
@@ -216,6 +231,12 @@ impl IPhysicalPlan for CompactSource {
             )?;
             proc.into_processor()
         })?;
+        if index_merger.is_some() {
+            builder.main_pipeline.try_resize(1)?;
+            builder
+                .main_pipeline
+                .add_accumulating_transformer(TransformCompactIndexJoin::default);
+        }
 
         if is_lazy {
             builder.main_pipeline.try_resize(1)?;

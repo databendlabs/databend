@@ -31,6 +31,11 @@ INSERT INTO compat_segment_zone_map_old VALUES (6, 'foxtrot', 6.5, 6000.25, '202
 statement ok
 INSERT INTO compat_segment_zone_map_old VALUES (7, 'golf', 7.5, 7000.25, '2024-07-01 00:00:00', '2024-07-01', 70), (9, 'india', 9.5, 9000.25, '2024-09-01 00:00:00', '2024-09-01', NULL);
 
+# Recluster merges small blocks of level 0 only once they add up to a full block, and
+# leaves smaller ones to compaction: the nine rows make one under row_per_block 10.
+statement ok
+ALTER TABLE compat_segment_zone_map_old SET OPTIONS (row_per_block = 10);
+
 statement ok
 OPTIMIZE TABLE compat_segment_zone_map_old RECLUSTER FINAL;
 
