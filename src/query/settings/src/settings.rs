@@ -717,4 +717,31 @@ mod tests {
         assert_eq!(settings.get_max_threads()?, 8);
         Ok(())
     }
+
+    #[test]
+    fn test_http_handler_result_timeout_secs_layer_precedence() -> Result<()> {
+        let key = "http_handler_result_timeout_secs";
+        let timeout = |level, secs| ChangeValue {
+            level,
+            value: UserSettingValue::UInt64(secs),
+        };
+
+        // Fallback default when neither changes nor [query.settings] configs are present.
+        let settings = settings_with_configs(HashMap::new());
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 60);
+
+        // Global setting overrides the fallback default.
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 120);
+
+        // [query.settings] config takes precedence over global, and session overrides config.
+        let configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(300))]);
+        let settings = settings_with_configs(configs);
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Session, 3600));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 3600);
+        Ok(())
+    }
 }

@@ -682,16 +682,17 @@ pub struct ClientStateClosed {
     ts: Instant,
     pub reason: CloseReason,
     is_drained: bool,
+    timeout_secs: u64,
 }
 
 impl ClientStateClosed {
-    pub(crate) fn error_code(&self, timeout: u64) -> ErrorCode {
+    pub(crate) fn error_code(&self) -> ErrorCode {
         match self.reason {
             CloseReason::Finalized => ErrorCode::ClosedQuery("closed by client"),
             CloseReason::Canceled => ErrorCode::QueryCanceledByClient("canceled by client"),
             CloseReason::TimedOut => ErrorCode::QueryResultTimeout(format!(
-                "timed out after {timeout} secs, drained = {}",
-                self.is_drained
+                "timed out after {} secs, drained = {}",
+                self.timeout_secs, self.is_drained
             )),
         }
     }
@@ -778,20 +779,10 @@ impl HttpQuery {
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
         http_ctx.try_set_worksheet_session(&req.session).await?;
-        let server_result_timeout_secs = match http_ctx
+        let server_result_timeout_secs = http_ctx
             .session
             .get_settings()
-            .changes()
-            .get("http_handler_result_timeout_secs")
-        {
-            Some(change) => change.value.as_u64()?,
-            None => {
-                GlobalConfig::instance()
-                    .query
-                    .common
-                    .http_handler_result_timeout_secs
-            }
-        };
+            .get_http_handler_result_timeout_secs()?;
         let (session, ctx) = http_ctx
             .create_session(&req.session, SessionType::HTTPQuery)
             .await?;
@@ -863,17 +854,12 @@ impl HttpQuery {
         })
     }
 
-    fn effective_result_timeout_secs(
-        &self,
-        state: &ResponseState,
-        data: Option<&ResponseData>,
-    ) -> u64 {
-        let is_drained = data.is_none_or(|d| d.next_page_no.is_none());
+    fn effective_result_timeout_secs(&self, data: Option<&ResponseData>) -> u64 {
         let has_active_cursor = data.is_some_and(|d| d.next_page_no.is_some_and(|n| n > 0));
-        if is_drained || (state.state.is_stopped() && !has_active_cursor) {
-            self.stopped_result_timeout_secs
-        } else {
+        if has_active_cursor {
             self.result_timeout_secs
+        } else {
+            self.stopped_result_timeout_secs
         }
     }
 
@@ -883,7 +869,7 @@ impl HttpQuery {
         let data = Some(self.get_page(page_no).await?);
         let state = self.get_state();
         let session = self.get_response_session().await?;
-        let result_timeout_secs = self.effective_result_timeout_secs(&state, data.as_ref());
+        let result_timeout_secs = self.effective_result_timeout_secs(data.as_ref());
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -1125,15 +1111,31 @@ impl HttpQuery {
     }
 
     pub fn mark_closed(&self, reason: CloseReason) -> Option<ClientStateClosed> {
+        let stopped_at = matches!(reason, CloseReason::TimedOut)
+            .then(|| self.execute_state.lock().stopped_at())
+            .flatten();
         let closed = {
             let mut t = self.client_state.lock();
             match *t {
                 ClientState::Closed(_) => None,
-                ClientState::LastAccess { is_drained, .. } => {
+                ClientState::LastAccess {
+                    ts,
+                    is_drained,
+                    has_active_cursor,
+                    ..
+                } => {
                     let st = ClientStateClosed {
                         ts: Instant::now(),
                         is_drained,
                         reason,
+                        timeout_secs: effective_closed_timeout_secs(
+                            is_drained,
+                            has_active_cursor,
+                            ts,
+                            stopped_at,
+                            self.result_timeout_secs,
+                            self.stopped_result_timeout_secs,
+                        ),
                     };
                     *t = ClientState::Closed(st);
                     Some(st)
@@ -1214,6 +1216,27 @@ impl HttpQuery {
     }
 }
 
+fn effective_closed_timeout_secs(
+    is_drained: bool,
+    has_active_cursor: bool,
+    ts: Instant,
+    stopped_at: Option<Instant>,
+    result_timeout_secs: u64,
+    stopped_result_timeout_secs: u64,
+) -> u64 {
+    let capped = is_drained
+        || (!has_active_cursor
+            && stopped_at.is_some_and(|s| {
+                ts.max(s) + Duration::from_secs(stopped_result_timeout_secs)
+                    < ts + Duration::from_secs(result_timeout_secs)
+            }));
+    if capped {
+        stopped_result_timeout_secs
+    } else {
+        result_timeout_secs
+    }
+}
+
 fn check_timeout_state(
     client_state: ClientState,
     stopped_at: Option<Instant>,
@@ -1287,6 +1310,7 @@ mod tests {
     use super::TimeoutResult;
     use super::TxnState;
     use super::check_timeout_state;
+    use super::effective_closed_timeout_secs;
     use crate::servers::HttpHandlerKind;
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
@@ -1550,6 +1574,7 @@ mod tests {
             ts: t0,
             reason: CloseReason::Finalized,
             is_drained: true,
+            timeout_secs: 240,
         });
         assert_eq!(
             check_timeout_state(finalized, None, 43200, 240, 10, t0),
@@ -1576,6 +1601,7 @@ mod tests {
                 ts: t0,
                 reason,
                 is_drained: false,
+                timeout_secs: 240,
             });
             assert_eq!(
                 check_timeout_state(closed, None, 43200, 240, 10, t0),
@@ -1665,5 +1691,48 @@ mod tests {
             ..
         }));
         assert!(!state.update_access(t0 + Duration::from_secs(5), false, true, false));
+    }
+
+    #[test]
+    fn closed_timeout_error_reports_applied_timeout_secs() {
+        let t0 = Instant::now();
+        let stopped_at = Some(t0 + Duration::from_secs(10));
+
+        // Running or active multi-page cursor uses the full session timeout.
+        assert_eq!(
+            effective_closed_timeout_secs(false, false, t0, None, 43200, 240),
+            43200
+        );
+        assert_eq!(
+            effective_closed_timeout_secs(false, true, t0, stopped_at, 43200, 240),
+            43200
+        );
+
+        // Stopped without an active cursor or drained uses the post-stop cap.
+        let capped_secs = effective_closed_timeout_secs(false, false, t0, stopped_at, 43200, 240);
+        assert_eq!(capped_secs, 240);
+        let closed = ClientStateClosed {
+            ts: t0 + Duration::from_secs(250),
+            reason: CloseReason::TimedOut,
+            is_drained: false,
+            timeout_secs: capped_secs,
+        };
+        assert_eq!(
+            closed.error_code().message(),
+            "timed out after 240 secs, drained = false"
+        );
+
+        let drained_secs = effective_closed_timeout_secs(true, false, t0, stopped_at, 43200, 240);
+        assert_eq!(drained_secs, 240);
+        let drained = ClientStateClosed {
+            ts: t0 + Duration::from_secs(240),
+            reason: CloseReason::TimedOut,
+            is_drained: true,
+            timeout_secs: drained_secs,
+        };
+        assert_eq!(
+            drained.error_code().message(),
+            "timed out after 240 secs, drained = true"
+        );
     }
 }

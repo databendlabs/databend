@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use databend_common_ast::parser::Dialect;
 use databend_common_base::base::BuildInfoRef;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::GeometryDataType;
@@ -602,7 +603,16 @@ impl Settings {
     }
 
     pub fn get_http_handler_result_timeout_secs(&self) -> Result<u64> {
-        self.try_get_u64("http_handler_result_timeout_secs")
+        const KEY: &str = "http_handler_result_timeout_secs";
+        match self.changes.get(KEY) {
+            Some(v) => v.value.as_u64(),
+            None => match self.configs.get(KEY) {
+                Some(v) => v.as_u64(),
+                None => Ok(GlobalConfig::try_get_instance()
+                    .map(|conf| conf.query.common.http_handler_result_timeout_secs)
+                    .unwrap_or(60)),
+            },
+        }
     }
 
     pub fn get_query_result_cache_ttl_secs(&self) -> Result<u64> {
