@@ -822,6 +822,22 @@ SELECT grouping(get(j, 'x')), get(get(j, 'x'), 'y') FROM p GROUP BY GROUPING SET
 1 NULL
 1 NULL
 
+# The same in a subquery.
+query IT rowsort
+SELECT grouping(get(j, 'x')), (SELECT get(get(j, 'x'), 'y') FROM numbers(1)) FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
+----
+0 7
+0 8
+1 NULL
+1 NULL
+
+query T rowsort
+SELECT (SELECT get(get(j, 'x'), 'y') FROM numbers(1)) FROM p GROUP BY ROLLUP(get(j, 'x'))
+----
+7
+8
+NULL
+
 query TT rowsort
 SELECT get(j, 'x') AS k, get(k, 'y') FROM p GROUP BY GROUPING SETS ((get(j, 'x')), (j))
 ----

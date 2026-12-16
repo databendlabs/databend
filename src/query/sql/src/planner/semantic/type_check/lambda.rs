@@ -815,7 +815,7 @@ where A: super::TypeCheckAdapter
 /// inherited too: a body in a policy is a part of it, and a column it refers
 /// to must not have the policy applied again, which would bind the policy
 /// without end.
-struct LambdaBodyState<'a> {
+pub(super) struct LambdaBodyState<'a> {
     aliases: AliasLookup<'a>,
     select_items: Option<SelectItems<'a>>,
     in_aggregate_function: bool,
@@ -825,7 +825,7 @@ struct LambdaBodyState<'a> {
 }
 
 impl<'a> LambdaBodyState<'a> {
-    fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
+    pub(super) fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
         Self {
             aliases: std::mem::replace(&mut checker.aliases, AliasLookup::all(&[])),
             select_items: checker.select_items.take(),
@@ -838,7 +838,7 @@ impl<'a> LambdaBodyState<'a> {
         }
     }
 
-    fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
+    pub(super) fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
         checker.aliases = self.aliases;
         checker.select_items = self.select_items;
         checker.in_aggregate_function = self.in_aggregate_function;

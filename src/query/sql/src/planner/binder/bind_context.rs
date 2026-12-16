@@ -529,9 +529,9 @@ pub struct GroupingKeyScope {
     /// Input symbols owned by this SELECT, excluding later lambda parameters.
     /// Known from the SELECT list on.
     pub input_columns: crate::ColumnSet,
-    /// The keys of grouping sets by what they are written as, which the
-    /// nodes after the aggregate are matched against, see
-    /// `type_check/grouping_key/identity.rs`. `None` for ordinary keys.
+    /// The keys by what they are written as, which the nodes after the
+    /// aggregate are matched against, see
+    /// `type_check/grouping_key/identity.rs`. `None` until the keys are bound.
     pub key_identities: Option<Arc<crate::GroupingKeyIdentities>>,
 }
 
