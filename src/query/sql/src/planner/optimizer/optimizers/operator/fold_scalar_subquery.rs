@@ -18,7 +18,9 @@ use async_recursion::async_recursion;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionKind;
+use databend_common_expression::Scalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
@@ -40,6 +42,9 @@ use crate::plans::Limit;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
+
+/// Largest folded value kept as a plan constant.
+const MAX_FOLDED_SCALAR_BYTES: usize = 64 * 1024;
 
 /// Fold small, deterministic, read-only uncorrelated scalar subqueries (the right child of
 /// unconditional `LeftSingle` joins produced by `SubqueryDecorrelatorOptimizer`) into
@@ -165,12 +170,26 @@ impl FoldScalarSubqueryOptimizer {
             return Ok(None);
         };
 
-        let Some(value) = executor
-            .execute_scalar_subquery(planned, metadata.clone(), sym, &source_tables)
-            .await?
-        else {
+        let blocks = match executor
+            .execute_planned_query(planned, metadata.clone(), &[sym])
+            .await
+        {
+            Ok(Some(blocks)) => blocks,
+            Ok(None) => return Ok(None),
+            // A failed attempt falls back to the join unless the statement itself was aborted.
+            Err(err) => {
+                return match table_ctx.check_aborting() {
+                    Ok(()) => Ok(None),
+                    Err(_) => Err(err),
+                };
+            }
+        };
+        let Some(value) = extract_single_scalar(&blocks) else {
             return Ok(None);
         };
+        if value.as_ref().memory_size() > MAX_FOLDED_SCALAR_BYTES {
+            return Ok(None);
+        }
 
         let target_type = metadata.read().column(sym).data_type().wrap_nullable();
         metadata.write().add_folded_source_tables(&source_tables);
@@ -338,6 +357,22 @@ fn scalar_is_foldable(expr: &ScalarExpr) -> bool {
     }
 }
 
+/// The value of a `Limit(2)` scalar subquery: NULL for no rows, the value for one row, and
+/// `None` for more rows, which keeps the cardinality error at execution.
+fn extract_single_scalar(blocks: &[DataBlock]) -> Option<Scalar> {
+    let mut rows = blocks.iter().filter(|block| block.num_rows() > 0);
+    let Some(block) = rows.next() else {
+        return Some(Scalar::Null);
+    };
+    if block.num_rows() > 1 || rows.next().is_some() {
+        return None;
+    }
+    block
+        .get_by_offset(0)
+        .index(0)
+        .map(|scalar| scalar.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::any::Any;
@@ -347,12 +382,14 @@ mod tests {
     use databend_common_catalog::table::Table;
     use databend_common_catalog::table_context::TableContextSettings;
     use databend_common_exception::ErrorCode;
-    use databend_common_expression::DataBlock;
-    use databend_common_expression::Scalar;
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchemaRefExt;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::number::NumberColumn;
     use databend_common_meta_app::schema::TableInfo;
     use databend_common_meta_app::schema::TableMeta;
     use databend_common_sql_test_support::LiteTableContext;
@@ -379,7 +416,7 @@ mod tests {
 
     struct MockScalarExecutor {
         calls: AtomicUsize,
-        result: Result<Option<Scalar>>,
+        result: Result<Option<Vec<DataBlock>>>,
     }
 
     #[async_trait::async_trait]
@@ -388,20 +425,19 @@ mod tests {
             unreachable!()
         }
 
-        async fn execute_scalar_subquery(
+        async fn execute_planned_query(
             &self,
             _planned: PlannedQuery,
             _metadata: MetadataRef,
-            _output_column: Symbol,
-            _source_tables: &[crate::IndexType],
-        ) -> Result<Option<Scalar>> {
+            _output_columns: &[Symbol],
+        ) -> Result<Option<Vec<DataBlock>>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.result.clone()
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_fold_scalar_subquery_abort_and_fallback() -> Result<()> {
+    async fn test_fold_scalar_subquery_falls_back() -> Result<()> {
         let ctx = LiteTableContext::create().await?;
         let metadata = Metadata::default_ref();
         let make_scan = |col_name: &str| {
@@ -460,7 +496,7 @@ mod tests {
             Arc::new(right),
         );
 
-        // 1. Non-abort `Ok(None)` leaves the join untouched and records no folded source tables.
+        // A declined execution leaves the join untouched and records no folded source tables.
         let skip_mock = Arc::new(MockScalarExecutor {
             calls: AtomicUsize::new(0),
             result: Ok(None),
@@ -477,23 +513,42 @@ mod tests {
         assert!(!is_constant_dummy_scan(unchanged.right_child()));
         assert!(metadata.read().folded_source_table_indexes().is_empty());
 
-        // 2. Abort error propagates out of FoldScalarSubqueryOptimizer.
-        let abort_mock = Arc::new(MockScalarExecutor {
+        // A failed execution of a statement that is not aborted does not fail planning.
+        let err_mock = Arc::new(MockScalarExecutor {
             calls: AtomicUsize::new(0),
-            result: Err(ErrorCode::AbortedQuery("killed")),
+            result: Err(ErrorCode::PermissionDenied("denied")),
         });
         let opt_ctx =
             OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
-                .set_sample_executor(Some(abort_mock.clone()))
+                .set_sample_executor(Some(err_mock.clone()))
                 .clone();
         opt_ctx.set_output_columns(Some(ColumnSet::from([left_sym, right_sym])));
-        let err = FoldScalarSubqueryOptimizer::new(opt_ctx)
+        let unchanged = FoldScalarSubqueryOptimizer::new(opt_ctx)
             .optimize(single_join)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(abort_mock.calls.load(Ordering::SeqCst), 1);
+            .await?;
+        assert_eq!(err_mock.calls.load(Ordering::SeqCst), 1);
+        assert!(!is_constant_dummy_scan(unchanged.right_child()));
 
         Ok(())
+    }
+
+    fn i64_block(values: &[i64]) -> DataBlock {
+        let col = Column::Number(NumberColumn::Int64(values.to_vec().into()));
+        DataBlock::new(vec![BlockEntry::Column(col)], values.len())
+    }
+
+    #[test]
+    fn test_extract_single_scalar() {
+        assert_eq!(extract_single_scalar(&[]), Some(Scalar::Null));
+        assert_eq!(extract_single_scalar(&[i64_block(&[])]), Some(Scalar::Null));
+        assert_eq!(
+            extract_single_scalar(&[i64_block(&[]), i64_block(&[42])]),
+            Some(Scalar::Number(NumberScalar::Int64(42)))
+        );
+        assert_eq!(extract_single_scalar(&[i64_block(&[1, 2])]), None);
+        assert_eq!(
+            extract_single_scalar(&[i64_block(&[1]), i64_block(&[2])]),
+            None
+        );
     }
 }

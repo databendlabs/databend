@@ -16,7 +16,7 @@
 databend_common_tracing::register_module_tag!("[QUERY-CTX]");
 
 mod context;
-pub(crate) mod state;
+mod state;
 mod table;
 
 use std::any::Any;

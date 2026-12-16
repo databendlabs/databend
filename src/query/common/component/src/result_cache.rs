@@ -46,10 +46,6 @@ impl ResultCacheState {
         shas
     }
 
-    pub fn replace_partitions_shas(&self, shas: Vec<String>) {
-        *self.partitions_shas.write().unwrap() = shas;
-    }
-
     pub fn add_cache_key_extra(&self, extra: String) {
         let mut extras = self.cache_key_extras.write().unwrap();
         if !extras.contains(&extra) {
@@ -61,10 +57,6 @@ impl ResultCacheState {
         let mut extras = self.cache_key_extras.read().unwrap().clone();
         extras.sort();
         extras
-    }
-
-    pub fn replace_cache_key_extras(&self, extras: Vec<String>) {
-        *self.cache_key_extras.write().unwrap() = extras;
     }
 
     pub fn cacheable(&self) -> bool {

@@ -19,10 +19,8 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::QuerySpecificValues;
-use databend_common_expression::Scalar;
 
 use crate::DefinitionScope;
-use crate::IndexType;
 use crate::MetadataRef;
 use crate::Symbol;
 use crate::optimizer::ir::PlannedQuery;
@@ -46,16 +44,15 @@ pub trait QueryExecutor: Send + Sync {
         self.execute_query_with_sql_string(sql).await
     }
 
-    /// Execute a locally-planned scalar subquery bounded by `Limit(2)` and return its folded
-    /// scalar value (`Some(Scalar::Null)` for 0 rows, `Some(val)` for 1 row), or `None` when
-    /// folding should be skipped (e.g. >1 rows, over scan budget, privilege failure, or error).
-    async fn execute_scalar_subquery(
+    /// Execute a locally planned query while planning and return its blocks projected to
+    /// `output_columns`, or `None` when the executor declines to run it, e.g. because reading
+    /// it would exceed the planning-time budget.
+    async fn execute_planned_query(
         &self,
         _planned: PlannedQuery,
         _metadata: MetadataRef,
-        _output_column: Symbol,
-        _source_tables: &[IndexType],
-    ) -> Result<Option<Scalar>> {
+        _output_columns: &[Symbol],
+    ) -> Result<Option<Vec<DataBlock>>> {
         Ok(None)
     }
 }
@@ -95,15 +92,14 @@ impl QueryExecutor for RecordingQueryExecutor {
         self.inner.execute_query_in_scope(sql, scope).await
     }
 
-    async fn execute_scalar_subquery(
+    async fn execute_planned_query(
         &self,
         planned: PlannedQuery,
         metadata: MetadataRef,
-        output_column: Symbol,
-        source_tables: &[IndexType],
-    ) -> Result<Option<Scalar>> {
+        output_columns: &[Symbol],
+    ) -> Result<Option<Vec<DataBlock>>> {
         self.inner
-            .execute_scalar_subquery(planned, metadata, output_column, source_tables)
+            .execute_planned_query(planned, metadata, output_columns)
             .await
     }
 }

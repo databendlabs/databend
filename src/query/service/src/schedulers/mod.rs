@@ -13,7 +13,6 @@
 // limitations under the License.
 
 mod fragments;
-mod scalar_subquery;
 mod scheduler;
 
 pub use fragments::*;

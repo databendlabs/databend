@@ -15,22 +15,27 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Scalar;
+use databend_common_sql::BindContext;
 use databend_common_sql::DefinitionScope;
-use databend_common_sql::IndexType;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::Planner;
 use databend_common_sql::Symbol;
 use databend_common_sql::optimizer::ir::PlannedQuery;
+use databend_common_sql::optimizer::ir::QueryPlan;
 use databend_common_sql::planner::QueryExecutor;
+use databend_common_sql::plans::Plan;
 use futures_util::TryStreamExt;
+use parking_lot::RwLock;
 
+use crate::interpreters::Accessor;
 use crate::interpreters::InterpreterFactory;
 use crate::interpreters::common::QueryFinishHooks;
 use crate::physical_plans::PhysicalPlan;
+use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::build_broadcast_plans;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::PipelineBuilder;
@@ -39,13 +44,17 @@ use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelinePullingExecutor;
 use crate::schedulers::Fragmenter;
 use crate::schedulers::QueryFragmentsActions;
-use crate::schedulers::scalar_subquery::eval_scalar_subquery;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextRuntimeFilter;
 use crate::sessions::TableContextSettings;
 use crate::sql::ColumnBinding;
 use crate::stream::PullingExecutorStream;
+
+/// Planning-time execution only runs plans that read at most this much after pruning.
+const MAX_PLANNING_READ_PARTITIONS: usize = 16;
+const MAX_PLANNING_READ_ROWS: usize = 1_000_000;
+const MAX_PLANNING_READ_BYTES: usize = 64 * 1024 * 1024;
 
 /// Build query pipeline from physical plan.
 /// If plan is distributed plan it will build_distributed_pipeline
@@ -207,13 +216,75 @@ impl QueryExecutor for ServiceQueryExecutor {
         result
     }
 
-    async fn execute_scalar_subquery(
+    async fn execute_planned_query(
         &self,
         planned: PlannedQuery,
         metadata: MetadataRef,
-        output_column: Symbol,
-        source_tables: &[IndexType],
-    ) -> Result<Option<Scalar>> {
-        eval_scalar_subquery(&self.ctx, planned, metadata, output_column, source_tables).await
+        output_columns: &[Symbol],
+    ) -> Result<Option<Vec<DataBlock>>> {
+        if self.ctx.is_nested_execution_forbidden() {
+            return Ok(None);
+        }
+        let ctx = QueryContext::create_from(&self.ctx);
+        let query = Plan::Query {
+            s_expr: Box::new(QueryPlan::Planned(planned.clone())),
+            metadata: metadata.clone(),
+            bind_context: Box::new(BindContext::new()),
+            rewrite_kind: None,
+            formatted_ast: None,
+            ignore_result: false,
+        };
+        Accessor::create(ctx.clone()).check(&query).await?;
+
+        let metadata = Arc::new(RwLock::new(metadata.read().clone()));
+        let mut builder = PhysicalPlanBuilder::new(metadata, ctx.clone(), false);
+        let required = output_columns.iter().copied().collect();
+        let plan = builder.build_query(&planned, required).await?;
+        if !within_planning_read_budget(&plan) {
+            return Ok(None);
+        }
+
+        let schema = plan.output_schema()?;
+        let offsets = output_columns
+            .iter()
+            .map(|column| schema.index_of(&column.to_string()))
+            .collect::<Result<Vec<_>>>()?;
+        let blocks = ServiceQueryExecutor::new(ctx)
+            .execute_query_with_physical_plan(&plan)
+            .await?;
+        let blocks = blocks
+            .into_iter()
+            .map(|block| {
+                let entries = offsets
+                    .iter()
+                    .map(|&i| block.get_by_offset(i).clone())
+                    .collect();
+                DataBlock::new(entries, block.num_rows())
+            })
+            .collect();
+        Ok(Some(blocks))
     }
+}
+
+fn within_planning_read_budget(plan: &PhysicalPlan) -> bool {
+    if plan.is_distributed_plan() {
+        return false;
+    }
+    let mut sources = Vec::new();
+    plan.get_all_data_source(&mut sources);
+    let (mut parts, mut rows, mut bytes) = (0usize, 0usize, 0usize);
+    for (_, source) in &sources {
+        if matches!(
+            source.parts.kind,
+            PartitionsShuffleKind::BroadcastCluster | PartitionsShuffleKind::BroadcastWarehouse
+        ) {
+            return false;
+        }
+        parts = parts.saturating_add(source.parts.len().max(source.statistics.partitions_scanned));
+        rows = rows.saturating_add(source.statistics.read_rows);
+        bytes = bytes.saturating_add(source.statistics.read_bytes);
+    }
+    parts <= MAX_PLANNING_READ_PARTITIONS
+        && rows <= MAX_PLANNING_READ_ROWS
+        && bytes <= MAX_PLANNING_READ_BYTES
 }
