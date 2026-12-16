@@ -14,11 +14,13 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::PExpr;
 use crate::plans::Exchange;
+use crate::plans::Operator;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOp;
 pub struct BroadcastToShuffleOptimizer {
@@ -45,7 +47,10 @@ impl BroadcastToShuffleOptimizer {
         assert_eq!(right_exchange.children.len(), 1);
 
         let PhysicalRelOperator::Join(join) = s_expr.plan() else {
-            unreachable!("the matcher only accepts joins")
+            return Err(ErrorCode::Internal(format!(
+                "Cannot downcast {:?} to Join",
+                s_expr.plan().rel_op()
+            )));
         };
 
         let (left_conditions, right_conditions): (Vec<_>, Vec<_>) = join

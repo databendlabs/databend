@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 
@@ -126,7 +127,10 @@ pub(super) async fn optimize_mutation(
         MutationType::Merge => {
             if mutation.distributed && inner_rel_op == RelOp::Join {
                 let PhysicalRelOperator::Join(join) = planned_input.plan() else {
-                    unreachable!("the input is a join")
+                    return Err(ErrorCode::Internal(format!(
+                        "Cannot downcast {:?} to Join",
+                        inner_rel_op
+                    )));
                 };
                 let join_type = join.join_type;
                 let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
