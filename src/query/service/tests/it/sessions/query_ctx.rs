@@ -33,6 +33,7 @@ use databend_query::interpreters::interpreter_plan_sql;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContextQueryIdentity;
 use databend_query::sessions::TableContextQueryInfo;
+use databend_query::sessions::TableContextQueryState;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
@@ -448,6 +449,53 @@ async fn test_external_timeout_releases_table_lock_revision() -> anyhow::Result<
         .context("a subsequent writer must acquire the table lock")?;
     drop(guard);
     wait_for_revisions(0).await?;
+    Ok(())
+}
+
+/// A holder whose table lock lease cannot be renewed must stop: another writer may own the
+/// table once the lease is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_lost_table_lock_lease_kills_holder_query() -> anyhow::Result<()> {
+    let ttl = Duration::from_secs(3);
+    let fixture = TestFixture::setup().await?;
+    fixture.default_session().get_settings().set_setting(
+        "table_lock_expire_secs".to_string(),
+        ttl.as_secs().to_string(),
+    )?;
+    fixture.create_default_database().await?;
+    fixture.create_default_table().await?;
+    let catalog_name = fixture.default_catalog_name();
+    let table_id = fixture.latest_default_table().await?.get_id();
+    let ctx = fixture.new_query_ctx().await?;
+    let catalog = ctx.get_catalog(&catalog_name).await?;
+    let lock_key = LockKey::Table {
+        tenant: fixture.default_tenant(),
+        table_id,
+    };
+
+    let guard = ctx
+        .clone()
+        .acquire_table_lock_by_id(&catalog_name, table_id, &LockTableOption::LockNoRetry)
+        .await?
+        .context("the writer must acquire the lock")?;
+    let revisions = catalog
+        .list_lock_revisions(ListLockRevReq::new(lock_key.clone()))
+        .await?;
+    assert_eq!(revisions.len(), 1);
+    // Drop the lease behind the keeper's back, as TTL expiry during a Meta outage does.
+    catalog
+        .delete_lock_revision(DeleteLockRevReq::new(lock_key, revisions[0].0))
+        .await?;
+
+    // The keeper renews within 2/3 of the TTL; its renewal fails as the lease is gone.
+    let aborted = tokio::time::timeout(ttl * 2, async {
+        while ctx.check_aborting().is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    drop(guard);
+    aborted.context("the holder query must be killed after it loses its lease")?;
     Ok(())
 }
 
