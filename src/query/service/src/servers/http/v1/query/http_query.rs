@@ -144,6 +144,8 @@ impl Debug for HttpQueryRequest {
 const DEFAULT_MAX_ROWS_IN_BUFFER: usize = 5 * 1000 * 1000;
 const DEFAULT_MAX_ROWS_PER_PAGE: usize = 10000;
 const DEFAULT_WAIT_TIME_SECS: u32 = 10;
+/// Same as the default of `http_handler_result_timeout_secs` without a config.
+const DEFAULT_RESULT_TIMEOUT_SECS: u64 = 60;
 
 fn default_max_rows_in_buffer() -> usize {
     DEFAULT_MAX_ROWS_IN_BUFFER
@@ -698,7 +700,12 @@ pub struct HttpQuery {
     pub(crate) query_io_stats: Arc<IoStats>,
 
     // cache only
+    /// How long the query is kept without polls or heartbeats. Never 0: a session value of 0
+    /// sets `kill_on_client_timeout` to false and keeps the result for the server default.
     pub(crate) result_timeout_secs: u64,
+    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is then not
+    /// killed for missing polls while it runs, and `result_timeout_secs` counts from its stop.
+    kill_on_client_timeout: bool,
 
     pub(crate) execute_state: Arc<Mutex<Executor>>,
 
@@ -710,6 +717,24 @@ pub struct HttpQuery {
     /// Negotiated by the submission, see `submission_arrow_encoding`.
     arrow_result_version: Option<u64>,
     arrow_features: Option<ArrowFeatures>,
+}
+
+/// The result timeout of the server: the global value, then the config value, ignoring 0 since
+/// it does not limit a running query. A query with a session value of 0 keeps its result this long.
+fn server_result_timeout_secs(settings: &databend_common_settings::Settings) -> Result<u64> {
+    let global = match settings.changes().get("http_handler_result_timeout_secs") {
+        Some(change) if change.level != ScopeLevel::Session => Some(change.value.as_u64()?),
+        _ => None,
+    };
+    let config = GlobalConfig::instance()
+        .query
+        .common
+        .http_handler_result_timeout_secs;
+    Ok(global
+        .into_iter()
+        .chain([config])
+        .find(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_RESULT_TIMEOUT_SECS))
 }
 
 fn try_set_txn(
@@ -757,6 +782,9 @@ impl HttpQuery {
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
         http_ctx.try_set_worksheet_session(&req.session).await?;
+        // Read before the request's session settings replace the global value.
+        let server_result_timeout_secs =
+            server_result_timeout_secs(&http_ctx.session.get_settings())?;
         let (session, ctx) = http_ctx
             .create_session(&req.session, SessionType::HTTPQuery)
             .await?;
@@ -795,7 +823,13 @@ impl HttpQuery {
         }));
 
         let settings = session.get_settings();
-        let result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
+        let session_result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
+        let kill_on_client_timeout = session_result_timeout_secs != 0;
+        let result_timeout_secs = if kill_on_client_timeout {
+            session_result_timeout_secs
+        } else {
+            server_result_timeout_secs
+        };
 
         Ok(HttpQuery {
             id: query_id,
@@ -807,6 +841,7 @@ impl HttpQuery {
             execute_state: executor,
             page_manager: Arc::new(TokioMutex::new(page_manager)),
             result_timeout_secs,
+            kill_on_client_timeout,
 
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
@@ -1083,6 +1118,7 @@ impl HttpQuery {
                             query_duration_ms: query_context.get_query_duration_ms(),
                             affect: query_context.get_affect(),
                             warnings: query_context.pop_warnings(),
+                            stopped_at: Instant::now(),
                         };
 
                         // The error is returned as is; its excerpt may quote credentials.
@@ -1177,6 +1213,12 @@ impl HttpQuery {
     // return Duration to sleep
     #[async_backtrace::framed]
     pub async fn check_timeout(&self) -> TimeoutResult {
+        // Not nested: this lock is released before `client_state` is locked.
+        let stopped_at = if self.kill_on_client_timeout {
+            None
+        } else {
+            self.execute_state.lock().stopped_at()
+        };
         let now = Instant::now();
         let expire_state = self.client_state.lock();
         match *expire_state {
@@ -1186,6 +1228,14 @@ impl HttpQuery {
                 awaiting_first_read,
                 ..
             } => {
+                let ts = match (self.kill_on_client_timeout, stopped_at) {
+                    (true, _) => ts,
+                    // Not killed for missing polls while it runs; checked again for the stop.
+                    (false, None) => {
+                        return TimeoutResult::Sleep(Duration::from_secs(self.result_timeout_secs));
+                    }
+                    (false, Some(stopped_at)) => ts.max(stopped_at),
+                };
                 let mut expire_at = ts + Duration::from_secs(self.result_timeout_secs);
                 if readers > 0 || awaiting_first_read {
                     expire_at += Duration::from_secs(self.pagination.wait_time_secs as u64);

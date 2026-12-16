@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use ExecuteState::*;
@@ -163,6 +164,7 @@ pub struct ExecuteStopped {
     pub session_state: ExecutorSessionState,
     pub query_duration_ms: i64,
     pub warnings: Vec<String>,
+    pub stopped_at: Instant,
 }
 
 pub struct Executor {
@@ -347,6 +349,13 @@ impl Executor {
         }
     }
 
+    pub(super) fn stopped_at(&self) -> Option<Instant> {
+        match &self.state {
+            Starting(_) | Running(_) => None,
+            Stopped(s) => Some(s.stopped_at),
+        }
+    }
+
     pub fn fail_to_start(this: &Arc<Mutex<Executor>>, stopped: ExecuteStopped) {
         let mut guard = this.lock();
         if let Starting(_) = &guard.state {
@@ -393,6 +402,7 @@ impl Executor {
                     query_duration_ms: s.ctx.get_query_duration_ms(),
                     warnings: s.ctx.pop_warnings(),
                     affect: Default::default(),
+                    stopped_at: Instant::now(),
                 }
             }
             Running(r) => {
@@ -416,6 +426,7 @@ impl Executor {
                     query_duration_ms: r.ctx.get_query_duration_ms(),
                     warnings: r.ctx.pop_warnings(),
                     affect: r.ctx.get_affect(),
+                    stopped_at: Instant::now(),
                 }
             }
             Stopped(s) => {

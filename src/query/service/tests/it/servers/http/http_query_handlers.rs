@@ -1038,6 +1038,56 @@ async fn test_final_releases_inflight_query() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+async fn test_result_timeout_zero_keeps_running_query() -> anyhow::Result<()> {
+    let config = ConfigBuilder::create()
+        .http_handler_result_timeout(1u64)
+        .build();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    let json = serde_json::json!({
+        "sql": "SELECT sleep(3)",
+        "pagination": {"wait_time_secs": 0},
+        "session": { "settings": {"http_handler_result_timeout_secs": "0"}}}
+    );
+    let mut req = TestHttpQueryRequest::new(json);
+    let (status, result, _) = req.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{:?}", result);
+    assert!(!result.state.is_stopped(), "{:?}", result);
+    // Clients pace heartbeats by this, so it is the server default rather than 0.
+    assert_eq!(result.result_timeout_secs, Some(1), "{:?}", result);
+
+    // Unpolled for longer than the server default, the query keeps running.
+    sleep(Duration::from_secs(2)).await;
+    let status = req.status().await;
+    assert_eq!(
+        (status.running_queries_count, status.inflight_queries_count),
+        (1, 1)
+    );
+
+    // After it stops, the result is kept for the server default.
+    wait_query_counts(&mut req, (0, 1)).await;
+    let (status, result, _) = req.fetch_next().await?;
+    let result = result.unwrap();
+    assert_eq!(status, StatusCode::OK, "{:?}", result);
+    assert_eq!(result.state, ExecuteStateKind::Succeeded, "{:?}", result);
+    assert_eq!(result.data.len(), 1, "{:?}", result);
+
+    wait_query_counts(&mut req, (0, 0)).await;
+
+    // An abandoned query is released once the server default passes after it stops.
+    let json = serde_json::json!({
+        "sql": "SELECT sleep(1)",
+        "pagination": {"wait_time_secs": 0},
+        "session": { "settings": {"http_handler_result_timeout_secs": "0"}}}
+    );
+    let mut req = TestHttpQueryRequest::new(json);
+    let (status, result, _) = req.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{:?}", result);
+    wait_query_counts(&mut req, (0, 0)).await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_system_tables() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup().await?;
