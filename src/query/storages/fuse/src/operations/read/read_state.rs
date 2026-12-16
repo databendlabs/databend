@@ -294,7 +294,11 @@ impl BlockScanStats {
         if decoded_bytes == 0 {
             return;
         }
-        self.bytes += estimate_block_bytes(decoded_bytes, decoded_rows, self.rows, decoded_bytes);
+        let chunk_bytes = ChunkBytes {
+            stats: None,
+            raw: decoded_bytes,
+        };
+        self.bytes += estimate_block_bytes(decoded_bytes, decoded_rows, self.rows, chunk_bytes);
     }
 }
 
@@ -735,6 +739,7 @@ impl ReadState {
         {
             match into_raw_chunks(pre_columns_chunks) {
                 Ok(pre_chunks) => {
+                    let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
                     let mut batches = self.pre_reader.parquet_batches(
                         part,
                         pre_chunks,
@@ -772,7 +777,7 @@ impl ReadState {
                         bitmap_selection: Some(bitmap),
                         scan_stats: BlockScanStats {
                             rows: part.nums_rows,
-                            bytes,
+                            bytes: chunk_bytes.decoded(bytes),
                         },
                     });
                 }
@@ -823,12 +828,16 @@ impl ReadState {
             }
             // Nothing else is decoded: account for the chunks that were read, as when a pushed
             // down selection decodes no row.
-            scan_stats.bytes += raw_bytes_of_chunks(&pre_columns_chunks)
-                + columns_chunks
-                    .iter()
-                    .filter(|(id, _)| self.remain_column_ids.contains(id))
-                    .map(|(_, item)| raw_bytes_of_item(item))
-                    .sum::<usize>();
+            let remain_chunks = columns_chunks
+                .iter()
+                .filter(|(id, _)| self.remain_column_ids.contains(id));
+            let remain_bytes = ChunkBytes::new(
+                part,
+                remain_chunks.clone().map(|(id, _)| id),
+                remain_chunks.map(|(_, item)| raw_bytes_of_item(item)).sum(),
+            );
+            scan_stats.bytes += ChunkBytes::of_chunks(part, &pre_columns_chunks).undecoded()
+                + remain_bytes.undecoded();
             return Ok(ReadStateOutput {
                 block: DataBlock::empty_with_schema(&self.output_schema),
                 bitmap_selection: Some(selection.clone()),
@@ -1078,7 +1087,7 @@ impl ReadState {
                 )? {
                     PreStageStart::Empty { bytes } => (
                         BatchStage::Done,
-                        bytes + raw_bytes_of_buffers(&remain_chunks),
+                        bytes + ChunkBytes::of_buffers(part, &remain_chunks).undecoded(),
                     ),
                     PreStageStart::Ready {
                         stage: mut pre_stage,
@@ -1165,12 +1174,12 @@ impl ReadState {
         assembler: RemainAssembler,
         need_row_offsets: bool,
     ) -> Result<(BatchStage, usize)> {
-        let raw_bytes = raw_bytes_of_buffers(&remain_chunks);
+        let chunk_bytes = ChunkBytes::of_buffers(part, &remain_chunks);
         if selection
             .as_ref()
             .is_some_and(|b| b.null_count() == b.len())
         {
-            return Ok((BatchStage::Done, raw_bytes));
+            return Ok((BatchStage::Done, chunk_bytes.undecoded()));
         }
 
         let row_selection = selection
@@ -1194,7 +1203,7 @@ impl ReadState {
             row_offset: 0,
             decoded_bytes: 0,
             decoded_rows: 0,
-            raw_bytes,
+            chunk_bytes,
         };
         Ok((BatchStage::Remain(stage), 0))
     }
@@ -1235,6 +1244,7 @@ fn run_early_stage_batches(
     decode_batch_rows: usize,
     coalesce_rows: Option<usize>,
 ) -> Result<EarlyBatchesOutput> {
+    let chunk_bytes = ChunkBytes::of_buffers(part, &chunks);
     let mut batches = early.reader.parquet_batches(
         part,
         chunks,
@@ -1265,7 +1275,7 @@ fn run_early_stage_batches(
     Ok(EarlyBatchesOutput {
         selection: bits.into(),
         retained: retained.map(BlockCoalescer::finish).transpose()?,
-        bytes,
+        bytes: chunk_bytes.decoded(bytes),
     })
 }
 
@@ -1283,7 +1293,7 @@ fn filter_early_stage(
     exact: bool,
 ) -> Result<EarlyStageOutput> {
     if let Some(candidates) = candidates {
-        let raw_bytes = raw_bytes_of_chunks(&chunks);
+        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
         let block = early.reader.deserialize_part(
             part,
             chunks,
@@ -1295,7 +1305,7 @@ fn filter_early_stage(
             block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
-            raw_bytes,
+            chunk_bytes,
         );
         let bitmap: Bitmap = if exact {
             MutableBitmap::from_len_set(block.num_rows()).into()
@@ -1349,10 +1359,11 @@ fn filter_early_stage(
             Err(whole) => chunks = whole,
         }
     }
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     let block = early
         .reader
         .deserialize_part(part, chunks, None, Some(&mut early.field_levels))?;
-    let bytes = block.memory_size();
+    let bytes = chunk_bytes.decoded(block.memory_size());
     let bitmap: Bitmap = early.filter.select_to_bitmap(&block)?.into();
     let bitmap = and_selection(Some(bitmap), pruned).unwrap();
     let retained = if early.retained_indices.is_empty() {
@@ -1426,7 +1437,7 @@ fn deserialize_selected(
     if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
-        let raw_bytes = raw_bytes_of_chunks(&chunks);
+        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
         let block = reader.deserialize_part(
             part,
             chunks,
@@ -1438,12 +1449,13 @@ fn deserialize_selected(
             block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
-            raw_bytes,
+            chunk_bytes,
         );
         return Ok(block);
     }
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
-    *bytes += block.memory_size();
+    *bytes += chunk_bytes.decoded(block.memory_size());
     match selection {
         Some(selection) => block.filter_with_bitmap(selection),
         None => Ok(block),
@@ -1518,24 +1530,83 @@ fn raw_bytes_of_item(item: &DataItem) -> usize {
     }
 }
 
-/// Estimate the uncompressed size of some columns for the whole block when
-/// only `decoded_rows` of them were materialized, by scaling `decoded_bytes`
-/// up to `total_rows`.
+/// The size of some columns of a block that a stage reads, which the scan reports for them.
 ///
-/// Falls back to `raw_bytes` (the size of the column chunks that were read)
-/// when nothing was decoded, so blocks whose rows are all filtered out still
-/// account for the data that was read for them.
+/// The size in the block statistics is reported when every column has one, however many rows
+/// are decoded and in whatever form: a column kept encoded (see `enable_encoded_columns`) is
+/// smaller in memory than decoded, and each batch of a column kept with its Parquet dictionary
+/// holds the whole dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkBytes {
+    /// The uncompressed size of the columns in the whole block, from their statistics. `None`
+    /// when one of the columns has none.
+    stats: Option<usize>,
+    /// The size of the column chunks as they were read, before decoding.
+    raw: usize,
+}
+
+impl ChunkBytes {
+    fn new<'a>(
+        part: &FuseBlockPartInfo,
+        column_ids: impl Iterator<Item = &'a ColumnId>,
+        raw: usize,
+    ) -> Self {
+        let stats = part.columns_stat.as_ref().and_then(|stats| {
+            column_ids
+                .map(|id| stats.get(id).map(|stat| stat.in_memory_size as usize))
+                .sum::<Option<usize>>()
+        });
+        ChunkBytes { stats, raw }
+    }
+
+    fn of_chunks(part: &FuseBlockPartInfo, chunks: &HashMap<ColumnId, DataItem>) -> Self {
+        Self::new(part, chunks.keys(), raw_bytes_of_chunks(chunks))
+    }
+
+    fn of_buffers(part: &FuseBlockPartInfo, chunks: &BatchChunks) -> Self {
+        Self::new(part, chunks.keys(), raw_bytes_of_buffers(chunks))
+    }
+
+    /// The size of the columns when no row of them is decoded.
+    fn undecoded(&self) -> usize {
+        self.stats.unwrap_or(self.raw)
+    }
+
+    /// The size of the columns when all their rows are decoded, into `decoded_bytes`.
+    fn decoded(&self, decoded_bytes: usize) -> usize {
+        self.stats.unwrap_or(decoded_bytes)
+    }
+
+    /// The size to report for the columns while they are decoded, of which `decoded_bytes`
+    /// are so far: at most what is reported once they are, so that the report never decreases.
+    fn pending(&self, decoded_bytes: usize) -> usize {
+        self.stats
+            .map_or(decoded_bytes, |stats| decoded_bytes.min(stats))
+    }
+}
+
+/// Estimate the uncompressed size of some columns for the whole block when
+/// only `decoded_rows` of them were materialized.
+///
+/// The size of the columns in the block statistics is used when they have one: scaling
+/// `decoded_bytes` up to `total_rows` overstates it when a column keeps a Parquet dictionary,
+/// which is as large for a single decoded row as for the whole block. Otherwise `decoded_bytes`
+/// is scaled, and when nothing was decoded, the raw size of the chunks is used, so blocks
+/// whose rows are all filtered out still account for the data that was read for them.
 fn estimate_block_bytes(
     decoded_bytes: usize,
     decoded_rows: usize,
     total_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 ) -> usize {
-    if decoded_rows == 0 || total_rows == 0 {
-        return raw_bytes;
+    if let Some(stats) = chunk_bytes.stats {
+        return stats;
     }
-    if decoded_rows >= total_rows {
+    if decoded_rows >= total_rows && total_rows > 0 {
         return decoded_bytes;
+    }
+    if decoded_rows == 0 || total_rows == 0 {
+        return chunk_bytes.raw;
     }
     ((decoded_bytes as u128 * total_rows as u128) / decoded_rows as u128) as usize
 }
@@ -1595,7 +1666,7 @@ fn start_pre_stage(
     index_selection: Option<Bitmap>,
     field_levels: &mut FieldLevelsCache,
 ) -> Result<PreStageStart> {
-    let raw_bytes = raw_bytes_of_buffers(&pre_chunks);
+    let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
     if let Some(early) = early {
         // Keep filter-only early passes at `MIN_BATCH_ROWS`; when early columns are retained
         // for later stages, decode and coalesce them to `batch_rows` so late batches are not
@@ -1619,7 +1690,7 @@ fn start_pre_stage(
         )?;
         if selection.null_count() == selection.len() {
             return Ok(PreStageStart::Empty {
-                bytes: early_bytes + raw_bytes,
+                bytes: early_bytes + chunk_bytes.undecoded(),
             });
         }
         let row_selection = should_push_down_row_selection(&selection, selectivity_threshold)
@@ -1641,7 +1712,7 @@ fn start_pre_stage(
                 row_offset: 0,
                 decoded_bytes: 0,
                 decoded_rows: 0,
-                raw_bytes,
+                chunk_bytes,
             },
             early_bytes,
         });
@@ -1657,7 +1728,7 @@ fn start_pre_stage(
             row_offset: 0,
             decoded_bytes: 0,
             decoded_rows: 0,
-            raw_bytes,
+            chunk_bytes,
         },
         early_bytes: 0,
     })
@@ -1678,7 +1749,7 @@ struct PreStage {
     row_offset: usize,
     decoded_bytes: usize,
     decoded_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 }
 
 impl PreStage {
@@ -1752,10 +1823,10 @@ impl PreStage {
                 self.decoded_bytes,
                 self.decoded_rows,
                 nums_rows,
-                self.raw_bytes,
+                self.chunk_bytes,
             )
         } else {
-            self.decoded_bytes
+            self.chunk_bytes.decoded(self.decoded_bytes)
         }
     }
 }
@@ -1773,7 +1844,7 @@ struct RemainStage {
     row_offset: usize,
     decoded_bytes: usize,
     decoded_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 }
 
 impl RemainStage {
@@ -1783,10 +1854,10 @@ impl RemainStage {
                 self.decoded_bytes,
                 self.decoded_rows,
                 nums_rows,
-                self.raw_bytes,
+                self.chunk_bytes,
             )
         } else {
-            self.decoded_bytes
+            self.chunk_bytes.decoded(self.decoded_bytes)
         }
     }
 }
@@ -1873,8 +1944,8 @@ impl BlockBatches {
     /// which scales the bytes decoded with a pushed-down selection up to the block.
     pub(crate) fn scan_stats(&self) -> BlockScanStats {
         let pending = match &self.stage {
-            BatchStage::Pre { stage, .. } => stage.decoded_bytes,
-            BatchStage::Remain(stage) => stage.decoded_bytes,
+            BatchStage::Pre { stage, .. } => stage.chunk_bytes.pending(stage.decoded_bytes),
+            BatchStage::Remain(stage) => stage.chunk_bytes.pending(stage.decoded_bytes),
             BatchStage::Done => 0,
         };
         BlockScanStats {
@@ -2456,13 +2527,27 @@ mod tests {
 
     #[test]
     fn test_estimate_block_bytes() {
+        let raw = ChunkBytes {
+            stats: None,
+            raw: 7,
+        };
         // Scales decoded bytes up to the whole block.
-        assert_eq!(estimate_block_bytes(40, 2, 10, 7), 200);
+        assert_eq!(estimate_block_bytes(40, 2, 10, raw), 200);
         // Fully decoded block is reported as is.
-        assert_eq!(estimate_block_bytes(40, 10, 10, 7), 40);
-        assert_eq!(estimate_block_bytes(40, 12, 10, 7), 40);
+        assert_eq!(estimate_block_bytes(40, 10, 10, raw), 40);
+        assert_eq!(estimate_block_bytes(40, 12, 10, raw), 40);
         // Nothing decoded: fall back to the raw chunk sizes that were read.
-        assert_eq!(estimate_block_bytes(0, 0, 10, 7), 7);
+        assert_eq!(estimate_block_bytes(0, 0, 10, raw), 7);
+
+        // With statistics, their size is reported: a dictionary column decoded for a single
+        // row is as large as for the whole block.
+        let stats = ChunkBytes {
+            stats: Some(50),
+            raw: 7,
+        };
+        assert_eq!(estimate_block_bytes(40, 1, 10, stats), 50);
+        assert_eq!(estimate_block_bytes(0, 0, 10, stats), 50);
+        assert_eq!(estimate_block_bytes(40, 10, 10, stats), 50);
     }
 
     #[test]
