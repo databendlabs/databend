@@ -39,6 +39,7 @@ use super::CoreExprId;
 use super::FullTypeCheckAdapter;
 use super::TypeCheckSubqueryPlan;
 use super::TypeChecker;
+use super::definition::ScopeKind;
 use crate::BindContext;
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -379,13 +380,22 @@ where A: super::TypeCheckAdapter
         let TypeCheckSubqueryPlan {
             s_expr,
             output_context,
-        } = self.adapter.bind_subquery(
-            ast_pool,
-            self.bind_context,
-            self.name_resolution_ctx,
-            self.metadata.clone(),
-            subquery,
-        )?;
+        } = match &self.scope.kind {
+            ScopeKind::Query => self.adapter.bind_subquery(
+                ast_pool,
+                self.bind_context,
+                self.column_names(),
+                self.metadata.clone(),
+                subquery,
+            )?,
+            // A definition with a subquery does not lower, see
+            // `CoreDefinition::lower`.
+            ScopeKind::Definition(_) => {
+                return Err(ErrorCode::Internal(
+                    "a subquery is bound in the body of a definition",
+                ));
+            }
+        };
         self.bind_context
             .cte_context
             .set_cte_context_and_name(output_context.cte_context);

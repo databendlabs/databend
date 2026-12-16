@@ -899,7 +899,7 @@ where A: super::TypeCheckAdapter
             column.database_name.as_deref(),
             column.table_name.as_deref(),
             &inner_column_ident,
-            self.name_resolution_ctx,
+            self.column_names(),
         ) {
             Ok(result) => {
                 let (scalar, data_type) = match result {

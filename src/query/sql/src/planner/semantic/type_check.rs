@@ -79,12 +79,14 @@ pub(crate) use date::AdjacentDayFunction;
 pub(crate) use date::adjacent_day_function;
 pub(crate) use date::extract_function;
 pub(crate) use date::last_day_function;
+pub(crate) use definition::CoreDefinition;
 mod grouping_key;
 mod in_list;
 mod lambda;
 mod literal;
 mod masking;
 pub(crate) use masking::column_masking_policy;
+pub(crate) use masking::masking_policy_signature;
 mod persisted;
 mod pre_aggregate;
 pub use grouping_key::GroupingKeyIdentities;
@@ -603,7 +605,9 @@ pub struct TypeChecker<'a, A> {
     adapter: A,
     dialect: Dialect,
     func_ctx: FunctionContext,
-    name_resolution_ctx: &'a NameResolutionContext,
+    /// How the session normalizes names, which those of a query follow, see
+    /// `names`.
+    session_names: &'a NameResolutionContext,
     metadata: MetadataRef,
 
     /// The SELECT aliases that a name not resolved before binding may resolve
@@ -644,12 +648,9 @@ pub struct TypeChecker<'a, A> {
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
     binding_udf_body: bool,
-    /// Where the node being bound is written, for the names of the
-    /// expressions built while binding it, see `with_name_env`.
-    name_env: Option<Arc<NameEnv>>,
-    /// What the parameters of the definition whose body is being bound
-    /// stand for, see `definition.rs`.
-    param_values: Option<definition::ParamValues>,
+    /// What is being bound, a query or the body of a definition, see
+    /// `definition::BindingScope`.
+    scope: definition::BindingScope,
 }
 
 #[cfg(test)]

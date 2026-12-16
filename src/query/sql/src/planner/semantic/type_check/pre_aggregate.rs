@@ -109,13 +109,14 @@ where A: TypeCheckAdapter
 
     /// The pre-aggregate form of the SELECT item at `position` if it has one.
     pub(super) fn pre_aggregate_form(&mut self, position: usize) -> Result<Option<ScalarExpr>> {
+        let names = self.column_names();
         let Some(items) = &mut self.select_items else {
             return Ok(None);
         };
         Self::resolve_pre_aggregate_form(
             self.bind_context,
             &self.adapter,
-            self.name_resolution_ctx,
+            names,
             &self.metadata,
             items.reborrow(),
             position,

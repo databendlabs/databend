@@ -32,12 +32,36 @@ use databend_common_expression::types::DataType;
 use super::AstPool;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::DefinitionSignature;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::IndexType;
 use crate::Metadata;
+use crate::NameResolutionContext;
 use crate::binder::missing_masking_policy_hint;
 use crate::plans::ScalarExpr;
+
+/// How the names of the body of a masking policy are normalized: a name is
+/// case-insensitive, quoted or not, as the names of its parameters, which are
+/// stored lowercase, see `CreateDatamaskReq::from`. The session that applies
+/// a policy does not change what its body means.
+pub(super) static MASKING_POLICY_NAMES: NameResolutionContext = NameResolutionContext {
+    unquoted_ident_case_sensitive: false,
+    quoted_ident_case_sensitive: false,
+    deny_column_reference: false,
+};
+
+/// The signature of a masking policy whose parameters are `params`, by name
+/// as stored, lowercase, see `CreateDatamaskReq::from`.
+pub(crate) fn masking_policy_signature(
+    params: impl IntoIterator<Item = String>,
+) -> DefinitionSignature {
+    DefinitionSignature::new(
+        "masking policy",
+        params.into_iter().collect(),
+        &MASKING_POLICY_NAMES,
+    )
+}
 
 /// The masking policy attached to a base column of a table, as the metadata
 /// of the table records it.
@@ -132,14 +156,14 @@ where A: TypeCheckAdapter
         }
         // Parameter names are normalized to lowercase when the policy is
         // created, see `data_mask.rs`.
-        let params = cached.args.iter().map(|(name, _)| name.clone()).collect();
-        let values = policy.using_columns[..cached.args.len()]
+        let arguments = policy.using_columns[..cached.args.len()]
             .iter()
             .map(|column_id| self.resolve_input_column(policy.table_index, *column_id))
             .collect();
         let ast_pool = AstPool::new();
-        let definition = self.lower_definition(&ast_pool, &cached.expr, params)?;
-        self.apply_definition(&definition, values).map(Some)
+        let signature = masking_policy_signature(cached.args.iter().map(|(name, _)| name.clone()));
+        let definition = self.lower_definition(&ast_pool, &cached.expr, signature)?;
+        self.apply_definition(&definition, arguments).map(Some)
     }
 
     /// The input column that is the column `column_id` of the table

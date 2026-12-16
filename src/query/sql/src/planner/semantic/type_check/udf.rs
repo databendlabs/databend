@@ -758,7 +758,7 @@ where A: super::TypeCheckAdapter
         has_window: bool,
         filter: Option<&Expr>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let udf_name = normalize_identifier(name, self.name_resolution_ctx).to_string();
+        let udf_name = normalize_identifier(name, self.object_names()).to_string();
         if self.adapter.forbid_udf() {
             return Err(self.unknown_function_error(span, &udf_name));
         }
@@ -859,7 +859,7 @@ where A: super::TypeCheckAdapter
         let Some(body) = sql_udf_body(udf, dialect)? else {
             return Ok(None);
         };
-        let name_resolution_ctx = self.name_resolution_ctx;
+        let name_resolution_ctx = self.object_names();
         let aggregates = sql_udf_aggregates(
             &body,
             name_resolution_ctx,
@@ -932,7 +932,7 @@ where A: super::TypeCheckAdapter
         let mut expr = body;
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
-            name_resolution_ctx: self.name_resolution_ctx,
+            name_resolution_ctx: self.object_names(),
             lambda_params: Vec::new(),
             subquery_depth: 0,
             lenient: false,
@@ -1015,7 +1015,7 @@ where A: super::TypeCheckAdapter
 
         let name_resolution_ctx = NameResolutionContext {
             deny_column_reference: false,
-            ..self.name_resolution_ctx.clone()
+            ..self.object_names().clone()
         };
         let mut type_checker = TypeChecker::try_create_with_adapter(
             &mut bind_context,

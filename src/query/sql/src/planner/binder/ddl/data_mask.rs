@@ -15,8 +15,12 @@
 use databend_common_ast::ast::*;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_functions::aggregates::AGGR_REGISTRY;
 
 use crate::binder::Binder;
+use crate::planner::semantic::AstPool;
+use crate::planner::semantic::CoreDefinition;
+use crate::planner::semantic::masking_policy_signature;
 use crate::plans::CreateDatamaskPolicyPlan;
 use crate::plans::DescDatamaskPolicyPlan;
 use crate::plans::DropDatamaskPolicyPlan;
@@ -43,6 +47,20 @@ impl Binder {
                 policy.args[0].arg_name, policy_data_type, return_type,
             )));
         }
+
+        // The body reads only the parameters, by name as they are stored,
+        // see `CreateDatamaskReq::from`, lowered as where it is applied.
+        let signature =
+            masking_policy_signature(policy.args.iter().map(|arg| arg.arg_name.to_lowercase()));
+        let ast_pool = AstPool::new();
+        CoreDefinition::lower(
+            &ast_pool,
+            &policy.body,
+            signature,
+            self.ctx.get_function_context()?.week_start as u64,
+            &AGGR_REGISTRY,
+        )?
+        .validate(&format!("masking policy {name}"))?;
 
         let tenant = self.ctx.get_tenant();
         let plan = CreateDatamaskPolicyPlan {

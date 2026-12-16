@@ -167,17 +167,19 @@ impl<'a> CoreExprArena<'a> {
     /// in the lambdas whose parameters are `lambda_params`. A name in the
     /// body is a lambda parameter, then a parameter of the definition; the
     /// body sees no other name: what it reads is given by its parameters
-    /// where it is applied.
+    /// where it is applied. `names` is how the definition normalizes its
+    /// names, which the arena is lowered with too, never those of the session
+    /// that applies it.
     pub(crate) fn resolve_definition(
         &mut self,
         root: CoreExprId,
         params: &[String],
         lambda_params: Vec<Vec<String>>,
-        name_resolution_ctx: &NameResolutionContext,
+        names: &NameResolutionContext,
     ) {
         let mut resolver = Resolver {
             namespace: Namespace::Definition(params),
-            name_resolution_ctx,
+            name_resolution_ctx: names,
             // The body sees no SELECT alias.
             order: NameOrder::ColumnsOnly,
             aliases: AliasLookup::all(&[]),
@@ -534,6 +536,7 @@ mod tests {
     use databend_common_ast::parser::parse_expr;
     use databend_common_ast::parser::tokenize_sql;
 
+    use super::super::masking::MASKING_POLICY_NAMES;
     use super::*;
     use crate::AstPool;
 
@@ -551,11 +554,11 @@ mod tests {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
-        let names = NameResolutionContext::default();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &names);
+        let names = &MASKING_POLICY_NAMES;
+        let mut arena = CoreExprArena::new(&ast_pool, 0, names);
         let root = arena.lower_ast_expr(&expr).unwrap();
         let params = params.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-        arena.resolve_definition(root, &params, Vec::new(), &names);
+        arena.resolve_definition(root, &params, Vec::new(), names);
         let mut refs = (0..arena.nodes.len())
             .map(|index| CoreExprId { index })
             .filter_map(|id| {
@@ -596,6 +599,16 @@ mod tests {
                 ("val", Ref::Param(0)),
                 ("val", Ref::Lambda("val".to_string())),
                 ("visible", Ref::Param(1)),
+            ])
+        );
+        // A name is case-insensitive, quoted or not, as the parameters are
+        // stored lowercase.
+        assert_eq!(
+            definition_refs("SSN || \"Val\" || \"SSN\"", &["ssn", "val"]),
+            named(vec![
+                ("\"SSN\"", Ref::Param(0)),
+                ("\"Val\"", Ref::Param(1)),
+                ("SSN", Ref::Param(0)),
             ])
         );
         // The body sees no other name, and a parameter is never qualified.

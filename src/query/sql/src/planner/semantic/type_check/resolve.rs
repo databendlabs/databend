@@ -33,6 +33,8 @@ use super::CoreExprId;
 use super::NameEnv;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::BindingScope;
+use super::definition::ScopeKind;
 use super::resolve_names::ClauseScope;
 use super::rewrite_function;
 use crate::BindContext;
@@ -78,7 +80,7 @@ where A: TypeCheckAdapter
             adapter,
             dialect,
             func_ctx,
-            name_resolution_ctx,
+            session_names: name_resolution_ctx,
             metadata,
             aliases,
             item_values,
@@ -95,8 +97,7 @@ where A: TypeCheckAdapter
             require_context_independent: false,
             binding_table_key: false,
             binding_udf_body: false,
-            name_env: None,
-            param_values: None,
+            scope: BindingScope::query(),
         })
     }
 
@@ -139,7 +140,7 @@ where A: TypeCheckAdapter
             ast_pool,
             self.func_ctx.week_start as u64,
             self.adapter.aggregate_function_registry(),
-            self.name_resolution_ctx,
+            self.column_names(),
         )
     }
 
@@ -206,15 +207,35 @@ where A: TypeCheckAdapter
         self.resolve_checked_core(&arena, root)
     }
 
+    /// How the names of columns, SELECT aliases and lambda parameters in
+    /// what is being bound are normalized: as the session does for a query,
+    /// as the definition does for its body, see `BindingScope`. A definition
+    /// decides only the names in its own namespace, see `object_names`.
+    pub(super) fn column_names(&self) -> &'a NameResolutionContext {
+        match &self.scope.kind {
+            ScopeKind::Query => self.session_names,
+            ScopeKind::Definition(binding) => binding.signature.names(),
+        }
+    }
+
+    /// How the names of the objects that an expression calls or reads are
+    /// normalized, such as UDFs, sequences and dictionaries, and the body of
+    /// a SQL UDF it calls: as the session does, in the body of a definition
+    /// too. These are names of the catalog, not of the namespace of the
+    /// expression, see `column_names`.
+    pub(super) fn object_names(&self) -> &'a NameResolutionContext {
+        self.session_names
+    }
+
     /// Run `f`, which binds a node written at `env`, see `NameEnv`.
     pub(super) fn with_name_env<T>(
         &mut self,
         env: Option<&Arc<NameEnv>>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let env = std::mem::replace(&mut self.name_env, env.cloned());
+        let env = std::mem::replace(&mut self.scope.written_at, env.cloned());
         let result = f(self);
-        self.name_env = env;
+        self.scope.written_at = env;
         result
     }
 
@@ -224,7 +245,7 @@ where A: TypeCheckAdapter
     /// one bound on its own in the clause this type checker binds, with the
     /// aliases it binds with.
     pub(super) fn resolve_names_here(&mut self, arena: &mut CoreExprArena<'_>, root: CoreExprId) {
-        let env = match &self.name_env {
+        let env = match &self.scope.written_at {
             Some(env) => env.clone(),
             None => Arc::new(NameEnv {
                 order: self.bind_context.expr_context.name_order(),
@@ -235,13 +256,13 @@ where A: TypeCheckAdapter
         // An expression built while binding the body of a definition, such
         // as the expanded body of a SQL UDF that it calls, is in the
         // definition, see `CoreExprArena::resolve_definition`.
-        if let Some(values) = &self.param_values {
-            let params = values.params.clone();
+        if let ScopeKind::Definition(binding) = &self.scope.kind {
+            let signature = binding.signature.clone();
             arena.resolve_definition(
                 root,
-                &params,
+                signature.params(),
                 env.lambda_params.clone(),
-                self.name_resolution_ctx,
+                signature.names(),
             );
             return;
         }
@@ -263,7 +284,7 @@ where A: TypeCheckAdapter
         };
         arena.resolve_names(root, &ClauseScope {
             input: self.bind_context,
-            name_resolution_ctx: self.name_resolution_ctx,
+            name_resolution_ctx: self.column_names(),
             order: env.order,
             aliases: self.aliases.restrict(&env.aliases),
             grouping_aliases,
@@ -282,7 +303,7 @@ where A: TypeCheckAdapter
         let names = arena
             .udf_call_names(root)
             .into_iter()
-            .map(|name| normalize_identifier(name, self.name_resolution_ctx).name)
+            .map(|name| normalize_identifier(name, self.object_names()).name)
             .collect::<BTreeSet<_>>();
         names
             .into_iter()

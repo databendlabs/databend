@@ -72,7 +72,7 @@ where A: TypeCheckAdapter
     ) -> Result<ScalarExpr> {
         let (name, name_span) = match &column_ref.column {
             ColumnID::Name(ident) => (
-                normalize_identifier(ident, self.name_resolution_ctx).name,
+                normalize_identifier(ident, self.column_names()).name,
                 ident.span,
             ),
             ColumnID::Position(_) => (column_ref.to_string(), span),

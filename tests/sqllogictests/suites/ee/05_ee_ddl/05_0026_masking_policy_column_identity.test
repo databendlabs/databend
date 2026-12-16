@@ -81,31 +81,35 @@ SELECT secret AS s, count(*) FROM masking_identity GROUP BY s ORDER BY s
 *** 2
 a 1
 
-# The body of a policy reads only its parameters: a name that is no
-# parameter is not a column of the query, even if the table has one.
+# The body of a policy reads only its parameters, which is checked when it
+# is created: a name that is no parameter, even one qualified as a column,
+# is an error.
 statement ok
 DROP MASKING POLICY IF EXISTS masking_identity_closed
 
-statement ok
+statement error (?s)1065.*other in the body of masking policy masking_identity_closed is not one of its parameters
 CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> other
 
-statement ok
-CREATE OR REPLACE TABLE masking_identity_closed_t(secret STRING, other STRING)
+statement error (?s)1065.*t\.val in the body of masking policy masking_identity_closed is not one of its parameters
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> t.val
 
+# A parameter of a lambda in the body is one of its names.
 statement ok
-INSERT INTO masking_identity_closed_t VALUES ('a', 'x')
-
-statement ok
-ALTER TABLE masking_identity_closed_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_closed
-
-query error (?s)1065.*column other doesn't exist
-SELECT secret FROM masking_identity_closed_t
-
-statement ok
-DROP TABLE masking_identity_closed_t
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> array_to_string(array_transform([val], x -> x || VAL), ',')
 
 statement ok
 DROP MASKING POLICY masking_identity_closed
+
+# The body reads no table either: a subquery in it, uncorrelated or not, is
+# an error.
+statement error (?s)1065.*subqueries are not supported in the body of a masking policy
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> if(EXISTS (SELECT 1 FROM masking_identity), val, '***')
+
+statement error (?s)1065.*subqueries are not supported in the body of a masking policy
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> (SELECT val)
+
+statement error (?s)1065.*subqueries are not supported in the body of a masking policy
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> if(val IN (SELECT 'a'), val, '***')
 
 # A virtual computed column is no column read as it is, which is what a
 # parameter of a policy stands for.
@@ -123,6 +127,48 @@ SELECT secret FROM masking_identity_virtual
 
 statement ok
 DROP TABLE masking_identity_virtual
+
+# The names of the body of a policy are case-insensitive, quoted or not, as
+# its parameter names, which are stored lowercase, and the session that
+# applies it does not change them.
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_case
+
+statement ok
+CREATE MASKING POLICY masking_identity_case AS (SSN STRING, "Visible" BOOLEAN) RETURNS STRING -> if("Visible", SSN, '***')
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_case_t(ssn STRING, visible BOOLEAN)
+
+statement ok
+INSERT INTO masking_identity_case_t VALUES ('a', true), ('b', false)
+
+statement ok
+ALTER TABLE masking_identity_case_t MODIFY COLUMN ssn SET MASKING POLICY masking_identity_case USING (ssn, visible)
+
+query T
+SELECT ssn FROM masking_identity_case_t ORDER BY visible DESC
+----
+a
+***
+
+statement ok
+SET unquoted_ident_case_sensitive = 1
+
+query T
+SELECT ssn FROM masking_identity_case_t ORDER BY visible DESC
+----
+a
+***
+
+statement ok
+UNSET unquoted_ident_case_sensitive
+
+statement ok
+DROP TABLE masking_identity_case_t
+
+statement ok
+DROP MASKING POLICY masking_identity_case
 
 # DELETE WHEN of REPLACE INTO is bound after the source query, with the
 # output columns of the query, whose masked column holds the masked values.

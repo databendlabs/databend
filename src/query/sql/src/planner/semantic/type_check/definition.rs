@@ -28,6 +28,13 @@
 //! they are: masking policies are the only definitions. It does not evaluate
 //! arbitrary argument expressions, as a SQL UDF call would, nor cache a
 //! definition across applications.
+//!
+//! A definition is lowered the same way where it is created and where it is
+//! applied, see `CoreDefinition::lower`: where it is created, it is checked
+//! to read only its parameters, see `CoreDefinition::validate`. A body reads
+//! nothing but its parameters, no table either: a subquery in it is an error
+//! wherever it is lowered, so that a definition stored before it was checked
+//! is not applied.
 
 use std::sync::Arc;
 
@@ -36,93 +43,231 @@ use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_expression::types::DataType;
 
 use super::AstPool;
+use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
+use super::NameEnv;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::window::CoreWindow;
 use crate::ColumnBinding;
+use crate::NameResolutionContext;
 use crate::binder::ParamId;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
-/// The body of a definition, lowered, with its names resolved.
-pub(super) struct CoreDefinition<'a> {
-    arena: CoreExprArena<'a>,
-    root: CoreExprId,
-    /// The parameters, by normalized name.
+/// What a definition declares, which its body and every application of it
+/// share: its parameters, by normalized name and in order, and how it
+/// normalizes its names, the rule of its kind, such as
+/// `MASKING_POLICY_NAMES`, never that of the session that applies it.
+#[derive(Clone)]
+pub(crate) struct DefinitionSignature {
+    /// What kind of definition it is, such as `masking policy`, for errors.
+    kind: &'static str,
     params: Arc<[String]>,
+    names: &'static NameResolutionContext,
 }
 
-/// What the parameters of a definition stand for where it is applied, by
-/// position: the input columns it reads, which are read as they are and not
-/// masked again, or the error finding one, reported where the parameter is
-/// bound.
-pub(super) struct ParamValues {
-    /// The parameters of the definition, by normalized name, which the
-    /// expressions built while binding its body see, see
-    /// `TypeChecker::resolve_names_here`.
-    pub(super) params: Arc<[String]>,
-    values: Vec<Result<ColumnBinding>>,
+impl DefinitionSignature {
+    pub(crate) fn new(
+        kind: &'static str,
+        params: Arc<[String]>,
+        names: &'static NameResolutionContext,
+    ) -> Self {
+        Self {
+            kind,
+            params,
+            names,
+        }
+    }
+
+    pub(super) fn params(&self) -> &[String] {
+        &self.params
+    }
+
+    pub(super) fn names(&self) -> &'static NameResolutionContext {
+        self.names
+    }
+}
+
+/// The body of a definition, lowered, with its names resolved, see
+/// `CoreExprArena::resolve_definition`.
+pub(crate) struct CoreDefinition<'a> {
+    arena: CoreExprArena<'a>,
+    root: CoreExprId,
+    signature: DefinitionSignature,
+}
+
+impl<'a> CoreDefinition<'a> {
+    /// Lower `body`, the body of a definition with `signature`, and resolve
+    /// its names. `week_start` and `aggregate_function_registry` lower it as
+    /// where it is bound; they decide nothing of its names. A body with a
+    /// subquery, which would read tables, is an error.
+    pub(crate) fn lower(
+        ast_pool: &'a AstPool,
+        body: &'a Expr,
+        signature: DefinitionSignature,
+        week_start: u64,
+        aggregate_function_registry: &'static AggregateRegistry,
+    ) -> Result<Self> {
+        let names = signature.names;
+        let mut arena = CoreExprArena::with_aggregate_function_registry(
+            ast_pool,
+            week_start,
+            aggregate_function_registry,
+            names,
+        );
+        let root = arena.lower_ast_expr(body)?;
+        if let Some(span) = arena.nodes.iter().find_map(|node| match node {
+            CoreExpr::Subquery { span, .. } => Some(*span),
+            _ => None,
+        }) {
+            return Err(ErrorCode::SemanticError(format!(
+                "subqueries are not supported in the body of a {}: it reads only its parameters",
+                signature.kind
+            ))
+            .set_span(span));
+        }
+        arena.resolve_definition(root, &signature.params, Vec::new(), names);
+        Ok(Self {
+            arena,
+            root,
+            signature,
+        })
+    }
+
+    /// Check that the body, of the definition `what`, reads only its
+    /// parameters: every name in it is a parameter or a parameter of a lambda
+    /// in it, and it names no window. It has no subquery, see `lower`.
+    pub(crate) fn validate(&self, what: &str) -> Result<()> {
+        for node in &self.arena.nodes {
+            match node {
+                CoreExpr::ColumnRef {
+                    span,
+                    column,
+                    resolved: Some(resolved),
+                } if resolved.is_err() => {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "{column} in the body of {what} is not one of its parameters"
+                    ))
+                    .set_span(*span));
+                }
+                CoreExpr::AggregateWindowFunction { window, .. }
+                | CoreExpr::GeneralWindowFunction { window, .. } => {
+                    if let CoreWindow::Unresolved(err) = &window.window {
+                        return Err(err.clone());
+                    }
+                }
+                CoreExpr::CountAllWindowFunction {
+                    window: CoreWindow::Unresolved(err),
+                    ..
+                } => return Err(err.clone()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a type checker binds: where the names of the expressions it binds
+/// come from and what the references in them stand for. The namespace of a
+/// name, see `resolve_names.rs`, decides what it may refer to; the binding
+/// scope gives the values of those references.
+pub(super) struct BindingScope {
+    pub(super) kind: ScopeKind,
+    /// Where the node being bound is written, for the names of the
+    /// expressions built while binding it, see `TypeChecker::with_name_env`.
+    pub(super) written_at: Option<Arc<NameEnv>>,
+}
+
+pub(super) enum ScopeKind {
+    /// An expression of a query, whose names are normalized as the session
+    /// does and refer to its columns and SELECT items.
+    Query,
+    /// The body of a definition being applied, see `apply_definition`.
+    Definition(DefinitionBinding),
+}
+
+/// The body of a definition being applied: the signature of the definition,
+/// whose names the expressions built while binding the body resolve in, see
+/// `TypeChecker::resolve_names_here`, and the arguments, the values of its
+/// parameters by position.
+pub(super) struct DefinitionBinding {
+    pub(super) signature: DefinitionSignature,
+    /// The input columns that the parameters stand for, read as they are and
+    /// not masked again, or the error finding one, reported where the
+    /// parameter is bound.
+    arguments: Vec<Result<ColumnBinding>>,
+}
+
+impl BindingScope {
+    pub(super) fn query() -> Self {
+        Self {
+            kind: ScopeKind::Query,
+            written_at: None,
+        }
+    }
 }
 
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    /// Lower `body`, the body of a definition whose parameters are `params`,
-    /// by normalized name, and resolve its names.
+    /// Lower `body`, the body of a definition with `signature`, as this type
+    /// checker binds expressions, see `CoreDefinition::lower`.
     pub(super) fn lower_definition<'p>(
         &self,
         ast_pool: &'p AstPool,
         body: &'p Expr,
-        params: Arc<[String]>,
+        signature: DefinitionSignature,
     ) -> Result<CoreDefinition<'p>> {
-        let mut arena = self.core_expr_arena(ast_pool);
-        let root = arena.lower_ast_expr(body)?;
-        arena.resolve_definition(root, &params, Vec::new(), self.name_resolution_ctx);
-        Ok(CoreDefinition {
-            arena,
-            root,
-            params,
-        })
+        CoreDefinition::lower(
+            ast_pool,
+            body,
+            signature,
+            self.func_ctx.week_start as u64,
+            self.adapter.aggregate_function_registry(),
+        )
     }
 
-    /// Bind `definition` with its parameters standing for `values`, by
+    /// Bind `definition` with its parameters standing for `arguments`, by
     /// position.
     pub(super) fn apply_definition(
         &mut self,
         definition: &CoreDefinition<'_>,
-        values: Vec<Result<ColumnBinding>>,
+        arguments: Vec<Result<ColumnBinding>>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let values = ParamValues {
-            params: definition.params.clone(),
-            values,
+        // The body, and the expressions built while binding it, are in the
+        // definition, not where it is applied.
+        let scope = BindingScope {
+            kind: ScopeKind::Definition(DefinitionBinding {
+                signature: definition.signature.clone(),
+                arguments,
+            }),
+            written_at: None,
         };
-        let outer_values = self.param_values.replace(values);
-        // The nodes of the body are written in the definition, not where it
-        // is applied.
-        let outer_env = self.name_env.take();
+        let outer = std::mem::replace(&mut self.scope, scope);
         let result = self.resolve_checked_core(&definition.arena, definition.root);
-        self.name_env = outer_env;
-        self.param_values = outer_values;
+        self.scope = outer;
         result
     }
 
     /// Bind `column_ref`, the parameter `param` of the definition being
-    /// applied, to what it stands for, see `ParamValues`.
+    /// applied, to its argument, see `DefinitionBinding`.
     pub(super) fn bind_parameter(
         &mut self,
         span: Span,
         column_ref: &ColumnRef,
         param: ParamId,
     ) -> Result<(ScalarExpr, DataType)> {
-        let column = match self
-            .param_values
-            .as_ref()
-            .and_then(|values| values.values.get(param.position()))
-        {
+        let argument = match &self.scope.kind {
+            ScopeKind::Definition(binding) => binding.arguments.get(param.position()),
+            ScopeKind::Query => None,
+        };
+        let column = match argument {
             Some(Ok(column)) => column.clone(),
             Some(Err(err)) => return Err(err.clone().set_span(span)),
             None => {
@@ -135,5 +280,34 @@ where A: TypeCheckAdapter
         self.check_grouping_column(span, &column)?;
         let data_type = *column.data_type.clone();
         Ok((BoundColumnRef { span, column }.into(), data_type))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_expr;
+    use databend_common_ast::parser::tokenize_sql;
+    use databend_common_functions::aggregates::AGGR_REGISTRY;
+
+    use super::*;
+    use crate::planner::semantic::masking_policy_signature;
+
+    /// A body stored before bodies were checked when a policy is created, as
+    /// SQL can no longer write one, is not lowered where it is applied.
+    #[test]
+    fn rejects_a_stored_body_with_a_subquery() {
+        let tokens = tokenize_sql("if(EXISTS (SELECT 1 FROM t), val, '***')").unwrap();
+        let body = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+        let ast_pool = AstPool::new();
+        let signature = masking_policy_signature(["val".to_string()]);
+        let err = CoreDefinition::lower(&ast_pool, &body, signature, 0, &AGGR_REGISTRY)
+            .err()
+            .unwrap();
+        assert!(
+            err.message()
+                .contains("subqueries are not supported in the body of a masking policy"),
+            "{err}"
+        );
     }
 }

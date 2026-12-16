@@ -234,7 +234,7 @@ where A: TypeCheckAdapter
             }
             match &sequence.column {
                 ColumnID::Name(ident) => {
-                    let ident = normalize_identifier(ident, self.name_resolution_ctx);
+                    let ident = normalize_identifier(ident, self.object_names());
                     (ident.name.to_string(), format!("nextval({ident})"))
                 }
                 ColumnID::Position(pos) => {
@@ -280,9 +280,9 @@ where A: TypeCheckAdapter
                 .dictionary
                 .table
                 .as_ref()
-                .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
+                .map(|ident| normalize_identifier(ident, self.object_names()).name);
             let dict_name = match &function.dictionary.column {
-                ColumnID::Name(ident) => normalize_identifier(ident, self.name_resolution_ctx).name,
+                ColumnID::Name(ident) => normalize_identifier(ident, self.object_names()).name,
                 ColumnID::Position(pos) => {
                     return Err(ErrorCode::SemanticError(format!(
                         "dict_get function argument don't support identifier {pos}"
