@@ -50,6 +50,7 @@ pub use metadata::*;
 pub use optimizer::optimize;
 pub use planner::PlanExtras;
 pub use planner::Planner;
+pub use planner::RewriteItem;
 pub use planner::get_query_kind;
 pub use plans::DELETE_NAME;
 pub use plans::INSERT_NAME;

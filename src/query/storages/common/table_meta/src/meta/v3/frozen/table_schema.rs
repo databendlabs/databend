@@ -97,6 +97,7 @@ mod converters {
             Self {
                 name: value.name,
                 default_expr: value.default_expr,
+                missing_value: None,
                 data_type: value.data_type.into(),
                 column_id: value.column_id,
                 computed_expr: None,

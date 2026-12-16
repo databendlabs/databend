@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ComputedExpr;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -91,7 +93,7 @@ impl SnapshotGenerator for AppendGenerator {
     ) -> Result<TableSnapshot> {
         let table_schema = table_info.schema().as_ref().clone();
         let (snapshot_merged, expected_schema) = self.conflict_resolve_ctx()?;
-        if is_column_type_modified(&table_schema, expected_schema) {
+        if !is_write_schema_compatible(expected_schema, &table_schema) {
             return Err(ErrorCode::UnresolvableConflict(format!(
                 "schema was changed during insert, expected:{:?}, actual:{:?}",
                 expected_schema, table_schema
@@ -147,15 +149,25 @@ impl SnapshotGenerator for AppendGenerator {
     }
 }
 
-fn is_column_type_modified(schema: &TableSchema, expected_schema: &TableSchema) -> bool {
-    let expected: HashMap<_, _> = expected_schema
-        .fields()
-        .iter()
-        .map(|f| (f.column_id, &f.data_type))
-        .collect();
-    schema.fields().iter().any(|f| {
-        expected
-            .get(&f.column_id)
-            .is_some_and(|ty| **ty != f.data_type)
+/// Whether blocks written with the schema `expected` can be committed to the table that
+/// now has `current`. The writer has already filled in its defaults, so later default
+/// changes do not matter. Each physical column of `current` must have been written with
+/// the same definition: blocks lacking a column added since would read the value stored
+/// for the rows before it. A column dropped since is ignored, as column ids are not reused.
+/// A STORED column made normal since by DROP STORED reads the values the writer computed.
+pub(crate) fn is_write_schema_compatible(expected: &TableSchema, current: &TableSchema) -> bool {
+    fn physical(schema: &TableSchema) -> impl Iterator<Item = &TableField> {
+        schema
+            .fields()
+            .iter()
+            .filter(|f| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
+    }
+    let written: HashMap<_, _> = physical(expected).map(|f| (f.column_id, f)).collect();
+    physical(current).all(|f| {
+        written.get(&f.column_id).is_some_and(|old| {
+            old.data_type == f.data_type
+                && (f.computed_expr.is_none() || old.computed_expr == f.computed_expr)
+                && old.auto_increment_expr == f.auto_increment_expr
+        })
     })
 }

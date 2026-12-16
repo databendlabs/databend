@@ -139,6 +139,18 @@ mod tests {
     }
 
     #[test]
+    fn test_read_snapshot_missing_values() {
+        use databend_common_expression::types::PersistedScalar;
+        let reader = SnapshotVersion::V4(PhantomData);
+        let mut ts = field("ts", TableDataType::Timestamp, 0);
+        let read = |f| reader.read(Cursor::new(encoded_snapshot(vec![f])));
+        ts.missing_value = Some(PersistedScalar::Timestamp(123));
+        assert_eq!(read(ts.clone()).unwrap().schema.field(0), &ts);
+        ts.missing_value = Some(PersistedScalar::String("wrong type".into()));
+        assert!(read(ts).is_err());
+    }
+
+    #[test]
     fn test_read_snapshot_with_invalid_columns() {
         let int = TableDataType::Number(NumberDataType::Int64);
         let tuple = TableDataType::Tuple {

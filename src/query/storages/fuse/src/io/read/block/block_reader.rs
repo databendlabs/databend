@@ -274,7 +274,7 @@ impl BlockReader {
         let mut all_field_default_vals = Vec::with_capacity(schema.fields().len());
         let mut default_exprs_binder = DefaultExprBinder::try_new(ctx.clone())?;
         for field in schema.fields() {
-            all_field_default_vals.push(default_exprs_binder.get_scalar(field)?);
+            all_field_default_vals.push(default_exprs_binder.get_missing_scalar(field)?);
         }
 
         Self::build_reader(

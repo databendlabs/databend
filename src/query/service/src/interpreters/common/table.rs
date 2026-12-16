@@ -17,8 +17,12 @@ use std::sync::Arc;
 use databend_common_catalog::table::is_temp_table_by_table_info;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::parse_computed_expr;
 
@@ -78,6 +82,33 @@ pub fn check_referenced_computed_columns(
                     )));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a STORED computed `field` that reads a column `is_masked` holds as masked: it
+/// holds values computed from the raw input, and the policy masks only the column it is set
+/// on. A VIRTUAL computed column is evaluated at query time over the masked value, so it is
+/// allowed. `schema` is the one the expression was bound against.
+pub fn check_stored_column_reads_no_masked_column(
+    ctx: Arc<dyn TableContext>,
+    schema: &TableSchema,
+    field: &TableField,
+    is_masked: impl Fn(ColumnId) -> bool,
+) -> Result<()> {
+    let Some(ComputedExpr::Stored(sql)) = field.computed_expr() else {
+        return Ok(());
+    };
+    let expr = parse_computed_expr(ctx, Arc::new(DataSchema::from(schema)), sql)?;
+    for binding in expr.column_refs().keys() {
+        let column_id = schema.field_with_name(&binding.column_name)?.column_id;
+        if is_masked(column_id) {
+            return Err(ErrorCode::AlterTableError(format!(
+                "Computed column '{}' cannot reference column '{}', which has a masking policy",
+                field.name(),
+                binding.column_name
+            )));
         }
     }
     Ok(())

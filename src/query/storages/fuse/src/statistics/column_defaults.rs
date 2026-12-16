@@ -53,9 +53,8 @@ type ColumnDefault = (Scalar, DataType, bool);
 /// and ADD COLUMN completes the snapshot summary once, when it creates the column.
 ///
 /// Holds the leaf columns of a stored field whose type has statistics and whose default
-/// is the same value in every session, see `DefaultExprBinder::get_session_independent_scalar`.
-/// Changing the default rewrites the data (`do_set_data_type` in
-/// `interpreter_table_modify_column.rs`). A timestamp stored
+/// is the same value in every session, see `DefaultExprBinder::get_stable_missing_scalar`.
+/// Changing the write default preserves the historical value. A timestamp stored
 /// without an offset before #21319 is read in the reader's session time zone, so it
 /// cannot contribute to shared statistics.
 #[derive(Default)]
@@ -117,16 +116,17 @@ impl ColumnDefaults {
         schema: &TableSchema,
         wanted: impl Fn(&TableField) -> bool,
     ) -> HashMap<ColumnId, ColumnDefault> {
-        // Bound only for the fields with a default expression, most fields have none.
+        // Most fields have neither a stored value nor a default: create the binder only when
+        // one of them needs it.
         let mut binder = None;
         let mut field_defaults = Vec::with_capacity(schema.num_fields());
         let mut skipped = HashSet::new();
         for field in schema.fields() {
             let value = if !wanted(field) || field.computed_expr().is_some() {
                 None
-            } else if field.default_expr().is_some() {
+            } else if field.missing_value.is_some() || field.default_expr().is_some() {
                 match binder.get_or_insert_with(|| DefaultExprBinder::try_new(ctx.clone())) {
-                    Ok(binder) => binder.get_session_independent_scalar(field).ok().flatten(),
+                    Ok(binder) => binder.get_stable_missing_scalar(field).ok().flatten(),
                     Err(_) => None,
                 }
             } else {

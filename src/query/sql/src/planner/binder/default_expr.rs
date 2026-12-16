@@ -42,6 +42,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_io::datetime::parse_standard_timestamp;
 use databend_common_meta_app::principal::AutoIncrementKey;
 use databend_meta_client::types::MetaId;
+use jsonb::ParseOptions;
 use parking_lot::RwLock;
 
 use crate::Metadata;
@@ -123,7 +124,7 @@ impl DefaultExprBinder {
         &mut self,
         field: &TableField,
         ast: &AExpr,
-    ) -> Result<(String, bool, bool)> {
+    ) -> Result<(String, Option<ScalarExpr>, bool)> {
         let data_field: DataField = field.into();
         let (scalar_expr, data_type) = self.bind(ast)?;
         let evaluable = scalar_expr.is_compile_time_evaluable();
@@ -154,8 +155,8 @@ impl DefaultExprBinder {
         } else {
             scalar_expr
         };
-        let (expr, is_deterministic) = if is_nextval {
-            (scalar_expr.as_expr()?, false)
+        let expr = if is_nextval {
+            scalar_expr.as_expr()?
         } else if scalar_expr.is_deterministic() {
             let expr = match scalar_expr.constant_value(&self.func_ctx) {
                 Some((scalar, data_type)) => Constant {
@@ -166,11 +167,17 @@ impl DefaultExprBinder {
                 .into(),
                 None => scalar_expr.as_expr()?,
             };
-            (expr, true)
+            expr
         } else {
-            (scalar_expr.as_expr()?, false)
+            scalar_expr.as_expr()?
         };
-        Ok((expr.to_sql_string(), is_deterministic, is_nextval))
+        let text = expr.to_sql_string();
+        let needs_evaluation = !is_nextval
+            && !(scalar_expr.is_deterministic()
+                && self
+                    .parse(&text)
+                    .is_ok_and(|ast| is_session_independent_literal(&ast, dest_type)));
+        Ok((text, needs_evaluation.then_some(scalar_expr), is_nextval))
     }
 
     pub fn parse(&mut self, default_expr: &str) -> Result<AExpr> {
@@ -248,6 +255,32 @@ impl DefaultExprBinder {
         }
     }
 
+    /// The value read for blocks that lack the column: the stored historical value, or else
+    /// the current default. Writers evaluate the current default instead.
+    pub fn get_missing_scalar(&mut self, field: &TableField) -> Result<Scalar> {
+        match field.missing_scalar()? {
+            Some(value) => Ok(value),
+            None => self.get_scalar(field),
+        }
+    }
+
+    /// The value that blocks lacking the column read in every session, or `None` when a
+    /// computed or auto-increment column has none or the default depends on the session.
+    pub fn get_stable_missing_scalar(&mut self, field: &TableField) -> Result<Option<Scalar>> {
+        if field.missing_value.is_some() {
+            return field.missing_scalar();
+        }
+        if field.computed_expr().is_some() || field.auto_increment_expr().is_some() {
+            return Ok(None);
+        }
+        if field.default_expr().is_none() {
+            return Ok(Some(Scalar::default_value(&DataType::from(
+                field.data_type(),
+            ))));
+        }
+        self.get_session_independent_scalar(field)
+    }
+
     pub fn get_scalar(&mut self, field: &TableField) -> Result<Scalar> {
         let data_field: DataField = field.into();
         let scalar_expr = self.parse_and_bind(&data_field)?;
@@ -258,7 +291,7 @@ impl DefaultExprBinder {
     /// value, or `None`. DDL stores a folded default as a literal, and a timestamp literal
     /// with an explicit offset since #21319. Other stored forms are not inspected: binding
     /// folds them in the session context, so their value cannot be shown to be the same.
-    pub fn get_session_independent_scalar(&mut self, field: &TableField) -> Result<Option<Scalar>> {
+    fn get_session_independent_scalar(&mut self, field: &TableField) -> Result<Option<Scalar>> {
         let Some(default_expr) = field.default_expr() else {
             return Ok(None);
         };
@@ -269,6 +302,35 @@ impl DefaultExprBinder {
         }
         let scalar_expr = self.bind_default(&ast, &data_type)?;
         self.eval_default(scalar_expr, field).map(Some)
+    }
+
+    /// Only the query clock and deterministic functions of it may be folded for old rows.
+    pub fn added_default(
+        &mut self,
+        expr: &ScalarExpr,
+        field: &TableField,
+    ) -> Result<Option<Scalar>> {
+        fn stable(expr: &ScalarExpr) -> bool {
+            match expr {
+                ScalarExpr::CastExpr(cast) => stable(&cast.argument),
+                ScalarExpr::FunctionCall(call) => {
+                    let name = call.func_name.as_str();
+                    let clock = matches!(
+                        name,
+                        "now" | "current_timestamp" | "today" | "yesterday" | "tomorrow"
+                    );
+                    (clock
+                        || BUILTIN_FUNCTIONS
+                            .get_property(name)
+                            .is_none_or(|p| !p.non_deterministic))
+                        && call.arguments.iter().all(stable)
+                }
+                _ => expr.is_deterministic(),
+            }
+        }
+        stable(expr)
+            .then(|| self.eval_default(expr.clone(), field))
+            .transpose()
     }
 
     fn eval_default(&mut self, mut scalar_expr: ScalarExpr, field: &TableField) -> Result<Scalar> {
@@ -387,27 +449,45 @@ impl DefaultExprBinder {
     }
 }
 
-/// Whether `expr`, a literal or a tuple of literals, is read as a value of `data_type`
-/// without the session context.
+/// Whether `expr`, a literal or an array, tuple or map of literals, is read as a value of
+/// `data_type` without the session context. An array of numbers is also read as a vector.
 fn is_session_independent_literal(expr: &AExpr, data_type: &DataType) -> bool {
     let data_type = data_type.remove_nullable_ref();
     match (expr, data_type) {
         (AExpr::Literal { value, .. }, _) => is_session_independent_value(value, data_type),
+        (AExpr::Array { exprs, .. }, DataType::Array(inner)) => exprs
+            .iter()
+            .all(|expr| is_session_independent_literal(expr, inner)),
+        (AExpr::Array { exprs, .. }, DataType::Vector(vector)) => {
+            let inner = DataType::from(&vector.inner_data_type());
+            exprs.len() as u64 == vector.dimension()
+                && exprs
+                    .iter()
+                    .all(|expr| is_session_independent_literal(expr, &inner))
+        }
         (AExpr::Tuple { exprs, .. }, DataType::Tuple(types)) => {
             exprs.len() == types.len()
                 && (exprs.iter().zip(types))
                     .all(|(expr, ty)| is_session_independent_literal(expr, ty))
         }
+        (AExpr::Map { kvs, .. }, DataType::Map(inner)) => match inner.as_ref() {
+            DataType::Tuple(types) if types.len() == 2 => kvs.iter().all(|(key, value)| {
+                is_session_independent_value(key, types[0].remove_nullable_ref())
+                    && is_session_independent_literal(value, &types[1])
+            }),
+            _ => false,
+        },
         _ => false,
     }
 }
 
 /// The casts of a literal that read the session context are left out: rounding a
-/// fraction to an integer or to a smaller scale follows `rounding_mode`, and text that
-/// the standard date and timestamp parser rejects falls back to parsers that follow the
-/// session settings. A timestamp without an offset is read in the session time zone.
-/// The parser folds a negative number into its literal, an integer into a decimal of
-/// scale 0.
+/// fraction to an integer or to a smaller scale follows `rounding_mode`, text that the
+/// standard date and timestamp parser rejects falls back to parsers that follow the
+/// session settings, text that is not JSON becomes a variant by `disable_variant_check`,
+/// and text becomes binary by `binary_input_format`. A timestamp without an offset is
+/// read in the session time zone. The parser folds a negative number into its literal,
+/// an integer into a decimal of scale 0.
 fn is_session_independent_value(value: &Literal, data_type: &DataType) -> bool {
     let has_offset = |text: &str| {
         parse_standard_timestamp(text.as_bytes())
@@ -417,12 +497,24 @@ fn is_session_independent_value(value: &Literal, data_type: &DataType) -> bool {
     let tz = Tz::UTC;
     match (value, data_type) {
         (Literal::Null, _) => true,
+        (Literal::Boolean(_), DataType::Boolean) => true,
         (Literal::UInt64(_), DataType::Number(_) | DataType::Decimal(_)) => true,
         (Literal::Float64(_), DataType::Number(ty)) => ty.is_float(),
         (Literal::Decimal256 { scale, .. }, DataType::Number(ty)) => ty.is_float() || *scale == 0,
         (Literal::Decimal256 { scale, .. }, DataType::Decimal(ty)) => *scale <= ty.scale(),
-        (Literal::String(_), DataType::String | DataType::TimestampNtz) => true,
+        (
+            Literal::String(_),
+            DataType::String
+            | DataType::TimestampNtz
+            | DataType::Interval
+            | DataType::Bitmap
+            | DataType::Geometry
+            | DataType::Geography,
+        ) => true,
         (Literal::String(text), DataType::Date) => string_to_date(text, &tz).is_ok(),
+        (Literal::String(text), DataType::Variant) => ParseOptions::new()
+            .parse_owned_jsonb(text.as_bytes())
+            .is_ok(),
         (Literal::String(text), DataType::Timestamp) => {
             has_offset(text) && string_to_timestamp(text, &tz).is_ok()
         }
@@ -454,5 +546,53 @@ impl<'a> VisitorMut<'a> for DefaultValueRewriter {
             }
         }
         walk_expr_mut(self, expr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_expr;
+    use databend_common_ast::parser::tokenize_sql;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::is_session_independent_literal;
+
+    // Whether a stored default text reads the same in every session. ADD COLUMN stores no
+    // value for such a default, which SQL cannot observe. The texts that read a session
+    // setting are kept as well, since a table may still hold them. 05_0072 covers the array,
+    // map, vector, interval, bitmap, geo and JSON literals.
+    #[test]
+    fn test_session_independent_literals() {
+        let int = DataType::Number(NumberDataType::Int32);
+        let cases = [
+            ("10", int.clone(), true),
+            // Rounded by `rounding_mode`.
+            ("1.5", int.clone(), false),
+            ("1.5", DataType::Number(NumberDataType::Float64), true),
+            ("'abc'", DataType::String, true),
+            ("'2020-01-01'", DataType::Date, true),
+            // Read in the session time zone.
+            ("'2020-01-01 00:00:00'", DataType::Timestamp, false),
+            ("'2020-01-01 00:00:00+08:00'", DataType::Timestamp, true),
+            // Not JSON: NULL or an error by `disable_variant_check`.
+            ("'abc'", DataType::Variant, false),
+            // Decoded by `binary_input_format`.
+            ("'abc'", DataType::Binary, false),
+            (
+                "(1, 'a')",
+                DataType::Tuple(vec![int, DataType::String]),
+                true,
+            ),
+        ];
+        for (text, data_type, expected) in cases {
+            let ast = parse_expr(&tokenize_sql(text).unwrap(), Dialect::PostgreSQL).unwrap();
+            assert_eq!(
+                is_session_independent_literal(&ast, &data_type),
+                expected,
+                "{text} as {data_type}"
+            );
+        }
     }
 }

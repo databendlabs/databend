@@ -204,6 +204,74 @@ async fn test_fuse_occ_retry() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_schema_occ_stale_append() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    fixture.create_default_table().await?;
+    let target = format!(
+        "{}.{}",
+        fixture.default_db_name(),
+        fixture.default_table_name()
+    );
+    // Pin the writer's Table before the DDL, including the no-snapshot case.
+    // append_commit_blocks runs the actual append and CommitSink retry pipeline.
+    for (ddl, rejected) in [
+        ("ADD COLUMN c INT DEFAULT 7", true),
+        // The blocks still store `c`, which is not read again.
+        ("DROP COLUMN c", false),
+        ("MODIFY COLUMN id STRING", true),
+    ] {
+        let stale = fixture.latest_default_table().await?;
+        let blocks: Vec<DataBlock> = if stale.schema().num_fields() == 3 {
+            fixture
+                .execute_query(&format!("SELECT * FROM {target}"))
+                .await?
+                .try_collect()
+                .await?
+        } else {
+            TestFixture::gen_sample_blocks_stream_ex(1, 1, 5)
+                .try_collect()
+                .await?
+        };
+        fixture
+            .execute_command(&format!("ALTER TABLE {target} {ddl}"))
+            .await?;
+        let latest = fixture.latest_default_table().await?;
+        let location = FuseTable::try_from_table(latest.as_ref())?.snapshot_loc();
+        assert!(!blocks.is_empty());
+        let result = fixture
+            .append_commit_blocks(stale, blocks, false, true)
+            .await;
+        let current = fixture.latest_default_table().await?;
+        let committed = FuseTable::try_from_table(current.as_ref())?.snapshot_loc() != location;
+        if rejected {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), ErrorCode::UNRESOLVABLE_CONFLICT, "{ddl}: {err}");
+            assert!(err.message().contains("schema was changed"), "{err}");
+            assert!(!committed, "{ddl}");
+        } else {
+            result?;
+            assert!(committed, "{ddl}");
+            let rows: usize = fixture
+                .execute_query(&format!("SELECT * FROM {target}"))
+                .await?
+                .try_collect::<Vec<DataBlock>>()
+                .await?
+                .iter()
+                .map(|block| block.num_rows())
+                .sum();
+            assert_eq!(rows, 2, "{ddl}");
+        }
+        if ddl.starts_with("ADD") {
+            fixture
+                .execute_command(&format!("INSERT INTO {target} VALUES (1, (2,3), 7)"))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_last_snapshot_hint() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;

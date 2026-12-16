@@ -22,6 +22,7 @@ use databend_common_expression::types::AggregateFunctionParam;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::OrderedFloat;
+use databend_common_expression::types::PersistedScalar;
 use databend_common_expression::types::decimal::DecimalScalar;
 use databend_common_expression::types::decimal::DecimalSize;
 use databend_common_expression::types::decimal::i256;
@@ -374,7 +375,7 @@ impl FromToProto for ex::TableField {
             .map(FromToProto::from_pb)
             .transpose()?;
 
-        let v = ex::TableField::new_from_column_id(
+        let mut v = ex::TableField::new_from_column_id(
             &p.name,
             ex::TableDataType::from_pb(p.data_type.ok_or_else(|| {
                 Incompatible::new("DataField.data_type can not be None".to_string())
@@ -384,6 +385,7 @@ impl FromToProto for ex::TableField {
         .with_default_expr(p.default_expr)
         .with_computed_expr(computed_expr)
         .with_auto_increment_expr(auto_increment_expr);
+        v.missing_value = p.missing_value.map(PersistedScalar::from_pb).transpose()?;
         Ok(v)
     }
 
@@ -393,13 +395,18 @@ impl FromToProto for ex::TableField {
 
         pb::DataField {
             ver: VER,
-            min_reader_ver: MIN_READER_VER,
+            min_reader_ver: if self.missing_value.is_some() {
+                195
+            } else {
+                MIN_READER_VER
+            },
             name: self.name().clone(),
             default_expr: self.default_expr().cloned(),
             data_type: Some(self.data_type().to_pb()),
             column_id: self.column_id(),
             computed_expr,
             auto_increment_expr,
+            missing_value: self.missing_value.as_ref().map(FromToProto::to_pb),
         }
     }
 }

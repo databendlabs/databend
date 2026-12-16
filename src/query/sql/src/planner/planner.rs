@@ -26,19 +26,25 @@ use databend_common_ast::ast::ReplaceStmt;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::substitute_params;
 use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::parse_raw_insert_stmt;
 use databend_common_ast::parser::parse_raw_replace_stmt;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::token::Token;
 use databend_common_ast::parser::token::TokenKind;
 use databend_common_ast::parser::token::Tokenizer;
+use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::session_type::SessionType;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ContextDeps;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::DataType;
 use derive_visitor::DriveMut;
 use log::info;
 use log::warn;
@@ -51,20 +57,41 @@ use super::execution::RecordingQueryExecutor;
 use super::semantic::AggregateRewriter;
 use super::semantic::DistinctToGroupBy;
 use super::statement_settings::apply_statement_settings;
+use crate::BindContext;
 use crate::Binder;
+use crate::ColumnBindingBuilder;
+use crate::ColumnEntry;
 use crate::CountSetOps;
 use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
+use crate::ScalarBinder;
 use crate::VariableNormalizer;
+use crate::Visibility;
 use crate::binder::check_supported_ident_case_settings;
 use crate::binder::lineage_enabled;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimize;
 use crate::planner::QueryExecutor;
+use crate::plans::ConstantExpr;
+use crate::plans::EvalScalar;
 use crate::plans::Plan;
+use crate::plans::ScalarExpr;
+use crate::plans::ScalarItem;
 
 const PROBE_INSERT_INITIAL_TOKENS: usize = 128;
+
+/// Projection of a fixed DDL source, in the order expected by the insert schema.
+pub enum RewriteItem {
+    /// A stored column of the source, by column id.
+    Column(ColumnId),
+    /// SQL text bound against the source table. Reference columns only: a value rendered
+    /// as text is read back in the session context.
+    Nested(String),
+    /// A typed value.
+    Constant(Scalar, DataType),
+}
 
 pub struct Planner {
     pub(crate) ctx: Arc<dyn TableContext>,
@@ -483,6 +510,119 @@ impl Planner {
             let digest = Sha256::digest(value.as_bytes());
             result_cache_state.add_cache_key_extra(format!("{}:{digest:x}", dep.name()));
         }
+    }
+
+    /// Bind the original table directly. Never resolve the target by name or apply
+    /// user query limits, result caching, or materialized view substitutions.
+    ///
+    /// Like RECLUSTER, a rewrite maintains the stored data: it reads every stored row
+    /// and value, not the current user's view. Applying a row access policy would
+    /// delete the hidden rows from the overwrite, and a masking policy would store the
+    /// masked values.
+    pub async fn plan_table_rewrite(
+        &self,
+        source: Arc<dyn Table>,
+        items: Vec<RewriteItem>,
+    ) -> Result<Plan> {
+        let info = source.get_table_info();
+        let database = info.database_name()?.to_string();
+        let metadata = Arc::new(RwLock::new(Metadata::default()));
+        let index = metadata.write().add_table(
+            info.catalog().to_string(),
+            database.clone(),
+            source,
+            None,
+            false,
+            false,
+            None,
+        );
+        let names = NameResolutionContext::preserve_identifier_case();
+        let mut binder = Binder::new(
+            self.ctx.clone(),
+            CatalogManager::instance(),
+            names.clone(),
+            metadata.clone(),
+        )
+        .with_materialized_view_rewrite(false);
+        let (mut scan, mut input) = binder.bind_base_table_with_policy(
+            &BindContext::new(),
+            &database,
+            index,
+            None,
+            &None,
+            true,
+            false,
+        )?;
+        let mut output = BindContext::new();
+        let mut derived = Vec::new();
+        for (pos, item) in items.into_iter().enumerate() {
+            let (scalar, ty) = match item {
+                RewriteItem::Column(id) => {
+                    let m = metadata.read();
+                    let column = input
+                        .columns
+                        .iter()
+                        .find(|c| match m.column(c.index) {
+                            ColumnEntry::BaseTableColumn(base) => {
+                                base.column_id == id && base.path_indices.is_none()
+                            }
+                            _ => false,
+                        })
+                        .ok_or_else(|| {
+                            ErrorCode::Internal(format!("Missing rewrite source column {id}"))
+                        })?;
+                    output.add_column_binding(column.clone());
+                    continue;
+                }
+                RewriteItem::Nested(sql) => {
+                    let ast = parse_expr(&tokenize_sql(&sql)?, Dialect::MySQL)?;
+                    let mut scalar_binder = ScalarBinder::new(
+                        &mut input,
+                        self.ctx.clone(),
+                        &names,
+                        metadata.clone(),
+                        &[],
+                    );
+                    scalar_binder.without_masking_policy();
+                    scalar_binder.bind(&ast)?
+                }
+                RewriteItem::Constant(value, ty) => (
+                    ScalarExpr::TypedConstantExpr(ConstantExpr { span: None, value }, ty.clone()),
+                    ty,
+                ),
+            };
+            let name = format!("_rewrite_{pos}");
+            let index = metadata
+                .write()
+                .add_derived_column(name.clone(), ty.clone());
+            output.add_column_binding(
+                ColumnBindingBuilder::new(name, index, Box::new(ty), Visibility::Visible).build(),
+            );
+            derived.push(ScalarItem { scalar, index });
+        }
+        if !derived.is_empty() {
+            scan = SExpr::create_unary(
+                Arc::new(EvalScalar { items: derived }.into()),
+                Arc::new(scan),
+            );
+        }
+        let opt = OptimizerContext::new(
+            self.ctx.clone(),
+            metadata.clone(),
+            self.ctx.get_function_context()?,
+        )
+        .with_settings(&self.ctx.get_settings())?
+        .set_enable_distributed_optimization(self.enable_distributed_optimization(false)?)
+        .clone();
+        optimize(opt, Plan::Query {
+            s_expr: Box::new(scan.into()),
+            metadata,
+            bind_context: Box::new(output),
+            rewrite_kind: None,
+            ignore_result: false,
+            formatted_ast: None,
+        })
+        .await
     }
 
     /// Whether to optimize a statement for distributed execution: it runs on a cluster of more

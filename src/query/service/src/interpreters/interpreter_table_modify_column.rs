@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -22,7 +21,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
-use databend_common_catalog::table_context::TableContextCluster;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
@@ -33,9 +31,12 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::cast_scalar;
 use databend_common_expression::resolve_type_name_by_str;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalSize;
+use databend_common_expression::types::PersistedScalar;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license::Feature::DataMask;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -44,19 +45,17 @@ use databend_common_meta_app::data_mask::DataMaskNameIdent;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_meta_app::schema::SetSecurityPolicyAction;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReq;
-use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::NameResolutionContext;
-use databend_common_sql::Planner;
+use databend_common_sql::RewriteItem;
 use databend_common_sql::analyze_cluster_keys;
 use databend_common_sql::binder::validate_constraints_by_schema;
 use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::ModifyTableColumnPlan;
-use databend_common_sql::plans::Plan;
 use databend_common_sql::validate_stored_ttl_expr;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
@@ -72,7 +71,6 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
-use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
@@ -84,27 +82,23 @@ use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use parquet::arrow::ArrowSchemaConverter;
 
-use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
-use crate::interpreters::build_insert_select_physical_plan;
 use crate::interpreters::common::MVSourceChange;
 use crate::interpreters::common::check_policy_target_without_materialized_view;
 use crate::interpreters::common::check_referenced_computed_columns;
+use crate::interpreters::common::check_stored_column_reads_no_masked_column;
 use crate::interpreters::common::cluster_key_referenced_columns;
 use crate::interpreters::common::stored_computed_column_references;
+use crate::interpreters::common::table_rewrite::build_table_rewrite_pipeline;
 use crate::interpreters::common::ttl_referenced_columns;
 use crate::interpreters::common::update_materialized_view_validity;
 use crate::interpreters::interpreter_table_add_column::commit_table_meta;
 use crate::interpreters::interpreter_table_add_column::update_table_meta;
 use crate::meta_service_error;
-use crate::physical_plans::PhysicalPlan;
-use crate::physical_plans::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuildResult;
-use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextLicense;
-use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 
@@ -254,6 +248,15 @@ impl ModifyTableColumnInterpreter {
         let table_id = table_info.ident.table_id;
         check_policy_target_without_materialized_view(&self.ctx, table.as_ref()).await?;
 
+        // A STORED computed column must not read the column masked here; ADD COLUMN checks the
+        // other order. Only this column is checked, so a computed column reading another,
+        // already masked column does not block this policy.
+        for field in schema.fields() {
+            check_stored_column_reads_no_masked_column(self.ctx.clone(), &schema, field, |id| {
+                id == target_column_id
+            })?;
+        }
+
         let req = SetTableColumnMaskPolicyReq {
             tenant: self.ctx.get_tenant(),
             seq: MatchSeq::Exact(table_info.ident.seq),
@@ -278,9 +281,23 @@ impl ModifyTableColumnInterpreter {
         let mut new_schema = schema.as_ref().clone();
         let mut modified_cols = HashSet::with_capacity(field_and_comments.len());
         let mut modified_column_ids = HashSet::new();
-        // first check default expr before lock table
         for (field, _comment) in field_and_comments {
             if let Some((i, old_field)) = schema.column_with_name(&field.name) {
+                // The MODIFY syntax has no computed expression, so the new definition would
+                // turn a computed column into a normal one. A VIRTUAL column has no values to
+                // keep, and DROP STORED already converts a STORED one keeping its values.
+                if let Some(computed_expr) = old_field.computed_expr() {
+                    let hint = match computed_expr {
+                        ComputedExpr::Stored(_) => {
+                            "use MODIFY COLUMN ... DROP STORED to make it a normal column, or drop it and add it again"
+                        }
+                        ComputedExpr::Virtual(_) => "drop it and add it again",
+                    };
+                    return Err(ErrorCode::AlterTableError(format!(
+                        "Cannot modify computed column '{}': {hint}",
+                        old_field.name
+                    )));
+                }
                 // if the field has different leaf column numbers, we need drop the old column
                 // and add a new one to generate new column id. otherwise, leaf column ids will conflict.
                 if old_field.data_type.num_leaf_columns() != field.data_type.num_leaf_columns() {
@@ -289,8 +306,6 @@ impl ModifyTableColumnInterpreter {
                 } else {
                     // new field don't have `column_id`, assign field directly will cause `column_id` lost.
                     new_schema.fields[i].data_type = field.data_type.clone();
-                    // TODO: support set computed field.
-                    new_schema.fields[i].computed_expr = field.computed_expr.clone();
                 }
 
                 if let Some(default_expr) = &field.default_expr {
@@ -323,7 +338,7 @@ impl ModifyTableColumnInterpreter {
         }
 
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        let new_schema = Arc::new(new_schema);
+        let mut new_schema = Arc::new(new_schema);
         if !modified_cols.is_empty() {
             // Only need to validate the data types of modified columns that are referenced
             // by the cluster key. The cluster key expression itself is already validated
@@ -508,10 +523,13 @@ impl ModifyTableColumnInterpreter {
             return Ok(PipelineBuildResult::create());
         }
 
-        let mut modified_default_scalars = HashMap::new();
+        let table_is_empty = base_snapshot
+            .as_ref()
+            .is_none_or(|s| s.summary.row_count == 0);
+        let mut rewrite = false;
+        let mut rewrites_type = false;
         let mut decimal_stats_rewrites = Vec::new();
         let mut default_expr_binder = DefaultExprBinder::try_new(self.ctx.clone())?;
-        let new_schema_without_computed_fields = new_schema.remove_computed_fields();
         let new_data_schema = Arc::new(DataSchema::from(new_schema.as_ref()));
         let format_as_parquet = fuse_table.storage_format_as_parquet();
         if schema != new_schema {
@@ -538,31 +556,68 @@ impl ModifyTableColumnInterpreter {
                         })?,
                     });
                 }
-                // If two conditions are met, we don't need rebuild the table,
-                // as rebuild table can be a time-consuming job.
-                // 1. alter column from string to binary in parquet or data type not changed.
-                // 2. default expr and computed expr not changed. Otherwise, we need fill value for
-                //    new added column.
-                // A changed default must rewrite the data: segment statistics count the rows
-                // that do not store a column as its current default (`ColumnDefaults`).
-                if ((format_as_parquet && is_alter_column_string_to_binary)
-                    || is_metadata_only_decimal_widening
-                    || old_field.data_type == field.data_type)
-                    && old_field.default_expr == field.default_expr
-                    && old_field.computed_expr == field.computed_expr
+                let changed_type = old_field.data_type != field.data_type;
+                let changed_default = old_field.default_expr != field.default_expr;
+                if (changed_default || changed_type) && field.default_expr().is_some() {
+                    default_expr_binder.get_scalar(field)?;
+                }
+                let index = new_schema.index_of(field.name())?;
+                let target = &mut Arc::make_mut(&mut new_schema).fields[index];
+                if changed_type
+                    && !(format_as_parquet && is_alter_column_string_to_binary
+                        || is_metadata_only_decimal_widening)
                 {
+                    rewrites_type = true;
+                    rewrite = true;
+                    target.missing_value = None;
                     continue;
                 }
-                let field_index = new_schema_without_computed_fields.index_of(&field.name)?;
-                let default_scalar = default_expr_binder
-                    .get_scalar(&new_schema_without_computed_fields.fields[field_index])?;
-                modified_default_scalars.insert(field_index, default_scalar);
+                if table_is_empty && changed_type {
+                    target.missing_value = None;
+                    continue;
+                }
+                // A write default never reinterprets older blocks. Decode in the
+                // original type before applying any metadata-compatible cast.
+                if !table_is_empty
+                    && (changed_default || changed_type && old_field.missing_value.is_some())
+                {
+                    let Some(mut value) =
+                        default_expr_binder.get_stable_missing_scalar(old_field)?
+                    else {
+                        rewrite = true;
+                        continue;
+                    };
+                    if changed_type {
+                        value = cast_scalar(
+                            None,
+                            value,
+                            &DataType::from(field.data_type()),
+                            &BUILTIN_FUNCTIONS,
+                        )?;
+                    }
+                    match PersistedScalar::try_from(value) {
+                        Ok(value) => {
+                            target.missing_value = Some(value);
+                            target.missing_scalar()?;
+                        }
+                        Err(_) => {
+                            rewrite = true;
+                        }
+                    }
+                }
             }
         }
 
-        let table_is_empty = base_snapshot
-            .as_ref()
-            .is_none_or(|snapshot| snapshot.summary.row_count == 0);
+        if rewrites_type
+            && table_is_empty
+            && base_snapshot.is_some()
+            && fuse_table.change_tracking_enabled()
+        {
+            return Err(ErrorCode::AlterTableError(format!(
+                "table {} has change tracking enabled, modifying columns should be avoided",
+                table_info.desc
+            )));
+        }
         let has_persisted_segments = base_snapshot
             .as_ref()
             .is_some_and(|snapshot| !snapshot.segments.is_empty());
@@ -572,17 +627,14 @@ impl ModifyTableColumnInterpreter {
         let needs_decimal_stats_rewrite = !decimal_stats_rewrites.is_empty()
             && has_persisted_segments
             && !fuse_table.is_column_oriented();
-        let decimal_cluster_rewrites =
-            if modified_default_scalars.is_empty() && needs_decimal_stats_rewrite {
-                decimal_cluster_stats_rewrites(self.ctx.clone(), fuse_table, new_schema.clone())?
-            } else {
-                Some(Vec::new())
-            };
+        let decimal_cluster_rewrites = if !rewrite && needs_decimal_stats_rewrite {
+            decimal_cluster_stats_rewrites(self.ctx.clone(), fuse_table, new_schema.clone())?
+        } else {
+            Some(Vec::new())
+        };
 
-        // if don't need to rebuild table, only update table meta.
-        if (modified_default_scalars.is_empty() && decimal_cluster_rewrites.is_some())
-            || (table_is_empty && !needs_decimal_stats_rewrite)
-        {
+        rewrite |= decimal_cluster_rewrites.is_none();
+        if !rewrite || (table_is_empty && !needs_decimal_stats_rewrite) {
             let need_update_mv_validity = !table.is_temp() && !catalog.is_external();
             if needs_decimal_stats_rewrite {
                 let cluster_rewrites = decimal_cluster_rewrites.as_deref().unwrap_or_default();
@@ -639,13 +691,22 @@ impl ModifyTableColumnInterpreter {
             )));
         }
 
-        // construct sql for selecting data from old table.
-        // computed columns are ignored, as it is build from other columns.
-        let query_fields = new_schema_without_computed_fields
+        // Every row is rewritten, so no block lacks a column anymore. The insert schema leaves
+        // out the computed fields: the writer recomputes the STORED ones, which may depend on a
+        // changed type.
+        Arc::make_mut(&mut new_schema).clear_missing_values();
+        let insert_schema = new_schema.remove_computed_fields();
+        let query_fields = insert_schema
             .fields()
             .iter()
             .map(|field| {
-                let old_field = schema.field_with_name(&field.name).unwrap();
+                let old_field = schema
+                    .field_with_name(&field.name)
+                    .expect("validated source column");
+                if old_field.data_type == field.data_type {
+                    return RewriteItem::Column(old_field.column_id);
+                }
+                let name = field.name.replace('`', "``");
                 // If the column type is Tuple or Array(Tuple), the difference in the number of leaf columns may cause
                 // the auto cast to fail.
                 // We read the leaf column data, and then use build function to construct a new Tuple or Array(Tuple).
@@ -671,7 +732,7 @@ impl ModifyTableColumnInterpreter {
                             .map(|(new_field_name, new_field_type)| {
                                 match old_fields_name.iter().position(|n| n == new_field_name) {
                                     Some(idx) => {
-                                        format!("`{}`.{}", field.name, idx + 1)
+                                        format!("`{name}`.{}", idx + 1)
                                     }
                                     None => {
                                         let new_data_type = DataType::from(new_field_type);
@@ -683,10 +744,9 @@ impl ModifyTableColumnInterpreter {
                             .collect::<Vec<_>>()
                             .join(", ");
 
-                        format!(
-                            "if(is_not_null(`{}`), tuple({}), NULL) AS {}",
-                            field.name, transform_funcs, field.name
-                        )
+                        RewriteItem::Nested(format!(
+                            "if(is_not_null(`{name}`), tuple({transform_funcs}), NULL)"
+                        ))
                     }
                     (
                         TableDataType::Array(
@@ -750,11 +810,7 @@ impl ModifyTableColumnInterpreter {
                             .map(|(new_field_name, new_field_type)| {
                                 match old_fields_name.iter().position(|n| n == new_field_name) {
                                     Some(idx) => {
-                                        format!(
-                                            "array_transform(`{}`, v -> v.{})",
-                                            field.name,
-                                            idx + 1
-                                        )
+                                        format!("array_transform(`{name}`, v -> v.{})", idx + 1)
                                     }
                                     None => {
                                         let new_data_type = DataType::from(new_field_type);
@@ -766,29 +822,22 @@ impl ModifyTableColumnInterpreter {
                             .collect::<Vec<_>>()
                             .join(", ");
 
-                        format!(
-                            "if(is_not_null(`{}`), arrays_zip({}), NULL) AS {}",
-                            field.name, transform_funcs, field.name
-                        )
+                        RewriteItem::Nested(format!(
+                            "if(is_not_null(`{name}`), arrays_zip({transform_funcs}), NULL)"
+                        ))
                     }
-                    (_, _) => {
-                        // No need to remove_nullable already check NULL value
-                        format!("`{}`", field.name)
-                    }
+                    _ => RewriteItem::Column(old_field.column_id),
                 }
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
-        let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
+            .collect::<Vec<_>>();
         table_info.meta.schema = new_schema;
 
-        build_select_insert_plan(
+        build_table_rewrite_pipeline(
             self.ctx.clone(),
-            sql,
+            table,
+            query_fields,
             table_info,
-            new_schema_without_computed_fields.into(),
+            insert_schema.into(),
             prev_snapshot_id,
             table_meta_timestamps,
         )
@@ -900,11 +949,9 @@ impl ModifyTableColumnInterpreter {
                     )));
                 }
             }
-            let mut new_field = field.clone();
-            new_field.computed_expr = None;
-            let mut fields = schema.fields().clone();
-            fields[i] = new_field;
-            TableSchema::new_from(fields, schema.metadata.clone())
+            let mut new_schema = schema.as_ref().clone();
+            new_schema.fields[i].computed_expr = None;
+            new_schema
         } else {
             return Err(ErrorCode::UnknownColumn(format!(
                 "Cannot find column {}",
@@ -1328,99 +1375,4 @@ fn decimal_parquet_physical_type(data_type: &TableDataType) -> Result<(parquet::
     let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema)?;
     let column = parquet_schema.column(0);
     Ok((column.physical_type(), column.type_length()))
-}
-
-pub(crate) async fn build_select_insert_plan(
-    ctx: Arc<QueryContext>,
-    sql: String,
-    table_info: TableInfo,
-    new_schema: TableSchemaRef,
-    prev_snapshot_id: Option<SnapshotId>,
-    table_meta_timestamps: TableMetaTimestamps,
-) -> Result<PipelineBuildResult> {
-    let (mut insert_plan, new_table) = build_modify_column_physical_plan(
-        ctx.clone(),
-        &sql,
-        table_info,
-        new_schema,
-        table_meta_timestamps,
-    )
-    .await?;
-
-    let mut index = 0;
-    insert_plan.adjust_plan_id(&mut index);
-    let mut build_res = build_query_pipeline_without_render_result_set(&ctx, &insert_plan).await?;
-
-    // commit new meta schema and snapshots
-    new_table.commit_insertion(
-        ctx.clone(),
-        &mut build_res.main_pipeline,
-        None,
-        vec![],
-        true,
-        prev_snapshot_id,
-        table_meta_timestamps,
-    )?;
-
-    Ok(build_res)
-}
-
-/// Build the physical plan that rewrites a Fuse table with `new_schema`.
-///
-/// Reuses the INSERT SELECT plan builder: with a top Merge exchange, the schema
-/// conversion and block writes are pushed down to every node, and only the
-/// writer metas are merged back to the coordinator for the commit.
-pub async fn build_modify_column_physical_plan(
-    ctx: Arc<QueryContext>,
-    sql: &str,
-    table_info: TableInfo,
-    new_schema: TableSchemaRef,
-    table_meta_timestamps: TableMetaTimestamps,
-) -> Result<(PhysicalPlan, Arc<dyn Table>)> {
-    // 1. build plan by sql
-    let mut planner = Planner::new(ctx.clone());
-    let (plan, _extras) = planner.plan_sql(sql).await?;
-    let select_schema = plan.schema();
-
-    // 2. build physical plan by plan
-    let (select_plan, select_column_bindings) = match plan {
-        Plan::Query {
-            s_expr,
-            metadata,
-            bind_context,
-            ..
-        } => {
-            let mut builder = PhysicalPlanBuilder::new(metadata.clone(), ctx.clone(), false);
-            (
-                builder
-                    .build_query(s_expr.planned()?, bind_context.column_set())
-                    .await?,
-                bind_context.columns.clone(),
-            )
-        }
-        _ => unreachable!(),
-    };
-
-    // 3. the table carrying the new schema, used by writers and the final commit
-    let new_table: Arc<dyn Table> = FuseTable::create_and_refresh_table_info(
-        table_info,
-        ctx.get_settings().get_s3_storage_class()?,
-    )?
-    .into();
-
-    // 4. build the insert plan like INSERT SELECT
-    let distributed = ctx.get_cluster().get_nodes().len() > 1;
-    let insert_plan = build_insert_select_physical_plan(
-        select_plan,
-        select_schema,
-        select_column_bindings,
-        Arc::new(new_schema.into()),
-        new_table.clone(),
-        true,
-        false,
-        table_meta_timestamps,
-        distributed,
-    )?;
-
-    Ok((insert_plan, new_table))
 }

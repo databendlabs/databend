@@ -200,11 +200,12 @@ fn key_of(filter: &Expr<String>, schema: &TableSchema, func_ctx: &FunctionContex
         // Internal columns, e.g. `_row_id`, are not in the schema and depend on the snapshot.
         let field = schema.field_with_name(&name).ok()?;
         columns.push(format!(
-            "{}:{}:{:?}:{:?}:{:?}",
+            "{}:{}:{:?}:{:?}:{:?}:{:?}",
             name,
             field.column_id(),
             field.data_type(),
             field.default_expr(),
+            field.missing_value,
             field.computed_expr(),
         ));
     }

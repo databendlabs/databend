@@ -37,6 +37,7 @@ use crate::types::AggregateStateDataType;
 use crate::types::DataType;
 use crate::types::DecimalDataKind;
 use crate::types::NumberDataType;
+use crate::types::PersistedScalar;
 use crate::types::VectorDataType;
 use crate::types::collect_physical_types;
 use crate::types::decimal::DecimalDataType;
@@ -323,6 +324,10 @@ pub struct TableSchema {
 pub struct TableField {
     pub name: String,
     pub default_expr: Option<String>,
+    /// Historical value for blocks physically missing this column; never a write default.
+    /// Never skip it: positional codecs such as bincode carry TableSchema in exchange metas.
+    #[serde(default)]
+    pub missing_value: Option<PersistedScalar>,
     pub data_type: TableDataType,
     #[serde(default = "uninit_column_id")]
     pub column_id: ColumnId,
@@ -816,6 +821,13 @@ impl TableSchema {
         self.fields[i].name = new_name.to_string();
     }
 
+    /// Drops the historical values, for a table whose blocks all store every column.
+    pub fn clear_missing_values(&mut self) {
+        for field in &mut self.fields {
+            field.missing_value = None;
+        }
+    }
+
     /// Returns an immutable reference of a specific `Field` instance selected using an
     /// offset within the internal `fields` vector.
     pub fn field(&self, i: FieldIndex) -> &TableField {
@@ -1229,21 +1241,40 @@ impl DataField {
 }
 
 impl TableField {
-    pub fn new(name: &str, data_type: TableDataType) -> Self {
-        TableField {
-            name: name.to_string(),
-            default_expr: None,
-            data_type,
-            column_id: 0,
-            computed_expr: None,
-            auto_increment_expr: None,
+    pub fn missing_scalar(&self) -> Result<Option<Scalar>> {
+        fn matches_type(value: &Scalar, ty: &DataType) -> bool {
+            match (value, ty) {
+                (Scalar::Null, DataType::Nullable(_) | DataType::Null) => true,
+                (_, DataType::Nullable(inner)) => matches_type(value, inner),
+                (Scalar::Tuple(values), DataType::Tuple(types)) => {
+                    values.len() == types.len()
+                        && values.iter().zip(types).all(|(v, t)| matches_type(v, t))
+                }
+                _ => value.as_ref().infer_data_type() == *ty,
+            }
         }
+        let Some(value) = &self.missing_value else {
+            return Ok(None);
+        };
+        let value = Scalar::from(value.clone());
+        if !matches_type(&value, &DataType::from(&self.data_type)) {
+            return Err(ErrorCode::Internal(format!(
+                "Invalid historical value type for column {}",
+                self.name
+            )));
+        }
+        Ok(Some(value))
+    }
+
+    pub fn new(name: &str, data_type: TableDataType) -> Self {
+        Self::new_from_column_id(name, data_type, 0)
     }
 
     pub fn new_from_column_id(name: &str, data_type: TableDataType, column_id: ColumnId) -> Self {
         TableField {
             name: name.to_string(),
             default_expr: None,
+            missing_value: None,
             data_type,
             column_id,
             computed_expr: None,
@@ -1300,12 +1331,8 @@ impl TableField {
 
         *next_column_id = new_next_column_id;
         Self {
-            name: self.name.clone(),
-            default_expr: self.default_expr.clone(),
-            data_type: self.data_type.clone(),
             column_id,
-            computed_expr: self.computed_expr.clone(),
-            auto_increment_expr: self.auto_increment_expr.clone(),
+            ..self.clone()
         }
     }
 

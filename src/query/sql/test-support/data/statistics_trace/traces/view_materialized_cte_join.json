@@ -43,6 +43,7 @@
         {
           "name": "o_orderkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -55,6 +56,7 @@
         {
           "name": "o_custkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -67,6 +69,7 @@
         {
           "name": "o_total",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Float64"
@@ -96,6 +99,7 @@
         {
           "name": "c_custkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -108,6 +112,7 @@
         {
           "name": "c_region",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": "String"
           },
@@ -148,6 +153,7 @@
         {
           "name": "o_orderkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -160,6 +166,7 @@
         {
           "name": "o_custkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -172,6 +179,7 @@
         {
           "name": "o_total",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Float64"
@@ -201,6 +209,7 @@
         {
           "name": "o_orderkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -213,6 +222,7 @@
         {
           "name": "o_custkey",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Int32"
@@ -225,6 +235,7 @@
         {
           "name": "o_total",
           "default_expr": null,
+          "missing_value": null,
           "data_type": {
             "Nullable": {
               "Number": "Float64"

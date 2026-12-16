@@ -17,11 +17,14 @@ use std::sync::Arc;
 use chrono::DateTime;
 use chrono::Utc;
 use databend_common_catalog::catalog::Catalog;
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::PersistedScalar;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::DatabaseType;
@@ -29,11 +32,9 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::DefaultExprBinder;
-use databend_common_sql::Planner;
+use databend_common_sql::RewriteItem;
 use databend_common_sql::plans::AddColumnOption;
 use databend_common_sql::plans::AddTableColumnPlan;
-use databend_common_sql::plans::Mutation;
-use databend_common_sql::plans::Plan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
@@ -47,10 +48,9 @@ use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use log::info;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::MutationInterpreter;
-use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::check_stored_column_reads_no_masked_column;
+use crate::interpreters::common::table_rewrite::build_table_rewrite_pipeline;
 use crate::interpreters::interpreter_table_create::is_valid_column;
-use crate::interpreters::interpreter_table_modify_column::build_select_insert_plan;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
@@ -75,7 +75,7 @@ impl Interpreter for AddTableColumnInterpreter {
     }
 
     fn is_ddl(&self) -> bool {
-        self.plan.is_deterministic
+        true
     }
 
     #[async_backtrace::framed]
@@ -85,6 +85,24 @@ impl Interpreter for AddTableColumnInterpreter {
             let db_name = self.plan.database.as_str();
             let tbl_name = self.plan.table.as_str();
 
+            let may_rewrite = self.plan.bound_default.is_some()
+                || matches!(
+                    self.plan.field.computed_expr(),
+                    Some(ComputedExpr::Stored(_))
+                );
+            let lock = if may_rewrite {
+                self.ctx
+                    .clone()
+                    .acquire_table_lock(
+                        catalog_name,
+                        db_name,
+                        tbl_name,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await?
+            } else {
+                None
+            };
             let catalog = self.ctx.get_catalog(catalog_name).await?;
             // Column definitions were bound against this query's cached schema.
             let tbl = self.ctx.get_table(catalog_name, db_name, tbl_name).await?;
@@ -108,7 +126,7 @@ impl Interpreter for AddTableColumnInterpreter {
                     self.plan.database, self.plan.table
                 )));
             }
-            let field = self.plan.field.clone();
+            let mut field = self.plan.field.clone();
             let index = match &self.plan.option {
                 AddColumnOption::First => 0,
                 AddColumnOption::After(name) => table_info.meta.schema.index_of(name)? + 1,
@@ -127,9 +145,33 @@ impl Interpreter for AddTableColumnInterpreter {
             if field.computed_expr().is_some() {
                 LicenseManagerSwitch::instance()
                     .check_enterprise_enabled(self.ctx.get_license_key(), ComputedColumn)?;
+                check_stored_column_reads_no_masked_column(
+                    self.ctx.clone(),
+                    &table_info.meta.schema,
+                    &field,
+                    |id| {
+                        table_info
+                            .meta
+                            .column_mask_policy_columns_ids
+                            .contains_key(&id)
+                    },
+                )?;
             }
 
-            let num_rows = table_info.meta.statistics.number_of_rows;
+            let fuse = FuseTable::try_from_table(tbl.as_ref()).ok();
+            // Only the checks below that depend on the rows read the snapshot. For any other
+            // ADD of a Fuse table, `num_rows` stays 0 and is not used.
+            let base_snapshot = match fuse {
+                Some(t) if may_rewrite || self.plan.is_nextval || self.plan.is_autoincrement => {
+                    t.read_table_snapshot().await?
+                }
+                _ => None,
+            };
+            let num_rows = if fuse.is_some() {
+                base_snapshot.as_ref().map_or(0, |s| s.summary.row_count)
+            } else {
+                table_info.meta.statistics.number_of_rows
+            };
             if self.plan.is_nextval && num_rows > 0 {
                 return Err(ErrorCode::AlterTableError(format!(
                     "Cannot add column '{}' with `nextval` as default value to non-empty table '{}'",
@@ -142,61 +184,71 @@ impl Interpreter for AddTableColumnInterpreter {
                     self.plan.field.name, self.plan.table
                 )));
             }
-            if field.default_expr().is_some() {
-                let _ = DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(&field)?;
-            }
             is_valid_column(field.name())?;
+            let mut constant = None;
+            let mut rewrite = matches!(field.computed_expr(), Some(ComputedExpr::Stored(_)));
+            if let Some(expr) = &self.plan.bound_default
+                && num_rows > 0
+            {
+                // The rows the snapshot holds get the value of this statement, if it has one.
+                let value =
+                    DefaultExprBinder::try_new(self.ctx.clone())?.added_default(expr, &field)?;
+                match value {
+                    Some(v) if fuse.is_some() => match PersistedScalar::try_from(v.clone()) {
+                        Ok(frozen) => field.missing_value = Some(frozen),
+                        Err(_) => {
+                            constant = Some(v);
+                            rewrite = true;
+                        }
+                    },
+                    _ => rewrite = true,
+                }
+            } else if field.default_expr().is_some() {
+                DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(&field)?;
+            }
             table_info
                 .meta
                 .add_column(&field, &self.plan.comment, index)?;
-
-            // if the new column is a stored computed field and table is non-empty,
-            // need rebuild the table to generate stored computed column.
-            if num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_))) {
-                let fuse_table = FuseTable::try_from_table(tbl.as_ref())?;
-                if fuse_table.change_tracking_enabled() {
+            if num_rows > 0 && rewrite {
+                // A rewrite writes every row anew, and CHANGES would report each one as deleted
+                // and inserted. A value stored for the existing rows, e.g. of now(), leaves their
+                // blocks as they are.
+                if tbl.change_tracking_enabled() {
                     return Err(ErrorCode::AlterTableError(format!(
-                        "Cannot add stored computed column to table '{}' with change tracking enabled",
-                        table_info.desc
+                        "Cannot add column '{}' to table '{}' with change tracking enabled: the existing rows would have to be rewritten",
+                        self.plan.field.name, self.plan.table
                     )));
                 }
-                let base_snapshot = fuse_table.read_table_snapshot().await?;
-                let prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
-                let table_meta_timestamps = self
+                let prev = base_snapshot.snapshot_id().map(|(id, _)| id);
+                let timestamps = self
                     .ctx
                     .get_table_meta_timestamps(tbl.as_ref(), base_snapshot)?;
-
-                // computed columns will generated from other columns.
-                let new_schema = table_info.meta.schema.remove_computed_fields();
-                let query_fields = new_schema
+                // The writer fills omitted defaults and recomputes every STORED field.
+                let mut insert = tbl.schema().remove_computed_fields();
+                let mut items = insert
                     .fields()
                     .iter()
-                    .map(|field| format!("`{}`", field.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
-
-                let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
-                return build_select_insert_plan(
+                    .map(|f| RewriteItem::Column(f.column_id))
+                    .collect::<Vec<_>>();
+                if let Some(v) = constant {
+                    let added = table_info.schema().field(index).clone();
+                    items.push(RewriteItem::Constant(v, DataType::from(added.data_type())));
+                    insert.fields.push(added);
+                }
+                // All old columns are now physical in the replacement snapshot.
+                Arc::make_mut(&mut table_info.meta.schema).clear_missing_values();
+                let mut result = build_table_rewrite_pipeline(
                     self.ctx.clone(),
-                    sql,
-                    table_info.clone(),
-                    new_schema.into(),
-                    prev_snapshot_id,
-                    table_meta_timestamps,
+                    tbl,
+                    items,
+                    table_info,
+                    Arc::new(insert),
+                    prev,
+                    timestamps,
                 )
-                .await;
-            }
-
-            let need_update = num_rows > 0 && !self.plan.is_deterministic;
-            if need_update && tbl.change_tracking_enabled() {
-                // Rebuild table while change tracking is active may break the consistency
-                // of tracked changes, leading to incorrect change records.
-                return Err(ErrorCode::AlterTableError(format!(
-                    "Cannot add non-deterministic default column to table '{}' with change tracking enabled",
-                    table_info.desc
-                )));
+                .await?;
+                result.main_pipeline.add_lock_guard(lock);
+                return Ok(result);
             }
 
             // The rows of the snapshot do not store the new column and read its default.
@@ -220,34 +272,6 @@ impl Interpreter for AddTableColumnInterpreter {
             )
             .await?;
 
-            // If the column is not deterministic and table is non-empty,
-            // update to refresh the value with default expr.
-            if need_update {
-                self.ctx
-                    .evict_table_from_cache(catalog_name, db_name, tbl_name)?;
-                let query = format!(
-                    "UPDATE `{}`.`{}` SET `{}` = {};",
-                    db_name,
-                    tbl_name,
-                    field.name(),
-                    field.default_expr().unwrap()
-                );
-                let mut planner = Planner::new(self.ctx.clone());
-                let (plan, _) = planner.plan_sql(&query).await?;
-                if let Plan::DataMutation { s_expr, schema, .. } = plan {
-                    let mutation: Mutation = s_expr.mutation()?.clone();
-                    let interpreter = MutationInterpreter::try_create(
-                        self.ctx.clone(),
-                        (*s_expr).into_planned()?,
-                        schema,
-                        mutation.metadata.clone(),
-                    )?;
-                    let _ = interpreter
-                        .execute_with_hooks(self.ctx.clone(), QueryFinishHooks::nested_with_hooks())
-                        .await?;
-                    return Ok(PipelineBuildResult::create());
-                }
-            }
             Ok(PipelineBuildResult::create())
         })
     }

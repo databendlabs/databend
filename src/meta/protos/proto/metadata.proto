@@ -75,4 +75,7 @@ message DataField {
   optional ComputedExpr computed_expr = 5;
 
   optional AutoIncrementExpr auto_increment_expr = 6;
+
+  // Frozen value for historical blocks without this column.
+  optional AggregateFunctionParam missing_value = 7;
 }

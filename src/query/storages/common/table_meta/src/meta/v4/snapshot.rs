@@ -350,12 +350,16 @@ impl TableSnapshot {
     /// so a schema loaded from storage must not repeat a column name or a column id. Stream
     /// columns and internal columns are appended to the table schema and looked up by name,
     /// and told apart from table columns by their column ids, so a table column must not take
-    /// their names or column ids. DDL applies the same rules to the columns it creates.
+    /// their names or column ids. DDL applies the same rules to the columns it creates. The
+    /// value a column has for the blocks that lack it must be of the column type.
     pub fn ensure_schema_columns_valid(&self) -> Result<()> {
         let fields = self.schema.fields();
         let mut names = HashSet::with_capacity(fields.len());
         let mut column_ids = HashSet::with_capacity(fields.len());
         for field in fields {
+            field
+                .missing_scalar()
+                .map_err(|e| self.invalid_schema(e.message().to_string()))?;
             if !names.insert(field.name().as_str()) {
                 return Err(
                     self.invalid_schema(format!("duplicate column name {:?}", field.name()))

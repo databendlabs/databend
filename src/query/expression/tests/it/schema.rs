@@ -27,7 +27,28 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::create_test_complex_schema;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::PersistedScalar;
+use databend_common_io::prelude::bincode_deserialize_from_slice;
+use databend_common_io::prelude::bincode_serialize_into_buf;
 use pretty_assertions::assert_eq;
+
+// Exchange metas such as CommitMeta carry TableSchema through positional bincode.
+#[test]
+fn test_table_schema_bincode_roundtrip() -> anyhow::Result<()> {
+    let mut with_value = TableField::new("b", TableDataType::Number(NumberDataType::Int32));
+    with_value.missing_value = Some(PersistedScalar::Number(
+        databend_common_expression::types::NumberScalar::Int32(7),
+    ));
+    let schema = TableSchema::new(vec![
+        TableField::new("a", TableDataType::String),
+        with_value,
+    ]);
+    let mut data = vec![];
+    bincode_serialize_into_buf(&mut data, &schema)?;
+    let decoded: TableSchema = bincode_deserialize_from_slice(&data)?;
+    assert_eq!(decoded, schema);
+    Ok(())
+}
 
 #[test]
 fn test_aggregate_state_table_physical_type() {
