@@ -44,6 +44,7 @@ use serde::Serialize;
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
 use super::http_query_manager::HttpQueryManager;
+use super::replay_safety::check_replay_safe_plan;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -441,6 +442,7 @@ impl ExecuteState {
         executor: Arc<Mutex<Executor>>,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
         session: Arc<Session>,
         ctx: Arc<QueryContext>,
         arrow_result_version: Option<u64>,
@@ -457,6 +459,11 @@ impl ExecuteState {
             .await
             .map_err(|err| err.display_with_sql(&sql))
             .with_context(make_error)?;
+
+        // The handler approved this statement from its syntax; check what it bound to.
+        if require_read_only {
+            check_replay_safe_plan(&ctx, &plan).with_context(make_error)?;
+        }
 
         Self::apply_settings(
             &ctx,
