@@ -34,6 +34,12 @@
 //! Before a plan is cached for parameters, [`replaceable_in`] checks that every parameter is
 //! found as such a constant, of a type the literal converts to without loss, in an operator whose
 //! expressions are all replaced. Otherwise the plan is cached under the whole statement.
+//!
+//! That check finds a literal the optimizer folded away, unless it copied the literal before: it
+//! may fold one copy, as `a < 5 AND a < 5`, and keep another. A statement whose filters may be
+//! copied so has no parameters, see [`reads_set_operation`], or none in the copied part, see
+//! [`ParamExtractor`].
+//! A copy that lost its span is found by its value, see [`ParamReplacer::is_value_of_param`].
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -45,6 +51,8 @@ use databend_common_ast::ast::FunctionCall;
 use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::SelectTarget;
+use databend_common_ast::ast::SetExpr;
+use databend_common_ast::ast::SetOperation;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UnaryOperator;
@@ -58,7 +66,9 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::VectorScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use derive_visitor::Drive;
 use derive_visitor::DriveMut;
+use derive_visitor::Visitor;
 use derive_visitor::VisitorMut;
 
 use crate::BindContext;
@@ -125,6 +135,9 @@ impl LiteralParams {
         name_resolution_ctx: &NameResolutionContext,
         func_ctx: &FunctionContext,
     ) -> Option<Self> {
+        if reads_set_operation(stmt) {
+            return None;
+        }
         let mut key_stmt = stmt.clone();
         let mut extractor = ParamExtractor::default();
         key_stmt.drive_mut(&mut extractor);
@@ -181,6 +194,42 @@ impl LiteralParams {
             params,
         })
     }
+}
+
+/// Whether `stmt` reads the rows of a set operation, as of a subquery or a CTE. A filter on them
+/// is copied to each input, where its columns are others: with `SELECT a AS k, a AS m FROM t`,
+/// `k < 5 AND m < 5` is one condition, and with another input it is two.
+///
+/// No filter is on the rows of the set operations that give the rows of `stmt`.
+fn reads_set_operation(stmt: &Statement) -> bool {
+    #[derive(Default, Visitor)]
+    #[visitor(SetOperation(enter))]
+    struct SetOperationCounter(usize);
+
+    impl SetOperationCounter {
+        fn enter_set_operation(&mut self, _set_operation: &SetOperation) {
+            self.0 += 1;
+        }
+    }
+
+    let Statement::Query(query) = stmt else {
+        return true;
+    };
+    let mut outermost = 0;
+    let mut bodies = vec![&query.body];
+    while let Some(body) = bodies.pop() {
+        match body {
+            SetExpr::SetOperation(set_operation) => {
+                outermost += 1;
+                bodies.extend([&*set_operation.left, &*set_operation.right]);
+            }
+            SetExpr::Query(query) => bodies.push(&query.body),
+            SetExpr::Select(_) | SetExpr::Values { .. } => {}
+        }
+    }
+    let mut counter = SetOperationCounter::default();
+    stmt.drive(&mut counter);
+    counter.0 > outermost
 }
 
 fn is_column(expr: &Expr) -> bool {
@@ -244,6 +293,13 @@ fn is_comparison(op: &BinaryOperator) -> bool {
     )
 }
 
+fn is_or(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryOp {
+        op: BinaryOperator::Or,
+        ..
+    })
+}
+
 /// The parameters among the children of `expr`, and whether each is a query vector.
 fn params_of(expr: &mut Expr) -> Vec<(&mut Expr, bool)> {
     match expr {
@@ -298,10 +354,13 @@ fn query_vector_of(func: &mut FunctionCall) -> Option<&mut Expr> {
 /// an alias is named after the text of its expression, and an expression of the statement is
 /// valid when it is the same as a group key: `SELECT a = 1 FROM t GROUP BY a = 1` is, and with
 /// `GROUP BY a = 2` is not.
+///
+/// A literal of an `OR` is not one either: above a join, the conditions of an `OR` on one input
+/// are copied to a filter of that input, see `extract_or_predicates`.
 #[derive(Default, VisitorMut)]
-#[visitor(Expr(enter), SelectTarget, GroupBy)]
+#[visitor(Expr, SelectTarget, GroupBy)]
 struct ParamExtractor {
-    // How many select targets and `GROUP BY` the expression is in.
+    // How many select targets, `GROUP BY` and `OR` the expression is in.
     kept: usize,
     // The parameters, and whether each is a query vector.
     exprs: Vec<(Expr, bool)>,
@@ -329,7 +388,16 @@ impl ParamExtractor {
         self.kept -= 1;
     }
 
+    fn exit_expr(&mut self, expr: &mut Expr) {
+        if is_or(expr) {
+            self.kept -= 1;
+        }
+    }
+
     fn enter_expr(&mut self, expr: &mut Expr) {
+        if is_or(expr) {
+            self.kept += 1;
+        }
         match expr {
             Expr::Hole { name, .. } if name == PARAM_HOLE => self.holes += 1,
             Expr::Hole { .. } | Expr::Placeholder { .. } => self.unsupported = true,
@@ -458,6 +526,21 @@ pub(crate) fn replace_params(
     Some(replaced.unwrap_or_else(|| expr.clone()))
 }
 
+/// Whether `plan` keeps only the first rows of each window partition.
+fn keeps_top_of_partitions(plan: &PhysicalRelOperator) -> bool {
+    match plan {
+        PhysicalRelOperator::Sort(sort) => sort
+            .window_partition
+            .as_ref()
+            .is_some_and(|partition| partition.top.is_some()),
+        PhysicalRelOperator::Window(window) => window.top.is_some(),
+        PhysicalRelOperator::WindowGroup(group) => {
+            group.windows.iter().any(|window| window.top.is_some())
+        }
+        _ => false,
+    }
+}
+
 /// Error of a replacement, which falls back to planning.
 struct Unsupported;
 
@@ -492,6 +575,16 @@ impl<'a> ParamReplacer<'a> {
         self.from
             .iter()
             .position(|param| param.spans().any(|param_span| param_span == span))
+    }
+
+    /// Whether `constant`, which has no span, may stand for a parameter: `InferFilter` merges the
+    /// conditions on equal columns, as `a = 4 AND b = 4` with `a = b`, and clears the span of a
+    /// constant that stands for several. Another copy of the literal may still have its span.
+    fn is_value_of_param(&self, constant: &ConstantExpr, data_type: &DataType) -> bool {
+        self.from.iter().any(|param| {
+            cast_value(self.func_ctx, &param.value, &param.data_type, data_type).as_ref()
+                == Some(&constant.value)
+        })
     }
 
     /// Whether `plan`, printed, holds a constant of a parameter.
@@ -547,6 +640,11 @@ impl<'a> ParamReplacer<'a> {
             _ => false,
         };
         if !replaced {
+            // A filter on the rank of a window gives the window the rows to keep of each
+            // partition, which is the value of a literal without its span.
+            if self.verify && keeps_top_of_partitions(plan) {
+                return Err(Unsupported);
+            }
             // The operator is kept as it is, so it must hold no parameter. These hold no
             // constant.
             let holds_no_constant = match plan {
@@ -691,6 +789,10 @@ impl<'a> ParamReplacer<'a> {
         data_type: &DataType,
     ) -> Result<(), Unsupported> {
         let Some(i) = constant.span.and_then(|span| self.param_of(span)) else {
+            if self.verify && constant.span.is_none() && self.is_value_of_param(constant, data_type)
+            {
+                return Err(Unsupported);
+            }
             return Ok(());
         };
         let (from, to) = (&self.from[i], &self.to[i]);

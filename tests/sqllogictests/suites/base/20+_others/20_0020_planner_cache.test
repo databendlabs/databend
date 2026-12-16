@@ -989,6 +989,21 @@ WITH RECURSIVE pc_r AS (SELECT n FROM db20_20.pc_r AS pc_r WHERE n < 3) SELECT n
 1
 1
 
+# A CTE materialized since it is read twice is bound once, but the filters of its readers are copied
+# into it, and only one of two that are equal.
+query I
+WITH pc_r AS (SELECT n FROM db20_20.pc_r AS pc_r) SELECT n FROM pc_r WHERE n < 3 UNION ALL SELECT n FROM pc_r WHERE n < 3 ORDER BY n
+----
+1
+1
+
+query I
+WITH pc_r AS (SELECT n FROM db20_20.pc_r AS pc_r) SELECT n FROM pc_r WHERE n < 3 UNION ALL SELECT n FROM pc_r WHERE n < 5 ORDER BY n
+----
+1
+1
+4
+
 statement ok
 SET enable_auto_materialize_cte = 0;
 
@@ -1024,6 +1039,220 @@ WITH pc_r AS (SELECT n FROM db20_20.pc_r AS pc_r WHERE n < 3) SELECT n FROM pc_r
 
 statement ok
 UNSET enable_auto_materialize_cte;
+
+# A filter on the rows of a set operation is copied to each input, where the optimizer may fold one
+# copy and keep the other: a statement of another value plans again.
+statement ok
+CREATE TABLE pc_u(a INT, b INT);
+
+statement ok
+INSERT INTO pc_u VALUES (1, 1), (4, 4);
+
+statement ok
+CREATE TABLE pc_uv(x INT);
+
+statement ok
+INSERT INTO pc_uv VALUES (0);
+
+query II
+SELECT k, m FROM (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) WHERE k < 5 AND m < 5 ORDER BY k, m
+----
+1 1
+1 1
+4 4
+4 4
+
+query II
+SELECT k, m FROM (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) WHERE k < 5 AND m < 3 ORDER BY k, m
+----
+1 1
+1 1
+
+query II
+WITH pc_uv AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_uv WHERE k < 5 AND m < 5 ORDER BY k, m
+----
+1 1
+1 1
+4 4
+4 4
+
+query II
+WITH pc_uv AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_uv WHERE k < 5 AND m < 3 ORDER BY k, m
+----
+1 1
+1 1
+
+# The filters of the outermost set operation are in its inputs.
+query I
+SELECT a FROM pc_u WHERE a < 5 UNION ALL SELECT b FROM pc_u WHERE b < 3 ORDER BY a
+----
+1
+1
+4
+
+query I
+SELECT a FROM pc_u WHERE a < 3 UNION ALL SELECT b FROM pc_u WHERE b < 5 ORDER BY a
+----
+1
+1
+4
+
+query I
+SELECT a FROM pc_u WHERE a < 3 UNION ALL SELECT b FROM pc_u WHERE b < 3 ORDER BY a
+----
+1
+1
+
+# The conditions of an OR on one input of a join are copied to a filter of that input.
+statement ok
+CREATE TABLE pc_o1(k INT, a INT, c INT);
+
+statement ok
+CREATE TABLE pc_o2(k INT, b INT);
+
+statement ok
+INSERT INTO pc_o1 VALUES (1, 1, 1), (2, 9, 3), (3, NULL, 4), (4, 9, 7);
+
+statement ok
+INSERT INTO pc_o2 VALUES (1, 2), (2, 4), (4, 6);
+
+query IIII
+SELECT x.k, a, c, b FROM pc_o1 AS x FULL JOIN pc_o2 AS y ON x.k = y.k WHERE (c >= 5 AND c < 1) OR (a <= 5 AND b <> 0) ORDER BY k
+----
+1 1 1 2
+
+query IIII
+SELECT x.k, a, c, b FROM pc_o1 AS x FULL JOIN pc_o2 AS y ON x.k = y.k WHERE (c >= 0 AND c < 5) OR (a <= 5 AND b <> 0) ORDER BY k
+----
+1 1 1 2
+2 9 3 4
+3 NULL 4 NULL
+
+# The value of a join key is used for the other key too, also within other conditions: each of them
+# has the value of the statement that runs.
+statement ok
+CREATE TABLE pc_k1(a INT, b INT);
+
+statement ok
+CREATE TABLE pc_k2(a INT, b INT);
+
+statement ok
+INSERT INTO pc_k1 VALUES (4, 1), (6, 2);
+
+statement ok
+INSERT INTO pc_k2 VALUES (4, 1), (6, 2);
+
+query II
+SELECT x.a, y.b FROM pc_k1 AS x JOIN pc_k2 AS y ON x.a = y.a WHERE x.a = 4 AND y.a + 1 > y.b + 3
+----
+4 1
+
+query II
+SELECT x.a, y.b FROM pc_k1 AS x JOIN pc_k2 AS y ON x.a = y.a WHERE x.a = 6 AND y.a + 1 > y.b + 3
+----
+6 2
+
+# A filter on a rank tells the window how many rows of each partition to keep.
+statement ok
+CREATE TABLE pc_w(g INT, n INT);
+
+statement ok
+INSERT INTO pc_w VALUES (1, 1), (1, 2), (1, 3), (1, 4), (2, 5);
+
+query III
+SELECT g, n, r FROM (SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 1 ORDER BY g, n
+----
+1 1 1
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 3 ORDER BY g, n
+----
+1 3 3
+
+query III
+SELECT g, n, r FROM (SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 2 ORDER BY g, n
+----
+1 1 1
+1 2 2
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 4 ORDER BY g, n
+----
+1 1 1
+1 2 2
+1 3 3
+1 4 4
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 1 ORDER BY g, n
+----
+1 1 1
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 3 ORDER BY g, n
+----
+1 3 3
+
+query III
+SELECT g, n, r FROM (SELECT g, n, rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 2 ORDER BY g, n
+----
+1 1 1
+1 2 2
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 4 ORDER BY g, n
+----
+1 1 1
+1 2 2
+1 3 3
+1 4 4
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, dense_rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 1 ORDER BY g, n
+----
+1 1 1
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, dense_rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r = 3 ORDER BY g, n
+----
+1 3 3
+
+query III
+SELECT g, n, r FROM (SELECT g, n, dense_rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 2 ORDER BY g, n
+----
+1 1 1
+1 2 2
+2 5 1
+
+query III
+SELECT g, n, r FROM (SELECT g, n, dense_rank() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w) WHERE r <= 4 ORDER BY g, n
+----
+1 1 1
+1 2 2
+1 3 3
+1 4 4
+2 5 1
+
+query III
+SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w QUALIFY r <= 1 ORDER BY g, n
+----
+1 1 1
+2 5 1
+
+query III
+SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n) AS r FROM pc_w QUALIFY r <= 3 ORDER BY g, n
+----
+1 1 1
+1 2 2
+1 3 3
+2 5 1
 
 statement ok
 SET enable_planner_cache = 0;

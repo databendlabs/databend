@@ -154,6 +154,8 @@ impl Planner {
         let func_ctx = self.ctx.get_function_context()?;
         // A CTE read twice may be bound twice, its literals with the same spans. The optimizer may
         // fold one copy into another constant, which replacing the literals would miss.
+        // One that is materialized, and so bound once, is no exception: `CTEFilterPushdownOptimizer`
+        // copies the filters of its readers into it, and keeps one of two that are equal.
         let params = if visitor.reads_cte_twice() {
             None
         } else {
@@ -559,9 +561,9 @@ impl PlanCacheContext {
         std::mem::take(&mut self.mv_source_bindings)
     }
 
-    /// Whether a change of any table `plan` reads shows in `table_snapshots`. Binding may read
-    /// a table the statement does not name as such: a CTE the user materializes is read from a
-    /// temporary table of the query, which no other query may read.
+    /// Whether a change of any table `plan` reads shows in `table_snapshots`, so that a hit may
+    /// compare only them: a plan that reads a table the statement does not name, whatever step of
+    /// planning added it, is not cached.
     fn covers_tables_of(&self, plan: &Plan) -> bool {
         let Plan::Query { metadata, .. } = plan else {
             return false;
