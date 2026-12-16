@@ -157,7 +157,10 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
         let var_col_bytes = if !st.column_data_types.is_empty() {
             let mut fixed_sum = 0.0_f64;
             let mut var_count = 0usize;
-            for ty in st.column_data_types.values() {
+            for (col, ty) in &st.column_data_types {
+                if st.virtual_columns.contains(col) {
+                    continue;
+                }
                 let (w, kind) = ty_width(ty);
                 if kind == 0 {
                     fixed_sum += w;
@@ -176,11 +179,31 @@ fn record_scan(scan: &Scan, sum: &mut SubtreeSummary) -> Option<f64> {
         };
 
         for &col in &scan.columns {
-            let entry = sum
-                .column_widths
-                .entry(col)
-                .or_insert((avg_row_bytes, var_col_bytes));
-            *entry = (entry.0.max(avg_row_bytes), entry.1.max(var_col_bytes));
+            if st.virtual_columns.contains(&col) {
+                let subfield_bytes = var_col_bytes.clamp(8.0, 64.0);
+                sum.exact_col_bytes
+                    .entry(col)
+                    .and_modify(|v| *v = v.max(subfield_bytes))
+                    .or_insert(subfield_bytes);
+                let capped = (avg_row_bytes.min(64.0), var_col_bytes.min(64.0));
+                let entry = sum.column_widths.entry(col).or_insert(capped);
+                *entry = (entry.0.max(capped.0), entry.1.max(capped.1));
+            } else {
+                let entry = sum
+                    .column_widths
+                    .entry(col)
+                    .or_insert((avg_row_bytes, var_col_bytes));
+                *entry = (entry.0.max(avg_row_bytes), entry.1.max(var_col_bytes));
+            }
+        }
+    } else {
+        for &col in &scan.columns {
+            if st.virtual_columns.contains(&col) {
+                sum.exact_col_bytes
+                    .entry(col)
+                    .and_modify(|v| *v = v.max(64.0))
+                    .or_insert(64.0);
+            }
         }
     }
     let row_count = rows.map(|r| r as f64);
@@ -845,7 +868,9 @@ pub(crate) fn outer_preserved_build_weight(
     let damped_wf = if wf <= 1.0 {
         1.0
     } else {
-        1.0 + (wf - 1.0).ln_1p()
+        const OUTER_BUILD_SOFT_CAP_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
+        let spill_excess = (eff_rows * width.row_bytes / OUTER_BUILD_SOFT_CAP_BYTES - 1.0).max(0.0);
+        (1.0 + 0.25 * (wf - 1.0).ln_1p() + spill_excess).min(wf)
     };
     eff_rows * damped_wf
 }
