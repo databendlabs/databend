@@ -28,7 +28,11 @@ echo "Waiting on databend-meta 10 seconds..."
 python3 scripts/ci/wait_tcp.py --timeout 30 --port 9191
 
 echo 'Start databend-query...'
-nohup target/${BUILD_PROFILE}/databend-query -c scripts/ci/deploy/config/databend-query-node-1.toml --internal-enable-sandbox-tenant &
+query_args=(-c scripts/ci/deploy/config/databend-query-node-1.toml)
+if [[ ${ENABLE_SANDBOX_TENANT:-1} == 1 ]]; then
+	query_args+=(--internal-enable-sandbox-tenant)
+fi
+nohup target/"${BUILD_PROFILE}"/databend-query "${query_args[@]}" &
 
 echo "Waiting on databend-query 10 seconds..."
 python3 scripts/ci/wait_tcp.py --timeout 30 --port 8000
