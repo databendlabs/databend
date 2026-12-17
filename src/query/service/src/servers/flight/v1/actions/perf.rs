@@ -191,10 +191,6 @@ static PERF_SESSION: Mutex<Option<PerfSession>> = Mutex::new(None);
 pub async fn perf(request: PerfRequest) -> Result<PerfNodeStatus> {
     // Dumping the samples symbolizes every sampled stack, keep it off the
     // async workers.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "on-demand profiler control and symbolization"
-    )]
     databend_common_base::runtime::spawn_blocking(move || match request {
         PerfRequest::Start {
             target,
@@ -298,7 +294,6 @@ fn idle_status(target: &PerfTarget) -> PerfNodeStatus {
 async fn watch_session(id: u64) {
     loop {
         tokio::time::sleep(WATCH_INTERVAL).await;
-        #[expect(clippy::disallowed_methods, reason = "periodic profiler session check")]
         let watching = databend_common_base::runtime::spawn_blocking(move || check_session(id));
         if !matches!(watching.await, Ok(true)) {
             return;

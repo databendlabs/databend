@@ -294,6 +294,32 @@ pub(super) fn wrap_io_poll_guard<F: Future>(
     IoPollGuardFuture::new(future, task_name, location)
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn guard_io_blocking_cpu<R>(
+    location: &'static Location<'static>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(warn_threshold) = IO_POLL_THRESHOLDS.warn else {
+        return f();
+    };
+    if !IN_IO_RUNTIME.with(Cell::get) {
+        return f();
+    }
+    let start = thread_cpu_time();
+    let res = f();
+    if let Some(cpu_time) = start.and_then(|s| thread_cpu_time().map(|e| e.saturating_sub(s)))
+        && cpu_time >= warn_threshold
+    {
+        log::warn!(
+            "CPU-heavy spawn_blocking on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, threshold_ms={}, location={}",
+            cpu_time.as_secs_f64() * 1000.0,
+            warn_threshold.as_millis(),
+            location,
+        );
+    }
+    res
+}
+
 pub struct GlobalIORuntime;
 
 pub struct GlobalControlRuntime(pub Runtime);

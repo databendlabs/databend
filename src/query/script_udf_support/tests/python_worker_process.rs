@@ -774,10 +774,6 @@ async fn udaf_tests() {
     );
 
     // The executor calls aggregate functions synchronously.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test runs sync UDAF from async test"
-    )]
     let function = databend_common_base::runtime::spawn_blocking(move || {
         let values = (0..10)
             .map(|v| if v == 4 { None } else { Some(v) })
@@ -865,10 +861,6 @@ async fn udaf_tests() {
             "    open('/etc/passwd').read()\n    return State()",
         ),
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test runs sync UDAF from async test"
-    )]
     databend_common_base::runtime::spawn_blocking(move || {
         let owner = AggregateStateOwner::new(vec![probe.clone()]).unwrap();
         let pid = results(&probe, &[&owner])[0];

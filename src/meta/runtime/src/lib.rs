@@ -101,7 +101,6 @@ impl SpawnApi for DatabendRuntime {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        #[expect(clippy::disallowed_methods, reason = "meta SpawnApi trait bridge")]
         runtime::spawn_blocking(f)
     }
 

@@ -17,8 +17,6 @@ disallowed-methods = [
     { path = "tokio::task::spawn_blocking", reason = "Please use `databend_common_base::runtime::spawn_blocking` instead." },
     { path = "tokio::runtime::Handle::spawn_blocking", reason = "Please use `databend_common_base::runtime::spawn_blocking` instead." },
     { path = "tokio::runtime::Runtime::spawn_blocking", reason = "Please use `databend_common_base::runtime::Runtime::spawn_blocking` instead." },
-    { path = "databend_common_base::runtime::spawn_blocking", reason = "Restrict blocking pool to OS/IPC syscalls; run query CPU work on QueryWorkerPool (`Event::Sync`) or a dedicated CPU runtime, or justify with `#[expect(clippy::disallowed_methods, reason = \"...\")]`." },
-    { path = "databend_common_base::runtime::try_spawn_blocking", reason = "Restrict blocking pool to OS/IPC syscalls; run query CPU work on QueryWorkerPool (`Event::Sync`) or a dedicated CPU runtime, or justify with `#[expect(clippy::disallowed_methods, reason = \"...\")]`." },
 
     { path = "std::thread::spawn", reason = "Please use `databend_common_base::runtime::Thread::spawn` instead." },
 

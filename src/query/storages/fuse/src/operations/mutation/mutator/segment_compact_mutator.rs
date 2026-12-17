@@ -529,7 +529,6 @@ impl MergeTasks {
             let permit = decode_permits.clone().acquire_owned().await.map_err(|e| {
                 ErrorCode::Internal(format!("compact segment decode permits closed: {e}"))
             })?;
-            #[expect(clippy::disallowed_methods, reason = "bounded segment metadata decode")]
             tasks.push(databend_common_base::runtime::spawn_blocking(move || {
                 // Keep the permit until decoding finishes, even if the caller
                 // stops waiting for this task.
@@ -833,10 +832,6 @@ where
         .acquire_owned()
         .await
         .map_err(|e| ErrorCode::Internal(format!("compact segment CPU permits closed: {e}")))?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded segment compaction compute"
-    )]
     databend_common_base::runtime::spawn_blocking(move || {
         let _permit = permit;
         work()

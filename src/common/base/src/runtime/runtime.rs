@@ -450,6 +450,10 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    #[cfg(debug_assertions)]
+    let location = std::panic::Location::caller();
+    #[cfg(debug_assertions)]
+    let f = move || super::global_runtime::guard_io_blocking_cpu(location, f);
     #[expect(clippy::disallowed_methods)]
     tokio::runtime::Handle::current().spawn_blocking(ThreadTracker::tracking_function(f))
 }
@@ -462,8 +466,14 @@ where
 {
     match tokio::runtime::Handle::try_current() {
         Err(_) => Err(f),
-        #[expect(clippy::disallowed_methods)]
-        Ok(handler) => Ok(handler.spawn_blocking(ThreadTracker::tracking_function(f))),
+        Ok(handler) => {
+            #[cfg(debug_assertions)]
+            let location = std::panic::Location::caller();
+            #[cfg(debug_assertions)]
+            let f = move || super::global_runtime::guard_io_blocking_cpu(location, f);
+            #[expect(clippy::disallowed_methods)]
+            Ok(handler.spawn_blocking(ThreadTracker::tracking_function(f)))
+        }
     }
 }
 
