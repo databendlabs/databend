@@ -50,5 +50,21 @@ SELECT count(*) FROM p INNER ANY JOIN b ON p.a = b.k + CAST(floor(rand() * 2) AS
 statement error 1065
 SELECT count(*) FROM b WHERE b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000 IN (SELECT a FROM p)
 
+# Functions such as now() and today() give one value within a query, so they may be in keys.
+query I
+SELECT count(*) FROM p JOIN b ON p.a = b.k + (to_unix_timestamp(now()) - to_unix_timestamp(now()))
+----
+1000
+
+query I
+SELECT count(*) FROM b WHERE b.k + (to_yyyymmdd(today()) - to_yyyymmdd(today())) IN (SELECT a FROM p)
+----
+1000
+
+query B
+SELECT today() IN (SELECT today() - number FROM numbers(3))
+----
+1
+
 statement ok
 DROP DATABASE non_deterministic_join_keys

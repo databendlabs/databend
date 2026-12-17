@@ -70,8 +70,7 @@ async fn plan(sql: &str) -> Result<(Arc<LiteTableContext>, Plan)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_non_deterministic_equality_is_not_a_join_key() -> Result<()> {
     let mut file = open_golden_file("optimizer", "non_deterministic_join_keys.txt")?;
-    let description =
-        "An equality of non-deterministic expressions is a join condition, not a join key.";
+    let description = "An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.";
     for (name, sql, expected) in [
         (
             "on_clause",
@@ -97,6 +96,16 @@ async fn test_non_deterministic_equality_is_not_a_join_key() -> Result<()> {
             "correlated_exists",
             "SELECT * FROM b WHERE EXISTS (SELECT 1 FROM p WHERE p.a = b.k + CAST(rand() * 2 AS BIGINT))",
             vec![0],
+        ),
+        (
+            "per_query_function_on_clause",
+            "SELECT * FROM p JOIN b ON p.a = b.k + (to_unix_timestamp(now()) - to_unix_timestamp(now()))",
+            vec![1],
+        ),
+        (
+            "per_query_function_in_subquery",
+            "SELECT * FROM b WHERE b.k + (to_yyyymmdd(today()) - to_yyyymmdd(today())) IN (SELECT a FROM p)",
+            vec![1],
         ),
     ] {
         let case = SqlTestCase {

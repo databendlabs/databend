@@ -64,6 +64,10 @@ pub struct FunctionProperty {
     /// keyed by it may reuse what the value went into. Empty when the value differs for every
     /// query, as for `now()`.
     pub context_deps: ContextDeps,
+    /// Each evaluation may give a different value, even for the same row of the same query, as
+    /// for `rand()`. A function such as `now()` that is non-deterministic only across queries
+    /// gives one value within a query, on every node.
+    pub volatile: bool,
     /// The result for a row also depends on the other rows of the input block, e.g. on the
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
@@ -96,6 +100,13 @@ impl FunctionProperty {
 
     pub fn non_deterministic(mut self) -> Self {
         self.non_deterministic = true;
+        self
+    }
+
+    /// The function gives a new value at each evaluation, see `volatile`.
+    pub fn volatile(mut self) -> Self {
+        self.non_deterministic = true;
+        self.volatile = true;
         self
     }
 
@@ -142,6 +153,7 @@ impl Default for FunctionProperty {
         FunctionProperty {
             non_deterministic: false,
             context_deps: ContextDeps::EMPTY,
+            volatile: false,
             depends_on_other_rows: false,
             scalar_args_from: None,
             dictionary_eval: false,

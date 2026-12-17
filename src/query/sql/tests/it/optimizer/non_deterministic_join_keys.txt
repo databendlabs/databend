@@ -1,5 +1,5 @@
 === on_clause ===
-description: An equality of non-deterministic expressions is a join condition, not a join key.
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
 sql: SELECT * FROM p JOIN b ON p.a = b.k + CAST(rand() * 2 AS BIGINT)
 optimized_plan:
 Exchange(Merge)
@@ -20,7 +20,7 @@ Exchange(Merge)
         └── limit: NONE
 
 === on_clause_with_deterministic_key ===
-description: An equality of non-deterministic expressions is a join condition, not a join key.
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
 sql: SELECT * FROM p LEFT JOIN b ON p.s = b.s AND p.a = b.k + CAST(rand() * 2 AS BIGINT)
 optimized_plan:
 Exchange(Merge)
@@ -41,7 +41,7 @@ Exchange(Merge)
         └── limit: NONE
 
 === where_clause ===
-description: An equality of non-deterministic expressions is a join condition, not a join key.
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
 sql: SELECT * FROM p, b WHERE concat(b.s, if(rand() < 0.5, 'x', 'y')) = p.s
 optimized_plan:
 Exchange(Merge)
@@ -62,7 +62,7 @@ Exchange(Merge)
         └── limit: NONE
 
 === full_join ===
-description: An equality of non-deterministic expressions is a join condition, not a join key.
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
 sql: SELECT * FROM p FULL JOIN b ON p.a = b.k + CAST(rand() * 2 AS BIGINT)
 optimized_plan:
 Join(Full)
@@ -83,7 +83,7 @@ Join(Full)
         └── limit: NONE
 
 === correlated_exists ===
-description: An equality of non-deterministic expressions is a join condition, not a join key.
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
 sql: SELECT * FROM b WHERE EXISTS (SELECT 1 FROM p WHERE p.a = b.k + CAST(rand() * 2 AS BIGINT))
 optimized_plan:
 Exchange(Merge)
@@ -104,4 +104,52 @@ Exchange(Merge)
         ├── filters: []
         ├── order by: []
         └── limit: NONE
+
+=== per_query_function_on_clause ===
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
+sql: SELECT * FROM p JOIN b ON p.a = b.k + (to_unix_timestamp(now()) - to_unix_timestamp(now()))
+optimized_plan:
+Exchange(Merge)
+└── Join(Inner)
+    ├── build keys: [plus(b.k (#2), minus(to_unix_timestamp(now()), to_unix_timestamp(now())))]
+    ├── probe keys: [p.a (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: plus(b.k (#2), minus(to_unix_timestamp(now()), to_unix_timestamp(now()))) -> p.a (#0)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.b (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.p (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: p.a (#0)]
+
+=== per_query_function_in_subquery ===
+description: An equality of expressions that give a new value at each evaluation, such as rand(), is a join condition, not a join key. Functions such as now() give one value within a query and stay in keys.
+sql: SELECT * FROM b WHERE b.k + (to_yyyymmdd(today()) - to_yyyymmdd(today())) IN (SELECT a FROM p)
+optimized_plan:
+Exchange(Merge)
+└── EvalScalar
+    ├── scalars: [b.k (#0) AS (#0), b.s (#1) AS (#1), marker (#4) AS (#5)]
+    └── Join(LeftSemi)
+        ├── build keys: [p.a (#2)]
+        ├── probe keys: [plus(b.k (#0), minus(to_yyyymmdd(today()), to_yyyymmdd(today())))]
+        ├── other filters: []
+        ├── runtime filters: [#0: p.a (#2) -> plus(b.k (#0), minus(to_yyyymmdd(today()), to_yyyymmdd(today())))]
+        ├── Exchange(Broadcast)
+        │   └── Scan
+        │       ├── table: default.p (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Scan
+            ├── table: default.b (#0)
+            ├── filters: []
+            ├── order by: []
+            ├── limit: NONE
+            └── runtime filters: [#0: plus(b.k (#0), minus(to_yyyymmdd(today()), to_yyyymmdd(today())))]
 

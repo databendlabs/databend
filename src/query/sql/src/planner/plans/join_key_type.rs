@@ -234,14 +234,15 @@ impl JoinEquiCondition {
     /// the same value. A join evaluates its keys more than once, e.g. in the exchange below a
     /// shuffle join and again in the hash join, or on each node a broadcast input reaches. An
     /// equality of other keys remains a join condition, evaluated once for each pair of rows.
+    /// Functions such as `now()` give one value within a query and may be in a key.
     pub fn is_valid_key(key: &ScalarExpr) -> bool {
-        struct NonDeterministic(bool);
+        struct Volatile(bool);
 
-        impl<'a> Visitor<'a> for NonDeterministic {
+        impl<'a> Visitor<'a> for Volatile {
             fn visit_function_call(&mut self, func: &'a FunctionCall) -> Result<()> {
                 if BUILTIN_FUNCTIONS
                     .get_property(&func.func_name)
-                    .is_some_and(|property| property.non_deterministic)
+                    .is_some_and(|property| property.volatile)
                 {
                     self.0 = true;
                     return Ok(());
@@ -250,7 +251,7 @@ impl JoinEquiCondition {
             }
         }
 
-        let mut visitor = NonDeterministic(false);
+        let mut visitor = Volatile(false);
         visitor.visit(key).unwrap();
         !visitor.0 && !key.depends_on_other_rows()
     }
