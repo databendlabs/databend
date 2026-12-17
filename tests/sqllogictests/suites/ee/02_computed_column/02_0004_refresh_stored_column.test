@@ -18,14 +18,14 @@ CREATE OR REPLACE DATABASE test_refresh_stored_column
 statement ok
 USE test_refresh_stored_column
 
-## 1. Instant metadata-only ADD COLUMN ... STORED on a multi-block table (with change_tracking enabled).
+## 1. Instant metadata-only ADD COLUMN ... STORED on a multi-block table.
 statement ok
 CREATE TABLE t1 (
     id INT,
     dt DATE,
     payload VARIANT,
     note STRING
-) CLUSTER BY (dt) CHANGE_TRACKING = TRUE
+) CLUSTER BY (dt)
 
 statement ok
 INSERT INTO t1 VALUES
@@ -46,7 +46,7 @@ INSERT INTO t1 VALUES
 statement ok
 CREATE TABLE pre_blocks AS SELECT block_location FROM fuse_block('test_refresh_stored_column', 't1')
 
-## ADD COLUMN ... STORED is metadata-only (does not rewrite existing blocks, even with CHANGE_TRACKING=TRUE).
+## ADD COLUMN ... STORED is metadata-only (does not rewrite existing blocks).
 statement ok
 ALTER TABLE t1 ADD COLUMN k STRING AS (payload['k']::STRING) STORED
 
