@@ -49,6 +49,9 @@ pub(super) const IO_WORKER_NAME: &str = "IO-worker";
 const DEFAULT_IO_POLL_WARN_THRESHOLD_MS: u64 = 50;
 
 #[cfg(debug_assertions)]
+const DEFAULT_IO_POLL_PANIC_THRESHOLD_MS: u64 = 200;
+
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug)]
 struct IoPollThresholds {
     warn: Option<Duration>,
@@ -61,7 +64,10 @@ static IO_POLL_THRESHOLDS: LazyLock<IoPollThresholds> = LazyLock::new(|| IoPollT
         "DATABEND_IO_POLL_WARN_MS",
         Some(DEFAULT_IO_POLL_WARN_THRESHOLD_MS),
     ),
-    panic: parse_ms_env("DATABEND_IO_POLL_PANIC_MS", None),
+    panic: parse_ms_env(
+        "DATABEND_IO_POLL_PANIC_MS",
+        Some(DEFAULT_IO_POLL_PANIC_THRESHOLD_MS),
+    ),
 });
 
 #[cfg(debug_assertions)]
