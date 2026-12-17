@@ -32,6 +32,7 @@ use databend_common_formats::FastFieldDecoderValues;
 use databend_common_formats::FastValuesDecodeFallback;
 use databend_common_formats::FastValuesDecoder;
 use databend_common_pipeline::sources::AsyncSource;
+use databend_common_pipeline::sources::SyncSource;
 use databend_common_sql::BindContext;
 use databend_common_sql::Metadata;
 use databend_common_sql::MetadataRef;
@@ -68,14 +69,12 @@ impl ValueSource {
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncSource for ValueSource {
+impl SyncSource for ValueSource {
     const NAME: &'static str = "ValueSource";
-    const SKIP_EMPTY_DATA_BLOCK: bool = true;
 
-    #[async_backtrace::framed]
-    async fn generate(&mut self) -> Result<Option<DataBlock>> {
-        if self.is_finished {
+    fn generate(&mut self) -> Result<Option<DataBlock>> {
+        if self.is_finished || self.rows.is_empty() {
+            self.is_finished = true;
             return Ok(None);
         }
 
