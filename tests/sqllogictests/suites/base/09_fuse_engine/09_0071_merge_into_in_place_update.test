@@ -933,5 +933,50 @@ SELECT a, b, c FROM ca ORDER BY a
 1 10 10
 2 20 0
 
+## Dropping a column before an in-place MERGE that falls back (DELETE) succeeds.
+statement ok
+CREATE OR REPLACE TABLE dropped_col(id INT, extra STRING, v INT)
+
+statement ok
+INSERT INTO dropped_col VALUES (1, 'drop_me', 10), (2, 'drop_me', 20), (3, 'drop_me', 30)
+
+statement ok
+ALTER TABLE dropped_col DROP COLUMN extra
+
+query II
+MERGE INTO dropped_col USING (SELECT 1 AS id, 100 AS v UNION ALL SELECT 2, 0) s ON dropped_col.id = s.id WHEN MATCHED AND s.v = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v
+----
+1 1
+
+query II
+SELECT id, v FROM dropped_col ORDER BY id
+----
+1 100
+3 30
+
+## Narrowing bloom_index_columns, updating the excluded column via in-place MERGE, and
+## re-enabling bloom_index_columns must not keep a stale Bloom filter that prunes updated rows.
+statement ok
+CREATE OR REPLACE TABLE bf_narrow(a INT, b STRING) bloom_index_columns='a,b'
+
+statement ok
+INSERT INTO bf_narrow SELECT number, concat('old_', to_string(number)) FROM numbers(100)
+
+statement ok
+ALTER TABLE bf_narrow SET OPTIONS(bloom_index_columns='a')
+
+query I
+MERGE INTO bf_narrow USING (SELECT 42 AS a, 'old_42_updated' AS b) s ON bf_narrow.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b
+----
+1
+
+statement ok
+ALTER TABLE bf_narrow SET OPTIONS(bloom_index_columns='a,b')
+
+query IT
+SELECT a, b FROM bf_narrow WHERE b = 'old_42_updated'
+----
+42 old_42_updated
+
 statement ok
 DROP DATABASE test_in_place_update

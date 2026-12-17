@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::Schema;
@@ -77,32 +78,16 @@ pub(super) fn splice_bloom_index(
         .map(|(idx, f)| (*idx, f.clone()))
         .collect();
 
-    if changed.is_empty() {
-        if !old_bloom_existed {
-            return Ok(Some(SplicedBloom {
-                pending: None,
-                column_distinct_count: HashMap::new(),
-            }));
-        }
-        let Some(old_buf) = old_bloom_bytes.filter(|b| !b.is_empty()) else {
-            return Ok(None);
-        };
+    if changed.is_empty() && !old_bloom_existed {
         return Ok(Some(SplicedBloom {
-            pending: Some(PendingBloomIndex {
-                file: PendingIndexFile {
-                    location: new_location,
-                    data: old_buf,
-                },
-                ngram_size: None,
-                column_distinct_count: HashMap::new(),
-            }),
+            pending: None,
             column_distinct_count: HashMap::new(),
         }));
     }
 
     let mut old_chunks: HashMap<String, PreEncodedColumnChunk> = HashMap::new();
     if old_bloom_existed {
-        let Some(old_buf) = old_bloom_bytes else {
+        let Some(old_buf) = old_bloom_bytes.filter(|b| !b.is_empty()) else {
             return Ok(None);
         };
         let bytes = old_buf.to_bytes();
@@ -112,6 +97,36 @@ pub(super) fn splice_bloom_index(
         if meta.num_row_groups() != 1 || meta.row_group(0).num_rows() != 1 {
             return Ok(None);
         }
+
+        // Reuse the old `.bf` file verbatim only when no current Bloom column changed AND
+        // every column in the old `.bf` is still in `bloom_columns_map`. Otherwise an old
+        // filter for a column removed from `bloom_index_columns` (and updated by this patch)
+        // would linger stale if that column is later re-added to `bloom_index_columns`.
+        if changed.is_empty() {
+            let current_names: HashSet<String> = bloom_columns_map
+                .values()
+                .map(|field| BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, field))
+                .collect::<Result<_>>()?;
+            if meta
+                .row_group(0)
+                .columns()
+                .iter()
+                .all(|col| current_names.contains(col.column_descr().name()))
+            {
+                return Ok(Some(SplicedBloom {
+                    pending: Some(PendingBloomIndex {
+                        file: PendingIndexFile {
+                            location: new_location,
+                            data: old_buf,
+                        },
+                        ngram_size: None,
+                        column_distinct_count: HashMap::new(),
+                    }),
+                    column_distinct_count: HashMap::new(),
+                }));
+            }
+        }
+
         for col in meta.row_group(0).columns() {
             let (off, len) = col.byte_range();
             let (s, e) = (off as usize, (off as usize).saturating_add(len as usize));
@@ -134,29 +149,31 @@ pub(super) fn splice_bloom_index(
         }
     }
 
-    let mut sub_map = BTreeMap::new();
-    let mut sub_entries = Vec::with_capacity(changed.len());
-    for (local_idx, (field_idx, field)) in changed.iter().enumerate() {
-        let Some(entry) = rebuilt_entries.get(field_idx) else {
-            return Ok(None);
-        };
-        sub_map.insert(local_idx, field.clone());
-        sub_entries.push(entry.clone());
-    }
-    let mut builder = BloomIndexBuilder::create(func_ctx, bloom_index_type, sub_map, &[])?;
-    builder.add_block(&DataBlock::new(sub_entries, num_rows))?;
     let mut column_distinct_count = HashMap::new();
     let mut new_filters = HashMap::new();
-    if let Some(new_bloom) = builder.finalize()? {
-        column_distinct_count = new_bloom.column_distinct_count.clone();
-        let index_block = new_bloom.serialize_to_data_block()?;
-        for (f, e) in new_bloom
-            .filter_schema
-            .fields()
-            .iter()
-            .zip(index_block.take_columns())
-        {
-            new_filters.insert(f.name().to_string(), e);
+    if !changed.is_empty() {
+        let mut sub_map = BTreeMap::new();
+        let mut sub_entries = Vec::with_capacity(changed.len());
+        for (local_idx, (field_idx, field)) in changed.iter().enumerate() {
+            let Some(entry) = rebuilt_entries.get(field_idx) else {
+                return Ok(None);
+            };
+            sub_map.insert(local_idx, field.clone());
+            sub_entries.push(entry.clone());
+        }
+        let mut builder = BloomIndexBuilder::create(func_ctx, bloom_index_type, sub_map, &[])?;
+        builder.add_block(&DataBlock::new(sub_entries, num_rows))?;
+        if let Some(new_bloom) = builder.finalize()? {
+            column_distinct_count = new_bloom.column_distinct_count.clone();
+            let index_block = new_bloom.serialize_to_data_block()?;
+            for (f, e) in new_bloom
+                .filter_schema
+                .fields()
+                .iter()
+                .zip(index_block.take_columns())
+            {
+                new_filters.insert(f.name().to_string(), e);
+            }
         }
     }
 
@@ -281,6 +298,60 @@ mod tests {
         assert_eq!(cols, vec![
             BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, &f0).unwrap(),
             BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, &f1).unwrap(),
+        ]);
+    }
+
+    #[test]
+    fn test_splice_bloom_index_drops_removed_column_when_unchanged_set_is_empty() {
+        let mut f0 = TableField::new("a", TableDataType::Number(NumberDataType::Int64));
+        f0.column_id = 10;
+        let mut f1 = TableField::new("b", TableDataType::String);
+        f1.column_id = 11;
+        let full_map = BTreeMap::from([(0usize, f0.clone()), (1, f1.clone())]);
+        let old = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(vec![1i64, 2, 3, 4]),
+            StringType::from_data(vec!["x", "y", "z", "w"]),
+        ]);
+        let mut b = BloomIndexBuilder::create(
+            FunctionContext::default(),
+            BloomIndexType::Xor8,
+            full_map,
+            &[],
+        )
+        .unwrap();
+        b.add_block(&old).unwrap();
+        let orig = BloomIndexState::from_bloom_index(
+            &b.finalize().unwrap().unwrap(),
+            ("o.bf".into(), BlockFilter::VERSION),
+        )
+        .unwrap();
+
+        // Narrow `bloom_columns_map` to column `a` only while updating column `b`.
+        let narrowed_map = BTreeMap::from([(0usize, f0.clone())]);
+        let res = splice_bloom_index(
+            Some(orig.data()),
+            true,
+            &narrowed_map,
+            &BTreeSet::from([1]),
+            &HashMap::new(),
+            4,
+            FunctionContext::default(),
+            BloomIndexType::Xor8,
+            ("n.bf".into(), BlockFilter::VERSION),
+        )
+        .unwrap()
+        .unwrap();
+        let meta = ParquetMetaDataReader::new()
+            .parse_and_finish(&res.pending.unwrap().file.data.to_bytes())
+            .unwrap();
+        let cols: Vec<&str> = meta
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(|c| c.column_descr().name())
+            .collect();
+        assert_eq!(cols, vec![
+            BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, &f0).unwrap(),
         ]);
     }
 }

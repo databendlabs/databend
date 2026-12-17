@@ -132,6 +132,8 @@ pub struct InPlacePatchShared {
     /// Per stored field: `(leaf_column_ids_with_repeated_flag, is_single_non_repeated_leaf)`.
     pub(super) field_leaf_info: Vec<(Vec<(ColumnId, bool)>, bool)>,
     pub(super) non_dict_page_props: Vec<WriterPropertiesPtr>,
+    /// Leaf column IDs of `stored_schema`, used to exclude dropped columns from single-file reads.
+    schema_leaf_ids: HashSet<ColumnId>,
     turbo_eligible_table: bool,
     stream_ctx: Option<StreamContext>,
     prefetch_budget: ByteBudget,
@@ -186,6 +188,7 @@ impl InPlacePatchShared {
             Projection::Columns((0..stored_schema.num_fields()).collect_vec()),
             CachePolicy::READ_ONLY,
         )?;
+        let schema_leaf_ids = block_reader.schema().to_leaf_column_id_set();
         let stream_ctx = if table.change_tracking_enabled() {
             Some(StreamContext::try_create(
                 ctx.get_function_context()?,
@@ -252,6 +255,7 @@ impl InPlacePatchShared {
             single_field_levels,
             field_leaf_info,
             non_dict_page_props,
+            schema_leaf_ids,
             turbo_eligible_table,
             stream_ctx,
             prefetch_budget: ByteBudget::new(prefetch_budget_bytes),
@@ -344,27 +348,17 @@ impl InPlacePatchShared {
 
         // On remote object storage, fetch the whole column-chunk span of a non-split turbo block
         // in ONE single range GET instead of splitting into ~3-4 small range GETs via merge-IO.
+        // Restrict the span and column map to `self.schema_leaf_ids` so columns dropped by
+        // `ALTER TABLE DROP COLUMN` are neither fetched nor passed to fallback deserialization.
         let single_file_span = (self.is_remote_storage
             && turbo_block
             && block_meta.column_groups.is_empty()
             && !block_meta.col_metas.is_empty())
-        .then(|| {
-            let mut min_off = u64::MAX;
-            let mut max_end = 0u64;
-            for col_meta in block_meta.col_metas.values() {
-                let (off, len) = col_meta.offset_length();
-                let end = off.checked_add(len)?;
-                if len > 0 {
-                    min_off = min_off.min(off);
-                    max_end = max_end.max(end);
-                }
-            }
-            (min_off < max_end && max_end <= block_meta.file_size).then_some((min_off, max_end))
-        })
+        .then(|| single_file_column_ranges(&block_meta, &self.schema_leaf_ids))
         .flatten();
 
         let data_fut = async {
-            if let Some((min_off, max_end)) = single_file_span {
+            if let Some((min_off, max_end, col_ranges)) = single_file_span {
                 let path = block_meta.location.0.clone();
                 let buf = self
                     .prefetch_operator
@@ -377,17 +371,6 @@ impl InPlacePatchShared {
                         "short single-file read for {path}: got {} bytes, expected {expected}",
                         buf.len()
                     )));
-                }
-                let mut col_ranges = HashMap::with_capacity(block_meta.col_metas.len());
-                for (&col_id, col_meta) in &block_meta.col_metas {
-                    let (off, len) = col_meta.offset_length();
-                    let range = if len == 0 {
-                        0..0
-                    } else {
-                        let start = (off - min_off) as usize;
-                        start..(start + len as usize)
-                    };
-                    col_ranges.insert(col_id, range);
                 }
                 Ok(BlockReadResult::from_single_file(path, buf, col_ranges))
             } else {
@@ -580,5 +563,119 @@ impl InPlacePatchShared {
             )),
             BatchCompletion(None),
         )))
+    }
+}
+
+/// Computes the byte span and relative per-column byte ranges for a single-file remote GET,
+/// keeping only leaf columns present in `schema_leaf_ids`.
+fn single_file_column_ranges(
+    block_meta: &BlockMeta,
+    schema_leaf_ids: &HashSet<ColumnId>,
+) -> Option<(u64, u64, HashMap<ColumnId, std::ops::Range<usize>>)> {
+    let mut min_off = u64::MAX;
+    let mut max_end = 0u64;
+    for (&col_id, col_meta) in &block_meta.col_metas {
+        if !schema_leaf_ids.contains(&col_id) {
+            continue;
+        }
+        let (off, len) = col_meta.offset_length();
+        let end = off.checked_add(len)?;
+        if len > 0 {
+            min_off = min_off.min(off);
+            max_end = max_end.max(end);
+        }
+    }
+    if min_off >= max_end || max_end > block_meta.file_size {
+        return None;
+    }
+    let mut col_ranges = HashMap::with_capacity(schema_leaf_ids.len());
+    for (&col_id, col_meta) in &block_meta.col_metas {
+        if !schema_leaf_ids.contains(&col_id) {
+            continue;
+        }
+        let (off, len) = col_meta.offset_length();
+        let range = if len == 0 {
+            0..0
+        } else {
+            let start = (off - min_off) as usize;
+            start..(start + len as usize)
+        };
+        col_ranges.insert(col_id, range);
+    }
+    Some((min_off, max_end, col_ranges))
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_storages_common_table_meta::meta::ColumnMeta;
+    use databend_storages_common_table_meta::meta::SingleColumnMeta;
+
+    use super::*;
+
+    #[test]
+    fn test_single_file_column_ranges_excludes_dropped_columns() {
+        let mut col_metas = HashMap::new();
+        col_metas.insert(
+            1,
+            ColumnMeta::Parquet(SingleColumnMeta {
+                offset: 10,
+                len: 40,
+                num_values: 4,
+            }),
+        );
+        col_metas.insert(
+            2,
+            ColumnMeta::Parquet(SingleColumnMeta {
+                offset: 50,
+                len: 60,
+                num_values: 4,
+            }),
+        );
+        col_metas.insert(
+            3,
+            ColumnMeta::Parquet(SingleColumnMeta {
+                offset: 200,
+                len: 100,
+                num_values: 4,
+            }),
+        );
+        let block_meta = BlockMeta {
+            row_count: 4,
+            block_size: 300,
+            file_size: 400,
+            col_stats: HashMap::new(),
+            col_metas,
+            cluster_stats: None,
+            partition_stats: None,
+            location: ("b.parquet".into(), 0),
+            bloom_filter_index_location: None,
+            bloom_filter_index_size: 0,
+            ngram_filter_index_size: None,
+            vector_index_size: None,
+            vector_index_location: None,
+            vector_index_metas: None,
+            spatial_index_size: None,
+            spatial_index_location: None,
+            spatial_stats: None,
+            vector_stats: None,
+            packed_vector_stats: None,
+            compression: Compression::Zstd,
+            inverted_index_size: None,
+            inverted_index_metas: None,
+            virtual_path_statistics: None,
+            column_groups: Vec::new(),
+            virtual_block_meta: None,
+            create_on: None,
+        };
+
+        // Column 3 was dropped; only columns 1 and 2 remain in the current schema.
+        let schema_leaf_ids = HashSet::from([1, 2]);
+        let (min_off, max_end, ranges) =
+            single_file_column_ranges(&block_meta, &schema_leaf_ids).unwrap();
+        assert_eq!((min_off, max_end), (10, 110));
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges.get(&1), Some(&(0..40)));
+        assert_eq!(ranges.get(&2), Some(&(40..100)));
+        assert!(!ranges.contains_key(&3));
     }
 }
