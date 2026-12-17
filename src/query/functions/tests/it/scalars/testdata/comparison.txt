@@ -2237,7 +2237,7 @@ evaluation (internal):
 ast            : if(cond, if(is_not_null(lhs like '%'), assume_not_null(lhs like '%'), false), is_true(not(lhs like '%')))
 raw expr       : if(cond::Boolean, if(is_not_null(like(lhs::String NULL, '%')), assume_not_null(like(lhs::String NULL, '%')), false), is_true(not(like(lhs::String NULL, '%'))))
 checked expr   : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))) AS Boolean NULL), assume_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL))), false), is_true<Boolean NULL>(not<Boolean NULL>(like<String NULL, String NULL>(lhs, CAST<String>("%" AS String NULL)))))
-optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, "%")) AS Boolean NULL), true, false), false)
+optimized expr : if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(cond AS Boolean NULL), if<T0=Boolean><Boolean NULL, T0, T0>(CAST<Boolean>(is_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, "%")) AS Boolean NULL), assume_not_null<T0=Boolean><T0 NULL>(like<String NULL, String NULL>(lhs, "%")), false), false)
 evaluation:
 +--------+---------------+-----------------------------+---------------+
 |        | cond          | lhs                         | Output        |
