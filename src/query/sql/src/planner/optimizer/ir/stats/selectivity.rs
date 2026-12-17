@@ -14,23 +14,30 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnRef as ExprColumnRef;
 use databend_common_expression::Constant;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::Domain;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::StatEvaluator;
+use databend_common_expression::function_stat::DomainStatBounds;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::stat_distribution::StatCount;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::nullable::NullableDomain;
+use databend_common_expression::types::string::StringDomain;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_statistics::StatBounds;
 use databend_common_statistics::TypedHistogram;
 
 use super::constraint::ConstraintContext;
@@ -1146,51 +1153,95 @@ impl SelectivityVisitor<'_> {
         op: ComparisonOp,
         scalar: &Scalar,
     ) -> Result<Option<Selectivity>> {
-        let exact_top_n_hit = self
-            .top_n
-            .get(&column_index)
-            .and_then(|top_n| top_n.get_entry(scalar))
-            .is_some_and(|entry| entry.error == 0);
-        if exact_top_n_hit
-            && let Some(selectivity) =
-                self.derive_top_n_equality_selectivity(column_index, op, scalar)?
-        {
-            return Ok(Some(selectivity));
-        }
-
-        if let Some(selectivity) =
-            self.derive_count_min_sketch_equality_selectivity(column_index, op, scalar)?
-        {
-            return Ok(Some(selectivity));
-        }
-
-        self.derive_top_n_equality_selectivity(column_index, op, scalar)
-    }
-
-    fn derive_top_n_equality_selectivity(
-        &self,
-        column_index: Symbol,
-        op: ComparisonOp,
-        scalar: &Scalar,
-    ) -> Result<Option<Selectivity>> {
         if !matches!(op, ComparisonOp::Equal | ComparisonOp::NotEqual) {
             return Ok(None);
         }
-        let Some(top_n) = self.top_n.get(&column_index) else {
-            return Ok(None);
-        };
-        let Some(entry) = top_n.get_entry(scalar) else {
-            return Ok(None);
-        };
         let cardinality = self.cardinality.value();
         if cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
+            let has_frequency_stats = self
+                .top_n
+                .get(&column_index)
+                .and_then(|top_n| top_n.get_entry(scalar))
+                .is_some()
+                || self.count_min_sketch.contains_key(&column_index);
+            return Ok(has_frequency_stats.then_some(Selectivity::N(0.0)));
         }
         let Some(column_stat) = self.column_stats.get(&column_index) else {
             return Ok(None);
         };
         let column_stat = self.column_stat_for_input(column_index, column_stat);
         let non_null_cardinality = non_null_values(cardinality, column_stat.null_count());
+        let use_lower_bound = matches!(op, ComparisonOp::NotEqual);
+        let Some(count) = self.derive_frequency_equality_count(
+            column_index,
+            &column_stat,
+            non_null_cardinality,
+            scalar,
+            use_lower_bound,
+        ) else {
+            return Ok(None);
+        };
+        let matched = if use_lower_bound {
+            non_null_cardinality - count
+        } else {
+            count
+        };
+        Selectivity::checked_estimate(matched / cardinality).map(Some)
+    }
+
+    fn derive_frequency_equality_count(
+        &self,
+        column_index: Symbol,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
+        scalar: &Scalar,
+        use_lower_bound: bool,
+    ) -> Option<f64> {
+        let top_n_entry = self
+            .top_n
+            .get(&column_index)
+            .and_then(|top_n| top_n.get_entry(scalar));
+        if top_n_entry.is_some_and(|entry| entry.error == 0)
+            && let Some(count) = self.derive_top_n_equality_count(
+                column_index,
+                column_stat,
+                non_null_cardinality,
+                top_n_entry.unwrap(),
+                use_lower_bound,
+            )
+        {
+            return Some(count);
+        }
+
+        if let Some(count) = self.derive_count_min_sketch_equality_count(
+            column_index,
+            column_stat,
+            non_null_cardinality,
+            scalar,
+            use_lower_bound,
+        ) {
+            return Some(count);
+        }
+
+        top_n_entry.and_then(|entry| {
+            self.derive_top_n_equality_count(
+                column_index,
+                column_stat,
+                non_null_cardinality,
+                entry,
+                use_lower_bound,
+            )
+        })
+    }
+
+    fn derive_top_n_equality_count(
+        &self,
+        column_index: Symbol,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
+        entry: &databend_storages_common_table_meta::meta::ColumnTopNEntry,
+        use_lower_bound: bool,
+    ) -> Option<f64> {
         let row_scale = self.column_row_scale(column_index).value();
         let upper_count = (entry.count as f64 * row_scale).min(non_null_cardinality);
         let lower_count =
@@ -1200,49 +1251,32 @@ impl SelectivityVisitor<'_> {
             && ndv > 0.0
             && lower_count <= non_null_cardinality / ndv
         {
-            return Ok(None);
+            return None;
         }
-        let matched = if matches!(op, ComparisonOp::NotEqual) {
-            non_null_cardinality - lower_count
+        Some(if use_lower_bound {
+            lower_count
         } else {
             upper_count
-        };
-        Selectivity::checked_estimate(matched / cardinality).map(Some)
+        })
     }
 
-    fn derive_count_min_sketch_equality_selectivity(
+    fn derive_count_min_sketch_equality_count(
         &self,
         column_index: Symbol,
-        op: ComparisonOp,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
         scalar: &Scalar,
-    ) -> Result<Option<Selectivity>> {
-        if !matches!(op, ComparisonOp::Equal | ComparisonOp::NotEqual) {
-            return Ok(None);
-        }
-        let Some(count_min_sketch) = self.count_min_sketch.get(&column_index) else {
-            return Ok(None);
-        };
-        let Some(column_stat) = self.column_stats.get(&column_index) else {
-            return Ok(None);
-        };
-        let column_stat = self.column_stat_for_input(column_index, column_stat);
-        let cardinality = self.cardinality.value();
-        if cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
-        }
-        let non_null_cardinality = non_null_values(cardinality, column_stat.null_count());
+        use_lower_bound: bool,
+    ) -> Option<f64> {
+        let count_min_sketch = self.count_min_sketch.get(&column_index)?;
         if non_null_cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
+            return Some(0.0);
         }
-        let Some(ndv) = column_stat.ndv().expected else {
-            return Ok(None);
-        };
+        let ndv = column_stat.ndv().expected?;
         if ndv <= 0.0 {
-            return Ok(None);
+            return None;
         }
-        let Some(estimated_count) = count_min_sketch.estimate(scalar) else {
-            return Ok(None);
-        };
+        let estimated_count = count_min_sketch.estimate(scalar)?;
 
         let row_scale = self.column_row_scale(column_index).value();
         let upper_count = (estimated_count as f64 * row_scale).min(non_null_cardinality);
@@ -1250,15 +1284,380 @@ impl SelectivityVisitor<'_> {
         let lower_count = (upper_count - error_bound).max(0.0);
         let average_count = non_null_cardinality / ndv;
         if lower_count <= average_count {
-            return Ok(None);
+            return None;
         }
 
-        let matched = if matches!(op, ComparisonOp::NotEqual) {
-            non_null_cardinality - lower_count
+        Some(if use_lower_bound {
+            lower_count
         } else {
             upper_count
+        })
+    }
+
+    /// Estimate selectivity for `contains([v1, ..., vk], needle)` (and its negation
+    /// `not(contains(...))`), which is the canonical lowered form of `col [NOT] IN (...)`
+    /// when the list exceeds `max_inlist_to_or`.
+    fn compute_contains(
+        &mut self,
+        func: &ExprCall,
+        negated: bool,
+        force_null_rejecting: bool,
+    ) -> Result<Selectivity> {
+        if func.args.len() != 2 {
+            return Ok(Selectivity::Unknown);
+        }
+        let haystack = &func.args[0];
+        let needle = &func.args[1];
+        let null_rejecting = force_null_rejecting || func.return_type.is_nullable();
+
+        let (unique_values, elem_type, has_null_element) = match haystack {
+            Expr::Constant(Constant {
+                scalar: Scalar::Null,
+                ..
+            }) => {
+                return Ok(if !negated || null_rejecting {
+                    Selectivity::Zero
+                } else {
+                    Selectivity::All
+                });
+            }
+            Expr::Constant(Constant {
+                scalar: Scalar::EmptyArray,
+                ..
+            }) => (Vec::new(), needle.data_type().clone(), false),
+            Expr::Constant(Constant {
+                scalar: Scalar::Array(array_col),
+                data_type: array_type,
+                ..
+            }) => {
+                let elem_type = match array_type.remove_nullable() {
+                    DataType::Array(inner) => *inner,
+                    _ => needle.data_type().clone(),
+                };
+                let mut seen = HashSet::with_capacity(array_col.len());
+                let mut unique = Vec::with_capacity(array_col.len());
+                let mut has_null = false;
+                for item in array_col.iter() {
+                    if matches!(item, ScalarRef::Null) {
+                        has_null = true;
+                    } else {
+                        let scalar = item.to_owned();
+                        if seen.insert(scalar.clone()) {
+                            unique.push(scalar);
+                        }
+                    }
+                }
+                (unique, elem_type, has_null)
+            }
+            _ => return Ok(Selectivity::Unknown),
         };
-        Selectivity::checked_estimate(matched / cardinality).map(Some)
+
+        let null_matches = if null_rejecting {
+            false
+        } else if negated {
+            !has_null_element
+        } else {
+            has_null_element
+        };
+
+        if unique_values.is_empty() && !has_null_element {
+            if !negated {
+                return Ok(Selectivity::Zero);
+            }
+            if !needle.data_type().is_nullable_or_null() || null_matches {
+                return Ok(Selectivity::All);
+            }
+        }
+
+        let cardinality = match self.cardinality {
+            StatCardinality::Exact(0) => return Ok(Selectivity::Zero),
+            StatCardinality::Estimate(0.0) => return Ok(Selectivity::N(0.0)),
+            c => c.value(),
+        };
+
+        let unwrapped = unwrap_nullability_cast(needle);
+        if let Expr::ColumnRef(column_ref) = unwrapped {
+            self.compute_contains_for_column(
+                column_ref,
+                &elem_type,
+                &unique_values,
+                cardinality,
+                negated,
+                null_matches,
+            )
+        } else {
+            self.compute_contains_for_expr(
+                unwrapped,
+                &unique_values,
+                cardinality,
+                negated,
+                null_matches,
+            )
+        }
+    }
+
+    fn compute_contains_for_column(
+        &mut self,
+        column_ref: &ExprColumnRef<ColumnBinding>,
+        elem_type: &DataType,
+        unique_values: &[Scalar],
+        cardinality: f64,
+        negated: bool,
+        null_matches: bool,
+    ) -> Result<Selectivity> {
+        let column_index = column_ref.id.index;
+        if !self.column_stats.contains_key(&column_index) {
+            if matches!(column_ref.data_type.remove_nullable(), DataType::Boolean) {
+                if column_ref.data_type.is_nullable() {
+                    return Ok(Selectivity::Unknown);
+                }
+                let distinct_bools = unique_values
+                    .iter()
+                    .filter(|s| matches!(s, Scalar::Boolean(_)))
+                    .count();
+                return Ok(match (distinct_bools, negated) {
+                    (0, false) | (2, true) => Selectivity::Zero,
+                    (0, true) | (2, false) => Selectivity::All,
+                    (1, _) => Selectivity::N(BOOLEAN_VALUE_SELECTIVITY),
+                    _ => Selectivity::Unknown,
+                });
+            }
+            return Ok(Selectivity::LowerBound);
+        }
+
+        if !unique_values.is_empty()
+            && !is_compatible_constant_type(&column_ref.data_type, elem_type)
+        {
+            return Ok(Selectivity::Unknown);
+        }
+
+        let effective_null_matches = null_matches && column_ref.data_type.is_nullable_or_null();
+        let raw_stat = &self.column_stats[&column_index];
+        let mut input_stat = self.column_stat_for_input(column_index, raw_stat);
+        align_histogram_with_cardinality(&mut input_stat, cardinality);
+        let constrained_stat = self
+            .constraints
+            .apply_to_column_stat(column_index, &input_stat)?;
+        let constrained_bounds = constrained_stat.bounds();
+
+        let mut datums = Vec::with_capacity(unique_values.len());
+        let mut constrained_in_range = Vec::new();
+        for scalar in unique_values {
+            let Some(datum) = scalar.as_ref().to_datum() else {
+                return Ok(Selectivity::Unknown);
+            };
+            if constrained_bounds
+                .as_ref()
+                .is_some_and(|b| b.contains_datum(&datum))
+            {
+                constrained_in_range.push(datum.clone());
+            }
+            datums.push(datum);
+        }
+
+        if !negated && matches!(self.constraint_context, ConstraintContext::And) {
+            self.constraints
+                .add(self.column_stats, column_index, ValueConstraint::In {
+                    values: Arc::from(constrained_in_range.as_slice()),
+                    not_null: !effective_null_matches,
+                })?;
+        }
+
+        let (eval_stat, effective_cardinality, force_zero_non_null) =
+            match constrained_column_cardinality(&input_stat, &constrained_stat, cardinality) {
+                Some(c) => (&constrained_stat, c, false),
+                // Prior constraints on this column are unquantified (e.g. `Eq` on an
+                // upper-only NDV): empty intersections still prove zero non-null rows,
+                // otherwise evaluate against `input_stat` so narrowed bounds are not
+                // treated as matching 100% of rows.
+                None if constrained_in_range.is_empty() || constrained_stat.ndv().upper == 0.0 => {
+                    (&constrained_stat, cardinality, true)
+                }
+                None => (&input_stat, cardinality, false),
+            };
+        let effective_non_null = non_null_values(effective_cardinality, eval_stat.null_count());
+        let eval_bounds = eval_stat.bounds();
+        let can_use_freq = column_ref.data_type.remove_nullable() == elem_type.remove_nullable();
+
+        let matched_non_null =
+            if force_zero_non_null || effective_non_null == 0.0 || eval_stat.ndv().upper == 0.0 {
+                0.0
+            } else {
+                let mut in_range_count: usize = 0;
+                let mut freq_matched = 0.0_f64;
+                let mut fallback_count: usize = 0;
+                for (scalar, datum) in unique_values.iter().zip(datums.iter()) {
+                    if !eval_bounds
+                        .as_ref()
+                        .is_some_and(|b| b.contains_datum(datum))
+                    {
+                        continue;
+                    }
+                    in_range_count += 1;
+                    if can_use_freq
+                        && let Some(count) = self.derive_frequency_equality_count(
+                            column_index,
+                            eval_stat,
+                            effective_non_null,
+                            scalar,
+                            negated,
+                        )
+                    {
+                        freq_matched += count;
+                    } else {
+                        fallback_count += 1;
+                    }
+                }
+
+                if in_range_count == 0 {
+                    0.0
+                } else if fallback_count == 0 {
+                    freq_matched.min(effective_non_null)
+                } else if eval_bounds.as_ref().is_some_and(is_singleton_bounds) {
+                    effective_non_null
+                } else if let Some(expected_ndv) = eval_stat.ndv().expected {
+                    let fallback_matched = if expected_ndv == 0.0 {
+                        0.0
+                    } else {
+                        (fallback_count as f64) * (effective_non_null / expected_ndv.max(1.0))
+                    };
+                    (freq_matched + fallback_matched).min(effective_non_null)
+                } else {
+                    return Ok(Selectivity::Unknown);
+                }
+            };
+
+        let effective_null = eval_stat.null_count().expected().min(effective_cardinality);
+        let matched_rows = if negated {
+            (effective_non_null - matched_non_null).max(0.0)
+        } else {
+            matched_non_null
+        } + if effective_null_matches {
+            effective_null
+        } else {
+            0.0
+        };
+
+        Selectivity::checked_estimate((matched_rows / cardinality).clamp(0.0, 1.0))
+    }
+
+    fn compute_contains_for_expr(
+        &self,
+        needle: &Expr<ColumnBinding>,
+        unique_values: &[Scalar],
+        cardinality: f64,
+        negated: bool,
+        null_matches: bool,
+    ) -> Result<Selectivity> {
+        let Some(materialized) = self.materialize_column_stats(needle)? else {
+            return Ok(Selectivity::Unknown);
+        };
+        let MaterializedColumnStats {
+            mut column_stats,
+            cardinality: materialized_cardinality,
+            ..
+        } = materialized;
+        let stat_cardinality_value = column_stats
+            .values()
+            .map(|stat| stat.null_count().expected())
+            .fold(materialized_cardinality, f64::max);
+        let stat_cardinality = if stat_cardinality_value == cardinality {
+            self.cardinality
+        } else {
+            StatCardinality::estimate(stat_cardinality_value)
+        };
+        for stat in column_stats.values_mut() {
+            align_histogram_with_cardinality(stat, stat_cardinality_value);
+        }
+        let Some(input_stats) = self.build_input_stats(needle, &column_stats)? else {
+            return Ok(Selectivity::Unknown);
+        };
+        let Some(stat) = StatEvaluator::run(
+            needle,
+            self.func_ctx,
+            &BUILTIN_FUNCTIONS,
+            stat_cardinality,
+            &input_stats,
+        )?
+        else {
+            return Ok(Selectivity::Unknown);
+        };
+
+        let stat_ref = stat.as_ref();
+        let effective_null = stat_ref
+            .effective_null_count(stat_cardinality)
+            .expected()
+            .min(stat_cardinality_value);
+        let effective_non_null = (stat_cardinality_value - effective_null).max(0.0);
+        let domain_bounds = stat_ref.domain.stat_bounds();
+        let in_range_count = match &domain_bounds {
+            DomainStatBounds::AllNull => 0usize,
+            DomainStatBounds::Bounds(bounds) => {
+                let mut count = 0usize;
+                for scalar in unique_values {
+                    let Some(datum) = scalar.as_ref().to_datum() else {
+                        return Ok(Selectivity::Unknown);
+                    };
+                    if bounds.contains_datum(&datum) {
+                        count += 1;
+                    }
+                }
+                count
+            }
+            DomainStatBounds::Unsupported => {
+                let inner_domain = match &stat_ref.domain {
+                    Domain::Nullable(NullableDomain {
+                        value: Some(inner), ..
+                    }) => inner.as_ref(),
+                    other => other,
+                };
+                if let Domain::String(StringDomain { min, max: None }) = inner_domain {
+                    let mut count = 0usize;
+                    for scalar in unique_values {
+                        let Scalar::String(s) = scalar else {
+                            return Ok(Selectivity::Unknown);
+                        };
+                        if s.as_str() >= min.as_str() {
+                            count += 1;
+                        }
+                    }
+                    count
+                } else {
+                    unique_values.len()
+                }
+            }
+        };
+
+        let matched_non_null = if in_range_count == 0
+            || effective_non_null == 0.0
+            || stat_ref.ndv.upper == 0.0
+        {
+            0.0
+        } else if matches!(&domain_bounds, DomainStatBounds::Bounds(b) if is_singleton_bounds(b)) {
+            effective_non_null
+        } else if let Some(expected_ndv) = stat_ref.ndv.expected {
+            if expected_ndv == 0.0 {
+                0.0
+            } else {
+                ((in_range_count as f64) * (effective_non_null / expected_ndv.max(1.0)))
+                    .min(effective_non_null)
+            }
+        } else {
+            return Ok(Selectivity::Unknown);
+        };
+
+        let effective_null_matches = null_matches && needle.data_type().is_nullable_or_null();
+        let matched_rows = if negated {
+            (effective_non_null - matched_non_null).max(0.0)
+        } else {
+            matched_non_null
+        } + if effective_null_matches {
+            effective_null
+        } else {
+            0.0
+        };
+
+        Selectivity::checked_estimate((matched_rows / cardinality).clamp(0.0, 1.0))
     }
 
     fn derive_function_selectivity(&self, func: &ExprCall) -> Result<Selectivity> {
@@ -1535,14 +1934,33 @@ impl SelectivityVisitor<'_> {
             }
 
             "not" => {
-                let mut sub_visitor = self.spawn_child(ConstraintContext::Not);
-                sub_visitor.visit_expr(&func.args[0])?;
-                self.selectivity = match sub_visitor.selectivity {
-                    Selectivity::Zero => Selectivity::All,
-                    Selectivity::All => Selectivity::Zero,
-                    Selectivity::N(n) => Selectivity::N(1.0 - n),
-                    selectivity => selectivity,
-                };
+                if let Some((contains_call, force_null_rejecting)) =
+                    unwrap_contains_expr(&func.args[0])
+                {
+                    self.selectivity =
+                        self.compute_contains(contains_call, true, force_null_rejecting)?;
+                } else {
+                    let mut sub_visitor = self.spawn_child(ConstraintContext::Not);
+                    sub_visitor.visit_expr(&func.args[0])?;
+                    self.selectivity = match sub_visitor.selectivity {
+                        Selectivity::Zero => Selectivity::All,
+                        Selectivity::All => Selectivity::Zero,
+                        Selectivity::N(n) => Selectivity::N(1.0 - n),
+                        selectivity => selectivity,
+                    };
+                }
+            }
+
+            "contains" => {
+                self.selectivity = self.compute_contains(func, false, false)?;
+            }
+
+            "if" => {
+                if let Some(contains_call) = unwrap_null_guarded_contains(func) {
+                    self.selectivity = self.compute_contains(contains_call, false, true)?;
+                } else {
+                    self.selectivity = Selectivity::Unknown;
+                }
             }
 
             "like" => {
@@ -1572,6 +1990,86 @@ impl SelectivityVisitor<'_> {
         }
 
         Ok(())
+    }
+}
+
+fn is_compatible_constant_type(col_type: &DataType, const_type: &DataType) -> bool {
+    use DataType::*;
+    matches!(
+        (
+            col_type.remove_nullable_ref(),
+            const_type.remove_nullable_ref(),
+        ),
+        (Number(_), Number(_))
+            | (Boolean, Boolean)
+            | (String, String)
+            | (Binary, Binary)
+            | (Date, Date)
+            | (Timestamp, Timestamp)
+            | (TimestampTz, TimestampTz)
+            | (TimestampNtz, TimestampNtz)
+            | (Decimal(_), Decimal(_))
+    )
+}
+
+fn is_singleton_bounds(bounds: &StatBounds) -> bool {
+    bounds.finite_ndv_upper() == Some(1.0)
+}
+
+fn unwrap_nullability_cast(mut expr: &Expr<ColumnBinding>) -> &Expr<ColumnBinding> {
+    while let Expr::Cast(cast) = expr {
+        if !cast.is_try
+            && cast.expr.data_type().remove_nullable_ref() == cast.dest_type.remove_nullable_ref()
+        {
+            expr = &cast.expr;
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+fn unwrap_contains_expr(expr: &Expr<ColumnBinding>) -> Option<(&ExprCall, bool)> {
+    let expr = unwrap_nullability_cast(expr);
+    let Expr::FunctionCall(call) = expr else {
+        return None;
+    };
+    match call.function.signature.name.as_str() {
+        "contains" => Some((call, false)),
+        "if" => unwrap_null_guarded_contains(call).map(|inner| (inner, true)),
+        _ => None,
+    }
+}
+
+/// Unwrap the null-guarded `contains` shape emitted by constant subquery decorrelation:
+/// `if(is_not_null(x), contains(const_array, x), NULL)`.
+fn unwrap_null_guarded_contains(if_call: &ExprCall) -> Option<&ExprCall> {
+    if if_call.function.signature.name != "if" || if_call.args.len() != 3 {
+        return None;
+    }
+    let Expr::FunctionCall(cond) = unwrap_nullability_cast(&if_call.args[0]) else {
+        return None;
+    };
+    if cond.function.signature.name != "is_not_null" || cond.args.len() != 1 {
+        return None;
+    }
+    let Expr::Constant(Constant {
+        scalar: Scalar::Null,
+        ..
+    }) = &if_call.args[2]
+    else {
+        return None;
+    };
+    let Expr::FunctionCall(then_call) = unwrap_nullability_cast(&if_call.args[1]) else {
+        return None;
+    };
+    if then_call.function.signature.name != "contains" || then_call.args.len() != 2 {
+        return None;
+    }
+    if unwrap_nullability_cast(&cond.args[0]) == unwrap_nullability_cast(&then_call.args[1]) {
+        Some(then_call)
+    } else {
+        None
     }
 }
 

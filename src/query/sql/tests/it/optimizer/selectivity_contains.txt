@@ -1,0 +1,344 @@
+=== contains_uniform_and_bounds ===
+description: contains([v1..vk], col) should deduplicate values, filter by bounds, and cap output NDV.
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 40
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 1, 2, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 40
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 200, 300], a)
+cardinality   : 1000
+estimated     : 20
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(2), ndv: 2.0, null_count: 0, histogram: None }
+
+expr          : contains([200, 300, 400, 500], a)
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 0.0, null_count: 0, histogram: None }
+
+expr          : contains([], a)
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 0.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 3, 4], a))
+cardinality   : 1000
+estimated     : 960
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.99999999999896[..100.0], null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 5, 6], a)
+cardinality   : 1000
+estimated     : 1000
+in stats      :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 1.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 1.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 5, 6], a))
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 1.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 0.0, null_count: 0, histogram: None }
+
+=== contains_nullable_and_null_elements ===
+description: Nullable needles reject NULL rows under both contains and not(contains), while generic contains with NULL elements matches NULLs only when the column is nullable.
+expr          : contains([1, 2, 3, 4], n)
+cardinality   : 1000
+estimated     : 39.2
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 3, 4], n))
+cardinality   : 1000
+estimated     : 940.8
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.99999999990695[..100.0], null_count: ~18.816, histogram: None }
+
+expr          : contains([1, 2, 3, NULL], n)
+cardinality   : 1000
+estimated     : 49.400000000000006
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(3), ndv: 3.0, null_count: ~0.9880000000000001, histogram: None }
+
+expr          : not(contains([1, 2, 3, NULL], n))
+cardinality   : 1000
+estimated     : 950.6
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.9999999999842[..100.0], null_count: ~19.012, histogram: None }
+
+expr          : contains([NULL], n)
+cardinality   : 1000
+estimated     : 20
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 AllNull { null_count: ~0.4 }
+
+expr          : contains([NULL], a)
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 0.0, null_count: 0, histogram: None }
+
+=== contains_and_composition ===
+description: contains should combine with sibling filters (not get dropped behind < 0.5 filters) and intersect symmetrically with range and equality constraints.
+expr          : site = 'S1', contains([1, 2, 3, 4, 5, 6, 7, 8], seller)
+and strategy  : Independent
+cardinality   : 10000000
+estimated     : 35.77708763999664
+in stats      :
+0 ColumnStat { min: Bytes([83, 49]), max: Bytes([83, 53]), ndv: 5.0, null_count: 0, histogram: None }
+1 ColumnStat { min: Int(1), max: Int(1000000), ndv: 1000000.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Bytes([83, 49]), max: Bytes([83, 49]), ndv: 1.0, null_count: 0, histogram: None }
+1 ColumnStat { min: Int(1), max: Int(8), ndv: 8.0, null_count: 0, histogram: None }
+
+expr          : site = 'S1', contains([1, 2, 3, 4, 5, 6, 7, 8], seller)
+and strategy  : Min
+cardinality   : 10000000
+estimated     : 80
+in stats      :
+0 ColumnStat { min: Bytes([83, 49]), max: Bytes([83, 53]), ndv: 5.0, null_count: 0, histogram: None }
+1 ColumnStat { min: Int(1), max: Int(1000000), ndv: 1000000.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Bytes([83, 49]), max: Bytes([83, 49]), ndv: 1.0, null_count: 0, histogram: None }
+1 ColumnStat { min: Int(1), max: Int(8), ndv: 8.0, null_count: 0, histogram: None }
+
+expr          : a >= 3, contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 20
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(3), max: Int(4), ndv: 2.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 4], a), a >= 3
+cardinality   : 1000
+estimated     : 20
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(3), max: Int(4), ndv: 2.0, null_count: 0, histogram: None }
+
+expr          : a = 50, contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(50), max: Int(50), ndv: 0.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 4], a), a = 50
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(50), max: Int(50), ndv: 0.0, null_count: 0, histogram: None }
+
+=== contains_top_n_and_cms ===
+description: contains and not(contains) should use TopN and Count-Min Sketch frequencies when available.
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 720
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in topn       :
+0 Number(1_i64) => 500 (error 0)
+0 Number(2_i64) => 200 (error 0)
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 3, 4], a))
+cardinality   : 1000
+estimated     : 280
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in topn       :
+0 Number(1_i64) => 500 (error 0)
+0 Number(2_i64) => 200 (error 0)
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~96.25609375737551[..100.0], null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 530
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in topn       :
+0 Number(1_i64) => 500 (error 100)
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 3, 4], a))
+cardinality   : 1000
+estimated     : 570
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in topn       :
+0 Number(1_i64) => 500 (error 100)
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.97838851768671[..100.0], null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 430
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in cms        :
+0 present
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : not(contains([1, 2, 3, 4], a))
+cardinality   : 1000
+estimated     : 571
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in cms        :
+0 present
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.97888588309438[..100.0], null_count: 0, histogram: None }
+
+=== contains_casts_expressions_and_null_guard ===
+description: contains should unwrap nullability casts, evaluate derived/widened needles via StatEvaluator, handle null-guarded decorrelation shapes, and leave dynamic haystacks unknown.
+expr          : contains([1, 2, 3, 4], cast(a as Int64 NULL))
+cardinality   : 1000
+estimated     : 40
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : contains([2, 3, 4, 5], a + 1)
+cardinality   : 1000
+estimated     : 40
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~33.51673640084992[..40.0], null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 3000000000], a)
+cardinality   : 1000
+estimated     : 30
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(3), ndv: 3.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 3000000000], a)
+cardinality   : 1000
+estimated     : 30
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~26.25758731050719[..30.0], null_count: 0, histogram: None }
+
+expr          : if(is_not_null(n), contains([1, 2, 3, 4], n), NULL)
+cardinality   : 1000
+estimated     : 39.2
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: 4.0, null_count: 0, histogram: None }
+
+expr          : not(if(is_not_null(n), contains([1, 2, 3, 4], n), NULL))
+cardinality   : 1000
+estimated     : 940.8
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 20, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: ~99.99999999990695[..100.0], null_count: ~18.816, histogram: None }
+
+expr          : contains(arr, 1)
+cardinality   : 1000
+estimated     : 200
+in stats      :
+
+out stats     :
+
+
+=== contains_upper_only_ndv_and_missing_stats ===
+description: Upper-only NDV must stay Unknown while still capping output NDV and catching empty intersections; missing stats fall back to LowerBound.
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 200
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(4), ndv: ?[..4.0], null_count: 0, histogram: None }
+
+expr          : a = 5, contains([5, 6, 7, 8], a)
+cardinality   : 1000
+estimated     : 200
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 1.0, null_count: 0, histogram: None }
+
+expr          : a = 5, contains([10, 20, 30, 40], a)
+cardinality   : 1000
+estimated     : 0
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 0.0, null_count: 0, histogram: None }
+
+expr          : contains([1, 2, 3, 4], a)
+cardinality   : 1000
+estimated     : 500
+in stats      :
+
+out stats     :
+
+
+expr          : contains([true], b)
+cardinality   : 1000
+estimated     : 500
+in stats      :
+
+out stats     :
+
+
+expr          : contains([true, false], b)
+cardinality   : 1000
+estimated     : 1000
+in stats      :
+
+out stats     :
+
+

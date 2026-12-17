@@ -95,12 +95,24 @@ async fn test_upper_only_ndv_is_a_cap_not_an_estimate() -> Result<()> {
         async move { estimated_rows(&ctx, &sql).await }
     };
     // (sql, point estimate, upper-only estimate)
-    let cases: [(&str, f64, f64); 9] = [
+    let cases: [(&str, f64, f64); 11] = [
         // Equality: `1 / upper` would give 100 (k) and 10000 (g) as if the
         // upper were the NDV; the upper-only column takes the default
         // selectivity instead, like a column without statistics.
         ("SELECT * FROM {t} WHERE k = 5", 100.0, ROWS as f64 / 5.0),
         ("SELECT * FROM {t} WHERE g = 5", 10_000.0, ROWS as f64 / 5.0),
+        // IN list lowered to contains([...], k): exact NDV estimates 4/1000;
+        // upper-only NDV takes default selectivity while still capping output NDV.
+        (
+            "SELECT * FROM {t} WHERE k IN (1, 2, 3, 4)",
+            400.0,
+            ROWS as f64 / 5.0,
+        ),
+        (
+            "SELECT k, count() FROM {t} WHERE k IN (1, 2, 3, 4) GROUP BY k",
+            4.0,
+            4.0,
+        ),
         // Range: the bounds decide, independent of the NDV.
         ("SELECT * FROM {t} WHERE k < 100", 10_000.0, 10_000.0),
         // Join: no point on either side takes the default equality

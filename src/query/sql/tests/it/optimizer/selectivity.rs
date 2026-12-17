@@ -29,6 +29,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::Int64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::ReturnType;
 use databend_common_expression::types::UInt8Type;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::decimal::DecimalScalar;
@@ -2156,6 +2157,413 @@ fn test_selectivity_special_predicate_outcomes() -> Result<()> {
         StatCardinality::estimate(100.0),
         CaseOptions::default(),
     )?;
+
+    Ok(())
+}
+
+#[test]
+fn test_selectivity_contains_outcomes() -> Result<()> {
+    let mut file = open_golden_file("optimizer", "selectivity_contains.txt")?;
+
+    let int_stats = ColumnStatSet::from_iter([(Symbol::new(0), ColumnStat::Int {
+        min: 1,
+        max: 100,
+        ndv: NdvEstimate::exact(100.0),
+        null_count: StatCount::exact(0),
+        histogram: None,
+    })]);
+    let nullable_int_stats = ColumnStatSet::from_iter([(Symbol::new(0), ColumnStat::Int {
+        min: 1,
+        max: 100,
+        ndv: NdvEstimate::exact(100.0),
+        null_count: StatCount::exact(20),
+        histogram: None,
+    })]);
+
+    write_case_title(
+        &mut file,
+        "contains_uniform_and_bounds",
+        "contains([v1..vk], col) should deduplicate values, filter by bounds, and cap output NDV.",
+    )?;
+    for expr in [
+        "contains([1, 2, 3, 4], a)",
+        "contains([1, 1, 2, 2, 3, 4], a)",
+        "contains([1, 2, 200, 300], a)",
+        "contains([200, 300, 400, 500], a)",
+        "contains([], a)",
+        "not(contains([1, 2, 3, 4], a))",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+
+    let singleton_stats = ColumnStatSet::from_iter([(Symbol::new(0), ColumnStat::Int {
+        min: 5,
+        max: 5,
+        ndv: NdvEstimate::exact(1.0),
+        null_count: StatCount::exact(0),
+        histogram: None,
+    })]);
+    for expr in [
+        "contains([1, 2, 5, 6], a)",
+        "not(contains([1, 2, 5, 6], a))",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            singleton_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+
+    write_case_title(
+        &mut file,
+        "contains_nullable_and_null_elements",
+        "Nullable needles reject NULL rows under both contains and not(contains), while generic contains with NULL elements matches NULLs only when the column is nullable.",
+    )?;
+    for expr in [
+        "contains([1, 2, 3, 4], n)",
+        "not(contains([1, 2, 3, 4], n))",
+        "contains([1, 2, 3, NULL], n)",
+        "not(contains([1, 2, 3, NULL], n))",
+        "contains([NULL], n)",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("n", Int64Type::data_type().wrap_nullable())],
+            nullable_int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+    // Non-nullable column with generic contains([NULL], a) must stay non-AllNull and estimate 0 rows.
+    run_case_with_predicates(
+        &mut file,
+        &["contains([NULL], a)"],
+        &[("a", Int64Type::data_type())],
+        int_stats.clone(),
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+
+    write_case_title(
+        &mut file,
+        "contains_and_composition",
+        "contains should combine with sibling filters (not get dropped behind < 0.5 filters) and intersect symmetrically with range and equality constraints.",
+    )?;
+    let two_col_stats = ColumnStatSet::from_iter([
+        (Symbol::new(0), ColumnStat::Bytes {
+            min: b"S1".to_vec(),
+            max: b"S5".to_vec(),
+            ndv: NdvEstimate::exact(5.0),
+            null_count: StatCount::exact(0),
+            histogram: None,
+        }),
+        (Symbol::new(1), ColumnStat::Int {
+            min: 1,
+            max: 1_000_000,
+            ndv: NdvEstimate::exact(1_000_000.0),
+            null_count: StatCount::exact(0),
+            histogram: None,
+        }),
+    ]);
+    for strategy in [FilterAndStrategy::Independent, FilterAndStrategy::Min] {
+        run_case_with_predicates(
+            &mut file,
+            &["site = 'S1'", "contains([1, 2, 3, 4, 5, 6, 7, 8], seller)"],
+            &[
+                ("site", DataType::String),
+                ("seller", Int64Type::data_type()),
+            ],
+            two_col_stats.clone(),
+            StatCardinality::estimate(10_000_000.0),
+            CaseOptions {
+                and_strategy: Some(strategy),
+                ..Default::default()
+            },
+        )?;
+    }
+    for preds in [
+        &["a >= 3", "contains([1, 2, 3, 4], a)"][..],
+        &["contains([1, 2, 3, 4], a)", "a >= 3"][..],
+        &["a = 50", "contains([1, 2, 3, 4], a)"][..],
+        &["contains([1, 2, 3, 4], a)", "a = 50"][..],
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            preds,
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+
+    write_case_title(
+        &mut file,
+        "contains_top_n_and_cms",
+        "contains and not(contains) should use TopN and Count-Min Sketch frequencies when available.",
+    )?;
+    let exact_top_n = TopNSet::from_iter([(Symbol::new(0), ColumnTopN {
+        capacity: 2,
+        values: vec![
+            ColumnTopNEntry {
+                scalar: Scalar::Number(NumberScalar::Int64(1)),
+                count: 500,
+                error: 0,
+            },
+            ColumnTopNEntry {
+                scalar: Scalar::Number(NumberScalar::Int64(2)),
+                count: 200,
+                error: 0,
+            },
+        ],
+        min_index: None,
+    })]);
+    for expr in [
+        "contains([1, 2, 3, 4], a)",
+        "not(contains([1, 2, 3, 4], a))",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions {
+                top_n: Some(exact_top_n.clone()),
+                ..Default::default()
+            },
+        )?;
+    }
+    let approx_top_n = TopNSet::from_iter([(Symbol::new(0), ColumnTopN {
+        capacity: 1,
+        values: vec![ColumnTopNEntry {
+            scalar: Scalar::Number(NumberScalar::Int64(1)),
+            count: 500,
+            error: 100,
+        }],
+        min_index: None,
+    })]);
+    for expr in [
+        "contains([1, 2, 3, 4], a)",
+        "not(contains([1, 2, 3, 4], a))",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions {
+                top_n: Some(approx_top_n.clone()),
+                ..Default::default()
+            },
+        )?;
+    }
+    let mut cms = ColumnCountMinSketch::new(4096, 4);
+    cms.add_with_count(Scalar::Number(NumberScalar::Int64(1)).as_ref(), 400);
+    let cms_set = CountMinSketchSet::from_iter([(Symbol::new(0), cms)]);
+    for expr in [
+        "contains([1, 2, 3, 4], a)",
+        "not(contains([1, 2, 3, 4], a))",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions {
+                count_min_sketch: Some(cms_set.clone()),
+                ..Default::default()
+            },
+        )?;
+    }
+
+    write_case_title(
+        &mut file,
+        "contains_casts_expressions_and_null_guard",
+        "contains should unwrap nullability casts, evaluate derived/widened needles via StatEvaluator, handle null-guarded decorrelation shapes, and leave dynamic haystacks unknown.",
+    )?;
+    // Pure nullability cast `CAST(a AS Int64 NULL)` (emitted by outer-to-inner join conversion).
+    let a_col = ScalarExpr::BoundColumnRef(BoundColumnRef {
+        span: None,
+        column: ColumnBindingBuilder::new(
+            "a".to_string(),
+            Symbol::new(0),
+            Box::new(Int64Type::data_type()),
+            Visibility::Visible,
+        )
+        .build(),
+    });
+    let nullable_cast_a = ScalarExpr::CastExpr(CastExpr {
+        span: None,
+        is_try: false,
+        argument: Box::new(a_col),
+        target_type: Box::new(Int64Type::data_type().wrap_nullable()),
+    });
+    let const_arr = ScalarExpr::ConstantExpr(ConstantExpr {
+        span: None,
+        value: Scalar::Array(Int64Type::upcast_column(Int64Type::column_from_vec(
+            vec![1, 2, 3, 4],
+            &[],
+        ))),
+    });
+    let contains_cast =
+        ScalarExpr::FunctionCall(FunctionCall::new(None, "contains", vec![], vec![
+            const_arr.clone(),
+            nullable_cast_a,
+        ])?);
+    run_scalar_case_with_predicates(
+        &mut file,
+        &["contains([1, 2, 3, 4], cast(a as Int64 NULL))"],
+        &[contains_cast],
+        int_stats.clone(),
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+
+    // Derived expression and widening cast needles.
+    for expr in [
+        "contains([2, 3, 4, 5], a + 1)",
+        "contains([1, 2, 3, 3000000000], a)",
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("a", Int64Type::data_type())],
+            int_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+    let i32_stats = ColumnStatSet::from_iter([(Symbol::new(0), ColumnStat::Int {
+        min: 1,
+        max: 100,
+        ndv: NdvEstimate::exact(100.0),
+        null_count: StatCount::exact(0),
+        histogram: None,
+    })]);
+    run_case_with_predicates(
+        &mut file,
+        &["contains([1, 2, 3, 3000000000], a)"],
+        &[("a", DataType::Number(NumberDataType::Int32))],
+        i32_stats,
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+
+    // Null-guarded constant subquery decorrelation shape: if(is_not_null(n), contains([1,2,3,4], n), NULL).
+    let n_col = ScalarExpr::BoundColumnRef(BoundColumnRef {
+        span: None,
+        column: ColumnBindingBuilder::new(
+            "n".to_string(),
+            Symbol::new(0),
+            Box::new(Int64Type::data_type().wrap_nullable()),
+            Visibility::Visible,
+        )
+        .build(),
+    });
+    let is_not_null_n =
+        ScalarExpr::FunctionCall(FunctionCall::new(None, "is_not_null", vec![], vec![
+            n_col.clone(),
+        ])?);
+    let inner_contains =
+        ScalarExpr::FunctionCall(FunctionCall::new(None, "contains", vec![], vec![
+            const_arr, n_col,
+        ])?);
+    let null_guarded = ScalarExpr::FunctionCall(FunctionCall::new(None, "if", vec![], vec![
+        is_not_null_n,
+        inner_contains,
+        ScalarExpr::ConstantExpr(ConstantExpr {
+            span: None,
+            value: Scalar::Null,
+        }),
+    ])?);
+    let not_null_guarded = ScalarExpr::FunctionCall(FunctionCall::new(None, "not", vec![], vec![
+        null_guarded.clone(),
+    ])?);
+    run_scalar_case_with_predicates(
+        &mut file,
+        &["if(is_not_null(n), contains([1, 2, 3, 4], n), NULL)"],
+        &[null_guarded],
+        nullable_int_stats.clone(),
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+    run_scalar_case_with_predicates(
+        &mut file,
+        &["not(if(is_not_null(n), contains([1, 2, 3, 4], n), NULL))"],
+        &[not_null_guarded],
+        nullable_int_stats,
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+
+    // Dynamic array haystack must remain Unknown (default 0.2).
+    run_case_with_predicates(
+        &mut file,
+        &["contains(arr, 1)"],
+        &[("arr", DataType::Array(Box::new(Int64Type::data_type())))],
+        ColumnStatSet::new(),
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+
+    write_case_title(
+        &mut file,
+        "contains_upper_only_ndv_and_missing_stats",
+        "Upper-only NDV must stay Unknown while still capping output NDV and catching empty intersections; missing stats fall back to LowerBound.",
+    )?;
+    let upper_only_stats = ColumnStatSet::from_iter([(Symbol::new(0), ColumnStat::Int {
+        min: 1,
+        max: 1000,
+        ndv: NdvEstimate::upper_bound(1000.0),
+        null_count: StatCount::exact(0),
+        histogram: None,
+    })]);
+    for preds in [
+        &["contains([1, 2, 3, 4], a)"][..],
+        &["a = 5", "contains([5, 6, 7, 8], a)"][..],
+        &["a = 5", "contains([10, 20, 30, 40], a)"][..],
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            preds,
+            &[("a", Int64Type::data_type())],
+            upper_only_stats.clone(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
+    run_case_with_predicates(
+        &mut file,
+        &["contains([1, 2, 3, 4], a)"],
+        &[("a", Int64Type::data_type())],
+        ColumnStatSet::new(),
+        StatCardinality::estimate(1000.0),
+        CaseOptions::default(),
+    )?;
+    for expr in ["contains([true], b)", "contains([true, false], b)"] {
+        run_case_with_predicates(
+            &mut file,
+            &[expr],
+            &[("b", BooleanType::data_type())],
+            ColumnStatSet::new(),
+            StatCardinality::estimate(1000.0),
+            CaseOptions::default(),
+        )?;
+    }
 
     Ok(())
 }
