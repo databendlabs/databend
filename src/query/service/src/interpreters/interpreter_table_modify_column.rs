@@ -929,6 +929,13 @@ impl ModifyTableColumnInterpreter {
         if let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref())
             && let Some(snapshot) = fuse_table.read_table_snapshot().await?
         {
+            if fuse_table.change_tracking_enabled() {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot drop STORED expression on column '{}' while change tracking is enabled on table '{}'",
+                    column,
+                    table.get_table_info().desc
+                )));
+            }
             let ctx_dyn: Arc<dyn databend_common_catalog::table_context::TableContext> =
                 self.ctx.clone();
             let missing =

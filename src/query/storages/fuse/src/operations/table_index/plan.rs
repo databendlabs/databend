@@ -27,6 +27,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
@@ -325,6 +326,7 @@ pub async fn plan_refresh_table_index(
             }
         }
 
+        let table_schema = table.schema();
         // 4. Emit selected blocks in deterministic snapshot order, honoring `LIMIT`.
         for ((index, meta), mut missing) in blocks.into_iter().zip(per_block_missing) {
             if missing.is_empty() {
@@ -332,6 +334,29 @@ pub async fn plan_refresh_table_index(
             }
             missing.sort_unstable();
             missing.dedup();
+            for &spec_idx in &missing {
+                let spec = &specs[spec_idx as usize];
+                for &col_id in &spec.index.column_ids {
+                    if let Some(field) = table_schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.column_id() == col_id)
+                        && matches!(field.computed_expr(), Some(ComputedExpr::Stored(_)))
+                        && !field
+                            .leaf_column_ids()
+                            .iter()
+                            .all(|leaf_id| meta.column_meta(leaf_id).is_some())
+                    {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
+                            spec.index.name,
+                            field.name(),
+                            field.name(),
+                            table.name()
+                        )));
+                    }
+                }
+            }
             part_infos.push(IndexRefreshPartInfo::create(index, meta, missing));
             if user_limit.is_some_and(|lim| part_infos.len() >= lim) {
                 break;

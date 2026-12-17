@@ -528,6 +528,11 @@ SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
 ----
 3 30 INSERT 0
 
+## DROP STORED is rejected while CHANGE_TRACKING is enabled so historical stream offsets
+## never lose fallback evaluation on pre-refresh blocks.
+statement error change tracking is enabled
+ALTER TABLE t_stream MODIFY COLUMN x DROP STORED
+
 ## 9. Materialized STORED VARIANT served from virtual column sidecar (planned_ignore_column_ids)
 ## must not trigger fallback evaluation against empty string defaults.
 statement ok
@@ -762,6 +767,29 @@ query IT
 SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour8')
 ----
 1 hour8
+
+## Refreshing a table index on an unmaterialized lazy STORED column rejects until refreshed.
+statement ok
+ALTER TABLE t_inv_overwrite_tz ADD COLUMN s2 STRING NOT NULL AS (concat('tag', id::STRING)) STORED
+
+statement ok
+CREATE INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz(s2)
+
+statement error unmaterialized STORED column
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz
+
+query I
+REFRESH STORED COLUMN s2 ON t_inv_overwrite_tz
+----
+1
+
+statement ok
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz
+
+query IT
+SELECT id, s2 FROM t_inv_overwrite_tz WHERE match(s2, 'tag1')
+----
+1 tag1
 
 statement ok
 SET timezone = 'UTC'

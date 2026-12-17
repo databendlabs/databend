@@ -15,11 +15,13 @@
 //! Stage 2 (Sync CPU): decompress Parquet column chunks and build index artifacts.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -36,6 +38,7 @@ use opendal::Operator;
 
 use crate::FuseStorageFormat;
 use crate::FuseTable;
+use crate::io::BlockReader;
 use crate::io::SpatialIndexBuilder;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
@@ -47,6 +50,8 @@ use crate::operations::table_index::meta::TableIndexRefreshInput;
 
 pub struct BuildTableIndexTransform {
     ctx: Arc<dyn TableContext>,
+    base_reader: Arc<BlockReader>,
+    readers: HashMap<Vec<usize>, Arc<BlockReader>>,
     scan_progress: Arc<Progress>,
     specs: Arc<Vec<Arc<IndexSpec>>>,
     operator: Operator,
@@ -58,6 +63,7 @@ pub struct BuildTableIndexTransform {
 impl BuildTableIndexTransform {
     pub fn create(
         ctx: Arc<dyn TableContext>,
+        base_reader: Arc<BlockReader>,
         specs: Arc<Vec<Arc<IndexSpec>>>,
         operator: Operator,
         locations: TableMetaLocationGenerator,
@@ -67,12 +73,25 @@ impl BuildTableIndexTransform {
         Self {
             scan_progress: ctx.get_scan_progress(),
             ctx,
+            base_reader,
+            readers: HashMap::new(),
             specs,
             operator,
             locations,
             table_meta_timestamps,
             storage_format,
         }
+    }
+
+    fn reader_for_projection(&mut self, projection: &[usize]) -> Result<Arc<BlockReader>> {
+        if let Some(reader) = self.readers.get(projection) {
+            return Ok(Arc::clone(reader));
+        }
+        let reader = self
+            .base_reader
+            .change_projection(Projection::Columns(projection.to_vec()))?;
+        self.readers.insert(projection.to_vec(), reader.clone());
+        Ok(reader)
     }
 }
 
@@ -88,10 +107,10 @@ impl BlockMetaTransform<TableIndexRefreshInput> for BuildTableIndexTransform {
         let TableIndexRefreshInput {
             part,
             projection,
-            block_reader,
             read_res,
         } = input;
 
+        let block_reader = self.reader_for_projection(&projection)?;
         let block = block_reader.deserialize_files(
             part.block_meta.row_count as usize,
             &part.block_meta.data_files(),

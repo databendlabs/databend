@@ -15,22 +15,20 @@
 //! Stage 1 (Async I/O): prefetch compressed Parquet column chunks via merge-IO.
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::sources::PrefetchAsyncSource;
-use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use parking_lot::Mutex;
 
-use crate::FuseTable;
-use crate::io::BlockReader;
+use crate::io::BlockReadContext;
 use crate::operations::ensure_legacy_block;
 use crate::operations::table_index::meta::IndexRefreshPartInfo;
 use crate::operations::table_index::meta::IndexSpec;
@@ -62,46 +60,39 @@ impl IndexRefreshPartSource {
 }
 
 pub struct TableIndexRefreshSource {
-    table: FuseTable,
-    ctx: Arc<dyn TableContext>,
+    read_ctx: BlockReadContext,
+    leaf_ids_by_field_idx: Arc<Vec<Vec<ColumnId>>>,
     part_source: IndexRefreshPartSource,
     specs: Arc<Vec<Arc<IndexSpec>>>,
-    readers: HashMap<Vec<usize>, Arc<BlockReader>>,
     settings: ReadSettings,
     prefetch_num: usize,
 }
 
 impl TableIndexRefreshSource {
     pub fn create(
-        table: FuseTable,
-        ctx: Arc<dyn TableContext>,
+        read_ctx: BlockReadContext,
+        leaf_ids_by_field_idx: Arc<Vec<Vec<ColumnId>>>,
         part_source: IndexRefreshPartSource,
         specs: Arc<Vec<Arc<IndexSpec>>>,
         settings: ReadSettings,
         prefetch_num: usize,
     ) -> Self {
         Self {
-            table,
-            ctx,
+            read_ctx,
+            leaf_ids_by_field_idx,
             part_source,
             specs,
-            readers: HashMap::new(),
             settings,
             prefetch_num,
         }
     }
 
-    fn reader_for_projection(&mut self, projection: &[usize]) -> Result<Arc<BlockReader>> {
-        if let Some(reader) = self.readers.get(projection) {
-            return Ok(Arc::clone(reader));
+    fn leaf_ids_for_projection(&self, projection: &[usize]) -> HashSet<ColumnId> {
+        let mut leaves = HashSet::with_capacity(projection.len());
+        for &idx in projection {
+            leaves.extend(self.leaf_ids_by_field_idx[idx].iter().copied());
         }
-        let reader = self.table.create_block_reader(
-            self.ctx.clone(),
-            Projection::Columns(projection.to_vec()),
-            CachePolicy::READ_ONLY,
-        )?;
-        self.readers.insert(projection.to_vec(), reader.clone());
-        Ok(reader)
+        leaves
     }
 }
 
@@ -134,15 +125,19 @@ impl PrefetchAsyncSource for TableIndexRefreshSource {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let block_reader = self.reader_for_projection(&projection)?;
-        let read_res = block_reader
-            .read_files_by_merge_io(&self.settings, &part.block_meta.data_files(), &None)
+        let needed_leaf_ids = self.leaf_ids_for_projection(&projection);
+        let read_res = self
+            .read_ctx
+            .read_files_for_columns(
+                &self.settings,
+                &part.block_meta.data_files(),
+                &needed_leaf_ids,
+            )
             .await?;
         Ok(Some(DataBlock::empty_with_meta(Box::new(
             TableIndexRefreshInput {
                 part,
                 projection,
-                block_reader,
                 read_res,
             },
         ))))
