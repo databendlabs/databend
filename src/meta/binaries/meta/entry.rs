@@ -51,7 +51,6 @@ use databend_meta::store_compat::ondisk::OnDisk;
 use databend_meta::types::Cmd;
 use databend_meta::types::LogEntry;
 use databend_meta::types::raft_types::NodeId;
-use databend_meta::util::reply_to_api_result;
 use databend_meta_admin::HttpService;
 use databend_meta_admin::HttpServiceConfig;
 use databend_meta_cli_config::MetaConfig;
@@ -282,7 +281,7 @@ async fn do_register<RT: RuntimeApi>(
         let resp = client.forward(forward_req).await?;
         let raft_reply = resp.into_inner();
 
-        let _res: ForwardResponse = reply_to_api_result(raft_reply)?;
+        ForwardResponse::from_raft_reply(raft_reply)?;
     }
 
     info!("Done register");
