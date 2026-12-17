@@ -481,7 +481,7 @@ pub(super) fn try_patch_turbo(
     }
     drop((matched_target, before_on_updated));
 
-    // 8. Passthrough unchanged cols, page-splice changed `!needs_full` cols (VARIANTs),
+    // 8. Passthrough unchanged cols, page-splice changed `!needs_full` cols (VARIANT columns),
     //    and batch-decode remaining changed / missing columns in one Parquet pass.
     let mut rebuild_columns = changed_columns.clone();
     let mut missing_columns = HashSet::new();
