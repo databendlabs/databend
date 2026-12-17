@@ -98,15 +98,14 @@ pub(crate) fn check_policy_column(field: &TableField) -> Result<()> {
     Ok(())
 }
 
-/// A stored result is read independently of the mask on its inputs. Follow
-/// intermediate computed columns too, including virtual ones.
-pub(crate) fn check_stored_mask_dependencies(
+/// ALTER TABLE ADD COLUMN can reference existing computed columns, unlike CREATE TABLE.
+pub(crate) fn check_computed_mask_dependencies(
     ctx: Arc<dyn TableContext>,
     schema: &TableSchema,
-    stored: &TableField,
+    field: &TableField,
     is_masked: impl Fn(&TableField) -> bool,
 ) -> Result<()> {
-    let Some(ComputedExpr::Stored(sql)) = stored.computed_expr() else {
+    let Some(ComputedExpr::Stored(sql) | ComputedExpr::Virtual(sql)) = field.computed_expr() else {
         return Ok(());
     };
     let data_schema = Arc::new(DataSchema::from(schema));
@@ -121,8 +120,8 @@ pub(crate) fn check_stored_mask_dependencies(
             let input = schema.field(index);
             if is_masked(input) {
                 return Err(ErrorCode::AlterTableError(format!(
-                    "Stored computed column '{}' cannot depend on masked column '{}'",
-                    stored.name(),
+                    "Computed column '{}' cannot depend on masked column '{}'",
+                    field.name(),
                     input.name()
                 )));
             }

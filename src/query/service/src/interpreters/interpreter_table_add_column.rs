@@ -49,7 +49,7 @@ use log::info;
 use crate::interpreters::Interpreter;
 use crate::interpreters::MutationInterpreter;
 use crate::interpreters::common::QueryFinishHooks;
-use crate::interpreters::common::check_stored_mask_dependencies;
+use crate::interpreters::common::check_computed_mask_dependencies;
 use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::interpreters::interpreter_table_modify_column::build_select_insert_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -132,7 +132,7 @@ impl Interpreter for AddTableColumnInterpreter {
 
             let masks = &table_info.meta.column_mask_policy_columns_ids;
             if !masks.is_empty() {
-                check_stored_mask_dependencies(
+                check_computed_mask_dependencies(
                     self.ctx.clone(),
                     &table_info.meta.schema,
                     &field,

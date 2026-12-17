@@ -88,10 +88,10 @@ use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::build_insert_select_physical_plan;
 use crate::interpreters::common::MVSourceChange;
+use crate::interpreters::common::check_computed_mask_dependencies;
 use crate::interpreters::common::check_policy_column;
 use crate::interpreters::common::check_policy_target_without_materialized_view;
 use crate::interpreters::common::check_referenced_computed_columns;
-use crate::interpreters::common::check_stored_mask_dependencies;
 use crate::interpreters::common::cluster_key_referenced_columns;
 use crate::interpreters::common::stored_computed_column_references;
 use crate::interpreters::common::ttl_referenced_columns;
@@ -240,7 +240,7 @@ impl ModifyTableColumnInterpreter {
         }
 
         for field in schema.fields() {
-            check_stored_mask_dependencies(self.ctx.clone(), &schema, field, |input| {
+            check_computed_mask_dependencies(self.ctx.clone(), &schema, field, |input| {
                 input.column_id == target_column_id
             })?;
         }

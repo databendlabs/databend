@@ -22,21 +22,21 @@ CREATE MASKING POLICY policy_ddl_multi AS (v STRING, aux STRING) RETURNS STRING 
 statement ok
 CREATE ROW ACCESS POLICY policy_ddl_rap AS (v STRING) RETURNS BOOLEAN -> v = 'x'
 
-# Empty table: no rewrite is needed, but a stored copy would expose future writes.
+# Check both computed column kinds even when no table rewrite is needed.
 statement ok
-CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT)
+CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT, source_v STRING)
 
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
 
-statement error Stored computed column .* cannot depend on masked column
+statement error Computed column 'copied' cannot depend on masked column 'secret'
 ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (upper(secret)) STORED
 
-statement ok
+statement error Computed column 'virt' cannot depend on masked column 'secret'
 ALTER TABLE policy_ddl_t ADD COLUMN virt STRING AS (secret) VIRTUAL
 
-statement error Stored computed column .* cannot depend on masked column
-ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (virt) STORED
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN virt STRING AS (source_v) VIRTUAL
 
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
@@ -44,8 +44,18 @@ ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
 
-statement error Stored computed column .* cannot depend on masked column
+statement error Computed column 'copied' cannot depend on masked column 'other'
 ALTER TABLE policy_ddl_t MODIFY COLUMN other SET MASKING POLICY policy_ddl_mask
+
+statement error Computed column 'virt' cannot depend on masked column 'source_v'
+ALTER TABLE policy_ddl_t MODIFY COLUMN source_v SET MASKING POLICY policy_ddl_mask
+
+# ADD COLUMN can reference an existing computed column. Check the outer column first.
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN nested STRING AS (virt) STORED FIRST
+
+statement error Computed column 'nested' cannot depend on masked column 'source_v'
+ALTER TABLE policy_ddl_t MODIFY COLUMN source_v SET MASKING POLICY policy_ddl_mask
 
 statement error Cannot bind a security policy to computed column
 ALTER TABLE policy_ddl_t MODIFY COLUMN virt SET MASKING POLICY policy_ddl_mask
