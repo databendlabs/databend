@@ -158,12 +158,21 @@ fn reset_binary_values(
 ) -> BinaryColumn {
     let (data, offsets) = (col.data(), col.offsets());
     let value = |row: usize| &data[offsets[row] as usize..offsets[row + 1] as usize];
-    if null_indices(nulls).all(|row| value(row).is_empty() || Some(value(row)) == placeholder) {
+    // One pass over the NULL rows: whether any holds a value, and the bytes they all hold.
+    let mut holds_value = false;
+    let mut null_bytes = 0;
+    for row in null_indices(nulls) {
+        let value = value(row);
+        holds_value |= !value.is_empty() && Some(value) != placeholder;
+        null_bytes += value.len();
+    }
+    if !holds_value {
         return col;
     }
-    // A sliced column keeps the whole data buffer: reserve only the bytes of its rows.
+    // A sliced column keeps the whole data buffer: reserve only the bytes of its valid rows.
     let len = offsets.len() - 1;
-    let mut new_data = Vec::with_capacity((offsets[len] - offsets[0]) as usize);
+    let total = (offsets[len] - offsets[0]) as usize;
+    let mut new_data = Vec::with_capacity(total - null_bytes);
     let mut new_offsets = Vec::with_capacity(offsets.len());
     new_offsets.push(0);
     for (row, is_null) in nulls.iter().enumerate() {
