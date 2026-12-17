@@ -318,7 +318,7 @@ impl HttpQueryManager {
         let (query, closed_state) = self.queries.write().close(query_id, reason, now, ctx)?;
         if let Some(q) = &query {
             if let Some(st) = closed_state {
-                q.kill(st.error_code()).await;
+                q.kill(st.error_code(q.result_timeout_secs)).await;
             }
         }
         Ok(query)

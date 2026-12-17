@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 
@@ -31,7 +32,6 @@ use crate::optimizer::optimizers::distributed::BroadcastToShuffleOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::pipeline::configure_distributed_optimization;
-use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::Mutation;
@@ -131,7 +131,13 @@ pub(super) async fn optimize_mutation(
     planned_input = match mutation.mutation_type {
         MutationType::Merge => {
             if mutation.distributed && inner_rel_op == RelOp::Join {
-                let join = Join::try_from(planned_input.plan().clone())?;
+                let PhysicalRelOperator::Join(join) = planned_input.plan() else {
+                    return Err(ErrorCode::Internal(format!(
+                        "Cannot downcast {:?} to Join",
+                        inner_rel_op
+                    )));
+                };
+                let join_type = join.join_type;
                 let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
                 let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
                     && broadcast_to_shuffle.is_broadcast(&planned_input)?;
@@ -148,8 +154,8 @@ pub(super) async fn optimize_mutation(
                 let target_in_probe =
                     contains_target_table(probe_child, mutation.target_table_index);
                 let force_shuffle = is_broadcast
-                    && (join.join_type == JoinType::Left
-                        || (join.join_type == JoinType::LeftAnti
+                    && (join_type == JoinType::Left
+                        || (join_type == JoinType::LeftAnti
                             && (mutation.strategy != MutationStrategy::NotMatchedOnly
                                 || target_in_probe
                                 || probe_is_broadcast)));

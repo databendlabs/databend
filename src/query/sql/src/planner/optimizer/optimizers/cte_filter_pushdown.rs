@@ -22,7 +22,9 @@ use databend_common_exception::Result;
 use crate::Symbol;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use crate::optimizer::optimizers::rule::DEFAULT_REWRITE_RULES;
 use crate::plans::BoundColumnRef;
@@ -252,37 +254,33 @@ impl CTEFilterPushdownOptimizer {
 
         Ok(())
     }
+}
 
-    #[recursive::recursive]
-    fn add_filters_to_ctes(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut new_children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let child = self.add_filters_to_ctes(Arc::unwrap_or_clone(child))?;
-            new_children.push(Arc::new(child));
-        }
+impl ExprVisitor for CTEFilterPushdownOptimizer {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
+    }
 
-        let mut result = s_expr.replace_children(new_children);
-
-        if let RelOperator::MaterializedCTE(cte) = s_expr.plan() {
-            if let Some(Some(predicates)) = self.cte_filters.get(&cte.cte_name) {
-                let pushdown_predicates = extract_common_conjuncts(predicates)?;
-                if !pushdown_predicates.is_empty() {
-                    log::info!("Pushing predicates to CTE {}", cte.cte_name);
-                    let filter = Filter {
-                        predicates: pushdown_predicates,
-                    };
-
-                    assert_eq!(result.children.len(), 1);
-                    let child = result.children.pop().unwrap();
-                    let filter_expr =
-                        SExpr::create_unary(Arc::new(RelOperator::Filter(filter)), child);
-
-                    result = result.replace_children(vec![Arc::new(filter_expr)]);
-                }
+    fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::MaterializedCTE(cte) = s_expr.plan()
+            && let Some(Some(predicates)) = self.cte_filters.get(&cte.cte_name)
+        {
+            let pushdown_predicates = extract_common_conjuncts(predicates)?;
+            if !pushdown_predicates.is_empty() {
+                log::info!("Pushing predicates to CTE {}", cte.cte_name);
+                let filter = Filter {
+                    predicates: pushdown_predicates,
+                };
+                let filter_expr = SExpr::create_unary(
+                    Arc::new(RelOperator::Filter(filter)),
+                    s_expr.unary_child_arc(),
+                );
+                return Ok(VisitAction::Replace(
+                    s_expr.replace_children([Arc::new(filter_expr)]),
+                ));
             }
         }
-
-        Ok(result)
+        Ok(VisitAction::Continue)
     }
 }
 
@@ -297,7 +295,7 @@ impl Optimizer for CTEFilterPushdownOptimizer {
             return Ok(s_expr);
         }
 
-        let expr_with_filters = self.add_filters_to_ctes(s_expr)?;
+        let expr_with_filters = s_expr.accept(self)?.unwrap_or(s_expr);
 
         self.rule_optimizer.optimize(expr_with_filters).await
     }

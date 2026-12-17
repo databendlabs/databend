@@ -20,7 +20,6 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Limit;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::Sort;
@@ -79,7 +78,9 @@ impl Rule for RulePushDownLimitSort {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let Some(limit_rows) = limit.limit else {
             return Ok(());
         };
@@ -89,7 +90,9 @@ impl Rule for RulePushDownLimitSort {
         }
 
         let sort = s_expr.child(0)?;
-        let mut sort_limit: Sort = sort.plan().clone().try_into()?;
+        let RelOperator::Sort(sort_limit) = sort.plan() else {
+            return Ok(());
+        };
 
         // Fuse `Limit + Sort` into a `TopN` operator. The partial stage keeps
         // `limit + offset` candidates and the final stage applies the offset.
@@ -101,17 +104,15 @@ impl Rule for RulePushDownLimitSort {
             && !limit.before_exchange
         {
             let top_n = TopN {
-                items: sort_limit.items,
+                items: sort_limit.items.clone(),
                 limit: limit_rows,
                 offset: limit.offset,
-                lazy_columns: limit.lazy_columns,
+                lazy_columns: limit.lazy_columns.clone(),
                 after_exchange: None,
             };
 
-            let mut result = SExpr::create_unary(
-                Arc::new(RelOperator::TopN(top_n)),
-                Arc::new(sort.child(0)?.clone()),
-            );
+            let mut result =
+                SExpr::create_unary(Arc::new(RelOperator::TopN(top_n)), sort.unary_child_arc());
             result.set_applied_rule(&self.id);
             state.add_result(result);
             return Ok(());
@@ -119,13 +120,16 @@ impl Rule for RulePushDownLimitSort {
 
         // Fallback: pad `Sort.limit` as a candidate capacity marker.
         let limit = sort_limit.limit.map_or(count, |c| cmp::max(c, count));
-        sort_limit.limit = Some(limit);
+        let sort_limit = Sort {
+            limit: Some(limit),
+            ..sort_limit.clone()
+        };
         let sort = SExpr::create_unary(
             Arc::new(RelOperator::Sort(sort_limit)),
-            Arc::new(sort.child(0)?.clone()),
+            sort.unary_child_arc(),
         );
 
-        let mut result = s_expr.replace_children(vec![Arc::new(sort)]);
+        let mut result = s_expr.replace_children([Arc::new(sort)]);
         result.set_applied_rule(&self.id);
         state.add_result(result);
         Ok(())

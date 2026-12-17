@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Deref;
 use std::sync::Arc;
 use std::vec;
 
@@ -31,6 +30,7 @@ use crate::plans::Join;
 use crate::plans::JoinEquiCondition;
 use crate::plans::JoinType;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Rule to apply swap on a left-deep join.
 /// If we have a join tree like:
@@ -97,8 +97,12 @@ impl Rule for RuleLeftExchangeJoin {
         //  join4 t2
         //  /  \
         // t1  t3
-        let join1: Join = s_expr.plan.deref().clone().try_into()?;
-        let join2: Join = s_expr.child(0)?.plan.deref().clone().try_into()?;
+        let RelOperator::Join(join1) = s_expr.plan() else {
+            return Ok(());
+        };
+        let RelOperator::Join(join2) = s_expr.child(0)?.plan() else {
+            return Ok(());
+        };
         let t1 = s_expr.child(0)?.child(0)?;
         let t2 = s_expr.child(0)?.child(1)?;
         let t3 = s_expr.child(1)?;
@@ -125,7 +129,7 @@ impl Rule for RuleLeftExchangeJoin {
         // structured conditions and place them after the ordinary predicates are resolved.
         let mut predicates = vec![];
         let mut null_equal_conditions = vec![];
-        for join in [&join1, &join2] {
+        for join in [join1, join2] {
             for condition in join.equi_conditions.iter() {
                 if condition.is_null_equal {
                     null_equal_conditions.push(condition);

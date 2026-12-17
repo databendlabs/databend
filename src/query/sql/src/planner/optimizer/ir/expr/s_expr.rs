@@ -231,6 +231,7 @@ impl SExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plans::Join;
     use crate::plans::Scan;
 
     #[test]
@@ -254,6 +255,55 @@ mod tests {
         assert_eq!(updated.original_group(), None);
         assert!(updated.state.rel_prop.get().is_none());
         assert_eq!(input.add_column_index_to_scans(8, column), input);
+        Ok(())
+    }
+
+    fn scan(table_index: IndexType) -> Arc<SExpr> {
+        Arc::new(SExpr::create_leaf(Scan {
+            table_index,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn map_children_keeps_unchanged_children() -> Result<()> {
+        let join = SExpr::create_binary(Join::default(), scan(1), scan(2));
+        join.derive_relational_prop()?;
+        assert!(
+            join.children
+                .iter()
+                .all(|c| c.state.rel_prop.get().is_some())
+        );
+
+        // No child changes: no new node.
+        let mut visited = 0;
+        let unchanged = join.map_children(|_| {
+            visited += 1;
+            Ok(None)
+        })?;
+        assert!(unchanged.is_none());
+        assert_eq!(visited, 2);
+
+        // One child changes: only that child is replaced, the other keeps its node and its
+        // cached properties, and the parent is rebuilt with an empty cache.
+        let changed = join
+            .map_children(|child| {
+                Ok((child.plan().as_scan().unwrap().table_index == 2).then(|| {
+                    SExpr::create_leaf(Scan {
+                        table_index: 3,
+                        ..Default::default()
+                    })
+                }))
+            })?
+            .unwrap();
+        assert!(Arc::ptr_eq(&changed.children[0], &join.children[0]));
+        assert!(changed.children[0].state.rel_prop.get().is_some());
+        assert!(!Arc::ptr_eq(&changed.children[1], &join.children[1]));
+        assert_eq!(changed.children[1].plan().as_scan().unwrap().table_index, 3);
+        assert!(Arc::ptr_eq(&changed.plan, &join.plan));
+        assert!(changed.state.rel_prop.get().is_none());
+        // The original node is not modified.
+        assert_eq!(join.children[1].plan().as_scan().unwrap().table_index, 2);
         Ok(())
     }
 }

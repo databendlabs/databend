@@ -23,10 +23,7 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Filter;
-use crate::plans::Limit;
 use crate::plans::RelOperator;
-use crate::plans::Scan;
 
 /// Matches: Limit -> [EvalScalar ->] Filter -> Scan
 ///
@@ -60,20 +57,23 @@ impl Rule for RulePushDownLimitFilterScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let limit_child = s_expr.child(0)?;
 
-        let (eval_scalar_expr, filter_expr) = match limit_child.plan() {
-            RelOperator::Filter(_) => (None, limit_child.clone()),
-            RelOperator::EvalScalar(_) => {
-                (Some(limit_child.clone()), limit_child.child(0)?.clone())
-            }
+        let (filter_expr, has_eval_scalar) = match limit_child.plan() {
+            RelOperator::Filter(_) => (limit_child, false),
+            RelOperator::EvalScalar(_) => (limit_child.child(0)?, true),
             _ => unreachable!(),
         };
 
-        let filter: Filter = filter_expr.plan().clone().try_into()?;
-        let scan_expr = filter_expr.child(0)?;
-        let mut scan: Scan = scan_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = filter_expr.plan() else {
+            return Ok(());
+        };
+        let RelOperator::Scan(scan) = filter_expr.child(0)?.plan() else {
+            return Ok(());
+        };
 
         // The following conditions must be met to push down filter and limit for index:
         // 1. Scan must contain vector_index or inverted_index, because we can use the index
@@ -84,14 +84,14 @@ impl Rule for RulePushDownLimitFilterScan {
         //    (Filter `predicates` has been pushed down in `RulePushDownFilterScan` rule.)
         // 3. Limit must have limit in order to prune unused blocks.
         // 4. RAP must already participate in row selection if present.
-        let push_down_predicates = scan.push_down_predicates.clone().unwrap_or_default();
+        let push_down_predicates_count = scan.push_down_predicates.as_ref().map_or(0, Vec::len);
         let has_inverted_index = scan.inverted_index.is_some();
         let has_vector_index = scan.vector_index.is_some();
         if (!has_inverted_index && !has_vector_index)
-            || push_down_predicates.len() != filter.predicates.len()
+            || push_down_predicates_count != filter.predicates.len()
             || limit.limit.is_none()
             || !filter_evaluated_by_index_pruners(
-                &filter,
+                filter,
                 has_inverted_index,
                 has_vector_index,
                 false,
@@ -101,15 +101,15 @@ impl Rule for RulePushDownLimitFilterScan {
             return Ok(());
         }
 
+        let mut scan = scan.clone();
         scan.limit = Some(limit.limit.unwrap() + limit.offset);
         let new_scan_expr = SExpr::create_leaf(Arc::new(RelOperator::Scan(scan)));
-        let new_filter_expr = filter_expr.replace_children(vec![Arc::new(new_scan_expr)]);
-        let mut result = if let Some(eval_scalar_expr) = eval_scalar_expr {
-            let new_eval_scalar_expr =
-                eval_scalar_expr.replace_children(vec![Arc::new(new_filter_expr)]);
-            s_expr.replace_children(vec![Arc::new(new_eval_scalar_expr)])
+        let new_filter_expr = filter_expr.replace_children([Arc::new(new_scan_expr)]);
+        let mut result = if has_eval_scalar {
+            let new_eval_scalar_expr = limit_child.replace_children([Arc::new(new_filter_expr)]);
+            s_expr.replace_children([Arc::new(new_eval_scalar_expr)])
         } else {
-            s_expr.replace_children(vec![Arc::new(new_filter_expr)])
+            s_expr.replace_children([Arc::new(new_filter_expr)])
         };
 
         result.set_applied_rule(&self.id);

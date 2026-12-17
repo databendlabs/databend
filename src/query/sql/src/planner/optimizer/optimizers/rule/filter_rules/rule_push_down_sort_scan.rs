@@ -24,9 +24,7 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::RelOperator;
-use crate::plans::Scan;
 use crate::plans::SortItem;
-use crate::plans::TopN;
 
 /// Matches: (Sort | TopN) -> [EvalScalar ->] Scan
 ///
@@ -60,28 +58,27 @@ impl Rule for RulePushDownSortScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let (sort_items, sort_limit): (Vec<SortItem>, Option<usize>) = match s_expr.plan() {
-            RelOperator::Sort(sort) => (sort.items.clone(), sort.limit),
-            RelOperator::TopN(top_n) => {
-                let top_n: TopN = top_n.clone();
-                (top_n.items.clone(), Some(top_n.candidate_count()))
-            }
+        let (sort_items, sort_limit): (&[SortItem], Option<usize>) = match s_expr.plan() {
+            RelOperator::Sort(sort) => (&sort.items, sort.limit),
+            RelOperator::TopN(top_n) => (&top_n.items, Some(top_n.candidate_count())),
             _ => unreachable!(),
         };
         let child = s_expr.child(0)?;
 
-        let (eval_scalar, mut scan) = match child.plan() {
-            RelOperator::Scan(scan) => (None, scan.clone()),
-            RelOperator::EvalScalar(eval_scalar) => {
-                let grand_child = child.child(0)?;
-                let scan: Scan = grand_child.plan().clone().try_into()?;
-                (Some(eval_scalar.clone()), scan)
+        let (eval_scalar, scan) = match child.plan() {
+            RelOperator::Scan(scan) => (None, scan),
+            RelOperator::EvalScalar(_) => {
+                let RelOperator::Scan(scan) = child.child(0)?.plan() else {
+                    return Ok(());
+                };
+                (Some(child.plan.clone()), scan)
             }
             _ => unreachable!(),
         };
 
+        let mut scan = scan.clone();
         if scan.order_by.is_none() {
-            scan.order_by = Some(sort_items);
+            scan.order_by = Some(sort_items.to_vec());
         }
 
         let can_push_limit = !scan.has_secure_predicates_not_applied_by_prewhere();
@@ -94,10 +91,7 @@ impl Rule for RulePushDownSortScan {
 
         let scan_expr = SExpr::create_leaf(Arc::new(RelOperator::Scan(scan)));
         let new_child_expr = if let Some(eval_scalar) = eval_scalar {
-            SExpr::create_unary(
-                Arc::new(RelOperator::EvalScalar(eval_scalar)),
-                Arc::new(scan_expr),
-            )
+            SExpr::create_unary(eval_scalar, Arc::new(scan_expr))
         } else {
             scan_expr
         };
