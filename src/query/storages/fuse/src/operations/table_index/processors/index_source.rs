@@ -23,6 +23,7 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::sources::PrefetchAsyncSource;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
@@ -117,7 +118,14 @@ impl PrefetchAsyncSource for TableIndexRefreshSource {
         let Some(part) = self.part_source.next_part()? else {
             return Ok(None);
         };
-        ensure_legacy_block(&part.block_meta, "table index refresh")?;
+        let has_ngram = part.missing.iter().any(|&spec_idx| {
+            self.specs
+                .get(spec_idx as usize)
+                .is_some_and(|spec| spec.index.index_type == TableIndexType::Ngram)
+        });
+        if has_ngram {
+            ensure_legacy_block(&part.block_meta, "ngram index refresh")?;
+        }
         let projection: Vec<usize> = part
             .missing
             .iter()

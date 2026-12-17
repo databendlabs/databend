@@ -21,6 +21,13 @@ impl BlockReader {
     pub fn build_default_values_block(&self, num_rows: usize) -> Result<DataBlock> {
         let data_schema = self.data_schema();
         let default_vals = self.default_vals.clone();
-        DataBlock::create_with_default_value(&data_schema, &default_vals, num_rows)
+        let mut block =
+            DataBlock::create_with_default_value(&data_schema, &default_vals, num_rows)?;
+        if let Some(fallback) = &self.stored_fallback {
+            let mut entries = block.columns().to_vec();
+            fallback.fill_default_entries(&mut entries, &self.all_field_default_vals, num_rows)?;
+            block = DataBlock::new(entries, num_rows);
+        }
+        Ok(block)
     }
 }

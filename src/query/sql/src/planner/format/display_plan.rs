@@ -192,6 +192,9 @@ impl Plan {
             Plan::RefreshVirtualColumn(_) => Ok("RefreshVirtualColumn".to_string()),
             Plan::VacuumVirtualColumn(_) => Ok("VacuumVirtualColumn".to_string()),
 
+            // Stored Columns
+            Plan::RefreshStoredColumn(_) => Ok("RefreshStoredColumn".to_string()),
+
             // Insert
             Plan::Insert(_) => Ok("Insert".to_string()),
             Plan::InsertMultiTable(_) => Ok("InsertMultiTable".to_string()),

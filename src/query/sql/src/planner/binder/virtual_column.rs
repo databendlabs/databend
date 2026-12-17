@@ -184,7 +184,10 @@ impl Binder {
         )))
     }
 
-    fn parse_refresh_virtual_column_selection(&self, expr: &Expr) -> Result<RefreshSelection> {
+    pub(in crate::planner::binder) fn try_parse_refresh_location_selection(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<RefreshSelection>> {
         match expr {
             Expr::BinaryOp {
                 op, left, right, ..
@@ -192,21 +195,26 @@ impl Binder {
                 if let Some(selection) =
                     self.try_build_selection_from_operands(left.as_ref(), right.as_ref())?
                 {
-                    return Ok(selection);
+                    return Ok(Some(selection));
                 }
                 if let Some(selection) =
                     self.try_build_selection_from_operands(right.as_ref(), left.as_ref())?
                 {
-                    return Ok(selection);
+                    return Ok(Some(selection));
                 }
-                Err(ErrorCode::BadArguments(
-                    "Only equality predicate between segment_location, block_location and string literal is supported",
-                ))
+                Ok(None)
             }
-            _ => Err(ErrorCode::BadArguments(
-                "Only equality predicate between segment_location, block_location and string literal is supported",
-            )),
+            _ => Ok(None),
         }
+    }
+
+    fn parse_refresh_virtual_column_selection(&self, expr: &Expr) -> Result<RefreshSelection> {
+        self.try_parse_refresh_location_selection(expr)?
+            .ok_or_else(|| {
+                ErrorCode::BadArguments(
+                    "Only equality predicate between segment_location, block_location and string literal is supported",
+                )
+            })
     }
 
     fn try_build_selection_from_operands(

@@ -514,8 +514,8 @@ impl ReadState {
             block_reader.change_projection(preread_projection)?
         };
         let remain_reader = block_reader.change_projection(remain_projection)?;
-        let pre_column_ids = prewhere_reader.schema().to_leaf_column_id_set();
-        let remain_column_ids = remain_reader.schema().to_leaf_column_id_set();
+        let pre_column_ids = prewhere_reader.required_column_ids();
+        let remain_column_ids = remain_reader.required_column_ids();
 
         let func_ctx = ctx.get_function_context()?;
         let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
@@ -547,7 +547,7 @@ impl ReadState {
             );
             let early = EarlyStage {
                 field_levels: reader.field_levels_cache(),
-                column_ids: reader.schema().to_leaf_column_id_set(),
+                column_ids: reader.required_column_ids(),
                 retained_indices: plan.retained_indices,
                 filter: prewhere_executor(&filter, &func_ctx, max_block_size),
                 reader,

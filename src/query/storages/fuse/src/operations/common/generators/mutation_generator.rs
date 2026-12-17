@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -44,6 +46,7 @@ pub struct MutationGenerator {
     pub(crate) mutation_kind: MutationKind,
     logical_change_delta: (u64, u64),
     expected_indexes: Vec<TableIndex>,
+    expected_stored_columns: Vec<(ColumnId, String)>,
 }
 
 impl MutationGenerator {
@@ -54,11 +57,20 @@ impl MutationGenerator {
             mutation_kind,
             logical_change_delta: (0, 0),
             expected_indexes: Vec::new(),
+            expected_stored_columns: Vec::new(),
         }
     }
 
     pub fn with_expected_indexes(mut self, expected_indexes: Vec<TableIndex>) -> Self {
         self.expected_indexes = expected_indexes;
+        self
+    }
+
+    pub fn with_expected_stored_columns(
+        mut self,
+        expected_stored_columns: Vec<(ColumnId, String)>,
+    ) -> Self {
+        self.expected_stored_columns = expected_stored_columns;
         self
     }
 }
@@ -97,6 +109,22 @@ impl SnapshotGenerator for MutationGenerator {
                 return Err(ErrorCode::RefreshIndexError(format!(
                     "Index {} definition changed during refresh",
                     expected.name
+                )));
+            }
+        }
+        for (col_id, expected_expr) in &self.expected_stored_columns {
+            let unchanged = table_info
+                .meta
+                .schema
+                .fields()
+                .iter()
+                .find(|f| f.column_id() == *col_id)
+                .is_some_and(|f| {
+                    matches!(f.computed_expr(), Some(ComputedExpr::Stored(expr)) if expr == expected_expr)
+                });
+            if !unchanged {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Stored computed column (id={col_id}) definition changed during refresh"
                 )));
             }
         }

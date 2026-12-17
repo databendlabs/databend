@@ -64,6 +64,7 @@ use databend_common_storages_fuse::io::CachedMetaWriter;
 use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::io::read_segment_stats;
+use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
 use databend_enterprise_data_mask_feature::get_datamask_handler;
@@ -899,7 +900,8 @@ impl ModifyTableColumnInterpreter {
             .check_enterprise_enabled(self.ctx.get_license_key(), ComputedColumn)?;
 
         let schema = table.schema();
-        let new_schema = if let Some((i, field)) = schema.column_with_name(&column) {
+        let (target_field, new_schema) = if let Some((i, field)) = schema.column_with_name(&column)
+        {
             match field.computed_expr {
                 Some(ComputedExpr::Stored(_)) => {}
                 _ => {
@@ -913,13 +915,31 @@ impl ModifyTableColumnInterpreter {
             new_field.computed_expr = None;
             let mut fields = schema.fields().clone();
             fields[i] = new_field;
-            TableSchema::new_from(fields, schema.metadata.clone())
+            (
+                field.clone(),
+                TableSchema::new_from(fields, schema.metadata.clone()),
+            )
         } else {
             return Err(ErrorCode::UnknownColumn(format!(
                 "Cannot find column {}",
                 column
             )));
         };
+
+        if let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref())
+            && let Some(snapshot) = fuse_table.read_table_snapshot().await?
+        {
+            let ctx_dyn: Arc<dyn databend_common_catalog::table_context::TableContext> =
+                self.ctx.clone();
+            let missing =
+                count_unmaterialized_blocks(&ctx_dyn, fuse_table, &snapshot, &target_field).await?;
+            if missing > 0 {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot drop STORED expression on column '{}' while {} block(s) are not yet materialized; run `REFRESH STORED COLUMN {} ON {}` first",
+                    column, missing, column, self.plan.table
+                )));
+            }
+        }
 
         commit_table_meta(
             &self.ctx,

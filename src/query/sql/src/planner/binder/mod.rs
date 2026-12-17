@@ -55,6 +55,7 @@ mod set;
 mod show;
 mod sort;
 mod stage_location;
+mod stored_column;
 mod stream_column_factory;
 mod system;
 mod table;

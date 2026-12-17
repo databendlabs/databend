@@ -479,6 +479,12 @@ impl BlockReader {
         row_selection: Option<RowSelection>,
         field_levels: &mut FieldLevelsCache,
     ) -> databend_common_exception::Result<Option<HashMap<usize, BlockEntry>>> {
+        if let Some(fallback) = self.stored_fallback.as_deref()
+            && fallback.has_missing_in_positions(field_positions, |id| raw_chunks.contains_key(id))
+        {
+            return Ok(None);
+        }
+
         let out_rows = row_selection
             .as_ref()
             .map_or(origin_num_rows, RowSelection::row_count);

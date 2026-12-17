@@ -744,8 +744,56 @@ fn column_group_builder(
     Ok(builder)
 }
 
+/// Builds a [`BlockBuilder`] writing only the table columns in `column_ids` as a `_cg/`
+/// column group file with paired Bloom and HLL statistics.
+pub(crate) fn create_column_group_block_builder(
+    ctx: Arc<dyn TableContext>,
+    table: &FuseTable,
+    column_ids: &HashSet<databend_common_expression::ColumnId>,
+    table_meta_timestamps: TableMetaTimestamps,
+) -> Result<BlockBuilder> {
+    let schema = table.schema_with_stream();
+    let fields = schema
+        .fields()
+        .iter()
+        .filter(|f| {
+            !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                && column_ids.contains(&f.column_id())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let source_schema = Arc::new(TableSchema {
+        fields,
+        ..schema.as_ref().clone()
+    });
+    let bloom_columns_map = table
+        .bloom_index_cols
+        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
+    let ndv_columns_map = table
+        .approx_distinct_cols
+        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
+    let block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
+    Ok(BlockBuilder {
+        ctx,
+        operator: table.get_operator(),
+        meta_locations: table.meta_location_generator().clone(),
+        source_schema,
+        write_settings: table.get_write_settings(),
+        cluster_stats_gen: ClusterStatsGenerator::default(),
+        bloom_columns_map,
+        ndv_columns_map,
+        top_n: None,
+        block_index_specs,
+        virtual_column_builder: None,
+        json_path_statistics_builder: None,
+        table_meta_timestamps,
+        serialize_hll: true,
+        column_group_file: true,
+    })
+}
+
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

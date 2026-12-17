@@ -472,6 +472,9 @@ impl Binder {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
 
+            // Stored Columns
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt).await?,
+
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,
             Statement::DropUser { if_exists, user } => Plan::DropUser(Box::new(DropUserPlan {

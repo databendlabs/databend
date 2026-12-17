@@ -41,6 +41,8 @@ pub use block::PageCut;
 pub use block::PageHeader;
 pub(crate) use block::ParquetBatches;
 pub use block::RowSelection;
+pub use block::StoredColumnDeps;
+pub use block::StoredColumnFallback;
 pub use block::column_chunks_to_record_batch;
 pub use block::cut_page;
 pub use block::parquet::DATA_PAGE;

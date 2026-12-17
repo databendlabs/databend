@@ -38,6 +38,8 @@ use opendal::Operator;
 
 use crate::BlockReadResult;
 use crate::io::FuseCaches;
+use crate::io::StoredColumnDeps;
+use crate::io::StoredColumnFallback;
 use crate::io::TableFileOwner;
 use crate::io::read::block::parquet::ColumnEncoding;
 use crate::io::read::block::parquet::ParquetReadSchema;
@@ -78,6 +80,8 @@ pub struct BlockReader {
     pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
+    /// Pre-compiled per-block fallback for projected `STORED` computed columns absent from legacy blocks.
+    pub(crate) stored_fallback: Option<Arc<StoredColumnFallback>>,
     /// The table whose blocks this reader reads, named in the error of a missing block file.
     file_owner: Arc<TableFileOwner>,
 }
@@ -94,6 +98,7 @@ pub struct BlockReadContext {
     projection: BlockReadProjection,
     policy: CachePolicy,
     column_encodings: Arc<HashMap<ColumnId, ColumnEncoding>>,
+    stored_fallback: Option<Arc<StoredColumnFallback>>,
     pub(crate) file_owner: Arc<TableFileOwner>,
 }
 
@@ -225,6 +230,13 @@ impl BlockReader {
             None,
         )?);
         let parquet_name_paths = Arc::new(column_name_paths(&projection, &original_schema));
+        let stored_fallback = StoredColumnFallback::try_new(
+            &ctx,
+            &original_schema,
+            &column_nodes,
+            &projection,
+            &projected_schema,
+        )?;
 
         Ok(Arc::new(BlockReader {
             ctx,
@@ -243,6 +255,7 @@ impl BlockReader {
             parquet_name_paths,
             length_only_columns,
             original_schema,
+            stored_fallback,
             file_owner,
         }))
     }
@@ -353,8 +366,25 @@ impl BlockReader {
             },
             policy: self.policy,
             column_encodings: self.column_encodings.clone(),
+            stored_fallback: self.stored_fallback.clone(),
             file_owner: self.file_owner.clone(),
         }
+    }
+
+    /// All leaf column IDs this reader may consume during decode: projected leaves plus any
+    /// dependency leaves required when a legacy block lacks a projected `STORED` column.
+    pub fn required_column_ids(&self) -> HashSet<ColumnId> {
+        let mut ids = self.projected_schema.to_leaf_column_id_set();
+        if let Some(fallback) = &self.stored_fallback {
+            ids.extend(fallback.all_dep_column_ids().iter().copied());
+        }
+        ids
+    }
+
+    pub fn stored_column_deps(&self) -> Option<&StoredColumnDeps> {
+        self.stored_fallback
+            .as_deref()
+            .map(StoredColumnFallback::deps)
     }
 }
 
@@ -373,6 +403,10 @@ impl BlockReadContext {
 
     pub(crate) fn column_encoding(&self, column_id: ColumnId) -> Option<ColumnEncoding> {
         self.column_encodings.get(&column_id).copied()
+    }
+
+    pub(crate) fn stored_fallback(&self) -> Option<&StoredColumnFallback> {
+        self.stored_fallback.as_deref()
     }
 
     pub(crate) fn report_cache_metrics<'a>(

@@ -2026,6 +2026,42 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    let refresh_stored_column_target = alt((
+        map(
+            rule! { ( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 },
+            |(_, table_ident)| (vec![], table_ident),
+        ),
+        map(
+            rule! { #comma_separated_list1(ident) ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 },
+            |(columns, _, table_ident)| (columns, table_ident),
+        ),
+    ));
+
+    let refresh_stored_column = map(
+        rule! {
+            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_column_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
+        },
+        |(
+            _,
+            _,
+            _,
+            (columns, (catalog, database, table)),
+            opt_selection,
+            opt_limit,
+            opt_overwrite,
+        )| {
+            Statement::RefreshStoredColumn(RefreshStoredColumnStmt {
+                catalog,
+                database,
+                table,
+                columns,
+                selection: opt_selection.map(|(_, selection)| Box::new(selection)),
+                limit: opt_limit.map(|(_, limit)| limit),
+                overwrite: opt_overwrite.is_some(),
+            })
+        },
+    );
+
     let show_virtual_columns = map(
         rule! {
             SHOW ~ VIRTUAL ~ COLUMNS ~ ( ( FROM | IN ) ~ #ident )? ~ ( ( FROM | IN ) ~ ^#dot_separated_idents_1_to_2 )? ~ #show_limit?
@@ -3350,6 +3386,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
+            | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>] [OVERWRITE]`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),

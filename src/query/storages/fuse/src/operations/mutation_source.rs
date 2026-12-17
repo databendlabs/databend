@@ -203,7 +203,7 @@ impl FuseTable {
             segment_locations,
             block_count,
         } = prune_ctx;
-        let mut pruner = self.create_mutation_pruner(ctx, filters, projection)?;
+        let mut pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
 
         let block_metas = if is_delete {
             pruner.delete_pruning(segment_locations).await?
@@ -234,6 +234,7 @@ impl FuseTable {
             .collect::<Vec<_>>();
 
         let (statistics, inner_parts) = self.read_partitions_with_metas(
+            &ctx,
             self.schema_with_stream(),
             None,
             &range_block_metas,

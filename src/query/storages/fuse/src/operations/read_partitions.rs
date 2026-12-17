@@ -101,6 +101,7 @@ use crate::fuse_part::FuseBlockPartInfo;
 use crate::fuse_part::PartColumnGroup;
 use crate::io::BloomIndexRebuilder;
 use crate::io::FuseCaches;
+use crate::io::StoredColumnDeps;
 use crate::pruning::BlockPruner;
 use crate::pruning::FusePruner;
 use crate::pruning::SegmentLocation;
@@ -714,6 +715,7 @@ impl FuseTable {
             let schema = self.schema_with_stream();
             let pruned_block_metas = Self::attach_optional_block_meta_indexes(block_metas);
             let (statistics, partitions) = self.read_partitions_with_metas(
+                &ctx,
                 schema,
                 push_downs,
                 &pruned_block_metas,
@@ -928,6 +930,13 @@ impl FuseTable {
             self.data_metrics.clone(),
             partitions_total,
         ));
+        let stored_deps = push_down
+            .as_ref()
+            .and_then(|p| p.projection.as_ref())
+            .map(|proj| StoredColumnDeps::try_new(&ctx, &pruner.table_schema, proj))
+            .transpose()?
+            .flatten()
+            .map(Arc::new);
         prune_pipeline.add_sink(|input| {
             SendPartInfoSink::create(
                 input,
@@ -935,6 +944,7 @@ impl FuseTable {
                 push_down.clone(),
                 top_k.clone(),
                 pruner.table_schema.clone(),
+                stored_deps.clone(),
                 send_part_state.clone(),
                 runtime_scan_filters.clone(),
                 dry_run,
@@ -1277,6 +1287,7 @@ impl FuseTable {
 
     pub fn read_partitions_with_metas(
         &self,
+        ctx: &Arc<dyn TableContext>,
         schema: TableSchemaRef,
         push_downs: Option<PushDownInfo>,
         block_metas: &[(Option<BlockMetaIndex>, Arc<BlockMeta>)],
@@ -1289,9 +1300,21 @@ impl FuseTable {
 
         // Storage-layer topk push down was only supported by the native format.
         let top_k: Option<(TopK, Scalar)> = None;
+        let stored_deps = push_downs
+            .as_ref()
+            .and_then(|p| p.projection.as_ref())
+            .map(|proj| StoredColumnDeps::try_new(ctx, &schema, proj))
+            .transpose()?
+            .flatten();
 
-        let (mut statistics, parts) =
-            Self::to_partitions(Some(&schema), block_metas, &column_nodes, top_k, push_downs);
+        let (mut statistics, parts) = Self::to_partitions_with_stored_deps(
+            Some(&schema),
+            block_metas,
+            &column_nodes,
+            top_k,
+            push_downs,
+            stored_deps.as_ref(),
+        );
 
         Self::fill_partition_statistics(
             &mut statistics,
@@ -1489,6 +1512,24 @@ impl FuseTable {
         top_k: Option<(TopK, Scalar)>,
         push_downs: Option<PushDownInfo>,
     ) -> (PartStatistics, Partitions) {
+        Self::to_partitions_with_stored_deps(
+            schema,
+            block_metas,
+            column_nodes,
+            top_k,
+            push_downs,
+            None,
+        )
+    }
+
+    pub fn to_partitions_with_stored_deps(
+        schema: Option<&TableSchemaRef>,
+        block_metas: &[(Option<BlockMetaIndex>, Arc<BlockMeta>)],
+        column_nodes: &ColumnNodes,
+        top_k: Option<(TopK, Scalar)>,
+        push_downs: Option<PushDownInfo>,
+        stored_deps: Option<&StoredColumnDeps>,
+    ) -> (PartStatistics, Partitions) {
         let limit = Self::limit_without_order_or_filters(&push_downs);
 
         let mut block_metas = block_metas.to_vec();
@@ -1541,6 +1582,7 @@ impl FuseTable {
                     &extras.virtual_column,
                     top_k.clone(),
                     limit,
+                    stored_deps,
                 ),
             },
         };
@@ -1596,6 +1638,7 @@ impl FuseTable {
         (statistics, partitions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn projection_partitions(
         block_metas: &[(Option<BlockMetaIndex>, Arc<BlockMeta>)],
         column_nodes: &ColumnNodes,
@@ -1604,6 +1647,7 @@ impl FuseTable {
         virtual_column: &Option<VirtualColumnInfo>,
         top_k: Option<(TopK, Scalar)>,
         limit: usize,
+        stored_deps: Option<&StoredColumnDeps>,
     ) -> (PartStatistics, Partitions) {
         let mut statistics = PartStatistics::default_exact();
         let mut partitions = Partitions::default();
@@ -1628,6 +1672,7 @@ impl FuseTable {
                 column_nodes,
                 top_k.clone(),
                 projection,
+                stored_deps,
             ));
 
             let rows = block_meta.row_count as usize;
@@ -1714,6 +1759,7 @@ impl FuseTable {
         column_nodes: &ColumnNodes,
         top_k: Option<(TopK, Scalar)>,
         projection: &Projection,
+        stored_deps: Option<&StoredColumnDeps>,
     ) -> PartInfoPtr {
         let mut columns_meta = HashMap::with_capacity(projection.len());
         let mut columns_stat = HashMap::with_capacity(projection.len());
@@ -1735,6 +1781,13 @@ impl FuseTable {
                     .and_then(|stats| stats.get(column_id))
                 {
                     spatial_stats.insert(*column_id, stats.clone());
+                }
+            }
+        }
+        if let Some(deps) = stored_deps {
+            for dep_id in deps.missing_dep_ids(meta, &columns_meta) {
+                if let Some(column_meta) = meta.column_meta(&dep_id) {
+                    columns_meta.insert(dep_id, column_meta.clone());
                 }
             }
         }

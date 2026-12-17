@@ -2552,7 +2552,6 @@ impl Binder {
                         stored_expr,
                     )?;
                     field = field.with_computed_expr(Some(ComputedExpr::Stored(expr)));
-                    is_deterministic = false;
                 }
                 ColumnExpr::AutoIncrement {
                     start,

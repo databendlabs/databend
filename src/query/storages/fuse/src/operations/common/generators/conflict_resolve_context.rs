@@ -197,8 +197,9 @@ pub struct SnapshotMerged {
 pub struct RefreshSegmentChange {
     pub location: Location,
     /// Signed deltas for `[perfect_block_count, index_size, bloom, ngram, inverted, vector,
-    /// spatial, virtual_column_size, virtual_block_count]`.
-    pub stats_delta: [i64; 9],
+    /// spatial, virtual_column_size, virtual_block_count, compressed_byte_size,
+    /// uncompressed_byte_size]`.
+    pub stats_delta: [i64; 11],
 }
 
 impl RefreshSegmentChange {
@@ -219,6 +220,8 @@ impl RefreshSegmentChange {
                 opt(origin.spatial_index_size, new.spatial_index_size),
                 opt(origin.virtual_column_size, new.virtual_column_size),
                 opt(origin.virtual_block_count, new.virtual_block_count),
+                d(origin.compressed_byte_size, new.compressed_byte_size),
+                d(origin.uncompressed_byte_size, new.uncompressed_byte_size),
             ],
         }
     }
@@ -245,6 +248,8 @@ impl RefreshSegmentChange {
         apply_opt(&mut target.spatial_index_size, d[6]);
         apply_opt(&mut target.virtual_column_size, d[7]);
         apply_opt(&mut target.virtual_block_count, d[8]);
+        target.compressed_byte_size = add(target.compressed_byte_size, d[9]);
+        target.uncompressed_byte_size = add(target.uncompressed_byte_size, d[10]);
     }
 }
 
@@ -332,5 +337,26 @@ mod tests {
             ConflictResolveContext::resolve_refresh_segments(&base, &latest_all_gone, &replaced)
                 .is_empty()
         );
+
+        // Byte-size deltas (e.g. `_cg/` append during REFRESH STORED COLUMN) update summary sizes.
+        let origin = Statistics {
+            compressed_byte_size: 1000,
+            uncompressed_byte_size: 4000,
+            ..Default::default()
+        };
+        let refreshed = Statistics {
+            compressed_byte_size: 1120,
+            uncompressed_byte_size: 4500,
+            ..Default::default()
+        };
+        let delta = RefreshSegmentChange::new(seg("s_cg"), &origin, &refreshed);
+        let mut target = Statistics {
+            compressed_byte_size: 5000,
+            uncompressed_byte_size: 20000,
+            ..Default::default()
+        };
+        delta.apply_to(&mut target);
+        assert_eq!(target.compressed_byte_size, 5120);
+        assert_eq!(target.uncompressed_byte_size, 20500);
     }
 }

@@ -77,7 +77,6 @@ use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::BlockMetaIndex;
-use crate::operations::ensure_legacy_block;
 
 /// Equidistant blocks sampled per legacy segment lacking persisted path stats.
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
@@ -713,13 +712,9 @@ impl SegmentPlanner {
         segment_idx: usize,
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
-        selected: &[(usize, Arc<BlockMeta>)],
+        _selected: &[(usize, Arc<BlockMeta>)],
         sample_workers: usize,
     ) -> Result<Option<VirtualColumnLayout>> {
-        for (_, bm) in selected {
-            ensure_legacy_block(bm, "virtual column refresh")?;
-        }
-
         let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);
         planner.add_blocks(
             virtual_segment_schema,
@@ -1341,7 +1336,6 @@ mod tests {
 
         use databend_common_expression::FromData;
         use databend_common_expression::types::VariantType;
-        use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
         use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
         use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
         use databend_storages_common_table_meta::meta::VirtualSegmentPath;
@@ -1375,19 +1369,7 @@ mod tests {
             "LIMIT 1 must stop before polling segment beyond window"
         );
 
-        // 2. Loophole 7: segment budget check precedes ensure_legacy_block validation.
-        let mut split_bm = test_block_meta(None);
-        split_bm.column_groups = vec![ColumnGroupFileMeta {
-            location: ("1/_cg/g1.parquet".to_string(), 0),
-            file_size: 16,
-            leaf_column_metas: HashMap::new(),
-            bloom: None,
-            compression: Compression::Lz4,
-        }];
-        assert!(
-            ensure_legacy_block(&split_bm, "virtual column refresh").is_err(),
-            "explicitly selected split block must still error"
-        );
+        // 2. Split blocks are supported via `BlockMeta::data_files()`, and LIMIT skips trailing segments.
         assert!(
             exceeds_segment_limit(2, 1, 2),
             "LIMIT 2 with 1 selected block skips a 2-block trailing segment before validation"

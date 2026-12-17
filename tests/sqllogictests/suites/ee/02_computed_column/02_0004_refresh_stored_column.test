@@ -1,0 +1,405 @@
+## Copyright 2026 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     http://www.apache.org/licenses/LICENSE-2.0
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+CREATE OR REPLACE DATABASE test_refresh_stored_column
+
+statement ok
+USE test_refresh_stored_column
+
+## 1. Instant metadata-only ADD COLUMN ... STORED on a multi-block table (with change_tracking enabled).
+statement ok
+CREATE TABLE t1 (
+    id INT,
+    dt DATE,
+    payload VARIANT,
+    note STRING
+) CLUSTER BY (dt) CHANGE_TRACKING = TRUE
+
+statement ok
+INSERT INTO t1 VALUES
+    (1, '2026-01-01', '{"k": "alpha", "v": 10}', 'short'),
+    (2, '2026-01-01', '{"k": "beta",  "v": 20}', 'medium')
+
+statement ok
+INSERT INTO t1 VALUES
+    (3, '2026-01-02', '{"k": "gamma", "v": 30}', 'longer_note'),
+    (4, '2026-01-02', '{"k": "alpha", "v": 40}', 'x')
+
+statement ok
+INSERT INTO t1 VALUES
+    (5, '2026-01-03', '{"k": "delta", "v": 50}', 'hot_a'),
+    (6, '2026-01-03', '{"k": "alpha", "v": 60}', 'hot_b')
+
+## Snapshot block locations before adding STORED column.
+statement ok
+CREATE TABLE pre_blocks AS SELECT block_location FROM fuse_block('test_refresh_stored_column', 't1')
+
+## ADD COLUMN ... STORED is metadata-only (does not rewrite existing blocks, even with CHANGE_TRACKING=TRUE).
+statement ok
+ALTER TABLE t1 ADD COLUMN k STRING AS (payload['k']::STRING) STORED
+
+query I
+SELECT count(*) FROM fuse_block('test_refresh_stored_column', 't1') b
+JOIN pre_blocks p ON b.block_location = p.block_location
+----
+3
+
+## Read-time per-block fallback: full scan, prewhere filter, projection-only, length-only + stored, and join.
+query ITTT
+SELECT id, k, note, payload['k']::STRING FROM t1 ORDER BY id
+----
+1 alpha short alpha
+2 beta medium beta
+3 gamma longer_note gamma
+4 alpha x alpha
+5 delta hot_a delta
+6 alpha hot_b alpha
+
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+
+query II
+SELECT id, octet_length(note) FROM t1 WHERE k = 'gamma'
+----
+3 11
+
+query IT
+SELECT t1.id, t1.k FROM t1 JOIN (SELECT 2 AS id UNION ALL SELECT 5) s ON t1.id = s.id ORDER BY t1.id
+----
+2 beta
+5 delta
+
+## DROP STORED must reject while unmaterialized blocks exist.
+statement error Cannot drop STORED expression on column 'k' while 3 block\(s\) are not yet materialized
+ALTER TABLE t1 MODIFY COLUMN k DROP STORED
+
+## 2. Targeted hot-window REFRESH STORED COLUMN WHERE ...
+query I
+REFRESH STORED COLUMN k ON t1 WHERE dt >= '2026-01-03'
+----
+1
+
+## Running the same WHERE again is a no-op (already materialized).
+query I
+REFRESH STORED COLUMN k ON t1 WHERE dt >= '2026-01-03'
+----
+0
+
+## Mixed materialized (_cg/) + unmaterialized (fallback) blocks produce identical results.
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+
+## New INSERT after ADD COLUMN materializes k natively in its base block (not needing refresh).
+statement ok
+INSERT INTO t1 VALUES (7, '2026-01-04', '{"k": "alpha", "v": 70}', 'new_row')
+
+## LIMIT 1 refreshes exactly 1 of the 2 remaining legacy blocks.
+query I
+REFRESH STORED COLUMN k ON t1 LIMIT 1
+----
+1
+
+## Next refresh drains the last legacy block; the newly inserted block is skipped.
+query I
+REFRESH STORED COLUMN k ON t1
+----
+1
+
+## Fully materialized -> idempotent 0.
+query I
+REFRESH STORED COLUMN k ON t1
+----
+0
+
+## OVERWRITE re-materializes all 4 blocks.
+query I
+REFRESH STORED COLUMN k ON t1 OVERWRITE
+----
+4
+
+## Verify stats & data after full materialization.
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+7 alpha
+
+query I
+SELECT count(*) FROM t1 WHERE k = 'not_present'
+----
+0
+
+## 3. Multi-column single-pass refresh, default-column dependency, and error validation.
+statement ok
+ALTER TABLE t1 ADD COLUMN bonus INT DEFAULT 100
+
+statement ok
+ALTER TABLE t1 ADD COLUMN v_total INT AS (payload['v']::INT + bonus) STORED
+
+statement ok
+ALTER TABLE t1 ADD COLUMN k_len INT AS (length(payload['k']::STRING)) STORED
+
+## Fallback works even when a stored column depends on an unmaterialized DEFAULT column.
+query III
+SELECT id, v_total, k_len FROM t1 ORDER BY id
+----
+1 110 5
+2 120 4
+3 130 5
+4 140 5
+5 150 5
+6 160 5
+7 170 5
+
+## Validation errors.
+statement error is not a stored computed column
+REFRESH STORED COLUMN note ON t1
+
+statement error does not exist
+REFRESH STORED COLUMN no_such_col ON t1
+
+statement error not found
+REFRESH STORED COLUMN ON t1 WHERE block_location = 'no/such/block.parquet'
+
+## Single-pass multi-column refresh materializes both v_total and k_len into one _cg/ per block.
+query I
+REFRESH STORED COLUMNS v_total, k_len ON t1
+----
+4
+
+query I
+REFRESH STORED COLUMN ON t1
+----
+0
+
+query IIII
+SELECT id, k, v_total, k_len FROM t1 ORDER BY id
+----
+1 alpha 110 5
+2 beta 120 4
+3 gamma 130 5
+4 alpha 140 5
+5 delta 150 5
+6 alpha 160 5
+7 alpha 170 5
+
+## 4. Adaptive _cg/ coalescing when adding and refreshing 5+ stored columns sequentially.
+statement ok
+ALTER TABLE t1 ADD COLUMN s3 INT AS (id + 1) STORED
+
+query I
+REFRESH STORED COLUMN s3 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s4 INT AS (id + 2) STORED
+
+query I
+REFRESH STORED COLUMN s4 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s5 INT AS (id + 3) STORED
+
+query I
+REFRESH STORED COLUMN s5 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s6 INT AS (id + 4) STORED
+
+query I
+REFRESH STORED COLUMN s6 ON t1
+----
+4
+
+query IIIIIII
+SELECT id, k, v_total, s3, s4, s5, s6 FROM t1 ORDER BY id
+----
+1 alpha 110 2 3 4 5
+2 beta 120 3 4 5 6
+3 gamma 130 4 5 6 7
+4 alpha 140 5 6 7 8
+5 delta 150 6 7 8 9
+6 alpha 160 7 8 9 10
+7 alpha 170 8 9 10 11
+
+## Now DROP STORED succeeds because every block is materialized.
+statement ok
+ALTER TABLE t1 MODIFY COLUMN s6 DROP STORED
+
+query II
+SELECT id, s6 FROM t1 ORDER BY id
+----
+1 5
+2 6
+3 7
+4 8
+5 9
+6 10
+7 11
+
+## 5. DML (UPDATE, DELETE, MERGE INTO) & maintenance (RECLUSTER, COMPACT, ANALYZE, VACUUM, CLONE)
+## on mixed unmaterialized + split blocks.
+statement ok
+ALTER TABLE t1 ADD COLUMN s_unmat INT AS (id * 10) STORED
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+MERGE INTO t1 USING (SELECT 1 AS id, 'updated_note' AS note UNION ALL SELECT 8, 'inserted_note') src
+ON t1.id = src.id
+WHEN MATCHED THEN UPDATE SET t1.note = src.note
+WHEN NOT MATCHED THEN INSERT (id, dt, payload, note) VALUES (src.id, '2026-01-05', '{"k": "omega", "v": 80}', src.note)
+----
+2
+
+statement ok
+UPDATE t1 SET note = 'u2' WHERE id = 2
+
+statement ok
+DELETE FROM t1 WHERE id = 4
+
+query ITTTII
+SELECT id, k, note, payload['k']::STRING, v_total, s_unmat FROM t1 ORDER BY id
+----
+1 alpha updated_note alpha 110 10
+2 beta u2 beta 120 20
+3 gamma longer_note gamma 130 30
+5 delta hot_a delta 150 50
+6 alpha hot_b alpha 160 60
+7 alpha new_row alpha 170 70
+8 omega inserted_note omega 180 80
+
+statement ok
+ANALYZE TABLE t1
+
+statement ok
+ALTER TABLE t1 RECLUSTER FINAL
+
+statement ok
+CREATE TABLE t1_clone CLONE t1
+
+statement ok
+OPTIMIZE TABLE t1 COMPACT
+
+statement ok
+VACUUM TABLE t1
+
+query IIII
+SELECT id, k, v_total, s_unmat FROM t1 ORDER BY id
+----
+1 alpha 110 10
+2 beta 120 20
+3 gamma 130 30
+5 delta 150 50
+6 alpha 160 60
+7 alpha 170 70
+8 omega 180 80
+
+query IIII
+SELECT id, k, v_total, s_unmat FROM t1_clone ORDER BY id
+----
+1 alpha 110 10
+2 beta 120 20
+3 gamma 130 30
+5 delta 150 50
+6 alpha 160 60
+7 alpha 170 70
+8 omega 180 80
+
+## 6. Coexistence with ENABLE_VIRTUAL_COLUMN = true (REFRESH VIRTUAL COLUMN + REFRESH STORED COLUMN)
+## and Tuple stored column inner projection.
+statement ok
+CREATE TABLE t_vc (
+    id INT,
+    v VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc VALUES
+    (1, '{"a": "x", "b": 100}'),
+    (2, '{"a": "y", "b": 200}')
+
+statement ok
+ALTER TABLE t_vc ADD COLUMN b_stored INT AS (v['b']::INT) STORED
+
+statement ok
+ALTER TABLE t_vc ADD COLUMN pair TUPLE(a STRING, b INT) AS ((v['a']::STRING, v['b']::INT)) STORED
+
+## Query both virtual path v['a'] and unmaterialized stored columns + tuple inner projection.
+query ITIT
+SELECT id, v['a']::STRING, b_stored, pair:a FROM t_vc ORDER BY id
+----
+1 x 100 x
+2 y 200 y
+
+## Refresh stored column first (makes block split), then REFRESH VIRTUAL COLUMN on the split block!
+query I
+REFRESH STORED COLUMN ON t_vc
+----
+1
+
+query I
+REFRESH VIRTUAL COLUMN ON t_vc
+----
+1
+
+query ITITI
+SELECT id, v['a']::STRING, b_stored, pair:a, pair:b FROM t_vc ORDER BY id
+----
+1 x 100 x 100
+2 y 200 y 200
+
+## Add another stored column on top of a block with both _cg/ and _vb_v2/ sidecars!
+statement ok
+ALTER TABLE t_vc ADD COLUMN b_plus INT AS (v['b']::INT + 1) STORED
+
+query ITII
+SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
+----
+1 x 100 101
+2 y 200 201
+
+query I
+REFRESH STORED COLUMN b_plus ON t_vc
+----
+1
+
+query ITII
+SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
+----
+1 x 100 101
+2 y 200 201
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE IF EXISTS test_refresh_stored_column

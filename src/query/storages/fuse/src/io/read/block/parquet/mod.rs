@@ -119,6 +119,7 @@ impl BlockReader {
         files: &DataFileLookup,
         chunk_of: impl Fn(ColumnId) -> Option<&'a Buffer>,
         selection: Option<&RowSelection>,
+        exclude_column_ids: &HashSet<ColumnId>,
     ) -> databend_common_exception::Result<HashMap<ColumnId, StringLengths>> {
         let mut columns = HashMap::new();
         if self.length_only_columns.is_empty() {
@@ -130,7 +131,10 @@ impl BlockReader {
             .iter()
             .zip(self.project_column_nodes.iter())
         {
-            if !self.length_only_columns.contains(&field.column_id) || column_node.is_nested {
+            if !self.length_only_columns.contains(&field.column_id)
+                || exclude_column_ids.contains(&field.column_id)
+                || column_node.is_nested
+            {
                 continue;
             }
             let Some(chunk) = chunk_of(field.column_id) else {
@@ -210,6 +214,16 @@ impl BlockReader {
             return Ok(DataBlock::empty_with_schema(&self.data_schema()));
         }
 
+        let missing_stored = self
+            .stored_fallback
+            .as_deref()
+            .map(|fb| fb.missing_targets(|id| column_chunks.contains_key(id)))
+            .unwrap_or_default();
+        let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
+            (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
+            _ => HashSet::new(),
+        };
+
         // The dictionary encoded chunks of the string columns kept as dictionaries, and the
         // chunks of the columns of which only the lengths are read, are read without the arrow
         // reader, see `dict_chunk` and `length_chunk`.
@@ -225,6 +239,7 @@ impl BlockReader {
                     .as_raw_data()
             },
             selection,
+            &exclude_length_only,
         )?;
         let arrow_chunks;
         let arrow_chunks = if dictionary_chunks.is_empty() && length_columns.is_empty() {
@@ -257,6 +272,7 @@ impl BlockReader {
             &column_chunks,
             &dictionary_chunks,
             &length_columns,
+            &missing_stored,
             num_rows,
             selection,
         )
@@ -290,6 +306,15 @@ impl BlockReader {
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
+        let missing_stored = self
+            .stored_fallback
+            .as_deref()
+            .map(|fb| fb.missing_targets(|id| column_chunks.contains_key(id)))
+            .unwrap_or_default();
+        let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
+            (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
+            _ => HashSet::new(),
+        };
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(
@@ -297,6 +322,7 @@ impl BlockReader {
             &files,
             |column_id| column_chunks.get(&column_id),
             selection,
+            &exclude_length_only,
         )?;
         // The reader decodes the other chunks; the length-only columns are built from `lengths`.
         column_chunks.retain(|column_id, _| !lengths.contains_key(column_id));
@@ -336,6 +362,7 @@ impl BlockReader {
             column_chunks,
             reader,
             lengths,
+            missing_stored,
             start: 0,
         })
     }
@@ -351,6 +378,7 @@ impl BlockReader {
         column_chunks: &HashMap<ColumnId, DataItem>,
         dictionary_chunks: &HashSet<ColumnId>,
         length_columns: &HashMap<ColumnId, StringLengths>,
+        missing_stored: &[usize],
         num_rows: usize,
         selection: Option<&RowSelection>,
     ) -> databend_common_exception::Result<DataBlock> {
@@ -492,6 +520,19 @@ impl BlockReader {
             };
             entries.push(BlockEntry::new(value, || (data_type, result_rows)));
         }
+        if !missing_stored.is_empty()
+            && let Some(fallback) = self.stored_fallback.as_deref()
+        {
+            fallback.fill_missing_entries(
+                missing_stored,
+                &mut entries,
+                record_batch,
+                column_chunks,
+                &self.all_field_default_vals,
+                result_rows,
+                selection,
+            )?;
+        }
         Ok(DataBlock::new(entries, result_rows))
     }
 }
@@ -504,6 +545,8 @@ pub(crate) struct ParquetBatches {
     reader: ParquetRecordBatchReader,
     /// The lengths of the selected rows of the columns read for their lengths.
     lengths: HashMap<ColumnId, StringLengths>,
+    /// Indices into `block_reader.stored_fallback` targets absent from this block.
+    missing_stored: Vec<usize>,
     /// The selected rows decoded so far.
     start: usize,
 }
@@ -534,6 +577,18 @@ impl ParquetBatches {
                     false => Value::Scalar(reader.default_vals[i].clone()),
                 };
                 entries.push(BlockEntry::new(value, || (data_type, rows.len())));
+            }
+            if !self.missing_stored.is_empty()
+                && let Some(fallback) = reader.stored_fallback.as_deref()
+            {
+                fallback.fill_missing_batch_entries(
+                    &self.missing_stored,
+                    &mut entries,
+                    &batch,
+                    &self.column_chunks,
+                    &reader.all_field_default_vals,
+                    rows.len(),
+                )?;
             }
             Ok(DataBlock::new(entries, rows.len()))
         };
@@ -596,7 +651,7 @@ fn table_data_type_contains_string(ty: &TableDataType) -> bool {
     }
 }
 
-fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
+pub(super) fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
     let mut array = record_batch.column_by_name(&names[0]).unwrap().clone();
     if names.len() > 1 {
         for name in &names[1..] {
