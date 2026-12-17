@@ -816,5 +816,6 @@ pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenCol
         },
         col_stats: block.col_stats,
         column_hlls: written.column_hlls,
+        unchanged_column_ids: Vec::new(),
     }
 }

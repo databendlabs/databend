@@ -31,11 +31,14 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
+use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::parse_cluster_keys;
@@ -174,28 +177,44 @@ impl PendingSegmentBlock {
     /// Records the column group file a partial UPDATE or stored-column refresh wrote for this
     /// block. The per-block HLL and top-n of the rewritten columns describe their old values:
     /// the HLL takes the new ones, the top-n drops them, as an UPDATE that rewrites the whole
-    /// block does. Writing a `VARIANT` column also drops any persisted virtual column sidecar
-    /// on this block so updated values cannot diverge from the immutable sidecar file.
+    /// block does. Rewriting a `VARIANT` or indexed column also drops stale virtual sidecars
+    /// and affected table indexes on this block (while preserving them for columns carried over
+    /// unchanged via `unchanged_column_ids`).
     fn append_rewritten_column_group(
         &mut self,
         column_group: RewrittenColumnGroup,
         table_schema: &TableSchema,
+        table_indexes: &BTreeMap<String, TableIndex>,
     ) -> Result<()> {
         let RewrittenColumnGroup {
             group,
             col_stats,
             column_hlls,
+            unchanged_column_ids,
         } = column_group;
         let rewritten = group
             .leaf_column_metas
             .keys()
             .copied()
             .collect::<HashSet<_>>();
+        let unchanged: HashSet<ColumnId> = unchanged_column_ids.into_iter().collect();
+        let changed_top_level_ids: HashSet<ColumnId> = table_schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !unchanged.contains(&field.column_id())
+                    && field
+                        .leaf_column_ids()
+                        .iter()
+                        .any(|leaf_id| rewritten.contains(leaf_id))
+            })
+            .map(|field| field.column_id())
+            .collect();
         let invalidates_virtual_sidecar = (self.block_meta.virtual_block_meta.is_some()
             || self.block_meta.virtual_path_statistics.is_some())
             && table_schema.fields().iter().any(|field| {
                 field.data_type().remove_nullable() == TableDataType::Variant
-                    && rewritten.contains(&field.column_id())
+                    && changed_top_level_ids.contains(&field.column_id())
             });
         let block_meta = Arc::make_mut(&mut self.block_meta);
         block_meta.append_rewritten_column_group(group, col_stats)?;
@@ -204,6 +223,7 @@ impl PendingSegmentBlock {
             block_meta.virtual_path_statistics = None;
             self.virtual_input = VirtualBlockInput::None;
         }
+        invalidate_affected_table_indexes(block_meta, table_indexes, &changed_top_level_ids);
 
         let mut hll = self
             .hll
@@ -393,6 +413,7 @@ impl TableMutationAggregator {
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
             schema: table.schema(),
+            indexes: Arc::new(table.get_table_info().meta.indexes.clone()),
             file_owner: table.file_owner(),
             kind,
             table_meta_timestamps,
@@ -892,6 +913,7 @@ impl TableMutationAggregator {
                             .append_rewritten_column_group(
                                 column_group,
                                 write_segment_ctx.schema.as_ref(),
+                                write_segment_ctx.indexes.as_ref(),
                             )?;
                     }
                     for idx in segment_mutation.deleted_blocks {
@@ -1155,6 +1177,7 @@ struct WriteSegmentCtx {
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
     schema: TableSchemaRef,
+    indexes: Arc<BTreeMap<String, TableIndex>>,
     file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
     table_meta_timestamps: TableMetaTimestamps,
@@ -1228,6 +1251,82 @@ impl WriteSegmentCtx {
             .write_meta_through_cache(&self.dal, &location)
             .await?;
         Ok((new_segment.location(location), new_summary))
+    }
+}
+
+fn invalidate_affected_table_indexes(
+    block_meta: &mut BlockMeta,
+    table_indexes: &BTreeMap<String, TableIndex>,
+    changed_top_level_ids: &HashSet<ColumnId>,
+) {
+    if table_indexes.is_empty() || changed_top_level_ids.is_empty() {
+        return;
+    }
+    for index in table_indexes.values() {
+        if !index
+            .column_ids
+            .iter()
+            .any(|id| changed_top_level_ids.contains(id))
+        {
+            continue;
+        }
+        match index.index_type {
+            TableIndexType::Inverted => {
+                if let Some(metas) = &mut block_meta.inverted_index_metas {
+                    let prev_len = metas.len();
+                    metas.retain(|meta| meta.index_name != index.name);
+                    if metas.len() != prev_len {
+                        let total: u64 = metas.iter().map(|meta| meta.size).sum();
+                        block_meta.inverted_index_size = (total > 0).then_some(total);
+                    }
+                }
+            }
+            TableIndexType::Vector => {
+                let mut changed = false;
+                if let Some(metas) = &mut block_meta.vector_index_metas {
+                    let prev_len = metas.len();
+                    metas.retain(|meta| meta.index_name != index.name);
+                    changed |= metas.len() != prev_len;
+                }
+                if block_meta.vector_index_location.take().is_some() {
+                    changed = true;
+                }
+                if changed {
+                    let total: u64 = block_meta
+                        .vector_index_metas
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|meta| meta.size)
+                        .sum();
+                    block_meta.vector_index_size = (total > 0).then_some(total);
+                }
+                let mut stats = block_meta.all_vector_column_statistics();
+                let prev_len = stats.len();
+                stats.retain(|(col_id, _), _| !index.column_ids.contains(col_id));
+                if stats.len() != prev_len {
+                    block_meta.set_vector_column_statistics((!stats.is_empty()).then_some(stats));
+                }
+            }
+            TableIndexType::Spatial => {
+                block_meta.spatial_index_location = None;
+                block_meta.spatial_index_size = None;
+                block_meta.spatial_stats = None;
+            }
+            TableIndexType::Ngram => {
+                let other_ngram_remains = table_indexes.values().any(|other| {
+                    other.index_type == TableIndexType::Ngram
+                        && !other
+                            .column_ids
+                            .iter()
+                            .any(|id| changed_top_level_ids.contains(id))
+                });
+                if !other_ngram_remains {
+                    block_meta.ngram_filter_index_size = None;
+                }
+            }
+            TableIndexType::Bloom => {}
+        }
     }
 }
 
@@ -1373,9 +1472,10 @@ mod tests {
     }
 
     #[test]
-    fn test_append_rewritten_column_group_invalidates_virtual_sidecar_only_for_variant() {
+    fn test_append_rewritten_column_group_invalidates_virtual_sidecar_and_indexes() {
         use databend_common_expression::TableField;
         use databend_common_expression::types::NumberDataType;
+        use databend_storages_common_table_meta::meta::BlockIndexMeta;
         use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
         use databend_storages_common_table_meta::meta::ColumnMeta;
         use databend_storages_common_table_meta::meta::SingleColumnMeta;
@@ -1387,9 +1487,39 @@ mod tests {
                 "v",
                 TableDataType::Nullable(Box::new(TableDataType::Variant)),
             ),
+            TableField::new("s", TableDataType::String),
+            TableField::new("s2", TableDataType::String),
         ]);
         let id_col = schema.field(0).column_id();
         let var_col = schema.field(1).column_id();
+        let s_col = schema.field(2).column_id();
+        let s2_col = schema.field(3).column_id();
+        let indexes = BTreeMap::from([
+            ("idx_s".to_string(), TableIndex {
+                index_type: TableIndexType::Inverted,
+                name: "idx_s".to_string(),
+                column_ids: vec![s_col],
+                sync_creation: false,
+                version: "v1".to_string(),
+                options: BTreeMap::new(),
+            }),
+            ("idx_s2".to_string(), TableIndex {
+                index_type: TableIndexType::Inverted,
+                name: "idx_s2".to_string(),
+                column_ids: vec![s2_col],
+                sync_creation: false,
+                version: "v1".to_string(),
+                options: BTreeMap::new(),
+            }),
+            ("sp_s".to_string(), TableIndex {
+                index_type: TableIndexType::Spatial,
+                name: "sp_s".to_string(),
+                column_ids: vec![s_col],
+                sync_creation: false,
+                version: "v1".to_string(),
+                options: BTreeMap::new(),
+            }),
+        ]);
         let persisted_vbm = VirtualBlockMeta {
             virtual_column_metas: HashMap::new(),
             virtual_column_size: 128,
@@ -1406,13 +1536,31 @@ mod tests {
         };
         let make_block = || {
             let mut bm = Arc::unwrap_or_clone(dummy_block_meta(Some(persisted_vbm.clone())));
-            bm.col_metas.insert(id_col, make_meta());
-            bm.col_metas.insert(var_col, make_meta());
+            for col in [id_col, var_col, s_col, s2_col] {
+                bm.col_metas.insert(col, make_meta());
+            }
             bm.virtual_path_statistics =
                 Some(HashMap::from([(var_col, VirtualColumnPathStatistics {
                     path_counts: vec![(0, 10)],
                     path_statistics_complete: true,
                 })]));
+            bm.inverted_index_size = Some(300);
+            bm.inverted_index_metas = Some(vec![
+                BlockIndexMeta {
+                    index_name: "idx_s".to_string(),
+                    location: ("1/_i_i/idx_s".to_string(), 1),
+                    size: 100,
+                    index_version: "v1".to_string(),
+                },
+                BlockIndexMeta {
+                    index_name: "idx_s2".to_string(),
+                    location: ("1/_i_i/idx_s2".to_string(), 1),
+                    size: 200,
+                    index_version: "v1".to_string(),
+                },
+            ]);
+            bm.spatial_index_location = Some(("1/_i_s/b.parquet".to_string(), 1));
+            bm.spatial_index_size = Some(50);
             PendingSegmentBlock {
                 block_meta: Arc::new(bm),
                 hll: None,
@@ -1423,22 +1571,23 @@ mod tests {
                 merge_existing_hll: false,
             }
         };
-        let make_cg = |col_id: u32| RewrittenColumnGroup {
+        let make_cg = |col_ids: &[u32], unchanged: Vec<u32>| RewrittenColumnGroup {
             group: ColumnGroupFileMeta {
                 location: ("1/_cg/g.parquet".to_string(), 0),
                 file_size: 64,
-                leaf_column_metas: HashMap::from([(col_id, make_meta())]),
+                leaf_column_metas: col_ids.iter().map(|&id| (id, make_meta())).collect(),
                 bloom: None,
                 compression: Compression::Lz4,
             },
             col_stats: HashMap::new(),
             column_hlls: None,
+            unchanged_column_ids: unchanged,
         };
 
-        // 1. Rewriting a non-VARIANT column preserves the virtual sidecar.
+        // 1. Rewriting an unindexed non-VARIANT column preserves virtual sidecar and all indexes.
         let mut non_variant = make_block();
         non_variant
-            .append_rewritten_column_group(make_cg(id_col), &schema)
+            .append_rewritten_column_group(make_cg(&[id_col], vec![]), &schema, &indexes)
             .unwrap();
         assert!(non_variant.block_meta.virtual_block_meta.is_some());
         assert!(non_variant.block_meta.virtual_path_statistics.is_some());
@@ -1446,14 +1595,41 @@ mod tests {
             non_variant.virtual_input,
             VirtualBlockInput::Existing { schema: Some(_) }
         ));
+        assert_eq!(non_variant.block_meta.inverted_index_size, Some(300));
+        assert!(non_variant.block_meta.spatial_index_location.is_some());
 
         // 2. Rewriting a VARIANT column drops the stale virtual sidecar and path stats.
         let mut variant = make_block();
         variant
-            .append_rewritten_column_group(make_cg(var_col), &schema)
+            .append_rewritten_column_group(make_cg(&[var_col], vec![]), &schema, &indexes)
             .unwrap();
         assert!(variant.block_meta.virtual_block_meta.is_none());
         assert!(variant.block_meta.virtual_path_statistics.is_none());
         assert!(matches!(variant.virtual_input, VirtualBlockInput::None));
+        assert_eq!(variant.block_meta.inverted_index_size, Some(300));
+
+        // 3. Rewriting `s` invalidates `idx_s` and spatial index while keeping `idx_s2` intact;
+        // coalesced `v` marked unchanged does not drop the virtual sidecar.
+        let mut indexed = make_block();
+        indexed
+            .append_rewritten_column_group(
+                make_cg(&[s_col, var_col], vec![var_col]),
+                &schema,
+                &indexes,
+            )
+            .unwrap();
+        assert!(indexed.block_meta.virtual_block_meta.is_some());
+        assert_eq!(indexed.block_meta.inverted_index_size, Some(200));
+        let remaining: Vec<&str> = indexed
+            .block_meta
+            .inverted_index_metas
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|m| m.index_name.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["idx_s2"]);
+        assert!(indexed.block_meta.spatial_index_location.is_none());
+        assert!(indexed.block_meta.spatial_index_size.is_none());
     }
 }

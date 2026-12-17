@@ -471,6 +471,7 @@ impl BlockMetaTransform<StoredColumnRefreshInput> for BuildStoredColumnTransform
             BuiltStoredColumnGroup {
                 index: part.index,
                 serialized,
+                unchanged_column_ids: part.coalesce_column_ids,
             },
         ))])
     }
@@ -500,13 +501,18 @@ impl AsyncTransform for WriteStoredColumnTransform {
     const NAME: &'static str = "WriteStoredColumnTransform";
 
     async fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
-        let BuiltStoredColumnGroup { index, serialized } = block
+        let BuiltStoredColumnGroup {
+            index,
+            serialized,
+            unchanged_column_ids,
+        } = block
             .get_owned_meta()
             .and_then(BuiltStoredColumnGroup::downcast_from)
             .ok_or_else(|| ErrorCode::Internal("Missing BuiltStoredColumnGroup meta"))?;
 
         let written = BlockWriter::write_down(&self.operator, serialized).await?;
-        let column_group = rewritten_column_group(written);
+        let mut column_group = rewritten_column_group(written);
+        column_group.unchanged_column_ids = unchanged_column_ids;
 
         let done = self.processed.fetch_add(1, Ordering::Relaxed) + 1;
         if done == 1

@@ -649,9 +649,9 @@ SET timezone = 'UTC'
 
 statement ok
 CREATE TABLE t_vc_overwrite_tz (
-    id INT,
-    ts TIMESTAMP,
-    v VARIANT AS (object_construct('h', to_hour(ts))) STORED
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    v VARIANT NOT NULL AS (object_construct('h', to_hour(ts))) STORED
 ) ENABLE_VIRTUAL_COLUMN = TRUE
 
 statement ok
@@ -693,6 +693,105 @@ SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
 
 statement ok
 SET timezone = 'UTC'
+
+## 13. REFRESH STORED COLUMN OVERWRITE invalidates stale table indexes (inverted index).
+statement ok
+CREATE TABLE t_inv_overwrite_tz (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    s STRING NOT NULL AS (concat('hour', to_hour(ts)::STRING)) STORED
+)
+
+statement ok
+CREATE INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz(s)
+
+statement ok
+INSERT INTO t_inv_overwrite_tz (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+REFRESH INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz
+
+query IT
+SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour0')
+----
+1 hour0
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query I
+REFRESH STORED COLUMN s ON t_inv_overwrite_tz OVERWRITE
+----
+1
+
+## Old inverted index was invalidated rather than silently discarding row 1.
+statement error inverted index
+SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour8')
+
+statement ok
+REFRESH INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz
+
+query IT
+SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour8')
+----
+1 hour8
+
+statement ok
+SET timezone = 'UTC'
+
+## 14. REFRESH STORED COLUMN rejects in-place rewrite of PARTITION BY and CLUSTER BY columns,
+## while still allowing refresh of non-key STORED columns on the same tables.
+statement ok
+CREATE TABLE t_part_stored (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    h INT NOT NULL AS (to_hour(ts)::INT) STORED
+) PARTITION BY (h)
+
+statement ok
+INSERT INTO t_part_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement error cannot rewrite PARTITION BY column
+REFRESH STORED COLUMN h ON t_part_stored OVERWRITE
+
+statement ok
+ALTER TABLE t_part_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED
+
+query I
+REFRESH STORED COLUMN ON t_part_stored
+----
+1
+
+query IIT
+SELECT id, h, tag FROM t_part_stored WHERE h = 0
+----
+1 0 t1
+
+statement ok
+CREATE TABLE t_cluster_stored (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    h INT NOT NULL AS (to_hour(ts)::INT) STORED
+) CLUSTER BY (h)
+
+statement ok
+INSERT INTO t_cluster_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement error cannot rewrite CLUSTER BY column
+REFRESH STORED COLUMN h ON t_cluster_stored OVERWRITE
+
+statement ok
+ALTER TABLE t_cluster_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED
+
+query I
+REFRESH STORED COLUMN ON t_cluster_stored
+----
+1
+
+query IIT
+SELECT id, h, tag FROM t_cluster_stored WHERE h = 0
+----
+1 0 t1
 
 statement ok
 USE default

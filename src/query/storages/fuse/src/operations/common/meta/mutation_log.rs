@@ -18,6 +18,7 @@ use databend_common_catalog::plan::ClusterLevelLogStats;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockHLLState;
@@ -83,7 +84,7 @@ pub enum MutationLogEntry {
     DoNothing,
 }
 
-/// A column group file that a partial UPDATE wrote for one block.
+/// A column group file that a partial UPDATE or stored-column refresh wrote for one block.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct RewrittenColumnGroup {
     pub group: ColumnGroupFileMeta,
@@ -91,6 +92,10 @@ pub struct RewrittenColumnGroup {
     pub col_stats: StatisticsOfColumns,
     /// HLL of the columns `group` stores.
     pub column_hlls: Option<BlockHLLState>,
+    /// Top-level columns carried over unchanged into `group` (e.g., coalesced secondary `_cg/`
+    /// columns). Their existing virtual sidecars and table indexes remain valid.
+    #[serde(default)]
+    pub unchanged_column_ids: Vec<ColumnId>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]

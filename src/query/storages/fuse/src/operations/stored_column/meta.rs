@@ -134,6 +134,7 @@ impl BlockMetaInfo for StoredColumnRefreshInput {}
 pub struct BuiltStoredColumnGroup {
     pub index: BlockMetaIndex,
     pub serialized: BlockSerialization,
+    pub unchanged_column_ids: Vec<ColumnId>,
 }
 
 impl std::fmt::Debug for BuiltStoredColumnGroup {

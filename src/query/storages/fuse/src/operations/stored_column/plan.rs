@@ -27,6 +27,8 @@ use databend_common_expression::ComputedExpr;
 use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_sql::bind_normalized_key_exprs;
+use databend_common_sql::parse_cluster_keys;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -148,6 +150,10 @@ pub async fn plan_refresh_stored_column(
     if target_fields.is_empty() {
         return Ok(None);
     }
+
+    let partition_key_col_ids = collect_partition_key_col_ids(&ctx, fuse_table, &table_schema)?;
+    let cluster_key_col_ids = collect_cluster_key_col_ids(&ctx, fuse_table, &table_schema)?;
+    let current_cluster_key_id = fuse_table.cluster_key_id();
 
     let user_limit = match limit {
         Some(0) => return Ok(None),
@@ -301,6 +307,30 @@ pub async fn plan_refresh_stored_column(
                     continue;
                 }
 
+                if let Some(&col_id) = target_ids
+                    .iter()
+                    .find(|id| partition_key_col_ids.contains(id))
+                {
+                    let name = column_name(&table_schema, col_id);
+                    return Err(ErrorCode::Unimplemented(format!(
+                        "REFRESH STORED COLUMN cannot rewrite PARTITION BY column '{name}' in place"
+                    )));
+                }
+                if let Some(&col_id) = target_ids
+                    .iter()
+                    .find(|id| cluster_key_col_ids.contains(id))
+                    && (overwrite
+                        || block_meta
+                            .cluster_stats
+                            .as_ref()
+                            .is_some_and(|cs| current_cluster_key_id == Some(cs.cluster_key_id)))
+                {
+                    let name = column_name(&table_schema, col_id);
+                    return Err(ErrorCode::Unimplemented(format!(
+                        "REFRESH STORED COLUMN cannot rewrite CLUSTER BY column '{name}' in place"
+                    )));
+                }
+
                 let coalesce_ids =
                     compute_coalesce_column_ids(&table_schema, &block_meta, &target_ids);
                 let materialize_stream_origin =
@@ -356,6 +386,48 @@ fn block_has_field(block_meta: &BlockMeta, leaf_ids: &[ColumnId]) -> bool {
     leaf_ids
         .iter()
         .all(|id| block_meta.column_meta(id).is_some())
+}
+
+fn collect_partition_key_col_ids(
+    ctx: &Arc<dyn TableContext>,
+    fuse_table: &FuseTable,
+    schema: &TableSchema,
+) -> Result<HashSet<ColumnId>> {
+    let Some(key_exprs) = fuse_table.resolve_partition_keys() else {
+        return Ok(HashSet::new());
+    };
+    let keys = bind_normalized_key_exprs(ctx.clone(), Arc::new(fuse_table.clone()), key_exprs)?;
+    Ok(keys
+        .into_iter()
+        .flat_map(|key| key.column_refs().into_keys())
+        .map(|idx| schema.field(idx).column_id())
+        .collect())
+}
+
+fn collect_cluster_key_col_ids(
+    ctx: &Arc<dyn TableContext>,
+    fuse_table: &FuseTable,
+    schema: &TableSchema,
+) -> Result<HashSet<ColumnId>> {
+    let Some(key_exprs) = fuse_table.resolve_cluster_keys() else {
+        return Ok(HashSet::new());
+    };
+    let keys = parse_cluster_keys(ctx.clone(), Arc::new(fuse_table.clone()), key_exprs)?;
+    Ok(keys
+        .into_keys()
+        .into_iter()
+        .flat_map(|key| key.column_refs().into_keys())
+        .map(|idx| schema.field(idx).column_id())
+        .collect())
+}
+
+fn column_name(schema: &TableSchema, col_id: ColumnId) -> String {
+    schema
+        .fields()
+        .iter()
+        .find(|f| f.column_id() == col_id)
+        .map(|f| f.name().clone())
+        .unwrap_or_else(|| format!("#{col_id}"))
 }
 
 #[inline]
