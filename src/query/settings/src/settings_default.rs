@@ -641,6 +641,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_runtime_filter_two_phase_read", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables adaptive two-phase IO for Parquet scans with runtime filters, reading only runtime-filter key columns first and skipping remaining columns on 0-match blocks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_spatial_join", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enables spatial join for supported inner spatial joins. The smaller side is indexed locally with an R-tree. The setting is off by default.",

@@ -165,6 +165,7 @@ pub(super) struct TwoPhaseRfPlan {
     remain_read_ctx: Arc<ReadBlockContext>,
     rf_col_ids: HashSet<ColumnId>,
     remain_col_ids: HashSet<ColumnId>,
+    has_virtual_reader: bool,
     filters: Vec<BloomRuntimeFilterRef>,
 }
 
@@ -175,10 +176,14 @@ impl TwoPhaseRfPlan {
         block_reader: &Arc<BlockReader>,
         read_block_context: &Arc<ReadBlockContext>,
     ) -> Result<Option<Self>> {
-        if !matches!(
-            read_block_context.storage_format(),
-            FuseStorageFormat::Parquet
-        ) {
+        if !ctx
+            .get_settings()
+            .get_enable_runtime_filter_two_phase_read()?
+            || !matches!(
+                read_block_context.storage_format(),
+                FuseStorageFormat::Parquet
+            )
+        {
             return Ok(None);
         }
         let all_rf = ctx.get_runtime_filters(scan_id);
@@ -277,15 +282,34 @@ impl TwoPhaseRfPlan {
             remain_read_ctx,
             rf_col_ids,
             remain_col_ids,
+            has_virtual_reader: read_block_context.has_virtual_reader(),
             filters,
         }))
     }
 
-    pub(super) fn is_eligible(
-        &self,
-        part_info: &FuseBlockPartInfo,
-        has_virtual_reader: bool,
-    ) -> bool {
+    fn phase2_skipped_bytes(&self, part_info: &FuseBlockPartInfo) -> u64 {
+        let vmeta = part_info
+            .block_meta_index
+            .as_ref()
+            .and_then(|idx| idx.virtual_block_meta.as_ref());
+        let base_bytes: u64 = self
+            .remain_col_ids
+            .iter()
+            .filter(|id| vmeta.is_none_or(|vm| !vm.ignored_source_column_ids.contains(*id)))
+            .filter_map(|id| part_info.columns_meta.get(id))
+            .map(|m| m.offset_length().1)
+            .sum();
+        let virt_bytes: u64 = if self.has_virtual_reader {
+            vmeta
+                .filter(|vm| !vm.fields.is_empty())
+                .map_or(0, |vm| vm.read_slots.iter().map(|s| s.len).sum())
+        } else {
+            0
+        };
+        base_bytes.saturating_add(virt_bytes)
+    }
+
+    pub(super) fn is_eligible(&self, part_info: &FuseBlockPartInfo) -> bool {
         if self.filters.iter().all(|f| f.stats.bloom_disabled())
             || !part_info.column_groups.is_empty()
             || part_info.nums_rows == 0
@@ -305,20 +329,14 @@ impl TwoPhaseRfPlan {
                 .iter()
                 .all(|id| !vm.ignored_source_column_ids.contains(id))
         });
-        let has_virt = has_virtual_reader && vmeta.is_some_and(|vm| !vm.fields.is_empty());
-        let sum_bytes = |ids: &HashSet<ColumnId>, skip_ignored: bool| -> u64 {
-            ids.iter()
-                .filter(|id| {
-                    !skip_ignored
-                        || vmeta.is_none_or(|vm| !vm.ignored_source_column_ids.contains(*id))
-                })
-                .filter_map(|id| part_info.columns_meta.get(id))
-                .map(|m| m.offset_length().1)
-                .sum()
-        };
-        rf_ok
-            && (has_virt
-                || sum_bytes(&self.remain_col_ids, true) > sum_bytes(&self.rf_col_ids, false))
+        let has_virt = self.has_virtual_reader && vmeta.is_some_and(|vm| !vm.fields.is_empty());
+        let rf_bytes: u64 = self
+            .rf_col_ids
+            .iter()
+            .filter_map(|id| part_info.columns_meta.get(id))
+            .map(|m| m.offset_length().1)
+            .sum();
+        rf_ok && (has_virt || self.phase2_skipped_bytes(part_info) > rf_bytes)
     }
 
     pub(super) fn rf_read_ctx(&self) -> &Arc<ReadBlockContext> {
@@ -391,6 +409,19 @@ impl TwoPhaseRfPlan {
         };
 
         record_phase1_bloom_stats(&self.filters, &stats_acc, matched, total_eval_ns);
+        if !matched {
+            Profile::record_usize_profile(
+                ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBlocks,
+                1,
+            );
+            let skipped_bytes = self.phase2_skipped_bytes(part_info);
+            if skipped_bytes > 0 {
+                Profile::record_usize_profile(
+                    ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBytes,
+                    skipped_bytes as usize,
+                );
+            }
+        }
         gate.record(!matched);
         Ok(matched)
     }

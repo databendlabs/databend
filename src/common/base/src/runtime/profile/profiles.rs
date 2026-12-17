@@ -68,6 +68,9 @@ pub enum ProfileStatisticsName {
     ExchangeSendQueueWaitTime,
     ExchangeHeldBackTime,
     ExchangeReceiveQueueWaitTime,
+
+    RuntimeFilterTwoPhaseSkippedBlocks,
+    RuntimeFilterTwoPhaseSkippedBytes,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize, Debug)]
@@ -391,6 +394,20 @@ pub fn get_statistics_desc() -> Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>
                 index: ProfileStatisticsName::ExchangeReceiveQueueWaitTime as usize,
                 unit: StatisticsUnit::NanoSeconds,
                 plain_statistics: false,
+            }),
+            (ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBlocks, ProfileDesc {
+                display_name: "runtime filter two-phase skipped blocks",
+                desc: "Number of blocks whose Phase 2 IO was skipped after matching 0 rows in Phase 1",
+                index: ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBlocks as usize,
+                unit: StatisticsUnit::Count,
+                plain_statistics: true,
+            }),
+            (ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBytes, ProfileDesc {
+                display_name: "runtime filter two-phase skipped bytes",
+                desc: "Compressed column-chunk bytes skipped in Phase 2 of two-phase runtime-filter IO",
+                index: ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBytes as usize,
+                unit: StatisticsUnit::Bytes,
+                plain_statistics: true,
             }),
         ]))
     }).clone()

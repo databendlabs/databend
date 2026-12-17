@@ -319,7 +319,7 @@ impl ReadDataTransform {
             if all_true_read_block_context.is_none()
                 && condition.is_none()
                 && let Some(two_phase) = self.two_phase_rf.as_ref()
-                && two_phase.is_eligible(part_info, self.read_block_context.has_virtual_reader())
+                && two_phase.is_eligible(part_info)
                 && self.two_phase_rf_gate.should_probe()
             {
                 let rf_ctx = two_phase.rf_read_ctx().clone();
