@@ -16,7 +16,6 @@ use std::io::Write;
 use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContextSettings;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_sql::optimizer::ir::ExprVisitor;
 use databend_common_sql::optimizer::ir::PExpr;
@@ -129,28 +128,6 @@ async fn test_non_deterministic_equality_is_not_a_join_key() -> Result<()> {
             "optimized_plan:\n{}",
             planned.format_indent(Default::default(), &ctx.stat_context()?)?
         )?;
-    }
-    Ok(())
-}
-
-// ANY JOIN and IN subqueries have no join condition to fall back to, and a key that depends on
-// the preceding rows of its input would change its result as one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_non_deterministic_join_keys_are_rejected() -> Result<()> {
-    for sql in [
-        "SELECT * FROM p INNER ANY JOIN b ON p.a = b.k + CAST(rand() * 2 AS BIGINT)",
-        "SELECT * FROM p LEFT ANY JOIN b ON p.s = b.s AND p.a = b.k + CAST(rand() * 2 AS BIGINT)",
-        "SELECT * FROM b WHERE b.k + CAST(rand() * 2 AS BIGINT) IN (SELECT a FROM p)",
-        "SELECT * FROM b WHERE b.k + CAST(rand() * 2 AS BIGINT) IN (SELECT a FROM p WHERE p.s = b.s)",
-        "SELECT b.k + CAST(rand() * 2 AS BIGINT) > ANY (SELECT a FROM p) FROM b",
-        "SELECT * FROM p JOIN b ON running_difference(p.a) = b.k",
-    ] {
-        let error = plan(sql).await.err().unwrap_or_else(|| panic!("{sql}"));
-        assert_eq!(
-            error.code(),
-            ErrorCode::SemanticError("").code(),
-            "{sql}: {error}"
-        );
     }
     Ok(())
 }

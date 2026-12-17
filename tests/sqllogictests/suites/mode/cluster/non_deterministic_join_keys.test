@@ -50,6 +50,24 @@ SELECT count(*) FROM p INNER ANY JOIN b ON p.a = b.k + CAST(floor(rand() * 2) AS
 statement error 1065
 SELECT count(*) FROM b WHERE b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000 IN (SELECT a FROM p)
 
+statement error 1065
+SELECT count(*) FROM p LEFT ANY JOIN b ON p.s = b.s AND p.a = b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000
+
+statement error 1065
+SELECT count(*) FROM b WHERE b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000 IN (SELECT a FROM p WHERE p.s = b.s)
+
+statement error 1065
+SELECT b.k + CAST(floor(rand() * 2) AS BIGINT) * 1000 > ANY (SELECT a FROM p) FROM b
+
+statement error 1065
+SELECT count(*) FROM p JOIN b ON running_difference(p.a) = b.k
+
+# An equality that reads one input is a condition on that input, not a key, and is not rejected.
+query I
+SELECT count(*) FROM p JOIN b ON p.a = b.k AND running_difference(p.a) * 0 = 0
+----
+1000
+
 # Functions such as now() and today() give one value within a query, so they may be in keys.
 query I
 SELECT count(*) FROM p JOIN b ON p.a = b.k + (to_unix_timestamp(now()) - to_unix_timestamp(now()))
