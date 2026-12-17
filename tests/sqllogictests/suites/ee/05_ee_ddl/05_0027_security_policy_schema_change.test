@@ -113,16 +113,20 @@ SELECT * FROM policy_ddl_t ORDER BY n
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
 
-query II
-SELECT count(*), count(ts) FROM policy_ddl_t
+# Check secret after removing the mask: if the UPDATE wrote '***' back to storage,
+# we would still see '***' instead of the original 'a' and 'b'.
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+# A fixed lower bound rejects NULL and epoch timestamps without hard-coding now().
+query TB
+SELECT secret, ts > '2020-01-01 00:00:00'::TIMESTAMP FROM policy_ddl_t ORDER BY n
 ----
-2 2
+a 1
+b 1
 
 statement ok
 ALTER TABLE policy_ddl_t DROP COLUMN ts
-
-statement ok
-ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
 
 statement ok
 ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
