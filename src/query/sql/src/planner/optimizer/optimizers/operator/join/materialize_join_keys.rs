@@ -21,8 +21,11 @@ use crate::ColumnBindingBuilder;
 use crate::Visibility;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::PExpr;
+use crate::optimizer::ir::Physical;
 use crate::optimizer::ir::Side;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::BoundColumnRef;
 use crate::plans::EvalScalar;
 use crate::plans::Exchange;
@@ -53,30 +56,18 @@ impl MaterializeJoinKeysOptimizer {
         Self { ctx }
     }
 
-    pub fn optimize_sync(&self, s_expr: PExpr) -> Result<PExpr> {
+    pub fn optimize_sync(&mut self, s_expr: PExpr) -> Result<PExpr> {
         if !self.ctx.get_enable_distributed_optimization() {
             return Ok(s_expr);
         }
-        self.materialize(s_expr)
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 
-    #[recursive::recursive]
-    fn materialize(&self, mut s_expr: PExpr) -> Result<PExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            children.push(Arc::new(self.materialize(Arc::unwrap_or_clone(child))?));
-        }
-        let s_expr = s_expr.replace_children(children);
-        match s_expr.plan() {
-            PhysicalRelOperator::Join(join) => self.materialize_join(&s_expr, join),
-            _ => Ok(s_expr),
-        }
-    }
-
-    fn materialize_join(&self, s_expr: &PExpr, join: &PhysicalJoin) -> Result<PExpr> {
+    /// `s_expr` with its keys computed below the exchanges, or `None` if no key is.
+    fn materialize_join(&self, s_expr: &PExpr, join: &PhysicalJoin) -> Result<Option<PExpr>> {
         let (probe, build) = (s_expr.left_child(), s_expr.right_child());
         let (Some(probe_keys), Some(build_keys)) = (hash_keys(probe), hash_keys(build)) else {
-            return Ok(s_expr.clone());
+            return Ok(None);
         };
         // Only exchanges that partition by the shuffle keys of this join, in the same order,
         // evaluate the keys the hash join compares.
@@ -93,7 +84,7 @@ impl MaterializeJoinKeysOptimizer {
                 },
             )
         {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
 
         let mut materialized = join.clone();
@@ -148,14 +139,29 @@ impl MaterializeJoinKeysOptimizer {
             }
         }
         if sides.iter().all(|side| side.items.is_empty()) {
-            return Ok(s_expr.clone());
+            return Ok(None);
         }
 
         let [probe_side, build_side] = sides;
-        Ok(s_expr.replace_plan(materialized).replace_children([
-            Arc::new(probe_side.apply(probe)?),
-            Arc::new(build_side.apply(build)?),
-        ]))
+        Ok(Some(s_expr.replace_plan(materialized).replace_children([
+            probe_side.apply(s_expr.left_child_arc())?,
+            build_side.apply(s_expr.right_child_arc())?,
+        ])))
+    }
+}
+
+impl ExprVisitor<Physical> for MaterializeJoinKeysOptimizer {
+    fn visit(&mut self, _: &PExpr) -> Result<VisitAction<Physical>> {
+        Ok(VisitAction::Continue)
+    }
+
+    fn post_visit(&mut self, s_expr: &PExpr) -> Result<VisitAction<Physical>> {
+        if let PhysicalRelOperator::Join(join) = s_expr.plan()
+            && let Some(materialized) = self.materialize_join(s_expr, join)?
+        {
+            return Ok(VisitAction::Replace(materialized));
+        }
+        Ok(VisitAction::Continue)
     }
 }
 
@@ -185,9 +191,9 @@ impl MaterializedSide {
     }
 
     /// `exchange` partitioning by the new keys, over an `EvalScalar` that computes them.
-    fn apply(self, exchange: &PExpr) -> Result<PExpr> {
+    fn apply(self, exchange: Arc<PExpr>) -> Result<Arc<PExpr>> {
         if self.items.is_empty() {
-            return Ok(exchange.clone());
+            return Ok(exchange);
         }
         let plan = match exchange.plan() {
             PhysicalRelOperator::Exchange(Exchange::GlobalHash(_)) => {
@@ -199,10 +205,12 @@ impl MaterializedSide {
             _ => unreachable!("only hash exchanges have keys"),
         };
         let input =
-            PExpr::create_unary(EvalScalar { items: self.items }, exchange.child(0)?.clone());
-        Ok(exchange
-            .replace_plan(plan)
-            .replace_children([Arc::new(input)]))
+            PExpr::create_unary(EvalScalar { items: self.items }, exchange.unary_child_arc());
+        Ok(Arc::new(
+            exchange
+                .replace_plan(plan)
+                .replace_children([Arc::new(input)]),
+        ))
     }
 }
 
