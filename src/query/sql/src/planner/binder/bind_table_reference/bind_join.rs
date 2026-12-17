@@ -936,10 +936,12 @@ impl<'a> JoinConditionResolver<'a> {
             let (right_scalar, _) = scalar_binder.bind(&right)?;
             // An equality of non-deterministic keys remains a join condition, evaluated for each
             // pair of rows. That has no ANY JOIN counterpart, and changes the result of a key
-            // that depends on the preceding rows of its input, such as `running_difference`.
+            // that depends on the preceding rows of its input, such as `running_difference`. An
+            // equality that is not a key of each input is a condition anyway.
+            let key_candidate = self.key_sides(&left_scalar, &right_scalar)?.is_some();
             let invalid_keys = [&left_scalar, &right_scalar]
                 .into_iter()
-                .filter(|key| !JoinEquiCondition::is_valid_key(key));
+                .filter(|key| key_candidate && !JoinEquiCondition::is_valid_key(key));
             for key in invalid_keys {
                 if join_type(&self.join_op).is_any_join() || key.depends_on_other_rows() {
                     return Err(ErrorCode::SemanticError(format!(
@@ -1115,26 +1117,42 @@ impl<'a> JoinConditionResolver<'a> {
         if !JoinEquiCondition::is_valid_key(&left) || !JoinEquiCondition::is_valid_key(&right) {
             return Ok(false);
         }
-        let left_used_columns = left.used_columns();
-        let right_used_columns = right.used_columns();
-        let (left_columns, right_columns) = self.left_right_columns()?;
-        if !left_used_columns.is_empty() && !right_used_columns.is_empty() {
-            if left_used_columns.is_subset(&left_columns)
-                && right_used_columns.is_subset(&right_columns)
-            {
+        match self.key_sides(&left, &right)? {
+            Some(false) => {
                 left_join_conditions.push(left);
                 right_join_conditions.push(right);
-                return Ok(true);
-            } else if left_used_columns.is_subset(&right_columns)
-                && right_used_columns.is_subset(&left_columns)
-            {
+                Ok(true)
+            }
+            Some(true) => {
                 left_join_conditions.push(right);
                 right_join_conditions.push(left);
-                return Ok(true);
+                Ok(true)
             }
+            None => Ok(false),
         }
+    }
 
-        Ok(false)
+    /// Whether `left = right` compares a key of each input: `Some(false)` when `left` reads the
+    /// left input and `right` the right one, `Some(true)` when they are swapped, and `None` when
+    /// a side reads no columns or both inputs.
+    fn key_sides(&self, left: &ScalarExpr, right: &ScalarExpr) -> Result<Option<bool>> {
+        let left_used_columns = left.used_columns();
+        let right_used_columns = right.used_columns();
+        if left_used_columns.is_empty() || right_used_columns.is_empty() {
+            return Ok(None);
+        }
+        let (left_columns, right_columns) = self.left_right_columns()?;
+        if left_used_columns.is_subset(&left_columns)
+            && right_used_columns.is_subset(&right_columns)
+        {
+            Ok(Some(false))
+        } else if left_used_columns.is_subset(&right_columns)
+            && right_used_columns.is_subset(&left_columns)
+        {
+            Ok(Some(true))
+        } else {
+            Ok(None)
+        }
     }
 
     fn add_other_conditions(
