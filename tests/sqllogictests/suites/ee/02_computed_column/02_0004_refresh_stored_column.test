@@ -156,10 +156,10 @@ statement ok
 ALTER TABLE t1 ADD COLUMN bonus INT DEFAULT 100
 
 statement ok
-ALTER TABLE t1 ADD COLUMN v_total INT AS (payload['v']::INT + bonus) STORED
+ALTER TABLE t1 ADD COLUMN v_total BIGINT AS (payload['v']::INT + bonus) STORED
 
 statement ok
-ALTER TABLE t1 ADD COLUMN k_len INT AS (length(payload['k']::STRING)) STORED
+ALTER TABLE t1 ADD COLUMN k_len INT AS (length(payload['k']::STRING)::INT) STORED
 
 ## Fallback works even when a stored column depends on an unmaterialized DEFAULT column.
 query III
@@ -194,7 +194,7 @@ REFRESH STORED COLUMN ON t1
 ----
 0
 
-query IIII
+query ITII
 SELECT id, k, v_total, k_len FROM t1 ORDER BY id
 ----
 1 alpha 110 5
@@ -207,7 +207,7 @@ SELECT id, k, v_total, k_len FROM t1 ORDER BY id
 
 ## 4. Adaptive _cg/ coalescing when adding and refreshing 5+ stored columns sequentially.
 statement ok
-ALTER TABLE t1 ADD COLUMN s3 INT AS (id + 1) STORED
+ALTER TABLE t1 ADD COLUMN s3 BIGINT AS (id + 1) STORED
 
 query I
 REFRESH STORED COLUMN s3 ON t1
@@ -215,7 +215,7 @@ REFRESH STORED COLUMN s3 ON t1
 4
 
 statement ok
-ALTER TABLE t1 ADD COLUMN s4 INT AS (id + 2) STORED
+ALTER TABLE t1 ADD COLUMN s4 BIGINT AS (id + 2) STORED
 
 query I
 REFRESH STORED COLUMN s4 ON t1
@@ -223,7 +223,7 @@ REFRESH STORED COLUMN s4 ON t1
 4
 
 statement ok
-ALTER TABLE t1 ADD COLUMN s5 INT AS (id + 3) STORED
+ALTER TABLE t1 ADD COLUMN s5 BIGINT AS (id + 3) STORED
 
 query I
 REFRESH STORED COLUMN s5 ON t1
@@ -231,14 +231,14 @@ REFRESH STORED COLUMN s5 ON t1
 4
 
 statement ok
-ALTER TABLE t1 ADD COLUMN s6 INT AS (id + 4) STORED
+ALTER TABLE t1 ADD COLUMN s6 BIGINT AS (id + 4) STORED
 
 query I
 REFRESH STORED COLUMN s6 ON t1
 ----
 4
 
-query IIIIIII
+query ITIIIII
 SELECT id, k, v_total, s3, s4, s5, s6 FROM t1 ORDER BY id
 ----
 1 alpha 110 2 3 4 5
@@ -267,7 +267,7 @@ SELECT id, s6 FROM t1 ORDER BY id
 ## 5. DML (UPDATE, DELETE, MERGE INTO) & maintenance (RECLUSTER, COMPACT, ANALYZE, VACUUM, CLONE)
 ## on mixed unmaterialized + split blocks.
 statement ok
-ALTER TABLE t1 ADD COLUMN s_unmat INT AS (id * 10) STORED
+ALTER TABLE t1 ADD COLUMN s_unmat BIGINT AS (id * 10) STORED
 
 statement ok
 SET enable_mutation_in_place_update = 1
@@ -312,7 +312,7 @@ OPTIMIZE TABLE t1 COMPACT
 statement ok
 VACUUM TABLE t1
 
-query IIII
+query ITII
 SELECT id, k, v_total, s_unmat FROM t1 ORDER BY id
 ----
 1 alpha 110 10
@@ -323,7 +323,7 @@ SELECT id, k, v_total, s_unmat FROM t1 ORDER BY id
 7 alpha 170 70
 8 omega 180 80
 
-query IIII
+query ITII
 SELECT id, k, v_total, s_unmat FROM t1_clone ORDER BY id
 ----
 1 alpha 110 10
@@ -379,7 +379,7 @@ SELECT id, v['a']::STRING, b_stored, pair:a, pair:b FROM t_vc ORDER BY id
 
 ## Add another stored column on top of a block with both _cg/ and _vb_v2/ sidecars!
 statement ok
-ALTER TABLE t_vc ADD COLUMN b_plus INT AS (v['b']::INT + 1) STORED
+ALTER TABLE t_vc ADD COLUMN b_plus BIGINT AS (v['b']::INT + 1) STORED
 
 query ITII
 SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
@@ -412,7 +412,7 @@ statement ok
 INSERT INTO t_mw VALUES (20, 200), (40, 400)
 
 statement ok
-ALTER TABLE t_mw ADD COLUMN doubled INT AS (val * 2) STORED
+ALTER TABLE t_mw ADD COLUMN doubled BIGINT AS (val * 2) STORED
 
 statement ok
 SET enable_recluster_multiway_merge = 1
@@ -471,12 +471,61 @@ INSERT INTO t_stream VALUES (3, '{"x": 30}')
 query IITB
 SELECT id, x, change$action, change$is_update FROM s_std ORDER BY id
 ----
-3 30 INSERT false
+3 30 INSERT 0
 
 query IITB
 SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
 ----
-3 30 INSERT false
+3 30 INSERT 0
+
+## 9. Materialized STORED VARIANT served from virtual column sidecar (planned_ignore_column_ids)
+## must not trigger fallback evaluation against empty string defaults.
+statement ok
+CREATE TABLE t_vc_stored_var (
+    id INT,
+    s STRING NOT NULL,
+    v VARIANT NOT NULL AS (parse_json(s)) STORED
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_stored_var (id, s) VALUES
+    (1, '{"a": "hello"}'),
+    (2, '{"a": "world"}')
+
+query I
+REFRESH VIRTUAL COLUMN ON t_vc_stored_var
+----
+1
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_stored_var ORDER BY id
+----
+1 hello
+2 world
+
+## 10. Explicit BLOOM_INDEX_COLUMNS / APPROX_DISTINCT_COLUMNS outside refreshed column group.
+statement ok
+CREATE TABLE t_bloom_subset (
+    id INT,
+    payload VARIANT
+) BLOOM_INDEX_COLUMNS = 'id', APPROX_DISTINCT_COLUMNS = 'id'
+
+statement ok
+INSERT INTO t_bloom_subset VALUES (1, '{"k": "p"}'), (2, '{"k": "q"}')
+
+statement ok
+ALTER TABLE t_bloom_subset ADD COLUMN k STRING AS (payload['k']::STRING) STORED
+
+query I
+REFRESH STORED COLUMN k ON t_bloom_subset
+----
+1
+
+query IT
+SELECT id, k FROM t_bloom_subset ORDER BY id
+----
+1 p
+2 q
 
 statement ok
 USE default

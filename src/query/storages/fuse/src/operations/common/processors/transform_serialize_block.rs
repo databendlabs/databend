@@ -731,9 +731,11 @@ fn column_group_builder(
     let source_schema = Arc::new(source_schema);
     builder.bloom_columns_map = table
         .bloom_index_cols
+        .restrict_to_schema(&source_schema)
         .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
     builder.ndv_columns_map = table
         .approx_distinct_cols
+        .restrict_to_schema(&source_schema)
         .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
     builder.block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
     builder.top_n = None;
@@ -768,9 +770,11 @@ pub(crate) fn create_column_group_block_builder(
     });
     let bloom_columns_map = table
         .bloom_index_cols
+        .restrict_to_schema(&source_schema)
         .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
     let ndv_columns_map = table
         .approx_distinct_cols
+        .restrict_to_schema(&source_schema)
         .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
     let block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
     Ok(BlockBuilder {

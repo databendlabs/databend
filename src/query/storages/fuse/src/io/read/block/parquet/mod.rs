@@ -217,7 +217,7 @@ impl BlockReader {
         let missing_stored = self
             .stored_fallback
             .as_deref()
-            .map(|fb| fb.missing_targets(|id| column_chunks.contains_key(id)))
+            .map(|fb| fb.missing_targets(|id| files.contains_column(*id)))
             .unwrap_or_default();
         let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
             (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
@@ -309,7 +309,7 @@ impl BlockReader {
         let missing_stored = self
             .stored_fallback
             .as_deref()
-            .map(|fb| fb.missing_targets(|id| column_chunks.contains_key(id)))
+            .map(|fb| fb.missing_targets(|id| files.contains_column(*id)))
             .unwrap_or_default();
         let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
             (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
@@ -615,6 +615,16 @@ impl<'a> DataFileLookup<'a> {
         Self {
             files,
             file_of_column,
+        }
+    }
+
+    fn contains_column(&self, column_id: ColumnId) -> bool {
+        match &self.file_of_column {
+            None => self
+                .files
+                .first()
+                .is_some_and(|file| file.col_metas.contains_key(&column_id)),
+            Some(files) => files.contains_key(&column_id),
         }
     }
 

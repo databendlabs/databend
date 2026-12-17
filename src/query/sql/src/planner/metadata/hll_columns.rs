@@ -24,6 +24,7 @@ use databend_common_expression::ComputedExpr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::Settings;
@@ -144,5 +145,25 @@ impl ApproxDistinctColumns {
             ApproxDistinctColumns::None => (),
         }
         Ok(fields_map)
+    }
+
+    /// Restricts explicit column names to those present in `schema` (for column-group subsets).
+    pub fn restrict_to_schema(&self, schema: &TableSchema) -> Self {
+        match self {
+            ApproxDistinctColumns::All => ApproxDistinctColumns::All,
+            ApproxDistinctColumns::None => ApproxDistinctColumns::None,
+            ApproxDistinctColumns::Specify(cols) => {
+                let kept: Vec<String> = cols
+                    .iter()
+                    .filter(|col| schema.index_of(col).is_ok())
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    ApproxDistinctColumns::None
+                } else {
+                    ApproxDistinctColumns::Specify(kept)
+                }
+            }
+        }
     }
 }
