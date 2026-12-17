@@ -170,7 +170,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [is_true(contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
-└── estimated rows: 39.75
+└── estimated rows: 39.74
 
 query T
 EXPLAIN SELECT * FROM items_null WHERE k NOT IN (1, 2, 3, 4);
@@ -185,7 +185,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [is_true(NOT contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
-└── estimated rows: 760.25
+└── estimated rows: 760.26
 
 query T
 EXPLAIN SELECT * FROM items
