@@ -111,11 +111,16 @@ async fn test_kill_queued_query_authorization() -> anyhow::Result<()> {
                 .get_abort_checker()
                 .try_check_aborting()
                 .unwrap_err();
-            assert_eq!(error.message(), "Query canceled by KILL");
+            assert_eq!(error.code(), ErrorCode::ABORTED_SESSION);
         }
         let error = acquire.await.unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(error.message(), "Query canceled by KILL");
+        let (code, message) = if kind == "CONNECTION" {
+            (ErrorCode::ABORTED_SESSION, "Session canceled by KILL")
+        } else {
+            (ErrorCode::QUERY_KILLED, "Query canceled by KILL")
+        };
+        assert_eq!(error.code(), code);
+        assert!(error.message().contains(message), "{error}");
         assert_eq!(queue.length(), 0);
     }
     Ok(())
@@ -200,8 +205,13 @@ async fn test_kill_queued_duplicate_query_ids_are_isolated() -> anyhow::Result<(
             );
         }
         let error = own_acquire.await.unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(error.message(), "Query canceled by KILL");
+        let (code, message) = if kind == "CONNECTION" {
+            (ErrorCode::ABORTED_SESSION, "Session canceled by KILL")
+        } else {
+            (ErrorCode::QUERY_KILLED, "Query canceled by KILL")
+        };
+        assert_eq!(error.code(), code);
+        assert!(error.message().contains(message), "{error}");
         assert!(futures::poll!(other_acquire.as_mut()).is_pending());
         assert!(!other.is_aborting());
         assert!(
@@ -228,7 +238,7 @@ async fn test_kill_queued_duplicate_query_ids_are_isolated() -> anyhow::Result<(
             assert_eq!(queue.length(), 0);
             assert_eq!(
                 other_acquire.await.unwrap_err().code(),
-                ErrorCode::ABORTED_QUERY
+                ErrorCode::QUERY_KILLED
             );
             assert!(other_ctx.get_abort_checker().try_check_aborting().is_err());
             continue;
@@ -276,9 +286,11 @@ async fn test_kill_with_super_from_role() -> anyhow::Result<()> {
             .get_abort_checker()
             .try_check_aborting()
             .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
         if kind == "QUERY" {
+            assert_eq!(error.code(), ErrorCode::QUERY_KILLED);
             assert_eq!(error.message(), "Query canceled by KILL");
+        } else {
+            assert_eq!(error.code(), ErrorCode::ABORTED_SESSION);
         }
     }
     Ok(())
@@ -370,7 +382,7 @@ async fn test_kill_client_query_id_formats() -> anyhow::Result<()> {
             .get_abort_checker()
             .try_check_aborting()
             .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::ABORTED_QUERY);
+        assert_eq!(err.code(), ErrorCode::QUERY_KILLED);
         assert!(err.message().contains("canceled"));
         assert!(!target.is_aborting());
     }

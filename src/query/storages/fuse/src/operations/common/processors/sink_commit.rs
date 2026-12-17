@@ -369,6 +369,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     && changes.replaced_segments.is_empty()
                     && changes.removed_segment_indexes.is_empty()
             }
+            ConflictResolveContext::RefreshSegments(changes) => changes.is_empty(),
             ConflictResolveContext::AppendOnly((merged, _)) => {
                 allow_append_only_skip && merged.merged_segments.is_empty()
             }
@@ -544,6 +545,20 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 //    in this case, we only need standard conflict resolution.
                 // therefore, we can safely proceed.
 
+                if self.snapshot_gen.is_noop_against(&previous) {
+                    info!(
+                        event = "commit.refresh_noop",
+                        table_id = table_info.ident.table_id,
+                        retries = self.retries;
+                        "All refreshed segments were concurrently superseded; skipping commit"
+                    );
+                    self.ctx.set_status_info(
+                        "All refreshed segments were concurrently superseded, skip commit",
+                    );
+                    self.state = State::Finish;
+                    return Ok(());
+                }
+
                 let mut table_statistics = table_stats_gen.take_table_statistics();
                 let logical_delta = self.snapshot_gen.logical_change_delta(&previous);
                 match self.snapshot_gen.generate_new_snapshot(
@@ -596,8 +611,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
     async fn async_process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::None) {
             State::FillDefault => {
-                let schema = self.table.schema();
-
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();
                 let previous = fuse_table
                     .read_table_snapshot_with_policy(self.ctx.cache_policy())
@@ -657,9 +670,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         "commit failed because the snapshot had changed during the commit process",
                     ));
                 } else {
-                    self.snapshot_gen
-                        .fill_default_values(&schema, &previous)
-                        .await?;
                     let table_stats_gen = fuse_table
                         .generate_table_stats(
                             &previous,
@@ -667,6 +677,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             self.statistics_rows,
                             &self.insert_top_n,
                             self.has_insert_top_n_input(),
+                            self.table_meta_timestamps.segment_block_timestamp,
                             self.ctx.cache_policy(),
                         )
                         .await?;
@@ -918,6 +929,8 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         ));
                     }
                 }
+                self.snapshot_gen
+                    .validate_commit(self.table.get_table_info())?;
                 let fuse_table = FuseTable::try_from_table(self.table.as_ref())?.to_owned();
                 let previous = fuse_table
                     .read_table_snapshot_with_policy(self.ctx.cache_policy())
@@ -929,6 +942,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         self.statistics_rows,
                         &self.insert_top_n,
                         self.has_insert_top_n_input(),
+                        self.table_meta_timestamps.segment_block_timestamp,
                         self.ctx.cache_policy(),
                     )
                     .await?;

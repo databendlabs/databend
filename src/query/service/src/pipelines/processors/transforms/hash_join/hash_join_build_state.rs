@@ -210,8 +210,6 @@ impl HashJoinBuildState {
 
             build_state.generation_state.build_num_rows += data_block.num_rows();
             build_state.generation_state.chunks.push(data_block);
-
-            self.merge_into_try_add_chunk_offset(build_state);
         }
         Ok(())
     }
@@ -394,7 +392,6 @@ impl HashJoinBuildState {
             *hash_table = hash_join_hash_table;
             // Entries of the previous spill round's table are no longer referenced.
             self.hash_join_state.raw_entry_spaces.lock().clear();
-            self.merge_into_try_generate_matched_memory();
         }
         Ok(())
     }
@@ -766,9 +763,7 @@ impl HashJoinBuildState {
               &mut table.hash_table, &table.hash_method, chunk, build_keys, valids, chunk_index as u32, entry_size, &mut local_raw_entry_spaces, U256,
             },
             HashJoinHashTable::Null => {
-                return Err(ErrorCode::AbortedQuery(
-                    "Aborted query, because the hash table is uninitialized.",
-                ));
+                return Err(ErrorCode::Internal("Hash join table is uninitialized"));
             }
             HashJoinHashTable::UniqueSerializer(table) => insert_binary_key! {
               &mut table.hash_table, &table.hash_method, chunk, build_keys, valids, chunk_index as u32, entry_size, &mut local_raw_entry_spaces,

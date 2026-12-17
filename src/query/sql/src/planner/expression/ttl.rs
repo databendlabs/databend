@@ -33,6 +33,7 @@ use databend_common_expression::Value;
 use databend_common_expression::eval_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use parking_lot::RwLock;
 
 use super::expression_parser::bind_context_from_schema;
@@ -156,9 +157,7 @@ pub(crate) fn materialize_ttl_predicate(
     let func_ctx = ctx.get_function_context()?;
     let cutoff = func_ctx.now.timestamp_micros();
     let (op, threshold) = if let Some(interval) = interval {
-        let (value, _) = eval_function(
-            None,
-            "minus",
+        let (value, _) = local_fn!("minus").eval(
             [
                 (
                     Value::Scalar(Scalar::Timestamp(cutoff)),
@@ -168,7 +167,6 @@ pub(crate) fn materialize_ttl_predicate(
             ],
             &func_ctx,
             1,
-            &BUILTIN_FUNCTIONS,
         )?;
         let Some(ScalarRef::Timestamp(threshold)) = value.index(0) else {
             return Err(ErrorCode::Internal("TTL cutoff must be a TIMESTAMP"));

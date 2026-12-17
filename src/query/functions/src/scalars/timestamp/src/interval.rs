@@ -910,6 +910,7 @@ fn register_number_to_interval(registry: &mut FunctionRegistry) {
             .function()
             .typed_1_arg::<IntervalType, Int64Type>()
             .passthrough_nullable()
+            .calc_domain(|_, _| FunctionDomain::Full)
             .each_row(func)
             .register();
     }
@@ -925,6 +926,7 @@ fn register_number_to_interval(registry: &mut FunctionRegistry) {
             .function()
             .typed_1_arg::<IntervalType, Float64Type>()
             .passthrough_nullable()
+            .calc_domain(|_, _| FunctionDomain::Full)
             .each_row(func)
             .register();
     }

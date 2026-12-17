@@ -42,22 +42,63 @@ impl RowSelection {
 
 impl From<&Bitmap> for RowSelection {
     fn from(bitmap: &Bitmap) -> Self {
-        let mut selectors = Vec::new();
-        let mut selected_rows = 0;
-        let mut last_end = 0;
-        for (start, len) in SlicesIterator::new(bitmap) {
-            if start > last_end {
-                selectors.push(RowSelector::skip(start - last_end));
-            }
-            if len > 0 {
+        let selected_rows = bitmap.len() - bitmap.null_count();
+        // Very sparse masks and their complements have few runs. The slice
+        // iterator skips uniform words more cheaply than scanning transitions.
+        if selected_rows.min(bitmap.null_count()) <= bitmap.len() / 256 {
+            let mut selectors = Vec::new();
+            let mut end = 0;
+            for (start, len) in SlicesIterator::new(bitmap) {
+                if start > end {
+                    selectors.push(RowSelector::skip(start - end));
+                }
                 selectors.push(RowSelector::select(len));
-                selected_rows += len;
+                end = start + len;
             }
-            last_end = start + len;
+            if end < bitmap.len() {
+                selectors.push(RowSelector::skip(bitmap.len() - end));
+            }
+            return Self::new(selectors.into(), selected_rows, bitmap.clone());
         }
-        if last_end < bitmap.len() {
-            selectors.push(RowSelector::skip(bitmap.len() - last_end));
+        let mut selectors = Vec::new();
+        let mut start = 0;
+        let mut selected = false;
+        let mut finish = |end: usize| {
+            if end > start {
+                selectors.push(if selected {
+                    RowSelector::select(end - start)
+                } else {
+                    RowSelector::skip(end - start)
+                });
+            }
+            start = end;
+            selected = !selected;
+        };
+        // XOR adjacent bits, carrying the previous word's last bit across the
+        // boundary. Each set bit ends one run, regardless of its length.
+        let mut carry = 0;
+        let mut scan = |base: usize, word: u64| {
+            let mut changes = word ^ ((word << 1) | carry);
+            carry = word >> 63;
+            while changes != 0 {
+                finish(base + changes.trailing_zeros() as usize);
+                changes &= changes - 1;
+            }
+        };
+        let mut words = bitmap.chunks::<u64>();
+        for (i, word) in words.by_ref().enumerate() {
+            scan(i * 64, word);
         }
+        let tail = words.remainder_len();
+        if tail != 0 {
+            let word = words.remainder();
+            // Extend the final bit to avoid transitions in padding.
+            scan(
+                bitmap.len() - tail,
+                (((word << (64 - tail)) as i64) >> (64 - tail)) as u64,
+            );
+        }
+        finish(bitmap.len());
         Self {
             selection: parquet::arrow::arrow_reader::RowSelection::from(selectors),
             selected_rows,
@@ -71,6 +112,27 @@ mod tests {
     use databend_common_expression::types::MutableBitmap;
 
     use super::*;
+
+    #[test]
+    fn sliced_bitmap_runs() {
+        for offset in 0..8 {
+            for len in 0..195 {
+                let bits: Bitmap = (0..220)
+                    .map(|i| i % 7 < 2 || (42..145).contains(&i))
+                    .collect();
+                let bits = bits.sliced(offset, len);
+                let rows = RowSelection::from(&bits);
+                assert_eq!(rows.selected_rows, bits.iter().filter(|b| *b).count());
+                let selectors: Vec<RowSelector> = rows.selection.into();
+                assert!(
+                    selectors
+                        .into_iter()
+                        .flat_map(|s| std::iter::repeat_n(!s.skip, s.row_count))
+                        .eq(bits.iter())
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_row_selection_from_bitmap() {

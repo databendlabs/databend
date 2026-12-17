@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -35,6 +34,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -52,6 +52,7 @@ pub struct BlockIndexWriteContext {
     pub func_ctx: FunctionContext,
     pub physical_schema: TableSchemaRef,
     pub meta_locations: TableMetaLocationGenerator,
+    pub table_meta_timestamps: TableMetaTimestamps,
     pub bloom_location: Location,
     pub operator: Operator,
     pub write_settings: WriteSettings,
@@ -106,8 +107,9 @@ impl WrittenInvertedIndex {
     }
 }
 
-/// Builds the per-block inverted index metas in the deterministic order `BlockMeta` expects.
-pub fn collect_inverted_index_metas(
+/// Builds the per-block metas of inverted or vector indexes in the deterministic order
+/// `BlockMeta` expects.
+pub fn collect_block_index_metas(
     metas: impl IntoIterator<Item = BlockIndexMeta>,
 ) -> Vec<BlockIndexMeta> {
     let mut metas = metas.into_iter().collect::<Vec<_>>();
@@ -172,19 +174,18 @@ pub struct BlockIndexMergeSource<'a> {
     pub indexes: &'a [BlockIndexMeta],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockIndexSourceRows {
-    pub source: u32,
-    pub rows: Range<u32>,
-}
+pub use databend_storages_common_index::SourceRows as BlockIndexSourceRows;
 
-pub type BlockIndexMergeCheck = Box<dyn Fn() -> io::Result<()> + Send + Sync>;
+pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 /// The caller verifies complete lineage; each output batch preserves source row order.
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
-    pub outputs: Vec<Vec<BlockIndexSourceRows>>,
+    pub table_meta_timestamps: TableMetaTimestamps,
+    pub outputs: Arc<Vec<Arc<Vec<BlockIndexSourceRows>>>>,
+    pub threads: usize,
+    pub max_live_writer_bytes: usize,
     pub check_interrupt: BlockIndexMergeCheck,
 }
 
@@ -197,14 +198,26 @@ pub struct WrittenBlockIndexOutput {
 pub trait BlockIndexMerge: Send + Sync {
     fn index_name(&self) -> &str;
 
+    /// Optional upfront source open / prefetch step overlapped with the data branch.
+    fn prepare(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>>;
 
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
 }
 
+/// `vector_build_threshold` is the `vector_index_build_threshold` setting.
 pub fn create_block_index_specs(
     table: &FuseTable,
     schema: TableSchemaRef,
+    vector_build_threshold: usize,
 ) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
     let columns = table
         .bloom_index_cols
@@ -217,7 +230,10 @@ pub fn create_block_index_specs(
         specs.push(Arc::new(builder.into_write_spec()));
     }
     if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
-        specs.push(Arc::new(builder.into_write_spec()));
+        specs.push(Arc::new(builder.into_write_spec(
+            table.get_block_thresholds(),
+            vector_build_threshold,
+        )));
     }
     if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {
         specs.push(Arc::new(builder.into_write_spec()));
@@ -256,7 +272,16 @@ pub trait BlockIndexSpec: Send + Sync {
 pub trait BlockIndexWriter: Send {
     fn write(&mut self, block: &DataBlock) -> Result<()>;
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput>;
+    /// Only defer writers that need the serialized block size.
+    fn needs_file_size(&self, _rows: usize, _block_size: usize) -> bool {
+        false
+    }
+
+    fn finish(
+        self: Box<Self>,
+        block_size: usize,
+        file_size: usize,
+    ) -> Result<PendingBlockIndexOutput>;
 }
 
 #[cfg(test)]

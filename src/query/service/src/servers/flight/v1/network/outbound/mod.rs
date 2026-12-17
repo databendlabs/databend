@@ -49,6 +49,7 @@ pub use block_sender::RemoteBlockSender;
 pub use block_sender::RoundRobinBlockSender;
 pub use block_sender::block_owned_bytes;
 pub use block_sender::create_local_block_senders;
+pub use block_sender::create_local_block_senders_with_limit;
 pub use exchange_send_buffer::ExchangeSendBuffer;
 pub use exchange_send_buffer::ExchangeSendBufferConfig;
 pub use hash_shuffle_dispatcher::HashShuffleDispatcher;

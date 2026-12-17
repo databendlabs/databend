@@ -14,22 +14,6 @@
 
 use super::*;
 
-impl TableContextMergeInto for QueryContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        let mut merge_into_join = self.shared.merge_into_join.write();
-        *merge_into_join = join;
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let merge_into_join = self.shared.merge_into_join.read();
-        MergeIntoJoin {
-            merge_into_join_type: merge_into_join.merge_into_join_type.clone(),
-            is_distributed: merge_into_join.is_distributed,
-            target_tbl_idx: merge_into_join.target_tbl_idx,
-        }
-    }
-}
-
 impl TableContextCachePolicy for QueryContext {
     fn cache_policy(&self) -> CachePolicy {
         *self.shared.cache_policy.read()

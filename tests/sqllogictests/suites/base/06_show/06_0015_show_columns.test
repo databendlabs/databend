@@ -20,7 +20,7 @@ query TTTT??
 SHOW COLUMNS FROM default.showcolumn.t3
 ----
 c1 int YES 4 NULL NULL
-c2 timestamp NO '2022-02-02 12:00:00.000000' NULL NULL
+c2 timestamp NO '2022-02-02 12:00:00.000000+00:00' NULL NULL
 c3 varchar(16382) NO 'c3' NULL NULL
 
 statement ok
@@ -47,7 +47,7 @@ query TTTT??T?T
 SHOW FULL COLUMNS IN t3
 ----
 c1 int YES 4 NULL NULL NULL NULL (empty)
-c2 timestamp NO '2022-02-02 12:00:00.000000' NULL NULL NULL NULL (empty)
+c2 timestamp NO '2022-02-02 12:00:00.000000+00:00' NULL NULL NULL NULL (empty)
 c3 varchar(16382) NO 'c3' NULL NULL utf8mb4_general_ci NULL (empty)
 
 query TTTT??T?T
@@ -68,7 +68,7 @@ c1 int YES 4 NULL NULL
 query TTTT??T?T
 SHOW FULL COLUMNS IN t3 where is_nullable!='YES' and default like '%2022-02-02 12:00:00.000000%';
 ----
-c2 timestamp NO '2022-02-02 12:00:00.000000' NULL NULL NULL NULL (empty)
+c2 timestamp NO '2022-02-02 12:00:00.000000+00:00' NULL NULL NULL NULL (empty)
 
 
 query TTTT??T?T

@@ -552,6 +552,10 @@ impl Scalar {
             DataType::Geometry => Scalar::Geometry(vec![]),
             DataType::Geography => Scalar::Geography(Geography::default()),
             DataType::Vector(ty) => Scalar::Vector(ty.default_value()),
+            DataType::Opaque(size) => with_opaque_size!(|N| match *size {
+                N => OpaqueType::<N>::upcast_scalar_with_type([0; N], ty),
+                _ => unreachable!("Unsupported Opaque size: {size}"),
+            }),
             DataType::AggregateState(state) => Scalar::default_value(state.physical_type()),
             _ => unimplemented!(),
         }

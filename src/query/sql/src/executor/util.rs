@@ -21,6 +21,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::type_check;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use regex::Regex;
 
 use crate::IndexType;
@@ -60,18 +61,12 @@ pub fn cast_expr_to_non_null_boolean<Index: ColumnIndex>(expr: Expr<Index>) -> R
     if expr.data_type() == &DataType::Boolean {
         Ok(expr)
     } else {
-        type_check::check_function(
+        local_fn!("is_true").call(vec![type_check::check_cast(
             None,
-            "is_true",
-            &[],
-            vec![type_check::check_cast(
-                None,
-                true,
-                expr,
-                &DataType::Boolean,
-                &BUILTIN_FUNCTIONS,
-            )?],
+            true,
+            expr,
+            &DataType::Boolean,
             &BUILTIN_FUNCTIONS,
-        )
+        )?])
     }
 }

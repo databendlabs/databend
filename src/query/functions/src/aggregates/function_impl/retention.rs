@@ -19,14 +19,14 @@ use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnView;
 use databend_common_expression::ProjectedBlock;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::ArgType;
 use databend_common_expression::types::BooleanType;
+use databend_common_expression::types::BuilderExt;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::UInt8Type;
 use databend_common_expression::types::UInt32Type;
+use databend_common_expression::types::ValueType;
 
 use super::AggregateRegistration;
 use super::adaptors::*;
@@ -178,21 +178,17 @@ impl AggregateEval for RetentionEval {
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let mut builder = UInt32Type::downcast_builder(&mut input.builders[0]);
         input
             .states
             .for_each_state::<RetentionState>(None, |state| {
-                input.builders[0].push(ScalarRef::Number(NumberScalar::UInt32(state.events)));
+                builder.push_item(state.events);
             })
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.for_each_state::<RetentionState>(|state, row| {
-            let ScalarRef::Number(NumberScalar::UInt32(events)) =
-                super::serialized_scalar_at(input.state, row, 0)
-            else {
-                unreachable!()
-            };
-            state.merge(&RetentionState { events });
+        merge_serialized_field::<RetentionState, UInt32Type>(input, |state, events| {
+            state.events |= events;
         })
     }
 

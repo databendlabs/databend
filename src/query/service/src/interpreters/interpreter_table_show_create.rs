@@ -404,7 +404,9 @@ impl ShowCreateTableInterpreter {
             table_create_sql.push_str(&Self::format_table_options(options));
         }
 
-        if engine != "ICEBERG" && !table_info.is_shared() {
+        // CREATE DYNAMIC TABLE has no location clause: the location comes from the
+        // database defaults, so printing it would make the statement unparsable.
+        if engine != "ICEBERG" && engine != DYNAMIC_TABLE_ENGINE && !table_info.is_shared() {
             if let Some(sp) = &table_info.meta.storage_params {
                 table_create_sql.push_str(format!(" '{}' ", sp).as_str());
             }

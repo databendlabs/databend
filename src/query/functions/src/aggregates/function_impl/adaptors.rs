@@ -17,6 +17,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
+use databend_common_expression::ColumnView;
 use databend_common_expression::ProjectedBlock;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
@@ -24,7 +25,9 @@ use databend_common_expression::StateAddr;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::aggregate::AggrState;
 pub use databend_common_expression::aggregate::aggregate_function::*;
+use databend_common_expression::types::AccessType;
 use databend_common_expression::types::DataType;
+use databend_common_expression::with_column_view_iter;
 
 use super::serialized_scalar_at;
 
@@ -202,7 +205,7 @@ fn serialized_field_count(state: &BlockEntry) -> usize {
     }
 }
 
-fn project_serialized_fields(state: &BlockEntry, start: usize, end: usize) -> BlockEntry {
+pub fn project_serialized_fields(state: &BlockEntry, start: usize, end: usize) -> BlockEntry {
     debug_assert!(start < end);
     match state {
         BlockEntry::Column(Column::Tuple(fields)) => {
@@ -249,11 +252,54 @@ pub(crate) fn serialized_binary_at(state: &BlockEntry, row: usize, field: usize)
     }
 }
 
-fn combined_serialized_flag_filter(
+pub fn combined_serialized_flag_filter(
     state: &BlockEntry,
     filter: Option<&Bitmap>,
     field: usize,
 ) -> Option<Bitmap> {
+    if let Some(filter) = filter
+        && filter.true_count() == 0
+    {
+        return (state.len() > 0).then(|| filter.clone());
+    }
+
+    let flag_column = match state {
+        BlockEntry::Column(Column::Tuple(fields)) => Some(&fields[field]),
+        BlockEntry::Column(column) => {
+            debug_assert_eq!(field, 0);
+            Some(column)
+        }
+        BlockEntry::Const(scalar, _, num_rows) => {
+            let flag = match scalar {
+                Scalar::Tuple(values) => match values.get(field) {
+                    Some(Scalar::Boolean(flag)) => Some(*flag),
+                    _ => None,
+                },
+                Scalar::Boolean(flag) if field == 0 => Some(*flag),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                return if flag {
+                    filter.filter(|f| f.null_count() > 0).cloned()
+                } else {
+                    (*num_rows > 0).then(|| Bitmap::new_zeroed(*num_rows))
+                };
+            }
+            None
+        }
+    };
+
+    if let Some(Column::Boolean(flag_bitmap)) = flag_column {
+        return if flag_bitmap.null_count() == 0 {
+            filter.filter(|f| f.null_count() > 0).cloned()
+        } else {
+            Some(match filter {
+                Some(filter) => filter & flag_bitmap,
+                None => flag_bitmap.clone(),
+            })
+        };
+    }
+
     let mut values = Vec::with_capacity(state.len());
     let mut has_false = false;
     for row in 0..state.len() {
@@ -263,6 +309,125 @@ fn combined_serialized_flag_filter(
         values.push(value);
     }
     has_false.then(|| Bitmap::from(values))
+}
+
+pub fn merge_serialized_field<S, T>(
+    input: MergeSerializedInput<'_>,
+    mut f: impl FnMut(&mut S, T::ScalarRef<'_>),
+) -> Result<()>
+where
+    S: Send + 'static,
+    T: AccessType,
+{
+    if input.filter.is_some_and(|filter| filter.true_count() == 0) {
+        return Ok(());
+    }
+    let entry = project_serialized_fields(input.state, 0, 1);
+    if let Ok(values) = entry.downcast::<T>() {
+        return with_column_view_iter!(T, &values, |values| {
+            input
+                .states
+                .for_each_state_value::<S, _>(values, input.filter, |state, value| f(state, value))
+        });
+    }
+    input.try_for_each_state::<S>(|state, row| {
+        let value = entry.index(row).unwrap();
+        f(state, T::try_downcast_scalar(&value)?);
+        Ok(())
+    })
+}
+
+pub fn try_merge_serialized_values<S, T>(
+    states: AggregateStateSet<'_>,
+    values: &BlockEntry,
+    filter: Option<&Bitmap>,
+    mut f: impl FnMut(&mut S, T::ScalarRef<'_>) -> Result<()>,
+) -> Result<()>
+where
+    S: Send + 'static,
+    T: AccessType,
+{
+    if filter.is_some_and(|filter| filter.true_count() == 0) {
+        return Ok(());
+    }
+    if let Ok(col) = values.downcast::<T>() {
+        return with_column_view_iter!(T, &col, |col| {
+            states.try_for_each_state_value::<S, _>(col, filter, |state, value| f(state, value))
+        });
+    }
+    MergeSerializedInput {
+        states,
+        state: values,
+        filter,
+    }
+    .try_for_each_state::<S>(|state, row| {
+        let value = values.index(row).unwrap();
+        f(state, T::try_downcast_scalar(&value)?)
+    })
+}
+
+pub fn try_merge_serialized_field<S, T>(
+    input: MergeSerializedInput<'_>,
+    f: impl FnMut(&mut S, T::ScalarRef<'_>) -> Result<()>,
+) -> Result<()>
+where
+    S: Send + 'static,
+    T: AccessType,
+{
+    if input.filter.is_some_and(|filter| filter.true_count() == 0) {
+        return Ok(());
+    }
+    let entry = project_serialized_fields(input.state, 0, 1);
+    try_merge_serialized_values::<S, T>(input.states, &entry, input.filter, f)
+}
+
+pub fn try_merge_serialized_pair<S, T0, T1>(
+    states: AggregateStateSet<'_>,
+    state: &BlockEntry,
+    filter: Option<&Bitmap>,
+    field0: usize,
+    field1: usize,
+    mut f: impl FnMut(&mut S, T0::ScalarRef<'_>, T1::ScalarRef<'_>) -> Result<()>,
+) -> Result<()>
+where
+    S: Send + 'static,
+    T0: AccessType,
+    T1: AccessType,
+{
+    if filter.is_some_and(|filter| filter.true_count() == 0) {
+        return Ok(());
+    }
+    let entry0 = project_serialized_fields(state, field0, field0 + 1);
+    let entry1 = project_serialized_fields(state, field1, field1 + 1);
+    if let (Ok(col0), Ok(col1)) = (entry0.downcast::<T0>(), entry1.downcast::<T1>()) {
+        return match (&col0, &col1) {
+            (ColumnView::Column(col0), ColumnView::Column(col1)) => states
+                .try_for_each_state_value::<S, _>(
+                    T0::iter_column(col0).zip(T1::iter_column(col1)),
+                    filter,
+                    |state, (v0, v1)| f(state, v0, v1),
+                ),
+            _ => states.try_for_each_state_value::<S, _>(
+                col0.iter().zip(col1.iter()),
+                filter,
+                |state, (v0, v1)| f(state, v0, v1),
+            ),
+        };
+    }
+    MergeSerializedInput {
+        states,
+        state,
+        filter,
+    }
+    .try_for_each_state::<S>(|st, row| {
+        let v0 = entry0.index(row).unwrap();
+        let v1 = entry1.index(row).unwrap();
+        f(
+            st,
+            T0::try_downcast_scalar(&v0)?,
+            T1::try_downcast_scalar(&v1)?,
+        )
+    })
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::TableVisibilityTarget;
 use databend_common_users::filter_db_tables_by_visibility;
+use databend_common_users::is_invisible_history_table;
 use log::trace;
 use log::warn;
 
@@ -218,7 +219,7 @@ pub async fn collect_visible_tables(
         }
 
         let t = std::time::Instant::now();
-        let tables = match get_tables(catalog, &tenant, &db_name, filtered_table_names).await {
+        let mut tables = match get_tables(catalog, &tenant, &db_name, filtered_table_names).await {
             Ok(tables) => tables,
             Err(err) => {
                 warn!("Failed to get tables in database {}: {}", db_name, err);
@@ -231,6 +232,9 @@ pub async fn collect_visible_tables(
             tables.len(),
             t.elapsed()
         );
+
+        // Neither global privileges nor ownership reveals these, so drop them for every strategy.
+        tables.retain(|table| !is_invisible_history_table(&catalog_name, &db_name, table.name()));
 
         let visible_tables =
             filter_visible_tables(&strategy, &catalog_name, &db_name, db_id, tables).await?;

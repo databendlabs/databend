@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -43,7 +44,6 @@ use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
@@ -255,6 +255,18 @@ impl DummyCatalog {
             .write()
             .unwrap()
             .insert((database.to_string(), table.name().to_string()), table);
+    }
+
+    fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
     }
 
     fn clear_tables(&self) {
@@ -740,7 +752,6 @@ pub struct LiteTableContext {
     copy_state: CopyState,
     fragment_id: FragmentId,
     mutation_state: MutationState,
-    merge_into_join: RwLock<MergeIntoJoin>,
     read_block_thresholds: ReadBlockThresholdsState,
     result_cache_state: ResultCacheState,
     variables: RwLock<HashMap<String, Scalar>>,
@@ -990,7 +1001,6 @@ impl LiteTableContext {
             copy_state: Default::default(),
             fragment_id: Default::default(),
             mutation_state: Default::default(),
-            merge_into_join: RwLock::new(MergeIntoJoin::default()),
             read_block_thresholds: Default::default(),
             result_cache_state: Default::default(),
             variables: RwLock::new(HashMap::new()),
@@ -1465,7 +1475,14 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                if matches!(stmt.engine, Some(Engine::Fuse)) {
+                    self.default_catalog
+                        .set_table_engine(&database, &table_name, "FUSE");
+                }
+                Ok(())
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }
@@ -1756,34 +1773,6 @@ impl TableContextCte for LiteTableContext {
 
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
         Ok(())
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        unimplemented!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        unsupported("table_ctx::drop_recursive_cte_temp_table")
-    }
-}
-
-impl TableContextMergeInto for LiteTableContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        *self.merge_into_join.write().unwrap() = join;
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let join = self.merge_into_join.read().unwrap();
-        MergeIntoJoin {
-            merge_into_join_type: join.merge_into_join_type.clone(),
-            is_distributed: join.is_distributed,
-            target_tbl_idx: join.target_tbl_idx,
-        }
     }
 }
 

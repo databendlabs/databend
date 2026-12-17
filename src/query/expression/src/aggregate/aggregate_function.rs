@@ -674,6 +674,12 @@ impl<'a> AggregateStateSet<'a> {
     /// Serializes the trailing boolean flag for every state.
     pub fn serialize_last_flag(&self, builder: &mut ColumnBuilder) -> Result<()> {
         let offset = self.last_flag_offset()?;
+        if let ColumnBuilder::Boolean(bitmap) = builder {
+            for place in self.places {
+                bitmap.push(*place.next(offset).get::<u8>() != 0);
+            }
+            return Ok(());
+        }
         for place in self.places {
             builder.push(ScalarRef::Boolean(*place.next(offset).get::<u8>() != 0));
         }

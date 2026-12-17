@@ -13,7 +13,7 @@ select 1/0;
 statement ok
 commit;
 
-query I
+query T
 select * from t_1;
 ----
 
@@ -33,7 +33,7 @@ statement error
 statement ok
 commit;
 
-query I
+query T
 select * from t_1;
 ----
 
@@ -53,6 +53,6 @@ select nonexistent from t_1;
 statement ok
 commit;
 
-query I
+query T
 select * from t_1;
 ----

@@ -113,7 +113,18 @@ impl FilterAndStrategy {
                     });
                     groups.push((group_n, group));
                 }
-                groups.iter().map(|(n, _)| *n).product()
+                let mut sels: Vec<f64> = groups.iter().map(|(n, _)| *n).collect();
+                let prod: f64 = sels.iter().copied().product();
+                if sels.len() > 1 && prod > 0.0 && prod < 1e-4 {
+                    sels.sort_by(f64::total_cmp);
+                    let (mut b, mut e) = (sels[0], 0.5_f64);
+                    for &s in &sels[1..] {
+                        b *= s.powf(e);
+                        e *= 0.5;
+                    }
+                    return b.min(1e-4).clamp(prod, sels[0]);
+                }
+                prod
             }
         }
     }
@@ -341,7 +352,13 @@ impl SelectivityEstimator {
             return 0.0;
         }
 
-        let estimated_cardinality = input_cardinality * selectivity;
+        let mut estimated_cardinality = input_cardinality * selectivity;
+        let floor_to_one = input_cardinality >= 1.0
+            && selectivity > 0.0
+            && (selectivity < 1e-4 || estimated_cardinality < 0.005);
+        if floor_to_one && estimated_cardinality < 1.0 {
+            estimated_cardinality = 1.0;
+        }
         let mut final_cardinality = estimated_cardinality;
         for (index, column_stat) in &self.column_stats {
             if let Some(override_stat) = self.overrides.get_mut(index) {
@@ -481,6 +498,9 @@ impl SelectivityEstimator {
             self.overrides.insert(*index, column_stat);
         }
 
+        if floor_to_one && final_cardinality > 0.0 && final_cardinality < 1.0 {
+            final_cardinality = 1.0;
+        }
         final_cardinality
     }
 }
@@ -1566,4 +1586,53 @@ fn boolean_comparison_selectivity(op: ComparisonOp, constant: bool) -> Selectivi
         (ComparisonOp::GTE, false) | (ComparisonOp::LTE, true) => MAX_SELECTIVITY,
     };
     Selectivity::N(selectivity)
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::*;
+
+    use super::*;
+    use crate::plans::*;
+    use crate::*;
+    #[test]
+    fn test_multi_range_backoff_and_proven_empty() -> Result<()> {
+        let s = |i| ColumnSet::from([Symbol::new(i)]);
+        let bo = FilterAndStrategy::Independent.combine(&[(1e-3, s(0)), (1e-3, s(1))]);
+        assert!(bo > 1e-6 && bo <= 1e-4);
+        let above = FilterAndStrategy::Independent.combine(&[(0.01, s(0)), (0.01001, s(1))]);
+        let below = FilterAndStrategy::Independent.combine(&[(0.00999, s(0)), (0.01, s(1))]);
+        assert!(below <= above);
+        let col = |s, ty| {
+            let (sym, bt, v) = (Symbol::new(s), Box::new(ty), Visibility::Visible);
+            let column = ColumnBindingBuilder::new("c".into(), sym, bt, v).build();
+            ScalarExpr::BoundColumnRef(BoundColumnRef { span: None, column })
+        };
+        let fc = |op: &str, c, value| {
+            let k = ScalarExpr::ConstantExpr(ConstantExpr { span: None, value });
+            let f = FunctionCall::new(None, op, vec![], vec![c, k]).unwrap();
+            ScalarExpr::FunctionCall(f)
+        };
+        let (fctx, win) = (FunctionContext::default(), 1_780_000_000_000_000_i64);
+        let cs = ColumnStat::Int {
+            min: 0,
+            max: 1_815_360_000_000_000,
+            ndv: NdvEstimate::exact(508e6),
+            null_count: StatCount::exact(0),
+            histogram: None,
+        };
+        let c = col(0, DataType::Timestamp);
+        let (lo, hi) = (Scalar::Timestamp(win), Scalar::Timestamp(win + 1_000_000));
+        let ps = [fc("gte", c.clone(), lo), fc("lt", c, hi)];
+        let map = [(Symbol::new(0), cs)].into();
+        let mut e1 = SelectivityEstimator::new(map, StatCardinality::exact(508_000_000));
+        assert!(e1.apply(&ps, &fctx)? >= 1.0 && !e1.is_proven_empty());
+        let ci = col(2, DataType::Number(NumberDataType::Int64));
+        let v = Scalar::Number(NumberScalar::Int64(5));
+        let mut e2 = SelectivityEstimator::new(Default::default(), StatCardinality::exact(100));
+        let ps2 = [fc("eq", ci.clone(), v.clone()), fc("noteq", ci, v)];
+        assert!(e2.apply(&ps2, &fctx)? == 0.0 && e2.is_proven_empty());
+        Ok(())
+    }
 }

@@ -36,6 +36,7 @@ use databend_common_pipeline::core::SourcePipeBuilder;
 use log::info;
 
 use super::block_format::FuseParquetBlockFormat;
+use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
 use crate::FuseStorageFormat;
@@ -160,22 +161,31 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         block_format,
         virtual_reader.clone(),
     )?;
-    let prewhere_info = plan
-        .push_downs
+    // Freeze the bound once: lookup, evaluation and insertion must agree even
+    // as the runtime filter tightens. Statistics only prove the original filter.
+    let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
+    let bounded = if condition_cache && virtual_reader.is_none() {
+        condition_cache::bounded_prewhere(ctx.as_ref(), plan, &block_reader.original_schema)
+    } else {
+        None
+    };
+    let prewhere_info = bounded
         .as_ref()
-        .and_then(|push_downs| push_downs.prewhere.as_ref());
+        .or_else(|| plan.push_downs.as_ref()?.prewhere.as_ref());
     // The output columns, read where the prewhere filter is true for every row. Virtual columns
     // are read apart from the block, see `DeserializeDataTransform`.
     let all_true_read_block_context = match prewhere_info {
-        Some(prewhere_info) if virtual_reader.is_none() => Some(ReadBlockContext::create(
-            ctx.clone(),
-            storage_format,
-            block_reader
-                .change_projection(prewhere_info.output_columns.clone())?
-                .read_context(),
-            FuseParquetBlockFormat::create(),
-            virtual_reader.clone(),
-        )?),
+        Some(prewhere_info) if virtual_reader.is_none() && bounded.is_none() => {
+            Some(ReadBlockContext::create(
+                ctx.clone(),
+                storage_format,
+                block_reader
+                    .change_projection(prewhere_info.output_columns.clone())?
+                    .read_context(),
+                FuseParquetBlockFormat::create(),
+                virtual_reader.clone(),
+            )?)
+        }
         _ => None,
     };
 
@@ -191,7 +201,6 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         && block_reader.schema().fields().is_empty()
         && plan.block_meta_options.query_internal_columns
         && !plan.block_meta_options.update_stream_columns
-        && !plan.block_meta_options.reserve_block_index
         && ctx.get_settings().get_enable_top_n()?
     {
         plan.push_downs
@@ -211,6 +220,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             all_true_read_block_context.clone(),
             record_partitions,
             prewhere_info,
+            condition_cache,
             outputs_columns,
             input,
             output,
@@ -239,6 +249,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
                     ctx.clone(),
                     block_reader.clone(),
                     plan,
+                    bounded.clone(),
                     transform_input,
                     transform_output,
                     virtual_reader.clone(),

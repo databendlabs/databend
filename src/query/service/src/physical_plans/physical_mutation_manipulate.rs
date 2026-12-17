@@ -49,9 +49,16 @@ pub struct MutationManipulate {
     pub field_index_of_input_schema: HashMap<FieldIndex, usize>,
     pub strategy: MutationStrategy,
     pub row_id_idx: usize,
-    pub can_try_update_column_only: bool,
     pub unmatched_schema: DataSchemaRef,
+    /// Optional explicit schema for matched ports when sibling `RowFetch(UnmatchedOnly)` sits
+    /// above `RowFetch(MatchedOnly)` on `MixedMatched` MERGE INTO.
+    #[serde(default)]
+    pub matched_schema: Option<DataSchemaRef>,
     pub target_table_index: usize,
+    /// When true, `matched` is a single unconditional update whose expressions do not wrap
+    /// `if(_predicate, ..., target_col)` and overwritten target columns may be absent from input.
+    #[serde(default)]
+    pub direct_update_without_predicate: bool,
 }
 
 #[typetag::serde]
@@ -91,9 +98,10 @@ impl IPhysicalPlan for MutationManipulate {
             field_index_of_input_schema: self.field_index_of_input_schema.clone(),
             strategy: self.strategy.clone(),
             row_id_idx: self.row_id_idx,
-            can_try_update_column_only: self.can_try_update_column_only,
             unmatched_schema: self.unmatched_schema.clone(),
+            matched_schema: self.matched_schema.clone(),
             target_table_index: self.target_table_index,
+            direct_update_without_predicate: self.direct_update_without_predicate,
         })
     }
 
@@ -131,7 +139,10 @@ impl IPhysicalPlan for MutationManipulate {
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
 
-        let input_schema = self.input.output_schema()?;
+        let input_schema = match &self.matched_schema {
+            Some(schema) => schema.clone(),
+            None => self.input.output_schema()?,
+        };
         let mut pipe_items = Vec::with_capacity(builder.main_pipeline.output_len());
         for _ in (0..builder.main_pipeline.output_len()).step_by(step) {
             if need_match {
@@ -143,7 +154,7 @@ impl IPhysicalPlan for MutationManipulate {
                     input_schema.clone(),
                     Arc::new(DataSchema::from(tbl.schema_with_stream())),
                     false,
-                    self.can_try_update_column_only,
+                    self.direct_update_without_predicate,
                 )?;
                 pipe_items.push(matched_split_processor.into_pipe_item());
             }

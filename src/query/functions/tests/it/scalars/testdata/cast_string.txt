@@ -408,7 +408,7 @@ evaluation:
 |        | a                 | Output               |
 +--------+-------------------+----------------------+
 | Type   | String            | Binary               |
-| Domain | {"Abc"..="ß😀山"} | Undefined            |
+| Domain | {"Abc"..="ß😀山"} | Unknown              |
 | Row 0  | 'Abc'             | 416263               |
 | Row 1  | 'Dobrý den'       | 446F6272C3BD2064656E |
 | Row 2  | 'ß😀山'           | C39FF09F9880E5B1B1   |
@@ -460,7 +460,7 @@ evaluation:
 |        | a                              | Output               |
 +--------+--------------------------------+----------------------+
 | Type   | String NULL                    | Binary NULL          |
-| Domain | {"Abc"..="Dobrý den"} ∪ {NULL} | Undefined ∪ {NULL}   |
+| Domain | {"Abc"..="Dobrý den"} ∪ {NULL} | Unknown              |
 | Row 0  | 'Abc'                          | 416263               |
 | Row 1  | 'Dobrý den'                    | 446F6272C3BD2064656E |
 | Row 2  | NULL                           | NULL                 |

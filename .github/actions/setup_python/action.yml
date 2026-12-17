@@ -1,0 +1,81 @@
+name: "Setup Python"
+description: >
+  Wrap actions/setup-python for ephemeral self-hosted runners. Their tool cache starts
+  empty, so every job would download Python from GitHub Releases and concurrent jobs
+  hit HTTP 429. On aws runners the tool cache is restored from and saved to S3, and a
+  failed download is retried once after a random backoff.
+inputs:
+  python-version:
+    description: "Python version, passed to actions/setup-python"
+    required: true
+outputs:
+  python-path:
+    description: "Path to the Python executable"
+    value: ${{ steps.setup.outputs.python-path || steps.retry.outputs.python-path }}
+  python-version:
+    description: "Installed Python version"
+    value: ${{ steps.setup.outputs.python-version || steps.retry.outputs.python-version }}
+runs:
+  using: "composite"
+  steps:
+    - name: Restore Python tool cache from s3
+      id: cache
+      if: env.RUNNER_PROVIDER == 'aws' && runner.os == 'Linux'
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        # Installed scripts embed absolute paths, so the key includes the tool cache path.
+        cache_path_hash=$(printf '%s' "${RUNNER_TOOL_CACHE}" | sha256sum | cut -c1-12)
+        key="s3://databend-ci/toolcache/${RUNNER_OS}-${RUNNER_ARCH}-${cache_path_hash}/python-${PYTHON_VERSION}.tar.gz"
+        echo "key=${key}" >> "$GITHUB_OUTPUT"
+        archive="${RUNNER_TEMP}/python-toolcache.tar.gz"
+        staging="${RUNNER_TEMP}/python-toolcache"
+        rm -rf "${staging}" && mkdir -p "${staging}"
+        if aws s3 cp "${key}" "${archive}" --no-progress && tar -xzf "${archive}" -C "${staging}"; then
+          mkdir -p "${RUNNER_TOOL_CACHE}/Python"
+          cp -a "${staging}/Python/." "${RUNNER_TOOL_CACHE}/Python/"
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+          echo "Restored Python ${PYTHON_VERSION} tool cache from ${key}"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+          echo "No usable Python ${PYTHON_VERSION} tool cache at ${key}"
+        fi
+        rm -rf "${archive}" "${staging}"
+
+    - uses: actions/setup-python@v6
+      id: setup
+      continue-on-error: true
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Back off before retrying setup-python
+      if: steps.setup.outcome == 'failure'
+      shell: bash
+      run: |
+        delay=$((30 + RANDOM % 60))
+        echo "setup-python failed, retrying in ${delay}s"
+        sleep "${delay}"
+
+    - uses: actions/setup-python@v6
+      id: retry
+      if: steps.setup.outcome == 'failure'
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Save Python tool cache to s3
+      # Fork PRs must not write the shared cache that other runs restore.
+      if: steps.cache.outputs.hit == 'false' && github.event.pull_request.head.repo.fork != true
+      shell: bash
+      env:
+        KEY: ${{ steps.cache.outputs.key }}
+        INSTALLED_VERSION: ${{ steps.setup.outputs.python-version || steps.retry.outputs.python-version }}
+      run: |
+        archive="${RUNNER_TEMP}/python-toolcache.tar.gz"
+        if [[ ! -d "${RUNNER_TOOL_CACHE}/Python/${INSTALLED_VERSION}" ]]; then
+          echo "Python ${INSTALLED_VERSION} is not in ${RUNNER_TOOL_CACHE}, skip saving"
+          exit 0
+        fi
+        tar -czf "${archive}" -C "${RUNNER_TOOL_CACHE}" "Python/${INSTALLED_VERSION}"
+        aws s3 cp "${archive}" "${KEY}" --no-progress || echo "WARN: failed to save Python tool cache to ${KEY}"
+        rm -f "${archive}"

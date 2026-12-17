@@ -1,7 +1,7 @@
 statement ok
 SET GLOBAL (max_threads, storage_io_min_bytes_for_seek) = (13, 56);
 
-query TT
+query TB
 select value, default = value  from system.settings where name in ('max_threads', 'storage_io_min_bytes_for_seek') order by value;
 ----
 13 0
@@ -16,7 +16,7 @@ set variable c = (select 32);
 statement ok
 SET GLOBAL (max_threads, storage_io_min_bytes_for_seek) = select $a + 1, $b + 1;
 
-query TT
+query TB
 select value, default = value  from system.settings where name in ('max_threads', 'storage_io_min_bytes_for_seek') order by value;
 ----
 13 0
@@ -77,17 +77,17 @@ create or replace table t(id int, c datetime);
 statement ok
 settings (timezone='Asia/Shanghai') insert into t values(1,'2022-02-02 00:00:00');
 
-query TT
+query IT
 select * from t;
 ----
 1 2022-02-01 16:00:00.000000
 
-query TT
+query IT
 settings (timezone='Asia/Shanghai') select * from t;
 ----
 1 2022-02-02 00:00:00.000000
 
-query TTTT
+query IITT
 SELECT
     e1.id AS e1_name,
     e2.id AS e2_name,
@@ -100,7 +100,7 @@ LEFT JOIN
 ----
 1 1 2022-02-01 16:00:00.000000 2022-02-01 16:00:00.000000
 
-query TTTT
+query IITT
 settings (timezone='America/Toronto') SELECT
     e1.id AS e1_name,
     e2.id AS e2_name,

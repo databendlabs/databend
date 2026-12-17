@@ -23,8 +23,7 @@ use crate::CacheKind;
 
 /// One unit of an object in the disk cache: the whole object, or one range of it. Ranges come
 /// from the object's own metadata (a column chunk, an index column, a footer, a page) so the
-/// same unit gets the same key across queries. Parquet files read from a stage are the
-/// exception: their units are the ranges merged for the read, see `cached_range_read`.
+/// same unit gets the same key across queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DiskKey {
     path: String,
@@ -38,6 +37,8 @@ enum Unit {
 }
 
 impl DiskKey {
+    /// The whole object at `path`, named as it is. An object read through `DiskCachedStorage`
+    /// is under `DiskCachedStorage::key`, which adds the storage to the path.
     pub fn whole(path: impl Into<String>) -> Self {
         DiskKey {
             path: path.into(),
@@ -45,6 +46,7 @@ impl DiskKey {
         }
     }
 
+    /// `range` of the object at `path`. See [`Self::whole`] for the path.
     pub fn range(path: impl Into<String>, range: Range<u64>) -> Self {
         DiskKey {
             path: path.into(),

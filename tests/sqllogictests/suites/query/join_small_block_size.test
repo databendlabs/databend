@@ -464,7 +464,7 @@ select * from t1 left outer join t2 on t1.a > t2.c order by a,b,c,d
 7 8 2 3
 7 8 6 8
 
-query III
+query III rowsort
 select t1.a, t2.c, t2.d from t1 left join t2 on t2.c in ( -t2.c );
 ----
 1 NULL NULL

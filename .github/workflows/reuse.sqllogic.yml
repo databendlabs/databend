@@ -69,14 +69,13 @@ jobs:
         timeout-minutes: 20
         with:
           dirs: ${{ matrix.tests.dirs }}
-          handlers: http,hybrid
+          handlers: http,mysql
           parallel: ${{ matrix.tests.parallel }}
       # Reuse the Query/Meta processes and test binary initialized by the preceding
       # standalone step; this small suite does not justify another runner.
       - name: Run native UDF sqllogic tests
         id: udf_native
-        # Not gated on the previous step's status: a hybrid failure in the merged
-        # http,hybrid step must not skip this independent suite.
+        # A failure in the main suite must not skip this independent suite.
         if: ${{ !cancelled() && matrix.tests.dirs == 'standalone' }}
         timeout-minutes: 10
         shell: bash
@@ -122,7 +121,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: udf_server
-          handlers: http,hybrid
+          handlers: http,mysql
           parallel: 1
       - name: Upload failure
         if: failure() || cancelled()
@@ -151,7 +150,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: task
-          handlers: http,hybrid
+          handlers: http,mysql
       - name: Upload failure
         if: failure() || cancelled()
         uses: ./.github/actions/artifact_failure
@@ -176,7 +175,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: ${{ matrix.dirs }}
-          handlers: http,hybrid
+          handlers: http,mysql
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
@@ -204,38 +203,35 @@ jobs:
         with:
           name: test-sqllogic-standalone-minio-tpch-http-with-bendsave
 
-  cluster_with_minio_and_nginx:
+  cluster_with_minio_http_handler:
     runs-on:
       - self-hosted
       - ${{ inputs.runner_arch }}
       - Linux
       - 2c
       - "${{ inputs.runner_provider }}"
-    strategy:
-      fail-fast: false
-      matrix:
-        dirs:
-          - "http_handler"
-        handler:
-          - "ttc-rust"
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup_test
-        with:
-          artifacts: sqllogictests,meta,query
-
       - uses: ./.github/actions/setup_minio
-
-      - name: Run sqllogic Tests with Cluster behind Nginx
-        shell: bash
+      # Temp-table, transaction, and RESULT_SCAN cases run against one Query node,
+      # without Nginx round-robin. The stateful cluster test_forward.py suite
+      # still checks cross-node sticky forwarding.
+      - uses: ./.github/actions/test_sqllogic_cluster_linux
+        with:
+          dirs: http_handler
+          handlers: http
         env:
-          TEST_HANDLERS: ${{ matrix.handler }}
-        run: bash ./scripts/ci/ci-run-sqllogic-tests-cluster-nginx.sh ${{ matrix.dirs }}
+          STORAGE_TYPE: s3
+          STORAGE_S3_BUCKET: testbucket
+          STORAGE_S3_ROOT: admin
+          STORAGE_S3_ENDPOINT_URL: http://127.0.0.1:9900
+          STORAGE_S3_ACCESS_KEY_ID: minioadmin
+          STORAGE_S3_SECRET_ACCESS_KEY: minioadmin
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
         with:
-          name: test-sqllogic-cluster-minio-${{ matrix.dirs }}-${{ matrix.handler }}
+          name: test-sqllogic-cluster-minio-http-handler
 
   standalone_iceberg_tpch:
     runs-on:
@@ -254,7 +250,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: tpch_iceberg
-          handlers: http,hybrid
+          handlers: http,mysql
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
@@ -311,7 +307,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: ${{ matrix.tests.dirs }}
-          handlers: http,hybrid
+          handlers: http,mysql
           parallel: ${{ matrix.tests.parallel }}
       - name: Upload failure
         if: failure()
@@ -341,7 +337,7 @@ jobs:
         with:
           storage: ${{ matrix.storage }}
           dirs: stage
-          handlers: http,hybrid
+          handlers: http,mysql
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
@@ -424,7 +420,7 @@ jobs:
         timeout-minutes: 15
         with:
           dirs: ee
-          handlers: http,hybrid
+          handlers: http,mysql
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure

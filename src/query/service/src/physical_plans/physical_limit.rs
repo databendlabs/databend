@@ -260,7 +260,7 @@ impl PhysicalPlanBuilder {
             }
 
             let mut has_inner_column = false;
-            let fetched_fields = lazy_columns
+            let fetched_fields: Vec<DataField> = lazy_columns
                 .iter()
                 .map(|index| {
                     let col = metadata.column(*index);
@@ -292,6 +292,7 @@ impl PhysicalPlanBuilder {
                 true,
                 true,
             );
+            RowFetch::check_fetched_fields(&table_schema, &cols_to_fetch, &fetched_fields, false)?;
 
             let row_id_col_offset =
                 row_id_col_offsets
@@ -314,6 +315,9 @@ impl PhysicalPlanBuilder {
                 need_wrap_nullable: false,
                 cache_policy: CachePolicy::DEFAULT,
                 enable_block_id_repartition: false,
+                split_row_id_col_offset: None,
+                branch: crate::physical_plans::RowFetchBranch::All,
+                base_input_schema: None,
                 stat_info: Some(stat_info.clone()),
             });
         }

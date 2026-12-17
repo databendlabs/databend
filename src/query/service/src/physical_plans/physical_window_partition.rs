@@ -157,7 +157,13 @@ impl IPhysicalPlan for WindowPartition {
                     num_partitions,
                     window_spill_settings.clone(),
                     strategy,
-                )?,
+                )?
+                .maybe_with_top1(
+                    &plan_schema,
+                    &partition_by,
+                    &sort_desc,
+                    top_n.map(|t| (t.top, t.func)),
+                ),
             )))
         })
     }

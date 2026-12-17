@@ -16,33 +16,18 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
-use bollard::Docker;
-use bollard::container::RemoveContainerOptions;
 use glob::glob;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
-use testcontainers::ContainerAsync;
-use testcontainers::GenericImage;
-use testcontainers::ImageExt;
-use testcontainers::core::IntoContainerPort;
-use testcontainers::core::WaitFor;
-use testcontainers::core::client::docker_client_instance;
-use testcontainers::core::logs::consumer::logging_consumer::LoggingConsumer;
-use testcontainers::runners::AsyncRunner;
 use walkdir::WalkDir;
 
 use crate::arg::SqlLogicTestArgs;
-use crate::client::QueryResultFormat;
 use crate::error::DSqlLogicTestError;
 use crate::error::Result;
-
-const CONTAINER_RETRY_TIMES: usize = 3;
-const CONTAINER_STARTUP_TIMEOUT_SECONDS: u64 = 60;
-const CONTAINER_TIMEOUT_SECONDS: u64 = 300;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HttpSessionConf {
@@ -250,101 +235,6 @@ pub fn collect_test_files(args: &SqlLogicTestArgs) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub async fn run_ttc_container(
-    image: &str,
-    port: u16,
-    http_server_port: u16,
-    cs: &mut Vec<ContainerAsync<GenericImage>>,
-    query_result_format: QueryResultFormat,
-) -> Result<()> {
-    let docker = &docker_client_instance().await?;
-    let mut images = image.split(":");
-    let image = images.next().unwrap();
-    let tag = images.next().unwrap_or("latest");
-
-    use rand::Rng;
-    use rand::distributions::Alphanumeric;
-    let rng = rand::thread_rng();
-    let x: String = rng
-        .sample_iter(&Alphanumeric)
-        .take(5)
-        .map(char::from)
-        .collect();
-    let container_name = format!("databend-ttc-{}-{}", port, x);
-    let start = Instant::now();
-    println!("Starting container {container_name}");
-    let mut dsn = format!(
-        "databend://root:@127.0.0.1:{}?sslmode=disable",
-        http_server_port
-    );
-    if matches!(query_result_format, QueryResultFormat::Arrow) {
-        dsn = format!("{dsn}&query_result_format=arrow");
-    }
-
-    let mut i = 1;
-    loop {
-        let log_consumer = LoggingConsumer::new();
-
-        let container_res = GenericImage::new(image, tag)
-            .with_exposed_port(port.tcp())
-            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
-            .with_startup_timeout(Duration::from_secs(CONTAINER_STARTUP_TIMEOUT_SECONDS))
-            .with_network("host")
-            .with_env_var("DATABEND_DSN", &dsn)
-            .with_env_var("TTC_PORT", format!("{port}"))
-            .with_container_name(&container_name)
-            .with_log_consumer(log_consumer)
-            .start()
-            .await;
-        let duration = start.elapsed().as_secs();
-        match container_res {
-            Ok(container) => {
-                println!(
-                    "Started container {container_name} {} using {duration} secs",
-                    container.id(),
-                );
-                cs.push(container);
-                return Ok(());
-            }
-            Err(err) => {
-                eprintln!(
-                    "Failed to start container {container_name} using {duration} secs: {err}"
-                );
-                stop_container(docker, &container_name).await;
-                if i == CONTAINER_RETRY_TIMES || duration >= CONTAINER_TIMEOUT_SECONDS {
-                    break;
-                } else {
-                    println!(
-                        "Retrying to start container {container_name} {i} after {duration} secs",
-                    );
-                    i += 1;
-                }
-            }
-        }
-    }
-    Err(format!("Start {container_name} failed").into())
-}
-
-async fn stop_container(docker: &Docker, container_name: &str) {
-    if docker
-        .inspect_container(container_name, None)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let _ = docker.stop_container(container_name, None).await;
-    let _ = docker
-        .remove_container(
-            container_name,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-}
-
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ColumnType {
     Bool,
@@ -354,14 +244,28 @@ pub enum ColumnType {
     Any,
 }
 
+/// Accept any char in `query <types>` as `Any`.
+///
+/// Set by `--skip_column_type_check`: compat tests run test files from old releases, which use
+/// chars outside `BTIR?` (such as `F`, `S`, `A`) and would otherwise fail to parse.
+static LENIENT_COLUMN_TYPES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_lenient_column_types(lenient: bool) {
+    LENIENT_COLUMN_TYPES.store(lenient, Ordering::Relaxed);
+}
+
 impl sqllogictest::ColumnType for ColumnType {
+    /// `B`, `T`, `I`, `R` declare a type and `?` opts the column out of the check. Any other
+    /// char is a parse error, unless lenient column types are enabled.
     fn from_char(value: char) -> Option<Self> {
         match value {
             'B' => Some(Self::Bool),
             'T' => Some(Self::Text),
             'I' => Some(Self::Integer),
             'R' => Some(Self::FloatingPoint),
-            _ => Some(Self::Any),
+            '?' => Some(Self::Any),
+            _ if LENIENT_COLUMN_TYPES.load(Ordering::Relaxed) => Some(Self::Any),
+            _ => None,
         }
     }
 
@@ -374,6 +278,27 @@ impl sqllogictest::ColumnType for ColumnType {
             Self::Any => '?',
         }
     }
+}
+
+/// Checks the column types declared by `query <types>` against the types reported by the
+/// client.
+///
+/// `Any` on either side matches every type: `?` in a test file opts a column out, and the
+/// clients report `Any` for types without a sqllogictest type char (Date, Timestamp, ...).
+/// An empty `actual` means the client cannot tell the types (the MySQL client derives them
+/// from the first row, so an empty result has none), and is accepted.
+#[allow(clippy::ptr_arg)]
+pub fn column_type_validator(actual: &Vec<ColumnType>, expected: &Vec<ColumnType>) -> bool {
+    if actual.is_empty() {
+        return true;
+    }
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| {
+                actual == expected || *actual == ColumnType::Any || *expected == ColumnType::Any
+            })
 }
 
 #[cfg(test)]
@@ -401,6 +326,7 @@ mod tests {
             enable_sandbox: false,
             debug: false,
             bench: false,
+            skip_column_type_check: false,
             force_load: false,
             database: "default".to_string(),
             port: 8000,
@@ -560,5 +486,89 @@ mod tests {
         let files = collect_files(&args).unwrap();
 
         assert_eq!(files, vec![keep_file]);
+    }
+
+    #[test]
+    fn column_type_validator_matches_types() {
+        use ColumnType::*;
+
+        assert!(column_type_validator(&vec![Integer, Text], &vec![
+            Integer, Text
+        ]));
+        assert!(column_type_validator(&vec![Integer, Any], &vec![Any, Text]));
+        // The MySQL client reports no types for an empty result.
+        assert!(column_type_validator(&vec![], &vec![Integer]));
+
+        assert!(!column_type_validator(&vec![Integer], &vec![Text]));
+        assert!(!column_type_validator(&vec![FloatingPoint], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Bool], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Integer, Text], &vec![Integer]));
+        assert!(!column_type_validator(&vec![Integer], &vec![]));
+    }
+
+    #[test]
+    fn column_type_from_char() {
+        use sqllogictest::ColumnType as _;
+
+        assert_eq!(ColumnType::from_char('B'), Some(ColumnType::Bool));
+        assert_eq!(ColumnType::from_char('T'), Some(ColumnType::Text));
+        assert_eq!(ColumnType::from_char('I'), Some(ColumnType::Integer));
+        assert_eq!(ColumnType::from_char('R'), Some(ColumnType::FloatingPoint));
+        assert_eq!(ColumnType::from_char('?'), Some(ColumnType::Any));
+        for ch in ['F', 'S', 'A'] {
+            assert_eq!(ColumnType::from_char(ch), None, "{ch}");
+        }
+
+        set_lenient_column_types(true);
+        let lenient = ['F', 'S', 'A'].map(ColumnType::from_char);
+        set_lenient_column_types(false);
+        assert_eq!(lenient, [Some(ColumnType::Any); 3]);
+    }
+
+    struct FixedTypeDB(Vec<ColumnType>);
+
+    #[async_trait::async_trait]
+    impl sqllogictest::AsyncDB for FixedTypeDB {
+        type Error = std::io::Error;
+        type ColumnType = ColumnType;
+
+        async fn run(
+            &mut self,
+            _sql: &str,
+        ) -> std::result::Result<sqllogictest::DBOutput<ColumnType>, Self::Error> {
+            Ok(sqllogictest::DBOutput::Rows {
+                types: self.0.clone(),
+                rows: vec![vec!["1".to_string(); self.0.len()]],
+            })
+        }
+
+        async fn shutdown(&mut self) {}
+    }
+
+    fn run_with_column_types(
+        actual: Vec<ColumnType>,
+        script: &str,
+    ) -> std::result::Result<(), sqllogictest::TestError> {
+        let mut runner = sqllogictest::Runner::new(move || {
+            let actual = actual.clone();
+            async move { Ok(FixedTypeDB(actual)) }
+        });
+        runner.with_column_validator(column_type_validator);
+        runner.run_script(script)
+    }
+
+    #[test]
+    fn runner_fails_on_column_type_mismatch() {
+        let err = run_with_column_types(vec![ColumnType::Integer], "query T\nselect 1\n----\n1\n")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                sqllogictest::TestErrorKind::QueryResultColumnsMismatch { .. }
+            ),
+            "{err}"
+        );
+
+        run_with_column_types(vec![ColumnType::Integer], "query I\nselect 1\n----\n1\n").unwrap();
     }
 }

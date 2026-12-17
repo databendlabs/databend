@@ -62,6 +62,7 @@ use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH;
 use databend_storages_common_table_meta::table::OPT_KEY_ENABLE_SCHEMA_EVOLUTION;
 use databend_storages_common_table_meta::table::OPT_KEY_PARTITION_BY;
+use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use parking_lot::RwLock;
 
 use crate::BindContext;
@@ -255,6 +256,23 @@ impl Binder {
             .get_table_info()
             .get_option(OPT_KEY_ENABLE_SCHEMA_EVOLUTION, false);
 
+        // Only FUSE tables keep the load history that COPY uses to skip files loaded before.
+        // Check before listing files: the filter reads that history from the catalog.
+        if !is_fuse_backed_engine(table.engine()) {
+            if !stmt.options.force {
+                return Err(ErrorCode::BadArguments(format!(
+                    "COPY INTO table {database_name}.{table_name} with engine {} requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before",
+                    table.engine()
+                )));
+            }
+            if enable_schema_evolution {
+                return Err(ErrorCode::BadArguments(format!(
+                    "COPY INTO table {database_name}.{table_name} with engine {} does not support schema evolution",
+                    table.engine()
+                )));
+            }
+        }
+
         let validation_mode = ValidationMode::from_str(stmt.options.validation_mode.as_str())
             .map_err(ErrorCode::SyntaxException)?;
 
@@ -394,7 +412,8 @@ impl Binder {
                         }),
                     },
                 };
-                // cast types to variant, tuple will be rewrite as `json_object_keep_null`
+                // cast types to variant, a nested column keeps its STRUCT member names
+                // (see `TypeChecker::resolve_cast_to_variant`)
                 let expr = if dest_field.data_type().remove_nullable() == DataType::Variant {
                     Expr::Cast {
                         span: None,

@@ -37,7 +37,7 @@ PYTHON_BINDINGS_TEST_DIR = Path("bindings") / "python"
 PYTHON_CLIENT_ARCHIVE_ROOT = f"{GITHUB_ARCHIVE_ROOT}/{PYTHON_SOURCE_REPO}/archive/refs"
 PYTHON_CLIENT_PYPI_URL = "https://pypi.org/pypi/databend-driver/json"
 
-JDBC_DRIVER_PINNED = ["0.4.1"]
+JDBC_DRIVER_PINNED = ["0.4.4"]
 JDBC_DRIVER = ["main", "latest", *JDBC_DRIVER_PINNED]
 JDBC_SOURCE_REPO = "databend-jdbc"
 JDBC_RELEASE_LATEST_URL = (
@@ -627,7 +627,9 @@ def test_suites(session):
     session.run("pytest", *session.posargs)
 
 
-@nox.session(python="3.9")
+# The legacy PyArrow wheels need Python 3.9, whose environments virtualenv 21.16 no longer
+# creates; the standard library venv does.
+@nox.session(python="3.9", venv_backend="venv")
 @nox.parametrize("pyarrow_version", PYARROW_COMPAT)
 def pyarrow_compat(session, pyarrow_version):
     """Read Parquet unload output using explicitly pinned PyArrow versions."""

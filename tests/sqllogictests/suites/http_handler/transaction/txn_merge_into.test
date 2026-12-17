@@ -61,7 +61,7 @@ select count(*) from fuse_snapshot('test_txn_merge_into','salaries');
 ----
 1
 
-query IF
+query IR
 SELECT employee_id, salary FROM salaries order by employee_id;
 ----
 1   51000.00
@@ -82,7 +82,7 @@ select count(*) from fuse_snapshot('test_txn_merge_into','employees');
 ----
 1
 
-query IF
+query IR
 SELECT employee_id, salary FROM salaries order by employee_id;
 ----
 1   51000.00
@@ -143,7 +143,7 @@ MERGE INTO salaries
         INSERT (employee_id, salary)
             VALUES (employees.employee_id, 55000.00);
 
-query IF
+query IR
 SELECT employee_id, salary FROM salaries order by employee_id;
 ----
 1   51000.00
@@ -154,7 +154,7 @@ SELECT employee_id, salary FROM salaries order by employee_id;
 statement ok
 COMMIT;
 
-query IF
+query IR
 SELECT employee_id, salary FROM salaries order by employee_id;
 ----
 1   51000.00

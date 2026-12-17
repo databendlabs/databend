@@ -40,6 +40,7 @@ use tonic::metadata::AsciiMetadataValue;
 use tonic::transport::channel::Channel;
 
 use crate::pipelines::executor::WatchNotify;
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::request_builder::RequestBuilder;
 use crate::servers::flight::v1::packets::DataPacket;
 
@@ -384,14 +385,12 @@ impl FlightSender {
     }
 
     #[async_backtrace::framed]
-    pub async fn send(&self, data: DataPacket) -> Result<()> {
-        if let Err(_cause) = self.tx.send(Ok(FlightData::try_from(data)?)).await {
-            return Err(ErrorCode::AbortedQuery(
-                "Aborted query, because the remote flight channel is closed.",
-            ));
-        }
-
-        Ok(())
+    pub async fn send(&self, data: DataPacket) -> Result<SendOutcome> {
+        let outcome = match self.tx.send(Ok(FlightData::try_from(data)?)).await {
+            Ok(()) => SendOutcome::Accepted,
+            Err(_) => SendOutcome::ReceiverClosed,
+        };
+        Ok(outcome)
     }
 
     pub fn close(&self) {

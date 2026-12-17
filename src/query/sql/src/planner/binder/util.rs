@@ -39,6 +39,46 @@ pub fn illegal_ident_name(ident_name: &str) -> bool {
         .any(|c| c == '\'' || c == '\"' || c == '\u{000C}' || c == '\u{0008}')
 }
 
+/// Hint for a query denied because a column is bound to a masking policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_masking_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    column: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    let column = QuotedIdent(column, quote);
+    format!(
+        "Column {column} of table {table} is bound to masking policy {policy_id}, which no longer exists. To remove the binding, run: ALTER TABLE {table} MODIFY COLUMN {column} UNSET MASKING POLICY"
+    )
+}
+
+/// Hint for a query denied because the table is bound to a row access policy that was dropped.
+/// Names are always quoted so the command can be run as shown.
+pub(crate) fn missing_row_access_policy_hint(
+    dialect: Dialect,
+    database: &str,
+    table: &str,
+    policy_id: u64,
+) -> String {
+    let quote = dialect.default_ident_quote();
+    let table = format!(
+        "{}.{}",
+        QuotedIdent(database, quote),
+        QuotedIdent(table, quote)
+    );
+    format!(
+        "Table {table} is bound to row access policy {policy_id}, which no longer exists. Query denied to prevent potential data leakage. To remove the binding, run: ALTER TABLE {table} DROP ALL ROW ACCESS POLICIES"
+    )
+}
+
 impl Binder {
     // Find all recursive cte scans
     #[allow(clippy::only_used_in_recursion)]
@@ -83,6 +123,38 @@ impl Binder {
     }
 }
 
+/// Normalize MySQL-style catalog and database identifiers.
+///
+/// This handles the special case where MySQL clients may emit `db`.``.`table`,
+/// where the empty middle segment should be treated as the absence of a catalog,
+/// and the first segment should be interpreted as the database name.
+///
+/// Returns: (Option<catalog_name>, Option<database_name>)
+/// - Empty string identifiers are filtered out (treated as None)
+/// - If database is None but catalog is Some, catalog is promoted to database
+pub(crate) fn normalize_mysql_catalog_database_pair(
+    name_resolution_ctx: &NameResolutionContext,
+    catalog: &Option<Identifier>,
+    database: &Option<Identifier>,
+) -> (Option<String>, Option<String>) {
+    // Normalize and filter out empty strings
+    let mut catalog_name = catalog
+        .as_ref()
+        .map(|ident| normalize_identifier(ident, name_resolution_ctx).name)
+        .filter(|name| !name.is_empty());
+    let mut database_name = database
+        .as_ref()
+        .map(|ident| normalize_identifier(ident, name_resolution_ctx).name)
+        .filter(|name| !name.is_empty());
+
+    // Handle MySQL's `db`.``.`table` syntax by promoting catalog to database
+    if database_name.is_none() && catalog_name.is_some() {
+        database_name = catalog_name.take();
+    }
+
+    (catalog_name, database_name)
+}
+
 pub struct TableIdentifier {
     catalog: Identifier,
     database: Identifier,
@@ -114,17 +186,43 @@ impl TableIdentifier {
         table: &Identifier,
         table_alias: &Option<TableAlias>,
     ) -> TableIdentifier {
-        // Use the common normalization logic to handle MySQL-style identifiers.
-        // This handles the special case: `db`.``.`table` -> database="db", catalog=current
-        let (catalog_name, database_name) =
-            binder.normalize_mysql_catalog_database_pair(catalog, database);
-
         let Binder {
             ctx,
             name_resolution_ctx,
             dialect,
+            definition_scope,
             ..
         } = binder;
+        let default_namespace = definition_scope
+            .namespace()
+            .cloned()
+            .unwrap_or_else(|| (ctx.get_current_catalog(), ctx.get_current_database()));
+        Self::new_in_namespace(
+            name_resolution_ctx,
+            *dialect,
+            default_namespace,
+            catalog,
+            database,
+            table,
+            table_alias,
+        )
+    }
+
+    /// Names the table as [`Self::new`] does, for a caller without a binder. An omitted catalog
+    /// or database is the one of `default_namespace`.
+    pub(crate) fn new_in_namespace(
+        name_resolution_ctx: &NameResolutionContext,
+        dialect: Dialect,
+        (default_catalog, default_database): (String, String),
+        catalog: &Option<Identifier>,
+        database: &Option<Identifier>,
+        table: &Identifier,
+        table_alias: &Option<TableAlias>,
+    ) -> TableIdentifier {
+        // Use the common normalization logic to handle MySQL-style identifiers.
+        // This handles the special case: `db`.``.`table` -> database="db", catalog=current
+        let (catalog_name, database_name) =
+            normalize_mysql_catalog_database_pair(name_resolution_ctx, catalog, database);
 
         // Reconstruct Identifier objects from the normalized names
         let catalog = match catalog_name {
@@ -136,11 +234,7 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: binder
-                    .definition_scope
-                    .namespace()
-                    .map(|(catalog, _)| catalog.clone())
-                    .unwrap_or_else(|| ctx.get_current_catalog()),
+                name: default_catalog,
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -154,11 +248,7 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: binder
-                    .definition_scope
-                    .namespace()
-                    .map(|(_, database)| database.clone())
-                    .unwrap_or_else(|| ctx.get_current_database()),
+                name: default_database,
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -177,7 +267,7 @@ impl TableIdentifier {
             database,
             table,
             table_alias: table_alias.clone(),
-            dialect: *dialect,
+            dialect,
             name_resolution_ctx: name_resolution_ctx.clone(),
         }
     }
@@ -246,5 +336,31 @@ impl TableIdentifier {
             }
             _ => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+
+    use super::missing_masking_policy_hint;
+    use super::missing_row_access_policy_hint;
+
+    #[test]
+    fn dangling_policy_hints_quote_names() {
+        let hint =
+            missing_masking_policy_hint(Dialect::PostgreSQL, "Db", "My-\"T\"", "Secret Col", 7);
+        assert!(
+            hint.ends_with(
+                r#"run: ALTER TABLE "Db"."My-""T""" MODIFY COLUMN "Secret Col" UNSET MASKING POLICY"#
+            ),
+            "{hint}"
+        );
+
+        let hint = missing_row_access_policy_hint(Dialect::MySQL, "db", "select", 8);
+        assert!(
+            hint.ends_with("run: ALTER TABLE `db`.`select` DROP ALL ROW ACCESS POLICIES"),
+            "{hint}"
+        );
     }
 }

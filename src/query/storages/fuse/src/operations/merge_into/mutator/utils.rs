@@ -18,11 +18,11 @@ use databend_common_expression::Expr;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Value;
-use databend_common_expression::eval_function;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 
 pub(crate) fn get_and(
     filter1: Value<BooleanType>,
@@ -30,16 +30,13 @@ pub(crate) fn get_and(
     func_ctx: &FunctionContext,
     rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
-    eval_function(
-        None,
-        "and",
+    local_fn!("and").eval(
         [
             (filter1.upcast(), DataType::Boolean),
             (filter2.upcast(), DataType::Boolean),
         ],
         func_ctx,
         rows,
-        &BUILTIN_FUNCTIONS,
     )
 }
 
@@ -48,14 +45,7 @@ pub(crate) fn get_not(
     func_ctx: &FunctionContext,
     rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
-    eval_function(
-        None,
-        "not",
-        [(filter.upcast(), DataType::Boolean)],
-        func_ctx,
-        rows,
-        &BUILTIN_FUNCTIONS,
-    )
+    local_fn!("not").eval([(filter.upcast(), DataType::Boolean)], func_ctx, rows)
 }
 
 pub(crate) fn get_or(
@@ -64,16 +54,13 @@ pub(crate) fn get_or(
     func_ctx: &FunctionContext,
     rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
-    eval_function(
-        None,
-        "or",
+    local_fn!("or").eval(
         [
             (filter1.upcast(), DataType::Boolean),
             (filter2.upcast(), DataType::Boolean),
         ],
         func_ctx,
         rows,
-        &BUILTIN_FUNCTIONS,
     )
 }
 

@@ -299,10 +299,30 @@ struct SizedChannel<S> {
     buffer: Mutex<SizedChannelBuffer>,
     notify_on_sent: Notify,
     notify_on_recv: Notify,
+    send_blocked: SendBlocked,
 
     is_plan_ready: WatchNotify,
     format_settings: Mutex<Option<OutputFormatSettings>>,
     spiller: Mutex<Option<S>>,
+}
+
+/// Since when the sender has waited for the receiver to free a full buffer, if it waits now.
+/// A query in that state cannot go on until the client reads a page.
+#[derive(Clone, Default)]
+pub struct SendBlocked(Arc<Mutex<Option<Instant>>>);
+
+impl SendBlocked {
+    pub fn since(&self) -> Option<Instant> {
+        *self.0.lock().unwrap()
+    }
+
+    fn start(&self) {
+        self.0.lock().unwrap().get_or_insert_with(Instant::now);
+    }
+
+    fn end(&self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 impl<S> SizedChannel<S>
@@ -313,6 +333,7 @@ where S: DataBlockSpill
             buffer: Mutex::new(SizedChannelBuffer::new(max_rows, page_rows)),
             notify_on_sent: Default::default(),
             notify_on_recv: Default::default(),
+            send_blocked: Default::default(),
             is_plan_ready: WatchNotify::new(),
             format_settings: Default::default(),
             spiller: Default::default(),
@@ -411,6 +432,10 @@ pub struct SizedChannelReceiver<S> {
 impl<S> SizedChannelReceiver<S>
 where S: DataBlockSpill
 {
+    pub fn send_blocked(&self) -> SendBlocked {
+        self.chan.send_blocked.clone()
+    }
+
     pub fn close(&mut self) -> Option<S> {
         {
             let mut buffer = self.chan.buffer.lock().unwrap();
@@ -559,13 +584,18 @@ where S: DataBlockSpill
                     loop {
                         let result = self.chan.buffer.lock().unwrap().try_add_page(to_add);
                         match result {
-                            Err(SendFail::Closed) => return Ok(false),
+                            Err(SendFail::Closed) => {
+                                self.chan.send_blocked.end();
+                                return Ok(false);
+                            }
                             Ok(_) => {
+                                self.chan.send_blocked.end();
                                 self.chan.notify_on_sent.notify_one();
                                 break;
                             }
                             Err(SendFail::Full { page, .. }) => {
                                 to_add = Page::Memory(page);
+                                self.chan.send_blocked.start();
                                 self.chan.notify_on_recv.notified().await;
                             }
                         }
@@ -818,6 +848,40 @@ mod tests {
         send_task.await.unwrap();
 
         assert_eq!(serializer.num_rows(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_blocked_while_buffer_full() {
+        let (mut sender, mut receiver) = sized_spsc::<MockSpiller>(2, 1);
+        let blocked = receiver.send_blocked();
+        let block = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![1])]);
+
+        // Two one-row pages fill the buffer, so the third send waits for the receiver.
+        let send_task = databend_common_base::runtime::spawn(async move {
+            sender.plan_ready(OutputFormatSettings::default(), None);
+            for _ in 0..3 {
+                sender.send(block.clone()).await.unwrap();
+            }
+            sender
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while blocked.since().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the sender did not wait on the full buffer");
+
+        let (serializer, _) = receiver
+            .next_page(&Wait::Deadline(Instant::now() + Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(serializer.num_rows(), 1);
+        let sender = send_task.await.unwrap();
+        assert!(blocked.since().is_none());
+
+        sender.finish();
+        let _ = receiver.close();
     }
 
     #[tokio::test(flavor = "multi_thread")]

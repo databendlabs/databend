@@ -1600,6 +1600,34 @@ async fn test_drop_warehouse_cluster_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_warehouses_of_tenant_with_prefixed_name() -> anyhow::Result<()> {
+    let lift = Duration::from_mins(30);
+    let (kv, warehouse_manager) = new_cluster_api(lift).await?;
+
+    // The name of this tenant starts with the name of the tenant of `warehouse_manager`.
+    let other_tenant = WarehouseMgr::create(kv.clone(), "test-tenant-id2", lift, &BUILD_INFO)?;
+    other_tenant
+        .start_node(system_managed_node(&GlobalUniq::unique()))
+        .await?;
+    other_tenant
+        .create_warehouse(String::from("test_warehouse"), vec![SelectedNode::Random(
+            None,
+        )])
+        .await?;
+    assert_eq!(other_tenant.list_warehouses().await?.len(), 1);
+
+    // Its warehouses are not listed,
+    assert_eq!(warehouse_manager.list_warehouses().await?, vec![]);
+
+    // and are not taken as unhealthy warehouses to recover when a node starts.
+    warehouse_manager
+        .start_node(system_managed_node(&GlobalUniq::unique()))
+        .await?;
+
+    Ok(())
+}
+
 fn system_managed_node(id: &str) -> NodeInfo {
     NodeInfo {
         id: id.to_string(),

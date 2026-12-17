@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use databend_common_exception::ErrorCode;
@@ -25,6 +26,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
@@ -51,6 +53,93 @@ pub struct MatchedEvaluator {
     pub update: Option<HashMap<FieldIndex, ScalarExpr>>,
 }
 
+impl MatchedEvaluator {
+    pub fn update_depends_on_other_rows(&self) -> bool {
+        self.update
+            .as_ref()
+            .is_some_and(|u| u.values().any(|rhs| rhs.depends_on_other_rows()))
+    }
+}
+
+/// Whether every matched clause has a row-local condition, so that the rows no clause takes can
+/// be filtered out before the matched rows are processed.
+pub fn all_matched_clauses_guarded(s: &MutationStrategy, evs: &[MatchedEvaluator]) -> bool {
+    use MutationStrategy::*;
+    let ok = matches!(s, MatchedOnly | MixedMatched);
+    let multi = evs.len() > 1;
+    ok && !evs.is_empty()
+        && evs.iter().all(|e| {
+            !e.update_depends_on_other_rows()
+                && e.condition
+                    .as_ref()
+                    .is_some_and(|c| !c.depends_on_other_rows() && (!multi || c.is_deterministic()))
+        })
+}
+
+/// Adds the columns the matched conditions read to `req` if the target columns among them are at
+/// most 8 fixed-size scalars, cheap to read in the target scan to filter the rows early.
+pub fn extend_required_eager_guard_columns(
+    metadata: &MetadataRef,
+    tid: usize,
+    evs: &[MatchedEvaluator],
+    req: &mut ColumnSet,
+) {
+    use DataType::*;
+    let mut cols = BTreeSet::new();
+    for c in evs.iter().filter_map(|e| e.condition.as_ref()) {
+        c.collect_used_columns(&mut cols);
+    }
+    let (mut extra, mut ok, meta) = (0usize, true, metadata.read());
+    for col in &cols {
+        if !req.contains(col)
+            && let ColumnEntry::BaseTableColumn(c) = meta.column(*col)
+            && c.table_index == tid
+        {
+            extra += 1;
+            let t = DataType::from(&c.data_type);
+            let t = t.remove_nullable();
+            ok &= matches!(t, Boolean | Number(_) | Date | Timestamp | Decimal(_));
+        }
+    }
+    if ok && extra <= 8 {
+        req.extend(cols);
+    }
+}
+
+/// Rewrites each matched target block once, keeping the updated rows in their block. Set by
+/// the binder when the setting `enable_mutation_in_place_update` is on and the mutation
+/// qualifies; `None` selects the RowFetch-based path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InPlaceUpdate {
+    /// The fields of `schema_with_stream()` that a matched clause assigns. An assignment of a
+    /// value the field already holds is dropped from the clauses and is not in the set.
+    pub update_set: BTreeSet<FieldIndex>,
+    /// The fields of the cluster key that a matched clause may change: assigned fields, and
+    /// stored computed fields that depend on one. A patched block in which one of them
+    /// changes is sorted again and gets new cluster statistics.
+    pub cluster_key_writes: BTreeSet<FieldIndex>,
+    pub dedup: DedupMode,
+}
+
+/// How rows that match one target row more than once are handled.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DedupMode {
+    /// Two updates, or an update and a delete, of one target row fail with error 1135. Two
+    /// deletes count once.
+    Error,
+    /// `UPDATE ... FROM` with `error_on_nondeterministic_update = 0`: each of these source
+    /// columns takes, per target row, the first non-NULL value among the matched rows, the
+    /// same as the `any()` rewrite of the RowFetch-based path.
+    AnyPerColumn { columns: Vec<Symbol> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLazyTable {
+    pub table_index: usize,
+    pub row_id_index: Symbol,
+    pub lazy_columns: ColumnSet,
+}
+
 #[derive(Clone)]
 pub struct Mutation {
     pub catalog_name: String,
@@ -71,6 +160,10 @@ pub struct Mutation {
     // when we use target table as build side or insert only, we will remove rowid columns.
     // also use for split
     pub row_id_index: Symbol,
+    /// Eligible MERGE source Fuse tables whose payload columns are fetched lazily via RowFetch
+    /// after the join (and matched guard filter), keeping only `_row_id` and join/guard columns
+    /// through the join build and shuffle.
+    pub source_lazy_tables: Vec<SourceLazyTable>,
     // an optimization:
     // if it's full_operation/mactehd only and we have only one update without condition here, we shouldn't run
     // evaluator, we can just do projection to get the right columns.But the limitation is below:
@@ -87,6 +180,7 @@ pub struct Mutation {
     pub truncate_table: bool,
     /// Present only for a MATERIALIZE TTL deletion. Rechecked after commit conflicts.
     pub expected_ttl: Option<String>,
+    pub in_place: Option<InPlaceUpdate>,
 }
 
 impl std::fmt::Debug for Mutation {
@@ -102,6 +196,7 @@ impl std::fmt::Debug for Mutation {
                 "can_try_update_column_only",
                 &self.can_try_update_column_only,
             )
+            .field("in_place", &self.in_place)
             .finish()
     }
 }
@@ -172,6 +267,56 @@ impl Mutation {
     pub fn schema(&self) -> DataSchemaRef {
         self.mutation_table_schema().unwrap()
     }
+
+    /// Replaces non-target columns in `required_columns` with those referenced by the
+    /// current MERGE clauses, preserving target table columns already required and
+    /// deferring `source_lazy_tables` payload columns in favor of their `_row_id`.
+    pub fn refresh_merge_required_columns(&mut self) {
+        debug_assert_eq!(self.mutation_type, MutationType::Merge);
+        let metadata = self.metadata.read();
+        let is_target_col =
+            |col| metadata.column(col).table_index() == Some(self.target_table_index);
+        self.required_columns.retain(|&col| is_target_col(col));
+
+        let mut clause_used = ColumnSet::new();
+        for evaluator in &self.matched_evaluators {
+            if let Some(condition) = &evaluator.condition {
+                condition.collect_used_columns(&mut clause_used);
+            }
+            if let Some(update) = &evaluator.update {
+                for expr in update.values() {
+                    expr.collect_used_columns(&mut clause_used);
+                }
+            }
+        }
+        for evaluator in &self.unmatched_evaluators {
+            if let Some(condition) = &evaluator.condition {
+                condition.collect_used_columns(&mut clause_used);
+            }
+            for expr in &evaluator.values {
+                expr.collect_used_columns(&mut clause_used);
+            }
+        }
+
+        let mut all_source_lazy = ColumnSet::new();
+        self.source_lazy_tables.retain_mut(|src| {
+            src.lazy_columns.retain(|col| clause_used.contains(col));
+            if src.lazy_columns.is_empty() {
+                return false;
+            }
+            all_source_lazy.extend(src.lazy_columns.iter().copied());
+            true
+        });
+
+        self.required_columns.extend(
+            clause_used
+                .into_iter()
+                .filter(|&col| !is_target_col(col) && !all_source_lazy.contains(&col)),
+        );
+        for src in &self.source_lazy_tables {
+            self.required_columns.insert(src.row_id_index);
+        }
+    }
 }
 
 impl Eq for Mutation {}
@@ -185,12 +330,14 @@ impl PartialEq for Mutation {
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
             && self.can_try_update_column_only == other.can_try_update_column_only
+            && self.in_place == other.in_place
     }
 }
 
 impl std::hash::Hash for Mutation {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.row_id_index.hash(state);
+        self.in_place.hash(state);
     }
 }
 

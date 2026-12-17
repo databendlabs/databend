@@ -34,22 +34,20 @@ use crate::binder::InternalColumnBinding;
 use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
+/// Whether `func_name` is a distance function that `try_rewrite_vector_function` may bind to
+/// the score of a vector index.
+pub(crate) fn is_vector_distance_function(func_name: &str) -> bool {
+    static VECTOR_FUNCTIONS: &[Ascii<&'static str>] = &[
+        Ascii::new("cosine_distance"),
+        Ascii::new("l1_distance"),
+        Ascii::new("l2_distance"),
+    ];
+    VECTOR_FUNCTIONS.contains(&Ascii::new(func_name))
+}
+
 impl<'a, A> TypeChecker<'a, A>
 where A: TypeCheckAdapter
 {
-    fn vector_functions() -> &'static [Ascii<&'static str>] {
-        static VECTOR_FUNCTIONS: &[Ascii<&'static str>] = &[
-            Ascii::new("cosine_distance"),
-            Ascii::new("l1_distance"),
-            Ascii::new("l2_distance"),
-        ];
-        VECTOR_FUNCTIONS
-    }
-
-    pub(super) fn is_vector_function(func_name: &str) -> bool {
-        Self::vector_functions().contains(&Ascii::new(func_name))
-    }
-
     fn try_fold_cast_to_vector(&self, expr: &ScalarExpr) -> Option<Vec<F32>> {
         if !(expr.evaluable() && expr.is_deterministic()) {
             return None;
@@ -68,7 +66,7 @@ where A: TypeCheckAdapter
     ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
         // Try rewrite vector distance function to vector score internal column,
         // so that the vector index can be used to accelerate the query.
-        if Self::is_vector_function(func_name) {
+        if is_vector_distance_function(func_name) {
             match args {
                 [
                     ScalarExpr::BoundColumnRef(BoundColumnRef {

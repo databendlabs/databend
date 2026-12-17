@@ -137,7 +137,7 @@ async fn test_serial_build_broadcast_keeps_non_broadcast_requirement() -> Result
     // would accept the replicated probe. It precedes the usual mark-join branch.
     assert_eq!(
         join.compute_required_prop_child(
-            ctx,
+            ctx.clone(),
             &RelExpr::with_p_expr(&expr),
             0,
             &RequiredProperty::default(),
@@ -145,6 +145,33 @@ async fn test_serial_build_broadcast_keeps_non_broadcast_requirement() -> Result
         .distribution,
         Distribution::NonBroadcast
     );
+
+    // Non-mark joins with a replicated probe and Serial build must fall back to
+    // Serial on both sides rather than broadcasting both sides or failing enforcement.
+    for join_type in [JoinType::Right, JoinType::Inner] {
+        let non_mark = Join {
+            join_type,
+            ..join.clone()
+        };
+        let nm_expr = PExpr::create_binary(
+            non_mark.clone(),
+            PExpr::create_unary(Exchange::Broadcast, PExpr::create_leaf(Scan::default())),
+            PExpr::create_unary(Exchange::Merge, PExpr::create_leaf(Scan::default())),
+        );
+        for child_idx in [0, 1] {
+            assert_eq!(
+                non_mark
+                    .compute_required_prop_child(
+                        ctx.clone(),
+                        &RelExpr::with_p_expr(&nm_expr),
+                        child_idx,
+                        &RequiredProperty::default(),
+                    )?
+                    .distribution,
+                Distribution::Serial
+            );
+        }
+    }
     Ok(())
 }
 

@@ -64,7 +64,7 @@ impl ContributorsTable {
             ..Default::default()
         };
 
-        let contributors = contributors
+        let contributors: Vec<_> = contributors
             .split_terminator(',')
             .map(|x| x.trim().to_string())
             .collect();

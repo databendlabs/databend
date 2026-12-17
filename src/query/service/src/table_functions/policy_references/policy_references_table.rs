@@ -54,12 +54,14 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::processor::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::kvapi::DirName;
 use databend_meta_client::kvapi::ListOptions;
 
 use crate::meta_service_error;
 use crate::sessions::TableContext;
+use crate::table_functions::table_visibility::check_table_visible;
 
 const POLICY_REFERENCES_FUNC: &str = "policy_references";
 const POLICY_REFERENCES_ENGINE: &str = "POLICY_REFERENCES";
@@ -357,6 +359,8 @@ async fn collect_policy_reference_rows(
                 }
             };
 
+            // Only report the tables the current user can see.
+            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
             let mut rows = Vec::new();
             for table_id in table_ids {
                 let Some(seq_meta) = catalog.get_table_meta_by_id(table_id).await? else {
@@ -372,8 +376,18 @@ async fn collect_policy_reference_rows(
                     continue;
                 };
 
-                let db_name = catalog.get_db_name_by_id(name_entry.data.db_id).await?;
+                let db_id = name_entry.data.db_id;
+                let db_name = catalog.get_db_name_by_id(db_id).await?;
                 let table_name = name_entry.data.table_name;
+                if !visibility_checker.check_table_visibility(
+                    &catalog.name(),
+                    &db_name,
+                    &table_name,
+                    db_id,
+                    table_id,
+                ) {
+                    continue;
+                }
                 let domain = if seq_meta.data.engine.eq_ignore_ascii_case("VIEW") {
                     "VIEW".to_string()
                 } else {
@@ -453,6 +467,27 @@ async fn collect_policy_reference_rows(
             } else {
                 "TABLE".to_string()
             };
+            // A temporary table belongs to the session that resolved it.
+            if !table.is_temp() {
+                let db_id = ctx
+                    .get_catalog(&catalog_name)
+                    .await?
+                    .get_database(&tenant, &db_name)
+                    .await?
+                    .get_db_info()
+                    .database_id
+                    .db_id;
+                check_table_visible(
+                    &ctx,
+                    &catalog_name,
+                    &db_name,
+                    db_id,
+                    &table_name,
+                    table.get_id(),
+                    &actual_domain.to_lowercase(),
+                )
+                .await?;
+            }
 
             if actual_domain != domain {
                 return Err(ErrorCode::BadArguments(format!(

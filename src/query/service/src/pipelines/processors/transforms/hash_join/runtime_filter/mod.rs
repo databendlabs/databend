@@ -20,7 +20,9 @@ mod local_builder;
 mod merge;
 mod packet;
 
+pub(crate) use builder::should_enable_runtime_filter;
 pub use convert::build_runtime_filter_infos;
+pub use convert::build_runtime_filter_infos_with_exact;
 pub use global::get_global_runtime_filter_packet;
 pub use interface::build_and_push_down_runtime_filter;
 pub use local_builder::RuntimeFilterLocalBuilder;

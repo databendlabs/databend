@@ -18,10 +18,12 @@ use std::collections::HashMap;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::add_sum_statistics;
 
 use crate::io::write::stream::ColumnNDVEstimator;
 use crate::io::write::stream::ColumnNDVEstimatorOps;
@@ -29,11 +31,15 @@ use crate::io::write::stream::ColumnStatisticsBuilder;
 use crate::io::write::stream::ColumnStatsOps;
 use crate::io::write::stream::create_column_ndv_estimator;
 use crate::io::write::stream::create_column_stats_builder;
+use crate::statistics::column_sums;
 use crate::statistics::traverse_values_dfs;
 
 pub struct ColumnStatisticsState {
     col_stats: HashMap<ColumnId, ColumnStatisticsBuilder>,
     distinct_columns: HashMap<ColumnId, ColumnNDVEstimator>,
+    /// The sums of the top-level integer and Decimal columns, `None` once one
+    /// overflows.
+    sums: HashMap<ColumnId, Option<Scalar>>,
 }
 
 impl ColumnStatisticsState {
@@ -58,6 +64,7 @@ impl ColumnStatisticsState {
         Self {
             col_stats,
             distinct_columns,
+            sums: HashMap::new(),
         }
     }
 
@@ -87,6 +94,17 @@ impl ColumnStatisticsState {
                     }
                 }
             }
+        }
+        for (column_id, sum) in column_sums(data_block, schema) {
+            self.sums
+                .entry(column_id)
+                .and_modify(|acc| {
+                    *acc = acc
+                        .take()
+                        .zip(sum.as_ref())
+                        .and_then(|(acc, sum)| add_sum_statistics(&acc, sum));
+                })
+                .or_insert(sum);
         }
         Ok(())
     }
@@ -119,6 +137,7 @@ impl ColumnStatisticsState {
                     col_stats.distinct_of_values = Some(1);
                 }
             }
+            col_stats.sum = self.sums.get(&id).cloned().flatten();
             statistics.insert(id, col_stats);
         }
         statistics

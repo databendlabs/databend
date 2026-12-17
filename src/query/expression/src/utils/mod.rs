@@ -38,13 +38,16 @@ use jsonb::keypath::OwnedKeyPaths;
 pub use self::column_from::*;
 use crate::BlockEntry;
 use crate::Column;
+use crate::ColumnRef;
 use crate::DataBlock;
 use crate::Evaluator;
+use crate::Expr;
 use crate::FunctionContext;
 use crate::FunctionRegistry;
 use crate::RawExpr;
 use crate::Scalar;
 use crate::Value;
+use crate::type_check::check_function;
 use crate::types::AnyType;
 use crate::types::DataType;
 use crate::types::Decimal;
@@ -89,29 +92,36 @@ pub fn eval_function(
     num_rows: usize,
     fn_registry: &FunctionRegistry,
 ) -> Result<(Value<AnyType>, DataType)> {
-    let (args, cols) = args
+    eval_function_call(span, args, func_ctx, num_rows, fn_registry, |args| {
+        check_function(span, fn_name, &[], args, fn_registry)
+    })
+}
+
+/// Evaluates the function call that `call` builds on `args` of `num_rows` rows, which it takes
+/// as column references to them.
+pub fn eval_function_call(
+    span: Span,
+    args: impl IntoIterator<Item = (Value<AnyType>, DataType)>,
+    func_ctx: &FunctionContext,
+    num_rows: usize,
+    fn_registry: &FunctionRegistry,
+    call: impl FnOnce(Vec<Expr>) -> Result<Expr>,
+) -> Result<(Value<AnyType>, DataType)> {
+    let (args, entries): (Vec<_>, Vec<_>) = args
         .into_iter()
         .enumerate()
-        .map(|(id, (val, ty))| {
-            (
-                RawExpr::ColumnRef {
-                    span,
-                    id,
-                    data_type: ty.clone(),
-                    display_name: String::new(),
-                },
-                BlockEntry::new(val, || (ty, num_rows)),
-            )
+        .map(|(id, (value, data_type))| {
+            let arg = Expr::ColumnRef(ColumnRef {
+                span,
+                id,
+                data_type: data_type.clone(),
+                display_name: String::new(),
+            });
+            (arg, BlockEntry::new(value, || (data_type, num_rows)))
         })
         .unzip();
-    let raw_expr = RawExpr::FunctionCall {
-        span,
-        name: fn_name.to_string(),
-        params: vec![],
-        args,
-    };
-    let expr = crate::type_check::check(raw_expr, fn_registry)?;
-    let block = DataBlock::new(cols, num_rows);
+    let expr = call(args)?;
+    let block = DataBlock::new(entries, num_rows);
     let evaluator = Evaluator::new(&block, func_ctx, fn_registry);
     Ok((evaluator.run(&expr)?, expr.data_type().clone()))
 }

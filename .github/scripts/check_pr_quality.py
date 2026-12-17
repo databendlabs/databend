@@ -29,6 +29,19 @@ MAX_LINE_CHARS = 2000
 MIN_REPEAT_LINE_CHARS = 40
 MAX_LINE_REPEATS = 4
 
+ALLOWED_H2_SECTIONS = frozenset(
+    {
+        "summary",
+        "tests",
+        "type of change",
+        "compatibility",
+        "harden review",
+        "ai assistance",
+    }
+)
+CHECKBOX_ONLY_SECTIONS = frozenset({"tests", "type of change", "compatibility"})
+HARDEN_SKILL_URL = "https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md"
+
 
 def strip_html_comments(text):
     return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
@@ -76,6 +89,77 @@ def summary_text(body):
     return strip_html_comments(match.group(1)).strip()
 
 
+def extract_h2_sections(body):
+    """Return ordered list of (heading_text, section_content) outside fenced code blocks."""
+    cleaned = re.sub(
+        r"<!--\s*Reviewable:start\s*-->.*?<!--\s*Reviewable:end\s*-->",
+        "",
+        body,
+        flags=re.DOTALL,
+    )
+    sections = []
+    current_heading = None
+    current_lines = []
+    in_fence = False
+    for line in strip_html_comments(cleaned).splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            if current_heading is not None:
+                current_lines.append(line)
+            continue
+        if not in_fence:
+            m = re.match(r"^##\s+(.+?)\s*$", line)
+            if m:
+                if current_heading is not None:
+                    sections.append((current_heading, "\n".join(current_lines)))
+                current_heading = m.group(1)
+                current_lines = []
+                continue
+        if current_heading is not None:
+            current_lines.append(line)
+    if current_heading is not None:
+        sections.append((current_heading, "\n".join(current_lines)))
+    return sections
+
+
+def validate_template_structure(body):
+    """Check allowed H2 headings, checkbox-only sections, and Harden Review link."""
+    problems = []
+    sections = extract_h2_sections(body)
+    extra_headings = [
+        heading
+        for heading, _ in sections
+        if heading.casefold() not in ALLOWED_H2_SECTIONS
+    ]
+    if extra_headings:
+        formatted = ", ".join(f"`## {h}`" for h in extra_headings)
+        problems.append(
+            f"unexpected top-level PR sections ({formatted}) - keep changes, "
+            "motivation, and details inside `## Summary` instead of adding new `##` sections"
+        )
+
+    for heading, content in sections:
+        key = heading.casefold()
+        if key in CHECKBOX_ONLY_SECTIONS:
+            non_checkbox = [
+                line.strip()
+                for line in content.splitlines()
+                if line.strip()
+                and not re.match(r"^-\s+\[[ xX]\]\s+", line.strip())
+            ]
+            if non_checkbox:
+                problems.append(
+                    f"`## {heading}` must contain only template checkboxes "
+                    f"(found extra line: \"{non_checkbox[0][:60]}\") - describe details in `## Summary`"
+                )
+        elif key == "harden review":
+            if HARDEN_SKILL_URL not in content:
+                problems.append(
+                    f"`## {heading}` must keep the visible Harden skill link ({HARDEN_SKILL_URL})"
+                )
+    return problems
+
+
 def validate_body(body):
     """Return a list of human-readable problems (empty when the body is fine)."""
     problems = []
@@ -119,6 +203,7 @@ def validate_body(body):
             "boilerplate is a sign of unfiltered generated output"
             % (MAX_LINE_REPEATS, dups[0][:60])
         )
+    problems.extend(validate_template_structure(body))
     return problems
 
 

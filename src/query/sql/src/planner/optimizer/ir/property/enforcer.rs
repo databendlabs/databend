@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use databend_common_expression::type_check::common_super_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
+use crate::ColumnSet;
 use crate::binder::wrap_cast;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::property::Distribution;
@@ -98,15 +99,47 @@ impl PropertyEnforcer {
     }
 
     /// Require and enforce physical property from a physical `PExpr`
-    #[recursive::recursive]
     pub fn require_property(&self, required: &RequiredProperty, s_expr: &PExpr) -> Result<PExpr> {
+        self.require_property_with_columns(required, s_expr, None)
+    }
+
+    /// Require and enforce physical property from a physical `PExpr`, propagating projected
+    /// required columns top-down so heuristic broadcast decisions charge only projected widths.
+    #[recursive::recursive]
+    pub fn require_property_with_columns(
+        &self,
+        required: &RequiredProperty,
+        s_expr: &PExpr,
+        required_columns: Option<&ColumnSet>,
+    ) -> Result<PExpr> {
+        let child_required: Vec<Option<ColumnSet>> = match required_columns {
+            None => vec![None; s_expr.arity()],
+            Some(req) => match s_expr.plan() {
+                PhysicalRelOperator::Sequence(_) => vec![None, Some(req.clone())],
+                PhysicalRelOperator::MaterializedCTE(_)
+                | PhysicalRelOperator::Mutation(_)
+                | PhysicalRelOperator::CompactBlock(_)
+                | PhysicalRelOperator::MutationSource(_) => vec![None; s_expr.arity()],
+                other => other
+                    .derive_children_required_columns(s_expr.arity(), req)
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+            },
+        };
         // First, we will require the child PExpr with input `RequiredProperty`.
         let children = s_expr
             .children()
-            .map(|child| Ok(Arc::new(self.require_property(required, child)?)))
+            .enumerate()
+            .map(|(idx, child)| {
+                let child_req = child_required.get(idx).and_then(|c| c.as_ref());
+                Ok(Arc::new(self.require_property_with_columns(
+                    required, child, child_req,
+                )?))
+            })
             .collect::<Result<Vec<_>>>()?;
 
-        let s_expr = PExpr::create(Arc::new(s_expr.plan().clone()), children, None, None, None);
+        let s_expr = PExpr::create(s_expr.plan.clone(), children, None, None, None);
         let rel_expr = RelExpr::with_p_expr(&s_expr);
 
         // Prepare containers for child properties
@@ -116,17 +149,21 @@ impl PropertyEnforcer {
 
         // Compute required properties for each child
         for index in 0..s_expr.arity() {
-            required_properties.push(rel_expr.compute_required_prop_child(
-                self.ctx.clone(),
-                index,
-                required,
-            )?);
+            let child_prop = match s_expr.plan() {
+                PhysicalRelOperator::Join(join) => join.compute_required_prop_child_with_columns(
+                    self.ctx.clone(),
+                    &rel_expr,
+                    index,
+                    required,
+                    required_columns,
+                )?,
+                _ => rel_expr.compute_required_prop_child(self.ctx.clone(), index, required)?,
+            };
+            required_properties.push(child_prop);
             physical_properties.push(rel_expr.derive_physical_prop_child(index)?);
         }
 
-        let plan = s_expr.plan.as_ref().clone();
-
-        if let PhysicalRelOperator::Join(_) = &plan {
+        if let PhysicalRelOperator::Join(_) = s_expr.plan() {
             let (probe_required_property, build_required_property) =
                 required_properties.split_at_mut(1);
 
@@ -154,6 +191,17 @@ impl PropertyEnforcer {
                         build_key_data_type.clone(),
                         cast_rules,
                     )
+                    .or_else(|| {
+                        (probe_key_data_type.is_nullable() != build_key_data_type.is_nullable())
+                            .then(|| {
+                                common_super_type(
+                                    probe_key_data_type.wrap_nullable(),
+                                    build_key_data_type.wrap_nullable(),
+                                    cast_rules,
+                                )
+                            })
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         ErrorCode::IllegalDataType(format!(
                             "Cannot find common type for probe key {:?} and build key {:?}",
@@ -175,7 +223,7 @@ impl PropertyEnforcer {
         // Enforce properties on children if needed
         for index in 0..s_expr.arity() {
             if required_properties[index].satisfied_by(&physical_properties[index]) {
-                children.push(Arc::new(s_expr.child(index)?.clone()));
+                children.push(s_expr.children[index].clone());
                 continue;
             }
 
@@ -185,7 +233,13 @@ impl PropertyEnforcer {
             children.push(Arc::new(enforced_child));
         }
 
-        Ok(PExpr::create(Arc::new(plan), children, None, None, None))
+        Ok(PExpr::create(
+            s_expr.plan.clone(),
+            children,
+            None,
+            None,
+            None,
+        ))
     }
 
     /// Try to enforce physical property from a physical `PExpr`

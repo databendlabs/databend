@@ -48,6 +48,7 @@ pub use materialized_view::MVSourceChange;
 pub use materialized_view::check_maintenance_target;
 pub use materialized_view::check_materialized_view_license;
 pub use materialized_view::check_policy_target_without_materialized_view;
+pub use materialized_view::check_table_options_target;
 pub use materialized_view::update_materialized_view_validity;
 pub use notification::get_notification_client_config;
 pub use query_log::InterpreterQueryLog;
@@ -55,6 +56,7 @@ pub use result_cache::result_cache_key;
 pub use stream::build_update_stream_reqs;
 pub(crate) use table::check_expected_table_id;
 pub use table::check_referenced_computed_columns;
+pub(crate) use table::requires_local_write;
 pub use table::stored_computed_column_references;
 pub use worker::get_worker_client_config;
 

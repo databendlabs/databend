@@ -335,3 +335,266 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
     assert_eq!(legacy_ref_count, 1);
     Ok(())
 }
+
+async fn wait_for_table_lock_waiter(
+    ctx: &Arc<QueryContext>,
+    table_id: u64,
+    waiter_query_id: &str,
+) -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use databend_common_catalog::table_context::TableContextTableAccess;
+    use databend_common_meta_app::schema::ListLockRevReq;
+    use databend_common_meta_app::schema::LockKey;
+
+    let catalog = ctx.get_catalog("default").await?;
+    let req = ListLockRevReq::new(LockKey::Table {
+        tenant: ctx.get_tenant(),
+        table_id,
+    });
+    for _ in 0..500 {
+        let revs = catalog.list_lock_revisions(req.clone()).await?;
+        if revs
+            .iter()
+            .any(|(_, meta)| meta.query_id == waiter_query_id)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!(
+        "query {} never entered table lock queue for table_id={}",
+        waiter_query_id,
+        table_id
+    )
+}
+
+// Pause VACUUM VIRTUAL COLUMN after collecting snapshot references while holding
+// the table lock, launch REFRESH VIRTUAL COLUMN concurrently, wait until refresh
+// is observably queued on the table lock in Meta, let vacuum finish its `_vb_v2`
+// sweep and release the lock, and verify with caches bypassed that every
+// committed `_vb_v2` sidecar exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep()
+-> anyhow::Result<()> {
+    use databend_common_catalog::lock::LockTableOption;
+    use databend_common_catalog::table_context::TableContextQueryIdentity;
+    use databend_common_storages_fuse::operations::cleanup_vacuum_virtual_column_files;
+    use databend_query::sessions::TableContextTableAccess;
+    use databend_query::sessions::TableContextTableManagement;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {db}.t_vac_race(id INT, v VARIANT) enable_virtual_column = false"
+        ))
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "INSERT INTO {db}.t_vac_race VALUES (1, '{{\"a\":1,\"b\":\"x\"}}'), (2, '{{\"a\":2,\"b\":\"y\"}}')"
+        ))
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "ALTER TABLE {db}.t_vac_race SET OPTIONS(enable_virtual_column = true)"
+        ))
+        .await?;
+
+    // 1. Vacuum acquires the table lock and collects snapshot-referenced segments
+    //    (currently 0 `_vb_v2` sidecars), then pauses before listing/deleting `_vb_v2/`.
+    let vacuum_ctx = fixture.new_query_ctx().await?;
+    let table_before = vacuum_ctx.get_table("default", &db, "t_vac_race").await?;
+    let table_id = table_before.get_id();
+    let lock_guard = vacuum_ctx
+        .clone()
+        .acquire_table_lock_by_id("default", table_id, &LockTableOption::LockWithRetry)
+        .await?;
+    assert!(
+        lock_guard.is_some(),
+        "table lock must be enabled by default"
+    );
+
+    let fuse_before = FuseTable::try_from_table(table_before.as_ref())?.clone();
+    let _referenced = fuse_before
+        .get_snapshot_referenced_segments(vacuum_ctx.clone(), |_| {})
+        .await?;
+
+    // 2. Start REFRESH VIRTUAL COLUMN concurrently and wait until its lock revision
+    //    is registered in Meta behind `vacuum_ctx`.
+    let refresh_ctx = fixture.new_query_ctx().await?;
+    let refresh_query_id = refresh_ctx.get_id();
+    let refresh_sql = format!("REFRESH VIRTUAL COLUMN FOR {db}.t_vac_race");
+    // Use Databend's GlobalIORuntime so worker threads inherit TestFixture's
+    // named GlobalInstance registry (unlike plain #[tokio::test] worker threads).
+    let refresh_handle = databend_common_base::runtime::GlobalIORuntime::instance()
+        .spawn(async move { execute_command(refresh_ctx, &refresh_sql).await });
+
+    wait_for_table_lock_waiter(&vacuum_ctx, table_id, &refresh_query_id).await?;
+    assert!(
+        !refresh_handle.is_finished(),
+        "refresh must remain blocked while vacuum holds the table lock"
+    );
+
+    // 3. Vacuum runs its `_vb_v2` sweep and releases the table lock.
+    cleanup_vacuum_virtual_column_files(vacuum_ctx.clone(), &fuse_before).await?;
+    drop(lock_guard);
+
+    // 4. Refresh now completes and publishes its snapshot; every committed sidecar must exist.
+    refresh_handle.await??;
+
+    let verify_ctx = fixture.new_query_ctx().await?;
+    verify_ctx.evict_table_from_cache("default", &db, "t_vac_race")?;
+    let table_after = verify_ctx.get_table("default", &db, "t_vac_race").await?;
+    let fuse_after = FuseTable::try_from_table(table_after.as_ref())?;
+    let dal = fuse_after.get_operator_ref();
+    let snap = fuse_after
+        .read_table_snapshot_with_policy(CachePolicy::BYPASS)
+        .await?
+        .expect("committed snapshot");
+    let seg_reader = SegmentInfoReader::new(fuse_after.get_operator(), table_after.schema());
+
+    let mut checked_sidecars = 0usize;
+    for (seg_loc, seg_ver) in &snap.segments {
+        let seg = seg_reader
+            .read(&(seg_loc.to_string(), *seg_ver), &CachePolicy::BYPASS)
+            .await?;
+        for bm in seg.block_metas()? {
+            let vbm = bm
+                .virtual_block_meta
+                .as_ref()
+                .expect("refreshed block must carry virtual_block_meta");
+            assert!(
+                dal.exists(&vbm.virtual_location.0).await?,
+                "committed sidecar {} was deleted by concurrent vacuum",
+                vbm.virtual_location.0
+            );
+            checked_sidecars += 1;
+        }
+    }
+    assert_eq!(checked_sidecars, 1);
+    Ok(())
+}
+
+// Verify both REFRESH VIRTUAL COLUMN and VACUUM VIRTUAL COLUMN pin their target
+// by table ID across lock acquisition: replacing the table name via RENAME TABLE
+// while the maintenance statement waits on the original table lock must abort
+// with "Maintenance target changed" without touching the replacement table's
+// snapshot or files.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replacement()
+-> anyhow::Result<()> {
+    use databend_common_catalog::lock::LockTableOption;
+    use databend_common_catalog::table_context::TableContextQueryIdentity;
+    use databend_query::sessions::TableContextTableAccess;
+    use databend_query::sessions::TableContextTableManagement;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for (idx, sql_template) in [
+        "REFRESH VIRTUAL COLUMN FOR {tbl}",
+        "VACUUM VIRTUAL COLUMN FROM {tbl}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let target = format!("t_pin_target_{idx}");
+        let moved = format!("t_pin_moved_{idx}");
+        let replacement = format!("t_pin_replacement_{idx}");
+
+        for tbl in [&target, &replacement] {
+            fixture
+                .execute_command(&format!(
+                    "CREATE TABLE {db}.{tbl}(id INT, v VARIANT) enable_virtual_column = false"
+                ))
+                .await?;
+            fixture
+                .execute_command(&format!(
+                    "INSERT INTO {db}.{tbl} VALUES (1, '{{\"k\":10}}')"
+                ))
+                .await?;
+            fixture
+                .execute_command(&format!(
+                    "ALTER TABLE {db}.{tbl} SET OPTIONS(enable_virtual_column = true)"
+                ))
+                .await?;
+        }
+
+        // Upload an unreferenced orphan file under replacement's `_vb_v2/` prefix so
+        // an unpinned vacuum redirected to `replacement` would visibly delete it.
+        let inspect_ctx = fixture.new_query_ctx().await?;
+        let target_tbl = inspect_ctx.get_table("default", &db, &target).await?;
+        let target_id = target_tbl.get_id();
+        let rep_tbl = inspect_ctx.get_table("default", &db, &replacement).await?;
+        let rep_id = rep_tbl.get_id();
+        let rep_fuse = FuseTable::try_from_table(rep_tbl.as_ref())?;
+        let rep_snap_before = rep_fuse
+            .read_table_snapshot_with_policy(CachePolicy::BYPASS)
+            .await?
+            .expect("replacement snapshot");
+        let rep_prefix = rep_fuse
+            .meta_location_generator()
+            .prefix()
+            .trim_start_matches('/')
+            .to_string();
+        let rep_orphan = format!("{rep_prefix}/{FUSE_TBL_VIRTUAL_BLOCK_PREFIX}/canary.parquet");
+        rep_fuse
+            .get_operator_ref()
+            .write(&rep_orphan, vec![0u8; 8])
+            .await?;
+
+        // Hold target's table lock, park maintenance on target_id, then swap replacement into target's name.
+        let holder_ctx = fixture.new_query_ctx().await?;
+        let guard = holder_ctx
+            .clone()
+            .acquire_table_lock_by_id("default", target_id, &LockTableOption::LockWithRetry)
+            .await?;
+        assert!(guard.is_some());
+
+        let maint_ctx = fixture.new_query_ctx().await?;
+        let maint_qid = maint_ctx.get_id();
+        let sql = sql_template.replace("{tbl}", &format!("{db}.{target}"));
+        let maint_handle = databend_common_base::runtime::GlobalIORuntime::instance()
+            .spawn(async move { execute_command(maint_ctx, &sql).await });
+
+        wait_for_table_lock_waiter(&holder_ctx, target_id, &maint_qid).await?;
+
+        fixture
+            .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
+            .await?;
+        fixture
+            .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
+            .await?;
+        drop(guard);
+
+        let err = maint_handle
+            .await?
+            .expect_err("maintenance must abort when target table ID changes across lock");
+        assert!(
+            err.message().contains("Maintenance target changed"),
+            "unexpected error: {err}"
+        );
+
+        let check_ctx = fixture.new_query_ctx().await?;
+        check_ctx.evict_table_from_cache("default", &db, &target)?;
+        let after_tbl = check_ctx.get_table("default", &db, &target).await?;
+        assert_eq!(after_tbl.get_id(), rep_id);
+        let after_fuse = FuseTable::try_from_table(after_tbl.as_ref())?;
+        let rep_snap_after = after_fuse
+            .read_table_snapshot_with_policy(CachePolicy::BYPASS)
+            .await?
+            .expect("replacement snapshot after abort");
+        assert_eq!(
+            rep_snap_after.snapshot_id, rep_snap_before.snapshot_id,
+            "replacement snapshot must remain untouched"
+        );
+        assert!(
+            after_fuse.get_operator_ref().exists(&rep_orphan).await?,
+            "replacement files must remain untouched"
+        );
+    }
+    Ok(())
+}

@@ -120,7 +120,7 @@ impl<'s> SelectItems<'s> {
     /// The pre-aggregate form of the item at `position` if it is bound.
     pub(crate) fn bound_form(&self, position: usize) -> Option<ScalarExpr> {
         match (&self.exprs.item(position).source, self.form(position)) {
-            (SelectItemSource::Star(scalar), _) => Some(scalar.clone()),
+            (SelectItemSource::Star { scalar, .. }, _) => Some(scalar.clone()),
             (SelectItemSource::Expr { .. }, ItemForm::Bound(scalar)) => Some(scalar.clone()),
             (SelectItemSource::Expr { .. }, _) => None,
         }

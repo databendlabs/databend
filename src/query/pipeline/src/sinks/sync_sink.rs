@@ -25,6 +25,10 @@ use crate::core::Processor;
 
 pub trait Sink: Send {
     const NAME: &'static str;
+    /// Whether `on_finish` still runs when the sink is dropped before its input finished,
+    /// as when the pipeline aborts on an error. A sink that publishes or commits what it
+    /// consumed in `on_finish` sets this to false, so a failed statement changes nothing.
+    const CALL_ON_FINISH_ON_ERROR: bool = true;
 
     fn on_start(&mut self) -> Result<()> {
         Ok(())
@@ -48,7 +52,7 @@ pub struct Sinker<T: Sink + 'static> {
 impl<T: Sink + 'static> Drop for Sinker<T> {
     fn drop(&mut self) {
         drop_guard(move || {
-            if !self.called_on_finish {
+            if !self.called_on_finish && T::CALL_ON_FINISH_ON_ERROR {
                 self.called_on_finish = true;
                 let _ = self.inner.on_finish();
             }
@@ -122,6 +126,61 @@ impl<T: Sink + 'static> Processor for Sinker<T> {
             self.inner.on_finish()?;
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use databend_common_exception::Result;
+    use databend_common_expression::DataBlock;
+
+    use super::Sink;
+    use super::Sinker;
+    use crate::core::InputPort;
+
+    struct CountFinish<const ON_ERROR: bool>(Arc<AtomicUsize>);
+
+    impl<const ON_ERROR: bool> Sink for CountFinish<ON_ERROR> {
+        const NAME: &'static str = "CountFinish";
+        const CALL_ON_FINISH_ON_ERROR: bool = ON_ERROR;
+
+        fn on_finish(&mut self) -> Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn consume(&mut self, _: DataBlock) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The number of `on_finish` calls of a sink, dropped once its input `finished` or before.
+    fn finish_calls<const ON_ERROR: bool>(finished: bool) -> Result<usize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let input = InputPort::create();
+        let mut sinker = Sinker::create(input.clone(), CountFinish::<ON_ERROR>(calls.clone()));
+        // `on_start`, then `on_finish`: there is no block to consume.
+        sinker.process()?;
+        if finished {
+            sinker.process()?;
+        }
+        drop(sinker);
+        Ok(calls.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn test_drop_before_finish_follows_call_on_finish_on_error() -> Result<()> {
+        // Dropped before the input finished, as when the pipeline aborts.
+        assert_eq!(finish_calls::<true>(false)?, 1);
+        assert_eq!(finish_calls::<false>(false)?, 0);
+        // A finished sink runs `on_finish` once, whatever the constant.
+        assert_eq!(finish_calls::<true>(true)?, 1);
+        assert_eq!(finish_calls::<false>(true)?, 1);
         Ok(())
     }
 }

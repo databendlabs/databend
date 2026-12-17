@@ -52,6 +52,7 @@ impl Binder {
 
         impl Visitor for PolicyVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, ErrorCode> {
                 match expr {

@@ -1,3 +1,7 @@
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 create or replace table covering_top_n (id int, v vector(4), vector index vi(v) distance='l2');
 

@@ -1,0 +1,69 @@
+{
+  "module": "ExplicitTxn",
+  "constants": {
+    "MaxStmts": 5,
+    "MaxRetries": 2,
+    "LostReply": false,
+    "DetectOwnCommit": false,
+    "DdlCommitsFirst": true
+  },
+  "invariants": [
+    "TypeOK",
+    "Atomic",
+    "NoPublishWhileOpen",
+    "CommitClears",
+    "ErrorMeansNotCommitted"
+  ],
+  "matrix": {
+    "MaxStmts": [
+      4,
+      6
+    ],
+    "MaxRetries": [
+      0,
+      2
+    ]
+  },
+  "cases": {
+    "finding_lost_reply_reports_error_after_commit": {
+      "constants": {
+        "LostReply": true
+      },
+      "violation": "ErrorMeansNotCommitted"
+    },
+    "candidate_fix_detect_own_commit": {
+      "constants": {
+        "LostReply": true,
+        "DetectOwnCommit": true
+      }
+    },
+    "observation_ddl_ends_failed_txn": {
+      "invariants": [
+        "TypeOK",
+        "FailedTxnBlocksStatements"
+      ],
+      "violation": "FailedTxnBlocksStatements"
+    },
+    "witness_commit_rebuilt_after_other_commit": {
+      "witness": "NeverRebuiltCommit"
+    }
+  },
+  "scope": [
+    "One session runs MaxStmts in {4,6} statements: BEGIN, a successful write, a failing statement, COMMIT, ROLLBACK or a DDL that is not allowed in a multi-statement transaction. Another session commits to the same table once, at any time.",
+    "Rows stand for a transaction's buffered table changes; segment diffs, statistics, streams, copied files, deferred purges and post-commit hooks are not modeled. COMMIT of a multi-table transaction is one atomic request, so one table is enough for atomicity.",
+    "commit_with_backoff: one atomic CAS per attempt; on mismatch try_rebuild_req applies the diff to the latest snapshot, which ensure_segments_unique rejects when the diff is already there. MaxRetries in {0,2}. The timestamp checks of the rebuild are in tla/vacuum_commit.",
+    "LostReply (environment, off by default) is the same lost-reply-then-retry case as in tla/fuse_commit.",
+    "The HTTP txn_state handoff to the client is modeled in tla/http_query_lifecycle (PR #21317) and is not repeated here."
+  ],
+  "source_map": {
+    "Begin,Rollback": "src/query/service/src/interpreters/interpreter_txn_begin.rs, interpreter_txn_abort.rs; src/query/storages/common/session/src/transaction.rs::TxnManager::begin, clear",
+    "WriteOk,StmtErr": "TxnManager buffers (update_multi_table_meta), set_fail from src/query/service/src/servers/http/v1/query/execute_state.rs and src/query/service/src/servers/mysql/writers/query_result_writer.rs",
+    "Commit,Ddl": "src/query/service/src/interpreters/interpreter.rs::auto_commit_if_not_allowed_in_transaction; interpreter_txn_commit.rs::commit_transaction (ClearTxnManagerGuard)",
+    "CommitTry,CommitLost,Rebuild": "src/query/storages/fuse/src/retry/commit.rs::commit_with_backoff, try_rebuild_req; retry/diff.rs::SegmentsDiff::apply"
+  },
+  "audit": [
+    "et-01 (current code, no lost reply): Atomic, NoPublishWhileOpen, CommitClears and ErrorMeansNotCommitted hold.",
+    "et-02 (finding, LostReply): COMMIT reports an error after Meta applied it: the rebuilt request finds its own segments in the latest snapshot and fails ensure_segments_unique. Same cause as fc-02; not fixed in this PR.",
+    "et-03 (observation): a DDL in a failed transaction ends it and then runs, because auto_commit_if_not_allowed_in_transaction commits (here: clears) the transaction before the Fail check. PostgreSQL would reject the DDL. This matches Databend's rule that DDL ends the current transaction, so it is recorded, not changed."
+  ]
+}

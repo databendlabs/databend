@@ -56,6 +56,7 @@ use crate::binder::bind_query::ExpressionScanContext;
 use crate::binder::parse_file_format;
 use crate::binder::show::get_show_options;
 use crate::binder::util::illegal_ident_name;
+use crate::binder::util::normalize_mysql_catalog_database_pair;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::ScanRequiredColumns;
@@ -115,6 +116,47 @@ pub struct Binder {
     pub enable_materialized_view_rewrite: bool,
 
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
+}
+
+/// Rejects `unquoted_ident_case_sensitive = 1` with `quoted_ident_case_sensitive = 0`.
+///
+/// In that combination a quoted identifier is matched less strictly than an unquoted
+/// one: `DIV` names `DIV`, but `"DIV"` names `div`. No other database works this way,
+/// and SQL text that code writes from resolved names cannot always be read back as the
+/// same names, so the combination is not supported. Statements that inspect or change
+/// settings still run, so that a session can leave the combination.
+pub(crate) fn check_supported_ident_case_settings(
+    ctx: &dyn TableContext,
+    stmt: &Statement,
+) -> Result<()> {
+    if is_settings_statement(stmt) {
+        return Ok(());
+    }
+    let settings = ctx.get_settings();
+    if settings.get_unquoted_ident_case_sensitive()?
+        && !settings.get_quoted_ident_case_sensitive()?
+        && !settings.get_allow_unsupported_ident_case_settings()?
+    {
+        return Err(ErrorCode::InvalidArgument(
+            "unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 is not \
+             supported: a quoted identifier would be matched less strictly than an unquoted \
+             one. Migrate by hand: choose a supported combination of these settings, and \
+             rename the objects that cannot be named with it. Setting \
+             allow_unsupported_ident_case_settings = 1 skips this check, but the behavior is \
+             then undefined, with no guarantee across versions.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_settings_statement(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::SetStmt { .. }
+        | Statement::UnSetStmt { .. }
+        | Statement::ShowSettings { .. } => true,
+        Statement::StatementWithSettings { stmt, .. } => is_settings_statement(stmt),
+        _ => false,
+    }
 }
 
 impl Binder {
@@ -187,6 +229,7 @@ impl Binder {
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn bind(mut self, stmt: &Statement) -> Result<Plan> {
+        check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
         let start = Instant::now();
         self.ctx
             .set_status_info("[SQL-BINDER] Binding SQL statement");
@@ -1009,38 +1052,6 @@ impl Binder {
             .build()
     }
 
-    /// Normalize MySQL-style catalog and database identifiers.
-    ///
-    /// This handles the special case where MySQL clients may emit `db`.``.`table`,
-    /// where the empty middle segment should be treated as the absence of a catalog,
-    /// and the first segment should be interpreted as the database name.
-    ///
-    /// Returns: (Option<catalog_name>, Option<database_name>)
-    /// - Empty string identifiers are filtered out (treated as None)
-    /// - If database is None but catalog is Some, catalog is promoted to database
-    pub(crate) fn normalize_mysql_catalog_database_pair(
-        &self,
-        catalog: &Option<Identifier>,
-        database: &Option<Identifier>,
-    ) -> (Option<String>, Option<String>) {
-        // Normalize and filter out empty strings
-        let mut catalog_name = catalog
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-        let mut database_name = database
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-
-        // Handle MySQL's `db`.``.`table` syntax by promoting catalog to database
-        if database_name.is_none() && catalog_name.is_some() {
-            database_name = catalog_name.take();
-        }
-
-        (catalog_name, database_name)
-    }
-
     /// Normalize [[<catalog>].<database>].<object>
     /// object like table, view ...
     pub fn normalize_object_identifier_triple(
@@ -1050,7 +1061,7 @@ impl Binder {
         object: &Identifier,
     ) -> (String, String, String) {
         let (catalog_name, database_name) =
-            self.normalize_mysql_catalog_database_pair(catalog, database);
+            normalize_mysql_catalog_database_pair(&self.name_resolution_ctx, catalog, database);
 
         let catalog_name = catalog_name.unwrap_or_else(|| self.ctx.get_current_catalog());
         let database_name = database_name.unwrap_or_else(|| self.ctx.get_current_database());

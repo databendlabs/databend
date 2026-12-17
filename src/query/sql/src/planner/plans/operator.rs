@@ -255,6 +255,191 @@ impl Operator for RelOperator {
     }
 }
 
+impl RelOperator {
+    /// Derive required columns for each child of this logical operator given `parent_required`.
+    /// Mirrors `PhysicalRelOperator::derive_children_required_columns` so logical optimizers
+    /// (DPhyp, `RuleCommuteJoin`) can compute accurate projected row widths.
+    pub fn derive_children_required_columns(
+        &self,
+        arity: usize,
+        parent_required: &ColumnSet,
+    ) -> Vec<ColumnSet> {
+        if arity == 0 {
+            return vec![];
+        }
+
+        let mut child_required: Vec<ColumnSet> =
+            (0..arity).map(|_| parent_required.clone()).collect();
+
+        match self {
+            RelOperator::EvalScalar(eval_scalar) => {
+                let req = &mut child_required[0];
+                for item in &eval_scalar.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            RelOperator::Filter(filter) => {
+                let req = &mut child_required[0];
+                for predicate in &filter.predicates {
+                    predicate.collect_used_columns(req);
+                }
+            }
+            RelOperator::Aggregate(agg) => {
+                let req = &mut child_required[0];
+                for item in &agg.group_items {
+                    req.insert(item.index);
+                    item.scalar.collect_used_columns(req);
+                }
+                for item in &agg.aggregate_functions {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            RelOperator::Window(window) => {
+                let req = &mut child_required[0];
+                for item in &window.arguments {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for item in &window.partition_by {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for item in &window.order_by {
+                    item.order_by_item.scalar.collect_used_columns(req);
+                    req.insert(item.order_by_item.index);
+                }
+            }
+            RelOperator::WindowGroup(window_group) => {
+                let req = &mut child_required[0];
+                for window in &window_group.windows {
+                    req.remove(&window.index);
+                }
+                for item in &window_group.scalar_items {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for window in &window_group.windows {
+                    for item in &window.arguments {
+                        item.scalar.collect_used_columns(req);
+                        req.insert(item.index);
+                    }
+                    for item in &window.partition_by {
+                        item.scalar.collect_used_columns(req);
+                        req.insert(item.index);
+                    }
+                    for item in &window.order_by {
+                        item.order_by_item.scalar.collect_used_columns(req);
+                        req.insert(item.order_by_item.index);
+                    }
+                }
+            }
+            RelOperator::Sort(sort) => {
+                let req = &mut child_required[0];
+                for item in &sort.items {
+                    req.insert(item.index);
+                }
+            }
+            RelOperator::TopN(top_n) => {
+                let req = &mut child_required[0];
+                for item in &top_n.items {
+                    req.insert(item.index);
+                }
+            }
+            RelOperator::Join(join) => {
+                let (left, right) = join.derive_children_required_columns(parent_required);
+                child_required[0] = left;
+                child_required[1] = right;
+            }
+            RelOperator::UnionAll(union_all) => {
+                let (left_required, right_required) = if !union_all.cte_scan_names.is_empty() {
+                    let left: ColumnSet = union_all
+                        .left_outputs
+                        .iter()
+                        .map(|(index, _)| *index)
+                        .collect();
+                    let right: ColumnSet = union_all
+                        .right_outputs
+                        .iter()
+                        .map(|(index, _)| *index)
+                        .collect();
+                    (left, right)
+                } else {
+                    let offset_indices: Vec<usize> = (0..union_all.left_outputs.len())
+                        .filter(|index| parent_required.contains(&union_all.output_indexes[*index]))
+                        .collect();
+
+                    if offset_indices.is_empty() {
+                        (
+                            union_all
+                                .left_outputs
+                                .first()
+                                .map(|(index, _)| ColumnSet::from([*index]))
+                                .unwrap_or_default(),
+                            union_all
+                                .right_outputs
+                                .first()
+                                .map(|(index, _)| ColumnSet::from([*index]))
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        offset_indices.iter().fold(
+                            (ColumnSet::default(), ColumnSet::default()),
+                            |(mut left, mut right), &index| {
+                                left.insert(union_all.left_outputs[index].0);
+                                right.insert(union_all.right_outputs[index].0);
+                                (left, right)
+                            },
+                        )
+                    }
+                };
+                child_required[0] = left_required;
+                child_required[1] = right_required;
+            }
+            RelOperator::ProjectSet(project_set) => {
+                let req = &mut child_required[0];
+                for item in &project_set.srfs {
+                    item.scalar.collect_used_columns(req);
+                }
+            }
+            RelOperator::Udf(udf) => {
+                let req = &mut child_required[0];
+                for item in &udf.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            RelOperator::AsyncFunction(async_func) => {
+                let req = &mut child_required[0];
+                for item in &async_func.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            RelOperator::Scan(_)
+            | RelOperator::DummyTableScan(_)
+            | RelOperator::ConstantTableScan(_)
+            | RelOperator::CacheScan(_)
+            | RelOperator::RecursiveCteScan(_)
+            | RelOperator::CompactBlock(_)
+            | RelOperator::MutationSource(_)
+            | RelOperator::MaterializedCTERef(_)
+            | RelOperator::Sequence(_)
+            | RelOperator::MaterializedCTE(_)
+            | RelOperator::Mutation(_)
+            | RelOperator::ExpressionScan(_)
+            | RelOperator::Limit(_) => {}
+        }
+
+        child_required
+    }
+}
+
 impl_try_from_rel_operator! {
     Scan,
     Join,
@@ -414,6 +599,200 @@ impl PhysicalRelOperator {
             scalar.collect_subquery(&mut subqueries);
         }
         subqueries
+    }
+
+    /// Derive the required columns for each child of this physical operator given
+    /// `parent_required`. Shared by physical plan column pruning and Cascades
+    /// top-down required-column propagation for broadcast byte budgeting.
+    pub fn derive_children_required_columns(
+        &self,
+        arity: usize,
+        parent_required: &ColumnSet,
+    ) -> Vec<ColumnSet> {
+        if arity == 0 {
+            return vec![];
+        }
+
+        let mut child_required: Vec<ColumnSet> =
+            (0..arity).map(|_| parent_required.clone()).collect();
+
+        match self {
+            PhysicalRelOperator::EvalScalar(eval_scalar) => {
+                let req = &mut child_required[0];
+                for item in &eval_scalar.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            PhysicalRelOperator::Filter(filter) => {
+                let req = &mut child_required[0];
+                for predicate in &filter.predicates {
+                    predicate.collect_used_columns(req);
+                }
+            }
+            PhysicalRelOperator::Aggregate(physical) => {
+                let agg = &physical.aggregate;
+                let req = &mut child_required[0];
+                for item in &agg.group_items {
+                    req.insert(item.index);
+                    item.scalar.collect_used_columns(req);
+                }
+                for item in &agg.aggregate_functions {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            PhysicalRelOperator::Window(window) => {
+                let req = &mut child_required[0];
+                for item in &window.arguments {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for item in &window.partition_by {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for item in &window.order_by {
+                    item.order_by_item.scalar.collect_used_columns(req);
+                    req.insert(item.order_by_item.index);
+                }
+            }
+            PhysicalRelOperator::WindowGroup(window_group) => {
+                let req = &mut child_required[0];
+                for window in &window_group.windows {
+                    req.remove(&window.index);
+                }
+                for item in &window_group.scalar_items {
+                    item.scalar.collect_used_columns(req);
+                    req.insert(item.index);
+                }
+                for window in &window_group.windows {
+                    for item in &window.arguments {
+                        item.scalar.collect_used_columns(req);
+                        req.insert(item.index);
+                    }
+                    for item in &window.partition_by {
+                        item.scalar.collect_used_columns(req);
+                        req.insert(item.index);
+                    }
+                    for item in &window.order_by {
+                        item.order_by_item.scalar.collect_used_columns(req);
+                        req.insert(item.order_by_item.index);
+                    }
+                }
+            }
+            PhysicalRelOperator::Sort(sort) => {
+                let req = &mut child_required[0];
+                for item in &sort.items {
+                    req.insert(item.index);
+                }
+            }
+            PhysicalRelOperator::TopN(top_n) => {
+                let req = &mut child_required[0];
+                for item in &top_n.items {
+                    req.insert(item.index);
+                }
+            }
+            PhysicalRelOperator::Join(join) => {
+                let (left, right) = join.derive_children_required_columns(parent_required);
+                child_required[0] = left;
+                child_required[1] = right;
+            }
+            PhysicalRelOperator::UnionAll(union_all) => {
+                let (left_required, right_required) = if !union_all.cte_scan_names.is_empty() {
+                    let left: ColumnSet = union_all
+                        .left_outputs
+                        .iter()
+                        .map(|(index, _)| *index)
+                        .collect();
+                    let right: ColumnSet = union_all
+                        .right_outputs
+                        .iter()
+                        .map(|(index, _)| *index)
+                        .collect();
+
+                    (left, right)
+                } else {
+                    let offset_indices: Vec<usize> = (0..union_all.left_outputs.len())
+                        .filter(|index| parent_required.contains(&union_all.output_indexes[*index]))
+                        .collect();
+
+                    if offset_indices.is_empty() {
+                        (
+                            union_all
+                                .left_outputs
+                                .first()
+                                .map(|(index, _)| ColumnSet::from([*index]))
+                                .unwrap_or_default(),
+                            union_all
+                                .right_outputs
+                                .first()
+                                .map(|(index, _)| ColumnSet::from([*index]))
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        offset_indices.iter().fold(
+                            (ColumnSet::default(), ColumnSet::default()),
+                            |(mut left, mut right), &index| {
+                                left.insert(union_all.left_outputs[index].0);
+                                right.insert(union_all.right_outputs[index].0);
+                                (left, right)
+                            },
+                        )
+                    }
+                };
+                child_required[0] = left_required;
+                child_required[1] = right_required;
+            }
+            PhysicalRelOperator::Exchange(
+                Exchange::NodeToNodeHash(exprs) | Exchange::GlobalHash(exprs),
+            ) => {
+                let req = &mut child_required[0];
+                for expr in exprs {
+                    expr.collect_used_columns(req);
+                }
+            }
+            PhysicalRelOperator::ProjectSet(project_set) => {
+                let req = &mut child_required[0];
+                for item in &project_set.srfs {
+                    item.scalar.collect_used_columns(req);
+                }
+            }
+            PhysicalRelOperator::Udf(udf) => {
+                let req = &mut child_required[0];
+                for item in &udf.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            PhysicalRelOperator::AsyncFunction(async_func) => {
+                let req = &mut child_required[0];
+                for item in &async_func.items {
+                    if parent_required.contains(&item.index) {
+                        item.scalar.collect_used_columns(req);
+                    }
+                }
+            }
+            PhysicalRelOperator::Scan(_)
+            | PhysicalRelOperator::DummyTableScan(_)
+            | PhysicalRelOperator::ConstantTableScan(_)
+            | PhysicalRelOperator::CacheScan(_)
+            | PhysicalRelOperator::RecursiveCteScan(_)
+            | PhysicalRelOperator::CompactBlock(_)
+            | PhysicalRelOperator::MutationSource(_)
+            | PhysicalRelOperator::MaterializedCTERef(_)
+            | PhysicalRelOperator::Sequence(_)
+            | PhysicalRelOperator::MaterializedCTE(_)
+            | PhysicalRelOperator::Mutation(_)
+            | PhysicalRelOperator::ExpressionScan(_)
+            | PhysicalRelOperator::Limit(_)
+            | PhysicalRelOperator::Exchange(_) => {}
+        }
+
+        child_required
     }
 }
 

@@ -309,8 +309,6 @@ impl FuseTable {
     ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>)>> {
         let start = Instant::now();
 
-        ctx.set_status_info("[FUSE-RECLUSTER] Starting recluster operation");
-
         if self.cluster_key_id().is_none() {
             return Ok(None);
         }
@@ -328,10 +326,8 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let mutator = Arc::new(
-            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-                .with_vector_full_pass(carry.vector_full_pass.clone()),
-        );
+        let mut mutator = ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
+            .with_vector_full_pass(carry.vector_full_pass.clone());
 
         // Carry is tied to the current cluster key because cached block metas
         // may be normalized during candidate probing.
@@ -345,6 +341,7 @@ impl FuseTable {
                 mutator.properties.cluster_key_info.cluster_key_id(),
             );
             carry.scan_cursor = 0;
+            carry.range_exhausted_cursor = None;
             carry.pending.clear();
         }
         carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
@@ -354,10 +351,15 @@ impl FuseTable {
         // LIMIT is applied to scan/window sizing, not task selection. It is a
         // soft scan bound because recluster still keeps a minimum candidate window.
         let chunk_size = segment_limit.max(max_threads * 4);
-        // LIMIT also caps one candidate window; select_segments treats this as
-        // a soft upper bound when hotspot blocks are inseparable.
         let max_seg_num =
             segment_limit.min((max_threads * 2).max(DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW));
+        // Only scalar Linear uses shared placement. Range builds a separate mutator
+        // and keeps its fixed windows and wave budgets.
+        let cap = segment_limit.min(MAX_SEGMENT_LOCATIONS_PER_CLAIM);
+        if mutator.task_budget.is_some() && cap > max_seg_num {
+            mutator.properties.max_window_segments = Some(cap);
+        }
+        let mutator = Arc::new(mutator);
 
         // Snapshot index for carry validation and task materialization.
         let live_segments = snapshot
@@ -462,7 +464,6 @@ impl FuseTable {
             let mut scan_had_compact_segments = false;
 
             if !scan_locations.is_empty() {
-                let scan_segments = scan_locations.len();
                 if recluster_segment_pruner.is_none() {
                     recluster_segment_pruner = Some(Self::create_recluster_segment_pruner(
                         &ctx,
@@ -489,15 +490,18 @@ impl FuseTable {
                 )
                 .await?;
 
+                let pct = if number_segments > 0 {
+                    scan_end as f64 * 100.0 / number_segments as f64
+                } else {
+                    100.0
+                };
                 let status = format!(
-                    "[FUSE-RECLUSTER] Scanned segment range: scan_start={} scan_end={} scanned_segments={} probe_segments={} segment_progress={}/{} elapsed={:?}",
-                    scan_start,
-                    scan_end,
-                    scan_segments,
-                    probe_segments.len(),
+                    "[FUSE-RECLUSTER] stage=scan | segs={}/{} ({:.1}%) probe={} | elapsed={}s",
                     scan_end,
                     number_segments,
-                    start.elapsed()
+                    pct,
+                    probe_segments.len(),
+                    start.elapsed().as_secs()
                 );
                 ctx.set_status_info(&status);
 
@@ -525,7 +529,9 @@ impl FuseTable {
                     let decode_semaphore = decode_semaphore
                         .get_or_insert_with(|| Arc::new(Semaphore::new(max_threads * 2)))
                         .clone();
-                    let mut segment_windows = segment_windows.into_iter();
+                    // Bound concurrent decoding when windows grow, always admitting one.
+                    let probe_segments = probe_parallelism * max_seg_num * 2;
+                    let mut segment_windows = segment_windows.into_iter().peekable();
                     while early_accept_count < mutator.max_tasks {
                         // Early accepts are competitors, not resource reservations.
                         // Each window may propose a complete executor-feasible batch.
@@ -534,10 +540,17 @@ impl FuseTable {
                             |budget| budget.max_tasks(),
                         );
 
-                        let batch = segment_windows
-                            .by_ref()
-                            .take(probe_parallelism)
-                            .collect::<Vec<_>>();
+                        let mut batch = Vec::with_capacity(probe_parallelism);
+                        let mut segments = 0;
+                        while let Some(window) = segment_windows.next_if(|window| {
+                            batch.is_empty()
+                                || batch.len() < probe_parallelism
+                                    && (mutator.properties.max_window_segments.is_none()
+                                        || segments + window.len() <= probe_segments)
+                        }) {
+                            segments += window.len();
+                            batch.push(window);
+                        }
                         if batch.is_empty() {
                             break;
                         }
@@ -688,6 +701,7 @@ impl FuseTable {
             // Step 5: stable range, advance to the next scan range.
             carry.pending.clear();
             carry.scan_cursor = scan_end;
+            carry.range_exhausted_cursor = None;
             debug!(
                 "recluster: candidate stable range advanced next_scan_start={} number_segments={}",
                 scan_end, number_segments,
@@ -716,10 +730,6 @@ impl FuseTable {
             block_count = parts.tasks.iter().map(|task| task.parts.len()).sum::<usize>();
             "Recluster planned"
         );
-        ctx.set_status_info(&format!(
-            "[FUSE-RECLUSTER] Task planning completed: elapsed={:?}",
-            elapsed_time,
-        ));
         metrics_inc_recluster_build_task_milliseconds(elapsed_time.as_millis() as u64);
         metrics_inc_recluster_segment_nums_scheduled(recluster_seg_num);
 

@@ -61,7 +61,6 @@ where A: TypeCheckAdapter
         let func_ctx = adapter.function_context()?;
         let dialect = adapter.sql_dialect()?;
         Ok(Self {
-            inherited_folding_policy: None,
             bind_context,
             adapter,
             dialect,
@@ -82,6 +81,7 @@ where A: TypeCheckAdapter
             lambda_params: Vec::new(),
             require_context_independent: false,
             binding_table_key: false,
+            binding_udf_body: false,
         })
     }
 

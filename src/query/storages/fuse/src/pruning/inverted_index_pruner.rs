@@ -22,6 +22,7 @@ use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
+use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use lindera::dictionary::UserDictionary;
@@ -79,6 +80,7 @@ pub struct InvertedIndexPruner {
 impl InvertedIndexPruner {
     pub fn try_create(
         dal: Operator,
+        read_settings: ReadSettings,
         cache_policy: CachePolicy,
         push_down: &Option<PushDownInfo>,
     ) -> Result<Option<Arc<InvertedIndexPruner>>> {
@@ -93,6 +95,7 @@ impl InvertedIndexPruner {
             let index_name = inverted_index_info.index_name.clone();
             let index_version = inverted_index_info.index_version.clone();
             let reader = InvertedIndexReader::create(dal, cache_policy, has_score, prepared.warmup)
+                .with_read_settings(read_settings)
                 .with_top_k(
                     push_down
                         .as_ref()

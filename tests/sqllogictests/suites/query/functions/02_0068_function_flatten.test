@@ -49,7 +49,7 @@ select * from flatten(input => parse_json('{"a":1, "b":[77,88], "c": {"d":"X"}}'
 ----
 
 
-query TI
+query TT
 SELECT srf, get(5)(srf) AS val FROM (SELECT flatten(parse_json('{"a":1}')) AS srf) AS t;
 ----
 (1,"a","a",NULL,1,{"a":1}) 1

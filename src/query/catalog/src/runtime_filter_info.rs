@@ -25,9 +25,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use databend_common_expression::ColumnId;
+use databend_common_exception::Result;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::Bitmap;
+use databend_common_expression::*;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -159,6 +161,11 @@ pub trait RuntimeScanFilter: Send + Sync {
     fn should_prune(&self, stats: RuntimeScanStatistics) -> bool;
 
     fn recheck_notified(&self) -> RuntimeScanFilterFuture;
+
+    /// Snapshot before execution, for a fixed row predicate on the preferred key.
+    fn initial_boundary(&self) -> Option<Scalar> {
+        None
+    }
 
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {
         None
@@ -373,6 +380,10 @@ impl RuntimeScanFilter for RuntimeTopNFilter {
         self.boundary.recheck.notified()
     }
 
+    fn initial_boundary(&self) -> Option<Scalar> {
+        self.boundary.boundary()
+    }
+
     fn preferred_order(&self) -> Option<RuntimeScanOrder> {
         Some(RuntimeScanOrder {
             column_id: self.column_id,
@@ -447,8 +458,27 @@ impl RuntimeFilterInfo {
     }
 
     pub fn is_blooms_empty(&self) -> bool {
-        self.filters.iter().all(|entry| entry.bloom.is_none())
+        self.filters
+            .iter()
+            .all(|e| e.bloom.is_none() && e.exact.is_none())
     }
+}
+
+pub trait ExactKeyFilter: Send + Sync {
+    fn filter_columns(&self, probe_columns: &[Column], num_rows: usize) -> Result<Bitmap>;
+}
+
+#[derive(Clone)]
+pub struct RuntimeFilterExact {
+    pub probe_exprs: Vec<Expr<String>>,
+    pub covered_filter_ids: Vec<usize>,
+    pub filter: Arc<dyn ExactKeyFilter>,
+}
+
+#[derive(Clone)]
+pub struct ExactRuntimeFilterTarget {
+    pub anchor_filter_id: usize,
+    pub exact: RuntimeFilterExact,
 }
 
 #[derive(Clone)]
@@ -456,6 +486,7 @@ pub struct RuntimeFilterEntry {
     pub id: usize,
     pub probe_expr: Expr<String>,
     pub bloom: Option<RuntimeFilterBloom>,
+    pub exact: Option<RuntimeFilterExact>,
     pub inlist: Option<Expr<String>>,
     pub inlist_value_count: usize,
     pub min_max: Option<Expr<String>>,

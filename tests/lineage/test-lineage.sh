@@ -187,6 +187,33 @@ wait_for_lineage \
     "SELECT count(*) FROM system_history.lineage_history WHERE target_database = 'lineage_history_legacy' AND target_name = 'legacy_dt' AND lineage_kind = 'CREATE_DYNAMIC_TABLE' AND query_info['backfilled_at'] IS NOT NULL" \
     "Refreshed legacy dynamic table lineage"
 
+# Lineage keeps log_history as its source table, but system history is off, so user queries
+# must not read it. Lineage itself kept transforming above, so internal jobs still can.
+expect_failed_query() {
+    local sql="$1"
+    local expected="$2"
+    local settings="${3:-}"
+    local response
+
+    [ -n "$settings" ] || settings='{}'
+    response=$(curl -fsS -u root: -XPOST "http://localhost:8000/v1/query" \
+        -H 'Content-Type: application/json' \
+        -d "$(jq -nc --arg sql "$sql" --argjson settings "$settings" \
+            '{sql: $sql, session: {settings: $settings}, pagination: {wait_time_secs: 10}}')")
+    if [ "$(echo "$response" | jq -r '.state')" != "Failed" ] \
+        || ! echo "$response" | jq -r '.error.message' | grep -q "$expected"; then
+        echo "Expected '$sql' to fail with '$expected'"
+        echo "$response"
+        exit 1
+    fi
+}
+expect_failed_query "SELECT count(*) FROM system_history.log_history" "is invisible"
+expect_failed_query "CREATE TABLE lineage_history_readiness.log_clone CLONE system_history.log_history" \
+    "is invisible" '{"enable_experimental_clone_table": "1"}'
+# REPORT ISSUE captures logs while planning, which must not count as an internal history job.
+expect_failed_query "REPORT ISSUE SELECT count(*) FROM system_history.log_history" \
+    "Plan statement Export Not Supported"
+
 bash ./tests/lineage/test_external_catalog_fields.sh
 run_lineage_suite check 8000
 

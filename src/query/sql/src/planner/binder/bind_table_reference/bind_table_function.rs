@@ -146,6 +146,7 @@ impl Binder {
             params,
             named_params,
             &self.subquery_executor,
+            &self.definition_scope,
         )?;
 
         let tenant = self.ctx.get_tenant();

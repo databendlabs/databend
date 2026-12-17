@@ -36,6 +36,7 @@ use databend_common_sql::plans::Mutation;
 use databend_common_sql::plans::Plan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_meta_client::types::MatchSeq;
@@ -198,6 +199,13 @@ impl Interpreter for AddTableColumnInterpreter {
                 )));
             }
 
+            // The rows of the snapshot do not store the new column and read its default.
+            // Only now is that known: a summary without statistics of a column can also
+            // come from blocks that store it without them.
+            let new_column_defaults =
+                ColumnDefaults::of_fields(self.ctx.clone(), &table_info.meta.schema, |f| {
+                    f.name() == field.name()
+                });
             commit_table_meta(
                 &self.ctx,
                 tbl.as_ref(),
@@ -206,6 +214,7 @@ impl Interpreter for AddTableColumnInterpreter {
                 |snapshot_opt, _| {
                     if let Some(snapshot) = snapshot_opt {
                         snapshot.schema = table_info.meta.schema.as_ref().clone();
+                        new_column_defaults.complete_new_columns(&mut snapshot.summary);
                     }
                 },
             )

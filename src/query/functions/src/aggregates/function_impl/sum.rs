@@ -480,6 +480,17 @@ where
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let mut builder = NumberType::<R>::downcast_builder(builder);
+        states.for_each_state::<Self>(None, |state| {
+            builder.push_item(NumberType::<R>::to_scalar_ref(&state.value));
+        })
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -488,6 +499,13 @@ where
         let value = NumberType::<R>::try_downcast_scalar(&value)?;
         self.value += NumberType::<R>::to_owned_scalar(value);
         Ok(())
+    }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        merge_serialized_field::<Self, NumberType<R>>(input, |state, value| state.value += value)
     }
 }
 
@@ -609,6 +627,18 @@ where T: Decimal + std::ops::AddAssign
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let mut builder = DecimalType::<T>::downcast_builder(builder);
+        states.for_each_state::<Self>(None, |state| {
+            let value = T::from_u64_array(state.value);
+            builder.push_item(DecimalType::<T>::to_scalar_ref(&value));
+        })
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -616,6 +646,15 @@ where T: Decimal + std::ops::AddAssign
     ) -> Result<()> {
         let value = DecimalType::<T>::try_downcast_scalar(&value)?;
         self.add(value, &())
+    }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        try_merge_serialized_field::<Self, DecimalType<T>>(input, |state, value| {
+            state.add(value, &())
+        })
     }
 }
 
@@ -634,6 +673,32 @@ fn decimal_sum_overflow<T: Decimal>(sum: T) -> ErrorCode {
 #[derive(Default)]
 pub struct AggregateIntervalSumState {
     value: months_days_micros,
+}
+
+/// `lhs + rhs` component-wise, or an error when a component overflows.
+#[inline]
+fn checked_interval_add(
+    lhs: months_days_micros,
+    rhs: months_days_micros,
+) -> Result<months_days_micros> {
+    let months = lhs.months().checked_add(rhs.months());
+    let days = lhs.days().checked_add(rhs.days());
+    let micros = lhs.microseconds().checked_add(rhs.microseconds());
+    match (months, days, micros) {
+        (Some(months), Some(days), Some(micros)) => {
+            Ok(months_days_micros::new(months, days, micros))
+        }
+        _ => Err(interval_sum_overflow()),
+    }
+}
+
+/// Kept out of line: building the error is never on the hot path.
+#[cold]
+#[inline(never)]
+fn interval_sum_overflow() -> ErrorCode {
+    ErrorCode::Overflow(
+        "Interval overflow: the months, days or microseconds of the sum are out of range",
+    )
 }
 
 impl AggregateIntervalSumState {
@@ -659,16 +724,14 @@ impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
         // Intervals keep months, days and microseconds as separate components: a
         // month is not a fixed number of days, so folding through `total_micros`
         // would normalise 1 month to 30 days and lose the calendar semantics.
-        self.value += value;
+        self.value = checked_interval_add(self.value, value)?;
         Ok(())
     }
 
     fn merge(&mut self, rhs: &Self) -> Result<()> {
-        // Asymmetric with `add` on purpose: merging two already-accumulated
-        // states folds the components into a single microsecond total, matching
-        // the v1 `IntervalSumState` behaviour the goldenfiles encode.
-        let res = self.value.total_micros() + rhs.value.total_micros();
-        self.value = months_days_micros(res as i128);
+        // Component-wise as in `add`, so that the sum does not depend on how the
+        // rows are split into partial states.
+        self.value = checked_interval_add(self.value, rhs.value)?;
         Ok(())
     }
 
@@ -691,6 +754,17 @@ impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        let mut builder = IntervalType::downcast_builder(builder);
+        states.for_each_state::<Self>(None, |state| {
+            builder.push_item(IntervalType::to_scalar_ref(&state.value));
+        })
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -700,6 +774,15 @@ impl UnaryState<IntervalType, IntervalType> for AggregateIntervalSumState {
         // Deserialising yields a peer state, so this goes through `merge` rather
         // than `add`, mirroring v1's `batch_merge`.
         self.merge(&Self { value })
+    }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        try_merge_serialized_field::<Self, IntervalType>(input, |state, value| {
+            state.merge(&Self { value })
+        })
     }
 }
 

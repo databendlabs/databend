@@ -44,6 +44,7 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_storages_parquet::ReadSettings;
 use databend_common_storages_parquet::parquet_reader::RowGroupCore;
 use databend_common_storages_parquet::parquet_reader::row_group::get_ranges;
+use databend_storages_common_blocks::trusted_utf8_schema;
 use fastrace::Span;
 use fastrace::future::FutureExt;
 use opendal::Buffer;
@@ -598,8 +599,9 @@ impl SpillsDataReader {
             .zip(schema_descr.root_schema().get_fields())
             .map(|(field, column)| field.as_ref().clone().with_name(column.name()))
             .collect::<Vec<_>>();
+        // Spill files are written by Databend: their strings are read without UTF-8 validation.
         let field_levels = parquet_to_arrow_field_levels(
-            schema_descr,
+            &trusted_utf8_schema(schema_descr)?,
             ProjectionMask::all(),
             Some(&Fields::from(hint)),
         )?;

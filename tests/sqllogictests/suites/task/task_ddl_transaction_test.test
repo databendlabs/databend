@@ -56,7 +56,7 @@ ALTER TASK transactionTask MODIFY AS BEGIN
                                          ABORT;
                                        END;
 
-query S
+query T
 select SPLIT(definition, '\n') from system.tasks where name = 'transactionTask'
 ----
 ["BEGIN","SELECT 2024;","BEGIN;","MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE *;","DELETE FROM t WHERE c = ';';","ABORT;","END;"]
@@ -78,7 +78,7 @@ CREATE TASK nestedModifyAsTask
     SELECT 4;
   END;
 
-query S
+query T
 select SPLIT(definition, '\n') from system.tasks where name = 'nestedModifyAsTask'
 ----
 ["BEGIN","SELECT 1;","ALTER TASK target_a MODIFY AS SELECT 2;","ALTER TASK target_b MODIFY AS SELECT 3;","SELECT 4;","END;"]
@@ -91,7 +91,7 @@ ALTER TASK nestedModifyAsTask MODIFY AS BEGIN
     SELECT 8;
   END;
 
-query S
+query T
 select SPLIT(definition, '\n') from system.tasks where name = 'nestedModifyAsTask'
 ----
 ["BEGIN","SELECT 5;","ALTER TASK target_a MODIFY AS SELECT 6;","ALTER TASK target_b MODIFY AS SELECT 7;","SELECT 8;","END;"]

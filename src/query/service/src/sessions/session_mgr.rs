@@ -87,6 +87,10 @@ impl SessionManager {
         GlobalInstance::get()
     }
 
+    pub fn try_instance() -> Option<Arc<SessionManager>> {
+        GlobalInstance::try_get()
+    }
+
     #[async_backtrace::framed]
     pub async fn create_session(&self, typ: SessionType) -> Result<Session> {
         self.create_session_with_conn_id(typ, None).await
@@ -300,7 +304,9 @@ impl SessionManager {
             let active_sessions = active_sessions.read().values().cloned().collect::<Vec<_>>();
             for weak_ptr in &active_sessions {
                 if let Some(active_session) = weak_ptr.upgrade() {
-                    active_session.force_kill_session();
+                    active_session.force_kill_session(ErrorCode::ServerShutdown(
+                        "Query interrupted because the server is shutting down",
+                    ));
                 }
             }
         }
@@ -533,7 +539,7 @@ impl SessionManager {
             };
 
             if query_id == &session_query_id {
-                session.force_kill_query(ErrorCode::AbortedQuery(
+                session.force_kill_query(ErrorCode::QueryKilledForMemory(
                     "Query interrupted due to memory contention.",
                 ));
                 return true;

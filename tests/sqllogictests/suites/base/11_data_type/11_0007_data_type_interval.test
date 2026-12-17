@@ -31,13 +31,13 @@ skipif mysql
 query ?
 select sum(c) from t;
 ----
-9385:01:01.000001
+1 year 1 month 1 day 1:01:01.000001
 
 skipif mysql
 query ?
 select sum(c) from t where c <= interval '1 day';
 ----
-25:01:01.000001
+1 day 1:01:01.000001
 
 statement ok
 drop table t;

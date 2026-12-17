@@ -49,7 +49,7 @@ WHERE new_blocks.block_location IS NULL
 ----
 0
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_metadata_only WHERE d > 2.00 ORDER BY d LIMIT 2
 ----
 3.00 DECIMAL(15, 2) NULL
@@ -58,7 +58,7 @@ SELECT d, typeof(d) FROM decimal_metadata_only WHERE d > 2.00 ORDER BY d LIMIT 2
 statement ok
 INSERT INTO decimal_metadata_only VALUES (5.00), (6.00)
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_metadata_only WHERE d >= 4.00
 ----
 4.00 DECIMAL(15, 2) NULL
@@ -108,7 +108,7 @@ WHERE new_blocks.block_location IS NULL
 ----
 0
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_vector_cluster_key WHERE d >= 2.00
 ----
 2.00 DECIMAL(15, 2) NULL
@@ -165,7 +165,7 @@ WHERE new_blocks.block_location IS NULL
 ----
 0
 
-query II rowsort
+query IR rowsort
 SELECT i, d FROM decimal_historical_cluster_key WHERE d >= 2.00
 ----
 2 2.00
@@ -216,7 +216,7 @@ JOIN fuse_block('default', 'decimal_hilbert_cluster_key') new_blocks
 ----
 0
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_hilbert_cluster_key WHERE d >= 2.00
 ----
 2.00 DECIMAL(15, 2) NULL
@@ -245,7 +245,7 @@ SELECT block_location FROM fuse_block('default', 'decimal_derived_cluster_key')
 statement ok
 ALTER TABLE decimal_derived_cluster_key MODIFY COLUMN d DECIMAL(18, 0)
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_derived_cluster_key
 ----
 1 DECIMAL(18, 0) NULL
@@ -290,7 +290,7 @@ JOIN fuse_block('default', 'decimal_type_dependent_cluster_key') new_blocks
 ----
 0
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_type_dependent_cluster_key
 ----
 1.00 DECIMAL(15, 2) NULL
@@ -383,7 +383,7 @@ WHERE new_blocks.block_location IS NULL
 ----
 0
 
-query IT rowsort
+query RT rowsort
 SELECT d, typeof(d) FROM decimal_stale_scale_stats
 ----
 1.000 DECIMAL(15, 3) NULL

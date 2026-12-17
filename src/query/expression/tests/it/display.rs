@@ -27,6 +27,8 @@ use databend_common_expression::RawExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::type_check;
+use databend_common_expression::types::timestamp::TIMESTAMP_MAX;
+use databend_common_expression::types::timestamp::TIMESTAMP_MIN;
 use databend_common_expression::types::*;
 use databend_common_expression_test_support::parse_raw_expr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -326,6 +328,75 @@ fn test_folded_float_sql_round_trip() {
         let folded = folded.as_constant().unwrap();
         let (text, restored) = sql_round_trip(folded.scalar.clone(), folded.data_type.clone());
         assert_eq!(restored, folded.scalar, "{sql} -> `{text}`");
+    }
+}
+
+/// A stored DEFAULT is parsed again by every reader with its own session time zone,
+/// so a timestamp must name its offset to rebind to the same instant in each of them.
+#[test]
+fn test_timestamp_to_sql_string_ignores_session_time_zone() {
+    let ts_type = TimestampType::data_type();
+    let cases = [
+        (
+            Scalar::Timestamp(1_704_067_200_000_000),
+            ts_type.clone(),
+            "'2024-01-01 00:00:00.000000+00:00'",
+        ),
+        (
+            Scalar::Timestamp(TIMESTAMP_MIN),
+            ts_type.clone(),
+            "'0000-12-31 00:00:00.000000+00:00'",
+        ),
+        (
+            Scalar::Timestamp(TIMESTAMP_MAX),
+            ts_type.clone(),
+            "'9999-12-31 23:59:59.999999+00:00'",
+        ),
+        (
+            Scalar::Array(TimestampType::from_data(vec![0, 946_684_800_000_000])),
+            DataType::Array(Box::new(ts_type.clone())),
+            "['1970-01-01 00:00:00.000000+00:00', '2000-01-01 00:00:00.000000+00:00']",
+        ),
+        (
+            Scalar::Tuple(vec![
+                Scalar::Timestamp(-1),
+                Scalar::Number(NumberScalar::Int32(1)),
+            ]),
+            DataType::Tuple(vec![ts_type, Int32Type::data_type()]),
+            "('1969-12-31 23:59:59.999999+00:00', 1)",
+        ),
+    ];
+    for tz in [
+        "UTC",
+        "Asia/Shanghai",
+        "America/Los_Angeles",
+        "Pacific/Kiritimati",
+    ] {
+        let func_ctx = FunctionContext {
+            tz: tz.parse().unwrap(),
+            ..FunctionContext::default()
+        };
+        for (scalar, data_type, expected) in &cases {
+            let sql = Expr::<usize>::Constant(Constant {
+                span: None,
+                scalar: scalar.clone(),
+                data_type: data_type.clone(),
+            })
+            .to_sql_string();
+            assert_eq!(sql, *expected);
+
+            let raw_expr = parse_raw_expr(
+                &format!("CAST({sql} AS {data_type})"),
+                &[],
+                &BUILTIN_FUNCTIONS,
+            );
+            let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).unwrap();
+            let restored = ConstantFolder::fold(Cow::Owned(expr), &func_ctx, &BUILTIN_FUNCTIONS).0;
+            let restored = restored
+                .as_constant()
+                .unwrap_or_else(|| panic!("`{sql}` does not fold to a constant in {tz}"));
+            assert_eq!(&restored.scalar, scalar, "`{sql}` in {tz}");
+        }
     }
 }
 

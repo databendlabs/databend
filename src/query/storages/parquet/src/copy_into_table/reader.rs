@@ -35,7 +35,7 @@ use crate::parquet_reader::policy::ReadPolicyBuilder;
 use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
-use crate::schema::arrow_to_table_schema;
+use crate::schema::arrow_to_load_schema;
 
 pub struct RowGroupReaderForCopy {
     row_group_reader_builder: Box<dyn ReadPolicyBuilder>,
@@ -75,8 +75,9 @@ impl RowGroupReaderForCopy {
     ) -> Result<RowGroupReaderForCopy> {
         let arrow_schema = infer_schema_with_extension(file_metadata)?;
         let schema_descr = file_metadata.schema_descr_ptr();
-        let parquet_table_schema = Arc::new(arrow_to_table_schema(
+        let parquet_table_schema = Arc::new(arrow_to_load_schema(
             &arrow_schema,
+            &output_schema,
             case_sensitive,
             use_logic_type,
         )?);

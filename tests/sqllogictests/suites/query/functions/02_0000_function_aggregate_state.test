@@ -457,3 +457,145 @@ from (
 );
 ----
 1 4326
+
+# Vectorized serialize / merge_serialized coverage:
+# mixed empty/non-empty nullable groups, Const states, all-NULL states, Decimal overflow,
+# avg, min/max/any, arg_min/arg_max, bool_and/bool_or, retention, string_agg.
+query RRTIRTTBB
+select round(avg_merge(sa_i), 2),
+       avg_merge(sa_d),
+       max_merge(smx_s),
+       min_merge(smn_i),
+       min_merge(smn_d),
+       arg_max_merge(samx),
+       array_sort(split(string_agg_merge(ssa), ',')),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select number % 4 as g,
+           avg_state(if(number % 4 = 1, NULL, number::int64)) as sa_i,
+           avg_state(if(number % 4 = 1, NULL, to_decimal(number, 20, 2))) as sa_d,
+           max_state(if(number % 4 = 1, NULL, concat('s_', lpad(number::string, 2, '0')))) as smx_s,
+           min_state(if(number % 4 = 1, NULL, number::int64)) as smn_i,
+           min_state(if(number % 4 = 1, NULL, to_decimal(number, 20, 2))) as smn_d,
+           arg_max_state(if(number % 4 = 1, NULL, concat('a_', number::string)), if(number % 4 = 1, NULL, number::int64)) as samx,
+           string_agg_state(if(number % 4 = 1, NULL, number::string), ',') as ssa,
+           bool_and_state(if(number % 4 = 1, NULL, number > 0)) as sba,
+           bool_or_state(if(number % 4 = 1, NULL, number > 5)) as sbo
+    from numbers(8)
+    group by g
+);
+----
+3.67 3.6666 s_07 0 0.00 a_7 ["0","2","3","4","6","7"] 0 1
+
+query T
+select retention_merge(sr)
+from (
+    select number % 3 as g,
+           retention_state(number = 0, number = 4, number = 99) as sr
+    from numbers(6)
+    group by g
+);
+----
+[1,1,0]
+
+# All-NULL partial states must short-circuit cleanly and return NULL (or 0 for count).
+query IRITITBB
+select sum_merge(ss),
+       avg_merge(sa),
+       count_merge(sc),
+       min_merge(smn),
+       max_merge(smx),
+       arg_min_merge(samin),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select number % 2 as g,
+           sum_state(if(number >= 0, NULL, number::int64)) as ss,
+           avg_state(if(number >= 0, NULL, number::int64)) as sa,
+           count_state(if(number >= 0, NULL, number::int64)) as sc,
+           min_state(if(number >= 0, NULL, 'x')) as smn,
+           max_state(if(number >= 0, NULL, number::int64)) as smx,
+           arg_min_state(if(number >= 0, NULL, 'x'), if(number >= 0, NULL, number::int64)) as samin,
+           bool_and_state(if(number >= 0, NULL, true)) as sba,
+           bool_or_state(if(number >= 0, NULL, false)) as sbo
+    from numbers(4)
+    group by g
+);
+----
+NULL NULL 0 NULL NULL NULL NULL NULL
+
+# Const serialized state replicated across rows via cross join.
+query IRIITBB
+select sum_merge(ss),
+       avg_merge(sa),
+       count_merge(sc),
+       min_merge(smn),
+       arg_min_merge(samin),
+       bool_and_merge(sba),
+       bool_or_merge(sbo)
+from (
+    select sum_state(10::int64) as ss,
+           avg_state(10::int64) as sa,
+           count_state(10::int64) as sc,
+           min_state(10::int64) as smn,
+           arg_min_state('k', 10::int64) as samin,
+           bool_and_state(true) as sba,
+           bool_or_state(false) as sbo
+) cross join numbers(3);
+----
+30 10.0 3 10 k 1 0
+
+# Decimal128 overflow must still error during vectorized avg_merge_state and sum_merge.
+statement error 1049
+select avg_merge_state(s)
+from (
+    select 1 as g, avg_state('99999999999999999999999999999999999999'::decimal(38, 0)) as s
+    union all
+    select 2 as g, avg_state('1'::decimal(38, 0)) as s
+);
+
+statement error 1049
+select sum_merge(s)
+from (
+    select 1 as g, sum_state('99999999999999999999999999999999999999'::decimal(38, 0)) as s
+    union all
+    select 2 as g, sum_state('1'::decimal(38, 0)) as s
+);
+
+# Tuple-valued min/max/any must preserve the full tuple payload (no double projection).
+query TTT
+select min(tuple(1, number + 10)),
+       max(tuple(1, number + 10)),
+       any_value(tuple(1, 42))
+from numbers(4);
+----
+(1,10) (1,13) (1,42)
+
+query TTT
+select min_merge(smn), max_merge(smx), any_merge(sav)
+from (
+    select number % 2 as g,
+           min_state(tuple(1, number + 10)) as smn,
+           max_state(tuple(1, number + 10)) as smx,
+           any_state(tuple(1, 42)) as sav
+    from numbers(4)
+    group by g
+);
+----
+(1,10) (1,13) (1,42)
+
+# Nullable state column with mixed NULL states and mixed inner flags (exercises filter & flag_bitmap).
+# Negative values ensure a leaked default 0 payload would change max_merge from -1 to 0.
+query II
+select sum_merge(r.ss), max_merge(r.smx)
+from (select number as id from numbers(4)) l
+left join (
+    select number % 3 as id,
+           sum_state(if(number = 0, NULL, number::int64)) as ss,
+           max_state(if(number = 0, NULL, -(number::int64))) as smx
+    from numbers(3)
+    group by id
+) r on l.id = r.id;
+----
+3 -1

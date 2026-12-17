@@ -262,7 +262,7 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
                     self.session.txn_mgr().lock().set_fail();
                     dataset_writer
                         .error(
-                            ErrorKind::ER_UNKNOWN_ERROR,
+                            mysql_error_kind(&e),
                             format!(
                                 "dataset write failed: {}",
                                 e.display_with_sql(&query_result.sql)
@@ -305,7 +305,7 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
                             self.session.txn_mgr().lock().set_fail();
                             row_writer
                                 .finish_error(
-                                    ErrorKind::ER_UNKNOWN_ERROR,
+                                    mysql_error_kind(&e),
                                     &e.display_with_sql(&query_result.sql).to_string().as_bytes(),
                                 )
                                 .await?;
@@ -401,30 +401,48 @@ impl<'a, W: AsyncWrite + Send + Unpin> DFQueryResultWriter<'a, W> {
     #[async_backtrace::framed]
     async fn err(&self, error: &ErrorCode, writer: QueryResultWriter<'a, W>) -> Result<()> {
         self.session.txn_mgr().lock().set_fail();
-        if error.code() != ErrorCode::ABORTED_QUERY && error.code() != ErrorCode::ABORTED_SESSION {
+        if !error.is_abort() || error.is_abort_propagation() {
             error!(
                 "OnQuery Error: {}",
                 self.log_secrets.scrub(&format!("{error:?}"))
             );
-            writer
-                .error(ErrorKind::ER_UNKNOWN_ERROR, error.to_string().as_bytes())
-                .await?;
-        } else {
-            writer
-                .error(
-                    ErrorKind::ER_ABORTING_CONNECTION,
-                    error.to_string().as_bytes(),
-                )
-                .await?;
         }
-
+        writer
+            .error(mysql_error_kind(error), error.to_string().as_bytes())
+            .await?;
         Ok(())
+    }
+}
+
+fn mysql_error_kind(error: &ErrorCode) -> ErrorKind {
+    match error.code() {
+        ErrorCode::ABORTED_SESSION => ErrorKind::ER_ABORTING_CONNECTION,
+        ErrorCode::SERVER_SHUTDOWN => ErrorKind::ER_SERVER_SHUTDOWN,
+        ErrorCode::QUERY_KILLED => ErrorKind::ER_QUERY_INTERRUPTED,
+        // opensrv-mysql currently has no 3024 and cannot override SQLSTATE.
+        // Use a non-connection error; the Databend code remains in the message.
+        _ => ErrorKind::ER_UNKNOWN_ERROR,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mysql_query_stop_errors() {
+        for (error, errno, state) in [
+            (ErrorCode::QueryKilled(""), 1317, b"70100"),
+            (ErrorCode::QueryTimeout(""), 1105, b"HY000"),
+            (ErrorCode::QueryKilledForMemory(""), 1105, b"HY000"),
+            (ErrorCode::ServerShutdown(""), 1053, b"08S01"),
+            (ErrorCode::AbortedSession(""), 1152, b"08S01"),
+            (ErrorCode::aborting(), 1105, b"HY000"),
+        ] {
+            let kind = mysql_error_kind(&error);
+            assert_eq!((kind as u16, kind.sqlstate()), (errno, state), "{error}");
+        }
+    }
 
     #[test]
     fn test_make_column_flags_for_null() {

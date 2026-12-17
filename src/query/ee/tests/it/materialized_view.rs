@@ -15,8 +15,10 @@
 use std::collections::HashMap;
 
 use databend_common_exception::ErrorCode;
+use databend_common_expression::DataBlock;
 use databend_common_meta_api::TableApi;
 use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::TableNameIdent;
@@ -29,6 +31,7 @@ use databend_meta_runtime::DatabendRuntime;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
 use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON;
+use futures_util::TryStreamExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_materialized_view_revoke_all_legacy_grants() -> anyhow::Result<()> {
@@ -207,5 +210,90 @@ async fn test_materialized_view_lost_invalid_reason() -> anyhow::Result<()> {
         );
     }
     assert_eq!(mv_invalid_reason(&fixture, mv_id).await?, None);
+    Ok(())
+}
+
+async fn source_mv_count(fixture: &TestFixture, table_id: u64) -> anyhow::Result<Option<u64>> {
+    let ctx = fixture.new_query_ctx().await?;
+    let table_meta = ctx
+        .get_default_catalog()?
+        .get_table_meta_by_id(table_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("table {table_id} must exist"))?;
+    Ok(table_meta.data.materialized_view_count())
+}
+
+/// Whether the plan of `sql` reads materialized view `mv`.
+async fn reads_mv(fixture: &TestFixture, sql: &str, mv: &str) -> anyhow::Result<bool> {
+    let blocks = fixture
+        .execute_query(&format!("EXPLAIN {sql}"))
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    let block = DataBlock::concat(&blocks)?;
+    let explain = (0..block.num_rows())
+        .map(|row| block.columns()[0].index(row).unwrap().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(explain.contains(&format!("table: default.mv_count.{mv}")))
+}
+
+/// A source table records how many MVs read it, so a query on a table without MV skips listing
+/// them, and a table of an older version, which records none, gets the count at its next commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_materialized_view_count_of_source() -> anyhow::Result<()> {
+    let meta = LocalMetaService::new_testing::<DatabendRuntime>("mv-count").await?;
+    let mut setup = EESetup::new();
+    setup.config_mut().meta.endpoints = meta.get_cached_endpoints().await?;
+    let fixture = TestFixture::setup_with_custom(setup).await?;
+    for sql in [
+        "CREATE DATABASE mv_count",
+        "CREATE TABLE mv_count.source(a INT, b INT)",
+        "INSERT INTO mv_count.source SELECT number % 3, number FROM numbers(3000)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let ctx = fixture.new_query_ctx().await?;
+    let source_id = ctx
+        .get_default_catalog()?
+        .get_table(&ctx.get_tenant(), "mv_count", "source")
+        .await?
+        .get_id();
+    let query = "SELECT a, sum(b) FROM mv_count.source GROUP BY a";
+    assert_eq!(source_mv_count(&fixture, source_id).await?, Some(0));
+
+    for sql in [
+        "CREATE MATERIALIZED VIEW mv_count.mv AS SELECT a, sum(b) AS s FROM mv_count.source GROUP BY a",
+        "REFRESH MATERIALIZED VIEW mv_count.mv",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    assert_eq!(source_mv_count(&fixture, source_id).await?, Some(1));
+    assert!(reads_mv(&fixture, query, "mv").await?);
+
+    // A source of an older version records no count: its MVs are listed, and its next commit
+    // records the count.
+    UserApiProvider::instance()
+        .get_meta_store_client()
+        .upsert_table_option(UpsertTableOptionReq {
+            table_id: source_id,
+            seq: MatchSeq::Any,
+            options: HashMap::from([(OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(), None)]),
+        })
+        .await?;
+    assert_eq!(source_mv_count(&fixture, source_id).await?, None);
+    fixture
+        .execute_command("REFRESH MATERIALIZED VIEW mv_count.mv")
+        .await?;
+    assert!(reads_mv(&fixture, query, "mv").await?);
+    fixture
+        .execute_command("INSERT INTO mv_count.source VALUES (1, 1)")
+        .await?;
+    assert_eq!(source_mv_count(&fixture, source_id).await?, Some(1));
+
+    fixture
+        .execute_command("DROP MATERIALIZED VIEW mv_count.mv")
+        .await?;
+    assert_eq!(source_mv_count(&fixture, source_id).await?, Some(0));
     Ok(())
 }

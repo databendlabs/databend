@@ -19,6 +19,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use arrow_flight::FlightData;
+use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
@@ -35,10 +36,10 @@ use super::super::ping_pong_transport::MAX_FRAMES_IN_FLIGHT;
 use super::super::ping_pong_transport::PingPongCallback;
 use super::super::ping_pong_transport::PingPongResponse;
 use super::super::ping_pong_transport::PingPongTransport;
-use super::super::ping_pong_transport::REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE;
 use super::super::wire_format::flight_data_size;
 use super::super::wire_format::merge_flight_data_batch;
 use crate::servers::flight::FlightOperation;
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::add_flight_error_context;
 
 /// Configuration for ExchangeSendBuffer.
@@ -125,6 +126,26 @@ impl PendingSendQueue {
     }
 }
 
+enum RemoteState {
+    Open,
+    // The request channel dropped before we saw the final response status.
+    RequestClosed,
+    ReceiverClosed,
+    Failed(ErrorCode),
+}
+
+impl RemoteState {
+    /// None means a sender must wait for the response to finish.
+    fn outcome(&self) -> Option<Result<SendOutcome>> {
+        match self {
+            Self::Open => Some(Ok(SendOutcome::Accepted)),
+            Self::RequestClosed => None,
+            Self::ReceiverClosed => Some(Ok(SendOutcome::ReceiverClosed)),
+            Self::Failed(error) => Some(Err(error.clone())),
+        }
+    }
+}
+
 /// Mutable state within RemoteInstance, protected by its own lock.
 struct RemoteInstanceState {
     pending: PendingSendQueue,
@@ -134,8 +155,7 @@ struct RemoteInstanceState {
     in_flight_bytes: usize,
     /// Since when queued data waits for room in flight.
     held_back_since: Option<Instant>,
-    /// First terminal error; checked under the same lock before every enqueue.
-    last_error: Option<ErrorCode>,
+    remote: RemoteState,
 }
 
 impl RemoteInstanceState {
@@ -184,9 +204,9 @@ impl RemoteInstanceState {
         }
     }
 
-    fn close(&mut self, error: ErrorCode) {
-        if self.last_error.is_none() {
-            self.last_error = Some(error);
+    fn close(&mut self, outcome: RemoteState) {
+        if matches!(self.remote, RemoteState::Open | RemoteState::RequestClosed) {
+            self.remote = outcome;
         }
 
         self.pending.items.clear();
@@ -200,6 +220,7 @@ impl RemoteInstanceState {
 /// Each RemoteInstance has its own lock for fine-grained concurrency.
 struct RemoteInstance {
     state: Mutex<RemoteInstanceState>,
+    terminated: WatchNotify,
     exchange: PingPongTransport,
 }
 
@@ -212,9 +233,15 @@ impl RemoteInstance {
                 in_flight: VecDeque::new(),
                 in_flight_bytes: 0,
                 held_back_since: None,
-                last_error: None,
+                remote: RemoteState::Open,
             }),
+            terminated: WatchNotify::new(),
         }
+    }
+
+    async fn wait_for_response(&self) -> Result<SendOutcome> {
+        self.terminated.notified().await;
+        self.state.lock().remote.outcome().unwrap()
     }
 }
 
@@ -258,7 +285,7 @@ struct ExchangeSendBufferState {
 impl ExchangeSendBufferState {
     fn status_to_error(status: Status, local_node_id: &str, remote_node_id: &str) -> ErrorCode {
         let error = if status.code() == Code::Aborted {
-            ErrorCode::AbortedQuery(status.message().to_string())
+            ErrorCode::CannotConnectNode(status.to_string())
         } else {
             status.into()
         };
@@ -296,16 +323,26 @@ impl ExchangeSendBufferState {
                 return remote.exchange.release_send_slot();
             };
 
-            // A failed send releases its slot.
-            if let Err(status) = remote.exchange.send_frame(flight) {
-                let error = Self::status_to_error(
-                    status,
-                    remote.exchange.local_node_id(),
-                    remote.exchange.remote_node_id(),
-                );
-                state.close(error);
-                remote.exchange.shutdown.notify_waiters();
-                return;
+            // A failed send releases its slot. Request closure alone cannot
+            // distinguish EOF from a structured error still on the response stream.
+            match remote.exchange.send_frame(flight) {
+                Ok(SendOutcome::Accepted) => {}
+                Ok(SendOutcome::ReceiverClosed) => {
+                    state.close(RemoteState::RequestClosed);
+                    remote.exchange.shutdown.notify_waiters();
+                    return;
+                }
+                Err(status) => {
+                    let error = Self::status_to_error(
+                        status,
+                        remote.exchange.local_node_id(),
+                        remote.exchange.remote_node_id(),
+                    );
+                    state.close(RemoteState::Failed(error));
+                    remote.terminated.notify_waiters();
+                    remote.exchange.shutdown.notify_waiters();
+                    return;
+                }
             }
         }
     }
@@ -318,11 +355,15 @@ impl ExchangeSendBufferState {
             return self.flush_remote(dest_idx, true);
         };
 
-        remote.state.lock().close(Self::status_to_error(
-            status,
-            remote.exchange.local_node_id(),
-            remote.exchange.remote_node_id(),
-        ));
+        remote
+            .state
+            .lock()
+            .close(RemoteState::Failed(Self::status_to_error(
+                status,
+                remote.exchange.local_node_id(),
+                remote.exchange.remote_node_id(),
+            )));
+        remote.terminated.notify_waiters();
     }
 }
 
@@ -344,13 +385,8 @@ impl PingPongCallback for SendBufferCallback {
 
     fn on_closed(&self) {
         let remote = &self.buffer.remotes[self.dest_idx];
-        let mut state = remote.state.lock();
-        state.close(add_flight_error_context(
-            ErrorCode::AbortedQuery(REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE),
-            FlightOperation::DoExchange,
-            remote.exchange.local_node_id(),
-            remote.exchange.remote_node_id(),
-        ));
+        remote.state.lock().close(RemoteState::ReceiverClosed);
+        remote.terminated.notify_waiters();
     }
 }
 
@@ -423,14 +459,22 @@ impl ExchangeSendBuffer {
     /// Queue items for one destination node and send them, packed into as few
     /// frames as the batch size allows.
     ///
-    /// Completion means the items have entered the send buffer; it does not wait
-    /// for a network response. Each item holds queue quota proportional to its
-    /// size until the frame carrying it is answered.
-    pub async fn enqueue_items(&self, dest_idx: usize, items: Vec<FlightData>) -> Result<()> {
+    /// `Accepted` means the items entered the send buffer, not that they were
+    /// acknowledged. Each item holds queue quota proportional to its size until
+    /// the frame carrying it is answered. If the request channel closes, wait for
+    /// the response stream to tell us whether the peer finished or failed.
+    pub async fn enqueue_items(
+        &self,
+        dest_idx: usize,
+        items: Vec<FlightData>,
+    ) -> Result<SendOutcome> {
         let remote = &self.state.remotes[dest_idx];
 
-        if let Some(error) = remote.state.lock().last_error.clone() {
-            return Err(error);
+        let outcome = remote.state.lock().remote.outcome();
+        match outcome {
+            Some(Ok(SendOutcome::Accepted)) => {}
+            Some(result) => return result,
+            None => return remote.wait_for_response().await,
         }
 
         // Called by the sending processors, unlike the network callbacks.
@@ -446,12 +490,12 @@ impl ExchangeSendBuffer {
                     // Queue is full: send what is queued before waiting for quota.
                     self.try_flush(dest_idx);
                     let start = Instant::now();
-                    let permit = self
-                        .semaphore
-                        .clone()
-                        .acquire_many_owned(permits)
-                        .await
-                        .expect("exchange send quota is never closed");
+                    let permit = tokio::select! {
+                        permit = self.semaphore.clone().acquire_many_owned(permits) => {
+                            permit.expect("exchange send quota is never closed")
+                        }
+                        result = remote.wait_for_response() => return result,
+                    };
                     Profile::record_usize_profile(
                         ProfileStatisticsName::ExchangeSendQueueWaitTime,
                         start.elapsed().as_nanos() as usize,
@@ -460,23 +504,31 @@ impl ExchangeSendBuffer {
                 }
             };
 
-            let mut state = remote.state.lock();
-
-            if let Some(error) = state.last_error.clone() {
-                return Err(error);
-            }
-
-            state
-                .pending
-                .items
-                .push_back(PendingSendItem { data, permit });
+            let outcome = {
+                let mut state = remote.state.lock();
+                let outcome = state.remote.outcome();
+                if matches!(outcome, Some(Ok(SendOutcome::Accepted))) {
+                    state
+                        .pending
+                        .items
+                        .push_back(PendingSendItem { data, permit });
+                    continue;
+                }
+                outcome
+            };
+            drop(permit);
+            return match outcome {
+                Some(result) => result,
+                None => remote.wait_for_response().await,
+            };
         }
 
         self.try_flush(dest_idx);
 
-        match remote.state.lock().last_error.clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
+        let outcome = remote.state.lock().remote.outcome();
+        match outcome {
+            Some(result) => result,
+            None => remote.wait_for_response().await,
         }
     }
 
@@ -486,10 +538,22 @@ impl ExchangeSendBuffer {
         self.state.flush_remote(dest_idx, false);
     }
 
-    pub fn is_closed(&self, dest_idx: usize) -> bool {
-        let remote = &self.state.remotes[dest_idx];
-        let state = remote.state.lock();
-        state.last_error.is_some()
+    /// Check the cached state even when there are no items to send.
+    /// A closed request is not final until the response supplies EOF or an error.
+    pub(super) fn check_receiver_closed(&self, dest_idx: usize) -> Result<bool> {
+        match &self.state.remotes[dest_idx].state.lock().remote {
+            RemoteState::Open | RemoteState::RequestClosed => Ok(false),
+            RemoteState::ReceiverClosed => Ok(true),
+            RemoteState::Failed(error) => Err(error.clone()),
+        }
+    }
+
+    // Only clean EOF allows callers to skip sending.
+    pub(super) fn receiver_closed(&self, dest_idx: usize) -> bool {
+        matches!(
+            self.state.remotes[dest_idx].state.lock().remote,
+            RemoteState::ReceiverClosed
+        )
     }
 }
 
@@ -798,7 +862,7 @@ mod tests {
             .await
             .expect_err("an unsent frame must not be reported as successful");
         assert!(error.message().contains("Flight request queue is full"));
-        assert!(buffer.is_closed(0));
+        assert!(!buffer.receiver_closed(0));
         assert_eq!(buffer.semaphore.available_permits(), 8);
         let later_error = buffer
             .enqueue_items(0, vec![make_flight_data(3)])
@@ -1044,7 +1108,8 @@ mod tests {
             loop {
                 let closed = {
                     let state = buffer.state.remotes[0].state.lock();
-                    state.last_error.is_some() && state.pending.items.is_empty()
+                    matches!(state.remote, RemoteState::ReceiverClosed)
+                        && state.pending.items.is_empty()
                 };
 
                 if closed {
@@ -1066,10 +1131,7 @@ mod tests {
             result.is_ok(),
             "enqueue_items should not block on the semaphore"
         );
-        let error = result
-            .unwrap()
-            .expect_err("closed stream should be reported as an error");
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
+        assert_eq!(result.unwrap().unwrap(), SendOutcome::ReceiverClosed);
         assert!(
             send_rx.try_recv().is_err(),
             "data rejected after stream close should not be sent"
@@ -1077,7 +1139,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_send_frame_error_drains_remaining_pending_queue() {
+    async fn test_request_channel_close_drains_remaining_pending_queue() {
         let rt = test_runtime();
         let (exchange, send_rx, pong_tx) = create_mock_exchange(1);
         let buffer = ExchangeSendBuffer::create(
@@ -1114,31 +1176,22 @@ mod tests {
 
         drop(send_rx);
         pong_tx.send(Ok(FlightData::default())).await.unwrap();
+        drop(pong_tx);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let has_error = {
-                    let state = buffer.state.remotes[0].state.lock();
-                    state.last_error.is_some()
-                };
-
-                if has_error {
-                    break;
-                }
-
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            buffer.state.remotes[0].terminated.notified(),
+        )
         .await
-        .expect("send_frame failure should set last_error");
+        .expect("response EOF should close the send buffer");
 
         {
             let state = buffer.state.remotes[0].state.lock();
-            assert!(state.last_error.is_some());
+            assert!(matches!(state.remote, RemoteState::ReceiverClosed));
             assert_eq!(
                 state.pending.items.len(),
                 0,
-                "send_frame error should drain the rest of the pending queue"
+                "request closure should drain the rest of the pending queue"
             );
         }
 
@@ -1155,44 +1208,72 @@ mod tests {
         .await;
         assert!(
             result.is_ok(),
-            "enqueue_items should not block after send_frame error"
+            "enqueue_items should not block after receiver EOF"
         );
-        let error = result
-            .unwrap()
-            .expect_err("later enqueue_items should observe the exchange error");
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
+        assert_eq!(result.unwrap().unwrap(), SendOutcome::ReceiverClosed);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_direct_send_closed_returns_aborted_query() {
+    async fn test_closed_request_channel_waits_for_final_response() {
         let rt = test_runtime();
-        let (exchange, send_rx, _pong_tx) = create_mock_exchange(1);
-        let buffer =
-            ExchangeSendBuffer::create(vec![exchange], ExchangeSendBufferConfig::default(), &rt)
-                .unwrap();
-
-        drop(send_rx);
-
-        let error = buffer
-            .enqueue_items(0, vec![make_flight_data(1)])
-            .await
-            .expect_err("closed request channel should abort the exchange");
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(
-            error.message(),
-            format!(
-                "{}\n(flight do_exchange, client=query-node-0, service=query-node-1)",
-                REMOTE_FLIGHT_CHANNEL_CLOSED_MESSAGE
+        for (status, expected_code) in [
+            (None, None),
+            (
+                Some(ErrorCode::AbortedQuery("remote query failed").into()),
+                Some(ErrorCode::ABORTED_QUERY),
+            ),
+            (
+                Some(Status::aborted("RPC aborted")),
+                Some(ErrorCode::CANNOT_CONNECT_NODE),
+            ),
+            (
+                Some(Status::unavailable("peer disconnected")),
+                Some(ErrorCode::CANNOT_CONNECT_NODE),
+            ),
+        ] {
+            let (exchange, send_rx, pong_tx) = create_mock_exchange(1);
+            let buffer = ExchangeSendBuffer::create(
+                vec![exchange],
+                ExchangeSendBufferConfig::default(),
+                &rt,
             )
-        );
-        assert!(
-            buffer.is_closed(0),
-            "direct send failure should mark the remote as closed"
-        );
+            .unwrap();
+
+            drop(send_rx);
+            let mut send = Box::pin(buffer.enqueue_items(0, vec![make_flight_data(1)]));
+            assert!(futures::poll!(send.as_mut()).is_pending());
+            assert!(!buffer.check_receiver_closed(0).unwrap());
+
+            if let Some(status) = status {
+                pong_tx.send(Err(status)).await.unwrap();
+            }
+            drop(pong_tx);
+
+            let outcome = tokio::time::timeout(Duration::from_secs(2), send)
+                .await
+                .expect("final response must wake the sender");
+            if let Some(code) = expected_code {
+                let error = outcome.expect_err("the request channel alone cannot signal EOF");
+                assert_eq!(error.code(), code);
+                assert!(
+                    error
+                        .message()
+                        .contains("client=query-node-0, service=query-node-1")
+                );
+                let later = buffer.enqueue_items(0, vec![make_flight_data(2)]).await;
+                assert_eq!(later.unwrap_err().message(), error.message());
+                let cached = buffer.check_receiver_closed(0).unwrap_err();
+                assert_eq!(cached.code(), error.code());
+                assert_eq!(cached.message(), error.message());
+            } else {
+                assert_eq!(outcome.unwrap(), SendOutcome::ReceiverClosed);
+                assert!(buffer.check_receiver_closed(0).unwrap());
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_send_frame_error_unblocks_waiting_enqueue_items() {
+    async fn test_request_channel_close_unblocks_waiting_enqueue_items() {
         let rt = test_runtime();
         let (exchange, send_rx, pong_tx) = create_mock_exchange(1);
         let buffer = Arc::new(
@@ -1226,12 +1307,12 @@ mod tests {
 
         drop(send_rx);
         pong_tx.send(Ok(FlightData::default())).await.unwrap();
+        drop(pong_tx);
 
         let result = tokio::time::timeout(Duration::from_secs(2), blocked)
             .await
             .expect("blocked enqueue_items should be released after remote close");
-        let error = result.expect_err("released enqueue_items should observe exchange abort");
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
+        assert_eq!(result.unwrap(), SendOutcome::ReceiverClosed);
         assert_eq!(
             buffer.semaphore.available_permits(),
             3,
@@ -1240,8 +1321,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_response_failure_unblocks_waiting_enqueue_items() {
-        for status in [None, Some(Status::unavailable("peer disconnected"))] {
+    async fn test_terminal_response_unblocks_waiting_enqueue_items() {
+        for (status, expected_code) in [
+            (None, None),
+            (
+                Some(Status::unavailable("peer disconnected")),
+                Some(ErrorCode::CANNOT_CONNECT_NODE),
+            ),
+        ] {
             let rt = test_runtime();
             let (exchange, send_rx, pong_tx) = create_mock_exchange(1);
             let buffer = ExchangeSendBuffer::create(
@@ -1266,33 +1353,59 @@ mod tests {
 
             let mut blocked = Box::pin(buffer.enqueue_items(0, vec![make_flight_data(2)]));
             assert!(futures::poll!(blocked.as_mut()).is_pending());
-            let expected_code = if let Some(status) = status {
+            if let Some(status) = status {
                 pong_tx.send(Err(status)).await.unwrap();
-                ErrorCode::CANNOT_CONNECT_NODE
-            } else {
-                ErrorCode::ABORTED_QUERY
-            };
+            }
             drop(pong_tx);
 
-            let error = tokio::time::timeout(Duration::from_secs(2), blocked)
+            let result = tokio::time::timeout(Duration::from_secs(2), blocked)
                 .await
-                .expect("response failure must wake a sender waiting for quota")
-                .expect_err("a waiting sender must observe the connection failure");
-            assert_eq!(error.code(), expected_code);
-            assert!(
-                error
-                    .message()
-                    .contains("client=query-node-0, service=query-node-1")
-            );
-            assert!(buffer.is_closed(0));
+                .expect("terminal response must wake a sender waiting for quota");
             assert_eq!(buffer.semaphore.available_permits(), 3);
 
-            let later_error = buffer
-                .enqueue_items(0, vec![make_flight_data(1)])
-                .await
-                .expect_err("a failed destination must reject subsequent data");
-            assert_eq!(later_error.message(), error.message());
+            let later = buffer.enqueue_items(0, vec![make_flight_data(1)]).await;
+            if let Some(code) = expected_code {
+                let error = result.expect_err("waiting sender must observe the connection failure");
+                assert_eq!(error.code(), code);
+                assert!(!buffer.receiver_closed(0));
+                assert_eq!(later.unwrap_err().message(), error.message());
+            } else {
+                assert_eq!(result.unwrap(), SendOutcome::ReceiverClosed);
+                assert_eq!(later.unwrap(), SendOutcome::ReceiverClosed);
+                assert!(buffer.receiver_closed(0));
+            }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_terminal_response_unblocks_senders_when_another_destination_holds_quota() {
+        let rt = test_runtime();
+        let (first, first_rx, _first_pong) = create_mock_exchange(1);
+        let (second, _second_rx, second_pong) = create_mock_exchange(1);
+        let buffer = ExchangeSendBuffer::create(
+            vec![first, second],
+            ExchangeSendBufferConfig {
+                max_queued_bytes: 3,
+                ..Default::default()
+            },
+            &rt,
+        )
+        .unwrap();
+        buffer
+            .enqueue_items(0, vec![make_flight_data(3)])
+            .await
+            .unwrap();
+        first_rx.recv().await.unwrap();
+        assert_eq!(buffer.semaphore.available_permits(), 0);
+
+        let mut blocked = Box::pin(buffer.enqueue_items(1, vec![make_flight_data(1)]));
+        assert!(futures::poll!(blocked.as_mut()).is_pending());
+        drop(second_pong);
+        let result = tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .expect("EOF must wake the waiting sender without a response from the other peer");
+        assert_eq!(result.unwrap(), SendOutcome::ReceiverClosed);
+        assert_eq!(buffer.semaphore.available_permits(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -14,4 +14,5 @@
 
 mod adaptive_topk_count;
 mod cross_join;
+mod hash_join_block_bytes;
 mod sort;

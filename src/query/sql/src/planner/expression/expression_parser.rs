@@ -38,10 +38,10 @@ use databend_common_expression::Symbol;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_storages_common_table_meta::table::ClusterType;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use databend_storages_common_table_meta::table::cluster_type_from_options;
@@ -120,27 +120,21 @@ fn normalize_key_expr(expr: Expr<usize>) -> Result<Expr<usize>> {
         return Ok(expr);
     }
 
-    check_function(
-        None,
-        "substr",
-        &[],
-        vec![
-            expr,
-            Constant {
-                span: None,
-                scalar: Scalar::Number(1i64.into()),
-                data_type: DataType::Number(NumberDataType::Int64),
-            }
-            .into(),
-            Constant {
-                span: None,
-                scalar: Scalar::Number(TABLE_KEY_STRING_PREFIX_LEN.into()),
-                data_type: DataType::Number(NumberDataType::UInt64),
-            }
-            .into(),
-        ],
-        &BUILTIN_FUNCTIONS,
-    )
+    local_fn!("substr").call(vec![
+        expr,
+        Constant {
+            span: None,
+            scalar: Scalar::Number(1i64.into()),
+            data_type: DataType::Number(NumberDataType::Int64),
+        }
+        .into(),
+        Constant {
+            span: None,
+            scalar: Scalar::Number(TABLE_KEY_STRING_PREFIX_LEN.into()),
+            data_type: DataType::Number(NumberDataType::UInt64),
+        }
+        .into(),
+    ])
 }
 
 /// Build a schema-backed context, preserving virtual expressions so CREATE and
@@ -312,13 +306,7 @@ pub fn parse_to_filters(
     if exprs.len() == 1 {
         let filter = exprs[0].clone();
 
-        let inverted_filter = check_function(
-            None,
-            "not",
-            &[],
-            vec![filter.as_expr(&BUILTIN_FUNCTIONS)],
-            &BUILTIN_FUNCTIONS,
-        )?;
+        let inverted_filter = local_fn!("not").call(vec![filter.as_expr(&BUILTIN_FUNCTIONS)])?;
 
         Ok(Filters {
             filter,

@@ -26,7 +26,6 @@
 #![allow(clippy::useless_vec)]
 #![allow(incomplete_features)]
 #![feature(trivial_bounds)]
-#![feature(iterator_try_reduce)]
 #![feature(deref_patterns)]
 #![allow(clippy::type_complexity)]
 #![feature(associated_type_defaults)]

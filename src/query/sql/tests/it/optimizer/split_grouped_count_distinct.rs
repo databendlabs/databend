@@ -73,7 +73,7 @@ async fn test_split_grouped_count_distinct() -> Result<()> {
         ),
         (
             "other_aggregate",
-            "Another aggregate would be computed over the pairs: unchanged.",
+            "Decomposable companion count(*) is pre-aggregated per (g, x) and rolled up via sum0.",
             "SELECT g, count(DISTINCT x), count(*) FROM t GROUP BY g",
         ),
         (

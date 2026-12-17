@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -41,6 +42,7 @@ use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::interpreters::common::check_expected_table_id;
@@ -110,6 +112,8 @@ impl IPhysicalPlan for CompactSource {
         if is_lazy {
             let query_ctx = builder.ctx.clone();
             let dal = table.get_operator();
+            let column_defaults =
+                Arc::new(ColumnDefaults::new(builder.ctx.clone(), table.schema()));
 
             let lazy_parts = self
                 .parts
@@ -137,6 +141,7 @@ impl IPhysicalPlan for CompactSource {
                                 thresholds,
                                 virtual_column_layout_policy,
                                 lazy_parts,
+                                column_defaults,
                             )
                             .await?;
 

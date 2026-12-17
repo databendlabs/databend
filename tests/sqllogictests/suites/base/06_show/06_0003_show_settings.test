@@ -25,6 +25,24 @@ SET max_threads=11
 statement error 2801
 SET unknown_settings=11
 
+# A session can neither set nor unset a global-only setting.
+statement error Variable scope mismatch
+SET enterprise_license = ''
+
+statement error Variable scope mismatch
+UNSET enterprise_license
+
+statement error Variable scope mismatch
+UNSET SESSION network_policy
+
+statement error Variable scope mismatch
+UNSET (max_threads, max_public_keys_per_user)
+
+query T
+select value from system.settings where name = 'max_threads'
+----
+11
+
 statement ok
 SHOW SETTINGS
 

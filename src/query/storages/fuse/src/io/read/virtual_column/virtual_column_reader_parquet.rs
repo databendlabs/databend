@@ -36,7 +36,6 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::Value;
-use databend_common_expression::eval_function;
 use databend_common_expression::format_runtime_keypaths;
 use databend_common_expression::infer_schema_type;
 use databend_common_expression::type_check::check_cast;
@@ -46,6 +45,7 @@ use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::variant::cast_scalar_to_variant;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::kinds::column;
@@ -321,13 +321,10 @@ impl VirtualColumnReader {
                 DataType::String,
             );
 
-            let (value, data_type) = eval_function(
-                None,
-                "get_by_keypath",
+            let (value, data_type) = local_fn!("get_by_keypath").eval(
                 [src_arg, path_arg],
                 &func_ctx,
                 data_block.num_rows(),
-                &BUILTIN_FUNCTIONS,
             )?;
 
             // `get_by_keypath` returns Variant; cast to the user-requested type when needed.
@@ -371,19 +368,12 @@ fn cast_to_target_type(
     // Prefer to_variant for Variant targets so stored scalars (string/number/bool)
     // are encoded as jsonb values rather than parsed as JSON text.
     if target_type.remove_nullable() == DataType::Variant {
-        let func_name = if is_try {
-            "try_to_variant"
+        let function = if is_try {
+            local_fn!("try_to_variant")
         } else {
-            "to_variant"
+            local_fn!("to_variant")
         };
-        return eval_function(
-            None,
-            func_name,
-            [(value, data_type)],
-            func_ctx,
-            num_rows,
-            &BUILTIN_FUNCTIONS,
-        );
+        return function.eval([(value, data_type)], func_ctx, num_rows);
     }
 
     let src_expr = Expr::ColumnRef(ColumnRef {
@@ -554,9 +544,7 @@ fn eval_read_plan(
             if suffix_path.is_empty() {
                 return Ok((value, data_type));
             }
-            let (value, value_type) = eval_function(
-                None,
-                "get_by_keypath",
+            let (value, value_type) = local_fn!("get_by_keypath").eval(
                 [
                     (value, data_type),
                     (
@@ -566,7 +554,6 @@ fn eval_read_plan(
                 ],
                 func_ctx,
                 num_rows,
-                &BUILTIN_FUNCTIONS,
             )?;
             Ok((value, value_type))
         }

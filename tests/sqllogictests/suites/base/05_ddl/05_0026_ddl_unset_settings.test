@@ -112,3 +112,38 @@ query TTTTTTT
 show settings like 'load_file_metadata_expire_hours';
 ----
 load_file_metadata_expire_hours 24 24 [0, 18446744073709551615] DEFAULT Sets the hours that the metadata of files you load data from with COPY INTO will expire in. UInt64
+
+# The session value has a higher priority than the global value.
+skipif mysql
+statement ok
+set load_file_metadata_expire_hours=13;
+
+skipif mysql
+statement ok
+set global load_file_metadata_expire_hours=12;
+
+skipif mysql
+query TTTTTTT
+show settings like 'load_file_metadata_expire_hours';
+----
+load_file_metadata_expire_hours 13 24 [0, 18446744073709551615] SESSION Sets the hours that the metadata of files you load data from with COPY INTO will expire in. UInt64
+
+skipif mysql
+statement ok
+unset global load_file_metadata_expire_hours
+
+skipif mysql
+query TTTTTTT
+show settings like 'load_file_metadata_expire_hours';
+----
+load_file_metadata_expire_hours 13 24 [0, 18446744073709551615] SESSION Sets the hours that the metadata of files you load data from with COPY INTO will expire in. UInt64
+
+skipif mysql
+statement ok
+unset load_file_metadata_expire_hours
+
+skipif mysql
+query TTTTTTT
+show settings like 'load_file_metadata_expire_hours';
+----
+load_file_metadata_expire_hours 24 24 [0, 18446744073709551615] DEFAULT Sets the hours that the metadata of files you load data from with COPY INTO will expire in. UInt64

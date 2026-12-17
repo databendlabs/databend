@@ -789,6 +789,10 @@ impl Client for MockClient {
     type Var = Literal;
     type Set = MockSet;
 
+    fn unquoted_ident_case_sensitive(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn query(&self, query: &str) -> Result<Self::Set> {
         if let Some(block) = self.responses.get(query) {
             self.query_log

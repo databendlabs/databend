@@ -19,6 +19,7 @@ use std::time::Instant;
 use std::vec;
 
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -33,6 +34,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
@@ -54,6 +56,7 @@ use crate::operations::mutation::CompactExtraInfo;
 use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::SegmentIndex;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::same_partition;
@@ -127,11 +130,9 @@ impl BlockCompactMutator {
         self.ctx
             .set_status_info("[BLOCK-COMPACT] Building compact tasks");
 
-        let segments_io = SegmentsIO::create(
-            self.ctx.clone(),
-            self.operator.clone(),
-            Arc::new(self.compact_params.base_snapshot.schema.clone()),
-        );
+        let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
+        let segments_io =
+            SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
         let mut checker = SegmentCompactChecker::new(self.thresholds);
         checker.cluster_key_id = self
             .cluster_key_info
@@ -245,6 +246,7 @@ impl BlockCompactMutator {
                         self.thresholds,
                         self.virtual_column_layout_policy,
                         lazy_parts,
+                        Arc::new(ColumnDefaults::new(self.ctx.clone(), schema)),
                     )
                     .await?,
                 )
@@ -273,6 +275,7 @@ impl BlockCompactMutator {
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
         lazy_parts: Vec<CompactLazyPartInfo>,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Result<Vec<PartInfoPtr>> {
         let start = Instant::now();
 
@@ -280,6 +283,16 @@ impl BlockCompactMutator {
         let max_concurrency = std::cmp::max(max_threads * 2, 10);
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
         let cache_policy = ctx.cache_policy();
+        let total_segments: usize = lazy_parts.iter().map(|p| p.compact_segments.len()).sum();
+        let decode_runtime = (total_segments > 1)
+            .then(|| {
+                Runtime::with_worker_threads(
+                    max_threads.max(1).min(total_segments),
+                    Some("compact-block-meta".to_owned()),
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
 
         let total_parts = lazy_parts.len();
         let mut remain = total_parts % max_threads;
@@ -294,9 +307,11 @@ impl BlockCompactMutator {
             remaining_parts -= current_batch_size;
 
             let semaphore = semaphore.clone();
+            let decode_runtime = decode_runtime.clone();
             let dal = dal.clone();
 
             let cluster_key_info = cluster_key_info.clone();
+            let column_defaults = column_defaults.clone();
             let batch = lazy_parts
                 .by_ref()
                 .take(current_batch_size)
@@ -312,12 +327,14 @@ impl BlockCompactMutator {
                         partition_key_id,
                         thresholds,
                         virtual_column_layout_policy,
+                        column_defaults.clone(),
                     );
                     let parts = builder
                         .build_tasks(
                             lazy_part.segment_indices,
                             lazy_part.compact_segments,
                             semaphore.clone(),
+                            decode_runtime.clone(),
                         )
                         .await?;
                     res.extend(parts);
@@ -524,6 +541,7 @@ struct CompactTaskBuilder {
     total_size: usize,
     total_compressed: usize,
     virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
+    column_defaults: Arc<ColumnDefaults>,
 }
 
 enum TailMergeSource {
@@ -533,6 +551,7 @@ enum TailMergeSource {
 }
 
 impl CompactTaskBuilder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dal: Operator,
         cache_policy: CachePolicy,
@@ -541,6 +560,7 @@ impl CompactTaskBuilder {
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
         virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         Self {
             dal,
@@ -555,6 +575,7 @@ impl CompactTaskBuilder {
             total_size: 0,
             total_compressed: 0,
             virtual_schemas: Vec::new(),
+            column_defaults,
         }
     }
 
@@ -677,6 +698,7 @@ impl CompactTaskBuilder {
         segment_indices: Vec<usize>,
         compact_segments: Vec<Arc<CompactSegmentInfo>>,
         semaphore: Arc<Semaphore>,
+        decode_runtime: Option<Arc<Runtime>>,
     ) -> Result<Vec<PartInfoPtr>> {
         let mut block_idx = 0;
         // Tracks the last output that can be merged back with the final tail.
@@ -684,67 +706,86 @@ impl CompactTaskBuilder {
         let mut unchanged_blocks = Vec::new();
         let mut removed_segment_summary = Statistics::default();
 
+        // Fetch optional segment statistics files concurrently on GlobalIORuntime (pure IO),
+        // then decode `block_metas()` and align statistics in parallel on `decode_runtime`.
         let runtime = GlobalIORuntime::instance();
-        let mut handlers = Vec::with_capacity(compact_segments.len());
-        for segment in compact_segments.into_iter().rev() {
-            let permit = acquire_task_permit(semaphore.clone()).await?;
-            let op = self.dal.clone();
-            let cache_policy = self.cache_policy;
-            let handler = runtime.spawn(async move {
-                let blocks = segment.block_metas()?;
-                let stats = match segment.summary.additional_stats_loc() {
-                    Some(loc) => {
-                        let mut stats = Arc::unwrap_or_clone(
-                            read_segment_stats(op.clone(), loc, cache_policy).await?,
-                        );
-                        stats.align_to_blocks(blocks.len())?;
-                        Some(stats)
-                    }
-                    _ => None,
-                };
-                drop(permit);
-                Ok::<_, ErrorCode>((
-                    blocks,
-                    segment.summary.clone(),
-                    stats,
-                    segment.summary.virtual_segment_schema.clone(),
+        let segments: Vec<Arc<CompactSegmentInfo>> = compact_segments.into_iter().rev().collect();
+        let mut stats_handlers = Vec::new();
+        for (idx, segment) in segments.iter().enumerate() {
+            if let Some(loc) = segment.summary.additional_stats_loc() {
+                let permit = acquire_task_permit(semaphore.clone()).await?;
+                let op = self.dal.clone();
+                let cache_policy = self.cache_policy;
+                stats_handlers.push(runtime.spawn(async move {
+                    let _permit = permit;
+                    let stats = read_segment_stats(op, loc, cache_policy).await?;
+                    Ok::<_, ErrorCode>((idx, stats))
+                }));
+            }
+        }
+        let fetched_stats = futures::future::try_join_all(stats_handlers)
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!(
+                    "[BLOCK-COMPACT] Failed to read segment statistics: {}",
+                    e
                 ))
-            });
-            handlers.push(handler);
+            })?;
+        let mut stats_by_idx = vec![None; segments.len()];
+        for res in fetched_stats {
+            let (idx, stats) = res?;
+            stats_by_idx[idx] = Some(stats);
         }
 
-        let joint = futures::future::try_join_all(handlers).await.map_err(|e| {
-            ErrorCode::StorageOther(format!(
-                "[BLOCK-COMPACT] Failed to deserialize segment blocks: {}",
-                e
-            ))
-        })?;
+        let decoded = if let Some(rt) = decode_runtime {
+            let mut decode_handlers = Vec::with_capacity(segments.len());
+            for (segment, maybe_stats) in segments.into_iter().zip(stats_by_idx) {
+                let permit = acquire_task_permit(semaphore.clone()).await?;
+                decode_handlers.push(rt.spawn(async move {
+                    let _permit = permit;
+                    decode_segment_blocks(segment, maybe_stats)
+                }));
+            }
+            futures::future::try_join_all(decode_handlers)
+                .await
+                .map_err(|e| {
+                    ErrorCode::StorageOther(format!(
+                        "[BLOCK-COMPACT] Failed to decode segment block metas: {}",
+                        e
+                    ))
+                })?
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            segments
+                .into_iter()
+                .zip(stats_by_idx)
+                .map(|(segment, maybe_stats)| decode_segment_blocks(segment, maybe_stats))
+                .collect::<Result<Vec<_>>>()?
+        };
 
-        let blocks = joint
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flat_map(|(blocks, summary, hlls, virtual_schema)| {
-                merge_statistics_mut(
-                    &mut removed_segment_summary,
-                    &summary,
-                    self.cluster_key_info.as_ref(),
-                );
+        let mut blocks = Vec::new();
+        for (segment, seg_blocks, hlls) in decoded {
+            merge_statistics_mut(
+                &mut removed_segment_summary,
+                &self
+                    .column_defaults
+                    .segment_summary(&segment.summary, &seg_blocks),
+                self.cluster_key_info.as_ref(),
+            );
 
-                let virtual_schema_index = self.virtual_schemas.len();
-                self.virtual_schemas.push(virtual_schema.map(Arc::new));
-                blocks
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(idx, block_meta)| RetainedBlockMeta {
-                        block_meta,
-                        hll: hlls.as_ref().and_then(|v| v.block_hlls.get(idx)).cloned(),
-                        top_n: hlls.as_ref().and_then(|v| v.block_top_ns.get(idx)).cloned(),
-                        virtual_schema_index,
-                    })
-            })
-            .collect::<Vec<_>>();
-        let mut blocks = blocks;
+            let virtual_schema_index = self.virtual_schemas.len();
+            self.virtual_schemas
+                .push(segment.summary.virtual_segment_schema.clone().map(Arc::new));
+            blocks.extend(seg_blocks.into_iter().enumerate().map(|(idx, block_meta)| {
+                RetainedBlockMeta {
+                    block_meta,
+                    hll: hlls.as_ref().and_then(|v| v.block_hlls.get(idx)).cloned(),
+                    top_n: hlls.as_ref().and_then(|v| v.block_top_ns.get(idx)).cloned(),
+                    virtual_schema_index,
+                }
+            }));
+        }
 
         if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
             let default_cluster_key = cluster_key_info.cluster_key_id();
@@ -878,4 +919,26 @@ impl CompactTaskBuilder {
         ))));
         Ok(partitions)
     }
+}
+
+type DecodedCompactSegment = (
+    Arc<CompactSegmentInfo>,
+    Vec<Arc<BlockMeta>>,
+    Option<SegmentStatistics>,
+);
+
+fn decode_segment_blocks(
+    segment: Arc<CompactSegmentInfo>,
+    maybe_stats: Option<Arc<SegmentStatistics>>,
+) -> Result<DecodedCompactSegment> {
+    let seg_blocks = segment.block_metas()?;
+    let hlls = match maybe_stats {
+        Some(stats) => {
+            let mut stats = Arc::unwrap_or_clone(stats);
+            stats.align_to_blocks(seg_blocks.len())?;
+            Some(stats)
+        }
+        None => None,
+    };
+    Ok((segment, seg_blocks, hlls))
 }

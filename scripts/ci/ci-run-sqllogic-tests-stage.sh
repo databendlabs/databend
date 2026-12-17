@@ -14,7 +14,7 @@ source ./scripts/ci/ci-run-sqllogic-common.sh
 
 export STORAGE_ALLOW_INSECURE=true
 
-TEST_HANDLERS=${TEST_HANDLERS:-"http,hybrid"}
+TEST_HANDLERS=${TEST_HANDLERS:-"http,mysql"}
 BUILD_PROFILE=${BUILD_PROFILE:-debug}
 TEST_STAGE_STORAGE=${TEST_STAGE_STORAGE:-fs}
 export TEST_STAGE_STORAGE

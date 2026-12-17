@@ -2,7 +2,7 @@
 
 Databend welcomes AI-assisted development.
 
-We already ship agent-oriented product features and maintain repository guidance for coding agents (`AGENTS.md`, `agents/`). This policy is about **how humans and AI collaborate on contributions** so maintainers can keep the warehouse correct, reviewable, and safe.
+We already ship agent-oriented product features and maintain repository guidance for coding agents (`AGENTS.md`). This policy is about **how humans and AI collaborate on contributions** so maintainers can keep the warehouse correct, reviewable, and safe.
 
 This policy covers contributions to this repository: code, tests, docs, issues, PR descriptions, and review discussion.
 
@@ -24,14 +24,14 @@ You may use AI to:
 - Help with formatting, boilerplate, and mechanical edits
 - Assist local review before you open a PR
 
-When working with coding agents in this repository, follow `AGENTS.md` and the linked docs under `agents/`. Prefer the smallest relevant build/test loop, keep diffs reviewable, and treat tests as part of the change.
+When working with coding agents in this repository, follow `AGENTS.md`. Prefer the smallest relevant build/test loop, keep diffs reviewable, and treat tests as part of the change.
 
 ## What is not allowed
 
 The following will usually result in the issue/PR being closed, possibly without extended discussion:
 
 1. **Ownerless autonomous contribution**
-   - Agents **may** open PRs, update branches, and use `gh` tooling — see `agents/commit-and-pr.md`. What is banned is a PR with no accountable human: every PR must name an author-side person who has read the diff, can explain the changes, will answer review questions, and owns follow-up fixes. This person is not the reviewer — reviewers are assigned separately via CODEOWNERS
+   - Agents **may** open PRs, update branches, and use `gh` tooling. What is banned is a PR with no accountable human: every PR must name an author-side person who has read the diff, can explain the changes, will answer review questions, and owns follow-up fixes. This person is not the reviewer — reviewers are assigned separately via CODEOWNERS
    - Bulk drive-by PRs that show no local validation or understanding of Databend module boundaries
 
 2. **AI-generated conversation as a substitute for thinking**
@@ -160,7 +160,7 @@ Review the change, not the tool.
 | Doc | Role |
 | --- | --- |
 | `AI_POLICY.md` (this file) | Community rules for AI-assisted contribution and review |
-| `AGENTS.md` + `agents/` | How coding agents should work inside this repository |
+| `AGENTS.md` | Minimal top-level operating notes for coding agents in this repository |
 | `.github/PULL_REQUEST_TEMPLATE.md` | PR checklist (CLA, summary, tests, change type, AI declaration) |
 | `.github/CODEOWNERS` | Domain reviewers for merge paths |
 
