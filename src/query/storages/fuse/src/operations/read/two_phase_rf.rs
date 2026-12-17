@@ -368,7 +368,8 @@ impl TwoPhaseRfPlan {
                 let batch = batch?;
                 let eval_start = Instant::now();
                 let batch_matched = eval_batch(&self.filters, func_ctx, &batch, &mut stats_acc)?;
-                total_eval_ns = total_eval_ns.saturating_add(eval_start.elapsed().as_nanos() as usize);
+                total_eval_ns =
+                    total_eval_ns.saturating_add(eval_start.elapsed().as_nanos() as usize);
                 if batch_matched {
                     any_match = true;
                     break;
@@ -415,10 +416,7 @@ fn record_phase1_bloom_stats(
         }
     }
     if total_eval_ns > 0 {
-        Profile::record_usize_profile(
-            ProfileStatisticsName::RuntimeFilterBloomTime,
-            total_eval_ns,
-        );
+        Profile::record_usize_profile(ProfileStatisticsName::RuntimeFilterBloomTime, total_eval_ns);
     }
 }
 
@@ -489,10 +487,9 @@ fn eval_batch(
 mod tests {
     use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
     use databend_common_catalog::sbbf::Sbbf;
-    use databend_common_expression::BlockEntry;
     use databend_common_expression::Column;
+    use databend_common_expression::ColumnRef;
     use databend_common_expression::DataBlock;
-    use databend_common_expression::Value;
     use databend_common_expression::hash_util::hash_by_method_for_bloom;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::NumberDataType;
@@ -515,12 +512,12 @@ mod tests {
         for h in hashes {
             bf.insert_hash(h);
         }
-        let col_expr = Expr::ColumnRef {
+        let col_expr = Expr::ColumnRef(ColumnRef {
             span: None,
             id: 0,
             data_type: DataType::Number(NumberDataType::Int64),
             display_name: "k".to_string(),
-        };
+        });
         BloomRuntimeFilterRef {
             kind: RuntimeFilterPredicateRef::Bloom {
                 probe_expr: col_expr,
@@ -532,14 +529,7 @@ mod tests {
     }
 
     fn make_i64_block(vals: Vec<i64>) -> DataBlock {
-        let len = vals.len();
-        DataBlock::new(
-            vec![BlockEntry {
-                data_type: DataType::Number(NumberDataType::Int64),
-                value: Value::Column(make_i64_column(vals)),
-            }],
-            len,
-        )
+        DataBlock::new_from_columns(vec![make_i64_column(vals)])
     }
 
     #[test]

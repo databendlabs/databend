@@ -305,13 +305,11 @@ impl ReadDataTransform {
                     continue;
                 }
                 if !self.outputs_columns && condition.is_exact() {
-                    self.output_data =
-                        Some(DataBlock::empty_with_meta(DataSourceWithMeta::create(
-                            vec![part],
-                            vec![BlockSource::Parquet(ParquetDataSource::skipped(Some(
-                                condition.clone(),
-                            )))],
-                        )));
+                    self.output_data = Some(DataBlock::empty_with_meta(
+                        DataSourceWithMeta::create(vec![part], vec![BlockSource::Parquet(
+                            ParquetDataSource::skipped(Some(condition.clone())),
+                        )]),
+                    ));
                     return Ok(());
                 }
             }
@@ -420,8 +418,12 @@ impl Processor for ReadDataTransform {
                 let two_phase = self.two_phase_rf.as_mut().ok_or_else(|| {
                     ErrorCode::Internal("AsyncReadDataTransform missing two_phase_rf plan")
                 })?;
-                if two_phase.eval_phase1(part_info, &rf_data, &self.func_ctx, &self.two_phase_rf_gate)?
-                {
+                if two_phase.eval_phase1(
+                    part_info,
+                    &rf_data,
+                    &self.func_ctx,
+                    &self.two_phase_rf_gate,
+                )? {
                     self.phase = TwoPhaseStage::ReadPhase2 { part, rf_data };
                 }
                 Ok(())
