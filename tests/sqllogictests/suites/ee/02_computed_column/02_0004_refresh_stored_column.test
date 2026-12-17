@@ -398,6 +398,86 @@ SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
 1 x 100 101
 2 y 200 201
 
+## 7. Multiway-merge RECLUSTER on overlapping unmaterialized legacy blocks preserves STORED values.
+statement ok
+CREATE TABLE t_mw (
+    id INT,
+    val INT
+) CLUSTER BY (id)
+
+statement ok
+INSERT INTO t_mw VALUES (10, 100), (30, 300)
+
+statement ok
+INSERT INTO t_mw VALUES (20, 200), (40, 400)
+
+statement ok
+ALTER TABLE t_mw ADD COLUMN doubled INT AS (val * 2) STORED
+
+statement ok
+SET enable_recluster_multiway_merge = 1
+
+statement ok
+ALTER TABLE t_mw RECLUSTER FINAL
+
+statement ok
+SET enable_recluster_multiway_merge = 0
+
+query III
+SELECT id, val, doubled FROM t_mw ORDER BY id
+----
+10 100 200
+20 200 400
+30 300 600
+40 400 800
+
+query I
+SELECT count(*) FROM t_mw WHERE doubled = 400
+----
+1
+
+## 8. Streams (standard + append-only) over CHANGE_TRACKING table do not re-emit unchanged rows after REFRESH.
+statement ok
+CREATE TABLE t_stream (
+    id INT,
+    payload VARIANT
+) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO t_stream VALUES (1, '{"x": 10}'), (2, '{"x": 20}')
+
+statement ok
+CREATE STREAM s_std ON TABLE t_stream
+
+statement ok
+CREATE STREAM s_app ON TABLE t_stream APPEND_ONLY = true
+
+statement ok
+ALTER TABLE t_stream ADD COLUMN x INT AS (payload['x']::INT) STORED
+
+query I
+REFRESH STORED COLUMN x ON t_stream
+----
+1
+
+query II
+SELECT id, x FROM t_stream WHERE x = 20
+----
+2 20
+
+statement ok
+INSERT INTO t_stream VALUES (3, '{"x": 30}')
+
+query IITB
+SELECT id, x, change$action, change$is_update FROM s_std ORDER BY id
+----
+3 30 INSERT false
+
+query IITB
+SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
+----
+3 30 INSERT false
+
 statement ok
 USE default
 

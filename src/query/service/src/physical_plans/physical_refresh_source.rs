@@ -585,6 +585,7 @@ mod tests {
                 mk_block_meta("1/b/b0.parquet"),
                 vec![10, 11],
                 vec![],
+                false,
             ),
             StoredColumnRefreshPartInfo::create(
                 BlockMetaIndex {
@@ -594,6 +595,7 @@ mod tests {
                 mk_block_meta("1/b/b1.parquet"),
                 vec![10],
                 vec![9],
+                true,
             ),
         ]);
         let reshuffled = all_parts
@@ -630,6 +632,7 @@ mod tests {
         let info = StoredColumnRefreshPartInfo::from_part(&remote.parts.partitions[0]).unwrap();
         assert_eq!(info.target_column_ids, vec![10]);
         assert_eq!(info.coalesce_column_ids, vec![9]);
+        assert!(info.materialize_stream_origin);
     }
 
     #[test]

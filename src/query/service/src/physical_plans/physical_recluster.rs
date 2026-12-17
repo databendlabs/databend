@@ -25,12 +25,14 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
@@ -38,6 +40,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::TableInfo;
@@ -268,6 +271,9 @@ impl Recluster {
                     && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
                     && !table.schema().fields().iter().any(|field| {
                         matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                    })
+                    && !self.tasks.iter().any(|task| {
+                        has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts)
                     });
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
@@ -311,7 +317,8 @@ impl Recluster {
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
+                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))))
+            && !has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts);
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
@@ -645,6 +652,31 @@ impl Recluster {
         }
         Ok(())
     }
+}
+
+/// Returns true if any input block in `parts` lacks a `STORED` computed column's physical data.
+///
+/// Multiway merge reads blocks via `FuseLowLevelBlockReader`, which fills missing columns with
+/// static scalar defaults rather than evaluating stored expressions. Tasks with unmaterialized
+/// legacy blocks fall back to the standard `BlockReader` path so `StoredColumnFallback` computes
+/// and materializes the `STORED` column cleanly into the reclustered output blocks.
+fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
+    let stored_leaf_ids: Vec<ColumnId> = schema
+        .fields()
+        .iter()
+        .filter(|field| matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))))
+        .flat_map(|field| field.leaf_column_ids())
+        .collect();
+    if stored_leaf_ids.is_empty() {
+        return false;
+    }
+    parts.partitions.iter().any(|part| {
+        FuseBlockPartInfo::from_part(part).is_ok_and(|part| {
+            stored_leaf_ids
+                .iter()
+                .any(|id| !part.columns_meta.contains_key(id))
+        })
+    })
 }
 
 impl Recluster {

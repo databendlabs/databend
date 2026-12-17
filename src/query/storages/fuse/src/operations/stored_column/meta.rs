@@ -32,7 +32,6 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::BlockReadResult;
-use crate::io::BlockReader;
 use crate::io::BlockSerialization;
 use crate::operations::BlockMetaIndex;
 
@@ -46,6 +45,11 @@ pub struct StoredColumnRefreshPartInfo {
     /// Existing secondary `_cg/` top-level `ColumnId`s to coalesce into the new `_cg/` file
     /// when the block's column-group count reaches the adaptive coalescing bound.
     pub coalesce_column_ids: Vec<ColumnId>,
+    /// When `CHANGE_TRACKING = true` and this block still has NULL stream-origin columns,
+    /// materialize `_origin_version` / `_origin_block_id` / `_origin_block_row_num` into the
+    /// appended `_cg/` file so changing `block_meta.location` preserves stream row identity.
+    #[serde(default)]
+    pub materialize_stream_origin: bool,
 }
 
 #[typetag::serde(name = "stored_column_refresh_part")]
@@ -78,12 +82,14 @@ impl StoredColumnRefreshPartInfo {
         block_meta: Arc<BlockMeta>,
         target_column_ids: Vec<ColumnId>,
         coalesce_column_ids: Vec<ColumnId>,
+        materialize_stream_origin: bool,
     ) -> PartInfoPtr {
         Arc::new(Box::new(Self {
             index,
             block_meta,
             target_column_ids,
             coalesce_column_ids,
+            materialize_stream_origin,
         }))
     }
 
@@ -107,7 +113,6 @@ pub struct PlannedStoredColumnRefresh {
 pub struct StoredColumnRefreshInput {
     pub part: StoredColumnRefreshPartInfo,
     pub projection: Vec<usize>,
-    pub block_reader: Arc<BlockReader>,
     pub read_res: BlockReadResult,
 }
 

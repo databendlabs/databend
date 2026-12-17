@@ -15,12 +15,14 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -43,7 +45,20 @@ impl FuseTable {
         total_blocks: usize,
         pipeline: &mut Pipeline,
     ) -> Result<()> {
-        let compiled = Arc::new(CompiledStoredColumns::try_new(&ctx, &self.schema())?);
+        let schema = self.schema_with_stream();
+        let compiled = Arc::new(CompiledStoredColumns::try_new(
+            &ctx,
+            &schema,
+            self.change_tracking_enabled(),
+            self.get_table_info().ident.seq,
+        )?);
+        // Construct the base BlockReader once on the query worker thread so neither default-expr
+        // binding nor Arrow/Parquet schema conversion ever executes on `GlobalIORuntime`.
+        let base_reader = self.create_block_reader(
+            ctx.clone(),
+            Projection::Columns((0..schema.num_fields()).collect()),
+            CachePolicy::READ_ONLY,
+        )?;
         let max_threads = (ctx.get_settings().get_max_threads()? as usize)
             .min(total_blocks)
             .max(1);
@@ -56,8 +71,8 @@ impl FuseTable {
         pipeline.add_source(
             |output| {
                 let source = StoredColumnRefreshSource::create(
-                    self.clone(),
                     ctx.clone(),
+                    base_reader.read_context(),
                     compiled.clone(),
                     read_settings,
                     1,
@@ -72,6 +87,7 @@ impl FuseTable {
             BuildStoredColumnTransform::create(
                 ctx.clone(),
                 self.clone(),
+                base_reader.clone(),
                 compiled.clone(),
                 storage_format,
                 table_meta_timestamps,

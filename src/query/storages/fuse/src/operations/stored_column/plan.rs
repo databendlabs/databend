@@ -24,6 +24,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_sql::plans::RefreshSelection;
@@ -141,7 +142,8 @@ pub async fn plan_refresh_stored_column(
         ));
     }
 
-    let table_schema = fuse_table.schema();
+    let table_schema = fuse_table.schema_with_stream();
+    let change_tracking = fuse_table.change_tracking_enabled();
     let target_fields = resolve_stored_columns(&table_schema, columns)?;
     if target_fields.is_empty() {
         return Ok(None);
@@ -301,6 +303,8 @@ pub async fn plan_refresh_stored_column(
 
                 let coalesce_ids =
                     compute_coalesce_column_ids(&table_schema, &block_meta, &target_ids);
+                let materialize_stream_origin =
+                    change_tracking && needs_stream_origin_materialization(&block_meta);
                 parts.push(StoredColumnRefreshPartInfo::create(
                     BlockMetaIndex {
                         segment_idx: seg_loc.segment_idx,
@@ -309,6 +313,7 @@ pub async fn plan_refresh_stored_column(
                     block_meta,
                     target_ids,
                     coalesce_ids,
+                    materialize_stream_origin,
                 ));
 
                 if parts.len() >= user_limit {
@@ -351,6 +356,14 @@ fn block_has_field(block_meta: &BlockMeta, leaf_ids: &[ColumnId]) -> bool {
     leaf_ids
         .iter()
         .all(|id| block_meta.column_meta(id).is_some())
+}
+
+#[inline]
+fn needs_stream_origin_materialization(block_meta: &BlockMeta) -> bool {
+    block_meta
+        .col_stats
+        .get(&ORIGIN_VERSION_COLUMN_ID)
+        .is_none_or(|stats| stats.null_count > 0)
 }
 
 /// When a block already has `>= MAX_COLUMN_GROUPS_BEFORE_COALESCE` column groups, collects
