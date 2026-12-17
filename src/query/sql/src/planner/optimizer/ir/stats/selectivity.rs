@@ -26,6 +26,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::StatEvaluator;
 use databend_common_expression::stat_distribution::ArgStat;
 use databend_common_expression::stat_distribution::NdvEstimate;
+use databend_common_expression::stat_distribution::ReturnStat;
 use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::stat_distribution::StatCount;
 use databend_common_expression::types::DataType;
@@ -36,6 +37,7 @@ use databend_common_statistics::TypedHistogram;
 use super::constraint::ConstraintContext;
 use super::constraint::ValueConstraint;
 use super::constraint::clear_for_empty_result;
+use super::contains::ContainsPredicate;
 use crate::ColumnBinding;
 use crate::ColumnSet;
 use crate::Symbol;
@@ -54,7 +56,7 @@ use crate::plans::ScalarExpr;
 pub const DEFAULT_SELECTIVITY: f64 = 1f64 / 5f64;
 pub const UNKNOWN_COL_STATS_FILTER_SEL_LOWER_BOUND: f64 = 0.5_f64;
 pub const MAX_SELECTIVITY: f64 = 1f64;
-const BOOLEAN_VALUE_SELECTIVITY: f64 = 0.5;
+pub(super) const BOOLEAN_VALUE_SELECTIVITY: f64 = 0.5;
 const HISTOGRAM_ROW_COUNT_TOLERANCE: f64 = 1e-9;
 
 /// How estimated selectivities of AND-ed predicates are combined.
@@ -612,7 +614,7 @@ fn scale_histogram_after_selectivity<T>(
     }
 }
 
-fn non_null_values(cardinality: f64, null_count: StatCount) -> f64 {
+pub(super) fn non_null_values(cardinality: f64, null_count: StatCount) -> f64 {
     (cardinality - null_count.expected())
         .max(0.0)
         .min(cardinality)
@@ -627,7 +629,10 @@ fn non_null_values(cardinality: f64, null_count: StatCount) -> f64 {
 // Only oversized histograms are scaled down. Scaling is an unknown-value filter:
 // it aligns row mass but does not prove which values survived, so NDV is derived
 // from histogram row scaling while preserving the previous upper cap.
-fn align_histogram_with_cardinality(column_stat: &mut ColumnStat, cardinality: f64) -> Option<f64> {
+pub(super) fn align_histogram_with_cardinality(
+    column_stat: &mut ColumnStat,
+    cardinality: f64,
+) -> Option<f64> {
     // An untrusted positional model must not cap a fallback estimate by its
     // modeled row mass, even when it is already smaller than the target.
     discard_sparse_histogram(column_stat);
@@ -738,20 +743,20 @@ fn deterministic_folded_selectivity(
 // filter cardinality.
 #[derive(Clone)]
 pub(crate) struct SelectivityVisitor<'a> {
-    cardinality: StatCardinality,
+    pub(super) cardinality: StatCardinality,
     selectivity: Selectivity,
-    constraint_context: ConstraintContext,
-    column_stats: &'a ColumnStatSet,
+    pub(super) constraint_context: ConstraintContext,
+    pub(super) column_stats: &'a ColumnStatSet,
     top_n: &'a TopNSet,
     count_min_sketch: &'a CountMinSketchSet,
     column_row_scales: Option<&'a HashMap<Symbol, StatCardinality>>,
     func_ctx: &'a FunctionContext,
-    constraints: ValueConstraintState,
+    pub(super) constraints: ValueConstraintState,
     and_strategy: FilterAndStrategy,
 }
 
 #[derive(Clone, Default)]
-struct ValueConstraintState {
+pub(super) struct ValueConstraintState {
     pending: HashMap<Symbol, Vec<ValueConstraint>>,
 }
 
@@ -777,7 +782,11 @@ impl ValueConstraintState {
             .collect()
     }
 
-    fn apply_to_column_stat(&self, index: Symbol, column_stat: &ColumnStat) -> Result<ColumnStat> {
+    pub(super) fn apply_to_column_stat(
+        &self,
+        index: Symbol,
+        column_stat: &ColumnStat,
+    ) -> Result<ColumnStat> {
         let mut column_stat = column_stat.clone();
         // Coarse bounds remain useful, but clipping sparse buckets would turn
         // the discarded positional assumption into NDV and cardinality caps.
@@ -788,7 +797,7 @@ impl ValueConstraintState {
         ValueConstraint::apply_all(column_stat, constraints)
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         column_stats: &ColumnStatSet,
         index: Symbol,
@@ -830,10 +839,10 @@ pub enum Selectivity {
     N(f64),
 }
 
-type ExprCall = databend_common_expression::FunctionCall<ColumnBinding>;
+pub(super) type ExprCall = databend_common_expression::FunctionCall<ColumnBinding>;
 
 impl Selectivity {
-    fn checked_estimate(value: f64) -> Result<Self> {
+    pub(super) fn checked_estimate(value: f64) -> Result<Self> {
         if value.is_finite() && (0.0..=1.0).contains(&value) {
             return Ok(Selectivity::N(value));
         }
@@ -844,7 +853,7 @@ impl Selectivity {
     }
 }
 
-fn constrained_column_cardinality(
+pub(super) fn constrained_column_cardinality(
     input_stat: &ColumnStat,
     constrained_stat: &ColumnStat,
     input_cardinality: f64,
@@ -922,7 +931,7 @@ impl SelectivityVisitor<'_> {
             .unwrap_or_else(|| StatCardinality::exact(1))
     }
 
-    fn column_stat_for_input(&self, index: Symbol, stat: &ColumnStat) -> ColumnStat {
+    pub(super) fn column_stat_for_input(&self, index: Symbol, stat: &ColumnStat) -> ColumnStat {
         let mut stat = stat.clone();
         // Normalize a side-local distribution to the visitor's input population. For Join
         // residuals the scale is the peer cardinality; ordinary filters leave it at one.
@@ -1071,22 +1080,8 @@ impl SelectivityVisitor<'_> {
                 }
                 let column_stat = &self.column_stats[&column_index];
 
-                let can_apply_constant_constraint = {
-                    use DataType::*;
-                    matches!(
-                        (
-                            column_ref.data_type.remove_nullable(),
-                            constant.data_type.remove_nullable(),
-                        ),
-                        (Number(_), Number(_))
-                            | (Boolean, Boolean)
-                            | (String, String)
-                            | (Binary, Binary)
-                            | (Date, Date)
-                            | (Timestamp, Timestamp)
-                            | (Decimal(_), Decimal(_))
-                    )
-                };
+                let can_apply_constant_constraint =
+                    is_compatible_constant_type(&column_ref.data_type, &constant.data_type);
                 if !can_apply_constant_constraint {
                     return self.derive_function_selectivity(func);
                 }
@@ -1146,51 +1141,95 @@ impl SelectivityVisitor<'_> {
         op: ComparisonOp,
         scalar: &Scalar,
     ) -> Result<Option<Selectivity>> {
-        let exact_top_n_hit = self
-            .top_n
-            .get(&column_index)
-            .and_then(|top_n| top_n.get_entry(scalar))
-            .is_some_and(|entry| entry.error == 0);
-        if exact_top_n_hit
-            && let Some(selectivity) =
-                self.derive_top_n_equality_selectivity(column_index, op, scalar)?
-        {
-            return Ok(Some(selectivity));
-        }
-
-        if let Some(selectivity) =
-            self.derive_count_min_sketch_equality_selectivity(column_index, op, scalar)?
-        {
-            return Ok(Some(selectivity));
-        }
-
-        self.derive_top_n_equality_selectivity(column_index, op, scalar)
-    }
-
-    fn derive_top_n_equality_selectivity(
-        &self,
-        column_index: Symbol,
-        op: ComparisonOp,
-        scalar: &Scalar,
-    ) -> Result<Option<Selectivity>> {
         if !matches!(op, ComparisonOp::Equal | ComparisonOp::NotEqual) {
             return Ok(None);
         }
-        let Some(top_n) = self.top_n.get(&column_index) else {
-            return Ok(None);
-        };
-        let Some(entry) = top_n.get_entry(scalar) else {
-            return Ok(None);
-        };
         let cardinality = self.cardinality.value();
         if cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
+            let has_frequency_stats = self
+                .top_n
+                .get(&column_index)
+                .and_then(|top_n| top_n.get_entry(scalar))
+                .is_some()
+                || self.count_min_sketch.contains_key(&column_index);
+            return Ok(has_frequency_stats.then_some(Selectivity::N(0.0)));
         }
         let Some(column_stat) = self.column_stats.get(&column_index) else {
             return Ok(None);
         };
         let column_stat = self.column_stat_for_input(column_index, column_stat);
         let non_null_cardinality = non_null_values(cardinality, column_stat.null_count());
+        let use_lower_bound = matches!(op, ComparisonOp::NotEqual);
+        let Some(count) = self.derive_frequency_equality_count(
+            column_index,
+            &column_stat,
+            non_null_cardinality,
+            scalar,
+            use_lower_bound,
+        ) else {
+            return Ok(None);
+        };
+        let matched = if use_lower_bound {
+            non_null_cardinality - count
+        } else {
+            count
+        };
+        Selectivity::checked_estimate(matched / cardinality).map(Some)
+    }
+
+    pub(super) fn derive_frequency_equality_count(
+        &self,
+        column_index: Symbol,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
+        scalar: &Scalar,
+        use_lower_bound: bool,
+    ) -> Option<f64> {
+        let top_n_entry = self
+            .top_n
+            .get(&column_index)
+            .and_then(|top_n| top_n.get_entry(scalar));
+        if top_n_entry.is_some_and(|entry| entry.error == 0)
+            && let Some(count) = self.derive_top_n_equality_count(
+                column_index,
+                column_stat,
+                non_null_cardinality,
+                top_n_entry.unwrap(),
+                use_lower_bound,
+            )
+        {
+            return Some(count);
+        }
+
+        if let Some(count) = self.derive_count_min_sketch_equality_count(
+            column_index,
+            column_stat,
+            non_null_cardinality,
+            scalar,
+            use_lower_bound,
+        ) {
+            return Some(count);
+        }
+
+        top_n_entry.and_then(|entry| {
+            self.derive_top_n_equality_count(
+                column_index,
+                column_stat,
+                non_null_cardinality,
+                entry,
+                use_lower_bound,
+            )
+        })
+    }
+
+    fn derive_top_n_equality_count(
+        &self,
+        column_index: Symbol,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
+        entry: &databend_storages_common_table_meta::meta::ColumnTopNEntry,
+        use_lower_bound: bool,
+    ) -> Option<f64> {
         let row_scale = self.column_row_scale(column_index).value();
         let upper_count = (entry.count as f64 * row_scale).min(non_null_cardinality);
         let lower_count =
@@ -1200,77 +1239,55 @@ impl SelectivityVisitor<'_> {
             && ndv > 0.0
             && lower_count <= non_null_cardinality / ndv
         {
-            return Ok(None);
+            return None;
         }
-        let matched = if matches!(op, ComparisonOp::NotEqual) {
-            non_null_cardinality - lower_count
+        Some(if use_lower_bound {
+            lower_count
         } else {
             upper_count
-        };
-        Selectivity::checked_estimate(matched / cardinality).map(Some)
+        })
     }
 
-    fn derive_count_min_sketch_equality_selectivity(
+    fn derive_count_min_sketch_equality_count(
         &self,
         column_index: Symbol,
-        op: ComparisonOp,
+        column_stat: &ColumnStat,
+        non_null_cardinality: f64,
         scalar: &Scalar,
-    ) -> Result<Option<Selectivity>> {
-        if !matches!(op, ComparisonOp::Equal | ComparisonOp::NotEqual) {
-            return Ok(None);
-        }
-        let Some(count_min_sketch) = self.count_min_sketch.get(&column_index) else {
-            return Ok(None);
-        };
-        let Some(column_stat) = self.column_stats.get(&column_index) else {
-            return Ok(None);
-        };
-        let column_stat = self.column_stat_for_input(column_index, column_stat);
-        let cardinality = self.cardinality.value();
-        if cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
-        }
-        let non_null_cardinality = non_null_values(cardinality, column_stat.null_count());
+        use_lower_bound: bool,
+    ) -> Option<f64> {
+        let count_min_sketch = self.count_min_sketch.get(&column_index)?;
         if non_null_cardinality == 0.0 {
-            return Ok(Some(Selectivity::N(0.0)));
+            return Some(0.0);
         }
-        let Some(ndv) = column_stat.ndv().expected else {
-            return Ok(None);
-        };
+        let ndv = column_stat.ndv().expected?;
         if ndv <= 0.0 {
-            return Ok(None);
+            return None;
         }
-        let Some(estimated_count) = count_min_sketch.estimate(scalar) else {
-            return Ok(None);
-        };
+        let estimated_count = count_min_sketch.estimate(scalar)?;
 
         let row_scale = self.column_row_scale(column_index).value();
         let upper_count = (estimated_count as f64 * row_scale).min(non_null_cardinality);
         let error_bound = count_min_sketch.error_bound(non_null_cardinality.ceil() as u64) as f64;
         let lower_count = (upper_count - error_bound).max(0.0);
-        let average_count = non_null_cardinality / ndv;
-        if lower_count <= average_count {
-            return Ok(None);
+        if lower_count <= non_null_cardinality / ndv {
+            return None;
         }
 
-        let matched = if matches!(op, ComparisonOp::NotEqual) {
-            non_null_cardinality - lower_count
+        Some(if use_lower_bound {
+            lower_count
         } else {
             upper_count
-        };
-        Selectivity::checked_estimate(matched / cardinality).map(Some)
+        })
     }
 
-    fn derive_function_selectivity(&self, func: &ExprCall) -> Result<Selectivity> {
-        let cardinality = match self.cardinality {
-            StatCardinality::Estimate(0.0) => {
-                return Ok(Selectivity::N(0.0));
-            }
-            cardinality => cardinality.value(),
-        };
-        let expr = Expr::FunctionCall(func.clone());
-        let Some(materialized) = self.materialize_column_stats(&expr)? else {
-            return Ok(Selectivity::Unknown);
+    pub(super) fn eval_expr_return_stat(
+        &self,
+        expr: &Expr<ColumnBinding>,
+    ) -> Result<Option<(ReturnStat, StatCardinality)>> {
+        let cardinality = self.cardinality.value();
+        let Some(materialized) = self.materialize_column_stats(expr)? else {
+            return Ok(None);
         };
         let MaterializedColumnStats {
             mut column_stats,
@@ -1281,9 +1298,7 @@ impl SelectivityVisitor<'_> {
             .values()
             .map(|stat| stat.null_count().expected())
             .fold(materialized_cardinality, f64::max);
-        let stat_cardinality = if stat_cardinality_value > cardinality {
-            StatCardinality::estimate(stat_cardinality_value)
-        } else if stat_cardinality_value == cardinality {
+        let stat_cardinality = if stat_cardinality_value == cardinality {
             self.cardinality
         } else {
             StatCardinality::estimate(stat_cardinality_value)
@@ -1293,26 +1308,31 @@ impl SelectivityVisitor<'_> {
         for stat in column_stats.values_mut() {
             align_histogram_with_cardinality(stat, stat_cardinality_value);
         }
-        let Some(input_stats) = self.build_input_stats(&expr, &column_stats)? else {
-            return Ok(Selectivity::Unknown);
+        let Some(input_stats) = self.build_input_stats(expr, &column_stats)? else {
+            return Ok(None);
         };
-
-        let Some(stat) = StatEvaluator::run(
-            &expr,
+        Ok(StatEvaluator::run(
+            expr,
             self.func_ctx,
             &BUILTIN_FUNCTIONS,
             stat_cardinality,
             &input_stats,
         )?
-        else {
+        .map(|stat| (stat.into_owned(), stat_cardinality)))
+    }
+
+    fn derive_function_selectivity(&self, func: &ExprCall) -> Result<Selectivity> {
+        if matches!(self.cardinality, StatCardinality::Estimate(0.0)) {
+            return Ok(Selectivity::N(0.0));
+        }
+        let expr = Expr::FunctionCall(func.clone());
+        let Some((stat, _)) = self.eval_expr_return_stat(&expr)? else {
             return Ok(Selectivity::Unknown);
         };
-
-        let stat = stat.as_ref();
         let Some(distr) = stat.boolean_distribution() else {
             return Ok(Selectivity::Unknown);
         };
-        Selectivity::checked_estimate(distr.true_count.expected / cardinality)
+        Selectivity::checked_estimate(distr.true_count.expected / self.cardinality.value())
     }
 
     // The method uses probability predication to compute like selectivity.
@@ -1430,6 +1450,10 @@ impl SelectivityVisitor<'_> {
     }
 
     fn visit_function_call(&mut self, func: &ExprCall) -> Result<()> {
+        if let Some(contains) = ContainsPredicate::try_match(func) {
+            self.selectivity = self.compute_contains(&contains)?;
+            return Ok(());
+        }
         let func_name = func.function.signature.name.as_str();
         match func_name {
             "and_filters" => {
@@ -1573,6 +1597,23 @@ impl SelectivityVisitor<'_> {
 
         Ok(())
     }
+}
+
+pub(super) fn is_compatible_constant_type(col_type: &DataType, const_type: &DataType) -> bool {
+    use DataType::*;
+    matches!(
+        (
+            col_type.remove_nullable_ref(),
+            const_type.remove_nullable_ref(),
+        ),
+        (Number(_), Number(_))
+            | (Boolean, Boolean)
+            | (String, String)
+            | (Binary, Binary)
+            | (Date, Date)
+            | (Timestamp, Timestamp)
+            | (Decimal(_), Decimal(_))
+    )
 }
 
 fn boolean_comparison_selectivity(op: ComparisonOp, constant: bool) -> Selectivity {
