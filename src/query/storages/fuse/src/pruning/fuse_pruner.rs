@@ -239,7 +239,9 @@ impl PruningContext {
             .flat_map(|f| f.column_refs())
             .filter_map(|(name, _)| {
                 let field = table_schema.field_with_name(&name).ok()?;
-                let default_scalar = default_exprs_binder.get_scalar(field).ok()?;
+                let default_scalar = default_exprs_binder
+                    .get_missing_scalar(&table_schema, field)
+                    .ok()?;
 
                 let stats =
                     ColumnStatistics::new(default_scalar.clone(), default_scalar, 0, 0, Some(1));

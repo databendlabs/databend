@@ -1,0 +1,180 @@
+# A transaction buffers its writes, then another session changes the schema
+# before COMMIT. `connection` applies only to the following statement/query.
+
+statement ok
+CREATE OR REPLACE DATABASE db_05_0073
+
+statement ok
+USE db_05_0073
+
+connection ddl
+statement ok
+USE db_05_0073
+
+statement ok
+CREATE TABLE t(id INT, c INT DEFAULT 7)
+
+# A default-only change keeps the physical schema: the buffered row already
+# stores 7, and rows written afterwards use the new default.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t(id) VALUES (1)
+
+connection ddl
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT DEFAULT 9
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO t(id) VALUES (2)
+
+query II
+SELECT id, c FROM t ORDER BY id
+----
+1 7
+2 9
+
+# DROP + ADD keeps the name and type but assigns a new column id. The buffered block stores
+# the dropped column, which no column reads again: its row reads the literal default of the
+# new column, as the rows before it do.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (10, 33)
+
+connection ddl
+statement ok
+ALTER TABLE t DROP COLUMN c
+
+connection ddl
+statement ok
+ALTER TABLE t ADD COLUMN c INT DEFAULT 11
+
+statement ok
+COMMIT
+
+query II
+SELECT id, c FROM t ORDER BY id
+----
+1 11
+2 11
+10 11
+
+statement ok
+DELETE FROM t WHERE id = 10
+
+# The rows before a column added with a default of now() read one value of it, its initial
+# default, which the buffered rows that lack the column read too.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (10, 33)
+
+connection ddl
+statement ok
+ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*), count(DISTINCT ts) FROM t
+----
+3 1
+
+statement ok
+DELETE FROM t WHERE id = 10
+
+connection ddl
+statement ok
+ALTER TABLE t DROP COLUMN ts
+
+# The rows before a column added with a default of uuid() store a value per row, which the
+# buffered rows lack. A later change of the default keeps no value for such rows.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (10, 33)
+
+connection ddl
+statement ok
+ALTER TABLE t ADD COLUMN token STRING DEFAULT uuid()
+
+connection ddl
+statement ok
+ALTER TABLE t MODIFY COLUMN token STRING DEFAULT concat('u-', uuid())
+
+statement error 4027
+COMMIT
+
+query II
+SELECT count(*), count(DISTINCT token) FROM t
+----
+2 2
+
+connection ddl
+statement ok
+ALTER TABLE t DROP COLUMN token
+
+# Dropping a column does not conflict: the buffered block still stores it, but no column
+# reads it again, also not one added later under the same name.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (3, 33)
+
+connection ddl
+statement ok
+ALTER TABLE t DROP COLUMN c
+
+statement ok
+COMMIT
+
+statement ok
+ALTER TABLE t ADD COLUMN c INT DEFAULT 5
+
+query II
+SELECT id, c FROM t ORDER BY id
+----
+1 5
+2 5
+3 5
+
+# A type change rewrites the table: the buffered block would store the old type.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (5, 55)
+
+connection ddl
+statement ok
+ALTER TABLE t MODIFY COLUMN c STRING
+
+statement error 4027
+COMMIT
+
+query IT
+SELECT id, c FROM t ORDER BY id
+----
+1 5
+2 5
+3 5
+
+connection ddl
+statement ok
+USE default
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE db_05_0073

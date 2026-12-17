@@ -102,7 +102,8 @@ SELECT count(*) FROM fuse_snapshot('db_09_0068', 't_full')
 ----
 3
 
-# A changed default rewrites the data, so the completed statistics still hold.
+# A changed default keeps the value that the rows which lack the column read as its initial
+# default, so the completed statistics still hold.
 statement ok
 CREATE TABLE t_redefault (id INT) ROW_PER_BLOCK = 1
 
@@ -162,7 +163,7 @@ EXPLAIN SELECT id FROM t_tz WHERE ts = '2030-01-01 00:00:00'
 ----
 <slt:ignore>range pruning: 1 to 0<slt:ignore>
 
-# ADD COLUMN with a non-deterministic default rewrites every row by UPDATE: the
+# ADD COLUMN with a per-row default rewrites every row by UPDATE: the
 # snapshot takes the statistics of the rewritten rows.
 statement ok
 CREATE TABLE t_rewrite (id INT) ENABLE_AUTO_ANALYZE = 0

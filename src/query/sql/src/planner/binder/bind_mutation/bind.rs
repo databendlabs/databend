@@ -157,21 +157,22 @@ impl Binder {
         );
 
         // Add table lock before execution.
-        let lock_guard = if strategy != MutationStrategy::NotMatchedOnly {
-            self.ctx
-                .clone()
-                .acquire_table_lock(
-                    &catalog_name,
-                    &database_name,
-                    &table_name,
-                    &LockTableOption::LockWithRetry,
-                )
-                .await
-                .map_err(|err| target_table_identifier.not_found_suggest_error(err))?
-                .map(SharedLockGuard::new)
-        } else {
-            None
-        };
+        let lock_guard =
+            if strategy != MutationStrategy::NotMatchedOnly && !self.maintains_stored_data {
+                self.ctx
+                    .clone()
+                    .acquire_table_lock(
+                        &catalog_name,
+                        &database_name,
+                        &table_name,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await
+                    .map_err(|err| target_table_identifier.not_found_suggest_error(err))?
+                    .map(SharedLockGuard::new)
+            } else {
+                None
+            };
 
         let table = self
             .ctx
@@ -186,7 +187,7 @@ impl Binder {
                 table.clone(),
                 &target_table_identifier,
                 table_schema.clone(),
-                expected_ttl.is_some(),
+                expected_ttl.is_some() || self.maintains_stored_data,
             )
             .await?;
         let target_table_index = bind_result.target_table_index;
