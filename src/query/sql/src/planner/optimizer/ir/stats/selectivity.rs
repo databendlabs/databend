@@ -270,8 +270,11 @@ impl SelectivityEstimator {
                     // Non-boolean constants can survive folding in legacy SQL
                     // truthiness paths. Leave the exact interpretation to
                     // execution and use the normal unknown-filter fallback.
-                    Ok(self
-                        .apply_selectivity_to_column_stats(Selectivity::Unknown, &ColumnSet::new()))
+                    Ok(self.apply_selectivity_to_column_stats(
+                        Selectivity::Unknown,
+                        &ColumnSet::new(),
+                        &ColumnSet::new(),
+                    ))
                 }
             };
         }
@@ -307,9 +310,13 @@ impl SelectivityEstimator {
             ..
         } = visitor;
         let not_null_columns = constraints.not_null_columns();
+        let null_selected_columns = constraints.null_selected_columns();
         self.overrides = constraints.apply_to_column_stats(&self.column_stats)?;
-        let output_cardinality =
-            self.apply_selectivity_to_column_stats(selectivity, &not_null_columns);
+        let output_cardinality = self.apply_selectivity_to_column_stats(
+            selectivity,
+            &not_null_columns,
+            &null_selected_columns,
+        );
 
         Ok(output_cardinality)
     }
@@ -334,6 +341,7 @@ impl SelectivityEstimator {
         &mut self,
         selectivity: Selectivity,
         not_null_columns: &ColumnSet,
+        null_selected_columns: &ColumnSet,
     ) -> f64 {
         let input_cardinality = self.cardinality.value();
         let selectivity = match selectivity {
@@ -459,18 +467,31 @@ impl SelectivityEstimator {
                         histogram: None,
                     } if min != max => Some((ndv, null_count)),
                     ColumnStat::AllNull { null_count } => {
-                        *null_count = null_count.reduce_by_selectivity(selectivity);
+                        *null_count = if null_selected_columns.contains(index) {
+                            null_count.reduce(estimated_cardinality)
+                        } else {
+                            null_count.reduce_by_selectivity(selectivity)
+                        };
                         None
                     }
-                    ColumnStat::Boolean { .. }
-                    | ColumnStat::Int { .. }
-                    | ColumnStat::UInt { .. }
-                    | ColumnStat::Float { .. }
-                    | ColumnStat::Bytes { .. } => None,
+                    ColumnStat::Boolean { null_count, .. }
+                    | ColumnStat::Int { null_count, .. }
+                    | ColumnStat::UInt { null_count, .. }
+                    | ColumnStat::Float { null_count, .. }
+                    | ColumnStat::Bytes { null_count, .. } => {
+                        if null_selected_columns.contains(index) {
+                            *null_count = null_count.reduce(estimated_cardinality);
+                        }
+                        None
+                    }
                 };
                 if let Some((ndv, null_count)) = coarse_fields {
                     *ndv = ndv.min(reduced_input_ndv);
-                    *null_count = null_count.reduce_by_selectivity(selectivity);
+                    *null_count = if null_selected_columns.contains(index) {
+                        null_count.reduce(estimated_cardinality)
+                    } else {
+                        null_count.reduce_by_selectivity(selectivity)
+                    };
                 }
                 continue;
             }
@@ -782,6 +803,30 @@ impl ValueConstraintState {
             .collect()
     }
 
+    fn null_selected_columns(&self) -> ColumnSet {
+        self.pending
+            .iter()
+            .filter_map(|(index, constraints)| {
+                let selects_null = constraints.iter().any(|c| {
+                    matches!(c, ValueConstraint::In {
+                        not_null: false,
+                        ..
+                    })
+                });
+                let rejects_null = constraints.iter().any(|c| {
+                    matches!(
+                        c,
+                        ValueConstraint::NotNull
+                            | ValueConstraint::Eq(_)
+                            | ValueConstraint::Range { .. }
+                            | ValueConstraint::In { not_null: true, .. }
+                    )
+                });
+                (selects_null && !rejects_null).then_some(*index)
+            })
+            .collect()
+    }
+
     pub(super) fn apply_to_column_stat(
         &self,
         index: Symbol,
@@ -858,11 +903,16 @@ pub(super) fn constrained_column_cardinality(
     constrained_stat: &ColumnStat,
     input_cardinality: f64,
 ) -> Option<f64> {
-    if constrained_stat.ndv().upper == 0.0 {
-        return Some(0.0);
-    }
     if input_cardinality <= 0.0 {
         return Some(0.0);
+    }
+    if constrained_stat.ndv().upper == 0.0 {
+        return Some(
+            constrained_stat
+                .null_count()
+                .expected()
+                .min(input_cardinality),
+        );
     }
     if let Some(histogram) = constrained_stat.histogram() {
         return Some(histogram.num_values() + constrained_stat.null_count().expected());

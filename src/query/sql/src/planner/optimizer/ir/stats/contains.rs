@@ -185,6 +185,7 @@ fn parse_haystack(pred: &ContainsPredicate<'_>) -> Option<ParsedHaystack> {
 /// Shared count-to-selectivity computation across column and expression needles.
 struct DistributionMatch {
     in_range_count: usize,
+    freq_count: usize,
     freq_matched: f64,
     fallback_count: usize,
     ndv: NdvEstimate,
@@ -213,7 +214,9 @@ impl DistributionMatch {
             let fallback_matched = if expected_ndv == 0.0 {
                 0.0
             } else {
-                (self.fallback_count as f64) * (self.effective_non_null / expected_ndv.max(1.0))
+                let residual_non_null = (self.effective_non_null - self.freq_matched).max(0.0);
+                let residual_ndv = (expected_ndv - self.freq_count as f64).max(1.0);
+                (self.fallback_count as f64) * (residual_non_null / residual_ndv)
             };
             (self.freq_matched + fallback_matched).min(self.effective_non_null)
         } else {
@@ -342,6 +345,7 @@ impl SelectivityVisitor<'_> {
                 None => (&input_stat, cardinality, false),
             };
 
+        let input_non_null = non_null_values(cardinality, input_stat.null_count());
         let effective_non_null = non_null_values(effective_cardinality, eval_stat.null_count());
         let effective_null = eval_stat.null_count().expected().min(effective_cardinality);
         let eval_bounds = eval_stat.bounds();
@@ -349,9 +353,10 @@ impl SelectivityVisitor<'_> {
             column_ref.data_type.remove_nullable_ref() == elem_type.remove_nullable_ref();
 
         let mut in_range_count = 0usize;
+        let mut freq_count = 0usize;
         let mut freq_matched = 0.0;
         let mut fallback_count = 0usize;
-        if !force_zero_non_null && effective_non_null > 0.0 && eval_stat.ndv().upper > 0.0 {
+        if !force_zero_non_null && input_non_null > 0.0 && eval_stat.ndv().upper > 0.0 {
             for (scalar, datum) in unique_values.iter().zip(datums.iter()) {
                 if !eval_bounds
                     .as_ref()
@@ -360,29 +365,40 @@ impl SelectivityVisitor<'_> {
                     continue;
                 }
                 in_range_count += 1;
+                // TopN and Count-Min Sketch counts describe the unconstrained input
+                // population, so query `&input_stat` / `input_non_null` rather than
+                // capping heavy-hitter frequencies to a uniform constrained estimate.
                 if can_use_freq
                     && let Some(count) = self.derive_frequency_equality_count(
                         column_index,
-                        eval_stat,
-                        effective_non_null,
+                        &input_stat,
+                        input_non_null,
                         scalar,
                         negated,
                     )
                 {
                     freq_matched += count;
+                    freq_count += 1;
                 } else {
                     fallback_count += 1;
                 }
             }
         }
+        freq_matched = freq_matched.min(input_non_null);
+        let population_non_null = if force_zero_non_null {
+            0.0
+        } else {
+            effective_non_null.max(freq_matched).min(input_non_null)
+        };
 
         DistributionMatch {
             in_range_count,
+            freq_count,
             freq_matched,
             fallback_count,
             ndv: eval_stat.ndv(),
             is_singleton: eval_bounds.as_ref().is_some_and(is_singleton_bounds),
-            effective_non_null,
+            effective_non_null: population_non_null,
             effective_null,
         }
         .into_selectivity(negated, effective_null_matches, cardinality)
@@ -415,6 +431,7 @@ impl SelectivityVisitor<'_> {
 
         DistributionMatch {
             in_range_count,
+            freq_count: 0,
             freq_matched: 0.0,
             fallback_count: in_range_count,
             ndv: stat.ndv,

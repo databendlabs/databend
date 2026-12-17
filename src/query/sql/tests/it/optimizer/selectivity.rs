@@ -2257,6 +2257,18 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
         &int_stats,
         CaseOptions::default(),
     )?;
+    for preds in [
+        &["contains([NULL], n)", "contains([1, 2, 3, NULL], n)"][..],
+        &["contains([1, 2, 3, NULL], n)", "contains([NULL], n)"][..],
+    ] {
+        run_1k(
+            &mut file,
+            preds,
+            &nullable_int_col,
+            &nullable_int_stats,
+            CaseOptions::default(),
+        )?;
+    }
 
     write_case_title(
         &mut file,
@@ -2333,6 +2345,33 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
     let mut cms = ColumnCountMinSketch::new(4096, 4);
     cms.add_with_count(Scalar::Number(NumberScalar::Int64(1)).as_ref(), 400);
     let cms_set = CountMinSketchSet::from_iter([(Symbol::new(0), cms)]);
+    // Constrained TopN symmetry: `a = 1` must not cap TopN count 500 down to uniform 10.
+    for preds in [
+        &["a = 1", "contains([1, 2, 3, 4], a)"][..],
+        &["contains([1, 2, 3, 4], a)", "a = 1"][..],
+    ] {
+        run_1k(&mut file, preds, &int_col, &int_stats, CaseOptions {
+            top_n: Some(exact_top_n.clone()),
+            ..Default::default()
+        })?;
+    }
+    // Extreme heavy-hitter NOT IN: fallback values use residual population (9,900 / 99), not 1M / 100.
+    let heavy_top_n = TopNSet::from_iter([(Symbol::new(0), ColumnTopN {
+        capacity: 1,
+        values: vec![top_n_entry(1, 990_100, 0)],
+        min_index: None,
+    })]);
+    run_case_with_predicates(
+        &mut file,
+        &["not(contains([1, 2, 3, 4], a))"],
+        &int_col,
+        int_stats.clone(),
+        StatCardinality::estimate(1_000_000.0),
+        CaseOptions {
+            top_n: Some(heavy_top_n),
+            ..Default::default()
+        },
+    )?;
     for (top_n, count_min_sketch) in [
         (Some(exact_top_n), None),
         (Some(approx_top_n), None),
