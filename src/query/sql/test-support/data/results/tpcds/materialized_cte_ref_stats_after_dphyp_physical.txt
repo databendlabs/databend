@@ -7,14 +7,14 @@ Exchange
     │       ├── output columns: [item.i_product_name (#338), item.i_item_sk (#317), store.s_store_name (#196), store.s_zip (#216), ad1.ca_street_number (#287), ad1.ca_street_name (#288), ad1.ca_city (#291), ad1.ca_zip (#294), ad2.ca_street_number (#300), ad2.ca_street_name (#301), ad2.ca_city (#304), ad2.ca_zip (#307), d1.d_year (#113), d2.d_year (#141), d3.d_year (#169)]
     │       ├── group by: [i_product_name, i_item_sk, s_store_name, s_zip, ca_street_number, ca_street_name, ca_city, ca_zip, ca_street_number, ca_street_name, ca_city, ca_zip, d_year, d_year, d_year]
     │       ├── aggregate functions: []
-    │       ├── estimated rows: 2923016.78
+    │       ├── estimated rows: 2846370.91
     │       └── Exchange
     │           ├── output columns: [item.i_product_name (#338), item.i_item_sk (#317), store.s_store_name (#196), store.s_zip (#216), ad1.ca_street_number (#287), ad1.ca_street_name (#288), ad1.ca_city (#291), ad1.ca_zip (#294), ad2.ca_street_number (#300), ad2.ca_street_name (#301), ad2.ca_city (#304), ad2.ca_zip (#307), d1.d_year (#113), d2.d_year (#141), d3.d_year (#169)]
     │           ├── exchange type: Hash(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
     │           └── AggregatePartial
     │               ├── group by: [i_product_name, i_item_sk, s_store_name, s_zip, ca_street_number, ca_street_name, ca_city, ca_zip, ca_street_number, ca_street_name, ca_city, ca_zip, d_year, d_year, d_year]
     │               ├── aggregate functions: []
-    │               ├── estimated rows: 2923016.78
+    │               ├── estimated rows: 2846370.91
     │               └── HashJoin
     │                   ├── output columns: [item.i_product_name (#338), item.i_item_sk (#317), d1.d_year (#113), store.s_store_name (#196), store.s_zip (#216), ad1.ca_street_number (#287), ad1.ca_street_name (#288), ad1.ca_city (#291), ad1.ca_zip (#294), d2.d_year (#141), d3.d_year (#169), ad2.ca_street_number (#300), ad2.ca_street_name (#301), ad2.ca_city (#304), ad2.ca_zip (#307)]
     │                   ├── join type: INNER
@@ -24,7 +24,7 @@ Exchange
     │                   ├── filters: [cd1.cd_marital_status (#240) <> cd2.cd_marital_status (#249)]
     │                   ├── build join filters(distributed):
     │                   │   └── filter id:19, build key:customer.c_customer_sk (#220), probe targets:[store_sales.ss_customer_sk (#3)@scan0], filter type:bloom,inlist,min_max
-    │                   ├── estimated rows: 2923016.78
+    │                   ├── estimated rows: 2846370.91
     │                   ├── Exchange(Build)
     │                   │   ├── output columns: [cd2.cd_marital_status (#249), customer.c_customer_sk (#220), d2.d_year (#141), d3.d_year (#169), ad2.ca_street_number (#300), ad2.ca_street_name (#301), ad2.ca_city (#304), ad2.ca_zip (#307)]
     │                   │   ├── exchange type: Hash(customer.c_customer_sk (#220))
@@ -197,7 +197,7 @@ Exchange
     │                           ├── filters: []
     │                           ├── build join filters:
     │                           │   └── filter id:12, build key:ad1.ca_address_sk (#285), probe targets:[store_sales.ss_addr_sk (#6)@scan0], filter type:bloom,inlist,min_max
-    │                           ├── estimated rows: 2330860.14
+    │                           ├── estimated rows: 2269741.50
     │                           ├── Exchange(Build)
     │                           │   ├── output columns: [ad1.ca_address_sk (#285), ad1.ca_street_number (#287), ad1.ca_street_name (#288), ad1.ca_city (#291), ad1.ca_zip (#294)]
     │                           │   ├── exchange type: Broadcast
@@ -220,7 +220,7 @@ Exchange
     │                               ├── filters: []
     │                               ├── build join filters(distributed):
     │                               │   └── filter id:11, build key:cd1.cd_demo_sk (#238), probe targets:[store_sales.ss_cdemo_sk (#4)@scan0], filter type:bloom,inlist,min_max
-    │                               ├── estimated rows: 2172319.45
+    │                               ├── estimated rows: 2115357.98
     │                               ├── Exchange(Build)
     │                               │   ├── output columns: [cd1.cd_demo_sk (#238), cd1.cd_marital_status (#240)]
     │                               │   ├── exchange type: Hash(cd1.cd_demo_sk (#238))
@@ -246,7 +246,7 @@ Exchange
     │                                       ├── filters: []
     │                                       ├── build join filters:
     │                                       │   └── filter id:10, build key:promotion.p_promo_sk (#256), probe targets:[store_sales.ss_promo_sk (#8)@scan0], filter type:bloom,inlist,min_max
-    │                                       ├── estimated rows: 2081200.23
+    │                                       ├── estimated rows: 2026628.04
     │                                       ├── Exchange(Build)
     │                                       │   ├── output columns: [promotion.p_promo_sk (#256)]
     │                                       │   ├── exchange type: Broadcast
@@ -269,7 +269,7 @@ Exchange
     │                                           ├── filters: []
     │                                           ├── build join filters:
     │                                           │   └── filter id:9, build key:store.s_store_sk (#191), probe targets:[store_sales.ss_store_sk (#7)@scan0], filter type:bloom,inlist,min_max
-    │                                           ├── estimated rows: 2094231.84
+    │                                           ├── estimated rows: 2039317.94
     │                                           ├── Exchange(Build)
     │                                           │   ├── output columns: [store.s_store_sk (#191), store.s_store_name (#196), store.s_zip (#216)]
     │                                           │   ├── exchange type: Broadcast
@@ -292,7 +292,7 @@ Exchange
     │                                               ├── filters: []
     │                                               ├── build join filters:
     │                                               │   └── filter id:8, build key:hd1.hd_demo_sk (#275), probe targets:[store_sales.ss_hdemo_sk (#5)@scan0], filter type:bloom,inlist,min_max
-    │                                               ├── estimated rows: 2160110.50
+    │                                               ├── estimated rows: 2103469.17
     │                                               ├── Exchange(Build)
     │                                               │   ├── output columns: [hd1.hd_demo_sk (#275)]
     │                                               │   ├── exchange type: Broadcast
@@ -339,7 +339,7 @@ Exchange
     │                                                   ├── filters: []
     │                                                   ├── build join filters:
     │                                                   │   └── filter id:6, build key:d1.d_date_sk (#107), probe targets:[store_sales.ss_sold_date_sk (#0)@scan0], filter type:bloom,inlist,min_max
-    │                                                   ├── estimated rows: 2261873.38
+    │                                                   ├── estimated rows: 2202563.68
     │                                                   ├── Exchange(Build)
     │                                                   │   ├── output columns: [d1.d_date_sk (#107), d1.d_year (#113)]
     │                                                   │   ├── exchange type: Broadcast
@@ -363,7 +363,7 @@ Exchange
     │                                                       ├── build join filters:
     │                                                       │   ├── filter id:4, build key:item.i_item_sk (#317), probe targets:[store_sales.ss_item_sk (#2)@scan0], filter type:bloom,inlist,min_max
     │                                                       │   └── filter id:5, build key:store_returns.sr_ticket_number (#32), probe targets:[store_sales.ss_ticket_number (#9)@scan0], filter type:bloom,inlist,min_max
-    │                                                       ├── estimated rows: 2368412.12
+    │                                                       ├── estimated rows: 2306308.81
     │                                                       ├── Exchange(Build)
     │                                                       │   ├── output columns: [store_returns.sr_ticket_number (#32), item.i_product_name (#338), item.i_item_sk (#317)]
     │                                                       │   ├── exchange type: Broadcast
@@ -376,7 +376,7 @@ Exchange
     │                                                       │       ├── filters: []
     │                                                       │       ├── build join filters:
     │                                                       │       │   └── filter id:3, build key:item.i_item_sk (#317), probe targets:[store_returns.sr_item_sk (#25)@scan1], filter type:bloom,inlist,min_max
-    │                                                       │       ├── estimated rows: 174285.80
+    │                                                       │       ├── estimated rows: 169715.76
     │                                                       │       ├── Exchange(Build)
     │                                                       │       │   ├── output columns: [item.i_product_name (#338), item.i_item_sk (#317)]
     │                                                       │       │   ├── exchange type: Broadcast
@@ -389,7 +389,7 @@ Exchange
     │                                                       │       │       ├── filters: []
     │                                                       │       │       ├── build join filters:
     │                                                       │       │       │   └── filter id:2, build key:item.i_item_sk (#317), probe targets:[catalog_sales.cs_item_sk (#58)@scan2, catalog_returns.cr_item_sk (#79)@scan3], filter type:bloom,inlist,min_max
-    │                                                       │       │       ├── estimated rows: 1155.54
+    │                                                       │       │       ├── estimated rows: 1125.24
     │                                                       │       │       ├── Exchange(Build)
     │                                                       │       │       │   ├── output columns: [item.i_item_sk (#317), item.i_product_name (#338)]
     │                                                       │       │       │   ├── exchange type: Broadcast
@@ -402,7 +402,7 @@ Exchange
     │                                                       │       │       │       ├── partitions total: 0
     │                                                       │       │       │       ├── partitions scanned: 0
     │                                                       │       │       │       ├── push downs: [filters: [item.i_current_price (#322) >= 24 and item.i_current_price (#322) <= 33 and contains(['blanched', 'medium', 'brown', 'chocolate', 'burlywood', 'drab'], item.i_color (#334))], limit: NONE]
-    │                                                       │       │       │       └── estimated rows: 1155.54
+    │                                                       │       │       │       └── estimated rows: 1125.24
     │                                                       │       │       └── Filter(Probe)
     │                                                       │       │           ├── output columns: [catalog_sales.cs_item_sk (#58)]
     │                                                       │       │           ├── filters: [is_true(sum(cs_ext_list_price) (#104) > 2 * sum(cr_refunded_cash + cr_reversed_charge + cr_store_credit) (#106))]
@@ -488,19 +488,19 @@ Exchange
         ├── probe keys: [cs1.item_sk (#660), cs1.store_name (#539), cs1.store_zip (#559)]
         ├── keys is null equal: [false, false, false]
         ├── filters: []
-        ├── estimated rows: 7395428049.67
+        ├── estimated rows: 7201472063.47
         ├── Exchange(Build)
         │   ├── output columns: [store.s_store_name (#882), store.s_zip (#902), item.i_item_sk (#1003)]
         │   ├── exchange type: Hash(cs2.item_sk (#1003), cs2.store_name (#882), cs2.store_zip (#902))
         │   └── MaterializeCTERef
         │       ├── cte_name: cross_sales
         │       ├── cte_schema: [s_store_name (#882), s_zip (#902), i_item_sk (#1003)]
-        │       └── estimated rows: 2923016.78
+        │       └── estimated rows: 2846370.91
         └── Exchange(Probe)
             ├── output columns: [store.s_store_name (#539), store.s_zip (#559), item.i_item_sk (#660)]
             ├── exchange type: Hash(cs1.item_sk (#660), cs1.store_name (#539), cs1.store_zip (#559))
             └── MaterializeCTERef
                 ├── cte_name: cross_sales
                 ├── cte_schema: [s_store_name (#539), s_zip (#559), i_item_sk (#660)]
-                └── estimated rows: 2923016.78
+                └── estimated rows: 2846370.91
 

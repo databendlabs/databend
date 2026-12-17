@@ -236,6 +236,16 @@ in topn       :
 out stats     :
 0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
 
+expr          : a <= 50, not(contains([1, 2, 3, 4], a))
+cardinality   : 1000000
+estimated     : 4653.081624153187
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(100), ndv: 100.0, null_count: 0, histogram: None }
+in topn       :
+0 Number(1_i64) => 990100 (error 0)
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(50), ndv: 50.0, null_count: 0, histogram: None }
+
 expr          : not(contains([1, 2, 3, 4], a))
 cardinality   : 1000
 estimated     : 12.5
@@ -391,6 +401,22 @@ in stats      :
 0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
 out stats     :
 0 ColumnStat { min: Int(5), max: Int(5), ndv: 0.0, null_count: 0, histogram: None }
+
+expr          : not(contains([0, 2000, 3000, 4000], a))
+cardinality   : 1000
+estimated     : 1000
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+
+expr          : a = 5, not(contains([10, 20, 30, 40], a))
+cardinality   : 1000
+estimated     : 200
+in stats      :
+0 ColumnStat { min: Int(1), max: Int(1000), ndv: ?[..1000.0], null_count: 0, histogram: None }
+out stats     :
+0 ColumnStat { min: Int(5), max: Int(5), ndv: 1.0, null_count: 0, histogram: None }
 
 expr          : contains([1, 2, 3, 4], a)
 cardinality   : 1000

@@ -341,9 +341,9 @@ impl SelectivityVisitor<'_> {
             match constrained_column_cardinality(&input_stat, &constrained_stat, cardinality) {
                 Some(c) => (&constrained_stat, c, false),
                 // Unquantified prior constraint (e.g. `Eq` on upper-only NDV): empty
-                // intersections still yield zero non-null rows; otherwise evaluate
-                // against `input_stat` so narrowed bounds do not claim 100% match.
-                None if constrained_in_range.is_empty() || constrained_stat.ndv().upper == 0.0 => {
+                // positive intersections still yield zero non-null rows; negated or
+                // non-empty cases fall back to `input_stat`.
+                None if !negated && constrained_in_range.is_empty() => {
                     (&constrained_stat, cardinality, true)
                 }
                 None => (&input_stat, cardinality, false),
@@ -389,8 +389,20 @@ impl SelectivityVisitor<'_> {
             }
         }
         freq_matched = freq_matched.min(input_non_null);
+        let is_singleton = eval_bounds.as_ref().is_some_and(is_singleton_bounds);
         let population_non_null = if force_zero_non_null {
             0.0
+        } else if freq_matched >= effective_non_null
+            && freq_matched > 0.0
+            && input_non_null > 0.0
+            && !is_singleton
+        {
+            // When a uniform range estimate without a histogram is smaller than
+            // the exact heavy-hitter frequency inside the range, retain the
+            // scaled residual population so NOT IN does not collapse to zero.
+            let residual_scale = (effective_non_null / input_non_null).clamp(0.0, 1.0);
+            let constrained_residual = (input_non_null - freq_matched).max(0.0) * residual_scale;
+            (freq_matched + constrained_residual).min(input_non_null)
         } else {
             effective_non_null.max(freq_matched).min(input_non_null)
         };
@@ -401,7 +413,7 @@ impl SelectivityVisitor<'_> {
             freq_matched,
             fallback_count,
             ndv: eval_stat.ndv(),
-            is_singleton: eval_bounds.as_ref().is_some_and(is_singleton_bounds),
+            is_singleton,
             effective_non_null: population_non_null,
             effective_null,
         }

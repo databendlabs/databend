@@ -2374,17 +2374,22 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
         values: vec![top_n_entry(1, 990_100, 0)],
         min_index: None,
     })]);
-    run_case_with_predicates(
-        &mut file,
-        &["not(contains([1, 2, 3, 4], a))"],
-        &int_col,
-        int_stats.clone(),
-        StatCardinality::estimate(1_000_000.0),
-        CaseOptions {
-            top_n: Some(heavy_top_n),
-            ..Default::default()
-        },
-    )?;
+    for preds in [
+        &["not(contains([1, 2, 3, 4], a))"][..],
+        &["a <= 50", "not(contains([1, 2, 3, 4], a))"][..],
+    ] {
+        run_case_with_predicates(
+            &mut file,
+            preds,
+            &int_col,
+            int_stats.clone(),
+            StatCardinality::estimate(1_000_000.0),
+            CaseOptions {
+                top_n: Some(heavy_top_n.clone()),
+                ..Default::default()
+            },
+        )?;
+    }
     let two_ndv_stats = int_stats_fn(1, 100, NdvEstimate::exact(2.0), 0);
     let one_remaining_top_n = TopNSet::from_iter([(Symbol::new(0), ColumnTopN {
         capacity: 1,
@@ -2534,6 +2539,8 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
         &["contains([1, 2, 3, 4], a)"][..],
         &["a = 5", "contains([5, 6, 7, 8], a)"][..],
         &["a = 5", "contains([10, 20, 30, 40], a)"][..],
+        &["not(contains([0, 2000, 3000, 4000], a))"][..],
+        &["a = 5", "not(contains([10, 20, 30, 40], a))"][..],
     ] {
         run_1k(
             &mut file,
