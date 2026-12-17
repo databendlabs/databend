@@ -88,8 +88,10 @@ use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::build_insert_select_physical_plan;
 use crate::interpreters::common::MVSourceChange;
+use crate::interpreters::common::check_policy_column;
 use crate::interpreters::common::check_policy_target_without_materialized_view;
 use crate::interpreters::common::check_referenced_computed_columns;
+use crate::interpreters::common::check_stored_mask_dependencies;
 use crate::interpreters::common::cluster_key_referenced_columns;
 use crate::interpreters::common::stored_computed_column_references;
 use crate::interpreters::common::ttl_referenced_columns;
@@ -208,6 +210,7 @@ impl ModifyTableColumnInterpreter {
                 ErrorCode::UnknownColumn(format!("Cannot find column {}", column))
             })?;
 
+            check_policy_column(data_field)?;
             let referenced_by_other_policy = (data_field.column_id != target_column_id
                 && table_info
                     .meta
@@ -234,6 +237,12 @@ impl ModifyTableColumnInterpreter {
             }
 
             columns_ids.push(data_field.column_id);
+        }
+
+        for field in schema.fields() {
+            check_stored_mask_dependencies(self.ctx.clone(), &schema, field, |input| {
+                input.column_id == target_column_id
+            })?;
         }
 
         // SET may update WHERE authorization for the same binding, but must not
@@ -1338,6 +1347,15 @@ pub(crate) async fn build_select_insert_plan(
     prev_snapshot_id: Option<SnapshotId>,
     table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PipelineBuildResult> {
+    // The SELECT below applies the caller's policies. Overwriting the table
+    // with its result would persist masked values or discard filtered rows.
+    if table_info.meta.has_security_policy() {
+        return Err(ErrorCode::AlterTableError(format!(
+            "Cannot rewrite table '{}' with a masking policy or row access policy attached",
+            table_info.desc
+        )));
+    }
+
     let (mut insert_plan, new_table) = build_modify_column_physical_plan(
         ctx.clone(),
         &sql,

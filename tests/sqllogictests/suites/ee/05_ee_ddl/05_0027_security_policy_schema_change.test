@@ -1,0 +1,178 @@
+statement ok
+SET enable_experimental_row_access_policy = 1
+
+statement ok
+DROP TABLE IF EXISTS policy_ddl_t
+
+statement ok
+DROP MASKING POLICY IF EXISTS policy_ddl_mask
+
+statement ok
+DROP MASKING POLICY IF EXISTS policy_ddl_multi
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS policy_ddl_rap
+
+statement ok
+CREATE MASKING POLICY policy_ddl_mask AS (v STRING) RETURNS STRING -> '***'
+
+statement ok
+CREATE MASKING POLICY policy_ddl_multi AS (v STRING, aux STRING) RETURNS STRING -> if(aux = 'x', v, '***')
+
+statement ok
+CREATE ROW ACCESS POLICY policy_ddl_rap AS (v STRING) RETURNS BOOLEAN -> v = 'x'
+
+# Empty table: no rewrite is needed, but a stored copy would expose future writes.
+statement ok
+CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT)
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
+
+statement error Stored computed column .* cannot depend on masked column
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (upper(secret)) STORED
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN virt STRING AS (secret) VIRTUAL
+
+statement error Stored computed column .* cannot depend on masked column
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (virt) STORED
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement error Stored computed column .* cannot depend on masked column
+ALTER TABLE policy_ddl_t MODIFY COLUMN other SET MASKING POLICY policy_ddl_mask
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t MODIFY COLUMN virt SET MASKING POLICY policy_ddl_mask
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t MODIFY COLUMN copied SET MASKING POLICY policy_ddl_mask
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_multi USING (secret, virt)
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_multi USING (secret, copied)
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (virt)
+
+statement error Cannot bind a security policy to computed column
+ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (copied)
+
+# A stored result can depend on a mask's auxiliary input or a row policy input.
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_multi USING (secret, other)
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN another STRING AS (upper(other)) STORED
+
+statement ok
+DROP TABLE policy_ddl_t
+
+# Rewriting an unrelated column must not persist masks or remove hidden rows.
+statement ok
+CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT)
+
+statement ok
+INSERT INTO policy_ddl_t VALUES ('a', 'x', 1), ('b', 'y', 2)
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
+
+statement error Cannot rewrite table .* with a masking policy or row access policy attached
+ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
+
+statement error Cannot rewrite table .* with a masking policy or row access policy attached
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN d INT DEFAULT 1
+
+query TTII
+SELECT * FROM policy_ddl_t ORDER BY n
+----
+*** x 1 1
+*** y 2 1
+
+# A default reads no column, so a mask does not stop filling it in every row.
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+query II
+SELECT count(*), count(ts) FROM policy_ddl_t
+----
+2 2
+
+statement ok
+ALTER TABLE policy_ddl_t DROP COLUMN ts
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
+
+statement error Cannot rewrite table .* with a masking policy or row access policy attached
+ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
+
+statement error Cannot rewrite table .* with a masking policy or row access policy attached
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+
+# The UPDATE that fills a non-deterministic default would skip the hidden row.
+statement error Cannot add column with non-deterministic default to table .* with a row access policy attached
+ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+query TTII
+SELECT * FROM policy_ddl_t ORDER BY n
+----
+a x 1 1
+
+statement ok
+ALTER TABLE policy_ddl_t DROP ROW ACCESS POLICY policy_ddl_rap
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+
+query TTIIT
+SELECT * FROM policy_ddl_t ORDER BY n
+----
+a x 1 1 x
+b y 2 1 y
+
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+query II
+SELECT count(*), count(ts) FROM policy_ddl_t
+----
+2 2
+
+statement ok
+DROP TABLE policy_ddl_t
+
+statement ok
+DROP ROW ACCESS POLICY policy_ddl_rap
+
+statement ok
+DROP MASKING POLICY policy_ddl_multi
+
+statement ok
+DROP MASKING POLICY policy_ddl_mask
+
+statement ok
+UNSET enable_experimental_row_access_policy

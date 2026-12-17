@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::is_temp_table_by_table_info;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::parse_computed_expr;
+use databend_common_sql::parse_computed_field_index_expr;
 
 use crate::sessions::TableContext;
 
@@ -77,6 +82,54 @@ pub fn check_referenced_computed_columns(
                         f.name()
                     )));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_policy_column(field: &TableField) -> Result<()> {
+    if field.computed_expr().is_some() {
+        return Err(ErrorCode::AlterTableError(format!(
+            "Cannot bind a security policy to computed column '{}'",
+            field.name()
+        )));
+    }
+    Ok(())
+}
+
+/// A stored result is read independently of the mask on its inputs. Follow
+/// intermediate computed columns too, including virtual ones.
+pub(crate) fn check_stored_mask_dependencies(
+    ctx: Arc<dyn TableContext>,
+    schema: &TableSchema,
+    stored: &TableField,
+    is_masked: impl Fn(&TableField) -> bool,
+) -> Result<()> {
+    let Some(ComputedExpr::Stored(sql)) = stored.computed_expr() else {
+        return Ok(());
+    };
+    let data_schema = Arc::new(DataSchema::from(schema));
+    let mut pending = vec![sql];
+    let mut visited = HashSet::new();
+    while let Some(sql) = pending.pop() {
+        let expr = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
+        for &index in expr.column_refs().keys() {
+            if !visited.insert(index) {
+                continue;
+            }
+            let input = schema.field(index);
+            if is_masked(input) {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Stored computed column '{}' cannot depend on masked column '{}'",
+                    stored.name(),
+                    input.name()
+                )));
+            }
+            if let Some(ComputedExpr::Virtual(expr) | ComputedExpr::Stored(expr)) =
+                input.computed_expr()
+            {
+                pending.push(expr);
             }
         }
     }
