@@ -209,42 +209,13 @@ mod tests {
 """
         self.assertEqual(RUNTIME_USAGE.find_spawn_blocking_calls(src), [4, 5])
 
-    def test_detects_cpu_decode_directly_inside_io_spawn(self):
+    def test_ignores_spawn_blocking_fn_definitions_and_strings(self):
         src = """
-async fn bad() {
-    GlobalIORuntime::instance().spawn(async move {
-        reader.deserialize_files(1, &files, chunks, &fmt)
-    }).await;
-}
-
-async fn bad_bound() {
-    let runtime = GlobalIORuntime::instance();
-    runtime.spawn(async move {
-        let blocks = segment.block_metas()?;
-        let _ = block_reader.read_by_meta(&settings, &meta, &fmt).await?;
-        Ok(())
-    }).await;
-}
+pub fn spawn_blocking() {}
+pub fn try_spawn_blocking() {}
+const MSG: &str = "spawn_blocking(|| {})";
 """
-        hits = RUNTIME_USAGE.find_cpu_work_in_io_spawns(src)
-        self.assertEqual(len(hits), 3)
-        self.assertTrue(any("deserialize_files" in call for _, call in hits))
-        self.assertTrue(any("block_metas" in call for _, call in hits))
-        self.assertTrue(any("read_by_meta" in call for _, call in hits))
-
-    def test_allows_pure_io_inside_io_spawn_and_cpu_outside(self):
-        src = """
-async fn good() {
-    let runtime = GlobalIORuntime::instance();
-    let raw = runtime.spawn(async move {
-        reader.read_files_by_merge_io(&settings, &files, &None).await
-    }).await??;
-    let _ = segment.block_metas()?;
-    let _block = reader.deserialize_files(1, &files, raw.columns_chunks()?, &fmt)?;
-    Ok(())
-}
-"""
-        self.assertEqual(RUNTIME_USAGE.find_cpu_work_in_io_spawns(src), [])
+        self.assertEqual(RUNTIME_USAGE.find_spawn_blocking_calls(src), [])
 
 
 if __name__ == "__main__":

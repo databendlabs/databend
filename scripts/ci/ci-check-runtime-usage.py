@@ -2,14 +2,15 @@
 # Copyright 2021 Datafuse Labs
 # SPDX-License-Identifier: Apache-2.0
 #
-# Guards IO/CPU runtime boundaries across production Rust code:
-#   1. `spawn_blocking` / `try_spawn_blocking` run on the current Tokio runtime's
-#      blocking pool (typically `GlobalIORuntime`) and are restricted to an explicit
-#      allowlist of blocking OS syscalls, FFI/IPC, meta-runtime bridges, and
-#      permit-bounded metadata compaction. CPU-intensive query work must run in
-#      Pipeline `Processor::process` (`Event::Sync` on `QueryWorkerPool`).
-#   2. Tasks spawned onto `GlobalIORuntime` must not directly execute synchronous
-#      Parquet decode/serialize or segment decompression calls.
+# Guards `spawn_blocking` / `try_spawn_blocking` usage across production Rust code:
+#   `spawn_blocking` / `try_spawn_blocking` run on the current Tokio runtime's
+#   blocking pool (typically `GlobalIORuntime`) and are restricted to an explicit
+#   allowlist of blocking OS syscalls, FFI/IPC, meta-runtime bridges, and
+#   permit-bounded metadata compaction. CPU-intensive query work must run in
+#   Pipeline `Processor::process` (`Event::Sync` on `QueryWorkerPool`).
+#
+#   CPU-intensive work on `GlobalIORuntime` async worker threads (`IO-worker`) is
+#   guarded at runtime in debug/CI builds by `GlobalIORuntime::debug_assert_not_on_io_runtime`.
 
 from __future__ import annotations
 
@@ -22,17 +23,6 @@ CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 MOD_OPEN_RE = re.compile(r"^\s*(?:pub\s+)?mod\s+\w+\s*\{")
 SPAWN_BLOCKING_RE = re.compile(r"\b(?:try_)?spawn_blocking\s*\(")
 FN_DEF_RE = re.compile(r"\bfn\s+(?:try_)?spawn_blocking\b")
-DIRECT_IO_SPAWN_RE = re.compile(
-    r"GlobalIORuntime\s*::\s*instance\s*\(\s*\)\s*\.\s*spawn(?:_named)?\s*\("
-)
-IO_RT_BIND_RE = re.compile(
-    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*GlobalIORuntime\s*::\s*instance\s*\(\s*\)\s*;"
-)
-FORBIDDEN_IO_CPU_CALL_RE = re.compile(
-    r"\.\s*(?:deserialize_files|deserialize_chunks|deserialize_chunks_with_meta|"
-    r"deserialize_chunks_with_part_info|deserialize_parquet_files|read_by_meta|"
-    r"block_metas)\s*\(|\bserialize_block\s*\("
-)
 COMMENT_OR_STR_RE = re.compile(
     r"//[^\n]*"
     r"|/\*[\s\S]*?\*/"
@@ -74,18 +64,6 @@ def strip_comments_and_strings(source: str) -> str:
     return COMMENT_OR_STR_RE.sub(lambda m: NON_NEWLINE_RE.sub(" ", m.group(0)), source)
 
 
-def find_balanced_paren_end(text: str, open_idx: int) -> int:
-    depth = 0
-    for idx in range(open_idx, len(text)):
-        if text[idx] == "(":
-            depth += 1
-        elif text[idx] == ")":
-            depth -= 1
-            if depth == 0:
-                return idx + 1
-    return len(text)
-
-
 def find_spawn_blocking_calls(source: str) -> list[int]:
     cleaned = strip_comments_and_strings(strip_test_module(source))
     return [
@@ -94,26 +72,6 @@ def find_spawn_blocking_calls(source: str) -> list[int]:
         if not FN_DEF_RE.search(line)
         for _ in SPAWN_BLOCKING_RE.finditer(line)
     ]
-
-
-def find_cpu_work_in_io_spawns(source: str) -> list[tuple[int, str]]:
-    cleaned = strip_comments_and_strings(strip_test_module(source))
-    spawns = [m.end() - 1 for m in DIRECT_IO_SPAWN_RE.finditer(cleaned)]
-    for bind in IO_RT_BIND_RE.finditer(cleaned):
-        var_re = re.compile(rf"\b{re.escape(bind.group(1))}\s*\.\s*spawn(?:_named)?\s*\(")
-        spawns.extend(m.end() - 1 for m in var_re.finditer(cleaned, bind.end()))
-
-    findings: list[tuple[int, str]] = []
-    seen: set[tuple[int, str]] = set()
-    for open_idx in sorted(set(spawns)):
-        body = cleaned[open_idx : find_balanced_paren_end(cleaned, open_idx)]
-        base_line = cleaned.count("\n", 0, open_idx) + 1
-        for hit in FORBIDDEN_IO_CPU_CALL_RE.finditer(body):
-            key = (base_line + body.count("\n", 0, hit.start()), hit.group(0).strip())
-            if key not in seen:
-                seen.add(key)
-                findings.append(key)
-    return findings
 
 
 def main(repo_root: Path | None = None) -> int:
@@ -147,10 +105,6 @@ def main(repo_root: Path | None = None) -> int:
             )
         elif len(sb_hits) < allowed:
             stale.append(f"  {rel}: `spawn_blocking` count decreased {allowed} -> {len(sb_hits)}")
-        for lineno, call in find_cpu_work_in_io_spawns(source):
-            violations.append(
-                f"  {rel}:L{lineno}: synchronous CPU call `{call}` inside `GlobalIORuntime` spawn."
-            )
 
     for rel in sorted(set(ALLOWED_SPAWN_BLOCKING) - seen_allowlist):
         if rel not in files:
@@ -162,8 +116,7 @@ def main(repo_root: Path | None = None) -> int:
         return 1
     print(
         f"OK: {len(files)} Rust files checked "
-        f"({sum(ALLOWED_SPAWN_BLOCKING.values())} allowlisted OS/IPC spawn_blocking calls, "
-        "0 CPU-on-IO-runtime violations)."
+        f"({sum(ALLOWED_SPAWN_BLOCKING.values())} allowlisted OS/IPC spawn_blocking calls)."
     )
     return 0
 

@@ -29,6 +29,7 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
@@ -328,6 +329,7 @@ pub(super) fn column_chunks_record_reader<'a>(
     selection: Option<RowSelection>,
     batch_size: usize,
 ) -> databend_common_exception::Result<ParquetRecordBatchReader> {
+    GlobalIORuntime::debug_assert_not_on_io_runtime("parquet column chunk decode");
     let column_chunks = column_chunks.into_iter();
     let mut projection_mask = Vec::with_capacity(column_chunks.size_hint().0);
     let mut builder = RowGroupImplBuilder::new(

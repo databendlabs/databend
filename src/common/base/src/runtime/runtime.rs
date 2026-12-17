@@ -126,6 +126,8 @@ impl Runtime {
     #[allow(unused_mut)]
     fn create_runtime(workers: Option<usize>, mut thread_name: Option<String>) -> Result<Self> {
         let mut builder = Builder::new_multi_thread();
+        #[cfg(debug_assertions)]
+        let is_io_runtime = thread_name.as_deref() == Some(super::global_runtime::IO_WORKER_NAME);
 
         #[cfg(debug_assertions)]
         {
@@ -149,7 +151,13 @@ impl Runtime {
 
         Self::create(
             thread_name,
-            builder.enable_all().on_thread_start(ThreadTracker::init),
+            builder.enable_all().on_thread_start(move || {
+                ThreadTracker::init();
+                #[cfg(debug_assertions)]
+                if is_io_runtime {
+                    super::global_runtime::mark_io_worker_thread();
+                }
+            }),
         )
     }
 

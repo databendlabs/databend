@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -215,6 +216,7 @@ impl VirtualColumnReader {
         virtual_data: Option<VirtualBlockReadResult>,
         row_selection: Option<RowSelection>,
     ) -> Result<DataBlock> {
+        GlobalIORuntime::debug_assert_not_on_io_runtime("virtual column deserialize");
         let orig_schema = virtual_data
             .as_ref()
             .map(|virtual_data| virtual_data.schema.clone())

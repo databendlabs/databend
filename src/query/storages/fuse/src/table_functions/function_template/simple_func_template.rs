@@ -15,6 +15,8 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartStatistics;
@@ -22,6 +24,7 @@ use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DistributionLevel;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
@@ -239,6 +242,18 @@ where T: SimpleTableFunc
         }
         self.finish = true;
 
-        self.func.apply(&self.ctx, &self.plan).await
+        let Some(rt) = GlobalQueryRuntime::try_instance() else {
+            return self.func.apply(&self.ctx, &self.plan).await;
+        };
+        let (func, ctx, plan) = (self.func.clone(), self.ctx.clone(), self.plan.clone());
+        let handle = rt.runtime().spawn_named(
+            async move { func.apply(&ctx, &plan).await },
+            "table-function".to_string(),
+        );
+        Runtime::try_join_all([handle])
+            .await
+            .map_err(|e| ErrorCode::Internal(format!("table function task failed: {e}")))?
+            .pop()
+            .unwrap()
     }
 }
