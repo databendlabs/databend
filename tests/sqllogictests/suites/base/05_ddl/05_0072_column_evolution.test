@@ -1,0 +1,388 @@
+statement ok
+CREATE OR REPLACE DATABASE db_05_0072
+
+statement ok
+USE db_05_0072
+
+# The tests below look up which blocks an ALTER rewrites.
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE t (id INT)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE lacks AS SELECT block_location FROM fuse_block('db_05_0072', 't')
+
+# The old rows read a literal default as it is: ADD COLUMN only changes the metadata.
+statement ok
+ALTER TABLE t ADD COLUMN c INT NULL DEFAULT 10 FIRST
+
+statement ok
+INSERT INTO t(id) VALUES (3)
+
+statement ok
+CREATE TABLE stores AS SELECT block_location FROM fuse_block('db_05_0072', 't') WHERE block_location NOT IN (SELECT block_location FROM lacks)
+
+# A changed or removed default keeps the value that the rows which lack the column read, as
+# its initial default: only the metadata changes.
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL DEFAULT 20
+
+statement ok
+INSERT INTO t(id) VALUES (4)
+
+statement ok
+INSERT INTO t(id, c) VALUES (5, NULL)
+
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL DEFAULT 30
+
+statement ok
+INSERT INTO t(id) VALUES (6)
+
+# Omitting DEFAULT removes the default.
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL
+
+statement ok
+INSERT INTO t(id) VALUES (7)
+
+query II
+SELECT (SELECT count(*) FROM lacks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't'))), (SELECT count(*) FROM stores WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't')))
+----
+1 1
+
+query II
+SELECT id, c FROM t ORDER BY id
+----
+1 10
+2 10
+3 10
+4 20
+5 NULL
+6 30
+7 NULL
+
+# Pruning reads the initial default as the statistics of the block that lacks the column.
+query I
+SELECT count(*) FROM t WHERE c = 10
+----
+3
+
+# The old rows read one value of now(), the initial default: ADD COLUMN only changes the
+# metadata. Changing the default later, a compaction, time travel and CLONE read it too.
+statement ok
+ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement ok
+CREATE TABLE observed AS SELECT id, ts FROM t
+
+query II
+SELECT count(DISTINCT ts), (SELECT count(*) FROM lacks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't'))) FROM t
+----
+1 1
+
+statement ok
+SET VARIABLE added_ts = (SELECT snapshot_id FROM fuse_snapshot('db_05_0072', 't') ORDER BY timestamp DESC LIMIT 1)
+
+statement ok
+ALTER TABLE t MODIFY COLUMN ts TIMESTAMP DEFAULT '2020-01-01 00:00:00+00:00'
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t_clone CLONE t
+
+statement ok
+UNSET enable_experimental_clone_table
+
+query III
+SELECT (SELECT count(*) FROM t JOIN observed o ON t.id = o.id AND t.ts = o.ts), (SELECT count(*) FROM (SELECT id, ts FROM t AT (SNAPSHOT => $added_ts)) h JOIN observed o ON h.id = o.id AND h.ts = o.ts), (SELECT count(*) FROM t_clone k JOIN observed o ON k.id = o.id AND k.ts = o.ts)
+----
+7 7 7
+
+statement ok
+ALTER TABLE t ADD COLUMN n INT NULL
+
+statement ok
+ALTER TABLE t MODIFY COLUMN n INT NULL DEFAULT 99
+
+query I
+SELECT count(*) FROM t WHERE n IS NULL
+----
+7
+
+# A default that gives each row its own value is written into the old rows after the column
+# is committed.
+statement ok
+ALTER TABLE t ADD COLUMN token STRING DEFAULT uuid() AFTER id
+
+query II
+SELECT count(DISTINCT token), count(n) FROM t
+----
+7 0
+
+statement ok
+CREATE TABLE tokens AS SELECT id, token FROM t
+
+# A per-row default keeps no initial default when it changes: the rows store their values.
+statement ok
+ALTER TABLE t MODIFY COLUMN token STRING DEFAULT 'none'
+
+# A type change rewrites the table; the rows keep their values.
+statement ok
+ALTER TABLE t MODIFY COLUMN c BIGINT NULL
+
+query III
+SELECT count(*), sum(c), count_if(t.ts = o.ts) FROM t JOIN tokens k ON t.id = k.id AND t.token = k.token JOIN observed o ON t.id = o.id
+----
+7 80 7
+
+statement ok
+CREATE TABLE bad (s STRING)
+
+statement ok
+INSERT INTO bad VALUES ('invalid')
+
+statement error
+ALTER TABLE bad MODIFY COLUMN s INT
+
+query T
+SELECT s FROM bad
+----
+invalid
+
+# A type change that keeps the blocks keeps the old default of the rows that read it.
+statement ok
+CREATE TABLE wide (id INT)
+
+statement ok
+INSERT INTO wide VALUES (1)
+
+statement ok
+ALTER TABLE wide ADD COLUMN d DECIMAL(10, 2) DEFAULT 1.25
+
+statement ok
+ALTER TABLE wide MODIFY COLUMN d DECIMAL(10, 2) DEFAULT 2.50
+
+statement ok
+ALTER TABLE wide MODIFY COLUMN d DECIMAL(15, 2) DEFAULT 3.75
+
+statement ok
+ALTER TABLE wide ADD COLUMN s STRING DEFAULT 'old'
+
+statement ok
+ALTER TABLE wide MODIFY COLUMN s STRING DEFAULT 'new'
+
+statement ok
+ALTER TABLE wide MODIFY COLUMN s BINARY
+
+query I
+SELECT count(*) FROM wide WHERE d = 1.25 AND to_string(s) = 'old'
+----
+1
+
+# DDL binds DECIMAL(10, 2) as a 64-bit decimal, and the metadata stores it as a 128-bit one:
+# repeating the definition is no change of type, also with change tracking.
+statement ok
+CREATE TABLE dec (id INT, d DECIMAL(10, 2)) change_tracking = true
+
+statement ok
+INSERT INTO dec VALUES (1, 1.5)
+
+statement ok
+CREATE TABLE dec_blocks AS SELECT block_location FROM fuse_block('db_05_0072', 'dec')
+
+statement ok
+ALTER TABLE dec MODIFY COLUMN d DECIMAL(10, 2)
+
+query RI
+SELECT d, (SELECT count(*) FROM dec_blocks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 'dec'))) FROM dec
+----
+1.50 1
+
+# Widening a decimal inside a nested type within the same Parquet width keeps the leaves of
+# the blocks: only the metadata changes. Pruning reads the widened statistics. DECIMAL(30, 2)
+# takes more bytes than DECIMAL(20, 2), so that widening rewrites the blocks.
+statement ok
+CREATE TABLE nested (id INT, a ARRAY(DECIMAL(10, 2)), t TUPLE(x DECIMAL(20, 2), y STRING))
+
+statement ok
+INSERT INTO nested VALUES (1, [1.25, 2.5], (3.75, 'v'))
+
+statement ok
+CREATE TABLE nested_blocks AS SELECT block_location FROM fuse_block('db_05_0072', 'nested')
+
+statement ok
+ALTER TABLE nested MODIFY COLUMN a ARRAY(DECIMAL(15, 2))
+
+statement ok
+ALTER TABLE nested MODIFY COLUMN t TUPLE(x DECIMAL(21, 2), y STRING)
+
+query RRTI
+SELECT a[2], t:x, t:y, (SELECT count(*) FROM nested_blocks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 'nested'))) FROM nested WHERE t:x = 3.75
+----
+2.50 3.75 v 1
+
+statement ok
+ALTER TABLE nested MODIFY COLUMN t TUPLE(x DECIMAL(30, 2), y STRING)
+
+query RI
+SELECT t:x, (SELECT count(*) FROM nested_blocks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 'nested'))) FROM nested
+----
+3.75 0
+
+# Changing an array default keeps the blocks, as for an INT one: the block that lacks the
+# column reads the old default as its initial default.
+statement ok
+CREATE TABLE arr (id INT)
+
+statement ok
+INSERT INTO arr VALUES (1)
+
+statement ok
+CREATE TABLE arr_lacks AS SELECT block_location FROM fuse_block('db_05_0072', 'arr')
+
+statement ok
+ALTER TABLE arr ADD COLUMN a ARRAY(INT) DEFAULT [10,20]
+
+statement ok
+INSERT INTO arr VALUES (2, [30,40])
+
+statement ok
+CREATE TABLE arr_stores AS SELECT block_location FROM fuse_block('db_05_0072', 'arr') WHERE block_location NOT IN (SELECT block_location FROM arr_lacks)
+
+statement ok
+ALTER TABLE arr MODIFY COLUMN a ARRAY(INT) DEFAULT [50,60]
+
+query II
+SELECT (SELECT count(*) FROM arr_lacks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 'arr'))), (SELECT count(*) FROM arr_stores WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 'arr')))
+----
+1 1
+
+statement ok
+INSERT INTO arr(id) VALUES (3)
+
+query III
+SELECT id, a[1], a[2] FROM arr ORDER BY id
+----
+1 10 20
+2 30 40
+3 50 60
+
+# Rewriting a column-oriented table keeps the stored timestamps.
+statement ok
+CREATE TABLE col_seg(id INT, ts TIMESTAMP DEFAULT now()) segment_format = 'column_oriented' storage_format = 'parquet'
+
+statement ok
+INSERT INTO col_seg(id) VALUES (1), (2)
+
+statement ok
+CREATE TABLE col_seg_before AS SELECT id, ts FROM col_seg
+
+statement ok
+ALTER TABLE col_seg MODIFY COLUMN ts TIMESTAMP DEFAULT '2020-01-01 00:00:00+00:00'
+
+statement ok
+ALTER TABLE col_seg MODIFY COLUMN id STRING
+
+query I
+SELECT count(*) FROM col_seg c JOIN col_seg_before b ON c.id = b.id::STRING AND c.ts = b.ts
+----
+2
+
+# With change tracking, CHANGES reads the blocks of earlier snapshots through the current
+# schema, also those of deleted rows. A changed default, and a value of the statement for the
+# old rows, are kept as initial defaults and need no rewrite. An ALTER that has to rewrite
+# the rows is rejected on a non-empty table.
+statement ok
+CREATE TABLE ct (id INT, created TIMESTAMP DEFAULT now()) change_tracking = true
+
+statement ok
+INSERT INTO ct(id) VALUES (1), (2), (3)
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN created TIMESTAMP DEFAULT '2020-01-01 00:00:00+00:00'
+
+statement ok
+ALTER TABLE ct ADD COLUMN c INT DEFAULT 1
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN c INT DEFAULT 2
+
+statement ok
+ALTER TABLE ct ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement error 1132
+ALTER TABLE ct ADD COLUMN token STRING DEFAULT uuid()
+
+statement error 1132
+ALTER TABLE ct MODIFY COLUMN c BIGINT
+
+statement ok
+INSERT INTO ct(id) VALUES (4)
+
+query IIII
+SELECT count(*), sum(c), count(DISTINCT ts), sum(if(id = 4, c, 0)) FROM ct
+----
+4 5 2 2
+
+# Boolean, map, vector, interval, bitmap, geo and JSON literals read the same in every session:
+# ADD COLUMN keeps no initial default and needs no rewrite, also with change tracking.
+statement ok
+CREATE TABLE lit (id INT) change_tracking = true
+
+statement ok
+INSERT INTO lit VALUES (1)
+
+statement ok
+ALTER TABLE lit ADD COLUMN flags ARRAY(BOOLEAN) DEFAULT [true, false]
+
+statement ok
+ALTER TABLE lit ADD COLUMN m MAP(STRING, INT) DEFAULT {'a': 1}
+
+statement ok
+ALTER TABLE lit ADD COLUMN e VECTOR(2) DEFAULT [1.5, -2]
+
+statement ok
+ALTER TABLE lit ADD COLUMN g GEOGRAPHY DEFAULT 'POINT(1 2)'
+
+statement ok
+ALTER TABLE lit ADD COLUMN shapes ARRAY(GEOMETRY) DEFAULT ['POINT(3 4)']
+
+statement ok
+ALTER TABLE lit ADD COLUMN spans ARRAY(INTERVAL) DEFAULT ['1 day']
+
+statement ok
+ALTER TABLE lit ADD COLUMN sets ARRAY(BITMAP) DEFAULT ['1,3']
+
+statement ok
+ALTER TABLE lit ADD COLUMN docs ARRAY(VARIANT) DEFAULT ['{"a": 1}']
+
+query BIBTTTII
+SELECT flags[1], m['a'], l2_distance(e, [1.5, -2]::VECTOR(2)) = 0, st_astext(g), st_astext(shapes[1]), to_string(spans[1]), bitmap_count(sets[1]), docs[1]['a']::INT FROM lit
+----
+1 1 1 POINT(1 2) POINT(3 4) 1 day 2 1
+
+# ADD COLUMN evaluates the default also on an empty table, which has no rows to rewrite: a
+# default that fails to evaluate is rejected.
+statement ok
+CREATE TABLE no_rows (id INT)
+
+statement error 1006
+ALTER TABLE no_rows ADD COLUMN c INT DEFAULT CAST(uuid() AS INT)
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_05_0072
+

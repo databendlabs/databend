@@ -18,8 +18,11 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ComputedExpr;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_sql::is_session_independent_default;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -91,7 +94,7 @@ impl SnapshotGenerator for AppendGenerator {
     ) -> Result<TableSnapshot> {
         let table_schema = table_info.schema().as_ref().clone();
         let (snapshot_merged, expected_schema) = self.conflict_resolve_ctx()?;
-        if is_column_type_modified(&table_schema, expected_schema) {
+        if !is_write_schema_compatible(expected_schema, &table_schema) {
             return Err(ErrorCode::UnresolvableConflict(format!(
                 "schema was changed during insert, expected:{:?}, actual:{:?}",
                 expected_schema, table_schema
@@ -147,15 +150,83 @@ impl SnapshotGenerator for AppendGenerator {
     }
 }
 
-fn is_column_type_modified(schema: &TableSchema, expected_schema: &TableSchema) -> bool {
-    let expected: HashMap<_, _> = expected_schema
-        .fields()
-        .iter()
-        .map(|f| (f.column_id, &f.data_type))
-        .collect();
-    schema.fields().iter().any(|f| {
-        expected
-            .get(&f.column_id)
-            .is_some_and(|ty| **ty != f.data_type)
+/// Blocks written under `expected` must remain readable under `current`. Written columns
+/// already contain their defaults; newly added columns need stable missing values.
+/// Dropped columns are ignored because column IDs are never reused.
+pub(crate) fn is_write_schema_compatible(expected: &TableSchema, current: &TableSchema) -> bool {
+    fn physical(schema: &TableSchema) -> impl Iterator<Item = &TableField> {
+        schema
+            .fields()
+            .iter()
+            .filter(|f| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
+    }
+    let written: HashMap<_, _> = physical(expected).map(|f| (f.column_id, f)).collect();
+    physical(current).all(|f| match written.get(&f.column_id) {
+        Some(old) => {
+            // DROP STORED keeps the values the writer computed.
+            old.data_type == f.data_type
+                && (f.computed_expr.is_none() || old.computed_expr == f.computed_expr)
+                && old.auto_increment_expr == f.auto_increment_expr
+        }
+        None => {
+            f.computed_expr.is_none()
+                && f.auto_increment_expr.is_none()
+                && (current.initial_default(f.column_id).is_some()
+                    || is_session_independent_default(f))
+        }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_storages_common_table_meta::meta::Statistics;
+
+    use super::*;
+
+    /// Commits blocks written with `written` to a table whose schema is now `current`,
+    /// as `CommitSink` does when a DDL commits while the append is in flight.
+    fn commit_stale_append(written: &TableSchema, current: TableSchema) -> Result<TableSnapshot> {
+        let mut generator = AppendGenerator::new(false);
+        generator.set_conflict_resolve_context(ConflictResolveContext::AppendOnly((
+            SnapshotMerged {
+                merged_segments: vec![],
+                merged_statistics: Statistics::default(),
+            },
+            Arc::new(written.clone()),
+        )));
+        let mut table_info = TableInfo::default();
+        table_info.meta.schema = Arc::new(current);
+        generator.do_generate_new_snapshot(
+            &table_info,
+            None,
+            &None,
+            TableMetaTimestamps::new(None, Duration::hours(1)),
+            TableStatsGenerator::default(),
+        )
+    }
+
+    #[test]
+    fn test_stale_append_requires_initial_clock_default() -> Result<()> {
+        let written = TableSchema::new(vec![TableField::new(
+            "id",
+            TableDataType::Number(NumberDataType::Int32),
+        )]);
+        // Transaction retries bypass AppendGenerator. Simulate an in-flight append
+        // against a legacy schema where ADD COLUMN did not freeze now().
+        let mut current = written.clone();
+        let clock = TableField::new("d", TableDataType::Timestamp)
+            .with_default_expr(Some("now()".to_string()));
+        current.add_column(&clock, 1)?;
+        let err = commit_stale_append(&written, current.clone()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UNRESOLVABLE_CONFLICT);
+
+        let clock_id = current.field(1).column_id;
+        current.set_initial_default(clock_id, "'2026-01-01 00:00:00.000000+00:00'".to_string());
+        let snapshot = commit_stale_append(&written, current.clone())?;
+        assert_eq!(snapshot.schema, current);
+        Ok(())
+    }
 }

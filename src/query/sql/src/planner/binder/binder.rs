@@ -115,6 +115,12 @@ pub struct Binder {
 
     pub enable_materialized_view_rewrite: bool,
 
+    /// The statement maintains the stored data for another statement that holds the table
+    /// lock, such as the UPDATE that fills the existing rows after ADD COLUMN: a mutation
+    /// reads every stored row, not only those a row access policy shows, and acquires no
+    /// table lock of its own.
+    pub(crate) maintains_stored_data: bool,
+
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
 }
 
@@ -188,6 +194,7 @@ impl Binder {
             definition_scope: DefinitionScope::session(),
             enable_result_cache,
             enable_materialized_view_rewrite,
+            maintains_stored_data: false,
             subquery_executor: None,
         }
     }
@@ -210,6 +217,11 @@ impl Binder {
 
     pub fn with_materialized_view_rewrite(mut self, enable: bool) -> Self {
         self.enable_materialized_view_rewrite = enable;
+        self
+    }
+
+    pub(crate) fn maintaining_stored_data(mut self) -> Self {
+        self.maintains_stored_data = true;
         self
     }
 

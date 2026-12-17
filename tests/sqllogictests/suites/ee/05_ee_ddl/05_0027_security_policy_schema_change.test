@@ -68,6 +68,13 @@ ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (virt)
 statement error Cannot bind a security policy to computed column
 ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (copied)
 
+# An existing STORED column does not block masking an unrelated column.
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
+
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
+
 # A stored result can depend on a mask's auxiliary input or a row policy input.
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_multi USING (secret, other)
@@ -84,7 +91,8 @@ ALTER TABLE policy_ddl_t ADD COLUMN another STRING AS (upper(other)) STORED
 statement ok
 DROP TABLE policy_ddl_t
 
-# Rewriting an unrelated column must not persist masks or remove hidden rows.
+# A rewrite reads the stored data, as RECLUSTER does: it keeps the masked values and the rows
+# a row access policy hides.
 statement ok
 CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT)
 
@@ -94,27 +102,27 @@ INSERT INTO policy_ddl_t VALUES ('a', 'x', 1), ('b', 'y', 2)
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
+statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
+statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
 
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN d INT DEFAULT 1
 
-query TTII
+query TTITI
 SELECT * FROM policy_ddl_t ORDER BY n
 ----
-*** x 1 1
-*** y 2 1
+*** x 1 x 1
+*** y 2 y 1
 
-# A default reads no column, so a mask does not stop filling it in every row.
+# A default reads no column: the old rows read one value of now() under a mask too.
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
 
-# Check secret after removing the mask: if the UPDATE wrote '***' back to storage,
-# we would still see '***' instead of the original 'a' and 'b'.
+# Check secret after removing the mask: a rewrite that stored '***' would still show it
+# instead of the original 'a' and 'b'.
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
 
@@ -131,43 +139,25 @@ ALTER TABLE policy_ddl_t DROP COLUMN ts
 statement ok
 ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
-ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN d BIGINT
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
-ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN upper_other STRING AS (upper(other)) STORED
 
-# The UPDATE that fills a non-deterministic default would skip the hidden row.
-statement error Cannot add column with non-deterministic default to table .* with a row access policy attached
-ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
-
-query TTII
-SELECT * FROM policy_ddl_t ORDER BY n
+query TTITIT
+SELECT secret, other, n, copied, d, upper_other FROM policy_ddl_t ORDER BY n
 ----
-a x 1 1
+a x 1 x 1 X
 
 statement ok
 ALTER TABLE policy_ddl_t DROP ROW ACCESS POLICY policy_ddl_rap
 
-statement ok
-ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
-
-statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
-
-query TTIIT
-SELECT * FROM policy_ddl_t ORDER BY n
+query TTITIT
+SELECT secret, other, n, copied, d, upper_other FROM policy_ddl_t ORDER BY n
 ----
-a x 1 1 x
-b y 2 1 y
-
-statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
-
-query II
-SELECT count(*), count(ts) FROM policy_ddl_t
-----
-2 2
+a x 1 x 1 X
+b y 2 y 1 Y
 
 statement ok
 DROP TABLE policy_ddl_t

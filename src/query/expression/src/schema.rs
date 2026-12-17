@@ -46,6 +46,14 @@ pub type ColumnId = u32;
 // Index of TableSchema.fields array
 pub type FieldIndex = usize;
 
+/// The prefix of the keys of `TableSchema::metadata` that keep initial defaults, see
+/// `TableSchema::initial_default`.
+const INITIAL_DEFAULT_KEY_PREFIX: &str = "initial_default.";
+
+fn initial_default_key(column_id: ColumnId) -> String {
+    format!("{INITIAL_DEFAULT_KEY_PREFIX}{column_id}")
+}
+
 // internal column id.
 pub const ROW_ID_COLUMN_ID: u32 = u32::MAX;
 pub const BLOCK_NAME_COLUMN_ID: u32 = u32::MAX - 1;
@@ -670,17 +678,46 @@ impl TableSchema {
                 "cannot drop table column to empty",
             ));
         }
-        let i = self.index_of(column)?;
-        self.fields.remove(i);
-
-        Ok(i)
+        self.drop_column_unchecked(column)
     }
 
     pub fn drop_column_unchecked(&mut self, column: &str) -> Result<FieldIndex> {
         let i = self.index_of(column)?;
-        self.fields.remove(i);
+        let field = self.fields.remove(i);
+        self.remove_initial_default(field.column_id);
 
         Ok(i)
+    }
+
+    /// The initial default of the column `column_id`: the literal that the rows read which do
+    /// not store the column, if the schema keeps one. Otherwise these rows read the default
+    /// of the column. ADD COLUMN keeps one when the default it fills the existing rows with
+    /// is not a literal, e.g. `now()`, and MODIFY COLUMN keeps the value the rows read before
+    /// it changes a default.
+    ///
+    /// The initial defaults are kept in `metadata`, which older versions read but do not
+    /// understand: such a version reads these rows as the default of the column, and a
+    /// mutation, compaction or recluster it runs stores that value.
+    pub fn initial_default(&self, column_id: ColumnId) -> Option<&str> {
+        self.metadata
+            .get(&initial_default_key(column_id))
+            .map(String::as_str)
+    }
+
+    pub fn set_initial_default(&mut self, column_id: ColumnId, literal: String) {
+        self.metadata
+            .insert(initial_default_key(column_id), literal);
+    }
+
+    pub fn remove_initial_default(&mut self, column_id: ColumnId) {
+        self.metadata.remove(&initial_default_key(column_id));
+    }
+
+    /// Removes the initial defaults, e.g. for a table that copies the definition of
+    /// another but none of its data.
+    pub fn clear_initial_defaults(&mut self) {
+        self.metadata
+            .retain(|key, _| !key.starts_with(INITIAL_DEFAULT_KEY_PREFIX));
     }
 
     pub fn to_leaf_column_id_set(&self) -> HashSet<ColumnId> {

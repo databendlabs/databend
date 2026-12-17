@@ -40,6 +40,7 @@ use tokio::time::sleep;
 
 use super::diff::SegmentsDiff;
 use crate::FuseTable;
+use crate::operations::is_write_schema_compatible;
 use crate::operations::set_backoff;
 use crate::statistics::merge_statistics;
 use crate::statistics::reducers::deduct_statistics;
@@ -259,6 +260,15 @@ async fn try_rebuild_req(
         let base_snapshot = latest_table
             .read_table_snapshot_with_location(base_snapshot_location.clone())
             .await?;
+
+        // Transaction retries merge segment deltas directly, bypassing AppendGenerator.
+        if let Some(Some(original)) = table_original_snapshots.get(&tid)
+            && !is_write_schema_compatible(&original.schema, &latest_table.schema())
+        {
+            return Err(ErrorCode::UnresolvableConflict(format!(
+                "Physical schema changed during transaction for table {tid}"
+            )));
+        }
 
         // Get the pre-computed segments diff for this table (computed before retry loop)
         let segments_diff = table_segments_diffs.get(&tid).ok_or_else(|| {

@@ -12,7 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_config::MetaConfig;
+use databend_common_exception::ErrorCode;
+use databend_common_meta_app::schema::SecurityPolicyColumnMap;
+use databend_common_meta_app::schema::UpdateTableMetaReq;
+use databend_common_meta_store::MetaStoreProvider;
+use databend_common_storages_fuse::FuseTable;
 use databend_enterprise_query::test_kits::context::EESetup;
+use databend_meta_client::types::MatchSeq;
+use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::*;
 use futures::TryStreamExt;
 
@@ -151,5 +159,69 @@ async fn test_computed_column() -> anyhow::Result<()> {
         .await?;
     }
 
+    Ok(())
+}
+
+// Before ADD COLUMN checked it, a table could get a computed column reading a masked
+// column. SQL cannot create this state anymore, so attach the policy through the metadata.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_masking_beside_legacy_computed_column() -> anyhow::Result<()> {
+    // Catalog metadata and policy APIs must share one Meta service, as they do in production.
+    let meta = MetaStoreProvider::new(MetaConfig::default().to_meta_grpc_client_conf())
+        .create_default_meta_store()
+        .await?;
+    let mut setup = EESetup::new();
+    setup.config_mut().meta.endpoints = meta.inner().endpoints.clone();
+    let fixture = TestFixture::setup_with_custom(setup).await?;
+    for sql in [
+        "CREATE DATABASE legacy_mask",
+        "CREATE TABLE legacy_mask.t(a STRING, b STRING, c STRING NULL AS (a) STORED)",
+        "CREATE TABLE legacy_mask.holder(v STRING)",
+        "CREATE MASKING POLICY legacy_mask_p AS (val STRING) RETURNS STRING -> '***'",
+        "ALTER TABLE legacy_mask.holder MODIFY COLUMN v SET MASKING POLICY legacy_mask_p",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let ctx = fixture.new_query_ctx().await?;
+    let catalog = ctx.get_default_catalog()?;
+    let tenant = ctx.get_tenant();
+    let holder = catalog.get_table(&tenant, "legacy_mask", "holder").await?;
+    let policy_id = holder.get_table_info().meta.column_mask_policy_columns_ids[&0].policy_id;
+    let table = catalog.get_table(&tenant, "legacy_mask", "t").await?;
+    let info = table.get_table_info();
+    let a = table.schema().field_with_name("a")?.column_id;
+    let mut new_meta = info.meta.clone();
+    new_meta
+        .column_mask_policy_columns_ids
+        .insert(a, SecurityPolicyColumnMap::new(policy_id, vec![a]));
+    catalog
+        .update_single_table_meta(
+            &tenant,
+            UpdateTableMetaReq {
+                table_id: info.ident.table_id,
+                seq: MatchSeq::Exact(info.ident.seq),
+                new_table_meta: new_meta,
+                base_snapshot_location: FuseTable::try_from_table(table.as_ref())?.snapshot_loc(),
+                lvt_check: None,
+            },
+            info,
+        )
+        .await?;
+
+    // `c` reads `a`, not `b`: masking `b` is unaffected.
+    fixture
+        .execute_command(
+            "ALTER TABLE legacy_mask.t MODIFY COLUMN b SET MASKING POLICY legacy_mask_p",
+        )
+        .await?;
+    // Setting the policy of `a` again still meets `c`.
+    let err = fixture
+        .execute_command(
+            "ALTER TABLE legacy_mask.t MODIFY COLUMN a SET MASKING POLICY legacy_mask_p",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ALTER_TABLE_ERROR, "{err}");
+    assert!(err.message().contains("Computed column 'c'"), "{err}");
     Ok(())
 }

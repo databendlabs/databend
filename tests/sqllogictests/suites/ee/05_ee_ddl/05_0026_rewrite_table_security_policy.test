@@ -1,0 +1,154 @@
+# MODIFY COLUMN and ADD COLUMN rewrite a table like RECLUSTER does, and ADD COLUMN fills a
+# column with a per-row default by an UPDATE of every stored row: they read the stored rows
+# and values, not the current user's view, so the masked values and the rows a row access
+# policy hides survive. 05_0027 covers the computed columns that read a masked column.
+statement ok
+SET enable_experimental_row_access_policy = 1
+
+statement ok
+CREATE OR REPLACE DATABASE db_05_0026
+
+statement ok
+USE db_05_0026
+
+statement ok
+DROP MASKING POLICY IF EXISTS p_05_0026_mask
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS p_05_0026_rap
+
+statement ok
+DROP MASKING POLICY IF EXISTS p_05_0026_cond
+
+statement ok
+CREATE MASKING POLICY p_05_0026_mask AS (v STRING) RETURNS STRING -> '***'
+
+statement ok
+CREATE ROW ACCESS POLICY p_05_0026_rap AS (v STRING) RETURNS BOOLEAN -> v = 'visible'
+
+# Filling a per-row default must preserve the raw value of a masked column.
+statement ok
+CREATE TABLE t_mask (id INT, secret STRING)
+
+statement ok
+INSERT INTO t_mask VALUES (1, 'raw')
+
+statement ok
+ALTER TABLE t_mask MODIFY COLUMN secret SET MASKING POLICY p_05_0026_mask
+
+statement ok
+ALTER TABLE t_mask ADD COLUMN token STRING DEFAULT uuid()
+
+query IT
+SELECT id, secret FROM t_mask
+----
+1 ***
+
+statement ok
+ALTER TABLE t_mask MODIFY COLUMN secret UNSET MASKING POLICY
+
+query ITB
+SELECT id, secret, token IS NOT NULL FROM t_mask
+----
+1 raw 1
+
+# Rewrites while a row access policy hides a row.
+statement ok
+CREATE TABLE t_rap (id INT, v STRING, payload STRING)
+
+statement ok
+INSERT INTO t_rap VALUES (1, 'visible', '1'), (2, 'hidden', 'secret_payload')
+
+statement ok
+ALTER TABLE t_rap ADD ROW ACCESS POLICY p_05_0026_rap ON (v)
+
+statement ok
+ALTER TABLE t_rap ADD COLUMN id2 BIGINT NULL AS (id * 2) STORED
+
+statement ok
+ALTER TABLE t_rap ADD COLUMN token STRING DEFAULT uuid()
+
+query II
+SELECT id, id2 FROM t_rap
+----
+1 2
+
+# The cast fails on the hidden row. Its error must not quote the hidden value.
+statement error The cause is hidden because the table has a row access policy
+ALTER TABLE t_rap MODIFY COLUMN payload INT
+
+statement ok
+ALTER TABLE t_rap DROP ROW ACCESS POLICY p_05_0026_rap
+
+# An unfilled row would now read the sentinel instead of a stored UUID.
+statement ok
+ALTER TABLE t_rap MODIFY COLUMN token STRING DEFAULT 'not_materialized'
+
+query ITITB
+SELECT id, v, id2, payload, token <> 'not_materialized' FROM t_rap ORDER BY id
+----
+1 visible 2 1 1
+2 hidden 4 secret_payload 1
+
+query I
+SELECT count(DISTINCT token) FROM t_rap
+----
+2
+
+# A conditional masking policy reads its USING columns. Changing the type of one would
+# change what the policy decides, and dropping one would leave it reading a missing column.
+statement ok
+CREATE MASKING POLICY p_05_0026_cond AS (v STRING, level STRING) RETURNS STRING -> CASE WHEN level >= '10' THEN '***' ELSE v END
+
+statement ok
+CREATE TABLE t_cond (id INT, secret STRING, level STRING)
+
+statement ok
+INSERT INTO t_cond VALUES (1, 'raw', '9')
+
+statement ok
+ALTER TABLE t_cond MODIFY COLUMN secret SET MASKING POLICY p_05_0026_cond USING (secret, level)
+
+# As strings, '9' >= '10'. As numbers, 9 < 10 would reveal the value.
+query T
+SELECT secret FROM t_cond
+----
+***
+
+statement error 1132
+ALTER TABLE t_cond MODIFY COLUMN level INT
+
+statement error 1132
+ALTER TABLE t_cond DROP COLUMN level
+
+statement error 1132
+ALTER TABLE t_cond ADD ROW ACCESS POLICY p_05_0026_rap ON (level)
+
+# A column the policy does not read can still be rewritten.
+statement ok
+ALTER TABLE t_cond MODIFY COLUMN id BIGINT
+
+query IT
+SELECT id, secret FROM t_cond
+----
+1 ***
+
+statement ok
+ALTER TABLE t_cond MODIFY COLUMN secret UNSET MASKING POLICY
+
+query ITT
+SELECT id, secret, level FROM t_cond
+----
+1 raw 9
+
+statement ok
+DROP DATABASE db_05_0026
+
+statement ok
+DROP MASKING POLICY p_05_0026_cond
+
+statement ok
+DROP MASKING POLICY p_05_0026_mask
+
+statement ok
+DROP ROW ACCESS POLICY p_05_0026_rap
