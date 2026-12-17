@@ -782,10 +782,6 @@ async fn test_history_etl_reads_tenant_meta() -> anyhow::Result<()> {
             br#"{"message":"first batch failed","time":1788834000000000}"#.as_slice(),
         ),
         (
-            format!("{prefix}log_history/batch_number"),
-            b"50".as_slice(),
-        ),
-        (
             format!("other-{prefix}log_history/batch_number"),
             b"99".as_slice(),
         ),
@@ -795,18 +791,14 @@ async fn test_history_etl_reads_tenant_meta() -> anyhow::Result<()> {
     let blocks = execute_query(
         ctx,
         "SELECT table_name, heartbeat_node_id, batch_number,
-        last_success_time IS NOT NULL, last_error_time, last_error, pending_batches
-        FROM system.history_etl ORDER BY table_name = 'log_history', table_name",
+        last_success_time IS NOT NULL, last_error_time, last_error
+        FROM system.history_etl ORDER BY table_name",
     )
     .await?
     .try_collect::<Vec<DataBlock>>()
     .await?;
     let block = DataBlock::concat(&blocks)?;
-    assert_eq!(block.num_rows(), 3);
-    let pending = (0..3)
-        .map(|row| block.get_by_offset(6).index(row).unwrap().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(pending, ["50", "8", "NULL"]);
+    assert_eq!(block.num_rows(), 2);
     assert_eq!(
         block.get_by_offset(0).index(0),
         Some(ScalarRef::String("login_history"))

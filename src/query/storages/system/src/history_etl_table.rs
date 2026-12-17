@@ -42,8 +42,6 @@ use serde::Serialize;
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
 
-const SOURCE_TABLE: &str = "log_history";
-
 /// The latest reported ETL error, retained across successful batches and overwritten on failure.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEtlError {
@@ -72,7 +70,6 @@ struct HistoryEtlRow {
     batch_number: Option<u64>,
     last_success_time: Option<i64>,
     last_error: Option<HistoryEtlError>,
-    pending_batches: Option<u64>,
 }
 
 // This is the existing heartbeat JSON format; the error record is deliberately separate.
@@ -114,13 +111,6 @@ fn collect_rows(
             _ => unreachable!(),
         }
     }
-    if let Some(head) = rows.get(SOURCE_TABLE).and_then(|row| row.batch_number) {
-        for (table_name, row) in rows.iter_mut() {
-            if table_name != SOURCE_TABLE {
-                row.pending_batches = Some(head.saturating_sub(row.batch_number.unwrap_or(0)));
-            }
-        }
-    }
     Ok(rows)
 }
 
@@ -155,7 +145,6 @@ impl AsyncSystemTable for HistoryEtlTable {
         let mut last_success_times = Vec::with_capacity(rows.len());
         let mut last_error_times = Vec::with_capacity(rows.len());
         let mut last_errors = Vec::with_capacity(rows.len());
-        let mut pending_batches = Vec::with_capacity(rows.len());
         for (table_name, row) in rows {
             table_names.push(table_name);
             heartbeat_node_ids.push(row.heartbeat_node_id);
@@ -163,7 +152,6 @@ impl AsyncSystemTable for HistoryEtlTable {
             last_success_times.push(row.last_success_time);
             last_error_times.push(row.last_error.as_ref().map(|e| e.time));
             last_errors.push(row.last_error.map(|e| e.message));
-            pending_batches.push(row.pending_batches);
         }
         Ok(DataBlock::new_from_columns(vec![
             StringType::from_data(table_names),
@@ -172,7 +160,6 @@ impl AsyncSystemTable for HistoryEtlTable {
             TimestampType::from_opt_data(last_success_times),
             TimestampType::from_opt_data(last_error_times),
             StringType::from_opt_data(last_errors),
-            UInt64Type::from_opt_data(pending_batches),
         ]))
     }
 }
@@ -192,10 +179,6 @@ impl HistoryEtlTable {
             ),
             TableField::new("last_error_time", TableDataType::Timestamp.wrap_nullable()),
             TableField::new("last_error", TableDataType::String.wrap_nullable()),
-            TableField::new(
-                "pending_batches",
-                TableDataType::Number(NumberDataType::UInt64).wrap_nullable(),
-            ),
         ]);
         let table_info = TableInfo {
             desc: "'system'.'history_etl'".to_owned(),
@@ -238,25 +221,22 @@ mod tests {
     #[test]
     fn rows_include_inactive_tables_and_legacy_checkpoints() -> Result<()> {
         let prefix = "tenant/history_log_transform/";
-        let checkpoint = |batch: &str, meta| SeqV {
+        let checkpoint = |meta| SeqV {
             seq: 1,
             meta,
-            data: batch.as_bytes().to_vec(),
+            data: b"42".to_vec(),
         };
         let rows = collect_rows(prefix, vec![
             (
                 format!("{prefix}query_history/batch_number"),
-                checkpoint(
-                    "42",
-                    Some(KVMeta {
-                        expire_at: None,
-                        proposed_at_ms: Some(1788834023067),
-                    }),
-                ),
+                checkpoint(Some(KVMeta {
+                    expire_at: None,
+                    proposed_at_ms: Some(1788834023067),
+                })),
             ),
             (
                 format!("{prefix}log_history/batch_number"),
-                checkpoint("100", None),
+                checkpoint(None),
             ),
             (
                 format!("{prefix}log_history/heartbeat"),
@@ -278,7 +258,7 @@ mod tests {
             ),
             (
                 "other-tenant/history_log_transform/query_history/batch_number".into(),
-                checkpoint("42", None),
+                checkpoint(None),
             ),
             (
                 format!("{prefix}ignored/future_field"),
@@ -304,9 +284,6 @@ mod tests {
         let login = &rows["login_history"];
         assert!(login.batch_number.is_none());
         assert!(login.last_success_time.is_none());
-        assert_eq!(log.pending_batches, None);
-        assert_eq!(query.pending_batches, Some(58));
-        assert_eq!(login.pending_batches, Some(100));
         assert!(collect_rows(prefix, []).unwrap().is_empty());
         Ok(())
     }

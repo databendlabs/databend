@@ -745,6 +745,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::GlobalHistoryLog;
+    use crate::history_tables::catch_up::CatchUpWindow;
     use crate::history_tables::external::get_external_storage_connection;
     use crate::history_tables::meta::HistoryMetaHandle;
     use crate::sessions::TableContextTableAccess;
@@ -831,6 +832,42 @@ mod tests {
                     .expect_err(create);
                 assert!(err.message().contains("log_history"), "{create}: {err}");
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_transform_loads_backlog_in_steps() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let history_dir = tempfile::tempdir()?;
+        let (history_log, _store) =
+            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+        history_log.prepare().await?;
+
+        let table = history_log
+            .tables
+            .iter()
+            .find(|t| t.name == "query_history")
+            .unwrap();
+        let meta_key = format!("{}/history_log_transform", history_log.tenant_id);
+        let checkpoint_key = format!("{meta_key}/query_history/batch_number");
+        let meta = &history_log.meta_handle;
+        meta.set_u64_to_meta(&history_log.log_history_batch_number_key(), 1000)
+            .await?;
+
+        let mut window = CatchUpWindow::default();
+        for (has_more, checkpoint) in [(true, 512), (false, 1000), (false, 1000)] {
+            assert_eq!(
+                history_log.transform(table, &meta_key, &mut window).await?,
+                has_more
+            );
+            assert_eq!(
+                meta.get_u64_from_meta(&checkpoint_key).await?,
+                Some(checkpoint)
+            );
         }
         Ok(())
     }
