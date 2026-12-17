@@ -215,8 +215,12 @@ impl DistributionMatch {
                 0.0
             } else {
                 let residual_non_null = (self.effective_non_null - self.freq_matched).max(0.0);
-                let residual_ndv = (expected_ndv - self.freq_count as f64).max(1.0);
-                (self.fallback_count as f64) * (residual_non_null / residual_ndv)
+                // Bounds are non-singleton (`!self.is_singleton`), so unmeasured
+                // in-range constants match independently against at least two
+                // possible values rather than exhausting the residual population.
+                let residual_ndv = (expected_ndv - self.freq_count as f64).max(2.0);
+                let miss_prob = (1.0 - 1.0 / residual_ndv).powf(self.fallback_count as f64);
+                residual_non_null * (1.0 - miss_prob)
             };
             (self.freq_matched + fallback_matched).min(self.effective_non_null)
         } else {

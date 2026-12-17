@@ -2229,6 +2229,19 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
             CaseOptions::default(),
         )?;
     }
+    let low_ndv_stats = int_stats_fn(1, 100, NdvEstimate::exact(10.0), 0);
+    for expr in [
+        "contains([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22], a)",
+        "not(contains([11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22], a))",
+    ] {
+        run_1k(
+            &mut file,
+            &[expr],
+            &int_col,
+            &low_ndv_stats,
+            CaseOptions::default(),
+        )?;
+    }
 
     write_case_title(
         &mut file,
@@ -2369,6 +2382,22 @@ fn test_selectivity_contains_outcomes() -> Result<()> {
         StatCardinality::estimate(1_000_000.0),
         CaseOptions {
             top_n: Some(heavy_top_n),
+            ..Default::default()
+        },
+    )?;
+    let two_ndv_stats = int_stats_fn(1, 100, NdvEstimate::exact(2.0), 0);
+    let one_remaining_top_n = TopNSet::from_iter([(Symbol::new(0), ColumnTopN {
+        capacity: 1,
+        values: vec![top_n_entry(1, 900, 0)],
+        min_index: None,
+    })]);
+    run_1k(
+        &mut file,
+        &["not(contains([1, 2, 3, 4], a))"],
+        &int_col,
+        &two_ndv_stats,
+        CaseOptions {
+            top_n: Some(one_remaining_top_n),
             ..Default::default()
         },
     )?;

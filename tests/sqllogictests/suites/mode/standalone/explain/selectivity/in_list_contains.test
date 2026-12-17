@@ -48,7 +48,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [items.site_id (#1) = 'S1' and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
-└── estimated rows: 8.00
+└── estimated rows: 7.99
 
 query T
 EXPLAIN SELECT count()
@@ -76,7 +76,7 @@ AggregateFinal
         ├── filters: []
         ├── build join filters:
         │   └── filter id:0, build key:i.item_id (#3), probe targets:[o.item_id (#1)@scan0], filter type:bloom,inlist,min_max
-        ├── estimated rows: 8.00
+        ├── estimated rows: 7.99
         ├── TableScan(Build)
         │   ├── table: default.default.items
         │   ├── scan id: 1
@@ -87,7 +87,7 @@ AggregateFinal
         │   ├── partitions scanned: 1
         │   ├── pruning stats: <slt:ignore>
         │   ├── push downs: [filters: [items.site_id (#4) = 'S1' and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#5))], limit: NONE]
-        │   └── estimated rows: 8.00
+        │   └── estimated rows: 7.99
         └── TableScan(Probe)
             ├── table: default.default.orders
             ├── scan id: 0
@@ -126,7 +126,7 @@ AggregateFinal
         ├── partitions scanned: 1
         ├── pruning stats: <slt:ignore>
         ├── push downs: [filters: [contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
-        └── estimated rows: 40.00
+        └── estimated rows: 39.93
 
 query T
 EXPLAIN SELECT * FROM items
@@ -142,7 +142,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [items.seller_id (#2) >= 5 and contains([1, 2, 3, 4, 5, 6, 7, 8], items.seller_id (#2))], limit: NONE]
-└── estimated rows: 20.00
+└── estimated rows: 19.98
 
 statement ok
 CREATE OR REPLACE TABLE items_null (
@@ -170,7 +170,7 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [is_true(contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
-└── estimated rows: 40.51
+└── estimated rows: 39.75
 
 query T
 EXPLAIN SELECT * FROM items_null WHERE k NOT IN (1, 2, 3, 4);
@@ -185,7 +185,23 @@ TableScan
 ├── partitions scanned: 1
 ├── pruning stats: <slt:ignore>
 ├── push downs: [filters: [is_true(NOT contains([1, 2, 3, 4], items_null.k (#0)))], limit: NONE]
-└── estimated rows: 759.49
+└── estimated rows: 760.25
+
+query T
+EXPLAIN SELECT * FROM items
+WHERE site_id NOT IN ('S1', 'S1a', 'S1b', 'S1c', 'S1d', 'S2');
+----
+TableScan
+├── table: default.default.items
+├── scan id: 0
+├── output columns: [item_id (#0), site_id (#1), seller_id (#2)]
+├── read rows: 10000
+├── read size: 29.65 KiB
+├── partitions total: 1
+├── partitions scanned: 1
+├── pruning stats: <slt:ignore>
+├── push downs: [filters: [NOT contains(['S1', 'S1a', 'S1b', 'S1c', 'S1d', 'S2'], items.site_id (#1))], limit: NONE]
+└── estimated rows: 2621.44
 
 statement ok
 DROP TABLE IF EXISTS items;
