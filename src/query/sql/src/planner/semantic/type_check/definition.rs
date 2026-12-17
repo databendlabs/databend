@@ -131,7 +131,8 @@ impl<'a> CoreDefinition<'a> {
     /// Lower `body`, the body of a definition with `signature`, and resolve
     /// its names. `week_start` and `aggregate_function_registry` lower it as
     /// where it is bound; they decide nothing of its names. A body with a
-    /// subquery, which would read tables, is an error.
+    /// subquery, which would read tables, or with an aggregate function,
+    /// which a value of each row cannot be, is an error.
     pub(crate) fn lower(
         ast_pool: &'a AstPool,
         body: &'a Expr,
@@ -156,6 +157,12 @@ impl<'a> CoreDefinition<'a> {
                 signature.kind
             ))
             .set_span(span));
+        }
+        if let Some(span) = arena.nodes.iter().find_map(|node| match node {
+            CoreExpr::AggregateFunction { span, .. } => Some(*span),
+            _ => None,
+        }) {
+            return Err(aggregate_in_definition(signature.kind).set_span(span));
         }
         let implicit = arena.resolve_definition(
             root,
@@ -258,6 +265,24 @@ impl BindingScope {
             written_at: None,
         }
     }
+
+    /// The kind of the definition being applied, such as `masking policy`, if
+    /// the scope is the body of one.
+    pub(super) fn definition_kind(&self) -> Option<&'static str> {
+        match &self.kind {
+            ScopeKind::Definition(binding) => Some(binding.signature.kind),
+            ScopeKind::Query => None,
+        }
+    }
+}
+
+/// An aggregate in the body of a definition of `kind`, which is evaluated for
+/// each row where it is applied. An aggregating UDF called in the body is
+/// found where the call is bound, see `TypeChecker::resolve_udf_call`.
+pub(super) fn aggregate_in_definition(kind: &str) -> ErrorCode {
+    ErrorCode::SemanticError(format!(
+        "aggregate functions are not supported in the body of a {kind}: it is evaluated for each row"
+    ))
 }
 
 impl<'a, A> TypeChecker<'a, A>

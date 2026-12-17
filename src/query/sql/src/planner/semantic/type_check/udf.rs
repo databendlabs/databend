@@ -83,6 +83,7 @@ use super::StageLocationParam;
 use super::TypeChecker;
 use super::UdafNames;
 use super::UdfAdapter;
+use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
@@ -793,7 +794,13 @@ where A: super::TypeCheckAdapter
             .set_span(span));
         }
 
-        if let Some(body) = self.aggregating_sql_udf_body(&udf)? {
+        let aggregating_body = self.aggregating_sql_udf_body(&udf)?;
+        if (aggregating_body.is_some() || udf.definition.is_aggregate())
+            && let Some(kind) = self.scope.definition_kind()
+        {
+            return Err(aggregate_in_definition(kind).set_span(span));
+        }
+        if let Some(body) = aggregating_body {
             return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
         }
 

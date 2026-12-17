@@ -111,6 +111,69 @@ CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> 
 statement error (?s)1065.*subqueries are not supported in the body of a masking policy
 CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> if(val IN (SELECT 'a'), val, '***')
 
+# The body is evaluated for each row: an aggregate function in it is an error
+# where it is created, and an aggregating SQL UDF called in it, which could be
+# a scalar one then, where it is applied, with or without a subquery.
+statement error (?s)1065.*aggregate functions are not supported in the body of a masking policy
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> max(val)
+
+statement ok
+CREATE OR REPLACE FUNCTION masking_identity_agg AS (x) -> max(x)
+
+statement ok
+CREATE OR REPLACE FUNCTION masking_identity_agg_sub AS (x) -> max(x) || (SELECT 'z')
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_agg_policy
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_agg_sub_policy
+
+statement ok
+CREATE MASKING POLICY masking_identity_agg_policy AS (val STRING) RETURNS STRING -> masking_identity_agg(val)
+
+statement ok
+CREATE MASKING POLICY masking_identity_agg_sub_policy AS (val STRING) RETURNS STRING -> masking_identity_agg_sub(val)
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_agg_t(secret STRING)
+
+statement ok
+INSERT INTO masking_identity_agg_t VALUES ('a'), ('b')
+
+statement ok
+ALTER TABLE masking_identity_agg_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_agg_policy
+
+query error (?s)1065.*aggregate functions are not supported in the body of a masking policy
+SELECT secret FROM masking_identity_agg_t
+
+statement ok
+ALTER TABLE masking_identity_agg_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_agg_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_agg_sub_policy
+
+query error (?s)1065.*aggregate functions are not supported in the body of a masking policy
+SELECT secret FROM masking_identity_agg_t
+
+statement ok
+ALTER TABLE masking_identity_agg_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+DROP TABLE masking_identity_agg_t
+
+statement ok
+DROP MASKING POLICY masking_identity_agg_policy
+
+statement ok
+DROP MASKING POLICY masking_identity_agg_sub_policy
+
+statement ok
+DROP FUNCTION masking_identity_agg
+
+statement ok
+DROP FUNCTION masking_identity_agg_sub
+
 # With `enable_compatible_masking_policy`, a policy is created with the
 # compatible syntax and checked as before: only the types of its signature,
 # so its body may name other columns or have a subquery.
@@ -134,6 +197,9 @@ CREATE MASKING POLICY masking_identity_compat_missing AS (val STRING) RETURNS ST
 
 statement ok
 CREATE MASKING POLICY masking_identity_compat_subquery AS (val STRING) RETURNS STRING -> (SELECT val)
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_max AS (val STRING) RETURNS STRING -> max(val)
 
 statement error (?s)1121.*does not match to the mask policy return type
 CREATE MASKING POLICY masking_identity_compat_type AS (val STRING) RETURNS INT -> 1
@@ -254,6 +320,19 @@ query error (?s)1065.*subqueries are not supported in the body of a masking poli
 SELECT secret FROM masking_identity_compat_t
 
 statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+# So is an aggregate function.
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_max
+
+query error (?s)1065.*aggregate functions are not supported in the body of a masking policy
+SELECT secret FROM masking_identity_compat_t
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
 DROP TABLE masking_identity_compat_t
 
 statement ok
@@ -276,6 +355,9 @@ DROP MASKING POLICY masking_identity_compat_missing
 
 statement ok
 DROP MASKING POLICY masking_identity_compat_subquery
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_max
 
 # A virtual computed column that a policy reads is its expression over the
 # columns of the masked table, read unmasked, whatever the query names them.
