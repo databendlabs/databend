@@ -24,6 +24,7 @@ use ethnum::i256;
 use super::quote::QuotedString;
 use crate::Span;
 use crate::ast::quote::QuotedIdent;
+use crate::parser::token::is_ident_token;
 
 // Identifier of table name or column name.
 #[derive(Debug, Clone, PartialEq, Eq, Drive, DriveMut)]
@@ -56,6 +57,27 @@ impl Identifier {
         self.ident_type == IdentifierType::Variable
     }
 
+    /// The identifier that `IDENTIFIER(..)` stands for once its variable holds `name`,
+    /// shared by scripts and the planner. The value is one unquoted name, so it is
+    /// quoted unless it is lexed as one identifier token: otherwise `Display` would
+    /// write it as several tokens. `folds` says whether unquoted names are case
+    /// insensitive: fold before quoting, since a quoted name is no longer folded.
+    /// `None` for an empty name, which no identifier can spell.
+    pub fn from_variable_value(span: Span, name: &str, folds: bool) -> Option<Self> {
+        if name.is_empty() {
+            return None;
+        }
+        if is_ident_token(name) {
+            return Some(Self::from_name(span, name));
+        }
+        let name = if folds {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        };
+        Some(Self::from_name_with_quoted(span, name, Some('`')))
+    }
+
     pub fn from_name(span: Span, name: impl Into<String>) -> Self {
         Self {
             span,
@@ -82,6 +104,13 @@ impl Display for Identifier {
         } else if self.is_variable() {
             write!(f, "IDENTIFIER(${})", self.name)
         } else if let Some(quote) = self.quote {
+            // The lexer reads a backslash in double quotes as an escape, so `"a\"`
+            // does not end where the name does. Backticks have no escapes.
+            let quote = if quote == '"' && self.name.contains('\\') {
+                '`'
+            } else {
+                quote
+            };
             write!(f, "{}", QuotedIdent(&self.name, quote))
         } else {
             write!(f, "{}", self.name)

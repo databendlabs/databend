@@ -262,6 +262,96 @@ select v['d']::string, v['d']::int from t2;
 ----
 20 20
 
+# A subquery of a grouped SELECT still reads virtual columns.
+statement ok
+SET optimizer_skip_list = 'FoldScalarSubqueryOptimizer';
+
+query T
+explain select number, (select max(get(v, 'd')) from t2) from numbers(10) group by number
+----
+EvalScalar
+├── output columns: [numbers.number (#0), (SELECT max(get(v, 'd')) FROM t2) (#5)]
+├── expressions: [scalar_subquery_4 (#4)]
+├── estimated rows: 3.33
+└── HashJoin
+    ├── output columns: [max(get(v, 'd')) (#4), numbers.number (#0)]
+    ├── join type: RIGHT SINGLE
+    ├── build keys: []
+    ├── probe keys: []
+    ├── keys is null equal: []
+    ├── filters: []
+    ├── estimated rows: 3.33
+    ├── AggregateFinal(Build)
+    │   ├── output columns: [numbers.number (#0)]
+    │   ├── group by: [number]
+    │   ├── aggregate functions: []
+    │   ├── estimated rows: 3.33
+    │   └── AggregatePartial
+    │       ├── group by: [number]
+    │       ├── aggregate functions: []
+    │       ├── estimated rows: 3.33
+    │       └── TableScan
+    │           ├── table: default.system.numbers
+    │           ├── scan id: 0
+    │           ├── output columns: [number (#0)]
+    │           ├── read rows: 10
+    │           ├── read size: < 1 KiB
+    │           ├── partitions total: 1
+    │           ├── partitions scanned: 1
+    │           ├── push downs: [filters: [], limit: NONE]
+    │           └── estimated rows: 10.00
+    └── AggregateFinal(Probe)
+        ├── output columns: [max(get(v, 'd')) (#4)]
+        ├── group by: []
+        ├── aggregate functions: [max(v['d'])]
+        ├── estimated rows: 1.00
+        └── AggregatePartial
+            ├── group by: []
+            ├── aggregate functions: [max(v['d'])]
+            ├── estimated rows: 1.00
+            └── TableScan
+                ├── table: default.test_virtual_db.t2
+                ├── scan id: 1
+                ├── output columns: [v['d'] (#3)]
+                ├── read rows: 1
+                ├── read size: < 1 KiB
+                ├── partitions total: 1
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                ├── virtual columns: [v['d']]
+                └── estimated rows: 1.00
+
+statement ok
+UNSET optimizer_skip_list;
+
+query T
+explain select number, (select max(get(v, 'd')) from t2) from numbers(10) group by number
+----
+EvalScalar
+├── output columns: [numbers.number (#0), (SELECT max(get(v, 'd')) FROM t2) (#5)]
+├── expressions: ['20']
+├── estimated rows: 3.33
+└── AggregateFinal
+    ├── output columns: [numbers.number (#0)]
+    ├── group by: [number]
+    ├── aggregate functions: []
+    ├── estimated rows: 3.33
+    └── AggregatePartial
+        ├── group by: [number]
+        ├── aggregate functions: []
+        ├── estimated rows: 3.33
+        └── TableScan
+            ├── table: default.system.numbers
+            ├── scan id: 0
+            ├── output columns: [number (#0)]
+            ├── read rows: 10
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── push downs: [filters: [], limit: NONE]
+            └── estimated rows: 10.00
+
 # Typed virtual-column pruning uses the final query type even when the JSONB
 # materialization uses UInt64 physically. Two inserts create two blocks with
 # disjoint ranges so range pruning must reduce 2 blocks to 1.

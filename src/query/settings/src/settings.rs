@@ -486,6 +486,24 @@ mod tests {
     }
 
     #[test]
+    fn test_range_recluster_setting() -> Result<()> {
+        let settings = Settings::create(Tenant::new_literal("test_tenant"));
+        assert!(settings.get_enable_range_recluster()?);
+        settings.set_setting("enable_range_recluster".into(), "0".into())?;
+        assert!(!settings.get_enable_range_recluster()?);
+        let remote: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert!(!remote.get_enable_range_recluster()?);
+        assert!(
+            settings
+                .set_setting("enable_range_recluster".into(), "2".into())
+                .is_err()
+        );
+        settings.set_setting("enable_range_recluster".into(), "1".into())?;
+        assert!(settings.get_enable_range_recluster()?);
+        Ok(())
+    }
+
+    #[test]
     fn test_serialize_and_deserialize_settings() -> Result<()> {
         let changes = DashMap::new();
         changes.insert("test_key_1".to_string(), ChangeValue {
@@ -697,6 +715,55 @@ mod tests {
 
         let settings = settings_with_configs(configs);
         assert_eq!(settings.get_max_threads()?, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_handler_result_timeout_secs_layer_precedence() -> Result<()> {
+        let key = "http_handler_result_timeout_secs";
+        let timeout = |level, secs| ChangeValue {
+            level,
+            value: UserSettingValue::UInt64(secs),
+        };
+
+        // Fallback default when neither changes nor [query.settings] configs are present.
+        let settings = settings_with_configs(HashMap::new());
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 60);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
+
+        // Global setting overrides the fallback default; global 0 is skipped by nonzero lookup.
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 120);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            120
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 0));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 0);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
+
+        // [query.settings] config takes precedence over global, and session overrides config.
+        let configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(300))]);
+        let settings = settings_with_configs(configs);
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            300
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            300
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Session, 3600));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 3600);
+
+        // [query.settings] config = 0 is also skipped by the nonzero baseline lookup.
+        let zero_configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(0))]);
+        let settings = settings_with_configs(zero_configs);
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 0);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
         Ok(())
     }
 }

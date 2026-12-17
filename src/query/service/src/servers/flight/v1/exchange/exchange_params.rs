@@ -22,6 +22,7 @@ use databend_common_expression::DataSchemaRef;
 use crate::servers::flight::FlightReceiver;
 use crate::servers::flight::FlightSender;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
+use crate::servers::flight::v1::network::wire_format::BodyCompression;
 use crate::servers::flight::v1::scatter::FlightScatter;
 
 #[derive(Clone)]
@@ -66,6 +67,8 @@ pub struct GlobalExchangeParams {
     pub exchange_id: String,
     pub destination_channels: Vec<(String, Vec<String>)>,
     pub shuffle_scatter: Arc<Box<dyn FlightScatter>>,
+    pub pass_through_remote_flight: bool,
+    pub flight_body_compression: Option<BodyCompression>,
 }
 
 #[allow(clippy::enum_variant_names)]

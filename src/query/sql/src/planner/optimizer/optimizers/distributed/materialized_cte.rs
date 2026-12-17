@@ -46,10 +46,10 @@ impl MaterializedCTEDistributionOptimizer {
 
     /// Resolve materialized CTE placement after distribution properties are
     /// settled, but before Exchange-sensitive operators are split into stages.
-    pub fn optimize(&self, s_expr: &PExpr) -> Result<MaterializedCTEDistribution> {
+    pub fn optimize(&self, s_expr: PExpr) -> Result<MaterializedCTEDistribution> {
         let result = s_expr
             .accept(&mut SerialProducerRedistributor)?
-            .unwrap_or_else(|| s_expr.clone());
+            .unwrap_or(s_expr);
 
         let mut finder = SerialSequenceFinder::default();
         result.accept(&mut finder)?;
@@ -61,17 +61,35 @@ impl MaterializedCTEDistributionOptimizer {
     }
 }
 
-/// A Sequence producer must participate in the distributed fragment graph. When
-/// its CTE definition is serial because it consumes a Merge exchange,
-/// redistribute the result after that operator instead of forcing the entire
-/// query to run without Exchanges. Other serial sources, such as
-/// DummyTableScan, are not coordinator-only Merge consumers and require local
-/// re-planning. Hashing by a constant preserves the producer's rows without
-/// broadcasting or changing scalar empty-input behavior.
+/// A Sequence producer must participate in the distributed fragment graph.
+/// Hashing its result by a constant preserves row multiplicity for both
+/// coordinator-only Merge consumers and constant UNION ALL trees.
 struct SerialProducerRedistributor;
 
 impl SerialProducerRedistributor {
-    fn match_merge_backed_producer(expr: &PExpr) -> Result<Option<&PExpr>> {
+    // Each system.one scan has one partition. Other workers get empty inputs,
+    // so every operator in the tree must preserve emptiness (unlike COUNT(*)).
+    #[recursive::recursive]
+    fn is_constant_union_input(expr: &PExpr) -> bool {
+        match expr.plan() {
+            PhysicalRelOperator::DummyTableScan(scan) => scan.source_table_indexes.is_empty(),
+            PhysicalRelOperator::EvalScalar(eval) => {
+                eval.items.iter().all(|item| {
+                    matches!(
+                        item.scalar,
+                        ScalarExpr::ConstantExpr(_) | ScalarExpr::BoundColumnRef(_)
+                    )
+                }) && Self::is_constant_union_input(expr.unary_child())
+            }
+            PhysicalRelOperator::UnionAll(union) => {
+                union.cte_scan_names.is_empty()
+                    && expr.children().all(Self::is_constant_union_input)
+            }
+            _ => false,
+        }
+    }
+
+    fn match_redistributable_producer(expr: &PExpr) -> Result<Option<&PExpr>> {
         let PhysicalRelOperator::Sequence(_) = expr.plan() else {
             return Ok(None);
         };
@@ -89,6 +107,12 @@ impl SerialProducerRedistributor {
         };
 
         let mut expr = producer.unary_child();
+        if matches!(expr.plan(), PhysicalRelOperator::UnionAll(_))
+            && Self::is_constant_union_input(expr)
+        {
+            return Ok(Some(producer));
+        }
+
         loop {
             let physical_prop = RelExpr::with_p_expr(expr).derive_physical_prop()?;
             if physical_prop.distribution != Distribution::Serial {
@@ -111,7 +135,7 @@ impl ExprVisitor<crate::optimizer::ir::Physical> for SerialProducerRedistributor
     }
 
     fn post_visit(&mut self, expr: &PExpr) -> Result<VisitAction> {
-        let Some(producer) = Self::match_merge_backed_producer(expr)? else {
+        let Some(producer) = Self::match_redistributable_producer(expr)? else {
             return Ok(VisitAction::Continue);
         };
 

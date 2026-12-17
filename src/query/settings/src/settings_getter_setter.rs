@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use databend_common_ast::parser::Dialect;
 use databend_common_base::base::BuildInfoRef;
+use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::GeometryDataType;
@@ -448,6 +449,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_heavy_hitter_aggregate")? == 2)
     }
 
+    pub fn get_enable_partitioned_count_distinct(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partitioned_count_distinct")? != 0)
+    }
+
     pub fn get_join_spilling_memory_ratio(&self) -> Result<usize> {
         Ok(self.try_get_u64("join_spilling_memory_ratio")? as usize)
     }
@@ -518,6 +523,10 @@ impl Settings {
 
     pub fn get_enable_mutation_block_id_repartition(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_mutation_block_id_repartition")? != 0)
+    }
+
+    pub fn get_enable_mutation_in_place_update(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_mutation_in_place_update")? != 0)
     }
 
     pub fn get_max_cte_recursive_depth(&self) -> Result<usize> {
@@ -594,7 +603,38 @@ impl Settings {
     }
 
     pub fn get_http_handler_result_timeout_secs(&self) -> Result<u64> {
-        self.try_get_u64("http_handler_result_timeout_secs")
+        const KEY: &str = "http_handler_result_timeout_secs";
+        match self.changes.get(KEY) {
+            Some(v) => v.value.as_u64(),
+            None => match self.configs.get(KEY) {
+                Some(v) => v.as_u64(),
+                None => Ok(GlobalConfig::try_get_instance()
+                    .map(|conf| conf.query.common.http_handler_result_timeout_secs)
+                    .unwrap_or(60)),
+            },
+        }
+    }
+
+    /// Effective non-zero post-stop retention baseline (`changes` -> `[query.settings]` ->
+    /// `[query]` config -> 60s), skipping `0` since `0` only disables running-query poll kills.
+    pub fn get_http_handler_nonzero_result_timeout_secs(&self) -> Result<u64> {
+        const KEY: &str = "http_handler_result_timeout_secs";
+        if let Some(v) = self.changes.get(KEY) {
+            let secs = v.value.as_u64()?;
+            if secs > 0 {
+                return Ok(secs);
+            }
+        }
+        if let Some(v) = self.configs.get(KEY) {
+            let secs = v.as_u64()?;
+            if secs > 0 {
+                return Ok(secs);
+            }
+        }
+        Ok(GlobalConfig::try_get_instance()
+            .map(|conf| conf.query.common.http_handler_result_timeout_secs)
+            .filter(|&secs| secs > 0)
+            .unwrap_or(60))
     }
 
     pub fn get_query_result_cache_ttl_secs(&self) -> Result<u64> {
@@ -825,6 +865,10 @@ impl Settings {
 
     pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
+    }
+
+    pub fn get_enable_range_recluster(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_range_recluster")? != 0)
     }
 
     pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
@@ -1106,6 +1150,14 @@ impl Settings {
 
     pub fn get_vector_search_ef(&self) -> Result<u64> {
         self.try_get_u64("vector_search_ef")
+    }
+
+    pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
+        self.try_get_u64("vector_index_build_threshold")
+    }
+
+    pub fn set_vector_index_build_threshold(&self, val: u64) -> Result<()> {
+        self.try_set_u64("vector_index_build_threshold", val)
     }
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {

@@ -34,6 +34,7 @@ use crate::optimizer::optimizers::CommonSubexpressionOptimizer;
 use crate::optimizer::optimizers::DPhpyOptimizer;
 use crate::optimizer::optimizers::EliminateSelfJoinOptimizer;
 use crate::optimizer::optimizers::operator::DeduplicateJoinConditionOptimizer;
+use crate::optimizer::optimizers::operator::FoldScalarSubqueryOptimizer;
 use crate::optimizer::optimizers::operator::HeavyHitterAggregateOptimizer;
 use crate::optimizer::optimizers::operator::PullUpFilterOptimizer;
 use crate::optimizer::optimizers::operator::RuleNormalizeAggregateOptimizer;
@@ -126,7 +127,14 @@ pub async fn optimize(opt_ctx: Arc<OptimizerContext>, plan: Plan) -> Result<Plan
                 })
             }
             ExplainKind::Memo(_) => {
-                if let deref!( Plan::Query { ref s_expr, .. }) = plan {
+                if let deref!( Plan::Query { ref s_expr, ref bind_context, .. }) = plan {
+                    opt_ctx.set_output_columns(Some(
+                        bind_context
+                            .columns
+                            .iter()
+                            .map(|column| column.index)
+                            .collect(),
+                    ));
                     let memo =
                         get_optimized_memo(opt_ctx.clone(), s_expr.logical()?.clone()).await?;
                     Ok(Plan::Explain {
@@ -167,11 +175,20 @@ pub async fn optimize(opt_ctx: Arc<OptimizerContext>, plan: Plan) -> Result<Plan
             Ok(Plan::CopyIntoLocation(plan))
         }
         Plan::CopyIntoTable(mut plan) if !plan.no_file_to_copy => {
+            let table_ctx = opt_ctx.get_table_ctx();
             plan.enable_distributed = opt_ctx.get_enable_distributed_optimization()
-                && opt_ctx
-                    .get_table_ctx()
-                    .get_settings()
-                    .get_enable_distributed_copy()?;
+                && table_ctx.get_settings().get_enable_distributed_copy()?
+                // Distributed COPY appends on every node and commits on the coordinator, like a
+                // distributed INSERT. Engines without distributed insert (e.g. Iceberg) load on
+                // one node.
+                && table_ctx
+                    .get_table(
+                        plan.catalog_info.catalog_name(),
+                        &plan.database_name,
+                        &plan.table_name,
+                    )
+                    .await?
+                    .support_distributed_insert();
             info!(
                 "after optimization enable_distributed_copy? : {}",
                 plan.enable_distributed
@@ -299,6 +316,11 @@ async fn optimize_query_inner(
     s_expr: SExpr,
     output_columns: Option<std::collections::HashSet<Symbol>>,
 ) -> Result<PlannedQuery> {
+    opt_ctx.set_output_columns(
+        output_columns
+            .as_ref()
+            .map(|cols| cols.iter().copied().collect()),
+    );
     let mut pipeline = query_logical_pipeline(opt_ctx.clone(), s_expr, output_columns).await?;
     let input = pipeline.execute().await?;
     PhysicalPlanner::new(opt_ctx)
@@ -325,6 +347,9 @@ pub(super) async fn query_logical_pipeline(
         .add(CollectStatisticsOptimizer::new(opt_ctx.clone()))
         // Normalize aggregate, it should be executed before physical lowering.
         .add(RuleNormalizeAggregateOptimizer::new())
+        // Fold small uncorrelated scalar subqueries to constants so RuleEliminateConstantJoin
+        // can remove the LeftSingle join and unlock filter pushdown, pruning, and Prewhere.
+        .add(FoldScalarSubqueryOptimizer::new(opt_ctx.clone()))
         // Use ON conditions before pull-up turns inner joins into filters over cross joins.
         .add(SimplifyOuterJoinOptimizer)
         // Pull up and infer filter.

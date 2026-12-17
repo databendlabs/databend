@@ -39,11 +39,11 @@ use crate::optimizer::optimizers::rule::rewrite_predicates;
 use crate::plans::ComparisonOp;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
-use crate::plans::Join;
 use crate::plans::JoinEquiCondition;
 use crate::plans::JoinType;
 use crate::plans::Operator;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 use crate::plans::as_runtime_filter_predicate;
@@ -90,27 +90,37 @@ impl Rule for RulePushDownFilterJoin {
         }
 
         // Second, try to convert outer join to inner join
-        let (s_expr, outer_to_inner) =
+        let mut rewritten =
             outer_join_to_inner_join(s_expr, self.metadata.clone(), &self.func_ctx)?;
 
         // Third, check if can convert mark join to semi join
-        let (s_expr, mark_to_semi) = convert_mark_to_semi_join(&s_expr, self.metadata.clone())?;
-        if s_expr.plan().rel_op() != RelOp::Filter {
-            state.add_result(s_expr);
-            return Ok(());
+        if let Some(semi_join) =
+            convert_mark_to_semi_join(rewritten.as_ref().unwrap_or(s_expr), self.metadata.clone())?
+        {
+            rewritten = Some(semi_join);
         }
-        let filter: Filter = s_expr.plan().clone().try_into()?;
-        if filter.predicates.is_empty() {
-            state.add_result(s_expr);
+        let current = rewritten.as_ref().unwrap_or(s_expr);
+        if current.plan().rel_op() != RelOp::Filter
+            || current
+                .plan()
+                .as_filter()
+                .is_some_and(|filter| filter.predicates.is_empty())
+        {
+            if let Some(rewritten) = rewritten {
+                state.add_result(rewritten);
+            }
             return Ok(());
         }
 
         // Finally, push down filter to join.
-        let (need_push, mut result) =
-            try_push_down_filter_join(&s_expr, self.metadata.clone(), &self.func_ctx)?;
-        if !need_push && !outer_to_inner && !mark_to_semi {
-            return Ok(());
-        }
+        let mut result =
+            match try_push_down_filter_join(current, self.metadata.clone(), &self.func_ctx)? {
+                Some(result) => result,
+                None => match rewritten {
+                    Some(rewritten) => rewritten,
+                    None => return Ok(()),
+                },
+            };
 
         result.set_applied_rule(&self.id());
         state.add_result(result);
@@ -156,22 +166,27 @@ fn can_push_runtime_filter_into_null_supplying_side(
     )
 }
 
+/// Returns `None` if no predicate can be pushed into the join.
 fn try_push_down_filter_join(
     s_expr: &SExpr,
     metadata: MetadataRef,
     func_ctx: &FunctionContext,
-) -> Result<(bool, SExpr)> {
+) -> Result<Option<SExpr>> {
     // Extract or predicates from Filter to push down them to join.
     // For example: `select * from t1, t2 where (t1.a=1 and t2.b=2) or (t1.a=2 and t2.b=1)`
     // The predicate will be rewritten to `((t1.a=1 and t2.b=2) or (t1.a=2 and t2.b=1)) and (t1.a=1 or t1.a=2) and (t2.b=2 or t2.b=1)`
     // So `(t1.a=1 or t1.a=1), (t2.b=2 or t2.b=1)` may be pushed down join and reduce rows between join
     let mut predicates = rewrite_predicates(s_expr)?;
     let join_expr = s_expr.child(0)?;
-    let mut join: Join = join_expr.plan().clone().try_into()?;
+    let RelOperator::Join(join) = join_expr.plan() else {
+        return Ok(None);
+    };
     // A predicate moved into an input would also filter the rows that the join conditions see.
     if join.depends_on_other_rows() {
-        return Ok((false, s_expr.clone()));
+        return Ok(None);
     }
+    // `join` is cloned only once a predicate is known to move.
+    let mut join_type = join.join_type;
 
     let rel_expr = RelExpr::with_s_expr(join_expr);
     let left_prop = rel_expr.derive_relational_prop_child(0)?;
@@ -219,27 +234,27 @@ fn try_push_down_filter_join(
             // An ANY outer join is never converted to an inner join. Filtering its
             // null-supplying input could turn a matched row into a NULL-extended row that the
             // predicate accepts, such as `coalesce(r.v, 0) = 0`.
-            JoinPredicate::Left(_) if join.join_type == JoinType::RightAny => {
+            JoinPredicate::Left(_) if join_type == JoinType::RightAny => {
                 original_predicates.push(predicate)
             }
-            JoinPredicate::Right(_) if join.join_type == JoinType::LeftAny => {
+            JoinPredicate::Right(_) if join_type == JoinType::LeftAny => {
                 original_predicates.push(predicate)
             }
             JoinPredicate::Left(_) => {
                 if matches!(
-                    join.join_type,
+                    join_type,
                     JoinType::Right | JoinType::RightSingle | JoinType::Full | JoinType::FullAsof
                 ) {
                     if can_filter_null(
                         &predicate,
                         &left_prop.output_columns,
-                        &join.join_type,
+                        &join_type,
                         metadata.clone(),
                         func_ctx,
                     )? || can_push_runtime_filter_into_null_supplying_side(
                         &predicate,
                         &left_prop.output_columns,
-                        &join.join_type,
+                        &join_type,
                         metadata.clone(),
                         func_ctx,
                     )? {
@@ -253,19 +268,19 @@ fn try_push_down_filter_join(
             }
             JoinPredicate::Right(_) => {
                 if matches!(
-                    join.join_type,
+                    join_type,
                     JoinType::Left | JoinType::LeftSingle | JoinType::Full | JoinType::FullAsof
                 ) {
                     if can_filter_null(
                         &predicate,
                         &right_prop.output_columns,
-                        &join.join_type,
+                        &join_type,
                         metadata.clone(),
                         func_ctx,
                     )? || can_push_runtime_filter_into_null_supplying_side(
                         &predicate,
                         &right_prop.output_columns,
-                        &join.join_type,
+                        &join_type,
                         metadata.clone(),
                         func_ctx,
                     )? {
@@ -279,7 +294,7 @@ fn try_push_down_filter_join(
             }
             JoinPredicate::Other(_) => original_predicates.push(predicate),
             JoinPredicate::Both { is_equal_op, .. } => {
-                if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                if matches!(join_type, JoinType::Inner | JoinType::Cross)
                     || join.single_to_inner.is_some()
                 {
                     if is_equal_op {
@@ -287,8 +302,8 @@ fn try_push_down_filter_join(
                     } else {
                         non_equi_predicates.push(predicate);
                     }
-                    if join.join_type == JoinType::Cross {
-                        join.join_type = JoinType::Inner;
+                    if join_type == JoinType::Cross {
+                        join_type = JoinType::Inner;
                     }
                 } else {
                     original_predicates.push(predicate);
@@ -298,8 +313,10 @@ fn try_push_down_filter_join(
     }
 
     if original_predicates.len() == original_predicates_count {
-        return Ok((false, s_expr.clone()));
+        return Ok(None);
     }
+    let mut join = join.clone();
+    join.join_type = join_type;
 
     if !matches!(join.join_type, JoinType::Full | JoinType::FullAsof)
         && !join.has_null_equi_condition()
@@ -355,13 +372,21 @@ fn try_push_down_filter_join(
             JoinPredicate::Right(_) => {
                 right_push_down.push(predicate);
             }
-            JoinPredicate::Both { left, right, .. } => {
+            JoinPredicate::Both {
+                left,
+                right,
+                is_equal_op: true,
+            } => {
                 join.equi_conditions.push(JoinEquiCondition::new(
                     left.into_owned(),
                     right.into_owned(),
                     false,
                 ));
             }
+            // A comparison other than `=` is not a hash key; keep it as a join condition.
+            JoinPredicate::Both {
+                is_equal_op: false, ..
+            } => non_equi_predicates.push(predicate),
             _ => original_predicates.push(predicate),
         }
     }
@@ -371,38 +396,34 @@ fn try_push_down_filter_join(
         right_push_down.extend(all_push_down);
     }
 
-    let mut left_child = join_expr.child(0)?.clone();
-    let mut right_child = join_expr.child(1)?.clone();
+    let mut left_child = join_expr.left_child_arc();
+    let mut right_child = join_expr.right_child_arc();
 
     if !left_push_down.is_empty() {
-        left_child = SExpr::create_unary(
+        left_child = Arc::new(SExpr::create_unary(
             Arc::new(
                 Filter {
                     predicates: left_push_down,
                 }
                 .into(),
             ),
-            Arc::new(left_child),
-        );
+            left_child,
+        ));
     }
 
     if !right_push_down.is_empty() {
-        right_child = SExpr::create_unary(
+        right_child = Arc::new(SExpr::create_unary(
             Arc::new(
                 Filter {
                     predicates: right_push_down,
                 }
                 .into(),
             ),
-            Arc::new(right_child),
-        );
+            right_child,
+        ));
     }
 
-    let mut result = SExpr::create_binary(
-        Arc::new(join.into()),
-        Arc::new(left_child),
-        Arc::new(right_child),
-    );
+    let mut result = SExpr::create_binary(Arc::new(join.into()), left_child, right_child);
 
     if !original_predicates.is_empty() {
         result = SExpr::create_unary(
@@ -416,5 +437,5 @@ fn try_push_down_filter_join(
         );
     }
 
-    Ok((true, result))
+    Ok(Some(result))
 }

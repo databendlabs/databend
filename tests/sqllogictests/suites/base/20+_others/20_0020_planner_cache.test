@@ -1042,69 +1042,68 @@ SELECT n, coalesce(nullif(n, 1), 0) FROM pc_t ORDER BY n
 # A table reference named like a CTE of the statement is not resolved before planning. Should
 # binding read a table of that name instead, the plan is not reused once the table changes.
 statement ok
-CREATE TABLE pc_b (n INT)
+CREATE TABLE pc_y (n INT)
 
 statement ok
-INSERT INTO pc_b VALUES (200)
+INSERT INTO pc_y VALUES (200)
 
 statement ok
-CREATE TABLE pc_c (n INT)
+CREATE TABLE pc_x (n INT)
 
 statement ok
-INSERT INTO pc_c VALUES (100)
+INSERT INTO pc_x VALUES (100)
 
-# The CTE `pc_c`, not the table.
+# The CTE `pc_x`, not the table.
 query I
-WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+WITH pc_x AS (SELECT 1 AS n) SELECT n FROM pc_x
 ----
 1
 
 query I
-WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+WITH pc_x AS (SELECT 1 AS n) SELECT n FROM pc_x
 ----
 1
 
-# The table `pc_c`, filtered by the CTE `pc_c` of the subquery. The table is named like a CTE
+# The table `pc_x`, filtered by the CTE `pc_x` of the subquery. The table is named like a CTE
 # of the statement, so it is not resolved before planning and the plan is never reused.
 query I
-SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+SELECT pc_x.n FROM pc_x, pc_y WHERE pc_x.n >= (WITH pc_x AS (SELECT 100 AS n) SELECT n FROM pc_x) ORDER BY pc_x.n
 ----
 100
 
 query I
-SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+SELECT pc_x.n FROM pc_x, pc_y WHERE pc_x.n >= (WITH pc_x AS (SELECT 100 AS n) SELECT n FROM pc_x) ORDER BY pc_x.n
 ----
 100
 
 statement ok
-INSERT INTO pc_c VALUES (101)
+INSERT INTO pc_x VALUES (101)
 
 query I
-WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+WITH pc_x AS (SELECT 1 AS n) SELECT n FROM pc_x
 ----
 1
 
 query I
-WITH pc_c AS (SELECT 1 AS n) SELECT n FROM pc_c
+WITH pc_x AS (SELECT 1 AS n) SELECT n FROM pc_x
 ----
 1
 
 query I
-SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+SELECT pc_x.n FROM pc_x, pc_y WHERE pc_x.n >= (WITH pc_x AS (SELECT 100 AS n) SELECT n FROM pc_x) ORDER BY pc_x.n
 ----
 100
 101
 
 query I
-SELECT pc_c.n FROM pc_c, pc_b WHERE pc_c.n >= (WITH pc_c AS (SELECT 100 AS n) SELECT n FROM pc_c) ORDER BY pc_c.n
+SELECT pc_x.n FROM pc_x, pc_y WHERE pc_x.n >= (WITH pc_x AS (SELECT 100 AS n) SELECT n FROM pc_x) ORDER BY pc_x.n
 ----
 100
 101
 
-# A literal compared with a column in a CTE is a parameter of the plan: a statement of another
-# value reuses the plan with it replaced. A constant of a view is not, even where its text is at
-# the place of a literal of the statement: `pc_w` and `pc_l` are named alike, so the `10` of the
-# view below is where the `10` of `SELECT n FROM db20_20.pc_w WHERE n < 10` is.
+# A statement that reads a CTE or a view reuses a plan for the same literals only. A constant of
+# the view may be where a literal of the statement is: `pc_w` and `pc_l` are named alike, so the
+# `10` of the view below is where the `10` of `SELECT n FROM db20_20.pc_w WHERE n < 10` is.
 statement ok
 CREATE TABLE pc_l (n INT)
 
@@ -1322,8 +1321,29 @@ INSERT INTO db20_20.pc_ns VALUES (1);
 statement ok
 INSERT INTO db20_20_ns.pc_ns VALUES (2);
 
+# Also when the name is one of a CTE of another scope.
+query II
+SELECT a.n, pc_ns.n FROM (WITH pc_ns AS (SELECT 0 AS n) SELECT n FROM pc_ns) AS c, db20_20.pc_ns AS a, pc_ns
+----
+1 1
+
+query II
+SELECT a.n, pc_ns.n FROM (WITH pc_ns AS (SELECT 0 AS n) SELECT n FROM pc_ns) AS c, db20_20.pc_ns AS a, pc_ns
+----
+1 1
+
 statement ok
 USE db20_20_ns;
+
+query II
+SELECT a.n, pc_ns.n FROM (WITH pc_ns AS (SELECT 0 AS n) SELECT n FROM pc_ns) AS c, db20_20.pc_ns AS a, pc_ns
+----
+1 2
+
+query II
+SELECT a.n, pc_ns.n FROM (WITH pc_ns AS (SELECT 0 AS n) SELECT n FROM pc_ns) AS c, db20_20.pc_ns AS a, pc_ns
+----
+1 2
 
 query I
 SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
@@ -1339,6 +1359,12 @@ SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
 
 statement ok
 USE db20_20;
+
+query I
+SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
+----
+1
+1
 
 query I
 SELECT n FROM db20_20.pc_ns UNION ALL SELECT n FROM pc_ns ORDER BY n
@@ -1399,47 +1425,67 @@ WITH u AS (SELECT n FROM db20_20.pc_d2) SELECT count(*) FROM db20_20.pc_ns
 ----
 2
 
-# Swapped tables keep their ids and metadata: a plan reads the tables by the names it
-# resolved them by.
+# Swapped tables keep their ids and metadata.
 statement ok
-CREATE TABLE db20_20.pc_sa(n INT);
+CREATE TABLE pc_sa(n INT);
 
 statement ok
-CREATE TABLE db20_20.pc_sb(n INT);
+CREATE TABLE pc_sb(n INT);
 
 statement ok
-INSERT INTO db20_20.pc_sa VALUES (1);
+INSERT INTO pc_sa VALUES (1);
 
 statement ok
-INSERT INTO db20_20.pc_sb VALUES (2);
-
-statement ok
-CREATE VIEW db20_20.pc_sv AS SELECT pc_sa.n AS x, pc_sb.n AS y FROM db20_20.pc_sa CROSS JOIN db20_20.pc_sb;
+INSERT INTO pc_sb VALUES (2);
 
 query II
-SELECT x, y FROM db20_20.pc_sv
+SELECT pc_sa.n, pc_sb.n FROM pc_sa CROSS JOIN pc_sb
 ----
 1 2
 
 query II
-SELECT x, y FROM db20_20.pc_sv
+SELECT pc_sa.n, pc_sb.n FROM pc_sa CROSS JOIN pc_sb
 ----
 1 2
 
 statement ok
-ALTER TABLE db20_20.pc_sa SWAP WITH pc_sb;
+CREATE VIEW pc_sv AS SELECT pc_sa.n AS x, pc_sb.n AS y FROM pc_sa CROSS JOIN pc_sb;
 
 query II
-SELECT x, y FROM db20_20.pc_sv
+SELECT x, y FROM pc_sv
+----
+1 2
+
+query II
+SELECT x, y FROM pc_sv
+----
+1 2
+
+statement ok
+ALTER TABLE pc_sa SWAP WITH pc_sb;
+
+query II
+SELECT x, y FROM pc_sv
 ----
 2 1
 
 query II
-SELECT x, y FROM db20_20.pc_sv
+SELECT x, y FROM pc_sv
 ----
 2 1
 
-# The current database is named as binding names it, here as a quoted identifier.
+query II
+SELECT pc_sa.n, pc_sb.n FROM pc_sa CROSS JOIN pc_sb
+----
+2 1
+
+query II
+SELECT pc_sa.n, pc_sb.n FROM pc_sa CROSS JOIN pc_sb
+----
+2 1
+
+# The current database is named as binding names it, here as a quoted identifier, also when two
+# databases trade their names.
 statement ok
 DROP DATABASE IF EXISTS "PC_D";
 
@@ -1471,12 +1517,25 @@ statement ok
 USE "PC_D";
 
 query I
-SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+SELECT n FROM t
+----
+2
+
+query I
+SELECT n FROM t
+----
+2
+
+statement ok
+USE pc_d;
+
+query I
+SELECT n FROM t
 ----
 1
 
 query I
-SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+SELECT n FROM t
 ----
 1
 
@@ -1496,12 +1555,25 @@ statement ok
 USE "PC_D";
 
 query I
-SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+SELECT n FROM t
+----
+1
+
+query I
+SELECT n FROM t
+----
+1
+
+statement ok
+USE pc_d;
+
+query I
+SELECT n FROM t
 ----
 2
 
 query I
-SETTINGS (quoted_ident_case_sensitive = 0) SELECT n FROM t
+SELECT n FROM t
 ----
 2
 
@@ -1514,87 +1586,99 @@ DROP DATABASE "PC_D";
 statement ok
 DROP DATABASE pc_d;
 
-# A CTE read twice may be bound twice, its literals with the same spans, and the optimizer may
-# fold one copy into another filter: a statement of another value plans again.
+# CTEs named like a table. One the user materializes is read from a temporary table of the query,
+# so its plan is not reused.
 statement ok
-CREATE TABLE db20_20.pc_r(n INT);
-
-statement ok
-INSERT INTO db20_20.pc_r VALUES (1), (2), (3), (4), (6);
-
-query I
-WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
-3
-3
-4
-4
-6
-
-query I
-WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
-3
-3
-4
-4
-6
-
-query I
-WITH RECURSIVE c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 3) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
+CREATE TABLE pc_c(n INT);
 
 statement ok
-SET enable_auto_materialize_cte = 0;
-
-query I
-WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
-3
-3
-4
-4
-6
-
-query I
-WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 10) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
-3
-3
-4
-4
-6
-
-query I
-WITH c AS (SELECT n FROM db20_20.pc_r AS c WHERE n < 3) SELECT n FROM c WHERE n < 2 + 3 UNION ALL SELECT n FROM c ORDER BY n
-----
-1
-1
-2
-2
+CREATE TABLE pc_base(n INT);
 
 statement ok
-UNSET enable_auto_materialize_cte;
+INSERT INTO pc_c VALUES (100);
+
+statement ok
+INSERT INTO pc_base VALUES (7);
+
+query I
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+
+query I
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+
+statement ok
+INSERT INTO pc_base VALUES (8);
+
+query I
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+8
+
+query I
+WITH pc_c AS MATERIALIZED (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+8
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+8
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c ORDER BY n
+----
+7
+8
+
+statement ok
+CREATE TABLE pc_u(a INT, b INT);
+
+statement ok
+INSERT INTO pc_u VALUES (1, 1), (4, 4);
+
+query II
+WITH pc_c AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_c WHERE k < 5 AND m < 5 ORDER BY k, m
+----
+1 1
+1 1
+4 4
+4 4
+
+query II
+WITH pc_c AS (SELECT a AS k, a AS m FROM pc_u UNION ALL SELECT a, b FROM pc_u) SELECT k, m FROM pc_c WHERE k < 5 AND m < 3 ORDER BY k, m
+----
+1 1
+1 1
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c WHERE n < 8 UNION ALL SELECT n FROM pc_c WHERE n < 8 ORDER BY n
+----
+7
+7
+
+query I
+WITH pc_c AS (SELECT n FROM pc_base) SELECT n FROM pc_c WHERE n < 8 UNION ALL SELECT n FROM pc_c WHERE n < 9 ORDER BY n
+----
+7
+7
+8
 
 statement ok
 SET enable_planner_cache = 0;

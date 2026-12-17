@@ -34,7 +34,9 @@ pub use http_query_handlers::QueryStats;
 pub use http_query_handlers::make_final_uri;
 pub use http_query_handlers::make_page_uri;
 pub use http_query_handlers::make_state_uri;
+pub(crate) use http_query_handlers::outcome_unknown_response;
 pub use http_query_handlers::query_route;
+pub(crate) use http_query_handlers::submission_attempt;
 #[cfg(not(feature = "storage-stage"))]
 use poem::Request;
 #[cfg(not(feature = "storage-stage"))]

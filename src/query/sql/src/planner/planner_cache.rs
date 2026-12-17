@@ -19,17 +19,14 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use databend_common_ast::ast::CTE;
 use databend_common_ast::ast::FunctionCall;
-use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableReference;
+use databend_common_ast::ast::With;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_sql;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::table::Table;
-use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ContextDeps;
@@ -58,16 +55,17 @@ use parking_lot::RwLock;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::CteResolution;
 use crate::DefinitionScope;
 use crate::NameResolutionContext;
 use crate::Planner;
-use crate::TableEntry;
 use crate::is_context_function;
 use crate::is_value_function;
 use crate::normalize_identifier;
 use crate::optimizer::ir::PlannedQuery;
 use crate::optimizer::ir::QueryPlan;
 use crate::planner::binder::MVSourceBindings;
+use crate::planner::binder::TableIdentifier;
 use crate::planner::context_values::resolve_context_values;
 use crate::planner::plan_cache_params::LiteralParams;
 use crate::planner::plan_cache_params::Param;
@@ -78,6 +76,9 @@ use crate::plans::Plan;
 #[derive(Clone)]
 pub struct PlanCacheItem {
     pub(crate) plan: Plan,
+    /// The tables the statement named when it was planned, in the order it names them. The plan
+    /// is reused only while the same names, which are part of the key, are these tables.
+    table_snapshots: Vec<TableSnapshot>,
     pub(crate) setting_changes: Vec<(String, ChangeValue)>,
     pub(crate) variables: HashMap<String, Scalar>,
     /// Binding marked the query result cache unusable, for example because the statement calls
@@ -133,31 +134,26 @@ impl Planner {
             return Ok(None);
         }
 
-        let mut visitor = TableRefVisitor {
-            ctx: self.ctx.clone(),
-            table_snapshots: vec![],
-            name_resolution_ctx: name_resolution_ctx.clone(),
-            dialect: self.ctx.get_settings().get_sql_dialect()?,
-            scope: DefinitionScope::session(),
-            cte_names: HashSet::new(),
-            skipped_cte_names: HashSet::new(),
-            cte_read_twice: false,
-            views: vec![],
-            visited_views: HashSet::new(),
-            cache_miss: false,
-            has_security_policy: false,
-            mv_sources: vec![],
-        };
-        visitor.visit(stmt);
-
-        if visitor.cache_miss || visitor.table_snapshots.is_empty() {
+        let visitor =
+            self.visit_table_refs(stmt, &DefinitionScope::session(), &name_resolution_ctx)?;
+        if visitor.cache_miss {
             return Ok(None);
         }
-        let Some(mv_source_bindings) = self.read_mv_source_bindings(&visitor.mv_sources).await
+        let has_cte = !visitor.cte_names.is_empty();
+        let Some(read_tables) = self
+            .resolve_read_tables(visitor.table_names, &name_resolution_ctx)
+            .await
         else {
             return Ok(None);
         };
-        let mv_fingerprints = visitor
+        if read_tables.table_snapshots.is_empty() {
+            return Ok(None);
+        }
+        let Some(mv_source_bindings) = self.read_mv_source_bindings(&read_tables.mv_sources).await
+        else {
+            return Ok(None);
+        };
+        let mv_fingerprints = read_tables
             .mv_sources
             .iter()
             .map(|source| mv_fingerprint(source.1, &mv_source_bindings[source]))
@@ -166,17 +162,16 @@ impl Planner {
         let func_ctx = self.ctx.get_function_context()?;
         // The plan of other values keys the query result cache by the statement, and binding
         // keys it by the query of `SETTINGS (...) SELECT ...`: such a statement is cached whole.
-        // A CTE read twice may be bound twice, its constants with the same spans, and the
-        // optimizer may fold one of them away: replacing the other then plans another query.
-        let params = (matches!(stmt, Statement::Query(_)) && !visitor.cte_read_twice)
-            .then(|| {
-                LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
-            })
-            .flatten();
+        let params = if has_cte || !matches!(stmt, Statement::Query(_)) {
+            None
+        } else {
+            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
+        };
         let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
                 stmt,
-                visitor.has_security_policy,
+                &read_tables.table_names,
+                read_tables.has_security_policy,
                 &mv_fingerprints,
                 distributed,
             )
@@ -198,11 +193,107 @@ impl Planner {
         };
         Ok(Some(PlanCacheContext {
             cache_key,
-            table_snapshots: visitor.table_snapshots,
-            skipped_cte_names: visitor.skipped_cte_names,
+            table_snapshots: read_tables.table_snapshots,
             mv_source_bindings,
             params,
         }))
+    }
+
+    /// Collects the table references of `stmt`, written in `scope`.
+    fn visit_table_refs(
+        &self,
+        stmt: &Statement,
+        scope: &DefinitionScope,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Result<TableRefVisitor> {
+        let mut visitor = TableRefVisitor {
+            default_namespace: scope.namespace().cloned().unwrap_or_else(|| {
+                (
+                    self.ctx.get_current_catalog(),
+                    self.ctx.get_current_database(),
+                )
+            }),
+            cte_resolution: scope.cte_resolution(),
+            dialect: self.ctx.get_settings().get_sql_dialect()?,
+            name_resolution_ctx: name_resolution_ctx.clone(),
+            table_names: vec![],
+            cte_names: HashSet::new(),
+            cache_miss: false,
+        };
+        stmt.drive(&mut visitor);
+        Ok(visitor)
+    }
+
+    /// Resolves the tables a statement reads, named as [`TableRefVisitor`] collected them, and
+    /// those its views read. `None` if one cannot be resolved or cached against; the statement
+    /// is then not cached.
+    async fn resolve_read_tables(
+        &self,
+        table_names: Vec<TableName>,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Option<ReadTables> {
+        let mut read_tables = ReadTables {
+            table_snapshots: Vec::with_capacity(table_names.len()),
+            table_names,
+            mv_sources: vec![],
+            has_security_policy: false,
+        };
+        let mut visited_views = HashSet::new();
+        // The names a view reads are appended while the names are resolved.
+        let mut next = 0;
+        while let Some(name) = read_tables.table_names.get(next) {
+            next += 1;
+            if name.is_cte {
+                continue;
+            }
+            let table = self
+                .ctx
+                .resolve_data_source(&name.catalog, &name.database, &name.table, None)
+                .await
+                .ok()?;
+            if table.engine() == MATERIALIZED_VIEW_ENGINE {
+                // A direct MV read may fall back to its live source endpoint, which is not
+                // represented by the ordinary table snapshot.
+                return None;
+            }
+            // Its materialized views are read once the whole statement is known to be
+            // cacheable: see `read_mv_source_bindings`. A table that records no MV has none to
+            // read; one created later rewrites its metadata, which changes the table snapshot
+            // of the cached plan.
+            if table.get_table_info().meta.may_have_materialized_views() {
+                read_tables
+                    .mv_sources
+                    .push((name.catalog.clone(), table.get_id()));
+            }
+            let snapshot = TableSnapshot::from_resolved_table(table.as_ref())?;
+            read_tables.has_security_policy |= snapshot.has_security_policy();
+            read_tables.table_snapshots.push(snapshot);
+
+            // A definition names the same tables wherever it is read: visit it once, else views
+            // that read a view twice would be visited exponentially often.
+            if table.engine() == VIEW_ENGINE && visited_views.insert(table.get_id()) {
+                let visitor = self.visit_view(table.as_ref(), name_resolution_ctx)?;
+                read_tables.table_names.extend(visitor.table_names);
+            }
+        }
+        Some(read_tables)
+    }
+
+    /// Collects the table references of the definition of `view`, in its own namespace, as
+    /// binding resolves them. `None` if a plan that reads the view cannot be cached.
+    fn visit_view(
+        &self,
+        view: &dyn Table,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Option<TableRefVisitor> {
+        let tokens = tokenize_sql(view.options().get(QUERY)?).ok()?;
+        let dialect = self.ctx.get_settings().get_sql_dialect().ok()?;
+        let (stmt, _) = parse_sql(&tokens, dialect).ok()?;
+        let scope = DefinitionScope::from_stored_options(view.options());
+        let visitor = self
+            .visit_table_refs(&stmt, &scope, name_resolution_ctx)
+            .ok()?;
+        (!visitor.cache_miss).then_some(visitor)
     }
 
     /// The valid materialized views of each source table, once per table. `None` if one cannot
@@ -231,28 +322,24 @@ impl Planner {
     /// `distributed` tells whether the statement is optimized for distributed execution. A
     /// distributed plan fails where the same statement is planned locally, such as in the
     /// single-node context of the task service, and a local plan leaves a cluster unused.
+    ///
+    /// `table_names` are the resolved names of `stmt` and of its views: the same text names other
+    /// tables in another database, and the plan holds the names for the access check.
     fn planner_cache_key_for_stmt(
         &self,
         stmt: &dyn Display,
+        table_names: &[TableName],
         has_security_policy: bool,
         mv_fingerprints: &[String],
         distributed: bool,
     ) -> Result<String> {
         let mv_fingerprint = mv_fingerprints.join("\0");
         let distribution = if distributed { "distributed" } else { "local" };
-        // An unqualified name resolves in the current database. A hit only checks that each
-        // table the statement reads is one the plan reads, so `SELECT ... FROM db1.t, t`
-        // planned in `db2` would otherwise be reused in `db1`, still reading `db2.t`.
-        let namespace = format!(
-            "{}\0{}",
-            self.ctx.get_current_catalog(),
-            self.ctx.get_current_database()
-        );
         if has_security_policy {
             return Ok(Self::planner_cache_key(&format!(
-                "{}\0{}\0{}\0{}\0{}",
+                "{}\0{:?}\0{}\0{}\0{}",
                 self.security_policy_cache_key_prefix()?,
-                namespace,
+                table_names,
                 distribution,
                 mv_fingerprint,
                 stmt
@@ -260,8 +347,8 @@ impl Planner {
         }
 
         Ok(Self::planner_cache_key(&format!(
-            "{}\0{}\0{}\0{}",
-            namespace, distribution, mv_fingerprint, stmt
+            "{:?}\0{}\0{}\0{}",
+            table_names, distribution, mv_fingerprint, stmt
         )))
     }
 
@@ -332,11 +419,7 @@ impl Planner {
             return None;
         }
 
-        let Plan::Query { metadata, .. } = &plan_item.plan else {
-            return None;
-        };
-
-        if !cache_ctx.matches_metadata_tables(metadata.read().tables()) {
+        if cache_ctx.table_snapshots != plan_item.table_snapshots {
             return None;
         }
 
@@ -440,6 +523,9 @@ impl Planner {
             // `VALUES (now())`, and the plan may hold it.
             return Ok(());
         }
+        if !cache_ctx.covers_tables_of(&plan) {
+            return Ok(());
+        }
 
         // A plan that is not the plan of other values is cached under the whole statement, so
         // that it does not replace the plan another statement of the same form cached.
@@ -453,6 +539,7 @@ impl Planner {
         };
         let plan_item = PlanCacheItem {
             plan,
+            table_snapshots: cache_ctx.table_snapshots,
             params,
             setting_changes: self.setting_changes(),
             variables: self.ctx.get_all_variables(),
@@ -477,56 +564,49 @@ impl Planner {
     }
 }
 
-/// Resolves the tables a statement reads, and those its views read, as binding would, and
-/// tells whether a plan of the statement may be cached.
+/// Collects the names of the tables a statement reads, and tells whether a plan of the
+/// statement may be cached. It only reads the statement: the tables are resolved afterwards,
+/// see [`Planner::resolve_read_tables`].
 #[derive(Visitor)]
-#[visitor(TableReference(enter), FunctionCall(enter))]
+#[visitor(TableReference(enter), FunctionCall(enter), With(enter))]
 struct TableRefVisitor {
-    ctx: Arc<dyn TableContext>,
+    // The catalog and database of unqualified tables.
+    default_namespace: (String, String),
+    cte_resolution: CteResolution,
+    dialect: Dialect,
+    name_resolution_ctx: NameResolutionContext,
+    table_names: Vec<TableName>,
+    // The CTEs defined so far, at any depth.
+    cte_names: HashSet<String>,
+    cache_miss: bool,
+}
+
+/// A table a statement reads, by the name binding resolves it by.
+#[derive(Debug)]
+struct TableName {
+    catalog: String,
+    database: String,
+    table: String,
+    /// The name is one of a CTE, and is not resolved. Binding may read a table of the name
+    /// instead, as the CTE may be out of scope: see [`PlanCacheContext::covers_tables_of`].
+    is_cte: bool,
+}
+
+/// The tables a statement and its views read, as they are now.
+struct ReadTables {
+    // Those of the statement in its order, then those of each view.
+    table_names: Vec<TableName>,
+    // One per name that is not the name of a CTE, in the same order.
     table_snapshots: Vec<TableSnapshot>,
     // The catalog and id of each table read, a possible source of materialized views.
     mv_sources: Vec<(String, u64)>,
-    name_resolution_ctx: NameResolutionContext,
-    dialect: Dialect,
-    // Where the statement being visited was written: the session, or a view definition, which
-    // resolves names in its own namespace.
-    scope: DefinitionScope,
-    // The CTEs the statement being visited defines.
-    cte_names: HashSet<String>,
-    // The names of the table references read as CTEs, not resolved as tables.
-    skipped_cte_names: HashSet<String>,
-    // Whether a name was read as a CTE more than once.
-    cte_read_twice: bool,
-    // The ids of the views being visited, the outermost first.
-    views: Vec<u64>,
-    // The ids of the views whose definitions were visited.
-    visited_views: HashSet<u64>,
-    cache_miss: bool,
     has_security_policy: bool,
-}
-
-/// The names of the CTEs a statement defines, at any depth.
-#[derive(Visitor)]
-#[visitor(CTE(enter))]
-struct CteNames<'a> {
-    name_resolution_ctx: &'a NameResolutionContext,
-    names: HashSet<String>,
-    user_materialized: bool,
-}
-
-impl CteNames<'_> {
-    fn enter_cte(&mut self, cte: &CTE) {
-        self.names
-            .insert(normalize_identifier(&cte.alias.name, self.name_resolution_ctx).name);
-        self.user_materialized |= cte.user_specified_materialized;
-    }
 }
 
 pub(crate) struct PlanCacheContext {
     /// The key of the whole statement.
     cache_key: String,
     table_snapshots: Vec<TableSnapshot>,
-    skipped_cte_names: HashSet<String>,
     /// The bindings the key was built from. Binding the statement on a cache miss reuses them,
     /// so the plan cached under the key is built from the same bindings.
     mv_source_bindings: MVSourceBindings,
@@ -548,22 +628,23 @@ impl PlanCacheContext {
         std::mem::take(&mut self.mv_source_bindings)
     }
 
-    /// Whether the plan reads the tables the statement names, as they are now. A reference
-    /// read as a CTE is not resolved: should binding have read a table of its name instead,
-    /// that table must be one the statement names elsewhere, as it is now.
-    fn matches_metadata_tables(&self, tables: &[TableEntry]) -> bool {
-        self.table_snapshots.iter().all(|snapshot| {
-            tables
-                .iter()
-                .any(|table| snapshot.matches_table_entry(table))
-        }) && tables
-            .iter()
-            .filter(|table| self.skipped_cte_names.contains(table.name()))
-            .all(|table| {
-                self.table_snapshots
+    /// Whether a change of any table `plan` reads shows in `table_snapshots`, so that a hit may
+    /// compare only them: a plan that reads a table the statement does not name, whatever step of
+    /// planning added it, is not cached.
+    fn covers_tables_of(&self, plan: &Plan) -> bool {
+        let Plan::Query { metadata, .. } = plan else {
+            return false;
+        };
+        metadata.read().tables().iter().all(|entry| {
+            let table = entry.table();
+            // A statement that names a materialized view is not cached: this is a candidate to
+            // rewrite the query with, which the key holds, see `mv_fingerprint`.
+            table.engine() == MATERIALIZED_VIEW_ENGINE
+                || self
+                    .table_snapshots
                     .iter()
-                    .any(|snapshot| snapshot.matches_table_entry(table))
-            })
+                    .any(|snapshot| snapshot.is_of(table.as_ref()))
+        })
     }
 }
 
@@ -587,12 +668,9 @@ fn mv_fingerprint(source_table_id: u64, materialized_views: &[MVInfo]) -> String
     fingerprint
 }
 
-#[derive(Clone)]
+/// A version of a table. Not its name: see [`PlanCacheItem::table_snapshots`].
+#[derive(Clone, PartialEq)]
 struct TableSnapshot {
-    // The name it was resolved by: a table renamed or swapped keeps its id and its metadata.
-    catalog: String,
-    database: String,
-    name: String,
     table_id: u64,
     schema: TableSchemaRef,
     table_seq: u64,
@@ -602,7 +680,7 @@ struct TableSnapshot {
 }
 
 impl TableSnapshot {
-    fn from_resolved_table(catalog: String, database: String, table: &dyn Table) -> Option<Self> {
+    fn from_resolved_table(table: &dyn Table) -> Option<Self> {
         if !table.plan_can_be_cached()
             || table.is_temp()
             || table.is_stage_table()
@@ -617,9 +695,6 @@ impl TableSnapshot {
             Some(table.options().get(OPT_KEY_SNAPSHOT_LOCATION)?.clone())
         };
         Some(Self {
-            catalog,
-            database,
-            name: table.name().to_string(),
             table_id: table.get_id(),
             schema: table.schema(),
             table_seq: table.get_table_info().ident.seq,
@@ -632,22 +707,9 @@ impl TableSnapshot {
         self.security_policy.has_policy()
     }
 
-    fn matches_table_entry(&self, table_entry: &TableEntry) -> bool {
-        table_entry.catalog() == self.catalog
-            && table_entry.database() == self.database
-            && table_entry.name() == self.name
-            && self.matches_table(table_entry.table().as_ref())
-    }
-
-    fn matches_table(&self, table: &dyn Table) -> bool {
-        if table.is_temp() || table.schema().ne(&self.schema) {
-            return false;
-        }
-
-        table.get_id() == self.table_id
-            && table.get_table_info().ident.seq == self.table_seq
-            && table.options().get(OPT_KEY_SNAPSHOT_LOCATION) == self.snapshot_location.as_ref()
-            && SecurityPolicySnapshot::from(&table.get_table_info().meta) == self.security_policy
+    /// Whether `table` is of this version, at any of its snapshots.
+    fn is_of(&self, table: &dyn Table) -> bool {
+        table.get_id() == self.table_id && table.get_table_info().ident.seq == self.table_seq
     }
 }
 
@@ -676,58 +738,11 @@ impl From<&TableMeta> for SecurityPolicySnapshot {
 }
 
 impl TableRefVisitor {
-    /// Visits `stmt`, which reads the CTEs it defines.
-    fn visit(&mut self, stmt: &Statement) {
-        let mut ctes = CteNames {
-            name_resolution_ctx: &self.name_resolution_ctx,
-            names: HashSet::new(),
-            user_materialized: false,
-        };
-        stmt.drive(&mut ctes);
-        if ctes.user_materialized {
-            // A CTE the user materializes is read from a table named after the query.
-            self.cache_miss = true;
-            return;
+    fn enter_with(&mut self, with: &With) {
+        for cte in &with.ctes {
+            let name = normalize_identifier(&cte.alias.name, &self.name_resolution_ctx).name;
+            self.cte_names.insert(name);
         }
-        let outer_cte_names = std::mem::replace(&mut self.cte_names, ctes.names);
-        stmt.drive(self);
-        self.cte_names = outer_cte_names;
-    }
-
-    /// Visits the definition of `view`, in its own namespace, as binding does. Views may nest
-    /// deeper than the stack allows, and this walk runs before binding and its guards.
-    #[recursive::recursive]
-    fn visit_view(&mut self, view: &dyn Table) {
-        let view_id = view.get_id();
-        if self.views.contains(&view_id) {
-            self.cache_miss = true;
-            return;
-        }
-        // A definition resolves the same wherever it is read: visit it once, else views that
-        // read a view twice would be visited exponentially often.
-        if !self.visited_views.insert(view_id) {
-            return;
-        }
-        let stmt = view
-            .options()
-            .get(QUERY)
-            .and_then(|query| {
-                let tokens = tokenize_sql(query).ok()?;
-                parse_sql(&tokens, self.dialect).ok()
-            })
-            .map(|(stmt, _)| stmt);
-        let Some(stmt @ Statement::Query(_)) = stmt else {
-            self.cache_miss = true;
-            return;
-        };
-        let outer_scope = std::mem::replace(
-            &mut self.scope,
-            DefinitionScope::from_stored_options(view.options()),
-        );
-        self.views.push(view_id);
-        self.visit(&stmt);
-        self.views.pop();
-        self.scope = outer_scope;
     }
 
     fn enter_function_call(&mut self, func: &FunctionCall) {
@@ -786,87 +801,24 @@ impl TableRefVisitor {
                 self.cache_miss = true;
                 return;
             }
-            let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
-            // Binding reads a CTE of the name before a table. A table it reads instead is
-            // checked on a cache hit, see `matches_metadata_tables`. The names are those of the
-            // whole statement, not of the enclosing scope: a table named like a CTE of another
-            // scope is skipped too, and the plan is then never reused.
-            if self
-                .scope
-                .cte_resolution()
-                .may_reference_cte(table.database.is_some())
-                && self.cte_names.contains(&table_name)
-            {
-                self.cte_read_twice |= !self.skipped_cte_names.insert(table_name);
-                return;
-            }
-            // An unqualified table is in the namespace of the definition, else of the session.
-            let (default_catalog, default_database) = match self.scope.namespace() {
-                Some(namespace) => namespace.clone(),
-                None => (
-                    self.ctx.get_current_catalog(),
-                    self.ctx.get_current_database(),
-                ),
-            };
-            // As binding names it, see `TableIdentifier::new`: an empty qualifier is omitted, a
-            // lone catalog qualifier names the database, and each name is normalized again as
-            // a quoted identifier.
-            let normalize = |ident: &Option<Identifier>| {
-                ident
-                    .as_ref()
-                    .map(|ident| normalize_identifier(ident, &self.name_resolution_ctx).name)
-                    .filter(|name| !name.is_empty())
-            };
-            let mut catalog_name = normalize(&table.catalog);
-            let mut database_name = normalize(&table.database);
-            if database_name.is_none() {
-                database_name = catalog_name.take();
-            }
-            let quoted = |name: String| {
-                let ident = Identifier {
-                    span: None,
-                    name,
-                    quote: Some(self.dialect.default_ident_quote()),
-                    ident_type: IdentifierType::None,
-                };
-                normalize_identifier(&ident, &self.name_resolution_ctx).name
-            };
-            let catalog_name = quoted(catalog_name.unwrap_or(default_catalog));
-            let database_name = quoted(database_name.unwrap_or(default_database));
-
-            let Ok(table) = databend_common_base::runtime::block_on(self.ctx.resolve_data_source(
-                &catalog_name,
-                &database_name,
-                &table_name,
-                None,
-            )) else {
-                self.cache_miss = true;
-                return;
-            };
-            if table.engine() == MATERIALIZED_VIEW_ENGINE {
-                // A direct MV read may fall back to its live source endpoint, which is not
-                // represented by the ordinary table snapshot.
-                self.cache_miss = true;
-                return;
-            }
-            // Its materialized views are read once the whole statement is known to be
-            // cacheable: see `read_mv_source_bindings`. A table that records no MV has
-            // none to read; one created later rewrites its metadata, which changes the
-            // table snapshot of the cached plan.
-            if table.get_table_info().meta.may_have_materialized_views() {
-                self.mv_sources.push((catalog_name.clone(), table.get_id()));
-            }
-            let Some(snapshot) =
-                TableSnapshot::from_resolved_table(catalog_name, database_name, table.as_ref())
-            else {
-                self.cache_miss = true;
-                return;
-            };
-            self.has_security_policy |= snapshot.has_security_policy();
-            self.table_snapshots.push(snapshot);
-            if table.engine() == VIEW_ENGINE {
-                self.visit_view(table.as_ref());
-            }
+            let may_reference_cte = self
+                .cte_resolution
+                .may_reference_cte(table.database.is_some());
+            let table = TableIdentifier::new_in_namespace(
+                &self.name_resolution_ctx,
+                self.dialect,
+                self.default_namespace.clone(),
+                &table.catalog,
+                &table.database,
+                &table.table,
+                &None,
+            );
+            self.table_names.push(TableName {
+                catalog: table.catalog_name(),
+                database: table.database_name(),
+                is_cte: may_reference_cte && self.cte_names.contains(&table.table_name()),
+                table: table.table_name(),
+            });
         }
     }
 }

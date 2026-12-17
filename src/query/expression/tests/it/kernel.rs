@@ -1147,7 +1147,7 @@ fn take_test_block(len: usize) -> DataBlock {
     entries.extend([
         BooleanType::from_data(vec![true; len]).into(),
         BooleanType::from_data(vec![false; len]).into(),
-        Int64Type::from_data_with_validity((0..len as i64).collect(), vec![true; len]).into(),
+        Int64Type::from_data_with_validity(0..len as i64, vec![true; len]).into(),
         BlockEntry::new_const_column(
             DataType::String,
             Scalar::String("constant".to_string()),

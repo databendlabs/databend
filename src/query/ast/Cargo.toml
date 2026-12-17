@@ -1,6 +1,7 @@
 [package]
 name = "databend-common-ast"
-version = "0.2.5"
+version = "0.3.0"
+rust-version = "1.88"
 publish = true
 description = "SQL parser for Databend"
 authors = { workspace = true }

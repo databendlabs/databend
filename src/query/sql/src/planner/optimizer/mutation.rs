@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 
@@ -31,7 +32,6 @@ use crate::optimizer::optimizers::distributed::BroadcastToShuffleOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::pipeline::configure_distributed_optimization;
-use crate::plans::Join;
 use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::Mutation;
@@ -54,6 +54,9 @@ impl PreparedMutation {
         let mut mutation: Mutation = s_expr.plan().clone().try_into()?;
         // Logical simplification must not change the statement's result columns.
         let schema = mutation.schema();
+        // Seed required columns before logical passes so DPhyp and RuleCommuteJoin
+        // compute accurate projected row widths (especially with lazy MERGE columns).
+        opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
         let mut pipeline =
             query_logical_pipeline(opt_ctx.clone(), s_expr.child(0)?.clone(), None).await?;
         let input = pipeline.execute().await?;
@@ -107,6 +110,7 @@ pub(super) async fn optimize_mutation(
         input,
         schema,
     } = PreparedMutation::prepare(opt_ctx.clone(), &s_expr).await?;
+    opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
     let mut planned_input = plan_input(opt_ctx.clone(), input.clone(), false).await?;
 
     // Apply the mutation consumer policy until requirements are part of
@@ -122,7 +126,13 @@ pub(super) async fn optimize_mutation(
     planned_input = match mutation.mutation_type {
         MutationType::Merge => {
             if mutation.distributed && inner_rel_op == RelOp::Join {
-                let join = Join::try_from(planned_input.plan().clone())?;
+                let PhysicalRelOperator::Join(join) = planned_input.plan() else {
+                    return Err(ErrorCode::Internal(format!(
+                        "Cannot downcast {:?} to Join",
+                        inner_rel_op
+                    )));
+                };
+                let join_type = join.join_type;
                 let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
                 let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
                     && broadcast_to_shuffle.is_broadcast(&planned_input)?;
@@ -139,8 +149,8 @@ pub(super) async fn optimize_mutation(
                 let target_in_probe =
                     contains_target_table(probe_child, mutation.target_table_index);
                 let force_shuffle = is_broadcast
-                    && (join.join_type == JoinType::Left
-                        || (join.join_type == JoinType::LeftAnti
+                    && (join_type == JoinType::Left
+                        || (join_type == JoinType::LeftAnti
                             && (mutation.strategy != MutationStrategy::NotMatchedOnly
                                 || target_in_probe
                                 || probe_is_broadcast)));
@@ -170,7 +180,22 @@ pub(super) async fn optimize_mutation(
                 planned_input
             }
         }
-        MutationType::Update | MutationType::Delete => planned_input,
+        MutationType::Update => {
+            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
+            // target row kept on the node that scanned it, all the matched rows of a target
+            // block are on that node.
+            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
+                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
+                if broadcast_to_shuffle.matcher.matches(&planned_input)
+                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
+                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
+                {
+                    mutation.row_id_shuffle = false;
+                }
+            }
+            planned_input
+        }
+        MutationType::Delete => planned_input,
     };
 
     Ok(Plan::DataMutation {

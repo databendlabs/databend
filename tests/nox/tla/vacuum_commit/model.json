@@ -1,0 +1,94 @@
+{
+  "module": "VacuumCommit",
+  "constants": {
+    "N": 3,
+    "Delta": 2,
+    "Retention": 1,
+    "MaxTime": 6,
+    "StmtTsCheck": true,
+    "TxnTsCheck": true,
+    "RootTs": true
+  },
+  "invariants": [
+    "TypeOK",
+    "LatestIntact",
+    "MonotonicSnapshots"
+  ],
+  "matrix": {
+    "Delta": [
+      0,
+      1,
+      3
+    ],
+    "Retention": [
+      0,
+      1,
+      2
+    ]
+  },
+  "cases": {
+    "mutation_no_stmt_ts_check": {
+      "constants": {
+        "StmtTsCheck": false,
+        "Delta": 0,
+        "Retention": 0
+      },
+      "violation": "LatestIntact"
+    },
+    "mutation_no_txn_ts_check": {
+      "constants": {
+        "TxnTsCheck": false,
+        "Delta": 0,
+        "Retention": 0
+      },
+      "violation": "LatestIntact"
+    },
+    "mutation_delete_until_lvt": {
+      "constants": {
+        "RootTs": false
+      },
+      "violation": "LatestIntact"
+    },
+    "witness_vacuum_deletes": {
+      "constants": {
+        "Retention": 0
+      },
+      "witness": "NeverDeletes"
+    },
+    "witness_timestamp_conflict_abort": {
+      "constants": {
+        "Delta": 0,
+        "Retention": 0
+      },
+      "witness": "NeverTsAbort"
+    },
+    "witness_txn_rebuilt_on_latest": {
+      "witness": "NeverTxnRebuilt"
+    },
+    "witness_retention_vacuum_deletes": {
+      "constants": {
+        "Retention": 1
+      },
+      "witness": "NeverDeletes"
+    }
+  },
+  "scope": [
+    "One table that starts with one snapshot (ts 0) holding segment 0, N=3 writers and repeated VACUUM runs. Time is integer ticks up to MaxTime 6; Delta in {0,1,3} is segment_block_timestamp - snapshot_timestamp (0 for TRANSIENT tables); Retention in {0,1,2}, where 0 is the vacuum-all path (also used by TRANSIENT tables and by keeping one snapshot).",
+    "A writer runs a statement (append or one-segment compaction, committed by CommitSink) or an explicit transaction that appends and is committed by commit_with_backoff. A transaction's segment timestamp is its txn_begin_timestamp; its rebuilt snapshot uses the COMMIT statement's own timestamps.",
+    "A segment stands for a segment and its blocks: they share the writer's segment_block_timestamp and are protected through the segments of the GC root. Snapshot files, statistics, indexes, tags, clone groups and LVT fencing are not modeled.",
+    "VacSelect reads the latest snapshot and the snapshot list; VacDelete lists and deletes in one step. Commits interleave between the two steps. Objects written by nodes without vacuum2 (ASSUMPTION_MAX_TXN_DURATION) are not modeled.",
+    "Commit is one atomic CAS; the conflict check of a compaction is the segment existence check (see tla/fuse_commit)."
+  ],
+  "source_map": {
+    "Start": "src/query/service/src/sessions/query_ctx/table.rs::get_table_meta_timestamps_impl; src/query/storages/common/table_meta/src/meta/utils.rs::TableMetaTimestamps::with_snapshot_timestamp_validation_context",
+    "CommitStmt": "src/query/storages/fuse/src/operations/common/processors/sink_commit.rs::CommitSink; src/query/storages/common/table_meta/src/meta/v4/snapshot.rs::TableSnapshot::try_new (SnapshotTimestampConflict)",
+    "CommitTxn": "src/query/service/src/interpreters/interpreter_txn_commit.rs::commit_transaction; src/query/storages/fuse/src/retry/commit.rs::commit_with_backoff, try_rebuild_req (txn_begin_timestamp check)",
+    "VacSelect": "src/query/storages/fuse/src/operations/vacuum.rs::prepare_snapshot_gc_selection, retention_cutoff, select_gc_root",
+    "VacDelete": "src/query/ee/src/storages/fuse/operations/vacuum_table_v2.rs::do_vacuum2 (segments listed until gc_root_timestamp, minus protected segments)"
+  },
+  "audit": [
+    "vc-01 (current code): LatestIntact and MonotonicSnapshots hold for every Delta in {0,1,3} and Retention in {0,1,2}.",
+    "vc-02 (mutations): removing the SnapshotTimestampConflict check of TableSnapshot::try_new, removing the txn_begin_timestamp check of try_rebuild_req, or deleting objects older than the LVT instead of the GC root each lets the latest snapshot reference a deleted segment. Each check is needed.",
+    "vc-03: the transaction check is strict (txn_begin_timestamp < latest ts aborts) while CommitSink needs segment ts >= latest ts + 1. An equal timestamp is still safe because vacuum only deletes objects strictly older than the GC root; the model covers that tie."
+  ]
+}

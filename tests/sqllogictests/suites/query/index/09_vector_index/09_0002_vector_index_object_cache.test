@@ -1,5 +1,9 @@
 # Decoded indexes use the existing vector-index memory budget automatically, without a new
 # setting or an enabling CALL. Result/prune caches must not hide repeated index reads.
+# The blocks are smaller than the default vector index build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 set enable_query_result_cache = 0;
 

@@ -414,6 +414,7 @@ pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionC
         // view also answers only the values its definition covers. No other text is bound into
         // a cached plan: a statement that calls a user-defined function is not cached.
         if metadata.has_materialized_view_candidates()
+            || !metadata.folded_source_table_indexes().is_empty()
             || metadata.tables().iter().any(|table| {
                 let table = table.table();
                 table.engine() == VIEW_ENGINE

@@ -155,13 +155,19 @@ fn cast_integer_literal_to_operand<Index: ColumnIndex>(
     if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
         return;
     }
+    let is_nullable = literal.data_type.is_nullable();
     if let Ok(scalar) = cast_scalar(
         literal.span,
         literal.scalar.clone(),
         &operand_type,
         fn_registry,
     ) {
-        literal.data_type = scalar.as_ref().infer_data_type();
+        let data_type = scalar.as_ref().infer_data_type();
+        literal.data_type = if is_nullable {
+            data_type.wrap_nullable()
+        } else {
+            data_type
+        };
         literal.scalar = scalar;
     }
 }
@@ -1207,4 +1213,100 @@ pub fn convert_escape_pattern(pattern: &str, escape_char: char) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FunctionDomain;
+    use crate::types::BooleanType;
+    use crate::types::Int16Type;
+    use crate::types::NumberDataType;
+    use crate::types::NumberScalar;
+
+    #[test]
+    fn test_cast_integer_literal_to_operand_preserves_nullability() {
+        let mut registry = FunctionRegistry::empty();
+        registry.register_passthrough_nullable_2_arg::<Int16Type, Int16Type, BooleanType, _, _>(
+            "eq",
+            |_, _, _| FunctionDomain::Full,
+            |_, _, _| crate::Value::Scalar(true),
+        );
+
+        let nullable_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int16(5)),
+                    data_type: Some(DataType::Number(NumberDataType::Int16).wrap_nullable()),
+                },
+            ],
+        };
+        let checked = check(nullable_const, &registry).unwrap();
+        let expected_ret = infer_function_return_type(
+            None,
+            "eq",
+            &[],
+            [
+                DataType::Number(NumberDataType::Int16),
+                DataType::Number(NumberDataType::Int16).wrap_nullable(),
+            ]
+            .iter(),
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(checked.data_type(), &expected_ret);
+        assert_eq!(checked.data_type(), &DataType::Boolean.wrap_nullable());
+
+        let typed_null_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Null,
+                    data_type: Some(DataType::Number(NumberDataType::Int16).wrap_nullable()),
+                },
+            ],
+        };
+        let checked = check(typed_null_const, &registry).unwrap();
+        assert_eq!(checked.data_type(), &DataType::Boolean.wrap_nullable());
+
+        let non_null_const = RawExpr::FunctionCall {
+            span: None,
+            name: "eq".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0usize,
+                    data_type: DataType::Number(NumberDataType::Int16),
+                    display_name: "c".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Int16(5)),
+                    data_type: None,
+                },
+            ],
+        };
+        let checked = check(non_null_const, &registry).unwrap();
+        assert_eq!(checked.data_type(), &DataType::Boolean);
+    }
 }

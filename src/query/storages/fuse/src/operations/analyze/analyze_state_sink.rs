@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_channel::Receiver;
+use backoff::ExponentialBackoff;
 use backoff::backoff::Backoff;
 use databend_common_base::runtime::JoinHandle;
 use databend_common_base::runtime::Runtime;
@@ -74,7 +75,9 @@ use crate::io::SegmentsIO;
 use crate::operations::analyze::AnalyzeAccumulator;
 use crate::operations::analyze::AnalyzeCollectSource;
 use crate::operations::analyze::AnalyzeSegmentProgress;
+use crate::operations::analyze::SegmentAnalyzeStepper;
 use crate::operations::analyze::SegmentAnalyzer;
+use crate::operations::analyze::TransformAnalyzeBlock;
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::util::set_backoff;
 
@@ -192,6 +195,16 @@ impl FuseTable {
             },
             max_threads,
         )?;
+        pipeline.resize(std::cmp::max(max_threads * 2, 10), true)?;
+        pipeline.add_transform(|input, output| {
+            TransformAnalyzeBlock::try_create(
+                input,
+                output,
+                ctx.clone(),
+                analyzer.clone(),
+                progress.clone(),
+            )
+        })?;
         pipeline.try_resize(1)?;
         pipeline.add_sink(|input| {
             SinkAnalyzeState::create(
@@ -206,6 +219,13 @@ impl FuseTable {
     }
 }
 
+struct RebaseContext {
+    appended: Vec<Location>,
+    next_segment: usize,
+    stepper: SegmentAnalyzeStepper,
+    target_snapshot: Arc<TableSnapshot>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalyzeStep {
     /// Merge the accumulators shipped by the collect sources.
@@ -213,6 +233,7 @@ enum AnalyzeStep {
     /// Finish the histogram inputs that need the merged accumulator or a second scan.
     CollectHistogram,
     CommitStatistics,
+    Rebase,
     Finished,
 }
 
@@ -274,6 +295,9 @@ struct SinkAnalyzeState {
     acc: AnalyzeAccumulator,
     histogram: HistogramState,
     step: AnalyzeStep,
+    rebase: Option<RebaseContext>,
+    commit_backoff: Option<ExponentialBackoff>,
+    commit_retries: usize,
 }
 
 impl SinkAnalyzeState {
@@ -295,6 +319,9 @@ impl SinkAnalyzeState {
             acc: AnalyzeAccumulator::default(),
             histogram: HistogramState::new(histogram),
             step: AnalyzeStep::MergeSources,
+            rebase: None,
+            commit_backoff: None,
+            commit_retries: 0,
         })))
     }
 
@@ -402,21 +429,16 @@ impl SinkAnalyzeState {
         Ok(histograms)
     }
 
-    /// Advance the accumulated statistics from the snapshot they describe to `latest`.
-    ///
-    /// Only append-only changes can be applied incrementally: the appended segments are fed
-    /// through the same [`SegmentAnalyzer`] the collect sources used, so HLL, column
-    /// statistics, Top-N, count-min sketches and KLL sketches all end up covering `latest`.
-    /// Window histograms have no mergeable form and keep describing the base snapshot, which
-    /// is how they are consumed between two ANALYZE runs anyway. Everything else is an
-    /// unresolvable conflict.
-    async fn rebase_statistics(
-        &mut self,
+    /// Validate whether the accumulated statistics can be rebased from `self.snapshot` to
+    /// `latest` via append-only incremental analysis. Returns `Some(RebaseContext)` if rebase
+    /// is required, or `None` if `latest` already matches `self.snapshot`.
+    fn prepare_rebase(
+        &self,
         table: &FuseTable,
         latest: Arc<TableSnapshot>,
-    ) -> Result<()> {
+    ) -> Result<Option<RebaseContext>> {
         if latest.snapshot_id == self.snapshot.snapshot_id {
-            return Ok(());
+            return Ok(None);
         }
         // Compare snapshot to snapshot: schema DDL always writes a new snapshot carrying the
         // new schema, while `TableMeta.schema` may legitimately differ from an older
@@ -440,58 +462,96 @@ impl SinkAnalyzeState {
         };
 
         let appended = latest.segments[appended_range].to_vec();
-        for location in &appended {
-            self.analyzer.analyze(location, &mut self.acc).await?;
-        }
-        // Columns without a collector were all NULL so far; their bounds come from the
-        // appended rows.
-        //
-        // Legacy segments (version < 2) are intentionally not handled here: they never reach
-        // the KLL sketches, so a column whose non-NULL values all live in them has no
-        // collector until this rebase, and the new collector does not count those legacy
-        // rows. This is an accepted limitation for these pre-current-format segments.
-        self.extend_kll_full_histograms(&appended).await?;
-        log::info!(
-            "ANALYZE rebased statistics over {} appended segments",
-            appended.len()
-        );
-        self.snapshot = latest;
-        Ok(())
+        Ok(Some(RebaseContext {
+            appended,
+            next_segment: 0,
+            stepper: SegmentAnalyzeStepper::Done,
+            target_snapshot: latest,
+        }))
     }
 
-    async fn commit_statistics(&mut self) -> Result<()> {
-        let table = self.table.refresh(self.ctx.as_ref()).await?;
-        let table = FuseTable::try_from_table(table.as_ref())?;
-        let Some(snapshot) = table
-            .read_table_snapshot_with_policy(self.ctx.cache_policy())
-            .await?
-        else {
-            return Ok(());
-        };
-        self.rebase_statistics(table, snapshot.clone()).await?;
+    async fn try_commit_or_start_rebase(&mut self) -> Result<()> {
+        let mut just_backed_off = false;
+        loop {
+            let table = self.table.refresh(self.ctx.as_ref()).await?;
+            let table = FuseTable::try_from_table(table.as_ref())?;
+            let Some(snapshot) = table
+                .read_table_snapshot_with_policy(self.ctx.cache_policy())
+                .await?
+            else {
+                self.step = AnalyzeStep::Finished;
+                return Ok(());
+            };
+            if let Some(rebase) = self.prepare_rebase(table, snapshot.clone())? {
+                if !just_backed_off
+                    && let Some(delay) =
+                        advance_rebase_backoff(&mut self.commit_backoff, &mut self.commit_retries)?
+                {
+                    log::warn!(
+                        "Retry analyze statistics rebase after concurrent append, sleep {} ms, retrying {} times",
+                        delay.as_millis(),
+                        self.commit_retries
+                    );
+                    tokio::time::sleep(delay).await;
+                    just_backed_off = true;
+                    continue;
+                }
+                self.rebase = Some(rebase);
+                self.step = AnalyzeStep::Rebase;
+                return Ok(());
+            }
 
-        let table_statistics = self.table_statistics(&snapshot)?;
-        let new_snapshot = self.build_snapshot(table, snapshot, table_statistics.as_ref())?;
-        table
-            .commit_to_meta_server(
-                self.ctx.as_ref(),
-                &table.table_info,
-                &table.meta_location_generator,
-                new_snapshot,
-                table_statistics,
-                &None,
-                &table.operator,
-            )
-            .await?;
-        // ANALYZE bypasses the mutation sinks but still buffers a snapshot in an explicit
-        // transaction. Record a known zero so commit retries preserve the source's
-        // cumulative counters instead of treating them as missing. Its full refresh
-        // is not a write delta, so it contributes no statistics to replay.
-        self.ctx
-            .txn_mgr()
-            .lock()
-            .add_table_delta(table.get_id(), (0, 0), &BlockHLL::new(), 0);
-        Ok(())
+            let table_statistics = self.table_statistics(&snapshot)?;
+            let new_snapshot = self.build_snapshot(table, snapshot, table_statistics.as_ref())?;
+            match table
+                .commit_to_meta_server(
+                    self.ctx.as_ref(),
+                    &table.table_info,
+                    &table.meta_location_generator,
+                    new_snapshot,
+                    table_statistics,
+                    &None,
+                    &table.operator,
+                )
+                .await
+            {
+                Ok(()) => {
+                    // ANALYZE bypasses the mutation sinks but still buffers a snapshot in an explicit
+                    // transaction. Record a known zero so commit retries preserve the source's
+                    // cumulative counters instead of treating them as missing. Its full refresh
+                    // is not a write delta, so it contributes no statistics to replay.
+                    self.ctx.txn_mgr().lock().add_table_delta(
+                        table.get_id(),
+                        (0, 0),
+                        &BlockHLL::new(),
+                        0,
+                    );
+                    log::info!(
+                        "Committed ANALYZE statistics after {} retries",
+                        self.commit_retries
+                    );
+                    self.step = AnalyzeStep::Finished;
+                    return Ok(());
+                }
+                Err(e) if e.code() == ErrorCode::TABLE_VERSION_MISMATCHED => {
+                    let backoff = self
+                        .commit_backoff
+                        .get_or_insert_with(|| set_backoff(None, None, None));
+                    let Some(delay) = backoff.next_backoff() else {
+                        return Err(e);
+                    };
+                    self.commit_retries += 1;
+                    log::warn!(
+                        "Retry analyze statistics commit after TableVersionMismatched, sleep {} ms, retrying {} times",
+                        delay.as_millis(),
+                        self.commit_retries
+                    );
+                    tokio::time::sleep(delay).await;
+                    just_backed_off = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// The new snapshot: `base` with the accumulated statistics written into its summary.
@@ -539,7 +599,7 @@ impl SinkAnalyzeState {
                 table
                     .meta_location_generator
                     .snapshot_statistics_location_from_uuid(
-                        &stats.snapshot_id,
+                        &snapshot.snapshot_id,
                         stats.format_version(),
                     )?,
             );
@@ -579,37 +639,6 @@ impl SinkAnalyzeState {
             self.acc.row_count,
         )))
     }
-
-    /// Commit, and on `TableVersionMismatched` rebase onto the new snapshot and try again
-    /// under the same OCC backoff as data commits. Conflicts that cannot be rebased surface
-    /// immediately from `commit_statistics`.
-    async fn commit_statistics_with_retry(&mut self) -> Result<()> {
-        // Created on the first failure so the collection phase does not eat into the budget.
-        let mut backoff = None;
-        let mut retries = 0;
-        loop {
-            match self.commit_statistics().await {
-                Ok(()) => {
-                    log::info!("Committed ANALYZE statistics after {retries} retries");
-                    return Ok(());
-                }
-                Err(e) if e.code() == ErrorCode::TABLE_VERSION_MISMATCHED => {
-                    let backoff = backoff.get_or_insert_with(|| set_backoff(None, None, None));
-                    let Some(delay) = backoff.next_backoff() else {
-                        return Err(e);
-                    };
-                    retries += 1;
-                    log::warn!(
-                        "Retry analyze statistics commit after TableVersionMismatched, sleep {} ms, retrying {} times",
-                        delay.as_millis(),
-                        retries
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -637,6 +666,13 @@ impl Processor for SinkAnalyzeState {
                     Event::Async
                 }
                 AnalyzeStep::CollectHistogram | AnalyzeStep::CommitStatistics => Event::Async,
+                AnalyzeStep::Rebase => {
+                    if self.rebase.as_ref().is_some_and(|r| r.stepper.is_sync()) {
+                        Event::Sync
+                    } else {
+                        Event::Async
+                    }
+                }
                 AnalyzeStep::Finished => Event::Finished,
             });
         }
@@ -651,8 +687,8 @@ impl Processor for SinkAnalyzeState {
     }
 
     fn process(&mut self) -> Result<()> {
-        debug_assert_eq!(self.step, AnalyzeStep::MergeSources);
         if let Some(mut data_block) = self.input_data.take() {
+            debug_assert_eq!(self.step, AnalyzeStep::MergeSources);
             assert!(data_block.is_empty());
             if let Some(acc) = data_block
                 .take_meta()
@@ -660,8 +696,14 @@ impl Processor for SinkAnalyzeState {
             {
                 self.acc.merge(acc, self.analyzer.cluster_key_info())?;
             }
+            return Ok(());
         }
-        Ok(())
+        debug_assert_eq!(self.step, AnalyzeStep::Rebase);
+        self.rebase
+            .as_mut()
+            .expect("rebase context must exist during sync rebase")
+            .stepper
+            .step_sync(&self.analyzer, &mut self.acc)
     }
 
     #[async_backtrace::framed]
@@ -681,9 +723,27 @@ impl Processor for SinkAnalyzeState {
                     self.step = AnalyzeStep::CommitStatistics;
                 }
             }
-            AnalyzeStep::CommitStatistics => {
-                self.commit_statistics_with_retry().await?;
-                self.step = AnalyzeStep::Finished;
+            AnalyzeStep::CommitStatistics => self.try_commit_or_start_rebase().await?,
+            AnalyzeStep::Rebase => {
+                let rebase = self.rebase.as_mut().expect("rebase context must exist");
+                if rebase.stepper.is_done() {
+                    if rebase.next_segment < rebase.appended.len() {
+                        let loc = rebase.appended[rebase.next_segment].clone();
+                        rebase.next_segment += 1;
+                        rebase.stepper = SegmentAnalyzeStepper::FetchSeg(loc);
+                    } else {
+                        let rebase = self.rebase.take().unwrap();
+                        self.extend_kll_full_histograms(&rebase.appended).await?;
+                        log::info!(
+                            "ANALYZE rebased statistics over {} appended segments",
+                            rebase.appended.len()
+                        );
+                        self.snapshot = rebase.target_snapshot;
+                        self.step = AnalyzeStep::CommitStatistics;
+                        return Ok(());
+                    }
+                }
+                rebase.stepper.step_async(&self.analyzer).await?;
             }
             AnalyzeStep::MergeSources | AnalyzeStep::Finished => unreachable!(),
         }
@@ -1100,6 +1160,27 @@ fn update_kll_histogram_collectors(
     Ok(())
 }
 
+/// Bounds repeated rebase-only retries under sustained concurrent appends with the same
+/// OCC deadline used for `TABLE_VERSION_MISMATCHED` commit retries. The first rebase arms
+/// the clock immediately (`Ok(None)`); subsequent rebases consume backoff until exhausted.
+fn advance_rebase_backoff(
+    backoff: &mut Option<ExponentialBackoff>,
+    retries: &mut usize,
+) -> Result<Option<std::time::Duration>> {
+    let Some(backoff) = backoff.as_mut() else {
+        *backoff = Some(set_backoff(None, None, None));
+        return Ok(None);
+    };
+    let Some(delay) = backoff.next_backoff() else {
+        return Err(ErrorCode::TableVersionMismatched(format!(
+            "ANALYZE statistics rebase retries exhausted after {} retries",
+            *retries
+        )));
+    };
+    *retries += 1;
+    Ok(Some(delay))
+}
+
 #[cfg(test)]
 mod tests {
     use databend_common_expression::FromData;
@@ -1311,5 +1392,37 @@ mod tests {
 
         assert_eq!(histogram_bucket.num_values(), 2.0);
         assert_eq!(histogram_bucket.num_distinct(), 2.0);
+    }
+
+    #[test]
+    fn rebase_occ_backoff_bounds_repeated_rebases_by_deadline() {
+        let mut backoff = None;
+        let mut retries = 0usize;
+
+        // First rebase arms the OCC backoff without sleeping.
+        assert_eq!(
+            advance_rebase_backoff(&mut backoff, &mut retries).unwrap(),
+            None
+        );
+        assert!(backoff.is_some());
+        assert_eq!(retries, 0);
+
+        // Subsequent rebase within budget returns a delay and counts a retry.
+        assert!(
+            advance_rebase_backoff(&mut backoff, &mut retries)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(retries, 1);
+
+        // Once the OCC deadline elapses, repeated rebases fail with TABLE_VERSION_MISMATCHED.
+        let mut expired = Some(set_backoff(
+            Some(std::time::Duration::from_millis(1)),
+            Some(std::time::Duration::from_millis(1)),
+            Some(std::time::Duration::from_millis(1)),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let err = advance_rebase_backoff(&mut expired, &mut retries).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::TABLE_VERSION_MISMATCHED);
     }
 }

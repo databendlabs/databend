@@ -808,14 +808,14 @@ where A: super::TypeCheckAdapter
 /// uses unmasked values, and not inside an aggregate function or a window
 /// function. Every other field is inherited from the expression around the
 /// lambda: the expression context of its clause, the grouping-key matching
-/// state and its memo, and so the folding policy that follows from them,
-/// whether masking policies apply and whether virtual computed columns are
-/// forbidden, which are the mode of the whole binding, and the parameters of enclosing lambdas, whose presence
-/// tells that a body is bound. Whether a masking policy is being bound is
+/// state and its memo, whether masking policies apply and whether virtual
+/// computed columns are forbidden, which are the mode of the whole binding,
+/// and the parameters of enclosing lambdas, whose presence tells that a body
+/// is bound. Whether a masking policy is being bound is
 /// inherited too: a body in a policy is a part of it, and a column it refers
 /// to must not have the policy applied again, which would bind the policy
 /// without end.
-struct LambdaBodyState<'a> {
+pub(super) struct LambdaBodyState<'a> {
     aliases: AliasLookup<'a>,
     select_items: Option<SelectItems<'a>>,
     in_aggregate_function: bool,
@@ -825,7 +825,7 @@ struct LambdaBodyState<'a> {
 }
 
 impl<'a> LambdaBodyState<'a> {
-    fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
+    pub(super) fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
         Self {
             aliases: std::mem::replace(&mut checker.aliases, AliasLookup::all(&[])),
             select_items: checker.select_items.take(),
@@ -838,7 +838,7 @@ impl<'a> LambdaBodyState<'a> {
         }
     }
 
-    fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
+    pub(super) fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
         checker.aliases = self.aliases;
         checker.select_items = self.select_items;
         checker.in_aggregate_function = self.in_aggregate_function;

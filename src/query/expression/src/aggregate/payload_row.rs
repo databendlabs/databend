@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::intrinsics::prefetch_read_data;
+
 use bumpalo::Bump;
 use databend_common_base::hints::assume;
 use databend_common_column::bitmap::Bitmap;
@@ -24,6 +26,7 @@ use super::RowID;
 use super::RowLayout;
 use super::RowMut;
 use super::RowPtr;
+use super::hash_index::PREFETCH_DISTANCE;
 use crate::BlockEntry;
 use crate::Column;
 use crate::ProjectedBlock;
@@ -765,6 +768,11 @@ impl<'s> CompareState<'s> {
         assume(count <= self.compare.len());
         let mut matched = 0;
         for i in 0..count {
+            // The rows met by their tags are anywhere in the payload: fetch the rows ahead while
+            // comparing the current one. The columns after the first find them in the caches.
+            if let Some(ahead) = self.compare[..count].get(i + PREFETCH_DISTANCE) {
+                prefetch_read_data::<_, 3>(self.address[*ahead].as_ptr());
+            }
             let row = &self.compare[i];
             if compare_fn(row, &self.address[*row]) {
                 if i != matched {

@@ -257,10 +257,13 @@ fn reset_ast(mut stmt: StatementWithFormat) -> StatementWithFormat {
     }
 
     impl VisitorMut for ResetAst {
+        type Error = std::convert::Infallible;
+        type Break = ();
+
         fn visit_statement(
             &mut self,
             stmt: &mut Statement,
-        ) -> std::result::Result<VisitControl, !> {
+        ) -> std::result::Result<VisitControl, Self::Error> {
             if let Statement::CreateTag(stmt) = stmt
                 && let Some(allowed_values) = &mut stmt.allowed_values
             {
@@ -272,7 +275,7 @@ fn reset_ast(mut stmt: StatementWithFormat) -> StatementWithFormat {
         fn visit_set_expr(
             &mut self,
             set_expr: &mut SetExpr,
-        ) -> std::result::Result<VisitControl, !> {
+        ) -> std::result::Result<VisitControl, Self::Error> {
             let collapsed = match set_expr {
                 SetExpr::Query(query) if Self::is_grouping_wrapper(query) => {
                     Some(query.body.clone())
@@ -289,12 +292,15 @@ fn reset_ast(mut stmt: StatementWithFormat) -> StatementWithFormat {
         fn visit_select_stmt(
             &mut self,
             select: &mut crate::ast::SelectStmt,
-        ) -> std::result::Result<VisitControl, !> {
+        ) -> std::result::Result<VisitControl, Self::Error> {
             Self::reset_select_targets(&mut select.select_list);
             Ok(VisitControl::Continue)
         }
 
-        fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
+        fn visit_expr(
+            &mut self,
+            expr: &mut Expr,
+        ) -> std::result::Result<VisitControl, Self::Error> {
             match expr {
                 Expr::Literal { value, .. } => {
                     *value = Literal::Null;

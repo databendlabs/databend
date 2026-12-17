@@ -1282,7 +1282,7 @@ async fn rewrite_decimal_stats_and_commit(
         let location = fuse_table
             .meta_location_generator()
             .snapshot_statistics_location_from_uuid(
-                &SnapshotId::now_v7(),
+                &new_snapshot.snapshot_id,
                 table_stats.format_version(),
             )?;
         table_stats.write_meta(operator, &location).await?;

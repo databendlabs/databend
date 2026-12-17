@@ -500,6 +500,9 @@ impl AggregateFieldCounter {
 }
 
 impl Visitor for AggregateFieldCounter {
+    type Error = std::convert::Infallible;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &Expr) -> VisitResult {
         if matches!(expr, Expr::CountAll { .. }) {
             self.count += 1;
@@ -640,6 +643,7 @@ impl AggregateExprRewriter<'_> {
 
 impl VisitorMut for AggregateExprRewriter<'_> {
     type Error = ErrorCode;
+    type Break = ();
 
     fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, ErrorCode> {
         match expr {
@@ -819,6 +823,9 @@ impl MaterializedViewChecker {
 }
 
 impl Visitor for MaterializedViewChecker {
+    type Error = std::convert::Infallible;
+    type Break = ();
+
     fn visit_query(&mut self, query: &Query) -> VisitResult {
         // An MV definition is deliberately limited to one SELECT query block.
         if query.with.is_some()
@@ -935,6 +942,7 @@ impl Visitor for MaterializedViewChecker {
 
 impl VisitorMut for MaterializedViewRewriter {
     type Error = ErrorCode;
+    type Break = ();
 
     fn visit_query(&mut self, query: &mut Query) -> std::result::Result<VisitControl, ErrorCode> {
         if let SetExpr::Select(stmt) = &mut query.body

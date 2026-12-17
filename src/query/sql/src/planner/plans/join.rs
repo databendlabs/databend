@@ -28,6 +28,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use crate::ColumnSet;
 use crate::Symbol;
 use crate::optimizer::cost::eval_bcast;
+use crate::optimizer::cost::eval_bcast_with_required;
 use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::JoinStatsEstimator;
 use crate::optimizer::ir::PhysicalProperty;
@@ -517,10 +518,45 @@ impl Join {
         }
     }
 
+    pub fn derive_children_required_columns(
+        &self,
+        parent_required: &ColumnSet,
+    ) -> (ColumnSet, ColumnSet) {
+        let mut others = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut others);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            others.extend(cache_info.columns.iter().copied());
+        }
+        let mut left = others.clone();
+        let mut right = others;
+        for condition in &self.equi_conditions {
+            condition.left.collect_used_columns(&mut left);
+            condition.right.collect_used_columns(&mut right);
+        }
+        (left, right)
+    }
+
+    pub fn build_required_columns(&self, parent_required: &ColumnSet) -> ColumnSet {
+        let mut required = parent_required.clone();
+        for condition in &self.non_equi_conditions {
+            condition.collect_used_columns(&mut required);
+        }
+        if let Some(cache_info) = &self.build_side_cache_info {
+            required.extend(cache_info.columns.iter().copied());
+        }
+        for condition in &self.equi_conditions {
+            condition.right.collect_used_columns(&mut required);
+        }
+        required
+    }
+
     fn broadcast_build_is_preferred(
         &self,
         ctx: &dyn TableContext,
         rel_expr: &RelExpr,
+        explicit_required: Option<&ColumnSet>,
     ) -> Result<bool> {
         let settings = ctx.get_settings();
         if settings.get_enforce_shuffle_join()? {
@@ -529,13 +565,74 @@ impl Join {
         if settings.get_enforce_broadcast_join()? {
             return Ok(true);
         }
-        let (allowed, eff_rows) = eval_bcast(ctx, rel_expr, self.join_type)?;
+        let (allowed, eff_rows) = eval_bcast_with_required(ctx, rel_expr, self, explicit_required)?;
         if !allowed {
             return Ok(false);
         }
 
         let stat_ctx = StatContext::new(ctx.get_function_context()?, &settings);
-        let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
+        let left_stat = rel_expr.derive_cardinality_child(0, &stat_ctx)?;
+        let left_prop = rel_expr.derive_relational_prop_child(0)?;
+        let right_stat = rel_expr.derive_cardinality_child(1, &stat_ctx)?;
+        let right_prop = rel_expr.derive_relational_prop_child(1)?;
+        let parent_req = explicit_required.or_else(|| match rel_expr {
+            RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => memo
+                .group(expr.group_index)
+                .ok()
+                .and_then(|g| g.required_columns.as_subset()),
+            RelExpr::PExpr { .. } | RelExpr::SExpr { .. } => None,
+        });
+        let (left_req_cols, right_req_cols) = match parent_req {
+            Some(req) => {
+                let (mut lreq, mut rreq) = self.derive_children_required_columns(req);
+                lreq.retain(|col| left_prop.output_columns.contains(col));
+                rreq.retain(|col| right_prop.output_columns.contains(col));
+                (Some(lreq), Some(rreq))
+            }
+            None => (None, None),
+        };
+        let summarize_child =
+            |child_idx: usize| -> Arc<crate::optimizer::cost::row_width::SubtreeSummary> {
+                match rel_expr {
+                    RelExpr::PExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_p_expr)
+                            .unwrap_or_default(),
+                    ),
+                    RelExpr::SExpr { expr } => Arc::new(
+                        expr.child(child_idx)
+                            .ok()
+                            .map(crate::optimizer::cost::row_width::summarize_s_expr)
+                            .unwrap_or_default(),
+                    ),
+                    RelExpr::MExpr { expr, memo } | RelExpr::OptContext { expr, memo, .. } => expr
+                        .children
+                        .get(child_idx)
+                        .map(|&g| crate::optimizer::cost::row_width::summarize_memo_group(memo, g))
+                        .unwrap_or_default(),
+                }
+            };
+        let left_sum = summarize_child(0);
+        let right_sum = summarize_child(1);
+        let left_cols = left_req_cols.as_ref().unwrap_or(&left_prop.output_columns);
+        let right_cols = right_req_cols
+            .as_ref()
+            .unwrap_or(&right_prop.output_columns);
+        let left_width = crate::optimizer::cost::row_width::estimate_row_width(
+            left_cols,
+            Some(&left_stat),
+            &left_sum,
+        );
+        let right_width = crate::optimizer::cost::row_width::estimate_row_width(
+            right_cols,
+            Some(&right_stat),
+            &right_sum,
+        );
+        let left_factor = crate::optimizer::cost::row_width::row_width_factor(left_width.row_bytes);
+        let right_factor =
+            crate::optimizer::cost::row_width::row_width_factor(right_width.row_bytes);
+        let left_cardinality = left_stat.cardinality;
         let broadcast_join_threshold = if settings.get_prefer_broadcast_join()? {
             ctx.get_cluster().nodes.len().saturating_sub(1) as f64
         } else {
@@ -543,7 +640,111 @@ impl Join {
             1000.0
         };
 
-        Ok(eff_rows * broadcast_join_threshold < left_cardinality)
+        Ok(eff_rows * right_factor * broadcast_join_threshold < left_cardinality * left_factor)
+    }
+    pub(crate) fn compute_required_prop_child_with_columns(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        rel_expr: &RelExpr,
+        child_index: usize,
+        required: &RequiredProperty,
+        explicit_required: Option<&ColumnSet>,
+    ) -> Result<RequiredProperty> {
+        let mut required = required.clone();
+        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
+        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
+
+        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
+        // no cost-based enumeration here, so single-select by broadcasting the
+        // smaller input. This matches the physical builder, which also prefers
+        // the smaller side as the R-tree build side. If either side is already
+        // Serial, fall back to a Serial spatial join.
+        if self.can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)? {
+            if probe_physical_prop.distribution == Distribution::Serial
+                || build_physical_prop.distribution == Distribution::Serial
+            {
+                required.distribution = Distribution::Serial;
+                return Ok(required);
+            }
+
+            let stat_ctx = StatContext::new(ctx.get_function_context()?, &ctx.get_settings());
+            let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
+            let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
+            let broadcast_child = if left_cardinality <= right_cardinality {
+                0
+            } else {
+                1
+            };
+            required.distribution = if child_index == broadcast_child {
+                Distribution::Broadcast
+            } else {
+                Distribution::Any
+            };
+            return Ok(required);
+        }
+
+        // A Serial build can still be redistributed. Broadcasting a small build
+        // keeps the probe distributed instead of propagating Serial to both sides.
+        let has_only_non_equi_conditions =
+            self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
+        use JoinType::*;
+        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
+        if ctx.get_cluster().nodes.len() > 1
+            && build_physical_prop.distribution == Distribution::Serial
+            && probe_physical_prop.distribution != Distribution::Serial
+            && (self.nullable_mark_join_distributions().is_some()
+                || probe_physical_prop.distribution != Distribution::Broadcast)
+            && (!has_only_non_equi_conditions || non_equi_ok)
+            && self.supports_broadcast_build(&ctx.get_settings())?
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
+                probe_distribution
+            } else {
+                self.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // If either side remains Serial or this is a non-equi join, use Serial distribution.
+        if probe_physical_prop.distribution == Distribution::Serial
+            || build_physical_prop.distribution == Distribution::Serial
+            || (self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty())
+        {
+            // TODO(leiysky): we can enforce redistribution here
+            required.distribution = Distribution::Serial;
+            return Ok(required);
+        }
+
+        // Every worker must observe the complete nullable subquery, including NULL
+        // and empty input. The output side needs no particular partitioning, but
+        // must not be replicated. Keep the Serial fallback above unchanged.
+        if let Some((left, right)) = self.nullable_mark_join_distributions() {
+            required.distribution = if child_index == 0 { left } else { right };
+            return Ok(required);
+        }
+
+        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
+        if probe_physical_prop.distribution != Distribution::Broadcast
+            && (self.supports_broadcast_build(&ctx.get_settings())?
+                || self.join_type == JoinType::RightSingle)
+            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr, explicit_required)?
+        {
+            required.distribution = if child_index == 1 {
+                Distribution::Broadcast
+            } else {
+                self.broadcast_probe_required_distribution()
+            };
+            return Ok(required);
+        }
+
+        // Otherwise, use the same paired hash keys as Cascades exploration.
+        let (left, right) = hash_join_distributions(&self.equi_conditions);
+        required.distribution = if child_index == 0 { left } else { right };
+
+        Ok(required)
     }
 }
 
@@ -688,101 +889,7 @@ impl PhysicalOperator for Join {
         child_index: usize,
         required: &RequiredProperty,
     ) -> Result<RequiredProperty> {
-        let mut required = required.clone();
-        let probe_physical_prop = rel_expr.derive_physical_prop_child(0)?;
-        let build_physical_prop = rel_expr.derive_physical_prop_child(1)?;
-
-        // Spatial join (Cascades fallback path on a concrete `SExpr`): there is
-        // no cost-based enumeration here, so single-select by broadcasting the
-        // smaller input. This matches the physical builder, which also prefers
-        // the smaller side as the R-tree build side. If either side is already
-        // Serial, fall back to a Serial spatial join.
-        if self.can_use_distributed_spatial_join(ctx.as_ref(), rel_expr)? {
-            if probe_physical_prop.distribution == Distribution::Serial
-                || build_physical_prop.distribution == Distribution::Serial
-            {
-                required.distribution = Distribution::Serial;
-                return Ok(required);
-            }
-
-            let stat_ctx = StatContext::new(ctx.get_function_context()?, &ctx.get_settings());
-            let left_cardinality = rel_expr.derive_cardinality_child(0, &stat_ctx)?.cardinality;
-            let right_cardinality = rel_expr.derive_cardinality_child(1, &stat_ctx)?.cardinality;
-            let broadcast_child = if left_cardinality <= right_cardinality {
-                0
-            } else {
-                1
-            };
-            required.distribution = if child_index == broadcast_child {
-                Distribution::Broadcast
-            } else {
-                Distribution::Any
-            };
-            return Ok(required);
-        }
-
-        // A Serial build can still be redistributed. Broadcasting a small build
-        // keeps the probe distributed instead of propagating Serial to both sides.
-        let has_only_non_equi_conditions =
-            self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty();
-        use JoinType::*;
-        let non_equi_ok = matches!(self.join_type, Inner | Left | Cross | LeftSemi | LeftAnti);
-        if ctx.get_cluster().nodes.len() > 1
-            && build_physical_prop.distribution == Distribution::Serial
-            && probe_physical_prop.distribution != Distribution::Serial
-            && (self.nullable_mark_join_distributions().is_some()
-                || probe_physical_prop.distribution != Distribution::Broadcast)
-            && (!has_only_non_equi_conditions || non_equi_ok)
-            && self.supports_broadcast_build(&ctx.get_settings())?
-            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
-        {
-            required.distribution = if child_index == 1 {
-                Distribution::Broadcast
-            } else if let Some((probe_distribution, _)) = self.nullable_mark_join_distributions() {
-                probe_distribution
-            } else {
-                self.broadcast_probe_required_distribution()
-            };
-            return Ok(required);
-        }
-
-        // If either side remains Serial or this is a non-equi join, use Serial distribution.
-        if probe_physical_prop.distribution == Distribution::Serial
-            || build_physical_prop.distribution == Distribution::Serial
-            || (self.equi_conditions.is_empty() && !self.non_equi_conditions.is_empty())
-        {
-            // TODO(leiysky): we can enforce redistribution here
-            required.distribution = Distribution::Serial;
-            return Ok(required);
-        }
-
-        // Every worker must observe the complete nullable subquery, including NULL
-        // and empty input. The output side needs no particular partitioning, but
-        // must not be replicated. Keep the Serial fallback above unchanged.
-        if let Some((left, right)) = self.nullable_mark_join_distributions() {
-            required.distribution = if child_index == 0 { left } else { right };
-            return Ok(required);
-        }
-
-        // Try to use broadcast join (never pair a Broadcast probe with a Broadcast build).
-        if probe_physical_prop.distribution != Distribution::Broadcast
-            && (self.supports_broadcast_build(&ctx.get_settings())?
-                || self.join_type == JoinType::RightSingle)
-            && self.broadcast_build_is_preferred(ctx.as_ref(), rel_expr)?
-        {
-            required.distribution = if child_index == 1 {
-                Distribution::Broadcast
-            } else {
-                self.broadcast_probe_required_distribution()
-            };
-            return Ok(required);
-        }
-
-        // Otherwise, use the same paired hash keys as Cascades exploration.
-        let (left, right) = hash_join_distributions(&self.equi_conditions);
-        required.distribution = if child_index == 0 { left } else { right };
-
-        Ok(required)
+        self.compute_required_prop_child_with_columns(ctx, rel_expr, child_index, required, None)
     }
 
     fn compute_required_prop_children(
@@ -864,7 +971,7 @@ impl PhysicalOperator for Join {
         if self.supports_broadcast_build(&settings)?
             && !settings.get_enforce_shuffle_join()?
             && (settings.get_enforce_broadcast_join()?
-                || eval_bcast(ctx.as_ref(), rel_expr, self.join_type)?.0)
+                || eval_bcast(ctx.as_ref(), rel_expr, self)?.0)
         {
             let left_distribution = self.broadcast_probe_required_distribution();
             let right_distribution = Distribution::Broadcast;

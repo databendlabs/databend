@@ -24,7 +24,9 @@ mod transform_mutation_aggregator;
 mod transform_partition_by;
 mod transform_reaggregate_aggregate_state;
 pub use recluster_inverted_index_merge::ReclusterIndexInput;
+pub use recluster_inverted_index_merge::ReclusterIndexLineage;
 pub use recluster_inverted_index_merge::ReclusterIndexMergeInputs;
+pub use recluster_inverted_index_merge::ReclusterIndexMergeState;
 pub use recluster_inverted_index_merge::ReclusterIndexOutput;
 pub use recluster_inverted_index_merge::ReclusterIndexRowRange;
 pub use recluster_inverted_index_merge::TransformReclusterIndexMerge;
@@ -48,4 +50,5 @@ pub use transform_reaggregate_aggregate_state::add_aggregate_state_reaggregate_t
 pub use transform_serialize_block::TransformSerializeBlock;
 pub use transform_serialize_segment::TransformSerializeSegment;
 pub use transform_serialize_segment::new_serialize_segment_processor;
+pub use transform_vector_cluster::SharedVectorLayout;
 pub use transform_vector_cluster::TransformVectorCluster;

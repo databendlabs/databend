@@ -36,22 +36,25 @@ use crate::executor::cast_expr_to_non_null_boolean;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::plans::ConstantExpr;
-use crate::plans::Filter;
-use crate::plans::Join;
 use crate::plans::JoinType;
+use crate::plans::RelOperator;
 
 pub fn outer_join_to_inner_join(
     s_expr: &SExpr,
     metadata: MetadataRef,
     func_ctx: &FunctionContext,
-) -> Result<(SExpr, bool)> {
-    let mut join: Join = s_expr.child(0)?.plan().clone().try_into()?;
+) -> Result<Option<SExpr>> {
+    let join_s_expr = s_expr.child(0)?;
+    let RelOperator::Join(join) = join_s_expr.plan() else {
+        return Ok(None);
+    };
     if !join.join_type.is_outer_join() {
-        return Ok((s_expr.clone(), false));
+        return Ok(None);
     }
 
-    let filter: Filter = s_expr.plan().clone().try_into()?;
-    let join_s_expr = s_expr.child(0)?;
+    let RelOperator::Filter(filter) = s_expr.plan() else {
+        return Ok(None);
+    };
     let join_rel_expr = RelExpr::with_s_expr(join_s_expr);
 
     let mut can_filter_left_null = false;
@@ -122,11 +125,17 @@ pub fn outer_join_to_inner_join(
     }
 
     let original_join_type = join.join_type;
-    join.join_type =
-        eliminate_outer_join_type(join.join_type, can_filter_left_null, can_filter_right_null);
-    if join.join_type == original_join_type {
-        return Ok((s_expr.clone(), false));
+    let join_type = eliminate_outer_join_type(
+        original_join_type,
+        can_filter_left_null,
+        can_filter_right_null,
+    );
+    if join_type == original_join_type {
+        return Ok(None);
     }
+
+    let mut join = join.clone();
+    join.join_type = join_type;
 
     if matches!(
         original_join_type,
@@ -137,15 +146,15 @@ pub fn outer_join_to_inner_join(
     }
 
     let result = SExpr::create_unary(
-        Arc::new(filter.into()),
+        s_expr.plan.clone(),
         Arc::new(SExpr::create_binary(
             Arc::new(join.into()),
-            Arc::new(join_s_expr.child(0)?.clone()),
-            Arc::new(join_s_expr.child(1)?.clone()),
+            join_s_expr.left_child_arc(),
+            join_s_expr.right_child_arc(),
         )),
     );
 
-    Ok((result, true))
+    Ok(Some(result))
 }
 
 pub(crate) fn eliminate_outer_join_type(

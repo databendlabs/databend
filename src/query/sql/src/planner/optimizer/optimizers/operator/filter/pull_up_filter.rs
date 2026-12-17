@@ -48,29 +48,32 @@ impl PullUpFilterOptimizer {
         }
     }
 
-    #[recursive::recursive]
     pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        let mut s_expr = self.pull_up(s_expr)?;
-        s_expr = self.finish(s_expr)?;
-        Ok(s_expr)
+        Ok(self.rewrite(&s_expr)?.unwrap_or(s_expr))
     }
 
-    pub fn finish(&self, s_expr: SExpr) -> Result<SExpr> {
+    #[recursive::recursive]
+    fn rewrite(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        let pulled = self.pull_up(s_expr)?;
+        self.finish(pulled, s_expr)
+    }
+
+    fn finish(&self, pulled: Option<SExpr>, s_expr: &SExpr) -> Result<Option<SExpr>> {
         if self.predicates.is_empty() {
-            Ok(s_expr)
+            Ok(pulled)
         } else {
             let predicates = InferFilterOptimizer::new(None).optimize(self.predicates.clone())?;
             let predicates = NormalizeDisjunctiveFilterOptimizer::new().optimize(predicates)?;
             let filter = Filter { predicates };
-            Ok(SExpr::create_unary(
+            Ok(Some(SExpr::create_unary(
                 Arc::new(filter.into()),
-                Arc::new(s_expr),
-            ))
+                Arc::new(pulled.unwrap_or_else(|| s_expr.clone())),
+            )))
         }
     }
 
     #[recursive::recursive]
-    pub fn pull_up(&mut self, s_expr: SExpr) -> Result<SExpr> {
+    fn pull_up(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
         match s_expr.plan.as_ref() {
             // Moving predicates across an operator that evaluates expressions depending on
             // other rows would change the rows that those expressions see.
@@ -90,21 +93,19 @@ impl PullUpFilterOptimizer {
         }
     }
 
-    fn pull_up_filter(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        let RelOperator::Filter(filter) = Arc::make_mut(&mut s_expr.plan) else {
+    fn pull_up_filter(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        let RelOperator::Filter(filter) = s_expr.plan() else {
             unreachable!()
         };
-        let predicates = std::mem::take(&mut filter.predicates);
-        assert_eq!(s_expr.children.len(), 1);
-        let child = self.pull_up(Arc::unwrap_or_clone(s_expr.children.pop().unwrap()))?;
-        for predicate in predicates {
-            self.predicates.extend(into_conjunctions(predicate));
+        let child = self.pull_up(s_expr.unary_child())?;
+        for predicate in filter.predicates.iter() {
+            self.predicates.extend(into_conjunctions(predicate.clone()));
         }
-        Ok(child)
+        Ok(Some(child.unwrap_or_else(|| s_expr.unary_child().clone())))
     }
 
-    fn pull_up_join(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        let RelOperator::Join(join) = s_expr.plan.as_ref() else {
+    fn pull_up_join(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        let RelOperator::Join(join) = s_expr.plan() else {
             unreachable!()
         };
         let (left_need_pull_up, right_need_pull_up) = match join.join_type {
@@ -120,29 +121,28 @@ impl PullUpFilterOptimizer {
 
         let mut left_pull_up = PullUpFilterOptimizer::new(self.opt_ctx.clone());
         let mut right_pull_up = PullUpFilterOptimizer::new(self.opt_ctx.clone());
-        assert_eq!(s_expr.children.len(), 2);
-        let right_child = Arc::unwrap_or_clone(s_expr.children.pop().unwrap());
-        let left_child = Arc::unwrap_or_clone(s_expr.children.pop().unwrap());
-        let mut left = left_pull_up.pull_up(left_child)?;
-        let mut right = right_pull_up.pull_up(right_child)?;
+        let mut left = left_pull_up.pull_up(s_expr.left_child())?;
+        let mut right = right_pull_up.pull_up(s_expr.right_child())?;
         if left_need_pull_up {
             for predicate in left_pull_up.predicates {
                 self.predicates.extend(into_conjunctions(predicate));
             }
         } else {
-            left = left_pull_up.finish(left)?;
+            left = left_pull_up.finish(left, s_expr.left_child())?;
         }
         if right_need_pull_up {
             for predicate in right_pull_up.predicates {
                 self.predicates.extend(into_conjunctions(predicate));
             }
         } else {
-            right = right_pull_up.finish(right)?;
+            right = right_pull_up.finish(right, s_expr.right_child())?;
         }
-        let RelOperator::Join(join) = Arc::make_mut(&mut s_expr.plan) else {
-            unreachable!()
-        };
-        if left_need_pull_up && right_need_pull_up {
+        let pull_up_conditions = left_need_pull_up && right_need_pull_up;
+        if !pull_up_conditions && left.is_none() && right.is_none() {
+            return Ok(None);
+        }
+        let mut join = join.clone();
+        if pull_up_conditions {
             for condition in std::mem::take(&mut join.equi_conditions) {
                 let predicate = ScalarExpr::FunctionCall(FunctionCall::new(
                     None,
@@ -157,29 +157,37 @@ impl PullUpFilterOptimizer {
             }
             join.join_type = JoinType::Cross;
         }
-        Ok(s_expr.replace_children(vec![Arc::new(left), Arc::new(right)]))
+        let left = left.map_or_else(|| s_expr.left_child_arc(), Arc::new);
+        let right = right.map_or_else(|| s_expr.right_child_arc(), Arc::new);
+        Ok(Some(
+            s_expr
+                .replace_plan(Arc::new(join.into()))
+                .replace_children([left, right]),
+        ))
     }
 
-    fn pull_up_eval_scalar(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        assert_eq!(s_expr.children.len(), 1);
-        let child = self.pull_up(Arc::unwrap_or_clone(s_expr.children.pop().unwrap()))?;
-        let RelOperator::EvalScalar(eval_scalar) = Arc::make_mut(&mut s_expr.plan) else {
+    fn pull_up_eval_scalar(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        let child = self.pull_up(s_expr.unary_child())?;
+        if child.is_none() && self.predicates.is_empty() {
+            return Ok(None);
+        }
+        let RelOperator::EvalScalar(eval_scalar) = s_expr.plan() else {
             unreachable!()
         };
+        let mut eval_scalar = eval_scalar.clone();
         for predicate in self.predicates.iter_mut() {
             Self::replace_predicate(predicate, &mut eval_scalar.items, &self.metadata)?;
         }
-        Ok(s_expr.replace_children(vec![Arc::new(child)]))
+        let child = child.map_or_else(|| s_expr.unary_child_arc(), Arc::new);
+        Ok(Some(
+            s_expr
+                .replace_plan(Arc::new(eval_scalar.into()))
+                .replace_children([child]),
+        ))
     }
 
-    pub fn pull_up_others(&mut self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let child = PullUpFilterOptimizer::new(self.opt_ctx.clone())
-                .optimize_sync(Arc::unwrap_or_clone(child))?;
-            children.push(Arc::new(child));
-        }
-        Ok(s_expr.replace_children(children))
+    fn pull_up_others(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        s_expr.map_children(|child| PullUpFilterOptimizer::new(self.opt_ctx.clone()).rewrite(child))
     }
 
     #[recursive::recursive]

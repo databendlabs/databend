@@ -87,6 +87,10 @@ impl SessionManager {
         GlobalInstance::get()
     }
 
+    pub fn try_instance() -> Option<Arc<SessionManager>> {
+        GlobalInstance::try_get()
+    }
+
     #[async_backtrace::framed]
     pub async fn create_session(&self, typ: SessionType) -> Result<Session> {
         self.create_session_with_conn_id(typ, None).await

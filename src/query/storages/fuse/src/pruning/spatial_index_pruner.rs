@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ConstantFolder;
@@ -37,6 +38,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use geo::Rect;
 use geo_index::rtree::RTreeIndex;
 use geo_index::rtree::RTreeRef;
+use opendal::ErrorKind;
 use opendal::Operator;
 
 use crate::index::spatial_false_domain;
@@ -47,6 +49,7 @@ pub struct SpatialIndexPruner {
     expr: Expr<String>,
     base_domains: HashMap<String, Domain>,
     predicates: Vec<SpatialPredicate>,
+    operator: Operator,
     reader: SpatialIndexReader,
 }
 
@@ -80,7 +83,8 @@ impl SpatialIndexPruner {
                 column_ids.push(predicate.column_id);
             }
         }
-        let reader = SpatialIndexReader::create(operator, settings, cache_policy, column_ids);
+        let reader =
+            SpatialIndexReader::create(operator.clone(), settings, cache_policy, column_ids);
 
         let base_domains = ConstantFolder::full_input_domains(&result.expr);
 
@@ -89,6 +93,7 @@ impl SpatialIndexPruner {
             expr: result.expr,
             base_domains,
             predicates: result.predicates,
+            operator,
             reader,
         })))
     }
@@ -113,7 +118,26 @@ impl SpatialIndexPruner {
             let result = if let Some(result) = read_result.as_ref() {
                 result
             } else {
-                let result = self.reader.read(&location.0).await?;
+                // A dropped spatial index file may already have been reclaimed by VACUUM ALL
+                // while existing segment BlockMetas still reference its path. If a new spatial
+                // index is created before REFRESH rewrites those blocks, skip R-Tree pruning
+                // for that unrefreshed block rather than failing the query with 404.
+                // `IndexMetaReader` wraps missing-object Parquet footer errors in `StorageOther`,
+                // so confirm object absence via `stat` only on the error path.
+                let result = match self.reader.read(&location.0).await {
+                    Ok(result) => result,
+                    Err(err) if err.code() == ErrorCode::STORAGE_NOT_FOUND => return Ok(false),
+                    Err(err)
+                        if err.code() == ErrorCode::STORAGE_OTHER
+                            && matches!(
+                                self.operator.stat(&location.0).await,
+                                Err(stat_err) if stat_err.kind() == ErrorKind::NotFound
+                            ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err),
+                };
                 read_result.insert(result)
             };
             let Some(column_index) = result.column_id_to_index.get(&predicate.column_id) else {

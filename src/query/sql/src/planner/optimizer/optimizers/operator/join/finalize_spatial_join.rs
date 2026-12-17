@@ -18,8 +18,11 @@ use databend_common_exception::Result;
 
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::PExpr;
+use crate::optimizer::ir::Physical;
 use crate::optimizer::ir::RelExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::spatial_join_gate;
 
@@ -43,36 +46,32 @@ impl FinalizeSpatialJoinOptimizer {
             return Ok(s_expr);
         }
 
-        Self::finalize_spatial_join(s_expr)
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
+    }
+}
+
+impl ExprVisitor<Physical> for FinalizeSpatialJoinOptimizer {
+    fn visit(&mut self, _: &PExpr) -> Result<VisitAction<Physical>> {
+        Ok(VisitAction::Continue)
     }
 
-    #[recursive::recursive]
-    fn finalize_spatial_join(mut s_expr: PExpr) -> Result<PExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            children.push(Arc::new(Self::finalize_spatial_join(
-                Arc::unwrap_or_clone(child),
-            )?));
-        }
-
-        let mut result = s_expr.replace_children(children);
-
-        if let PhysicalRelOperator::Join(join) = result.plan() {
-            let left_prop = RelExpr::with_p_expr(result.left_child()).derive_relational_prop()?;
-            let right_prop = RelExpr::with_p_expr(result.right_child()).derive_relational_prop()?;
+    fn post_visit(&mut self, s_expr: &PExpr) -> Result<VisitAction<Physical>> {
+        if let PhysicalRelOperator::Join(join) = s_expr.plan() {
+            let left_prop = RelExpr::with_p_expr(s_expr.left_child()).derive_relational_prop()?;
+            let right_prop = RelExpr::with_p_expr(s_expr.right_child()).derive_relational_prop()?;
             let spatial_join =
                 spatial_join_gate(join, &left_prop.output_columns, &right_prop.output_columns)
                     .map(Box::new);
 
             if join.spatial_join != spatial_join {
-                let PhysicalRelOperator::Join(join) = Arc::make_mut(&mut result.plan) else {
-                    unreachable!()
-                };
+                let mut join = join.clone();
                 join.spatial_join = spatial_join;
+                return Ok(VisitAction::Replace(
+                    s_expr.replace_plan(Arc::new(PhysicalRelOperator::Join(join))),
+                ));
             }
         }
-
-        Ok(result)
+        Ok(VisitAction::Continue)
     }
 }
 
