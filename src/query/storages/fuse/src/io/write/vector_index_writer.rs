@@ -138,8 +138,9 @@ impl VectorIndexSearchOptions {
     pub fn candidates(&self, limit: usize) -> usize {
         match self.refine_factor {
             Some(factor) => {
-                // Rounded to 6 decimals first: 100 * 1.1 is 110.00000000000001.
-                let product = ((limit as f64 * factor) * 1e6).round() / 1e6;
+                // Lowered by a few ulps first: 100 * 1.1 is 110.00000000000001 in
+                // f64, while 3 * 1.0000001 must still round up to 4.
+                let product = limit as f64 * factor * (1.0 - 4.0 * f64::EPSILON);
                 (product.ceil() as usize).max(limit)
             }
             None => limit,
@@ -688,6 +689,7 @@ mod tests {
         assert_eq!(candidates(2.0, 100)?, 200);
         assert_eq!(candidates(1.5, 100)?, 150);
         assert_eq!(candidates(1.1, 100)?, 110);
+        assert_eq!(candidates(1.0000001, 3)?, 4);
         assert_eq!(candidates(1.5, 3)?, 5);
         assert_eq!(candidates(0.5, 100)?, 100);
         assert_eq!(

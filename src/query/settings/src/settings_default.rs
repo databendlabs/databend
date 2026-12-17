@@ -1770,8 +1770,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("vector_refine_factor", DefaultSettingValue {
-                    value: UserSettingValue::String("2".to_string()),
-                    desc: "Refines limit * factor vector index candidates, rounded up, with the FP16 data of indexes created with refine = true. 0 disables refinement; otherwise within [1, 16], such as 1.5.",
+                    value: UserSettingValue::UInt64(2),
+                    desc: "Refines limit * factor vector index candidates, rounded up, with the FP16 data of indexes created with refine = true. 0 disables refinement; otherwise within [1, 16], such as 1.5. A fractional factor can be set for a session or a query only.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(VECTOR_REFINE_FACTOR_RANGE),
@@ -2063,10 +2063,16 @@ impl DefaultSettings {
                         let value = range.is_within_string_range(&v)?;
                         Ok((k, UserSettingValue::String(value)))
                     }
-                    // Stored as the string.
+                    // A whole number is stored as UInt64, as before the range took
+                    // fractions, so that older nodes read it; a fraction as the string.
                     SettingRange::Float { .. } => {
-                        range.parse_within_float_range(&v)?;
-                        Ok((k, UserSettingValue::String(v.trim().to_string())))
+                        let number = range.parse_within_float_range(&v)?;
+                        let value = if number.fract() == 0.0 && number >= 0.0 {
+                            UserSettingValue::UInt64(number as u64)
+                        } else {
+                            UserSettingValue::String(v.trim().to_string())
+                        };
+                        Ok((k, value))
                     }
                 }
             }
@@ -2093,6 +2099,19 @@ impl DefaultSettings {
                 }
             }
         }
+    }
+
+    /// Whether `key` takes decimal numbers, see [`SettingRange::Float`].
+    pub fn has_float_range(key: &str) -> bool {
+        DefaultSettings::instance().is_ok_and(|defaults| {
+            matches!(
+                defaults
+                    .settings
+                    .get(key)
+                    .and_then(|value| value.range.as_ref()),
+                Some(SettingRange::Float { .. })
+            )
+        })
     }
 
     pub fn try_get_u64(key: &str) -> Result<u64> {

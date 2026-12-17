@@ -27,9 +27,17 @@ async fn test_set_vector_refine_factor() {
     let settings = Settings::create(Tenant::new_literal("test"));
     assert_eq!(settings.get_vector_refine_factor().unwrap(), 2.0);
 
+    let stored = |settings: &Settings| {
+        settings
+            .into_iter()
+            .find(|item| item.name == "vector_refine_factor")
+            .unwrap()
+            .user_value
+    };
     for (value, expect) in [
         ("1.5", 1.5),
         ("3", 3.0),
+        ("2.0", 2.0),
         (" 0 ", 0.0),
         ("1", 1.0),
         ("16", 16.0),
@@ -38,6 +46,13 @@ async fn test_set_vector_refine_factor() {
             .set_setting("vector_refine_factor".to_string(), value.to_string())
             .unwrap();
         assert_eq!(settings.get_vector_refine_factor().unwrap(), expect);
+        // A whole number is stored as UInt64, which older nodes read.
+        let expect_stored = if expect.fract() == 0.0 {
+            UserSettingValue::UInt64(expect as u64)
+        } else {
+            UserSettingValue::String(value.trim().to_string())
+        };
+        assert_eq!(stored(&settings), expect_stored, "{value}");
     }
 
     for value in ["0.1", "0.5", "0.999", "17", "-1", "nan", "abc"] {
@@ -50,6 +65,26 @@ async fn test_set_vector_refine_factor() {
     assert!(err.message().contains("0 or [1, 16]"), "{err}");
     // A rejected value leaves the last one.
     assert_eq!(settings.get_vector_refine_factor().unwrap(), 16.0);
+}
+
+/// Older nodes read a global value of `vector_refine_factor` as an integer and
+/// fail to start sessions on a fraction: a fraction is session or query only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_set_global_fractional_vector_refine_factor() {
+    let settings = Settings::create(Tenant::new_literal("test"));
+    let err = settings
+        .set_global_setting("vector_refine_factor".to_string(), "1.5".to_string())
+        .await
+        .unwrap_err();
+    assert!(
+        err.message()
+            .contains("only allowed for a session or a query"),
+        "{err}"
+    );
+    settings
+        .set_setting("vector_refine_factor".to_string(), "1.5".to_string())
+        .unwrap();
+    assert_eq!(settings.get_vector_refine_factor().unwrap(), 1.5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

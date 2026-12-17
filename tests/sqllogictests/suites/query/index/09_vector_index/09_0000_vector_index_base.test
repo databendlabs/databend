@@ -408,6 +408,9 @@ SET vector_refine_factor = 17
 statement error
 SET vector_refine_factor = 0.5
 
+statement error
+SET GLOBAL vector_refine_factor = 1.5
+
 query TT
 SELECT type, range FROM system.settings WHERE name = 'vector_refine_factor'
 ----

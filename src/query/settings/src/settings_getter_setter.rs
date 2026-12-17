@@ -113,7 +113,7 @@ impl Settings {
         }
     }
 
-    /// Float settings are stored as strings; integers stored by older versions parse too.
+    /// A decimal setting holds a whole number as UInt64 and a fraction as a string.
     fn try_get_f64(&self, key: &str) -> Result<f64> {
         DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
 
