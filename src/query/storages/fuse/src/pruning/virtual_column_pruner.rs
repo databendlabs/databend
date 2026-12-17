@@ -22,6 +22,8 @@ use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
+use databend_common_expression::TableSchema;
 use databend_common_expression::format_runtime_keypaths;
 use databend_common_expression::types::DataType;
 use databend_storages_common_cache::CachePolicy;
@@ -37,7 +39,7 @@ use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualFieldReadPlan;
 use databend_storages_common_pruner::VirtualReadSlot;
 use databend_storages_common_pruner::VirtualReadSlotId;
-use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use jsonb::keypath::OwnedKeyPath;
@@ -52,6 +54,9 @@ pub struct VirtualColumnPruner {
     cache_policy: CachePolicy,
     // Source columns that the scan does not need for their own values.
     ignorable_source_column_ids: HashSet<ColumnId>,
+    // Source columns backed by `STORED` computed expressions; sidecars are bypassed on blocks
+    // where the column is not yet physically materialized so fallback evaluation stays authoritative.
+    stored_source_column_ids: HashSet<ColumnId>,
     // Cache path matching info once to avoid repeated parsing per block.
     virtual_column_fields: Vec<VirtualColumnFieldMatch>,
     // Query-time column ID of the typed virtual field used by single-column ORDER BY ... LIMIT.
@@ -69,6 +74,7 @@ impl VirtualColumnPruner {
         dal: Operator,
         cache_policy: CachePolicy,
         push_down: &Option<PushDownInfo>,
+        table_schema: &TableSchema,
     ) -> Result<Option<Arc<VirtualColumnPruner>>> {
         let Some(push_down) = push_down.as_ref() else {
             return Ok(None);
@@ -81,7 +87,16 @@ impl VirtualColumnPruner {
             .map(|field| field.query_column_id);
         let mut virtual_column_fields =
             Vec::with_capacity(virtual_column.virtual_column_fields.len());
+        let mut stored_source_column_ids = HashSet::new();
         for field in &virtual_column.virtual_column_fields {
+            if table_schema
+                .fields()
+                .iter()
+                .find(|tf| tf.column_id() == field.source_column_id)
+                .is_some_and(|tf| matches!(tf.computed_expr(), Some(ComputedExpr::Stored(_))))
+            {
+                stored_source_column_ids.insert(field.source_column_id);
+            }
             let match_info = key_paths_match_info(&field.key_paths);
             virtual_column_fields.push(VirtualColumnFieldMatch {
                 field: field.clone(),
@@ -93,9 +108,20 @@ impl VirtualColumnPruner {
             dal,
             cache_policy,
             ignorable_source_column_ids: virtual_column.ignorable_source_column_ids.clone(),
+            stored_source_column_ids,
             virtual_column_fields,
             top_n_query_column_id,
         })))
+    }
+
+    #[inline]
+    fn is_unmaterialized_stored_source(
+        &self,
+        block_meta: Option<&BlockMeta>,
+        source_column_id: ColumnId,
+    ) -> bool {
+        self.stored_source_column_ids.contains(&source_column_id)
+            && block_meta.is_some_and(|bm| bm.column_meta(&source_column_id).is_none())
     }
 
     #[async_backtrace::framed]
@@ -113,7 +139,7 @@ impl VirtualColumnPruner {
         &self,
         virtual_block_meta: &Option<VirtualBlockMeta>,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
-        base_col_metas: Option<&HashMap<ColumnId, ColumnMeta>>,
+        block_meta: Option<&BlockMeta>,
     ) -> Result<Option<VirtualBlockMetaIndex>> {
         let Some(virtual_block_meta) = virtual_block_meta else {
             return Ok(None);
@@ -126,12 +152,17 @@ impl VirtualColumnPruner {
         ) {
             return Ok(None);
         }
+        if self
+            .virtual_column_fields
+            .iter()
+            .all(|f| self.is_unmaterialized_stored_source(block_meta, f.field.source_column_id))
+        {
+            return Ok(None);
+        }
 
-        if let Some(index) = self.try_prune_from_block_meta(
-            virtual_block_meta,
-            projected_virtual_schema,
-            base_col_metas,
-        ) {
+        if let Some(index) =
+            self.try_prune_from_block_meta(virtual_block_meta, projected_virtual_schema, block_meta)
+        {
             return Ok(Some(index));
         }
 
@@ -165,6 +196,10 @@ impl VirtualColumnPruner {
             let mut plans = Vec::new();
             let field = &virtual_column_field.field;
             let source_column_id = field.source_column_id;
+            if self.is_unmaterialized_stored_source(block_meta, source_column_id) {
+                fallback_source_column_ids.insert(source_column_id);
+                continue;
+            }
             let match_info = &virtual_column_field.match_info;
             let segments = &match_info.segments;
             let name_positions = &match_info.name_positions;
@@ -297,7 +332,7 @@ impl VirtualColumnPruner {
         &self,
         virtual_block_meta: &VirtualBlockMeta,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
-        base_col_metas: Option<&HashMap<ColumnId, ColumnMeta>>,
+        block_meta: Option<&BlockMeta>,
     ) -> Option<VirtualBlockMetaIndex> {
         // Incomplete block metadata may omit shared ancestors/descendants from
         // the bounded segment schema. The sidecar footer trie is authoritative.
@@ -305,12 +340,22 @@ impl VirtualColumnPruner {
             return None;
         }
         let schema = projected_virtual_schema?;
+        let base_col_metas = block_meta.map(|bm| {
+            bm.column_groups
+                .first()
+                .map_or(&bm.col_metas, |g| &g.leaf_column_metas)
+        });
 
         let mut slot_builder = VirtualReadSlotBuilder::default();
         let mut fields = BTreeMap::new();
+        let mut fallback_source_column_ids = HashSet::new();
         let mut virtual_column_stats = HashMap::new();
         for virtual_column_field in &self.virtual_column_fields {
             let field = &virtual_column_field.field;
+            if self.is_unmaterialized_stored_source(block_meta, field.source_column_id) {
+                fallback_source_column_ids.insert(field.source_column_id);
+                continue;
+            }
             // Array indexes and unextracted/shared paths still need sidecar parquet meta.
             if virtual_column_field.match_info.has_index {
                 return None;
@@ -354,11 +399,17 @@ impl VirtualColumnPruner {
             }
         }
 
+        let ignored_source_column_ids = self
+            .ignorable_source_column_ids
+            .difference(&fallback_source_column_ids)
+            .copied()
+            .collect();
+
         Some(VirtualBlockMetaIndex {
             virtual_block_location: virtual_block_meta.virtual_location.0.clone(),
             fields,
             read_slots: slot_builder.into_slots(),
-            ignored_source_column_ids: self.ignorable_source_column_ids.clone(),
+            ignored_source_column_ids,
             virtual_column_stats,
         })
     }

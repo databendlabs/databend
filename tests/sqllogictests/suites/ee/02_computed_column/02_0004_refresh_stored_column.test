@@ -691,6 +691,33 @@ SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
 1 8
 2 9
 
+## Unmaterialized STORED VARIANT bypasses a sidecar built in another timezone (pruning + read).
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_vc_unmat_tz (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_unmat_tz VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+ALTER TABLE t_vc_unmat_tz ADD COLUMN v VARIANT NOT NULL AS (object_construct('h', to_hour(ts))) STORED
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_unmat_tz OVERWRITE
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query IIT
+SELECT id, v['h']::INT, v::STRING FROM t_vc_unmat_tz WHERE v['h']::INT = 8
+----
+1 8 {"h":8}
+
 statement ok
 SET timezone = 'UTC'
 

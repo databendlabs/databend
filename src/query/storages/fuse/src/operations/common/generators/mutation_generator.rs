@@ -21,6 +21,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::ORIGIN_BLOCK_ID_COLUMN_ID;
+use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COLUMN_ID;
+use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -194,6 +197,15 @@ impl SnapshotGenerator for MutationGenerator {
                                 new_summary.col_stats.remove(&leaf_id);
                             }
                         }
+                    }
+                    // Stream-origin columns may also be materialized during REFRESH STORED COLUMN
+                    // on CHANGE_TRACKING tables (replacing all-NULL stats with non-NULL origins).
+                    for col_id in [
+                        ORIGIN_VERSION_COLUMN_ID,
+                        ORIGIN_BLOCK_ID_COLUMN_ID,
+                        ORIGIN_BLOCK_ROW_NUM_COLUMN_ID,
+                    ] {
+                        new_summary.col_stats.remove(&col_id);
                     }
                 }
                 for (latest_pos, change) in surviving {
