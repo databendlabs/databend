@@ -65,8 +65,62 @@ use parquet::arrow::arrow_reader::RowSelection;
 use super::VirtualColumnReader;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::ColumnEncoding;
+use crate::io::read::block::parquet::FieldLevelsCache;
+use crate::io::read::block::parquet::ParquetReadSchema;
 use crate::io::read::block::parquet::column_chunks_to_record_batch;
+use crate::io::read::block::parquet::column_chunks_to_record_batch_with_codecs;
 use crate::io::read::block::parquet::dictionary_hint_fields;
+
+const MAX_VIRTUAL_SCHEMA_CACHE_ENTRIES: usize = 16;
+
+type VirtualSchemaCacheKey = (Vec<(ColumnId, String, TableDataType)>, Vec<ColumnId>);
+
+/// Per-processor cache of `ParquetReadSchema` + `FieldLevelsCache` for virtual column sidecar
+/// files, avoiding rebuilding wide Arrow/Parquet schemas and field levels on every block.
+#[derive(Default)]
+pub struct VirtualParquetSchemaCache {
+    entries: Vec<(
+        VirtualSchemaCacheKey,
+        Arc<ParquetReadSchema>,
+        FieldLevelsCache,
+    )>,
+}
+
+impl VirtualParquetSchemaCache {
+    fn get_or_try_init(
+        &mut self,
+        schema: &TableSchema,
+        hint_slots: &[ColumnId],
+        dictionary_ndv_ratio: Option<u64>,
+    ) -> Result<Option<(&Arc<ParquetReadSchema>, &mut FieldLevelsCache)>> {
+        let key: VirtualSchemaCacheKey = (
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.column_id(), f.name().clone(), f.data_type().clone()))
+                .collect(),
+            hint_slots.to_vec(),
+        );
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
+            let (_, read_schema, field_levels) = &mut self.entries[pos];
+            return Ok(Some((read_schema, field_levels)));
+        }
+        if self.entries.len() >= MAX_VIRTUAL_SCHEMA_CACHE_ENTRIES {
+            return Ok(None);
+        }
+        let hint_fields = dictionary_ndv_ratio
+            .and_then(|_| dictionary_hint_fields(schema, hint_slots.iter().copied()));
+        let read_schema = Arc::new(ParquetReadSchema::try_new(
+            schema,
+            hint_fields,
+            dictionary_ndv_ratio,
+        )?);
+        let field_levels = FieldLevelsCache::new(read_schema.clone());
+        self.entries.push((key, read_schema, field_levels));
+        let (_, read_schema, field_levels) = self.entries.last_mut().unwrap();
+        Ok(Some((read_schema, field_levels)))
+    }
+}
 
 pub struct VirtualBlockReadResult {
     pub virtual_block_location: String,
@@ -105,6 +159,25 @@ impl VirtualBlockReadResult {
 }
 
 impl VirtualColumnReader {
+    /// Returns the source columns that will be skipped from the base Parquet block if the
+    /// virtual sidecar read succeeds, allowing base and sidecar reads to run concurrently.
+    pub fn planned_ignore_column_ids(
+        &self,
+        virtual_block_meta: Option<&VirtualBlockMetaIndex>,
+    ) -> Option<HashSet<ColumnId>> {
+        let meta = virtual_block_meta?;
+        if meta.fields.is_empty()
+            || meta.ignored_source_column_ids.is_empty()
+            || !meta
+                .fields
+                .values()
+                .all(|plan| validate_read_plan(plan, &meta.read_slots))
+        {
+            return None;
+        }
+        Some(meta.ignored_source_column_ids.clone())
+    }
+
     pub async fn read_parquet_data_by_merge_io(
         &self,
         read_settings: &ReadSettings,
@@ -211,12 +284,42 @@ impl VirtualColumnReader {
 
     pub fn deserialize_virtual_columns(
         &self,
-        mut data_block: DataBlock,
+        data_block: DataBlock,
         source_schema: &DataSchema,
         virtual_data: Option<VirtualBlockReadResult>,
         row_selection: Option<RowSelection>,
     ) -> Result<DataBlock> {
+        self.deserialize_virtual_columns_with_cache(
+            data_block,
+            source_schema,
+            virtual_data,
+            row_selection,
+            None,
+        )
+    }
+
+    pub fn deserialize_virtual_columns_with_cache(
+        &self,
+        mut data_block: DataBlock,
+        source_schema: &DataSchema,
+        virtual_data: Option<VirtualBlockReadResult>,
+        row_selection: Option<RowSelection>,
+        schema_cache: Option<&mut VirtualParquetSchemaCache>,
+    ) -> Result<DataBlock> {
         GlobalIORuntime::debug_assert_not_on_io_runtime("virtual column deserialize");
+        let has_row_selection = row_selection.is_some();
+        if data_block.num_rows() == 0
+            || row_selection
+                .as_ref()
+                .is_some_and(|sel| sel.row_count() == 0)
+        {
+            for virtual_column_field in self.virtual_column_info.virtual_column_fields.iter() {
+                let target_type: DataType = virtual_column_field.data_type.as_ref().into();
+                let empty_col = ColumnBuilder::with_capacity(&target_type, 0).build();
+                data_block.add_value(Value::Column(empty_col), target_type);
+            }
+            return Ok(data_block);
+        }
         let orig_schema = virtual_data
             .as_ref()
             .map(|virtual_data| virtual_data.schema.clone())
@@ -235,27 +338,50 @@ impl VirtualColumnReader {
                 let columns_chunks = virtual_data.data.columns_chunks()?;
                 // Slot IDs (not query column IDs) identify physical sidecar fields.
                 // Only request codes for strings projected directly as strings.
-                let hint = self.dictionary_ndv_ratio.and_then(|ratio| {
-                    let slots = self
-                        .virtual_column_info
+                let hint_slots: Vec<ColumnId> = if self.dictionary_ndv_ratio.is_some() {
+                    self.virtual_column_info
                         .virtual_column_fields
                         .iter()
                         .filter(|field| field.data_type.remove_nullable() == TableDataType::String)
                         .filter_map(|field| match virtual_fields.get(&field.query_column_id)? {
                             VirtualFieldReadPlan::Direct { slot } => Some(slot.0),
                             _ => None,
-                        });
-                    dictionary_hint_fields(&virtual_data.schema, slots)
-                        .map(|fields| (fields, ratio))
-                });
-                column_chunks_to_record_batch(
-                    &virtual_data.schema,
-                    virtual_data.num_rows,
-                    &columns_chunks,
-                    &virtual_data.compression,
-                    row_selection,
-                    hint,
-                )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let Some(cache) = schema_cache
+                    && let Some((read_schema, field_levels)) = cache.get_or_try_init(
+                        &virtual_data.schema,
+                        &hint_slots,
+                        self.dictionary_ndv_ratio,
+                    )?
+                {
+                    column_chunks_to_record_batch_with_codecs(
+                        &virtual_data.schema,
+                        read_schema,
+                        Some(field_levels),
+                        virtual_data.num_rows,
+                        &columns_chunks,
+                        virtual_data.compression,
+                        |_| virtual_data.compression,
+                        row_selection,
+                    )
+                } else {
+                    let hint = self.dictionary_ndv_ratio.and_then(|ratio| {
+                        dictionary_hint_fields(&virtual_data.schema, hint_slots.iter().copied())
+                            .map(|fields| (fields, ratio))
+                    });
+                    column_chunks_to_record_batch(
+                        &virtual_data.schema,
+                        virtual_data.num_rows,
+                        &columns_chunks,
+                        &virtual_data.compression,
+                        row_selection,
+                        hint,
+                    )
+                }
             })
             .transpose()?;
 
@@ -341,6 +467,11 @@ impl VirtualColumnReader {
             data_block.add_value(value, data_type);
         }
 
+        // Compact sparse StringView/BinaryView/Variant buffers retained from Parquet data pages
+        // when `row_selection` kept only a small subset of the block's rows.
+        if has_row_selection {
+            data_block = data_block.maybe_gc();
+        }
         Ok(data_block)
     }
 }

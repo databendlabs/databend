@@ -101,6 +101,30 @@ impl FuseTable {
         Ok(std::cmp::max(max_threads, max_io_requests))
     }
 
+    pub(crate) fn adjust_io_request_for_plan(
+        &self,
+        ctx: &Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+    ) -> Result<usize> {
+        let base = self.adjust_io_request(ctx)?;
+        if matches!(self.operator.info().scheme(), "fs" | "memory" | "moka") {
+            return Ok(base);
+        }
+        // Narrow remote projections read tiny ranges per block and are TTFB-bound rather than
+        // bandwidth-bound. Scale concurrency smoothly inversely with projected column count,
+        // bounded by memory budget and a safe per-node ceiling (`256`) to stay under object-store
+        // per-prefix rate limits.
+        let projected_cols = plan.schema().num_fields().max(1);
+        let scale = (24 / projected_cols).clamp(1, 4);
+        let max_mem = ctx.get_settings().get_max_memory_usage()?;
+        let mem_cap = if max_mem > 0 {
+            ((max_mem / (64 << 20)) as usize).max(base)
+        } else {
+            256
+        };
+        Ok(base.saturating_mul(scale).min(256).min(mem_cap))
+    }
+
     fn build_data_readers(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -161,7 +185,7 @@ impl FuseTable {
         self.check_format_supported()?;
         let (block_reader, virtual_reader) = self.build_data_readers(ctx.clone(), plan, policy)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
 
         build_fuse_read_transform_pipeline(
             ctx,
@@ -187,7 +211,7 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<()> {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
         self.do_read_data_with_parallelism(
             ctx,
             plan,

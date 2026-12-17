@@ -83,6 +83,9 @@ impl ProcessorAsyncTask {
         };
 
         let processor_id = unsafe { processor.id() };
+        #[cfg(not(debug_assertions))]
+        let processor_name = unsafe { processor.name() };
+        #[cfg(debug_assertions)]
         let processor_name: Arc<str> = unsafe { processor.name() }.into();
         #[cfg(debug_assertions)]
         let poll_processor_name = Arc::clone(&processor_name);

@@ -75,7 +75,7 @@ WHEN NOT MATCHED THEN
     INSERT (id, ver, c1, c2, c3, c4, payload)
     VALUES (s.id, s.ver, s.c1, s.c2, s.c3, s.c4, s.payload)
 ----
-<slt:ignore>MutationManipulate<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
 
 statement ok
 MERGE INTO target_wide t
@@ -118,7 +118,7 @@ ON t.id = s.id
 WHEN MATCHED AND s.ver > t.ver THEN
     UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
 ----
-<slt:ignore>MutationManipulate<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>Filter<slt:ignore>HashJoin<slt:ignore>
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>Filter<slt:ignore>HashJoin<slt:ignore>
 
 statement ok
 MERGE INTO target_wide t
@@ -227,7 +227,7 @@ ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET v = s.v
 WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
 ----
-<slt:ignore>MutationManipulate<slt:ignore>HashJoin<slt:ignore>table: default.db_09_0075_src_rf.narrow_s<slt:ignore>output columns: [id (#0), v (#1)]<slt:ignore>
+<slt:ignore>MutationInPlace<slt:ignore>HashJoin<slt:ignore>table: default.db_09_0075_src_rf.narrow_s<slt:ignore>output columns: [id (#0), v (#1)]<slt:ignore>
 
 statement ok
 MERGE INTO narrow_t t

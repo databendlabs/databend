@@ -593,8 +593,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_mutation_in_place_update", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Experimental: rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -637,6 +637,13 @@ impl DefaultSettings {
                 ("enable_join_runtime_filter", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables runtime filter optimization for JOIN.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_runtime_filter_two_phase_read", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables adaptive two-phase IO for Parquet scans with runtime filters, reading only runtime-filter key columns first and skipping remaining columns on 0-match blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
