@@ -237,6 +237,10 @@ async fn flamegraph(target: PerfTarget, format: FlamegraphFormat) -> poem::Resul
     // Laying out the flamegraphs walks every stack, keep it off the async
     // workers.
     let local_node_id = GlobalConfig::instance().query.node_id.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "on-demand admin flamegraph rendering"
+    )]
     let rendered = databend_common_base::runtime::spawn_blocking(move || {
         render_flamegraphs(&local_node_id, nodes)
     })

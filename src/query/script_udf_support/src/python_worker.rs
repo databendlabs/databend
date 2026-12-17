@@ -498,6 +498,7 @@ impl Worker {
         let directory = match directory {
             Some(template) => {
                 let quota = reservation.clone();
+                #[expect(clippy::disallowed_methods, reason = "blocking temp dir copy")]
                 databend_common_base::runtime::spawn_blocking(move || {
                     // A cancelled startup must not admit unlimited background
                     // dependency copies after dropping its process reservation.

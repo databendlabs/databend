@@ -330,6 +330,10 @@ pub async fn read_rows_via_paimon(warehouse: &str, identifier: &Identifier) -> V
 
 pub async fn paimon_catalog(warehouse: &str) -> PaimonCatalog {
     let info = catalog_info(warehouse);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test creates blocking PaimonCatalog"
+    )]
     databend_common_base::runtime::spawn_blocking(move || PaimonCatalog::try_create(info))
         .await
         .expect("join catalog task")

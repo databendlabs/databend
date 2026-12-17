@@ -1303,6 +1303,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let counter_for_read = counter.clone();
+        #[expect(clippy::disallowed_methods, reason = "test runs blocking load_bounds")]
         databend_common_base::runtime::spawn_blocking(move || {
             let _ = tx.send(counter_for_read.load_bounds());
         });

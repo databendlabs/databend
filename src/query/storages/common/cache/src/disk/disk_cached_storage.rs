@@ -121,6 +121,10 @@ impl DiskCachedStorage {
         let task = {
             let _unlimited = LimitMemGuard::enter_unlimited();
             let objects: Vec<String> = paths.iter().map(|p| self.object_path(p)).collect();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "blocking disk cache file eviction"
+            )]
             databend_common_base::runtime::spawn_blocking(move || {
                 let _unlimited = LimitMemGuard::enter_unlimited();
                 for object in &objects {

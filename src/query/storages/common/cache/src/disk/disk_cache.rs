@@ -360,6 +360,10 @@ impl DiskCache {
             return None;
         };
         let start = Instant::now();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "blocking disk cache read syscall"
+        )]
         let read = spawn_blocking(move || read_entry(path, size as usize)).await;
         counters
             .read_micros

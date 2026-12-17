@@ -1412,6 +1412,7 @@ impl QueryCoordinator {
                 let error = executor.execute().await.err();
                 statistics_sender.shutdown(error.clone()).await;
                 let exchange_manager = query_ctx.get_exchange_manager();
+                #[expect(clippy::disallowed_methods, reason = "query teardown off IO worker")]
                 if let Err(cause) = spawn_blocking(move || {
                     exchange_manager.on_finished_query(&query_id, error);
                 })

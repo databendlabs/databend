@@ -492,6 +492,7 @@ where
     F: FnOnce() -> io::Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    #[expect(clippy::disallowed_methods, reason = "blocking direct-IO file syscall")]
     match spawn_blocking(f).await {
         Ok(res) => res,
         Err(_) => Err(io::Error::other("background task failed")),
