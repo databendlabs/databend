@@ -15,8 +15,6 @@
 #[cfg(debug_assertions)]
 use std::cell::Cell;
 #[cfg(debug_assertions)]
-use std::cell::RefCell;
-#[cfg(debug_assertions)]
 use std::future::Future;
 #[cfg(debug_assertions)]
 use std::panic::Location;
@@ -25,9 +23,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::LazyLock;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, test))]
 use std::sync::atomic::AtomicU64;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, test))]
 use std::sync::atomic::Ordering;
 #[cfg(debug_assertions)]
 use std::task::Context;
@@ -70,14 +68,14 @@ static IO_POLL_THRESHOLDS: LazyLock<IoPollThresholds> = LazyLock::new(|| IoPollT
     ),
 });
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, test))]
 static SLOW_IO_POLL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(debug_assertions)]
 thread_local! {
     static IN_IO_RUNTIME: Cell<bool> = const { Cell::new(false) };
     static IN_IO_POLL_GUARD: Cell<bool> = const { Cell::new(false) };
-    static IO_POLL_DETAIL: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static IO_POLL_HANDLED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -91,7 +89,12 @@ fn parse_ms_env(var: &str, default_ms: Option<u64>) -> Option<Duration> {
         Ok(raw) => match raw.trim().parse::<u64>() {
             Ok(0) => None,
             Ok(ms) => Some(Duration::from_millis(ms)),
-            Err(_) => default_ms.map(Duration::from_millis),
+            Err(_) => {
+                log::warn!(
+                    "Invalid {var}={raw:?} (expected integer milliseconds, 0 to disable); using default {default_ms:?}ms"
+                );
+                default_ms.map(Duration::from_millis)
+            }
         },
         Err(_) => default_ms.map(Duration::from_millis),
     }
@@ -136,19 +139,19 @@ impl IoPollScope {
         if IN_IO_POLL_GUARD.with(|active| active.replace(true)) {
             return None;
         }
-        IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = None);
+        IO_POLL_HANDLED.with(|handled| handled.set(false));
         Some(Self)
     }
 
-    fn take_detail(&self) -> Option<Arc<str>> {
-        IO_POLL_DETAIL.with(|slot| slot.borrow_mut().take())
+    fn was_handled(&self) -> bool {
+        IO_POLL_HANDLED.with(Cell::get)
     }
 }
 
 #[cfg(debug_assertions)]
 impl Drop for IoPollScope {
     fn drop(&mut self) {
-        IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = None);
+        IO_POLL_HANDLED.with(|handled| handled.set(false));
         IN_IO_POLL_GUARD.with(|active| active.set(false));
     }
 }
@@ -202,17 +205,18 @@ impl<F: Future> Future for IoPollGuardFuture<F> {
 
         let start = thread_cpu_time();
         let res = this.inner.poll(cx);
-        let cpu_time = start.and_then(|s| thread_cpu_time().map(|e| e.saturating_sub(s)));
-        let detail = scope.take_detail();
+        let handled = scope.was_handled();
         drop(scope);
 
-        if let Some(cpu_time) = cpu_time {
+        if !handled
+            && let Some(cpu_time) =
+                start.and_then(|s| thread_cpu_time().map(|e| e.saturating_sub(s)))
+        {
             report_slow_io_poll(
                 cpu_time,
                 *this.thresholds,
                 this.slow_polls,
                 this.task_name,
-                detail.as_deref(),
                 this.location,
             );
         }
@@ -222,24 +226,42 @@ impl<F: Future> Future for IoPollGuardFuture<F> {
 }
 
 #[cfg(debug_assertions)]
+fn guard_poll_cpu_with_thresholds<R>(
+    task_name: &str,
+    location: &'static Location<'static>,
+    thresholds: IoPollThresholds,
+    slow_polls: &mut u32,
+    f: impl FnOnce() -> R,
+) -> R {
+    if IN_IO_POLL_GUARD.with(Cell::get) {
+        IO_POLL_HANDLED.with(|handled| handled.set(true));
+    }
+    let start = thread_cpu_time();
+    let res = f();
+    if let Some(cpu_time) = start.and_then(|s| thread_cpu_time().map(|e| e.saturating_sub(s))) {
+        report_slow_io_poll(cpu_time, thresholds, slow_polls, task_name, location);
+    }
+    res
+}
+
+#[cfg(debug_assertions)]
 fn report_slow_io_poll(
     cpu_time: Duration,
     thresholds: IoPollThresholds,
     slow_polls: &mut u32,
     task_name: &str,
-    detail: Option<&str>,
     location: &'static Location<'static>,
 ) {
     if let Some(panic_threshold) = thresholds.panic
         && cpu_time >= panic_threshold
     {
+        #[cfg(test)]
         SLOW_IO_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
         panic!(
-            "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, panic_threshold_ms={}, task={:?}, detail={:?}, location={}",
+            "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, panic_threshold_ms={}, task={:?}, location={}",
             cpu_time.as_secs_f64() * 1000.0,
             panic_threshold.as_millis(),
             task_name,
-            detail.unwrap_or("-"),
             location,
         );
     }
@@ -247,16 +269,16 @@ fn report_slow_io_poll(
     if let Some(warn_threshold) = thresholds.warn
         && cpu_time >= warn_threshold
     {
+        #[cfg(test)]
         SLOW_IO_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
         *slow_polls = slow_polls.saturating_add(1);
         if slow_polls.is_power_of_two() {
             log::warn!(
-                "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, threshold_ms={}, slow_polls={}, task={:?}, detail={:?}, location={}",
+                "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, threshold_ms={}, slow_polls={}, task={:?}, location={}",
                 cpu_time.as_secs_f64() * 1000.0,
                 warn_threshold.as_millis(),
                 *slow_polls,
                 task_name,
-                detail.unwrap_or("-"),
                 location,
             );
         }
@@ -334,16 +356,31 @@ impl GlobalIORuntime {
         let _ = operation;
     }
 
-    /// Attaches a human-readable detail label (such as a pipeline processor name) to the
-    /// active `GlobalIORuntime` poll in debug/CI builds.
+    /// Guards a single synchronous poll closure on `GlobalIORuntime` (`IO-worker`) in
+    /// debug/CI builds and warns/panics if its thread CPU time exceeds the configured budget.
+    ///
+    /// Task harnesses that catch panics around `inner.poll(cx)` (such as `ProcessorAsyncTask`)
+    /// call this inside their `catch_unwind` so a budget overrun becomes a query error instead
+    /// of unwinding past the harness. The outer `IoPollGuardFuture` skips re-reporting a poll
+    /// already handled here.
     #[inline]
-    pub fn set_poll_detail(detail: &Arc<str>) {
+    #[track_caller]
+    pub fn guard_poll_cpu<R>(task_name: &str, slow_polls: &mut u32, f: impl FnOnce() -> R) -> R {
         #[cfg(debug_assertions)]
-        if IN_IO_POLL_GUARD.with(Cell::get) {
-            IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = Some(Arc::clone(detail)));
+        {
+            let thresholds = *IO_POLL_THRESHOLDS;
+            if (thresholds.warn.is_some() || thresholds.panic.is_some())
+                && IN_IO_RUNTIME.with(Cell::get)
+            {
+                let location = Location::caller();
+                return guard_poll_cpu_with_thresholds(
+                    task_name, location, thresholds, slow_polls, f,
+                );
+            }
         }
         #[cfg(not(debug_assertions))]
-        let _ = detail;
+        let _ = (task_name, slow_polls);
+        f()
     }
 }
 
@@ -518,16 +555,14 @@ mod tests {
         })?;
         assert!(SLOW_IO_POLL_COUNT.load(Ordering::Relaxed) > before);
 
-        // 4. Panic threshold panics with task name, processor detail, and spawn location.
+        // 4. Panic threshold panics with task name and spawn location.
         let err = io_rt.block_on(async {
             let loc = Location::caller();
-            let detail: Arc<str> = Arc::from("TestAsyncProcessor");
             #[expect(clippy::disallowed_methods)]
             let join_err = io_rt
                 .inner()
                 .spawn(IoPollGuardFuture::with_thresholds(
                     async move {
-                        GlobalIORuntime::set_poll_detail(&detail);
                         burn_thread_cpu(Duration::from_millis(10));
                     },
                     "io-panic-task".to_string(),
@@ -545,20 +580,59 @@ mod tests {
         })?;
         assert!(err.contains("GlobalIORuntime"), "{err}");
         assert!(err.contains("io-panic-task"), "{err}");
-        assert!(err.contains("TestAsyncProcessor"), "{err}");
         assert!(err.contains("global_runtime.rs"), "{err}");
 
-        // 5. Inner poll panic cleans up TLS scope/detail on unwind on the same IO-worker thread.
+        // 5. Inner `guard_poll_cpu` inside `catch_unwind` turns both Ready and Pending overruns
+        // into caught errors and suppresses duplicate panics from the outer `IoPollGuardFuture`.
+        io_rt.block_on(async {
+            let loc = Location::caller();
+            #[expect(clippy::disallowed_methods)]
+            io_rt
+                .inner()
+                .spawn(IoPollGuardFuture::with_thresholds(
+                    async move {
+                        let mut slow_polls = 0u32;
+                        for is_ready in [true, false] {
+                            let res = crate::runtime::catch_unwind(|| {
+                                guard_poll_cpu_with_thresholds(
+                                    "SlowAsyncProcessor",
+                                    loc,
+                                    panic_on_5ms,
+                                    &mut slow_polls,
+                                    || {
+                                        burn_thread_cpu(Duration::from_millis(10));
+                                        if is_ready {
+                                            Poll::Ready(())
+                                        } else {
+                                            Poll::Pending
+                                        }
+                                    },
+                                )
+                            });
+                            let msg = res.expect_err("expected caught panic").message();
+                            assert!(msg.contains("Long poll on GlobalIORuntime"), "{msg}");
+                            assert!(msg.contains("SlowAsyncProcessor"), "{msg}");
+                        }
+                    },
+                    "outer-detached-task".to_string(),
+                    loc,
+                    panic_on_5ms,
+                ))
+                .await
+                .unwrap();
+            Ok::<_, databend_common_exception::ErrorCode>(())
+        })?;
+
+        // 6. Inner poll panic cleans up TLS scope/handled flags on unwind on the same IO-worker.
         io_rt.block_on(async {
             let loc = Location::caller();
             #[expect(clippy::disallowed_methods)]
             io_rt
                 .inner()
                 .spawn(async move {
-                    let detail: Arc<str> = Arc::from("PanickingProcessor");
                     let mut fut = std::pin::pin!(IoPollGuardFuture::with_thresholds(
                         async move {
-                            GlobalIORuntime::set_poll_detail(&detail);
+                            IO_POLL_HANDLED.with(|handled| handled.set(true));
                             panic!("inner poll boom");
                         },
                         "io-unwind-task".to_string(),
@@ -572,7 +646,7 @@ mod tests {
                     });
                     assert!(res.is_err());
                     assert!(!IN_IO_POLL_GUARD.with(Cell::get));
-                    assert!(IO_POLL_DETAIL.with(|slot| slot.borrow().is_none()));
+                    assert!(!IO_POLL_HANDLED.with(Cell::get));
                 })
                 .await
                 .unwrap();
