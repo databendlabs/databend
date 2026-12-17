@@ -50,13 +50,6 @@ ALTER TABLE policy_ddl_t MODIFY COLUMN other SET MASKING POLICY policy_ddl_mask
 statement error Computed column 'virt' cannot depend on masked column 'source_v'
 ALTER TABLE policy_ddl_t MODIFY COLUMN source_v SET MASKING POLICY policy_ddl_mask
 
-# ADD COLUMN can reference an existing computed column. Check the outer column first.
-statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN nested STRING AS (virt) STORED FIRST
-
-statement error Computed column 'nested' cannot depend on masked column 'source_v'
-ALTER TABLE policy_ddl_t MODIFY COLUMN source_v SET MASKING POLICY policy_ddl_mask
-
 statement error Cannot bind a security policy to computed column
 ALTER TABLE policy_ddl_t MODIFY COLUMN virt SET MASKING POLICY policy_ddl_mask
 

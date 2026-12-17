@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::is_temp_table_by_table_info;
@@ -98,7 +97,6 @@ pub(crate) fn check_policy_column(field: &TableField) -> Result<()> {
     Ok(())
 }
 
-/// ALTER TABLE ADD COLUMN can reference existing computed columns, unlike CREATE TABLE.
 pub(crate) fn check_computed_mask_dependencies(
     ctx: Arc<dyn TableContext>,
     schema: &TableSchema,
@@ -109,27 +107,15 @@ pub(crate) fn check_computed_mask_dependencies(
         return Ok(());
     };
     let data_schema = Arc::new(DataSchema::from(schema));
-    let mut pending = vec![sql];
-    let mut visited = HashSet::new();
-    while let Some(sql) = pending.pop() {
-        let expr = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
-        for &index in expr.column_refs().keys() {
-            if !visited.insert(index) {
-                continue;
-            }
-            let input = schema.field(index);
-            if is_masked(input) {
-                return Err(ErrorCode::AlterTableError(format!(
-                    "Computed column '{}' cannot depend on masked column '{}'",
-                    field.name(),
-                    input.name()
-                )));
-            }
-            if let Some(ComputedExpr::Virtual(expr) | ComputedExpr::Stored(expr)) =
-                input.computed_expr()
-            {
-                pending.push(expr);
-            }
+    let expr = parse_computed_field_index_expr(ctx, data_schema, sql)?;
+    for &index in expr.column_refs().keys() {
+        let input = schema.field(index);
+        if is_masked(input) {
+            return Err(ErrorCode::AlterTableError(format!(
+                "Computed column '{}' cannot depend on masked column '{}'",
+                field.name(),
+                input.name()
+            )));
         }
     }
     Ok(())

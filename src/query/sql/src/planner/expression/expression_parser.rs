@@ -393,6 +393,10 @@ pub fn parse_computed_expr_to_string(
     let mut bind_context = BindContext::new();
     let mut metadata = Metadata::default();
     for field in table_schema.fields().iter() {
+        // ALTER TABLE supplies the full schema. Only expose base columns, as in CREATE TABLE.
+        if field.computed_expr().is_some() {
+            continue;
+        }
         let column_index = metadata.add_base_table_column(
             field.name().clone(),
             field.data_type().clone(),
