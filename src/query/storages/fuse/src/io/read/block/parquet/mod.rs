@@ -166,12 +166,24 @@ impl BlockReader {
         selection: Option<&RowSelection>,
         field_levels: Option<&mut FieldLevelsCache>,
     ) -> databend_common_exception::Result<DataBlock> {
-        self.deserialize_parquet_files(
+        self.deserialize_part_with_ignored(part, column_chunks, selection, field_levels, None)
+    }
+
+    pub fn deserialize_part_with_ignored(
+        &self,
+        part: &FuseBlockPartInfo,
+        column_chunks: HashMap<ColumnId, DataItem>,
+        selection: Option<&RowSelection>,
+        field_levels: Option<&mut FieldLevelsCache>,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
+    ) -> databend_common_exception::Result<DataBlock> {
+        self.deserialize_parquet_files_with_ignored(
             part.nums_rows,
             &part.data_files(),
             column_chunks,
             selection,
             field_levels,
+            ignored_column_ids,
         )
     }
 
@@ -203,6 +215,25 @@ impl BlockReader {
         selection: Option<&RowSelection>,
         field_levels: Option<&mut FieldLevelsCache>,
     ) -> databend_common_exception::Result<DataBlock> {
+        self.deserialize_parquet_files_with_ignored(
+            num_rows,
+            files,
+            column_chunks,
+            selection,
+            field_levels,
+            None,
+        )
+    }
+
+    fn deserialize_parquet_files_with_ignored(
+        &self,
+        num_rows: usize,
+        files: &[BlockDataFile<'_>],
+        column_chunks: HashMap<ColumnId, DataItem>,
+        selection: Option<&RowSelection>,
+        field_levels: Option<&mut FieldLevelsCache>,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
+    ) -> databend_common_exception::Result<DataBlock> {
         let files = DataFileLookup::new(files);
         let result_rows = selection.map(|s| s.selected_rows).unwrap_or(num_rows);
         // If projection is empty, return a DataBlock with the appropriate row count but no columns
@@ -217,7 +248,12 @@ impl BlockReader {
         let missing_stored = self
             .stored_fallback
             .as_deref()
-            .map(|fb| fb.missing_targets(|id| files.contains_column(*id)))
+            .map(|fb| {
+                fb.missing_targets(|id| {
+                    files.contains_column(*id)
+                        || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
+                })
+            })
             .unwrap_or_default();
         let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
             (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
@@ -297,10 +333,29 @@ impl BlockReader {
     pub(crate) fn parquet_batches(
         self: &Arc<Self>,
         part: &FuseBlockPartInfo,
+        column_chunks: HashMap<ColumnId, Buffer>,
+        selection: Option<&RowSelection>,
+        batch_rows: usize,
+        field_levels: &mut FieldLevelsCache,
+    ) -> databend_common_exception::Result<ParquetBatches> {
+        self.parquet_batches_with_ignored(
+            part,
+            column_chunks,
+            selection,
+            batch_rows,
+            field_levels,
+            None,
+        )
+    }
+
+    pub(crate) fn parquet_batches_with_ignored(
+        self: &Arc<Self>,
+        part: &FuseBlockPartInfo,
         mut column_chunks: HashMap<ColumnId, Buffer>,
         selection: Option<&RowSelection>,
         batch_rows: usize,
         field_levels: &mut FieldLevelsCache,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
     ) -> databend_common_exception::Result<ParquetBatches> {
         debug_assert!(self.column_encodings.is_empty());
         let data_files = part.data_files();
@@ -309,7 +364,12 @@ impl BlockReader {
         let missing_stored = self
             .stored_fallback
             .as_deref()
-            .map(|fb| fb.missing_targets(|id| files.contains_column(*id)))
+            .map(|fb| {
+                fb.missing_targets(|id| {
+                    files.contains_column(*id)
+                        || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
+                })
+            })
             .unwrap_or_default();
         let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
             (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),

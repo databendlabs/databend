@@ -272,13 +272,13 @@ ALTER TABLE t1 ADD COLUMN s_unmat BIGINT AS (id * 10) STORED
 statement ok
 SET enable_mutation_in_place_update = 1
 
-query I
+query II
 MERGE INTO t1 USING (SELECT 1 AS id, 'updated_note' AS note UNION ALL SELECT 8, 'inserted_note') src
 ON t1.id = src.id
 WHEN MATCHED THEN UPDATE SET t1.note = src.note
 WHEN NOT MATCHED THEN INSERT (id, dt, payload, note) VALUES (src.id, '2026-01-05', '{"k": "omega", "v": 80}', src.note)
 ----
-2
+1 1
 
 statement ok
 UPDATE t1 SET note = 'u2' WHERE id = 2
@@ -526,6 +526,69 @@ SELECT id, k FROM t_bloom_subset ORDER BY id
 ----
 1 p
 2 q
+
+## 11. Pre-ADD virtual sidecar + newly added STORED VARIANT (bypass stale sidecar) and
+## post-ADD virtual sidecar covering an unmaterialized NOT NULL STORED VARIANT.
+statement ok
+CREATE TABLE t_vc_pre_add (
+    id INT,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_pre_add VALUES
+    (1, '{"a": "v1"}'),
+    (2, '{"a": "v2"}')
+
+query I
+REFRESH VIRTUAL COLUMN ON t_vc_pre_add
+----
+1
+
+statement ok
+ALTER TABLE t_vc_pre_add ADD COLUMN derived VARIANT AS (payload) STORED
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+query I
+REFRESH STORED COLUMN derived ON t_vc_pre_add
+----
+1
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+statement ok
+CREATE TABLE t_vc_unmat_stored_var (
+    id INT,
+    s STRING NOT NULL
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_unmat_stored_var VALUES
+    (1, '{"a": "u1"}'),
+    (2, '{"a": "u2"}')
+
+statement ok
+ALTER TABLE t_vc_unmat_stored_var ADD COLUMN v VARIANT NOT NULL AS (parse_json(s)) STORED
+
+query I
+REFRESH VIRTUAL COLUMN ON t_vc_unmat_stored_var
+----
+1
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_unmat_stored_var ORDER BY id
+----
+1 u1
+2 u2
 
 statement ok
 USE default

@@ -683,11 +683,30 @@ impl ReadState {
 
     pub fn deserialize_and_filter(
         &mut self,
+        columns_chunks: HashMap<ColumnId, DataItem>,
+        part: &FuseBlockPartInfo,
+        no_output_columns: bool,
+        condition: Option<&CachedCondition>,
+        io_skipped: bool,
+    ) -> Result<ReadStateOutput> {
+        self.deserialize_and_filter_with_ignored(
+            columns_chunks,
+            part,
+            no_output_columns,
+            condition,
+            io_skipped,
+            None,
+        )
+    }
+
+    pub fn deserialize_and_filter_with_ignored(
+        &mut self,
         mut columns_chunks: HashMap<ColumnId, DataItem>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
         io_skipped: bool,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
     ) -> Result<ReadStateOutput> {
         // The condition cache entry of the block, looked up before it was read: the rows where
         // the filter can select rows, or exactly the rows it selects. Without an entry of the
@@ -735,12 +754,13 @@ impl ReadState {
         {
             match into_raw_chunks(pre_columns_chunks) {
                 Ok(pre_chunks) => {
-                    let mut batches = self.pre_reader.parquet_batches(
+                    let mut batches = self.pre_reader.parquet_batches_with_ignored(
                         part,
                         pre_chunks,
                         None,
                         MIN_BATCH_ROWS,
                         &mut self.pre_field_levels,
+                        ignored_column_ids,
                     )?;
                     let mut bytes = 0;
                     let mut bits = MutableBitmap::with_capacity(part.nums_rows);
@@ -798,7 +818,14 @@ impl ReadState {
                     selection,
                     retained,
                     bytes,
-                } = filter_early_stage(early, part, chunks, cached_rows.as_ref(), exact)?;
+                } = filter_early_stage(
+                    early,
+                    part,
+                    chunks,
+                    cached_rows.as_ref(),
+                    exact,
+                    ignored_column_ids,
+                )?;
                 scan_stats.bytes += bytes;
                 (Some(selection), retained)
             }
@@ -843,6 +870,7 @@ impl ReadState {
             self.prewhere_selectivity_threshold,
             &mut scan_stats.bytes,
             &mut self.pre_field_levels,
+            ignored_column_ids,
         )?;
 
         if let Some(retained) = retained_early {
@@ -931,6 +959,7 @@ impl ReadState {
             self.prewhere_selectivity_threshold,
             &mut scan_stats.bytes,
             &mut self.remain_field_levels,
+            ignored_column_ids,
         )?;
         let data_block = match &self.plan {
             ReadPlan::Empty => DataBlock::empty_with_rows(remain_block.num_rows()),
@@ -1234,13 +1263,15 @@ fn run_early_stage_batches(
     pruned: Option<&Bitmap>,
     decode_batch_rows: usize,
     coalesce_rows: Option<usize>,
+    ignored_column_ids: Option<&HashSet<ColumnId>>,
 ) -> Result<EarlyBatchesOutput> {
-    let mut batches = early.reader.parquet_batches(
+    let mut batches = early.reader.parquet_batches_with_ignored(
         part,
         chunks,
         None,
         decode_batch_rows,
         &mut early.field_levels,
+        ignored_column_ids,
     )?;
     let mut bytes = 0;
     let mut bits = MutableBitmap::with_capacity(part.nums_rows);
@@ -1281,14 +1312,16 @@ fn filter_early_stage(
     mut chunks: HashMap<ColumnId, DataItem>,
     candidates: Option<&Bitmap>,
     exact: bool,
+    ignored_column_ids: Option<&HashSet<ColumnId>>,
 ) -> Result<EarlyStageOutput> {
     if let Some(candidates) = candidates {
         let raw_bytes = raw_bytes_of_chunks(&chunks);
-        let block = early.reader.deserialize_part(
+        let block = early.reader.deserialize_part_with_ignored(
             part,
             chunks,
             Some(&RowSelection::from(candidates)),
             Some(&mut early.field_levels),
+            ignored_column_ids,
         )?;
         let block = block.maybe_gc();
         let bytes = estimate_block_bytes(
@@ -1335,6 +1368,7 @@ fn filter_early_stage(
                     pruned.as_ref(),
                     MIN_BATCH_ROWS,
                     None,
+                    ignored_column_ids,
                 )?;
                 let retained = retained
                     .map(BlockQueue::into_concat_block)
@@ -1349,9 +1383,13 @@ fn filter_early_stage(
             Err(whole) => chunks = whole,
         }
     }
-    let block = early
-        .reader
-        .deserialize_part(part, chunks, None, Some(&mut early.field_levels))?;
+    let block = early.reader.deserialize_part_with_ignored(
+        part,
+        chunks,
+        None,
+        Some(&mut early.field_levels),
+        ignored_column_ids,
+    )?;
     let bytes = block.memory_size();
     let bitmap: Bitmap = early.filter.select_to_bitmap(&block)?.into();
     let bitmap = and_selection(Some(bitmap), pruned).unwrap();
@@ -1414,6 +1452,7 @@ fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
 /// Decodes `chunks` for the rows `selection` sets and adds the bytes of the whole block to
 /// `bytes`. A selective enough selection is pushed down to the decoder; otherwise the block is
 /// decoded and then filtered.
+#[allow(clippy::too_many_arguments)]
 fn deserialize_selected(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
@@ -1422,16 +1461,18 @@ fn deserialize_selected(
     threshold: u64,
     bytes: &mut usize,
     field_levels: &mut FieldLevelsCache,
+    ignored_column_ids: Option<&HashSet<ColumnId>>,
 ) -> Result<DataBlock> {
     if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
         let raw_bytes = raw_bytes_of_chunks(&chunks);
-        let block = reader.deserialize_part(
+        let block = reader.deserialize_part_with_ignored(
             part,
             chunks,
             Some(&RowSelection::from(selection)),
             Some(field_levels),
+            ignored_column_ids,
         )?;
         let block = block.maybe_gc();
         *bytes += estimate_block_bytes(
@@ -1442,7 +1483,13 @@ fn deserialize_selected(
         );
         return Ok(block);
     }
-    let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
+    let block = reader.deserialize_part_with_ignored(
+        part,
+        chunks,
+        None,
+        Some(field_levels),
+        ignored_column_ids,
+    )?;
     *bytes += block.memory_size();
     match selection {
         Some(selection) => block.filter_with_bitmap(selection),
@@ -1616,6 +1663,7 @@ fn start_pre_stage(
             index_selection.as_ref(),
             decode_batch_rows,
             Some(batch_rows),
+            None,
         )?;
         if selection.null_count() == selection.len() {
             return Ok(PreStageStart::Empty {

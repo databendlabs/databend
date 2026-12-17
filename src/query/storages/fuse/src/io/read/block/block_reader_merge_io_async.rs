@@ -84,14 +84,16 @@ impl BlockReadContext {
             Some(_) => &io_plan.adjusted_ignore,
             None => ignore_column_ids,
         };
-        self.read_files_with_filter(
-            settings,
-            files,
-            effective_ignore,
-            None,
-            &io_plan.extra_columns,
-        )
-        .await
+        let res = self
+            .read_files_with_filter(
+                settings,
+                files,
+                effective_ignore,
+                None,
+                &io_plan.extra_columns,
+            )
+            .await?;
+        Ok(res.with_ignored_column_ids(effective_ignore.clone()))
     }
 
     /// Reads only the leaf columns in `only_column_ids` from each of `files` at the same time.
