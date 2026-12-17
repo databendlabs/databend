@@ -64,7 +64,7 @@ use databend_common_meta_app::tenant::TenantQuota;
 use databend_common_proto_conv::FromToProto;
 use databend_meta::types::Cmd;
 use databend_meta::types::Operation;
-use databend_meta::types::txn_op::Request;
+use databend_meta::types::txn_request::txn_op::Request;
 
 fn decode_as<T>(bytes: &[u8]) -> Result<String, String>
 where
@@ -190,7 +190,11 @@ fn format_put_meta(expire_at: Option<u64>, ttl_ms: Option<u64>) -> String {
 }
 
 /// Decode a single TxnOp, returning a formatted line if it contains a value.
-fn decode_txn_op(prefix: &str, idx: usize, op: &databend_meta::types::TxnOp) -> Option<String> {
+fn decode_txn_op(
+    prefix: &str,
+    idx: usize,
+    op: &databend_meta::types::txn_request::TxnOp,
+) -> Option<String> {
     match &op.request {
         Some(Request::Put(put)) => {
             let decoded = decode_pb_value(&put.key, &put.value);
@@ -267,7 +271,11 @@ pub fn raw_cmd_values(cmd: &Cmd) -> Vec<String> {
 }
 
 /// Extract raw bytes from a single TxnOp, returning a formatted line if it contains a value.
-fn raw_txn_op(prefix: &str, idx: usize, op: &databend_meta::types::TxnOp) -> Option<String> {
+fn raw_txn_op(
+    prefix: &str,
+    idx: usize,
+    op: &databend_meta::types::txn_request::TxnOp,
+) -> Option<String> {
     match &op.request {
         Some(Request::Put(put)) => Some(format!(
             "    {prefix}[{idx}].put {key} raw:\n      {}",
@@ -327,8 +335,10 @@ pub fn decode_cmd_values(cmd: &Cmd) -> Vec<String> {
 mod tests {
     use databend_common_meta_api::kv_pb_api;
     use databend_common_proto_conv::FromToProto;
-    use databend_meta::types::TxnOp;
-    use databend_meta::types::TxnRequest;
+    use databend_meta::grpc_types::txn_request_from_pb;
+    use databend_meta::protobuf::TxnOp;
+    use databend_meta::protobuf::TxnRequest;
+    use databend_meta::protobuf::txn_op::Request;
 
     use super::*;
 
@@ -494,7 +504,7 @@ mod tests {
     fn test_cmd_txn_single_if_then_put() {
         let buf = encode_pb(&DatabaseMeta::default());
         let txn = TxnRequest::new(vec![], vec![TxnOp::put("__fd_database_by_id/1", buf)]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
 
         let got = normalize_timestamps(&lines[0]);
@@ -512,7 +522,7 @@ mod tests {
         let buf = encode_pb(&DatabaseMeta::default());
         let txn = TxnRequest::new(vec![], vec![])
             .with_else(vec![TxnOp::put("__fd_database_by_id/2", buf)]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
 
         let got = normalize_timestamps(&lines[0]);
@@ -533,7 +543,7 @@ mod tests {
             TxnOp::put("__fd_database_by_id/10", db_buf),
             TxnOp::put("__fd_table_by_id/20", tbl_buf),
         ]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 2);
 
         let got0 = normalize_timestamps(&lines[0]);
@@ -562,7 +572,7 @@ mod tests {
         let txn = TxnRequest::new(vec![], vec![TxnOp::put("__fd_database_by_id/1", db_buf)])
             .with_else(vec![TxnOp::put("__fd_db_id_list/2", list_buf)]);
 
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 2);
 
         let got0 = normalize_timestamps(&lines[0]);
@@ -587,7 +597,7 @@ mod tests {
             TxnOp::delete("__fd_database_by_id/2"),
         ]);
         assert_eq!(
-            decode_cmd_values(&Cmd::Transaction(txn)),
+            decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn))),
             Vec::<String>::new()
         );
     }
@@ -600,7 +610,7 @@ mod tests {
             TxnOp::put("__fd_database_by_id/2", db_buf),
             TxnOp::delete("__fd_database_by_id/3"),
         ]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         // Only the put at index 1 produces output
         assert_eq!(lines.len(), 1);
 
@@ -618,7 +628,7 @@ mod tests {
     fn test_cmd_txn_empty() {
         let txn = TxnRequest::new(vec![], vec![]);
         assert_eq!(
-            decode_cmd_values(&Cmd::Transaction(txn)),
+            decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn))),
             Vec::<String>::new()
         );
     }
@@ -626,7 +636,7 @@ mod tests {
     #[test]
     fn test_cmd_txn_put_with_unknown_prefix() {
         let txn = TxnRequest::new(vec![], vec![TxnOp::put("__unknown/key", vec![1, 2])]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -646,7 +656,7 @@ mod tests {
             buf,
             Some(Duration::from_secs(60)),
         )]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -659,10 +669,10 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_put_with_expire_at() {
-        use databend_meta::types::protobuf::TxnPutRequest;
+        use databend_meta::protobuf::TxnPutRequest;
 
         let buf = encode_pb(&DbIdList::default());
-        let op = databend_meta::types::TxnOp {
+        let op = TxnOp {
             request: Some(Request::Put(TxnPutRequest {
                 key: "__fd_db_id_list/1".to_string(),
                 value: buf,
@@ -673,7 +683,7 @@ mod tests {
             })),
         };
         let txn = TxnRequest::new(vec![], vec![op]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -686,10 +696,10 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_put_with_both_expire_at_and_ttl() {
-        use databend_meta::types::protobuf::TxnPutRequest;
+        use databend_meta::protobuf::TxnPutRequest;
 
         let buf = encode_pb(&DbIdList::default());
-        let op = databend_meta::types::TxnOp {
+        let op = TxnOp {
             request: Some(Request::Put(TxnPutRequest {
                 key: "__fd_db_id_list/1".to_string(),
                 value: buf,
@@ -700,7 +710,7 @@ mod tests {
             })),
         };
         let txn = TxnRequest::new(vec![], vec![op]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -721,7 +731,7 @@ mod tests {
             "__seq/db",
             buf,
         )]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -734,10 +744,10 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_put_sequential_with_ttl() {
-        use databend_meta::types::protobuf::PutSequential;
+        use databend_meta::protobuf::PutSequential;
 
         let buf = encode_pb(&DbIdList::default());
-        let op = databend_meta::types::TxnOp {
+        let op = TxnOp {
             request: Some(Request::PutSequential(PutSequential {
                 prefix: "__fd_db_id_list/".to_string(),
                 sequence_key: "__seq/db".to_string(),
@@ -747,7 +757,7 @@ mod tests {
             })),
         };
         let txn = TxnRequest::new(vec![], vec![op]);
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -762,8 +772,8 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_operations_branch_with_put() {
-        use databend_meta::types::protobuf::BooleanExpression;
-        use databend_meta::types::protobuf::TxnCondition;
+        use databend_meta::protobuf::BooleanExpression;
+        use databend_meta::protobuf::TxnCondition;
 
         let buf = encode_pb(&DbIdList::default());
         let txn = TxnRequest::new(vec![], vec![]).push_branch(
@@ -772,7 +782,7 @@ mod tests {
             ])),
             vec![TxnOp::put("__fd_db_id_list/5", buf)],
         );
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -785,8 +795,8 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_operations_multiple_branches() {
-        use databend_meta::types::protobuf::BooleanExpression;
-        use databend_meta::types::protobuf::TxnCondition;
+        use databend_meta::protobuf::BooleanExpression;
+        use databend_meta::protobuf::TxnCondition;
 
         let db_buf = encode_pb(&DatabaseMeta::default());
         let list_buf = encode_pb(&DbIdList::default());
@@ -808,7 +818,7 @@ mod tests {
                 ],
             );
 
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 2);
 
         assert_eq!(
@@ -830,8 +840,8 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_operations_and_if_then_and_else_then() {
-        use databend_meta::types::protobuf::BooleanExpression;
-        use databend_meta::types::protobuf::TxnCondition;
+        use databend_meta::protobuf::BooleanExpression;
+        use databend_meta::protobuf::TxnCondition;
 
         let buf1 = encode_pb(&DbIdList::default());
         let buf2 = encode_pb(&DbIdList::default());
@@ -849,7 +859,7 @@ mod tests {
             vec![TxnOp::put("__fd_db_id_list/ops", buf1)],
         );
 
-        let lines = decode_cmd_values(&Cmd::Transaction(txn));
+        let lines = decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         // operations first, then if_then, then else_then
         assert_eq!(lines.len(), 3);
         assert_eq!(
@@ -870,16 +880,16 @@ mod tests {
 
     #[test]
     fn test_cmd_txn_delete_by_prefix_skipped() {
-        use databend_meta::types::protobuf::TxnDeleteByPrefixRequest;
+        use databend_meta::protobuf::TxnDeleteByPrefixRequest;
 
-        let op = databend_meta::types::TxnOp {
+        let op = TxnOp {
             request: Some(Request::DeleteByPrefix(TxnDeleteByPrefixRequest {
                 prefix: "__fd_database_by_id/".to_string(),
             })),
         };
         let txn = TxnRequest::new(vec![], vec![op]);
         assert_eq!(
-            decode_cmd_values(&Cmd::Transaction(txn)),
+            decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn))),
             Vec::<String>::new()
         );
     }
@@ -889,7 +899,7 @@ mod tests {
         let op = TxnOp::fetch_add_u64("__fd_sequence/auto_inc", 1);
         let txn = TxnRequest::new(vec![], vec![op]);
         assert_eq!(
-            decode_cmd_values(&Cmd::Transaction(txn)),
+            decode_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn))),
             Vec::<String>::new()
         );
     }
@@ -935,7 +945,7 @@ mod tests {
     fn test_raw_cmd_txn_put() {
         let bytes = vec![1, 2, 3, 4, 5];
         let txn = TxnRequest::new(vec![], vec![TxnOp::put("__fd_database_by_id/1", bytes)]);
-        let lines = raw_cmd_values(&Cmd::Transaction(txn));
+        let lines = raw_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -948,7 +958,7 @@ mod tests {
         let bytes = vec![7, 8];
         let txn =
             TxnRequest::new(vec![], vec![]).with_else(vec![TxnOp::put("__fd_db_id_list/2", bytes)]);
-        let lines = raw_cmd_values(&Cmd::Transaction(txn));
+        let lines = raw_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn)));
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0],
@@ -962,7 +972,10 @@ mod tests {
             TxnOp::get("__fd_database_by_id/1"),
             TxnOp::delete("__fd_database_by_id/2"),
         ]);
-        assert_eq!(raw_cmd_values(&Cmd::Transaction(txn)), Vec::<String>::new());
+        assert_eq!(
+            raw_cmd_values(&Cmd::Transaction(txn_request_from_pb(txn))),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
