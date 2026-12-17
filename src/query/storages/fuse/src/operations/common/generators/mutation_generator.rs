@@ -180,6 +180,22 @@ impl SnapshotGenerator for MutationGenerator {
                 new_summary.virtual_segment_schema = None;
                 new_summary.virtual_col_stats = None;
                 new_summary.spatial_stats = None;
+                if !self.expected_stored_columns.is_empty() {
+                    // Refreshing (especially with `OVERWRITE`) can replace stored column values
+                    // whose snapshot-level `col_stats` (min/max/sum) are not recomputed by
+                    // `RefreshSegmentChange`; drop those entries so snapshot-level folding and
+                    // pruning never read stale statistics.
+                    let schema = table_info.schema();
+                    for &(col_id, _) in &self.expected_stored_columns {
+                        if let Some(field) =
+                            schema.fields().iter().find(|f| f.column_id() == col_id)
+                        {
+                            for leaf_id in field.leaf_column_ids() {
+                                new_summary.col_stats.remove(&leaf_id);
+                            }
+                        }
+                    }
+                }
                 for (latest_pos, change) in surviving {
                     new_segments[latest_pos] = change.location.clone();
                     change.apply_to(&mut new_summary);
