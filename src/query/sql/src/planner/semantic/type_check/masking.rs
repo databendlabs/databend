@@ -20,10 +20,16 @@
 //! column of a table is the column of the table, `(table_index, column_id)`,
 //! in the metadata, whose table records the policy attached to the column and
 //! the columns, by id, of its USING clause, and each of those is the input
-//! column with the symbol of that column. A binding may name a column as its
-//! table alias renames it, as in `FROM t AS u(x, y)`, which changes nothing.
+//! column with the symbol of that column, or, for a virtual computed column,
+//! its expression over the columns of the table, unmasked. A binding may name
+//! a column as its table alias renames it, as in `FROM t AS u(x, y)`, which
+//! changes nothing.
+
+use std::sync::Arc;
 
 use databend_common_ast::parser::Dialect;
+use databend_common_ast::parser::parse_expr;
+use databend_common_ast::parser::tokenize_sql;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
@@ -32,6 +38,7 @@ use databend_common_expression::types::DataType;
 use super::AstPool;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::DefinitionArgument;
 use super::definition::DefinitionSignature;
 use super::resolve_names::ImplicitParam;
 use crate::ColumnBinding;
@@ -49,6 +56,16 @@ use crate::plans::ScalarExpr;
 pub(super) static MASKING_POLICY_NAMES: NameResolutionContext = NameResolutionContext {
     unquoted_ident_case_sensitive: false,
     quoted_ident_case_sensitive: false,
+    deny_column_reference: false,
+};
+
+/// How the lambda parameters of the expression of a virtual computed column
+/// are normalized where a masking policy reads it, see
+/// `TypeChecker::masked_table_argument`: as the expression was normalized
+/// when the column was created, see `parse_computed_expr_to_string`.
+static COMPUTED_NAMES: NameResolutionContext = NameResolutionContext {
+    unquoted_ident_case_sensitive: false,
+    quoted_ident_case_sensitive: true,
     deny_column_reference: false,
 };
 
@@ -167,17 +184,80 @@ where A: TypeCheckAdapter
             signature = signature.with_implicit_params(self.session_names.clone());
         }
         let definition = self.lower_definition(&ast_pool, &cached.expr, signature)?;
-        let mut arguments = policy.using_columns[..cached.args.len()]
-            .iter()
-            .map(|column_id| self.resolve_input_column(policy.table_index, *column_id))
-            .collect::<Vec<_>>();
+        let mut arguments = Vec::with_capacity(policy.using_columns.len());
+        for column_id in &policy.using_columns[..cached.args.len()] {
+            let argument = self.masked_table_argument(policy.table_index, *column_id, &mut vec![]);
+            arguments.push(argument);
+        }
         for param in definition.implicit_params() {
             let argument = self
                 .masked_table_column(policy.table_index, param)
-                .and_then(|column_id| self.resolve_input_column(policy.table_index, column_id));
+                .and_then(|column_id| {
+                    self.masked_table_argument(policy.table_index, column_id, &mut vec![])
+                });
             arguments.push(argument);
         }
         self.apply_definition(&definition, arguments).map(Some)
+    }
+
+    /// What a parameter of a policy that stands for the column `column_id`
+    /// of the masked table `table_index` is, unmasked: the input column, or,
+    /// for a virtual computed column, which no input reads as it is, its
+    /// expression, whose names are the columns of the table, read unmasked
+    /// as well. `expanding` are the virtual computed columns whose
+    /// expressions this one is in.
+    fn masked_table_argument(
+        &mut self,
+        table_index: IndexType,
+        column_id: ColumnId,
+        expanding: &mut Vec<ColumnId>,
+    ) -> Result<DefinitionArgument> {
+        let virtual_expr = {
+            let metadata = self.metadata.read();
+            metadata
+                .columns_by_table_index(table_index)
+                .find_map(|column| match column {
+                    ColumnEntry::BaseTableColumn(column)
+                        if column.column_id == column_id && column.path_indices.is_none() =>
+                    {
+                        Some((column.column_name.clone(), column.virtual_expr.clone()?))
+                    }
+                    _ => None,
+                })
+        };
+        let Some((name, expr)) = virtual_expr else {
+            return self
+                .resolve_input_column(table_index, column_id)
+                .map(DefinitionArgument::Column);
+        };
+        if expanding.contains(&column_id) {
+            return Err(ErrorCode::SemanticError(format!(
+                "virtual computed column {name} that a masking policy reads depends on itself"
+            )));
+        }
+        // The expression is applied as a compatible definition with no
+        // parameters of its own: each of its names is a column of the table,
+        // normalized as the session does, as where a query reads the column.
+        let tokens = tokenize_sql(&expr)?;
+        let body = parse_expr(&tokens, self.dialect)?;
+        let ast_pool = AstPool::new();
+        let signature =
+            DefinitionSignature::new("virtual computed column", Arc::from([]), &COMPUTED_NAMES)
+                .with_implicit_params(self.session_names.clone());
+        let definition = self.lower_definition(&ast_pool, &body, signature)?;
+        expanding.push(column_id);
+        let mut arguments = Vec::with_capacity(definition.implicit_params().len());
+        for param in definition.implicit_params() {
+            let argument = self
+                .masked_table_column(table_index, param)
+                .and_then(|column_id| {
+                    self.masked_table_argument(table_index, column_id, expanding)
+                });
+            arguments.push(argument);
+        }
+        expanding.pop();
+        self.apply_definition(&definition, arguments)
+            .map(DefinitionArgument::Expr)
     }
 
     /// The column of the masked table `table_index` that `param`, an implicit

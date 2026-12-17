@@ -25,9 +25,11 @@
 //!
 //! A definition is a scalar expression with parameters referred to by
 //! position, applied with input columns as its arguments, which are read as
-//! they are: masking policies are the only definitions. It does not evaluate
-//! arbitrary argument expressions, as a SQL UDF call would, nor cache a
-//! definition across applications.
+//! they are, or with the expressions of virtual computed columns, see
+//! `DefinitionArgument`: masking policies, and the expressions of virtual
+//! computed columns that they read, are the only definitions. It does not
+//! evaluate arbitrary argument expressions, as a SQL UDF call would, nor
+//! cache a definition across applications.
 //!
 //! A definition is lowered the same way where it is created and where it is
 //! applied, see `CoreDefinition::lower`: where it is created, it is checked
@@ -235,10 +237,18 @@ pub(super) enum ScopeKind {
 pub(super) struct DefinitionBinding {
     pub(super) signature: DefinitionSignature,
     pub(super) implicit: Vec<ImplicitParam>,
-    /// The input columns that the parameters stand for, read as they are and
-    /// not masked again, or the error finding one, reported where the
-    /// parameter is bound.
-    arguments: Vec<Result<ColumnBinding>>,
+    /// What the parameters stand for, not masked again, or the error finding
+    /// one, reported where the parameter is bound.
+    arguments: Vec<Result<DefinitionArgument>>,
+}
+
+/// What a parameter of a definition being applied stands for.
+pub(super) enum DefinitionArgument {
+    /// An input column, read as it is.
+    Column(ColumnBinding),
+    /// A value no input column has as it is, such as a virtual computed
+    /// column, bound before the definition is applied.
+    Expr(Box<(ScalarExpr, DataType)>),
 }
 
 impl BindingScope {
@@ -275,7 +285,7 @@ where A: TypeCheckAdapter
     pub(super) fn apply_definition(
         &mut self,
         definition: &CoreDefinition<'_>,
-        arguments: Vec<Result<ColumnBinding>>,
+        arguments: Vec<Result<DefinitionArgument>>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         // The body, and the expressions built while binding it, are in the
         // definition, not where it is applied.
@@ -306,7 +316,8 @@ where A: TypeCheckAdapter
             ScopeKind::Query => None,
         };
         let column = match argument {
-            Some(Ok(column)) => column.clone(),
+            Some(Ok(DefinitionArgument::Column(column))) => column.clone(),
+            Some(Ok(DefinitionArgument::Expr(value))) => return Ok((**value).clone()),
             Some(Err(err)) => return Err(err.clone().set_span(span)),
             None => {
                 return Err(ErrorCode::Internal(format!(
