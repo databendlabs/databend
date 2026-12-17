@@ -107,43 +107,22 @@ impl FuseTable {
         plan: &DataSourcePlan,
     ) -> Result<usize> {
         let base = self.adjust_io_request(ctx)?;
-        let is_remote = !matches!(self.operator.info().scheme(), "fs" | "memory" | "moka");
-        if !is_remote {
+        if matches!(self.operator.info().scheme(), "fs" | "memory" | "moka") {
             return Ok(base);
         }
-        let settings = ctx.get_settings();
-        let max_threads = settings.get_max_threads()? as usize;
-        let max_io_requests = settings.get_max_storage_io_requests()? as usize;
-        if max_threads < 8 || max_io_requests < 64 {
-            return Ok(base);
-        }
-        let max_mem = settings.get_max_memory_usage()?;
-        if max_mem > 0 && max_mem < 8 * 1024 * 1024 * 1024 {
-            return Ok(base);
-        }
-        let projected_cols = plan.schema().num_fields();
-        let high_mem = max_mem == 0 || max_mem >= 32 * 1024 * 1024 * 1024;
-        let very_high_mem = max_mem == 0 || max_mem >= 64 * 1024 * 1024 * 1024;
-        let target = if projected_cols <= 4 && max_threads >= 16 && high_mem {
-            base.saturating_mul(8).min(512)
-        } else if projected_cols <= 8 {
-            if max_threads >= 16 && high_mem {
-                base.saturating_mul(6).min(384)
-            } else {
-                base.saturating_mul(4).min(256)
-            }
-        } else if projected_cols <= 24 {
-            if max_threads >= 16 && high_mem {
-                base.saturating_mul(3).min(192)
-            } else {
-                base.saturating_mul(2).min(128)
-            }
-        } else if max_threads >= 16 && very_high_mem {
-            base.saturating_mul(2).min(128)
+        // Narrow remote projections read tiny ranges per block and are TTFB-bound rather than
+        // bandwidth-bound. Scale concurrency smoothly inversely with projected column count,
+        // bounded by memory budget and a safe per-node ceiling (`256`) to stay under object-store
+        // per-prefix rate limits.
+        let projected_cols = plan.schema().num_fields().max(1);
+        let scale = (24 / projected_cols).clamp(1, 4);
+        let max_mem = ctx.get_settings().get_max_memory_usage()?;
+        let mem_cap = if max_mem > 0 {
+            ((max_mem / (64 << 20)) as usize).max(base)
         } else {
-            base
+            256
         };
-        Ok(target)
+        Ok(base.saturating_mul(scale).min(256).min(mem_cap))
     }
 
     fn build_data_readers(

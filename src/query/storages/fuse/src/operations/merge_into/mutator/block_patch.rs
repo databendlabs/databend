@@ -44,11 +44,11 @@ use databend_common_expression::types::VectorScalarRef;
 use databend_common_expression::types::geography::GeographyRef;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
-use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
 use super::MatchedOps;
 use super::MatchedOpsResult;
+use super::cluster_order::evaluated_cluster_keys_changed as check_eval_cluster_keys_changed;
 use crate::statistics::ClusterStatsGenerator;
 
 /// How the in-place path of a mutation patches target blocks. Built by the physical planner.
@@ -456,9 +456,8 @@ impl BlockPatch {
     }
 }
 
-/// Evaluates expression `CLUSTER BY` keys over only the `UPDATED` rows (replacing unreferenced
-/// wide payload columns with zero-cost `Const(Null)` placeholders) and checks whether any
-/// evaluated cluster key value actually changed.
+/// Delegates expression `CLUSTER BY` evaluation over ONLY `UPDATED` rows to
+/// [`super::cluster_order::evaluated_cluster_keys_changed`].
 fn evaluated_cluster_keys_changed(
     generator: &ClusterStatsGenerator,
     entries: &[BlockEntry],
@@ -466,63 +465,19 @@ fn evaluated_cluster_keys_changed(
     state: &[u8],
     num_rows: usize,
 ) -> Result<bool> {
-    if generator.eval_operators.is_empty() || generator.vector_operator().is_some() {
-        return Ok(true);
-    }
-    if generator.stats_keys().iter().any(|key| {
-        key.source_column_id.is_some()
-            && prev_cluster_cols.iter().any(|(pos, _)| *pos == key.offset)
-    }) {
-        return Ok(true);
-    }
-
-    let base_cols = generator
-        .out_fields
-        .len()
-        .saturating_sub(generator.extra_key_num);
-    if base_cols > entries.len() {
-        return Ok(true);
-    }
-
-    let mut referenced = BTreeSet::new();
-    for op in &generator.eval_operators {
-        match op {
-            BlockOperator::Map {
-                exprs,
-                projections: None,
-            } => {
-                for expr in exprs {
-                    for &col_id in expr.column_refs().keys() {
-                        if col_id < base_cols {
-                            referenced.insert(col_id);
-                        }
-                    }
-                }
-            }
-            _ => return Ok(true),
-        }
-    }
-
+    let changed_positions: Vec<usize> = prev_cluster_cols.iter().map(|(p, _)| *p).collect();
     let updated: Vec<u32> = state
         .iter()
         .enumerate()
         .filter_map(|(row, s)| (*s == UPDATED).then_some(row as u32))
         .collect();
-    let slice_len = updated.len();
-    if slice_len == 0 {
-        return Ok(false);
-    }
-
-    let dummy = BlockEntry::new_const_column(
-        DataType::Null,
-        databend_common_expression::Scalar::Null,
-        slice_len,
-    );
-    let mut before_cols = Vec::with_capacity(base_cols);
-    let mut after_cols = Vec::with_capacity(base_cols);
-    for (col_idx, after_entry) in entries[..base_cols].iter().enumerate() {
-        if referenced.contains(&col_idx) {
-            let after_sliced = DataBlock::new(vec![after_entry.clone()], num_rows)
+    check_eval_cluster_keys_changed(
+        generator,
+        &changed_positions,
+        entries.len(),
+        updated.len(),
+        |col_idx| {
+            let after_sliced = DataBlock::new(vec![entries[col_idx].clone()], num_rows)
                 .take(updated.as_slice())?
                 .take_columns()
                 .pop()
@@ -538,47 +493,9 @@ fn evaluated_cluster_keys_changed(
             } else {
                 after_sliced.clone()
             };
-            before_cols.push(before_sliced);
-            after_cols.push(after_sliced);
-        } else {
-            before_cols.push(dummy.clone());
-            after_cols.push(dummy.clone());
-        }
-    }
-
-    let before_eval = generator
-        .eval_operators
-        .iter()
-        .try_fold(DataBlock::new(before_cols, slice_len), |block, op| {
-            op.execute(&generator.func_ctx, block)
-        })?;
-    let after_eval = generator
-        .eval_operators
-        .iter()
-        .try_fold(DataBlock::new(after_cols, slice_len), |block, op| {
-            op.execute(&generator.func_ctx, block)
-        })?;
-
-    for key in generator.stats_keys() {
-        if key.source_column_id.is_some() {
-            continue;
-        }
-        if key.offset >= before_eval.num_columns() || key.offset >= after_eval.num_columns() {
-            return Ok(true);
-        }
-        let b_col = before_eval.get_by_offset(key.offset);
-        let a_col = after_eval.get_by_offset(key.offset);
-        for row in 0..slice_len {
-            let same = match (b_col.index(row), a_col.index(row)) {
-                (Some(l), Some(r)) => same_value(l, r),
-                _ => false,
-            };
-            if !same {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+            Ok(Some((before_sliced, after_sliced)))
+        },
+    )
 }
 
 /// Whether `patched` holds the value of `stored` in every updated row, as the same
@@ -796,106 +713,5 @@ mod tests {
             .map(|(prefix, run)| (*prefix, int32_values(run, 1)))
             .collect_vec();
         assert_eq!(runs, vec![(1, vec![0, 1]), (2, vec![2]), (1, vec![3])]);
-    }
-
-    #[test]
-    fn test_evaluated_cluster_keys_changed_skips_same_bucket_updates() -> Result<()> {
-        use databend_common_expression::BlockThresholds;
-        use databend_common_expression::DataField;
-        use databend_common_expression::types::NumberDataType;
-        use databend_common_expression::types::StringType;
-
-        use crate::statistics::ClusterStatsKey;
-        use crate::statistics::ClusterStatsLayout;
-
-        // Schema: (id: Int32, ts_day: Int32, wide_payload: String), CLUSTER BY (ts_day / 30, id)
-        let int_ty = DataType::Number(NumberDataType::Int32);
-        let expr = check(
-            RawExpr::FunctionCall {
-                span: None,
-                name: "div".to_string(),
-                params: vec![],
-                args: vec![
-                    RawExpr::ColumnRef {
-                        span: None,
-                        id: 1,
-                        data_type: int_ty.clone(),
-                        display_name: "ts_day".to_string(),
-                    },
-                    RawExpr::Constant {
-                        span: None,
-                        scalar: Scalar::Number(NumberScalar::Int32(30)),
-                        data_type: Some(int_ty.clone()),
-                    },
-                ],
-            },
-            &BUILTIN_FUNCTIONS,
-        )?;
-        let out_fields = vec![
-            DataField::new("id", int_ty.clone()),
-            DataField::new("ts_day", int_ty.clone()),
-            DataField::new("wide_payload", DataType::String),
-            DataField::new("month_bucket", expr.data_type().clone()),
-        ];
-        let stats_keys = vec![
-            ClusterStatsKey {
-                offset: 3,
-                source_column_id: None,
-            },
-            ClusterStatsKey {
-                offset: 0,
-                source_column_id: Some(0),
-            },
-        ];
-        let generator = ClusterStatsGenerator::new(
-            1,
-            stats_keys,
-            1,
-            2,
-            BlockThresholds::default(),
-            vec![BlockOperator::Map {
-                exprs: vec![expr],
-                projections: None,
-            }],
-            ClusterStatsLayout::Linear,
-            out_fields,
-            FunctionContext::default(),
-        );
-
-        let before_ts: BlockEntry = Int32Type::from_data(vec![5, 10, 40]).into();
-        let same_bucket_ts: BlockEntry = Int32Type::from_data(vec![5, 29, 40]).into();
-        let next_bucket_ts: BlockEntry = Int32Type::from_data(vec![5, 31, 40]).into();
-        let ids: BlockEntry = Int32Type::from_data(vec![1, 2, 3]).into();
-        let payload: BlockEntry = StringType::from_data(vec!["p0", "p1", "p2"]).into();
-        let state = [UNTOUCHED, UPDATED, UNTOUCHED];
-
-        // Row 1 updates ts_day 10 -> 29: `10 / 30 == 29 / 30 == 0` => cluster key unchanged!
-        assert!(!evaluated_cluster_keys_changed(
-            &generator,
-            &[ids.clone(), same_bucket_ts.clone(), payload.clone()],
-            &[(1, before_ts.clone())],
-            &state,
-            3,
-        )?);
-
-        // Row 1 updates ts_day 10 -> 31: `10 / 30 == 0 != 31 / 30 == 1` => cluster key changed!
-        assert!(evaluated_cluster_keys_changed(
-            &generator,
-            &[ids.clone(), next_bucket_ts, payload.clone()],
-            &[(1, before_ts.clone())],
-            &state,
-            3,
-        )?);
-
-        // Direct cluster key `id` changed => fast-path returns true without expression eval.
-        let changed_ids: BlockEntry = Int32Type::from_data(vec![1, 99, 3]).into();
-        assert!(evaluated_cluster_keys_changed(
-            &generator,
-            &[changed_ids, same_bucket_ts, payload],
-            &[(0, ids), (1, before_ts)],
-            &state,
-            3,
-        )?);
-        Ok(())
     }
 }

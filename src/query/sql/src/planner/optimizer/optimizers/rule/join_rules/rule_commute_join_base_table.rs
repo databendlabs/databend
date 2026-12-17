@@ -16,13 +16,10 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
-use super::rule_commute_join::contains_table_index;
 use super::rule_commute_join::keep_merge_preserved_source_build;
 use crate::ColumnSet;
 use crate::IndexType;
-use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::Matcher;
-use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::optimizers::rule::Rule;
@@ -90,38 +87,18 @@ impl RuleCommuteJoinBaseTable {
         left_child: &SExpr,
         right_child: &SExpr,
     ) -> Result<bool> {
-        let Some(target_idx) = self.merge_target_table_index else {
-            return Ok(false);
-        };
         let Some(stat_context) = &self.stat_context else {
             return Ok(false);
         };
-        if !matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
-            || join.equi_conditions.is_empty()
-            || !contains_table_index(left_child, target_idx)
-        {
-            return Ok(false);
-        }
-        let right_rel_expr = RelExpr::with_s_expr(right_child);
-        let right_stat = right_rel_expr.derive_cardinality(stat_context)?;
-        let right_prop = right_rel_expr.derive_relational_prop()?;
-        let right_cols = if let Some(parent_req) = &self.parent_required {
-            let (_, mut rreq) = join.derive_children_required_columns(parent_req);
-            rreq.retain(|c| right_prop.output_columns.contains(c));
-            rreq
-        } else {
-            right_prop.output_columns.clone()
-        };
-        let right_sum = summarize_s_expr(right_child);
-        Ok(keep_merge_preserved_source_build(
+        keep_merge_preserved_source_build(
             join,
             left_child,
-            &right_stat,
-            &right_cols,
-            &right_sum,
-            Some(target_idx),
+            right_child,
+            stat_context,
+            self.parent_required.as_ref(),
+            self.merge_target_table_index,
             self.max_memory_usage,
-        ))
+        )
     }
 }
 

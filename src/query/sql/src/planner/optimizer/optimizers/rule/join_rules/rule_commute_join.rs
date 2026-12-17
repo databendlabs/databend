@@ -18,7 +18,6 @@ use databend_common_exception::Result;
 
 use crate::ColumnSet;
 use crate::IndexType;
-use crate::optimizer::cost::row_width::SubtreeSummary;
 use crate::optimizer::cost::row_width::build_weight;
 use crate::optimizer::cost::row_width::merge_source_fits_build_budget;
 use crate::optimizer::cost::row_width::summarize_s_expr;
@@ -50,19 +49,38 @@ pub(super) fn contains_table_index(expr: &SExpr, table_index: IndexType) -> bool
 pub(super) fn keep_merge_preserved_source_build(
     join: &Join,
     left_child: &SExpr,
-    right_stat: &StatInfo,
-    right_cols: &ColumnSet,
-    right_sum: &SubtreeSummary,
+    right_child: &SExpr,
+    stat_context: &StatContext,
+    parent_required: Option<&ColumnSet>,
     merge_target_table_index: Option<IndexType>,
     max_memory_usage: u64,
-) -> bool {
+) -> Result<bool> {
     let Some(target_idx) = merge_target_table_index else {
-        return false;
+        return Ok(false);
     };
-    matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
-        && !join.equi_conditions.is_empty()
-        && contains_table_index(left_child, target_idx)
-        && merge_source_fits_build_budget(right_stat, right_cols, right_sum, max_memory_usage)
+    if !matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
+        || join.equi_conditions.is_empty()
+        || !contains_table_index(left_child, target_idx)
+    {
+        return Ok(false);
+    }
+    let right_rel_expr = RelExpr::with_s_expr(right_child);
+    let right_stat = right_rel_expr.derive_cardinality(stat_context)?;
+    let right_prop = right_rel_expr.derive_relational_prop()?;
+    let right_cols = if let Some(parent_req) = parent_required {
+        let (_, mut rreq) = join.derive_children_required_columns(parent_req);
+        rreq.retain(|c| right_prop.output_columns.contains(c));
+        rreq
+    } else {
+        right_prop.output_columns.clone()
+    };
+    let right_sum = summarize_s_expr(right_child);
+    Ok(merge_source_fits_build_budget(
+        &right_stat,
+        &right_cols,
+        &right_sum,
+        max_memory_usage,
+    ))
 }
 
 fn should_commute(
@@ -182,6 +200,17 @@ impl Rule for RuleCommuteJoin {
             return Ok(());
         }
 
+        if keep_merge_preserved_source_build(
+            &join,
+            left_child,
+            right_child,
+            &self.stat_context,
+            self.parent_required.as_ref(),
+            self.merge_target_table_index,
+            self.max_memory_usage,
+        )? {
+            return Ok(());
+        }
         let left_rel_expr = RelExpr::with_s_expr(left_child);
         let right_rel_expr = RelExpr::with_s_expr(right_child);
         let left_stat = left_rel_expr.derive_cardinality(&self.stat_context)?;
@@ -201,17 +230,6 @@ impl Rule for RuleCommuteJoin {
         };
         let left_sum = summarize_s_expr(left_child);
         let right_sum = summarize_s_expr(right_child);
-        if keep_merge_preserved_source_build(
-            &join,
-            left_child,
-            &right_stat,
-            &right_cols,
-            &right_sum,
-            self.merge_target_table_index,
-            self.max_memory_usage,
-        ) {
-            return Ok(());
-        }
         let left_weight = build_weight(&left_stat, &left_cols, &left_sum);
         let right_weight = build_weight(&right_stat, &right_cols, &right_sum);
         let need_commute = should_commute(

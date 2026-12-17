@@ -13,14 +13,17 @@
 // limitations under the License.
 
 mod block_patch;
+mod bloom_splice;
+mod cluster_order;
 mod cow_pipeline;
 mod delete_by_expr_mutator;
 mod in_place_pipeline;
 mod matched_mutator;
 mod matched_ops;
 mod merge_into_split_mutator;
-mod page_splice;
+mod parquet_splice;
 mod split_by_expr_mutator;
+mod turbo_patch;
 mod update_by_expr_mutator;
 mod utils;
 pub(crate) use block_patch::BlockPatch;

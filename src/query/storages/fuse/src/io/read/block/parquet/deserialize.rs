@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
@@ -458,6 +460,100 @@ impl BlockReader {
             1 => Ok(columns.pop().unwrap()),
             _ => Column::concat_columns(columns),
         }
+    }
+
+    /// Decodes only the projected fields in `field_positions` (at `row_selection` or all
+    /// `origin_num_rows` when `None`) from raw column chunks in one batched Parquet reader pass,
+    /// reusing `field_levels` across blocks.
+    ///
+    /// Returns `Ok(None)` if any requested nested field is only partially present in `raw_chunks`.
+    /// Completely absent fields (e.g. `ADD COLUMN`) are returned as `Const(default_value)`.
+    pub fn deserialize_selected_fields(
+        &self,
+        field_positions: &[usize],
+        origin_num_rows: usize,
+        raw_chunks: &HashMap<ColumnId, Buffer>,
+        compression: Compression,
+        row_selection: Option<RowSelection>,
+        field_levels: &mut FieldLevelsCache,
+    ) -> databend_common_exception::Result<Option<HashMap<usize, BlockEntry>>> {
+        let out_rows = row_selection
+            .as_ref()
+            .map_or(origin_num_rows, RowSelection::row_count);
+        let mut out = HashMap::with_capacity(field_positions.len());
+        let mut present_fields = Vec::with_capacity(field_positions.len());
+        let mut chunk_refs: Vec<(ColumnId, &Buffer)> = Vec::new();
+        let mut seen = HashSet::with_capacity(field_positions.len());
+
+        for &pos in field_positions {
+            if !seen.insert(pos) {
+                continue;
+            }
+            let leaves = self.projected_schema.fields[pos].leaf_column_ids();
+            let present = leaves
+                .iter()
+                .filter(|id| raw_chunks.contains_key(id))
+                .count();
+            if present == 0 {
+                let dt: DataType = self.projected_schema.fields[pos].data_type().into();
+                out.insert(
+                    pos,
+                    BlockEntry::new_const_column(dt, self.default_vals[pos].clone(), out_rows),
+                );
+            } else if present == leaves.len() {
+                for id in leaves {
+                    chunk_refs.push((id, &raw_chunks[&id]));
+                }
+                present_fields.push(pos);
+            } else {
+                return Ok(None);
+            }
+        }
+
+        if present_fields.is_empty() || out_rows == 0 {
+            for pos in present_fields {
+                let dt: DataType = self.projected_schema.fields[pos].data_type().into();
+                out.insert(
+                    pos,
+                    BlockEntry::Column(ColumnBuilder::with_capacity(&dt, 0).build()),
+                );
+            }
+            return Ok(Some(out));
+        }
+
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            Some(field_levels),
+            origin_num_rows,
+            chunk_refs.iter().map(|(id, buf)| (id, *buf)),
+            compression,
+            |_| compression,
+            row_selection,
+            out_rows.max(1),
+        )?;
+
+        let data_types: Vec<DataType> = present_fields
+            .iter()
+            .map(|&pos| self.projected_schema.fields[pos].data_type().into())
+            .collect();
+        let mut per_field: Vec<Vec<Column>> = vec![Vec::with_capacity(1); present_fields.len()];
+        for batch in reader {
+            let batch = batch?;
+            for (slot, (&pos, dt)) in present_fields.iter().zip(&data_types).enumerate() {
+                let array = super::column_by_name(&batch, &self.parquet_name_paths[pos]);
+                per_field[slot].push(Column::from_arrow_rs(array, dt)?);
+            }
+        }
+        for ((pos, dt), mut cols) in present_fields.into_iter().zip(data_types).zip(per_field) {
+            let col = match cols.len() {
+                0 => ColumnBuilder::with_capacity(&dt, 0).build(),
+                1 => cols.pop().unwrap(),
+                _ => Column::concat_columns(cols)?,
+            };
+            out.insert(pos, BlockEntry::Column(col));
+        }
+        Ok(Some(out))
     }
 
     /// Precomputes [`FieldLevels`] for decoding projected field `index` alone (no dictionary

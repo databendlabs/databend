@@ -441,11 +441,9 @@ fn discrete_overlap_counts(
         (0.0..=1.0).contains(&selectivity),
         "invalid discrete bucket overlap selectivity: {selectivity:?}"
     );
-    let very_sparse = bucket_count >= num_distinct.max(1.0) * 10_000.0;
-    if num_distinct > 0.0 && num_distinct < bucket_count && (is_point || very_sparse) {
-        // Sparse discrete buckets (e.g., microsecond timestamps with few distinct
-        // values) must not collapse a point restriction `[c, c]` or narrow boundary
-        // slice below one distinct value's equality share (`1 / max(num_distinct, 1)`).
+    if is_point && num_distinct > 0.0 {
+        // A point restriction (`x >= c AND x <= c`) within a bucket carries
+        // one distinct value's equality mass rather than collapsing to `1 / bucket_count`.
         let min_selectivity = 1.0 / num_distinct.max(1.0);
         if selectivity < min_selectivity {
             return (num_values * min_selectivity, num_distinct * min_selectivity);

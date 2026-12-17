@@ -39,7 +39,7 @@ use super::block_format::FuseParquetBlockFormat;
 use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
-use super::read_data_transform::TwoPhaseRfGate;
+use super::two_phase_rf::TwoPhaseRfGate;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::fuse_part::FuseBlockPartInfo;

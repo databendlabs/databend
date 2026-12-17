@@ -66,36 +66,29 @@ pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) 
     matched_io_width(max_threads, max_io_requests, 4, 64)
 }
 
-/// Prefetch pipeline width for in-place block patching. On remote object storage with
-/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 64 (or 96
-/// when `max_threads >= 16`) concurrent block prefetches so network bandwidth stays saturated
-/// alongside uploads.
+/// Prefetch pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `96`) to hide object-store TTFB.
 pub fn compute_in_place_prefetch_width(
     max_threads: usize,
     max_io_requests: usize,
     is_remote: bool,
 ) -> usize {
-    if is_remote && max_threads >= 16 && max_io_requests >= 64 {
+    if is_remote {
         matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
-    } else if is_remote && max_threads >= 8 && max_io_requests >= 64 {
-        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 4, 64)
     } else {
         compute_matched_prefetch_width(max_threads, max_io_requests)
     }
 }
 
-/// Upload pipeline width for in-place block patching. On remote object storage with
-/// large warehouses (`max_threads >= 8 && max_io_requests >= 64`), scales up to 96 (or 128
-/// when `max_threads >= 16`) concurrent block uploads (with separate GET/PUT limiters).
+/// Upload pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `128`) alongside separate GET/PUT limiters.
 pub fn compute_in_place_upload_width(
     max_threads: usize,
     max_io_requests: usize,
     is_remote: bool,
 ) -> usize {
-    if is_remote && max_threads >= 16 && max_io_requests >= 64 {
+    if is_remote {
         matched_io_width(max_threads, max_io_requests.saturating_mul(2), 8, 128)
-    } else if is_remote && max_threads >= 8 && max_io_requests >= 64 {
-        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
     } else {
         compute_matched_upload_width(max_threads, max_io_requests)
     }
@@ -764,59 +757,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn test_upload_task_reports_write_progress_for_in_place_updates() {
-        let op = Operator::new(opendal::services::Memory::default())
-            .unwrap()
-            .finish();
-        let progress = Arc::new(Progress::create());
-        let idx = BlockMetaIndex {
-            segment_idx: 0,
-            block_idx: 0,
-        };
-        let mut ser = make_test_serialized("p.pq", b"pq", "p.bf", b"bf");
-        ser.block_meta.block_size = 512;
-        let task = MatchedBlockUploadTask::Upload(
-            Box::new((
-                op.clone(),
-                idx.clone(),
-                ser,
-                10,
-                (2, 1),
-                None,
-                false,
-                Some(progress.clone()),
-                false,
-            )),
-            BatchCompletion(None),
-        );
-        task.write_down().await.unwrap();
-        let vals = progress.get_values();
-        assert_eq!(vals.rows, 2);
-        assert_eq!(vals.bytes, 512);
-
-        // Pure delete (upd == 0) does not increment write_progress.
-        let mut ser_del = make_test_serialized("d.pq", b"pq", "d.bf", b"bf");
-        ser_del.block_meta.block_size = 256;
-        let del_task = MatchedBlockUploadTask::Upload(
-            Box::new((
-                op,
-                idx,
-                ser_del,
-                10,
-                (0, 3),
-                None,
-                false,
-                Some(progress.clone()),
-                false,
-            )),
-            BatchCompletion(None),
-        );
-        del_task.write_down().await.unwrap();
-        let vals = progress.get_values();
-        assert_eq!(vals.rows, 2);
-        assert_eq!(vals.bytes, 512);
     }
 }

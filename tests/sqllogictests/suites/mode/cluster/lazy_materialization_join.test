@@ -70,60 +70,60 @@ WHERE t1.create_time >= '2021-01-02 00:00:00'
 LIMIT 2;
 ----
 RowFetch
-├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8), t1.a (#1), t1.wide (#2), t2.b (#5), t2.wide2 (#6)]
+├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0), t1.a (#1), t1.wide (#2), t2.b (#5), t2.wide2 (#6)]
 ├── columns to fetch: [b, wide2]
 ├── estimated rows: 2.00
 └── RowFetch
-    ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8), t1.a (#1), t1.wide (#2)]
+    ├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0), t1.a (#1), t1.wide (#2)]
     ├── columns to fetch: [a, wide]
     ├── estimated rows: 2.00
     └── Limit
-        ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
+        ├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0)]
         ├── limit: 2
         ├── offset: 0
         ├── estimated rows: 2.00
         └── Exchange
-            ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
+            ├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0)]
             ├── exchange type: Merge
             └── Limit
-                ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
+                ├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0)]
                 ├── limit: 2
                 ├── offset: 0
                 ├── estimated rows: 2.00
                 └── HashJoin
-                    ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
+                    ├── output columns: [t2._row_id (#8), t1._row_id (#7), t1.id (#0)]
                     ├── join type: INNER
-                    ├── build keys: [t2.id (#4)]
-                    ├── probe keys: [t1.id (#0)]
+                    ├── build keys: [t1.id (#0)]
+                    ├── probe keys: [t2.id (#4)]
                     ├── keys is null equal: [false]
                     ├── filters: []
                     ├── build join filters:
-                    │   └── filter id:0, build key:t2.id (#4), probe targets:[t1.id (#0)@scan0], filter type:bloom,inlist,min_max
-                    ├── estimated rows: 2.25
+                    │   └── filter id:0, build key:t1.id (#0), probe targets:[t2.id (#4)@scan1], filter type:bloom,inlist,min_max
+                    ├── estimated rows: 2.00
                     ├── Exchange(Build)
-                    │   ├── output columns: [t2.id (#4), t2._row_id (#8)]
+                    │   ├── output columns: [t1.id (#0), t1._row_id (#7)]
                     │   ├── exchange type: Broadcast
                     │   └── TableScan
-                    │       ├── table: default.default.lazy_join_t2
-                    │       ├── scan id: 1
-                    │       ├── output columns: [id (#4), _row_id (#8)]
-                    │       ├── read rows: 3
+                    │       ├── table: default.default.lazy_join_t1
+                    │       ├── scan id: 0
+                    │       ├── output columns: [id (#0), _row_id (#7)]
+                    │       ├── read rows: 4
                     │       ├── read size: < 1 KiB
                     │       ├── partitions total: 1
                     │       ├── partitions scanned: 1
                     │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    │       ├── push downs: [filters: [], limit: NONE]
-                    │       └── estimated rows: 3.00
+                    │       ├── push downs: [filters: [is_true(lazy_join_t1.create_time (#3) >= '2021-01-02 00:00:00.000000')], limit: NONE]
+                    │       └── estimated rows: 2.67
                     └── TableScan(Probe)
-                        ├── table: default.default.lazy_join_t1
-                        ├── scan id: 0
-                        ├── output columns: [id (#0), _row_id (#7)]
-                        ├── read rows: 4
+                        ├── table: default.default.lazy_join_t2
+                        ├── scan id: 1
+                        ├── output columns: [id (#4), _row_id (#8)]
+                        ├── read rows: 3
                         ├── read size: < 1 KiB
                         ├── partitions total: 1
                         ├── partitions scanned: 1
                         ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                        ├── push downs: [filters: [is_true(lazy_join_t1.create_time (#3) >= '2021-01-02 00:00:00.000000')], limit: NONE]
+                        ├── push downs: [filters: [], limit: NONE]
                         ├── apply join filters: [#0]
                         └── estimated rows: 3.00
 
@@ -135,61 +135,64 @@ WHERE t1.create_time >= '2021-01-02 00:00:00'
 LIMIT 3;
 ----
 RowFetch
-├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8), t1.a (#1), t1.wide (#2), t2.b (#5), t2.wide2 (#6)]
+├── output columns: [t2._row_id (#8), t1.id (#0), t1._row_id (#7), t1.a (#1), t1.wide (#2), t2.b (#5), t2.wide2 (#6)]
 ├── columns to fetch: [b, wide2]
 ├── estimated rows: 3.00
 └── RowFetch
-    ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8), t1.a (#1), t1.wide (#2)]
+    ├── output columns: [t2._row_id (#8), t1.id (#0), t1._row_id (#7), t1.a (#1), t1.wide (#2)]
     ├── columns to fetch: [a, wide]
     ├── estimated rows: 3.00
     └── Limit
-        ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
+        ├── output columns: [t2._row_id (#8), t1.id (#0), t1._row_id (#7)]
         ├── limit: 3
         ├── offset: 0
         ├── estimated rows: 3.00
         └── HashJoin
-            ├── output columns: [t1.id (#0), t1._row_id (#7), t2._row_id (#8)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t2.id (#4)]
-            ├── probe keys: [t1.id (#0)]
+            ├── output columns: [t2._row_id (#8), t1.id (#0), t1._row_id (#7)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t1.id (#0)]
+            ├── probe keys: [t2.id (#4)]
             ├── keys is null equal: [false]
             ├── filters: []
-            ├── estimated rows: 9.00
-            ├── Exchange(Build)
-            │   ├── output columns: [t2.id (#4), t2._row_id (#8)]
-            │   ├── exchange type: Merge
-            │   └── TableScan
-            │       ├── table: default.default.lazy_join_t2
-            │       ├── scan id: 1
-            │       ├── output columns: [id (#4), _row_id (#8)]
-            │       ├── read rows: 3
-            │       ├── read size: < 1 KiB
-            │       ├── partitions total: 1
-            │       ├── partitions scanned: 1
-            │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-            │       ├── push downs: [filters: [], limit: NONE]
-            │       └── estimated rows: 3.00
-            └── Limit(Probe)
-                ├── output columns: [t1.id (#0), t1._row_id (#7)]
-                ├── limit: 3
-                ├── offset: 0
-                ├── estimated rows: 3.00
-                └── Exchange
-                    ├── output columns: [t1.id (#0), t1._row_id (#7)]
-                    ├── exchange type: Merge
-                    └── Limit
-                        ├── output columns: [t1.id (#0), t1._row_id (#7)]
-                        ├── limit: 3
-                        ├── offset: 0
-                        ├── estimated rows: 3.00
-                        └── TableScan
-                            ├── table: default.default.lazy_join_t1
-                            ├── scan id: 0
-                            ├── output columns: [id (#0), _row_id (#7)]
-                            ├── read rows: 4
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 1
-                            ├── partitions scanned: 1
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                            ├── push downs: [filters: [is_true(lazy_join_t1.create_time (#3) >= '2021-01-02 00:00:00.000000')], limit: 3]
-                            └── estimated rows: 3.00
+            ├── build join filters:
+            │   └── filter id:0, build key:t1.id (#0), probe targets:[t2.id (#4)@scan1], filter type:bloom,inlist,min_max
+            ├── estimated rows: 8.00
+            ├── Limit(Build)
+            │   ├── output columns: [t1.id (#0), t1._row_id (#7)]
+            │   ├── limit: 3
+            │   ├── offset: 0
+            │   ├── estimated rows: 2.67
+            │   └── Exchange
+            │       ├── output columns: [t1.id (#0), t1._row_id (#7)]
+            │       ├── exchange type: Merge
+            │       └── Limit
+            │           ├── output columns: [t1.id (#0), t1._row_id (#7)]
+            │           ├── limit: 3
+            │           ├── offset: 0
+            │           ├── estimated rows: 2.67
+            │           └── TableScan
+            │               ├── table: default.default.lazy_join_t1
+            │               ├── scan id: 0
+            │               ├── output columns: [id (#0), _row_id (#7)]
+            │               ├── read rows: 4
+            │               ├── read size: < 1 KiB
+            │               ├── partitions total: 1
+            │               ├── partitions scanned: 1
+            │               ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            │               ├── push downs: [filters: [is_true(lazy_join_t1.create_time (#3) >= '2021-01-02 00:00:00.000000')], limit: 3]
+            │               └── estimated rows: 2.67
+            └── Exchange(Probe)
+                ├── output columns: [t2.id (#4), t2._row_id (#8)]
+                ├── exchange type: Merge
+                └── TableScan
+                    ├── table: default.default.lazy_join_t2
+                    ├── scan id: 1
+                    ├── output columns: [id (#4), _row_id (#8)]
+                    ├── read rows: 3
+                    ├── read size: < 1 KiB
+                    ├── partitions total: 1
+                    ├── partitions scanned: 1
+                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                    ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
+                    └── estimated rows: 3.00
