@@ -35,7 +35,7 @@ SELECT name, value, default FROM system.settings WHERE name = 'enable_runtime_fi
 ----
 enable_runtime_filter_two_phase_read 1 1
 
-query II
+query IB
 SELECT count(*), sum(length(p.payload)) > 0
 FROM rf_two_phase_probe p
 JOIN rf_two_phase_build b ON p.k = b.k;
@@ -58,7 +58,7 @@ JOIN rf_two_phase_build b ON p.k = b.k;
 statement ok
 SET enable_runtime_filter_two_phase_read = 0;
 
-query II
+query IB
 SELECT count(*), sum(length(p.payload)) > 0
 FROM rf_two_phase_probe p
 JOIN rf_two_phase_build b ON p.k = b.k;
@@ -74,8 +74,8 @@ JOIN rf_two_phase_build b ON p.k = b.k;
 <slt:ignore>HashJoin
 <slt:ignore>── table: default.default.rf_two_phase_build
 <slt:ignore>── runtime filter bloom time: <slt:ignore>
-    ├── runtime filter inlist/min-max time: <slt:ignore>
-    ├── table: default.default.rf_two_phase_probe
+                ├── runtime filter inlist/min-max time: <slt:ignore>
+                ├── table: default.default.rf_two_phase_probe
 <slt:ignore>
 
 statement ok
