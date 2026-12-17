@@ -95,6 +95,7 @@ struct PendingSegmentBlock {
     hll: Option<RawBlockHLL>,
     top_n: Option<BlockTopN>,
     virtual_input: VirtualBlockInput,
+    merge_existing_hll: bool,
 }
 
 impl PendingSegmentBlock {
@@ -126,6 +127,26 @@ impl PendingSegmentBlock {
         }
     }
 
+    /// Inherits per-column HLLs of unchanged columns from `existing` when an in-place
+    /// replacement only recomputed HLLs for columns whose values actually changed.
+    fn merge_existing_hll(&mut self, existing: Option<&PendingSegmentBlock>) -> Result<()> {
+        let Some(existing_raw) = existing.and_then(|b| b.hll.as_ref()) else {
+            return Ok(());
+        };
+        let Some(mut merged) = decode_column_hll(existing_raw)? else {
+            return Ok(());
+        };
+        if let Some(new_raw) = self.hll.as_ref()
+            && let Some(new_hll) = decode_column_hll(new_raw)?
+        {
+            merged.extend(new_hll);
+        }
+        self.hll = (!merged.is_empty())
+            .then(|| encode_column_hll(&merged))
+            .transpose()?;
+        Ok(())
+    }
+
     fn from_retained(
         block: RetainedBlockMeta,
         virtual_schemas: &[Option<Arc<VirtualSegmentSchema>>],
@@ -144,6 +165,7 @@ impl PendingSegmentBlock {
             hll: block.hll,
             top_n: block.top_n,
             virtual_input: VirtualBlockInput::Existing { schema },
+            merge_existing_hll: false,
         })
     }
 
@@ -415,6 +437,26 @@ impl TableMutationAggregator {
                     }
                     Entry::Vacant(v) => {
                         v.insert(ExtendedBlockMutations::new_replacement(
+                            index.block_idx,
+                            block_meta,
+                        ));
+                    }
+                }
+            }
+            MutationLogEntry::ReplacedBlockPartialHll { index, block_meta } => {
+                if matches!(
+                    self.write_segment_ctx.kind,
+                    MutationKind::Update | MutationKind::MergeInto
+                ) {
+                    BlockHLLState::merge_column_hll(&mut self.hll, &block_meta.column_hlls);
+                }
+                match self.extended_mutations.entry(index.segment_idx) {
+                    Entry::Occupied(mut v) => {
+                        v.get_mut()
+                            .push_replaced_partial_hll(index.block_idx, block_meta);
+                    }
+                    Entry::Vacant(v) => {
+                        v.insert(ExtendedBlockMutations::new_replacement_partial_hll(
                             index.block_idx,
                             block_meta,
                         ));
@@ -803,6 +845,7 @@ impl TableMutationAggregator {
                                 virtual_input: VirtualBlockInput::Existing {
                                     schema: old_virtual_schema.clone(),
                                 },
+                                merge_existing_hll: false,
                             })
                         })
                         .collect::<BTreeMap<usize, _>>();
@@ -813,6 +856,9 @@ impl TableMutationAggregator {
                             block_editor.get(&idx),
                             &old_virtual_schema,
                         );
+                        if new_meta.merge_existing_hll {
+                            new_meta.merge_existing_hll(block_editor.get(&idx))?;
+                        }
                         block_editor.insert(idx, new_meta);
                     }
                     for (idx, column_group) in segment_mutation.appended_column_groups {
@@ -919,7 +965,9 @@ impl TableMutationAggregator {
 
         let extended_mutations = std::mem::take(&mut self.extended_mutations);
         for (segment_idx, extended_block_mutations) in extended_mutations {
-            for (block_idx, extended_block_meta) in extended_block_mutations.replaced_blocks {
+            for (block_idx, extended_block_meta, merge_existing_hll) in
+                extended_block_mutations.replaced_blocks
+            {
                 let ExtendedBlockMeta {
                     block_meta,
                     draft_virtual_block_meta,
@@ -935,6 +983,7 @@ impl TableMutationAggregator {
                     hll: column_hlls,
                     top_n: column_top_n,
                     virtual_input,
+                    merge_existing_hll,
                 };
                 match self.mutations.entry(segment_idx) {
                     Entry::Occupied(mut v) => v.get_mut().push_replaced(block_idx, replacement),
@@ -971,6 +1020,7 @@ impl TableMutationAggregator {
                     virtual_input: draft_virtual_block_meta
                         .map(VirtualBlockInput::Draft)
                         .unwrap_or(VirtualBlockInput::None),
+                    merge_existing_hll: false,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -984,14 +1034,24 @@ impl TableMutationAggregator {
 
 #[derive(Default)]
 struct ExtendedBlockMutations {
-    replaced_blocks: Vec<(BlockIndex, Arc<ExtendedBlockMeta>)>,
+    replaced_blocks: Vec<(BlockIndex, Arc<ExtendedBlockMeta>, bool)>,
     deleted_blocks: Vec<BlockIndex>,
 }
 
 impl ExtendedBlockMutations {
     fn new_replacement(block_idx: BlockIndex, block_meta: Arc<ExtendedBlockMeta>) -> Self {
         ExtendedBlockMutations {
-            replaced_blocks: vec![(block_idx, block_meta)],
+            replaced_blocks: vec![(block_idx, block_meta, false)],
+            deleted_blocks: vec![],
+        }
+    }
+
+    fn new_replacement_partial_hll(
+        block_idx: BlockIndex,
+        block_meta: Arc<ExtendedBlockMeta>,
+    ) -> Self {
+        ExtendedBlockMutations {
+            replaced_blocks: vec![(block_idx, block_meta, true)],
             deleted_blocks: vec![],
         }
     }
@@ -1004,7 +1064,15 @@ impl ExtendedBlockMutations {
     }
 
     fn push_replaced(&mut self, block_idx: BlockIndex, block_meta: Arc<ExtendedBlockMeta>) {
-        self.replaced_blocks.push((block_idx, block_meta));
+        self.replaced_blocks.push((block_idx, block_meta, false));
+    }
+
+    fn push_replaced_partial_hll(
+        &mut self,
+        block_idx: BlockIndex,
+        block_meta: Arc<ExtendedBlockMeta>,
+    ) {
+        self.replaced_blocks.push((block_idx, block_meta, true));
     }
 
     fn push_deleted(&mut self, block_idx: BlockIndex) {
@@ -1204,6 +1272,7 @@ mod tests {
             virtual_input: VirtualBlockInput::Existing {
                 schema: old_vschema.clone(),
             },
+            merge_existing_hll: false,
         };
 
         // 1. Virtual-column refresh: preserves HLL & Top-N while keeping new Draft virtual input.
@@ -1215,6 +1284,7 @@ mod tests {
                 virtual_columns: None,
                 path_statistics: None,
             }),
+            merge_existing_hll: false,
         };
         vc_replacement.inherit_existing_on_refresh(
             MutationKind::Refresh,
@@ -1234,6 +1304,7 @@ mod tests {
             hll: None,
             top_n: None,
             virtual_input: VirtualBlockInput::None,
+            merge_existing_hll: false,
         };
         idx_replacement.inherit_existing_on_refresh(
             MutationKind::Refresh,
@@ -1255,6 +1326,7 @@ mod tests {
             hll: new_hll.clone(),
             top_n: new_top_n.clone(),
             virtual_input: VirtualBlockInput::None,
+            merge_existing_hll: false,
         };
         explicit.inherit_existing_on_refresh(MutationKind::Refresh, Some(&existing), &old_vschema);
         assert_eq!(explicit.hll, new_hll);
@@ -1266,6 +1338,7 @@ mod tests {
             hll: None,
             top_n: None,
             virtual_input: VirtualBlockInput::None,
+            merge_existing_hll: false,
         };
         update_replacement.inherit_existing_on_refresh(
             MutationKind::Update,

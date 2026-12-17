@@ -13,13 +13,17 @@
 // limitations under the License.
 
 mod block_patch;
+mod bloom_splice;
+mod cluster_order;
 mod cow_pipeline;
 mod delete_by_expr_mutator;
 mod in_place_pipeline;
 mod matched_mutator;
 mod matched_ops;
 mod merge_into_split_mutator;
+mod parquet_splice;
 mod split_by_expr_mutator;
+mod turbo_patch;
 mod update_by_expr_mutator;
 mod utils;
 pub(crate) use block_patch::BlockPatch;
@@ -39,6 +43,8 @@ pub(crate) use cow_pipeline::MatchedBlockPrefetchedTask;
 pub(crate) use cow_pipeline::MatchedBlockUploadTask;
 #[cfg(test)]
 pub(crate) use cow_pipeline::MatchedMutationBatch;
+pub use cow_pipeline::compute_in_place_prefetch_width;
+pub use cow_pipeline::compute_in_place_upload_width;
 pub use cow_pipeline::compute_matched_prefetch_width;
 pub use cow_pipeline::compute_matched_upload_width;
 pub use delete_by_expr_mutator::DeleteByExprMutator;

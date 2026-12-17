@@ -61,8 +61,10 @@ pub use page_header::DATA_PAGE_V2;
 pub use page_header::DICTIONARY_PAGE;
 pub use page_header::PageCut;
 pub use page_header::PageHeader;
+pub use page_header::chunk_parts;
 pub use page_header::cut_page;
 use page_header::dictionary_len;
+pub use page_header::pages;
 use parquet::basic::Compression as ParquetCompression;
 pub use row_selection::RowSelection;
 

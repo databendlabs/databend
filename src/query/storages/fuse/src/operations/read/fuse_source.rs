@@ -39,6 +39,7 @@ use super::block_format::FuseParquetBlockFormat;
 use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
+use super::two_phase_rf::TwoPhaseRfGate;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::fuse_part::FuseBlockPartInfo;
@@ -209,6 +210,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let two_phase_rf_gate = Arc::new(TwoPhaseRfGate::default());
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -218,6 +220,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             block_reader.clone(),
             read_block_context.clone(),
             all_true_read_block_context.clone(),
+            two_phase_rf_gate.clone(),
             record_partitions,
             prewhere_info,
             condition_cache,

@@ -30,6 +30,7 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_settings::Settings;
 use databend_common_sql::BaseTableColumn;
 use databend_common_sql::ColumnEntry;
+use databend_common_sql::ColumnSet;
 use databend_common_sql::IndexType;
 use databend_common_sql::Metadata;
 use databend_common_sql::MetadataRef;
@@ -555,6 +556,7 @@ impl SExprVisitor for StatsApplier<'_> {
                     Symbol,
                     databend_common_expression::types::DataType,
                 > = HashMap::new();
+                let mut virtual_columns = ColumnSet::new();
                 let mut total_table_columns = 0usize;
                 for column in metadata.columns_by_table_index(scan.table_index) {
                     match column {
@@ -573,6 +575,7 @@ impl SExprVisitor for StatsApplier<'_> {
                             );
                         }
                         ColumnEntry::VirtualColumn(virtual_col) => {
+                            virtual_columns.insert(virtual_col.column_index);
                             column_data_types
                                 .insert(virtual_col.column_index, (&virtual_col.data_type).into());
                         }
@@ -589,6 +592,7 @@ impl SExprVisitor for StatsApplier<'_> {
                     approx_top_n: Default::default(),
                     total_table_columns,
                     column_data_types,
+                    virtual_columns,
                 });
 
                 return Ok(VisitAction::Replace(

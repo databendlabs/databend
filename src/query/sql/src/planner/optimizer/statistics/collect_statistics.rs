@@ -41,6 +41,7 @@ use serde::Serialize;
 
 use crate::BaseTableColumn;
 use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
 use crate::Symbol;
@@ -205,9 +206,10 @@ impl CollectStatisticsOptimizer {
     ) -> Result<Option<SExpr>> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns, column_data_types, total_table_columns) = {
+                let (table_entry, columns, column_data_types, virtual_columns, total_table_columns) = {
                     let metadata = self.metadata.read();
                     let mut column_data_types = HashMap::new();
+                    let mut virtual_columns = ColumnSet::new();
                     let mut total_table_columns = 0usize;
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
@@ -246,6 +248,7 @@ impl CollectStatisticsOptimizer {
                                 None
                             }
                             ColumnEntry::VirtualColumn(virtual_col) => {
+                                virtual_columns.insert(virtual_col.column_index);
                                 column_data_types.insert(
                                     virtual_col.column_index,
                                     DataType::from(&virtual_col.data_type),
@@ -259,6 +262,7 @@ impl CollectStatisticsOptimizer {
                         metadata.table(scan.table_index).clone(),
                         columns,
                         column_data_types,
+                        virtual_columns,
                         total_table_columns,
                     )
                 };
@@ -349,6 +353,7 @@ impl CollectStatisticsOptimizer {
                     count_min_sketch,
                     approx_top_n,
                     column_data_types,
+                    virtual_columns,
                     total_table_columns,
                 });
                 let mut s_expr = s_expr.replace_plan(scan.clone());
