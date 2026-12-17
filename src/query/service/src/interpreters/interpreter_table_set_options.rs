@@ -23,8 +23,10 @@ use chrono::Utc;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::table::TableExt;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_sql::plans::MaintenanceTarget;
@@ -40,6 +42,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::io::read::RowOrientedSegmentReader;
 use databend_common_storages_fuse::operations::AnalyzeOptions;
+use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_fuse::segment_format_from_location;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::SegmentInfo;
@@ -376,6 +379,23 @@ async fn set_segment_format(
     if segment_format_now == segment_format {
         return Ok(None);
     }
+    if matches!(segment_format, FuseSegmentFormat::Column) {
+        let ctx_dyn: Arc<dyn TableContext> = ctx.clone();
+        for field in table.schema().fields() {
+            if matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))) {
+                let missing =
+                    count_unmaterialized_blocks(&ctx_dyn, fuse_table, &table_snapshot, field)
+                        .await?;
+                if missing > 0 {
+                    return Err(ErrorCode::AlterTableError(format!(
+                        "Cannot convert table to column-oriented segments while STORED column '{}' has {} unmaterialized block(s); run `OPTIMIZE TABLE ... COMPACT` or `ALTER TABLE ... RECLUSTER` first",
+                        field.name(),
+                        missing
+                    )));
+                }
+            }
+        }
+    }
     let chunk_size = ctx.get_settings().get_max_threads()? as usize * 4;
     let mut new_segment_locations = Vec::with_capacity(segment_locations.len());
     let block_per_segment = fuse_table.get_block_thresholds().block_per_segment;
@@ -406,6 +426,11 @@ async fn set_segment_format(
                     let virtual_schema =
                         segment.summary.virtual_segment_schema.clone().map(Arc::new);
                     for block in segment.blocks {
+                        if block.is_split() {
+                            return Err(ErrorCode::Unimplemented(
+                                "Cannot convert split column-group blocks to column-oriented segments; run `OPTIMIZE TABLE ... COMPACT` first",
+                            ));
+                        }
                         segment_builder.add_block(
                             block.as_ref().clone(),
                             VirtualBlockInput::Existing {

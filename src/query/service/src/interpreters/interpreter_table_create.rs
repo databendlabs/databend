@@ -74,7 +74,6 @@ use databend_storages_common_session::abort_staged_temp_table;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY_LOCATION;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
@@ -830,7 +829,7 @@ impl CreateTableInterpreter {
             .await?
             .filter(|statistics| statistics.is_fresh_for(snapshot))
             .and_then(|_| snapshot.table_statistics_location.clone());
-        let anchor = TableSnapshot::try_new(
+        let mut anchor = TableSnapshot::try_new(
             None,
             None,
             staged_table_meta.schema.as_ref().clone(),
@@ -840,9 +839,11 @@ impl CreateTableInterpreter {
             statistics_location,
             TableMetaTimestamps::new(None, Duration::zero()),
         )?;
+        anchor.format_version = snapshot.format_version;
+        anchor.refresh_format_version();
         let anchor_location = target
             .meta_location_generator()
-            .gen_snapshot_location(&anchor.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&anchor.snapshot_id, anchor.format_version)?;
         target
             .get_operator_ref()
             .write(&anchor_location, anchor.to_bytes()?)
