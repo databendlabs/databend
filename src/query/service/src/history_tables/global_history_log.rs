@@ -432,12 +432,13 @@ impl GlobalHistoryLog {
         Ok(())
     }
 
+    /// Returns whether more batches were already waiting beyond the ones it read.
     async fn transform(
         &self,
         table: &HistoryTable,
         meta_key: &str,
         window: &mut CatchUpWindow,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.check_transform_tables(&table.name).await?;
 
         // stage operator need to update when the params changed
@@ -455,10 +456,10 @@ impl GlobalHistoryLog {
         if table.name == "log_history" {
             let sqls = table.assemble_log_history_transforms(&self.stage_name, batch_number_begin);
             self.execute_transforms(&sqls).await?;
-            return self
-                .meta_handle
+            self.meta_handle
                 .set_u64_to_meta(&batch_number_key, batch_number_begin + 1)
-                .await;
+                .await?;
+            return Ok(false);
         }
 
         let batch_number_head = self
@@ -467,7 +468,7 @@ impl GlobalHistoryLog {
             .await?
             .unwrap_or(0);
         if batch_number_begin >= batch_number_head {
-            return Ok(());
+            return Ok(false);
         }
         let batch_number_end = window.end(batch_number_begin, batch_number_head);
         let batches = batch_number_end - batch_number_begin;
@@ -486,7 +487,8 @@ impl GlobalHistoryLog {
         window.on_success(batches);
         self.meta_handle
             .set_u64_to_meta(&batch_number_key, batch_number_end)
-            .await
+            .await?;
+        Ok(batch_number_end < batch_number_head)
     }
 
     /// The end of the batches that other history tables can read. It does not depend on
@@ -617,10 +619,13 @@ impl GlobalHistoryLog {
                     break;
                 }
                 match self.transform(&table, &meta_key, &mut window).await {
-                    Ok(()) => {
+                    Ok(has_more) => {
                         backoff.reset();
                         transform_cnt += 1;
-                        sleep(self.transform_sleep_duration()).await;
+                        // The sleep waits for new batches, so skip it while catching up.
+                        if !has_more {
+                            sleep(self.transform_sleep_duration()).await;
+                        }
                         // Release heartbeat periodically to allow other nodes in the cluster
                         // to take over and ensure even task distribution across the cluster.
                         // Errors keep the heartbeat so retry backoff is not reset by a handover.
