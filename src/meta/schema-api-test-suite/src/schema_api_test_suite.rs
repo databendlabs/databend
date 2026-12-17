@@ -1900,6 +1900,7 @@ impl SchemaApiTestSuite {
                 comment: None,
                 create_on: Utc::now(),
                 update_on: None,
+                strict: false,
             },
         ))
         .await?;
@@ -4602,6 +4603,7 @@ impl SchemaApiTestSuite {
                     comment: None,
                     create_on: created_on,
                     update_on: None,
+                    strict: false,
                 },
             };
             mt.create_data_mask(req).await??;
@@ -4618,6 +4620,7 @@ impl SchemaApiTestSuite {
                     comment: None,
                     create_on: created_on,
                     update_on: None,
+                    strict: false,
                 },
             };
             mt.create_data_mask(req).await??;
@@ -5322,6 +5325,7 @@ impl SchemaApiTestSuite {
                 comment: None,
                 create_on: created_on,
                 update_on: None,
+                strict: false,
             },
         })
         .await??;
@@ -5409,6 +5413,7 @@ impl SchemaApiTestSuite {
                 comment: None,
                 create_on: Utc::now(),
                 update_on: None,
+                strict: false,
             },
         })
         .await??;

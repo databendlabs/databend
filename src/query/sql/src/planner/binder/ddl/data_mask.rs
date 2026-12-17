@@ -48,19 +48,27 @@ impl Binder {
             )));
         }
 
-        // The body reads only the parameters, by name as they are stored,
-        // see `CreateDatamaskReq::from`, lowered as where it is applied.
-        let signature =
-            masking_policy_signature(policy.args.iter().map(|arg| arg.arg_name.to_lowercase()));
-        let ast_pool = AstPool::new();
-        CoreDefinition::lower(
-            &ast_pool,
-            &policy.body,
-            signature,
-            self.ctx.get_function_context()?.week_start as u64,
-            &AGGR_REGISTRY,
-        )?
-        .validate(&format!("masking policy {name}"))?;
+        // With the strict syntax, the body reads only the parameters, by name
+        // as they are stored, see `CreateDatamaskReq::from`, lowered as where
+        // it is applied. The compatible syntax is checked as before the strict
+        // one existed: by the types above only.
+        let strict = !self
+            .ctx
+            .get_settings()
+            .get_enable_compatible_masking_policy()?;
+        if strict {
+            let signature =
+                masking_policy_signature(policy.args.iter().map(|arg| arg.arg_name.to_lowercase()));
+            let ast_pool = AstPool::new();
+            CoreDefinition::lower(
+                &ast_pool,
+                &policy.body,
+                signature,
+                self.ctx.get_function_context()?.week_start as u64,
+                &AGGR_REGISTRY,
+            )?
+            .validate(&format!("masking policy {name}"))?;
+        }
 
         let tenant = self.ctx.get_tenant();
         let plan = CreateDatamaskPolicyPlan {
@@ -68,6 +76,7 @@ impl Binder {
             tenant,
             name: name.to_string(),
             policy: policy.clone(),
+            strict,
         };
         Ok(Plan::CreateDatamaskPolicy(Box::new(plan)))
     }
