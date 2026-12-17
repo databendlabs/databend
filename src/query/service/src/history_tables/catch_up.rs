@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const MAX_BATCHES: u64 = 64;
+/// Chosen to fit in memory without relying on retries. On a busy deployment a batch holds
+/// about 5 MB of logs per history table, so a transform reads about 3 GB. Batches
+/// get larger when `log_history` itself is loaded slowly, so leave room for that.
+const MAX_BATCHES: u64 = 512;
 /// Successes in a row required before the window doubles again. Retrying a size
 /// that has failed can hit the memory limit of the whole process, so do it rarely.
 const SUCCESSES_TO_GROW: u32 = 32;
@@ -98,17 +101,17 @@ mod tests {
 
     #[test]
     fn test_window_stays_bounded_while_transforms_succeed() {
-        assert_eq!(catch_up(64_000, u64::MAX), (1000, 0, 64));
+        assert_eq!(catch_up(64_000, u64::MAX), (125, 0, 512));
     }
 
     #[test]
     fn test_window_converges_when_large_transforms_fail() {
-        for fits in [1, 3, 10, 63] {
+        for fits in [1, 3, 10, 63, 511] {
             let (transforms, failures, largest) = catch_up(10_000, fits);
             assert!(largest <= fits);
-            // At most 6 failures to shrink from 64 to 1, then one per 32 successes.
+            // At most 9 failures to shrink from 512 to 1, then one per 32 successes.
             assert!(
-                failures <= 6 + transforms / 32,
+                failures <= 9 + transforms / 32,
                 "fits {fits}: {failures} of {transforms} failed"
             );
         }
@@ -120,14 +123,14 @@ mod tests {
         // Only 10 batches were available.
         assert_eq!(window.end(100, 110), 110);
         window.on_failure(10);
-        assert_eq!(window.end(100, 200), 105);
+        assert_eq!(window.end(100, 1000), 105);
         for _ in 0..10 {
-            window.on_failure(window.end(100, 200) - 100);
+            window.on_failure(window.end(100, 1000) - 100);
         }
-        assert_eq!(window.end(100, 200), 101);
-        for _ in 0..6 * 32 {
-            window.on_success(window.end(100, 200) - 100);
+        assert_eq!(window.end(100, 1000), 101);
+        for _ in 0..9 * 32 {
+            window.on_success(window.end(100, 1000) - 100);
         }
-        assert_eq!(window.end(100, 200), 164);
+        assert_eq!(window.end(100, 1000), 612);
     }
 }
