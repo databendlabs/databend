@@ -14,15 +14,24 @@
 
 //! Adaptive Two-Phase Runtime-Filter IO for Fuse Parquet scans.
 //!
-//! Reads only runtime-filter key columns first and skips remaining columns / virtual sidecar IO
-//! on 0-match blocks; automatically disables itself after warmup if fewer than 25% of blocks skip.
+//! Splits selective runtime-filter scans into three stages so CPU decoding and hash probing
+//! never block `GlobalIORuntime`:
+//! 1. **Phase 1 IO** (`Event::Async`): read only runtime-filter key columns from storage.
+//! 2. **Phase 1 Eval** (`Event::Sync`): decode key columns in `PHASE1_BATCH_ROWS` batches on
+//!    `QueryWorkerPool`, probe runtime filters with short-circuiting on the first matching batch,
+//!    and record Bloom filter statistics (`RuntimeFilterStats::record_bloom`).
+//! 3. **Phase 2 IO** (`Event::Async`): on matching blocks only, read remaining columns and
+//!    virtual sidecars, then merge with Phase 1 chunks.
+//!
+//! Automatically disables itself after warmup if fewer than 25% of evaluated blocks skip.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::time::Instant;
 
-use databend_common_catalog::plan::PartInfoPtr;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::table_context::TableContext;
@@ -38,9 +47,10 @@ use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::IndexType;
+use opendal::Buffer;
+use parking_lot::Mutex;
 
 use super::block_format::FuseParquetBlockFormat;
-use super::parquet_data_source::ParquetDataSource;
 use super::read_block_context::ReadBlockContext;
 use super::read_state::BloomRuntimeFilterRef;
 use super::read_state::RuntimeFilterPredicateRef;
@@ -49,37 +59,103 @@ use crate::FuseBlockPartInfo;
 use crate::FuseStorageFormat;
 use crate::io::BlockReadResult;
 use crate::io::BlockReader;
+use crate::io::DataItem;
 use crate::io::FieldLevelsCache;
 use crate::pruning::ExprBloomFilter;
 
-const WARMUP_BLOCKS: usize = 64;
+const WINDOW_BLOCKS: usize = 64;
+const INITIAL_COOLDOWN_BLOCKS: usize = 512;
+const MAX_COOLDOWN_BLOCKS: usize = 4096;
+/// Batch size for Phase 1 filter-only Parquet decoding (matches `read_state::MIN_BATCH_ROWS`).
+const PHASE1_BATCH_ROWS: usize = 8192;
 
-#[derive(Default)]
-pub struct TwoPhaseRfGate {
-    evaluated: AtomicUsize,
-    skipped: AtomicUsize,
+enum GateState {
+    Active {
+        evaluated: usize,
+        skipped: usize,
+        next_cooldown: usize,
+    },
+    Cooldown {
+        remaining: usize,
+        next_cooldown: usize,
+    },
 }
 
-impl TwoPhaseRfGate {
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        let eval = self.evaluated.load(Ordering::Relaxed);
-        eval < WARMUP_BLOCKS || self.skipped.load(Ordering::Relaxed).saturating_mul(4) >= eval
-    }
+pub struct TwoPhaseRfGate {
+    state: Mutex<GateState>,
+}
 
-    #[inline]
-    fn record(&self, skipped: bool) {
-        self.evaluated.fetch_add(1, Ordering::Relaxed);
-        if skipped {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
+impl Default for TwoPhaseRfGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(GateState::Active {
+                evaluated: 0,
+                skipped: 0,
+                next_cooldown: INITIAL_COOLDOWN_BLOCKS,
+            }),
         }
     }
 }
 
-pub(super) enum TwoPhaseRfOutcome {
-    Skipped,
-    Read(ParquetDataSource),
-    Fallback,
+impl TwoPhaseRfGate {
+    /// Returns whether the next eligible block should use two-phase IO.
+    ///
+    /// When a dense region yields fewer than 25% skipped blocks across a `WINDOW_BLOCKS` window,
+    /// enters exponential cooldown (`512 -> 1024 -> 2048 -> 4096` blocks) and then re-probes a
+    /// fresh window so clustered tables that start on a hot/dense partition still recover
+    /// two-phase savings on subsequent sparse partitions.
+    pub fn should_probe(&self) -> bool {
+        let mut st = self.state.lock();
+        match &mut *st {
+            GateState::Active { .. } => true,
+            GateState::Cooldown {
+                remaining,
+                next_cooldown,
+            } => {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    false
+                } else {
+                    let cd = *next_cooldown;
+                    *st = GateState::Active {
+                        evaluated: 0,
+                        skipped: 0,
+                        next_cooldown: cd,
+                    };
+                    true
+                }
+            }
+        }
+    }
+
+    fn record(&self, skipped: bool) {
+        let mut st = self.state.lock();
+        if let GateState::Active {
+            evaluated,
+            skipped: s,
+            next_cooldown,
+        } = &mut *st
+        {
+            *evaluated += 1;
+            if skipped {
+                *s += 1;
+            }
+            if *evaluated >= WINDOW_BLOCKS {
+                if s.saturating_mul(4) >= *evaluated {
+                    *evaluated = 0;
+                    *s = 0;
+                    *next_cooldown = INITIAL_COOLDOWN_BLOCKS;
+                } else {
+                    let remaining = *next_cooldown;
+                    let doubled = remaining.saturating_mul(2).min(MAX_COOLDOWN_BLOCKS);
+                    *st = GateState::Cooldown {
+                        remaining,
+                        next_cooldown: doubled,
+                    };
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct TwoPhaseRfPlan {
@@ -98,13 +174,11 @@ impl TwoPhaseRfPlan {
         scan_id: IndexType,
         block_reader: &Arc<BlockReader>,
         read_block_context: &Arc<ReadBlockContext>,
-        gate: &TwoPhaseRfGate,
     ) -> Result<Option<Self>> {
         if !matches!(
             read_block_context.storage_format(),
             FuseStorageFormat::Parquet
-        ) || !gate.is_enabled()
-        {
+        ) {
             return Ok(None);
         }
         let all_rf = ctx.get_runtime_filters(scan_id);
@@ -207,22 +281,20 @@ impl TwoPhaseRfPlan {
         }))
     }
 
-    pub(super) async fn try_read_part(
-        &mut self,
-        part: &PartInfoPtr,
+    pub(super) fn is_eligible(
+        &self,
         part_info: &FuseBlockPartInfo,
         has_virtual_reader: bool,
-        func_ctx: &FunctionContext,
-        gate: &TwoPhaseRfGate,
-    ) -> Result<TwoPhaseRfOutcome> {
-        if !part_info.column_groups.is_empty()
+    ) -> bool {
+        if self.filters.iter().all(|f| f.stats.bloom_disabled())
+            || !part_info.column_groups.is_empty()
             || part_info.nums_rows == 0
             || !self
                 .rf_col_ids
                 .iter()
                 .all(|id| part_info.columns_meta.contains_key(id))
         {
-            return Ok(TwoPhaseRfOutcome::Fallback);
+            return false;
         }
         let vmeta = part_info
             .block_meta_index
@@ -244,38 +316,119 @@ impl TwoPhaseRfPlan {
                 .map(|m| m.offset_length().1)
                 .sum()
         };
-        if !rf_ok
-            || (!has_virt
-                && sum_bytes(&self.remain_col_ids, true) <= sum_bytes(&self.rf_col_ids, false))
-        {
-            return Ok(TwoPhaseRfOutcome::Fallback);
+        rf_ok
+            && (has_virt
+                || sum_bytes(&self.remain_col_ids, true) > sum_bytes(&self.rf_col_ids, false))
+    }
+
+    pub(super) fn rf_read_ctx(&self) -> &Arc<ReadBlockContext> {
+        &self.rf_read_ctx
+    }
+
+    pub(super) fn remain_read_ctx(&self) -> &Arc<ReadBlockContext> {
+        &self.remain_read_ctx
+    }
+
+    /// Sync CPU (`QueryWorkerPool`): decode Phase 1 key columns in `PHASE1_BATCH_ROWS` batches,
+    /// evaluate runtime filters with short-circuiting on the first matching batch, and record
+    /// Bloom filter stats. Returns `true` if Phase 2 IO is needed, `false` to skip the block.
+    pub(super) fn eval_phase1(
+        &mut self,
+        part_info: &FuseBlockPartInfo,
+        rf_data: &BlockReadResult,
+        func_ctx: &FunctionContext,
+        gate: &TwoPhaseRfGate,
+    ) -> Result<bool> {
+        if self.filters.iter().all(|f| f.stats.bloom_disabled()) {
+            return Ok(true);
         }
 
-        let rf_data = self.rf_read_ctx.read_base_only(part_info).await?;
-        let rf_block = self.rf_reader.deserialize_files_with_field_levels(
-            part_info.nums_rows,
-            &part_info.data_files(),
-            rf_data.columns_chunks()?,
-            &FuseStorageFormat::Parquet,
-            Some(&mut self.rf_field_levels),
-        )?;
-        if !eval_any_match(&self.filters, func_ctx, &rf_block, part_info.nums_rows)? {
-            gate.record(true);
-            return Ok(TwoPhaseRfOutcome::Skipped);
-        }
-        gate.record(false);
-        let mut phase2 = self.remain_read_ctx.read_data(part.clone()).await?;
-        phase2.data = BlockReadResult::merge(vec![rf_data, phase2.data]);
-        Ok(TwoPhaseRfOutcome::Read(phase2))
+        let mut stats_acc = vec![(0u64, 0u64, 0u64); self.filters.len()];
+        let mut total_eval_ns: usize = 0;
+
+        let chunks = rf_data.columns_chunks()?;
+        let matched = if part_info.nums_rows > PHASE1_BATCH_ROWS
+            && self.rf_reader.can_parquet_batches()
+            && !chunks.is_empty()
+            && !chunks.values().any(DataItem::is_column_array)
+        {
+            let raw_chunks: HashMap<ColumnId, Buffer> = chunks
+                .into_iter()
+                .filter_map(|(id, item)| Some((id, item.into_raw_data().ok()?)))
+                .collect();
+            let mut batches = self.rf_reader.parquet_batches(
+                part_info,
+                raw_chunks,
+                None,
+                PHASE1_BATCH_ROWS,
+                &mut self.rf_field_levels,
+            )?;
+            let mut any_match = false;
+            while let Some(batch) = batches.next_block() {
+                let batch = batch?;
+                let eval_start = Instant::now();
+                let batch_matched = eval_batch(&self.filters, func_ctx, &batch, &mut stats_acc)?;
+                total_eval_ns = total_eval_ns.saturating_add(eval_start.elapsed().as_nanos() as usize);
+                if batch_matched {
+                    any_match = true;
+                    break;
+                }
+            }
+            any_match
+        } else {
+            let rf_block = self.rf_reader.deserialize_files_with_field_levels(
+                part_info.nums_rows,
+                &part_info.data_files(),
+                chunks,
+                &FuseStorageFormat::Parquet,
+                Some(&mut self.rf_field_levels),
+            )?;
+            let eval_start = Instant::now();
+            let block_matched = eval_batch(&self.filters, func_ctx, &rf_block, &mut stats_acc)?;
+            total_eval_ns = total_eval_ns.saturating_add(eval_start.elapsed().as_nanos() as usize);
+            block_matched
+        };
+
+        record_phase1_bloom_stats(&self.filters, &stats_acc, matched, total_eval_ns);
+        gate.record(!matched);
+        Ok(matched)
     }
 }
 
-fn eval_any_match(
+fn record_phase1_bloom_stats(
+    filters: &[BloomRuntimeFilterRef],
+    stats_acc: &[(u64, u64, u64)],
+    matched: bool,
+    total_eval_ns: usize,
+) {
+    for (rf, &(time_ns, rows_filtered, rows_checked)) in filters.iter().zip(stats_acc) {
+        if matched {
+            // Matching blocks proceed to Phase 2 -> ReadState, which records row counts.
+            // Record elapsed time only here so checked/filtered rows are never double-counted.
+            if time_ns > 0 {
+                rf.stats.record_bloom(time_ns, 0, 0, rf.sample_rows);
+            }
+        } else if rows_checked > 0 {
+            // Skipped blocks never reach ReadState, so record both time and filtered row counts.
+            rf.stats
+                .record_bloom(time_ns, rows_filtered, rows_checked, rf.sample_rows);
+        }
+    }
+    if total_eval_ns > 0 {
+        Profile::record_usize_profile(
+            ProfileStatisticsName::RuntimeFilterBloomTime,
+            total_eval_ns,
+        );
+    }
+}
+
+fn eval_batch(
     rfs: &[BloomRuntimeFilterRef],
     func_ctx: &FunctionContext,
     block: &DataBlock,
-    num_rows: usize,
+    stats_acc: &mut [(u64, u64, u64)],
 ) -> Result<bool> {
+    let num_rows = block.num_rows();
     if num_rows == 0 {
         return Ok(false);
     }
@@ -287,10 +440,11 @@ fn eval_any_match(
         Ok(v.convert_to_full_column(e.data_type(), num_rows))
     };
     let mut combined: Option<MutableBitmap> = None;
-    for rf in rfs {
+    for (idx, rf) in rfs.iter().enumerate() {
         if rf.stats.bloom_disabled() {
             continue;
         }
+        let filter_start = Instant::now();
         let bm = match &rf.kind {
             RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
                 ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
@@ -309,10 +463,17 @@ fn eval_any_match(
                     .right_or_else(|b| b.iter().collect())
             }
         };
+        let acc = &mut stats_acc[idx];
+        acc.0 = acc
+            .0
+            .saturating_add(filter_start.elapsed().as_nanos() as u64);
+        acc.1 = acc.1.saturating_add(bm.null_count() as u64);
+        acc.2 = acc.2.saturating_add(bm.len() as u64);
+
         let next = match combined {
-            Some(acc) => {
+            Some(acc_bm) => {
                 let rhs: Bitmap = bm.into();
-                acc & &rhs
+                acc_bm & &rhs
             }
             None => bm,
         };
@@ -322,4 +483,131 @@ fn eval_any_match(
         combined = Some(next);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
+    use databend_common_catalog::sbbf::Sbbf;
+    use databend_common_expression::BlockEntry;
+    use databend_common_expression::Column;
+    use databend_common_expression::DataBlock;
+    use databend_common_expression::Value;
+    use databend_common_expression::hash_util::hash_by_method_for_bloom;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::number::NumberColumn;
+
+    use super::*;
+
+    fn make_i64_column(vals: Vec<i64>) -> Column {
+        Column::Number(NumberColumn::Int64(vals.into()))
+    }
+
+    fn make_bloom_rf(keys: Vec<i64>, sample_rows: u64) -> BloomRuntimeFilterRef {
+        let mut bf = Sbbf::new_with_ndv_fpp(keys.len().max(16) as u64, 0.01).unwrap();
+        let col = make_i64_column(keys);
+        let method = DataBlock::choose_hash_method_with_types(&[col.data_type()]).unwrap();
+        let len = col.len();
+        let entries = &[col.into()];
+        let mut hashes = Vec::with_capacity(len);
+        hash_by_method_for_bloom(&method, entries.into(), len, &mut hashes).unwrap();
+        for h in hashes {
+            bf.insert_hash(h);
+        }
+        let col_expr = Expr::ColumnRef {
+            span: None,
+            id: 0,
+            data_type: DataType::Number(NumberDataType::Int64),
+            display_name: "k".to_string(),
+        };
+        BloomRuntimeFilterRef {
+            kind: RuntimeFilterPredicateRef::Bloom {
+                probe_expr: col_expr,
+                filter: Arc::new(bf),
+            },
+            stats: Arc::new(RuntimeFilterStats::new()),
+            sample_rows,
+        }
+    }
+
+    fn make_i64_block(vals: Vec<i64>) -> DataBlock {
+        let len = vals.len();
+        DataBlock::new(
+            vec![BlockEntry {
+                data_type: DataType::Number(NumberDataType::Int64),
+                value: Value::Column(make_i64_column(vals)),
+            }],
+            len,
+        )
+    }
+
+    #[test]
+    fn test_phase1_bloom_stats_accounting() {
+        let rf = make_bloom_rf(vec![1, 2, 3], 1000);
+        let filters = vec![rf.clone()];
+        let func_ctx = FunctionContext::default();
+
+        // Skipped block (0 matches): records time AND filtered/checked rows so ReadState
+        // does not falsely disable Bloom when most blocks are skipped in Phase 1.
+        let miss_block = make_i64_block((1000..2000).collect());
+        let mut acc = vec![(0, 0, 0)];
+        let matched = eval_batch(&filters, &func_ctx, &miss_block, &mut acc).unwrap();
+        assert!(!matched);
+        record_phase1_bloom_stats(&filters, &acc, matched, acc[0].0 as usize);
+        let snap = rf.stats.snapshot();
+        assert_eq!(snap.bloom_rows_checked, 1000);
+        assert_eq!(snap.bloom_rows_filtered, 1000);
+        assert!(snap.bloom_time_ns > 0);
+        assert!(!rf.stats.bloom_disabled());
+
+        // Matching block: records elapsed time only, leaving row counts to ReadState.
+        let hit_block = make_i64_block(vec![1, 2, 1000, 1001]);
+        let mut acc2 = vec![(0, 0, 0)];
+        let matched2 = eval_batch(&filters, &func_ctx, &hit_block, &mut acc2).unwrap();
+        assert!(matched2);
+        let prev_time = snap.bloom_time_ns;
+        record_phase1_bloom_stats(&filters, &acc2, matched2, acc2[0].0 as usize);
+        let snap2 = rf.stats.snapshot();
+        assert_eq!(snap2.bloom_rows_checked, 1000);
+        assert_eq!(snap2.bloom_rows_filtered, 1000);
+        assert!(snap2.bloom_time_ns >= prev_time);
+    }
+
+    #[test]
+    fn test_two_phase_gate_cooldown_and_recovery() {
+        let gate = TwoPhaseRfGate::default();
+        // Initial dense window (0/64 skipped) enters 512-block cooldown.
+        for _ in 0..WINDOW_BLOCKS {
+            assert!(gate.should_probe());
+            gate.record(false);
+        }
+        for _ in 0..INITIAL_COOLDOWN_BLOCKS {
+            assert!(!gate.should_probe());
+        }
+        // Cooldown expires and re-probes a sparse window (50% skipped) -> recovers & resets cooldown.
+        for i in 0..WINDOW_BLOCKS {
+            assert!(gate.should_probe());
+            gate.record(i % 2 == 0);
+        }
+        assert!(gate.should_probe());
+
+        // Subsequent dense window backs off starting from INITIAL_COOLDOWN_BLOCKS again.
+        for _ in 0..WINDOW_BLOCKS {
+            assert!(gate.should_probe());
+            gate.record(false);
+        }
+        for _ in 0..INITIAL_COOLDOWN_BLOCKS {
+            assert!(!gate.should_probe());
+        }
+        // Second consecutive dense window doubles cooldown to 1024 blocks.
+        for _ in 0..WINDOW_BLOCKS {
+            assert!(gate.should_probe());
+            gate.record(false);
+        }
+        for _ in 0..(INITIAL_COOLDOWN_BLOCKS * 2) {
+            assert!(!gate.should_probe());
+        }
+        assert!(gate.should_probe());
+    }
 }
