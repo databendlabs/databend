@@ -122,7 +122,7 @@ impl CascadesOptimizer {
             optimized_expr
         } else {
             let optimizer = MaterializedCTEDistributionOptimizer::create();
-            match optimizer.optimize(&optimized_expr)? {
+            match optimizer.optimize(optimized_expr)? {
                 MaterializedCTEDistribution::Distributed(expr) => expr,
                 MaterializedCTEDistribution::RequiresLocal => {
                     info!(
@@ -142,7 +142,7 @@ impl CascadesOptimizer {
         };
 
         let sort_and_limit_optimizer = SortAndLimitPushDownOptimizer::create();
-        let optimized_expr = sort_and_limit_optimizer.optimize(&optimized_expr)?;
+        let optimized_expr = sort_and_limit_optimizer.optimize(optimized_expr)?;
 
         Ok(optimized_expr)
     }

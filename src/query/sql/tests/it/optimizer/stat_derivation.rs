@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 
 use databend_common_catalog::BasicColumnStatistics;
 use databend_common_catalog::TableStatistics;
@@ -30,12 +31,14 @@ use databend_common_sql::optimizer::ir::ColumnStat;
 use databend_common_sql::optimizer::ir::DefaultPhysicalPlanner;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
+use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::optimizer::ir::StatInfo;
 use databend_common_sql::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use databend_common_sql::optimizer::optimizers::rule::RuleID;
 use databend_common_sql::plans::Operator;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RelOp;
+use databend_common_sql::plans::RelOperator;
 use databend_common_statistics::Datum;
 use databend_common_statistics::NdvEstimate;
 
@@ -306,5 +309,54 @@ async fn test_sort_and_window_statistics_golden() -> Result<()> {
     for case in &cases {
         write_case(&mut file, case).await?;
     }
+    Ok(())
+}
+
+async fn bind_logical(sql: &str) -> Result<(SExpr, Arc<OptimizerContext>)> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql("CREATE TABLE t(k BIGINT NULL, p BIGINT NOT NULL)")
+        .await?;
+    let Plan::Query {
+        s_expr, metadata, ..
+    } = ctx.bind_sql(sql).await?
+    else {
+        return Err(ErrorCode::Internal("expected query plan"));
+    };
+    let opt_ctx = OptimizerContext::new(ctx.clone(), metadata, ctx.get_function_context()?);
+    Ok((s_expr.logical()?.clone(), opt_ctx))
+}
+
+fn find_join(s_expr: &SExpr) -> &SExpr {
+    let mut current = s_expr;
+    while !matches!(current.plan(), RelOperator::Join(_)) {
+        current = current.unary_child();
+    }
+    current
+}
+
+/// `RecursiveRuleOptimizer::rewrite` returns `None` when no rule matches, and a rewrite in
+/// one join input keeps the other input's node, so its cached properties and statistics
+/// survive. Plan output cannot show this, so the golden files above do not cover it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_rewrite_keeps_unchanged_nodes() -> Result<()> {
+    // The binder puts an EvalScalar between the two limits.
+    static RULES: [RuleID; 2] = [RuleID::PushDownLimitEvalScalar, RuleID::MergeLimit];
+
+    let (s_expr, opt_ctx) = bind_logical("SELECT * FROM t t1, t t2").await?;
+    let optimizer = RecursiveRuleOptimizer::new(opt_ctx, &RULES);
+    assert!(optimizer.rewrite(&s_expr)?.is_none());
+
+    let (s_expr, opt_ctx) =
+        bind_logical("SELECT * FROM t t1, (SELECT * FROM (SELECT * FROM t LIMIT 10) s LIMIT 5) q")
+            .await?;
+    let join = find_join(&s_expr);
+    join.left_child().derive_relational_prop()?;
+    let optimizer = RecursiveRuleOptimizer::new(opt_ctx, &RULES);
+    let rewritten = optimizer
+        .rewrite(&s_expr)?
+        .expect("the two limits should merge");
+    let new_join = find_join(&rewritten);
+    assert!(Arc::ptr_eq(&new_join.children[0], &join.children[0]));
+    assert!(!Arc::ptr_eq(&new_join.children[1], &join.children[1]));
     Ok(())
 }

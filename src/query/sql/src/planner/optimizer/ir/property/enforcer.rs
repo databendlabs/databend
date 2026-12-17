@@ -139,7 +139,7 @@ impl PropertyEnforcer {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let s_expr = PExpr::create(Arc::new(s_expr.plan().clone()), children, None, None, None);
+        let s_expr = PExpr::create(s_expr.plan.clone(), children, None, None, None);
         let rel_expr = RelExpr::with_p_expr(&s_expr);
 
         // Prepare containers for child properties
@@ -163,9 +163,7 @@ impl PropertyEnforcer {
             physical_properties.push(rel_expr.derive_physical_prop_child(index)?);
         }
 
-        let plan = s_expr.plan.as_ref().clone();
-
-        if let PhysicalRelOperator::Join(_) = &plan {
+        if let PhysicalRelOperator::Join(_) = s_expr.plan() {
             let (probe_required_property, build_required_property) =
                 required_properties.split_at_mut(1);
 
@@ -225,7 +223,7 @@ impl PropertyEnforcer {
         // Enforce properties on children if needed
         for index in 0..s_expr.arity() {
             if required_properties[index].satisfied_by(&physical_properties[index]) {
-                children.push(Arc::new(s_expr.child(index)?.clone()));
+                children.push(s_expr.children[index].clone());
                 continue;
             }
 
@@ -235,7 +233,13 @@ impl PropertyEnforcer {
             children.push(Arc::new(enforced_child));
         }
 
-        Ok(PExpr::create(Arc::new(plan), children, None, None, None))
+        Ok(PExpr::create(
+            s_expr.plan.clone(),
+            children,
+            None,
+            None,
+            None,
+        ))
     }
 
     /// Try to enforce physical property from a physical `PExpr`

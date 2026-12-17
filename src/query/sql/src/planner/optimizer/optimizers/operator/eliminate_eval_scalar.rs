@@ -26,8 +26,8 @@ use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::pipeline::OptimizerTraceCollector;
-use crate::plans::EvalScalar;
 use crate::plans::Operator;
+use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOp;
 
 /// Post-search cleanup for EvalScalar nodes. Logical recursive rewrites and their
@@ -45,18 +45,24 @@ impl EliminateEvalScalarOptimizer {
         }
     }
 
+    pub fn optimize_sync(&self, s_expr: PExpr) -> Result<PExpr> {
+        Ok(self.rewrite(&s_expr)?.unwrap_or(s_expr))
+    }
+
     /// Preserve children-first traversal and repeat after a successful elimination.
+    /// Returns `None` if `s_expr` is unchanged.
     #[recursive::recursive]
-    pub fn optimize_sync(&self, mut current: PExpr) -> Result<PExpr> {
+    fn rewrite(&self, s_expr: &PExpr) -> Result<Option<PExpr>> {
+        let mut rewritten: Option<PExpr> = None;
         loop {
-            let mut children = Vec::with_capacity(current.children.len());
-            for child in std::mem::take(&mut current.children) {
-                children.push(Arc::new(self.optimize_sync(Arc::unwrap_or_clone(child))?));
+            let current = rewritten.as_ref().unwrap_or(s_expr);
+            if let Some(new_expr) = current.map_children(|child| self.rewrite(child))? {
+                rewritten = Some(new_expr);
             }
-            current = current.replace_children(children);
-            match self.eliminate(&current)? {
-                Some(expr) => current = expr,
-                None => return Ok(current),
+            let current = rewritten.as_ref().unwrap_or(s_expr);
+            match self.eliminate(current)? {
+                Some(expr) => rewritten = Some(expr),
+                None => return Ok(rewritten),
             }
         }
     }
@@ -67,15 +73,12 @@ impl EliminateEvalScalarOptimizer {
             return Ok(None);
         }
         let start = Instant::now();
-        let before = expr;
-        let mut expr = expr.clone();
         let matcher = Matcher::MatchOp {
             op_type: RelOp::EvalScalar,
             children: vec![Matcher::Leaf],
         };
-        let result = if matcher.matches(&expr) && !expr.applied_rule(&id) {
-            expr.set_applied_rule(&id);
-            Self::eliminate_eval_scalar(&expr)?
+        let result = if matcher.matches(expr) && !expr.applied_rule(&id) {
+            Self::eliminate_eval_scalar(expr)?
         } else {
             None
         };
@@ -88,10 +91,10 @@ impl EliminateEvalScalarOptimizer {
                 id.to_string(),
                 self.name(),
                 start.elapsed(),
-                &before.pretty_format(&metadata, self.ctx.get_stat_context())?,
+                &expr.pretty_format(&metadata, self.ctx.get_stat_context())?,
                 &result
                     .as_ref()
-                    .unwrap_or(&expr)
+                    .unwrap_or(expr)
                     .pretty_format(&metadata, self.ctx.get_stat_context())?,
             )?;
         }
@@ -100,7 +103,9 @@ impl EliminateEvalScalarOptimizer {
 
     fn eliminate_eval_scalar(expr: &PExpr) -> Result<Option<PExpr>> {
         // Eliminate empty EvalScalar
-        let eval_scalar: EvalScalar = expr.plan().clone().try_into()?;
+        let PhysicalRelOperator::EvalScalar(eval_scalar) = expr.plan() else {
+            return Ok(None);
+        };
         if eval_scalar.items.is_empty() {
             return Ok(Some(expr.child(0)?.clone()));
         }
@@ -116,8 +121,8 @@ impl EliminateEvalScalarOptimizer {
 
         if eval_scalar_output_cols.is_subset(&child_output_cols) {
             // check if there's f(#x) as #x, if so we can't eliminate the eval scalar
-            for item in eval_scalar.items {
-                match item.scalar {
+            for item in eval_scalar.items.iter() {
+                match &item.scalar {
                     ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(_, _) => {
                         // A constant with an existing output index shadows the child column.
                         // It cannot be eliminated as an identity projection.
