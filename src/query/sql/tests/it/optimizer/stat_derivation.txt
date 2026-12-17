@@ -104,8 +104,6 @@ sql: SETTINGS (grouping_sets_to_union = 0) SELECT p, count(*) FROM t GROUP BY RO
 operator: Aggregate
 cardinality: 6.000
 precise_cardinality: None
-column_stat: t.k (#0) min=1, max=100, ndv=90.0, null_count=10, histogram=some
-column_stat: t.p (#1) min=1, max=5, ndv=5.0, null_count=0, histogram=some
 column_stat: p (#2) min=1, max=5, ndv=5.0, null_count=~1.0[..6.0], histogram=some
 column_stat: _grouping_id (#3) min=0, max=1, ndv=2.0, null_count=0, histogram=none
 
@@ -115,8 +113,6 @@ sql: SETTINGS (grouping_sets_to_union = 0) SELECT k, p, count(*) FROM t GROUP BY
 operator: Aggregate
 cardinality: 196.000
 precise_cardinality: None
-column_stat: t.k (#0) min=1, max=100, ndv=90.0, null_count=10, histogram=some
-column_stat: t.p (#1) min=1, max=5, ndv=5.0, null_count=0, histogram=some
 column_stat: k (#2) min=1, max=100, ndv=90.0, null_count=~16.0[..196.0], histogram=some
 column_stat: p (#3) min=1, max=5, ndv=5.0, null_count=~91.0[..196.0], histogram=some
 column_stat: _grouping_id (#4) min=0, max=3, ndv=4.0, null_count=0, histogram=none
@@ -127,8 +123,6 @@ sql: SETTINGS (grouping_sets_to_union = 0) SELECT p, count(*) FROM t GROUP BY RO
 operator: Filter
 cardinality: 1.000
 precise_cardinality: None
-column_stat: t.k (#0) min=1, max=100, ndv=15.000000000000005, null_count=~1.6666666666666663, histogram=none
-column_stat: t.p (#1) min=1, max=5, ndv=~4.869579733477056[..5.0], null_count=0, histogram=some
 column_stat: p (#2) min=1, max=5, ndv=0.8333333333333331, null_count=~0.16666666666666663[..0.9999999999999998], histogram=none
 column_stat: _grouping_id (#3) min=0, max=1, ndv=~0.8425925925925923[..0.9999999999999998], null_count=0, histogram=none
 
