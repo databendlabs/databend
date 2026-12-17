@@ -643,6 +643,57 @@ SELECT id, v['a']::STRING FROM t_vc_unmat_stored_var ORDER BY id
 1 u1
 2 u2
 
+## 12. REFRESH STORED COLUMN OVERWRITE on a STORED VARIANT invalidates stale virtual sidecar.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_vc_overwrite_tz (
+    id INT,
+    ts TIMESTAMP,
+    v VARIANT AS (object_construct('h', to_hour(ts))) STORED
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_overwrite_tz (id, ts) VALUES
+    (1, '2026-01-01 00:00:00'),
+    (2, '2026-01-01 01:00:00')
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_overwrite_tz OVERWRITE
+
+query II
+SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
+----
+1 0
+2 1
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query I
+REFRESH STORED COLUMN v ON t_vc_overwrite_tz OVERWRITE
+----
+1
+
+query IIT
+SELECT id, v['h']::INT, v::STRING FROM t_vc_overwrite_tz ORDER BY id
+----
+1 8 {"h":8}
+2 9 {"h":9}
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_overwrite_tz
+
+query II
+SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
+----
+1 8
+2 9
+
+statement ok
+SET timezone = 'UTC'
+
 statement ok
 USE default
 

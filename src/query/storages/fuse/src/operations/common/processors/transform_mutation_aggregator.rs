@@ -33,6 +33,8 @@ use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use databend_common_sql::executor::physical_plans::MutationKind;
@@ -169,10 +171,16 @@ impl PendingSegmentBlock {
         })
     }
 
-    /// Records the column group file a partial UPDATE wrote for this block. The per-block HLL
-    /// and top-n of the rewritten columns describe their old values: the HLL takes the new
-    /// ones, the top-n drops them, as an UPDATE that rewrites the whole block does.
-    fn append_rewritten_column_group(&mut self, column_group: RewrittenColumnGroup) -> Result<()> {
+    /// Records the column group file a partial UPDATE or stored-column refresh wrote for this
+    /// block. The per-block HLL and top-n of the rewritten columns describe their old values:
+    /// the HLL takes the new ones, the top-n drops them, as an UPDATE that rewrites the whole
+    /// block does. Writing a `VARIANT` column also drops any persisted virtual column sidecar
+    /// on this block so updated values cannot diverge from the immutable sidecar file.
+    fn append_rewritten_column_group(
+        &mut self,
+        column_group: RewrittenColumnGroup,
+        table_schema: &TableSchema,
+    ) -> Result<()> {
         let RewrittenColumnGroup {
             group,
             col_stats,
@@ -183,7 +191,19 @@ impl PendingSegmentBlock {
             .keys()
             .copied()
             .collect::<HashSet<_>>();
-        Arc::make_mut(&mut self.block_meta).append_rewritten_column_group(group, col_stats)?;
+        let invalidates_virtual_sidecar = (self.block_meta.virtual_block_meta.is_some()
+            || self.block_meta.virtual_path_statistics.is_some())
+            && table_schema.fields().iter().any(|field| {
+                field.data_type().remove_nullable() == TableDataType::Variant
+                    && rewritten.contains(&field.column_id())
+            });
+        let block_meta = Arc::make_mut(&mut self.block_meta);
+        block_meta.append_rewritten_column_group(group, col_stats)?;
+        if invalidates_virtual_sidecar {
+            block_meta.virtual_block_meta = None;
+            block_meta.virtual_path_statistics = None;
+            self.virtual_input = VirtualBlockInput::None;
+        }
 
         let mut hll = self
             .hll
@@ -869,7 +889,10 @@ impl TableMutationAggregator {
                                     "column group of missing block {idx} of segment {index}"
                                 ))
                             })?
-                            .append_rewritten_column_group(column_group)?;
+                            .append_rewritten_column_group(
+                                column_group,
+                                write_segment_ctx.schema.as_ref(),
+                            )?;
                     }
                     for idx in segment_mutation.deleted_blocks {
                         block_editor.remove(&idx);
@@ -1347,5 +1370,90 @@ mod tests {
         );
         assert!(update_replacement.hll.is_none());
         assert!(update_replacement.top_n.is_none());
+    }
+
+    #[test]
+    fn test_append_rewritten_column_group_invalidates_virtual_sidecar_only_for_variant() {
+        use databend_common_expression::TableField;
+        use databend_common_expression::types::NumberDataType;
+        use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::SingleColumnMeta;
+        use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
+
+        let schema = TableSchema::new(vec![
+            TableField::new("id", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new(
+                "v",
+                TableDataType::Nullable(Box::new(TableDataType::Variant)),
+            ),
+        ]);
+        let id_col = schema.field(0).column_id();
+        let var_col = schema.field(1).column_id();
+        let persisted_vbm = VirtualBlockMeta {
+            virtual_column_metas: HashMap::new(),
+            virtual_column_size: 128,
+            virtual_location: ("1/_vb_v2/b.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        };
+        let old_vschema = Some(Arc::new(VirtualSegmentSchema::default()));
+        let make_meta = || {
+            ColumnMeta::Parquet(SingleColumnMeta {
+                offset: 0,
+                len: 32,
+                num_values: 10,
+            })
+        };
+        let make_block = || {
+            let mut bm = Arc::unwrap_or_clone(dummy_block_meta(Some(persisted_vbm.clone())));
+            bm.col_metas.insert(id_col, make_meta());
+            bm.col_metas.insert(var_col, make_meta());
+            bm.virtual_path_statistics =
+                Some(HashMap::from([(var_col, VirtualColumnPathStatistics {
+                    path_counts: vec![(0, 10)],
+                    path_statistics_complete: true,
+                })]));
+            PendingSegmentBlock {
+                block_meta: Arc::new(bm),
+                hll: None,
+                top_n: None,
+                virtual_input: VirtualBlockInput::Existing {
+                    schema: old_vschema.clone(),
+                },
+                merge_existing_hll: false,
+            }
+        };
+        let make_cg = |col_id: u32| RewrittenColumnGroup {
+            group: ColumnGroupFileMeta {
+                location: ("1/_cg/g.parquet".to_string(), 0),
+                file_size: 64,
+                leaf_column_metas: HashMap::from([(col_id, make_meta())]),
+                bloom: None,
+                compression: Compression::Lz4,
+            },
+            col_stats: HashMap::new(),
+            column_hlls: None,
+        };
+
+        // 1. Rewriting a non-VARIANT column preserves the virtual sidecar.
+        let mut non_variant = make_block();
+        non_variant
+            .append_rewritten_column_group(make_cg(id_col), &schema)
+            .unwrap();
+        assert!(non_variant.block_meta.virtual_block_meta.is_some());
+        assert!(non_variant.block_meta.virtual_path_statistics.is_some());
+        assert!(matches!(
+            non_variant.virtual_input,
+            VirtualBlockInput::Existing { schema: Some(_) }
+        ));
+
+        // 2. Rewriting a VARIANT column drops the stale virtual sidecar and path stats.
+        let mut variant = make_block();
+        variant
+            .append_rewritten_column_group(make_cg(var_col), &schema)
+            .unwrap();
+        assert!(variant.block_meta.virtual_block_meta.is_none());
+        assert!(variant.block_meta.virtual_path_statistics.is_none());
+        assert!(matches!(variant.virtual_input, VirtualBlockInput::None));
     }
 }
