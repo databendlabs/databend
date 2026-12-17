@@ -34,6 +34,7 @@ use crate::optimizer::ir::SExpr;
 use crate::plans::BoundColumnRef;
 use crate::plans::EvalScalar;
 use crate::plans::Join;
+use crate::plans::JoinType;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
@@ -167,9 +168,37 @@ impl UdfRewriter {
                 "a udf in a join condition must read the columns of only one side of the join",
             ));
         }
-        Ok(s_expr
-            .replace_plan(Arc::new(join.into()))
-            .replace_children(children))
+        let s_expr = s_expr
+            .replace_plan(Arc::new(join.clone().into()))
+            .replace_children(children);
+        self.forget_hidden_results(&s_expr, &join.join_type)?;
+        Ok(s_expr)
+    }
+
+    /// Stop reusing the udf results that the join does not output as computed: the columns of an
+    /// input it fills with NULLs for unmatched rows, or of an input it does not output. A udf
+    /// call above the join is then computed again there.
+    fn forget_hidden_results(&mut self, s_expr: &SExpr, join_type: &JoinType) -> Result<()> {
+        let output = s_expr.derive_relational_prop()?.output_columns.clone();
+        for (index, child) in s_expr.children().enumerate() {
+            let columns = child.derive_relational_prop()?.output_columns.clone();
+            let null_extended = match join_type {
+                JoinType::Left | JoinType::LeftAny | JoinType::LeftSingle | JoinType::LeftAsof => {
+                    index == 1
+                }
+                JoinType::Right
+                | JoinType::RightAny
+                | JoinType::RightSingle
+                | JoinType::RightAsof => index == 0,
+                JoinType::Full | JoinType::FullAsof => true,
+                _ => false,
+            };
+            self.udf_functions_map.retain(|_, column| {
+                let index = column.column.index;
+                !columns.contains(&index) || (!null_extended && output.contains(&index))
+            });
+        }
+        Ok(())
     }
 
     /// Whether `scalar` still calls a udf function this rewriter computes.

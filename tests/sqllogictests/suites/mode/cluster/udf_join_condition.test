@@ -52,6 +52,32 @@ SELECT l.a, l.b, r.a, r.b FROM l JOIN r ON l.a = r.a AND udf_join_add_one(l.b) >
 ----
 3 30 3 21
 
+# A udf computed below a join for its condition is computed again above the join when the join
+# fills that input with NULLs for unmatched rows: the result is the udf of the row it outputs.
+query II
+SELECT udf_join_add_one(1), r.a FROM l RIGHT JOIN r ON udf_join_add_one(1) = r.a ORDER BY r.a
+----
+2 2
+2 2
+2 2
+2 3
+2 5
+
+query III
+SELECT l.a, udf_join_add_one(r.a), r.a FROM l LEFT JOIN r ON l.a = udf_join_add_one(r.a) ORDER BY l.a
+----
+1 NULL NULL
+2 NULL NULL
+3 3 2
+
+query III
+SELECT udf_join_add_one(l.a), l.a, r.a FROM l FULL JOIN r ON udf_join_add_one(l.a) = r.a ORDER BY l.a, r.a
+----
+2 1 2
+3 2 3
+4 3 NULL
+NULL NULL 5
+
 statement ok
 SET enforce_shuffle_join = 1
 
