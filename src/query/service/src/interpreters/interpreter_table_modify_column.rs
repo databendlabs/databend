@@ -1318,10 +1318,11 @@ async fn rewrite_decimal_stats_and_commit(
         new_snapshot.table_statistics_location = Some(location);
     }
 
+    new_snapshot.refresh_format_version();
     let gc_safe_time = new_snapshot.timestamp;
     let new_snapshot_location = fuse_table
         .meta_location_generator()
-        .gen_snapshot_location(&new_snapshot.snapshot_id, TableSnapshot::VERSION)?;
+        .gen_snapshot_location(&new_snapshot.snapshot_id, new_snapshot.format_version)?;
     new_snapshot
         .write_meta(operator, &new_snapshot_location)
         .await?;

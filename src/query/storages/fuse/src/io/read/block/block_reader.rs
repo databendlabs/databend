@@ -37,6 +37,7 @@ use databend_storages_common_cache::CachePolicy;
 use opendal::Operator;
 
 use crate::BlockReadResult;
+use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::FuseCaches;
 use crate::io::StoredColumnDeps;
 use crate::io::StoredColumnFallback;
@@ -371,14 +372,27 @@ impl BlockReader {
         }
     }
 
-    /// All leaf column IDs this reader may consume during decode: projected leaves plus any
-    /// dependency leaves required when a legacy block lacks a projected `STORED` column.
-    pub fn required_column_ids(&self) -> HashSet<ColumnId> {
-        let mut ids = self.projected_schema.to_leaf_column_id_set();
-        if let Some(fallback) = &self.stored_fallback {
-            ids.extend(fallback.all_dep_column_ids().iter().copied());
+    /// Leaf dependency column IDs needed for any projected `STORED` column missing from `part`
+    /// (and not covered by `ignored_column_ids`). Returns an empty set without allocation on
+    /// materialized blocks or queries without `STORED` columns.
+    pub(crate) fn missing_stored_dep_column_ids(
+        &self,
+        part: &FuseBlockPartInfo,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
+    ) -> HashSet<ColumnId> {
+        let Some(fallback) = self.stored_fallback.as_deref() else {
+            return HashSet::new();
+        };
+        let files = part.data_files();
+        let missing = fallback.missing_targets(|id| {
+            files.iter().any(|f| f.col_metas.contains_key(id))
+                || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
+        });
+        if missing.is_empty() {
+            HashSet::new()
+        } else {
+            fallback.missing_dep_column_ids(&missing)
         }
-        ids
     }
 
     pub fn stored_column_deps(&self) -> Option<&StoredColumnDeps> {

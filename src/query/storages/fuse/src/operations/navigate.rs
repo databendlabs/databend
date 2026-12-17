@@ -266,7 +266,14 @@ impl FuseTable {
         let s3_storage_class = ctx.get_settings().get_s3_storage_class()?;
 
         let vacuum_prefixes = [VACUUM2_OBJECT_KEY_PREFIX, ""];
-        let suffixes = ["_v4.mpk", "_v3.bincode", "_v2.json", "_v1.json", ""];
+        let suffixes = [
+            "_v5.mpk",
+            "_v4.mpk",
+            "_v3.bincode",
+            "_v2.json",
+            "_v1.json",
+            "",
+        ];
 
         for vac_prefix in &vacuum_prefixes {
             for suffix in &suffixes {
@@ -300,9 +307,9 @@ impl FuseTable {
         let op = self.get_operator();
         let s3_storage_class = ctx.get_settings().get_s3_storage_class()?;
 
-        // NO_CHECK only works with V4 snapshots (UUID v7 temporal ordering).
+        // NO_CHECK only works with V4/V5 snapshots (UUID v7 temporal ordering).
         if let Some(loc) = self.snapshot_loc() {
-            if !loc.ends_with("_v4.mpk") {
+            if !loc.ends_with("_v4.mpk") && !loc.ends_with("_v5.mpk") {
                 return Err(ErrorCode::TableHistoricalDataNotFound(
                     "NO_CHECK requires V4 format snapshots (UUID v7)",
                 ));
@@ -345,7 +352,7 @@ impl FuseTable {
                 .with_context(|| "navigate_to_time_point_unchecked")?;
             if entry.metadata().mode() == EntryMode::FILE {
                 let path = entry.path().to_string();
-                if path.ends_with("_v4.mpk") {
+                if path.ends_with("_v4.mpk") || path.ends_with("_v5.mpk") {
                     if !has_start_after && path.as_str() <= start_after_key.as_str() {
                         continue;
                     }

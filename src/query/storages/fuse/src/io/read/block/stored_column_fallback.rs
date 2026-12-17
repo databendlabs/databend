@@ -167,7 +167,6 @@ pub struct StoredColumnFallback {
     func_ctx: FunctionContext,
     /// Leaf column descriptors of all dependency columns, keyed by Parquet leaf index.
     all_dep_entries: BTreeMap<FieldIndex, (ColumnId, Field, DataType)>,
-    all_dep_column_ids: HashSet<ColumnId>,
     deps: StoredColumnDeps,
 }
 
@@ -250,17 +249,12 @@ impl StoredColumnFallback {
             .cloned()
             .collect();
         let all_dep_entries = BlockReader::build_projection_indices(&dep_nodes);
-        let all_dep_column_ids = all_dep_entries
-            .values()
-            .map(|(col_id, _, _)| *col_id)
-            .collect();
         let func_ctx = ctx.get_function_context()?;
 
         Ok(Some(Arc::new(Self {
             targets,
             func_ctx,
             all_dep_entries,
-            all_dep_column_ids,
             deps: StoredColumnDeps {
                 entries: dep_entries_for_parts,
             },
@@ -305,10 +299,6 @@ impl StoredColumnFallback {
 
     pub fn deps(&self) -> &StoredColumnDeps {
         &self.deps
-    }
-
-    pub fn all_dep_column_ids(&self) -> &HashSet<ColumnId> {
-        &self.all_dep_column_ids
     }
 
     /// Computes additional `(ColumnId, Field, DataType)` entries to fetch for a block whose

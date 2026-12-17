@@ -514,8 +514,8 @@ impl ReadState {
             block_reader.change_projection(preread_projection)?
         };
         let remain_reader = block_reader.change_projection(remain_projection)?;
-        let pre_column_ids = prewhere_reader.required_column_ids();
-        let remain_column_ids = remain_reader.required_column_ids();
+        let pre_column_ids = prewhere_reader.projected_schema.to_leaf_column_id_set();
+        let remain_column_ids = remain_reader.projected_schema.to_leaf_column_id_set();
 
         let func_ctx = ctx.get_function_context()?;
         let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
@@ -547,7 +547,7 @@ impl ReadState {
             );
             let early = EarlyStage {
                 field_levels: reader.field_levels_cache(),
-                column_ids: reader.required_column_ids(),
+                column_ids: reader.projected_schema.to_leaf_column_id_set(),
                 retained_indices: plan.retained_indices,
                 filter: prewhere_executor(&filter, &func_ctx, max_block_size),
                 reader,
@@ -737,10 +737,15 @@ impl ReadState {
                 },
             });
         }
+        let stage_overrides = self.stage_column_overrides(part, ignored_column_ids);
+        let shared_ids = stage_overrides
+            .shared
+            .as_ref()
+            .unwrap_or(&self.shared_column_ids);
         let mut pre_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.pre_column_ids,
-            &self.shared_column_ids,
+            stage_overrides.pre.as_ref().unwrap_or(&self.pre_column_ids),
+            shared_ids,
         );
         if no_output_columns
             && self.early.is_none()
@@ -809,11 +814,12 @@ impl ReadState {
         // these rows.
         let (candidates, retained_early) = match self.early.as_mut() {
             Some(early) => {
-                let chunks = take_chunks(
-                    &mut columns_chunks,
-                    &early.column_ids,
-                    &self.shared_column_ids,
-                );
+                let early_ids = stage_overrides.early.as_ref().unwrap_or(&early.column_ids);
+                let shared_ids = stage_overrides
+                    .shared
+                    .as_ref()
+                    .unwrap_or(&self.shared_column_ids);
+                let chunks = take_chunks(&mut columns_chunks, early_ids, shared_ids);
                 let EarlyStageOutput {
                     selection,
                     retained,
@@ -850,10 +856,14 @@ impl ReadState {
             }
             // Nothing else is decoded: account for the chunks that were read, as when a pushed
             // down selection decodes no row.
+            let remain_ids = stage_overrides
+                .remain
+                .as_ref()
+                .unwrap_or(&self.remain_column_ids);
             scan_stats.bytes += raw_bytes_of_chunks(&pre_columns_chunks)
                 + columns_chunks
                     .iter()
-                    .filter(|(id, _)| self.remain_column_ids.contains(id))
+                    .filter(|(id, _)| remain_ids.contains(id))
                     .map(|(_, item)| raw_bytes_of_item(item))
                     .sum::<usize>();
             return Ok(ReadStateOutput {
@@ -948,8 +958,14 @@ impl ReadState {
 
         let remain_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.remain_column_ids,
-            &self.shared_column_ids,
+            stage_overrides
+                .remain
+                .as_ref()
+                .unwrap_or(&self.remain_column_ids),
+            stage_overrides
+                .shared
+                .as_ref()
+                .unwrap_or(&self.shared_column_ids),
         );
         let remain_block = deserialize_selected(
             &self.remain_reader,
@@ -1003,23 +1019,31 @@ impl ReadState {
         no_output_columns: bool,
         need_row_offsets: bool,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
+        let stage_overrides = self.stage_column_overrides(part, None);
+        let pre_ids = stage_overrides.pre.as_ref().unwrap_or(&self.pre_column_ids);
+        let remain_ids = stage_overrides
+            .remain
+            .as_ref()
+            .unwrap_or(&self.remain_column_ids);
         let can_batch = |reader: &BlockReader, column_ids: &HashSet<ColumnId>| {
             reader.can_parquet_batches()
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
         };
         let can_pre = || {
-            self.early
-                .as_ref()
-                .is_none_or(|early| can_batch(&early.reader, &early.column_ids))
-                && can_batch(&self.pre_reader, &self.pre_column_ids)
+            self.early.as_ref().is_none_or(|early| {
+                can_batch(
+                    &early.reader,
+                    stage_overrides.early.as_ref().unwrap_or(&early.column_ids),
+                )
+            }) && can_batch(&self.pre_reader, pre_ids)
         };
-        let can_remain = || can_batch(&self.remain_reader, &self.remain_column_ids);
+        let can_remain = || can_batch(&self.remain_reader, remain_ids);
         // The condition cache is read and filled by `deserialize_and_filter` only.
         let can_start = self.condition_key.is_none()
             && part.nums_rows > self.batch_rows
             && (self.prewhere_executor.is_none() || self.filters_deterministic)
             && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
-            && !(self.pre_column_ids.is_empty()
+            && !(pre_ids.is_empty()
                 && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
             && match self.plan {
                 ReadPlan::Empty => false,
@@ -1041,8 +1065,14 @@ impl ReadState {
             ReadPlan::RemainOnly { output_indices } => {
                 let remain_chunks = take_chunks(
                     &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
+                    stage_overrides
+                        .remain
+                        .as_ref()
+                        .unwrap_or(&self.remain_column_ids),
+                    stage_overrides
+                        .shared
+                        .as_ref()
+                        .unwrap_or(&self.shared_column_ids),
                 );
                 let assembler = RemainAssembler::RemainOnly(output_indices.clone());
                 self.remain_stage(
@@ -1054,7 +1084,8 @@ impl ReadState {
                 )?
             }
             ReadPlan::PreOnly { .. } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
+                let (early_chunks, pre_chunks) =
+                    self.take_pre_chunks(&mut chunks, &stage_overrides);
                 match start_pre_stage(
                     self.early.as_mut(),
                     &self.pre_reader,
@@ -1084,11 +1115,18 @@ impl ReadState {
                 pre_output_indices,
                 merge_sources,
             } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
+                let (early_chunks, pre_chunks) =
+                    self.take_pre_chunks(&mut chunks, &stage_overrides);
                 let remain_chunks = take_chunks(
                     &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
+                    stage_overrides
+                        .remain
+                        .as_ref()
+                        .unwrap_or(&self.remain_column_ids),
+                    stage_overrides
+                        .shared
+                        .as_ref()
+                        .unwrap_or(&self.shared_column_ids),
                 );
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
@@ -1228,15 +1266,96 @@ impl ReadState {
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    /// Takes the chunks of the early and prewhere stages out of `chunks`.
-    fn take_pre_chunks(&self, chunks: &mut BatchChunks) -> (Option<BatchChunks>, BatchChunks) {
+    /// Per-block column-set overrides for stages whose projected `STORED` columns are
+    /// physically absent from `part`. All fields stay `None` (zero allocation) on materialized
+    /// blocks and tables without `STORED` columns.
+    fn stage_column_overrides(
+        &self,
+        part: &FuseBlockPartInfo,
+        ignored_column_ids: Option<&HashSet<ColumnId>>,
+    ) -> StageColumnOverrides {
+        let early_deps = self.early.as_ref().map(|early| {
+            early
+                .reader
+                .missing_stored_dep_column_ids(part, ignored_column_ids)
+        });
+        let pre_deps = self
+            .pre_reader
+            .missing_stored_dep_column_ids(part, ignored_column_ids);
+        let remain_deps = self
+            .remain_reader
+            .missing_stored_dep_column_ids(part, ignored_column_ids);
+        if early_deps.as_ref().is_none_or(HashSet::is_empty)
+            && pre_deps.is_empty()
+            && remain_deps.is_empty()
+        {
+            return StageColumnOverrides::default();
+        }
+        let extend = |base: &HashSet<ColumnId>, extra: HashSet<ColumnId>| {
+            if extra.is_empty() {
+                None
+            } else {
+                let mut merged = base.clone();
+                merged.extend(extra);
+                Some(merged)
+            }
+        };
         let early = self
             .early
             .as_ref()
-            .map(|early| take_chunks(chunks, &early.column_ids, &self.shared_column_ids));
-        let pre = take_chunks(chunks, &self.pre_column_ids, &self.shared_column_ids);
+            .zip(early_deps)
+            .and_then(|(e, deps)| extend(&e.column_ids, deps));
+        let pre = extend(&self.pre_column_ids, pre_deps);
+        let remain = extend(&self.remain_column_ids, remain_deps);
+        let shared = Some(shared_column_ids(
+            [
+                pre.as_ref().unwrap_or(&self.pre_column_ids),
+                remain.as_ref().unwrap_or(&self.remain_column_ids),
+            ]
+            .into_iter()
+            .chain(
+                self.early
+                    .as_ref()
+                    .map(|e| early.as_ref().unwrap_or(&e.column_ids)),
+            ),
+        ));
+        StageColumnOverrides {
+            early,
+            pre,
+            remain,
+            shared,
+        }
+    }
+
+    /// Takes the chunks of the early and prewhere stages out of `chunks`.
+    fn take_pre_chunks(
+        &self,
+        chunks: &mut BatchChunks,
+        overrides: &StageColumnOverrides,
+    ) -> (Option<BatchChunks>, BatchChunks) {
+        let shared = overrides.shared.as_ref().unwrap_or(&self.shared_column_ids);
+        let early = self.early.as_ref().map(|early| {
+            take_chunks(
+                chunks,
+                overrides.early.as_ref().unwrap_or(&early.column_ids),
+                shared,
+            )
+        });
+        let pre = take_chunks(
+            chunks,
+            overrides.pre.as_ref().unwrap_or(&self.pre_column_ids),
+            shared,
+        );
         (early, pre)
     }
+}
+
+#[derive(Default)]
+struct StageColumnOverrides {
+    early: Option<HashSet<ColumnId>>,
+    pre: Option<HashSet<ColumnId>>,
+    remain: Option<HashSet<ColumnId>>,
+    shared: Option<HashSet<ColumnId>>,
 }
 
 struct EarlyStageOutput {

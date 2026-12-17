@@ -357,11 +357,11 @@ statement ok
 ALTER TABLE t_vc ADD COLUMN b_stored INT AS (v['b']::INT) STORED
 
 statement ok
-ALTER TABLE t_vc ADD COLUMN pair TUPLE(a STRING, b INT) AS ((v['a']::STRING, v['b']::INT)) STORED
+ALTER TABLE t_vc ADD COLUMN pair TUPLE(STRING, INT) NOT NULL AS ((v['a']::STRING, v['b']::INT)) STORED
 
 ## Query both virtual path v['a'] and unmaterialized stored columns + tuple inner projection.
 query ITIT
-SELECT id, v['a']::STRING, b_stored, pair:a FROM t_vc ORDER BY id
+SELECT id, v['a']::STRING, b_stored, pair.1 FROM t_vc ORDER BY id
 ----
 1 x 100 x
 2 y 200 y
@@ -376,7 +376,7 @@ statement ok
 REFRESH VIRTUAL COLUMN ON t_vc OVERWRITE
 
 query ITITI
-SELECT id, v['a']::STRING, b_stored, pair:a, pair:b FROM t_vc ORDER BY id
+SELECT id, v['a']::STRING, b_stored, pair.1, pair.2 FROM t_vc ORDER BY id
 ----
 1 x 100 x 100
 2 y 200 y 200
@@ -439,6 +439,52 @@ query I
 SELECT count(*) FROM t_mw WHERE doubled = 400
 ----
 1
+
+## 7b. Range recluster (default enable_range_recluster = 1) with overlapping unmaterialized
+## legacy blocks must bypass lineage gather and preserve STORED values (0 NULLs).
+statement ok
+CREATE TABLE t_range_recl (
+    id INT,
+    val INT
+) CLUSTER BY (id)
+
+statement ok
+INSERT INTO t_range_recl VALUES (1, 10), (100, 1000)
+
+statement ok
+INSERT INTO t_range_recl VALUES (2, 20), (99, 990)
+
+statement ok
+INSERT INTO t_range_recl VALUES (3, 30), (98, 980)
+
+statement ok
+INSERT INTO t_range_recl VALUES (4, 40), (97, 970)
+
+statement ok
+INSERT INTO t_range_recl VALUES (5, 50), (96, 960)
+
+statement ok
+INSERT INTO t_range_recl VALUES (6, 60), (95, 950)
+
+statement ok
+INSERT INTO t_range_recl VALUES (7, 70), (94, 940)
+
+statement ok
+INSERT INTO t_range_recl VALUES (8, 80), (93, 930)
+
+statement ok
+INSERT INTO t_range_recl VALUES (9, 90), (92, 920)
+
+statement ok
+ALTER TABLE t_range_recl ADD COLUMN doubled BIGINT AS (val * 2) STORED
+
+statement ok
+ALTER TABLE t_range_recl RECLUSTER FINAL
+
+query III
+SELECT count(*), count_if(doubled IS NULL), sum(doubled) FROM t_range_recl
+----
+18 0 18180
 
 ## 8. Streams (standard + append-only) over CHANGE_TRACKING table do not re-emit unchanged rows after REFRESH.
 statement ok

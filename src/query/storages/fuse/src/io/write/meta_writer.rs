@@ -114,9 +114,11 @@ impl Marshal for SegmentInfo {
 
 impl Marshal for TableSnapshot {
     fn marshal(&self) -> Result<Vec<u8>> {
-        // make sure the table meta we write down to object store always has the current version
-        // can not by expressed as type constraint yet.
-        assert_eq!(self.format_version, TableSnapshot::VERSION);
+        // make sure the table meta we write down to object store always has a current version
+        assert!(
+            self.format_version == TableSnapshot::VERSION
+                || self.format_version == TableSnapshot::UNMATERIALIZED_STORED_VERSION
+        );
         self.to_bytes()
     }
 }
@@ -341,7 +343,7 @@ mod tests {
         }
 
         // current version allowed
-        let snapshot = TableSnapshot::try_new(
+        let mut snapshot = TableSnapshot::try_new(
             None,
             None,
             TableSchema::default(),
@@ -354,5 +356,16 @@ mod tests {
         )
         .unwrap();
         snapshot.marshal().unwrap();
+
+        // V5 (unmaterialized STORED column) roundtrips cleanly and downgrades to V4 once empty/materialized
+        snapshot.format_version = TableSnapshot::UNMATERIALIZED_STORED_VERSION;
+        let bytes = snapshot.marshal().unwrap();
+        let decoded = TableSnapshot::from_slice(&bytes).unwrap();
+        assert_eq!(
+            decoded.format_version,
+            TableSnapshot::UNMATERIALIZED_STORED_VERSION
+        );
+        snapshot.refresh_format_version();
+        assert_eq!(snapshot.format_version, TableSnapshot::VERSION);
     }
 }

@@ -40,6 +40,7 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::snapshot_history;
 
 const V4_SNAPSHOT_SUFFIX: &str = "_v4.mpk";
+const V5_SNAPSHOT_SUFFIX: &str = "_v5.mpk";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StreamBatchCandidate {
@@ -267,7 +268,7 @@ impl FuseTable {
             return Ok(None);
         };
         let latest_version = TableMetaLocationGenerator::snapshot_version(&latest_location);
-        if latest_version != TableSnapshot::VERSION {
+        if latest_version < TableSnapshot::VERSION {
             return Ok(None);
         }
 
@@ -280,7 +281,7 @@ impl FuseTable {
 
         let (base_snapshot_id, start_after) = match base_snapshot {
             Some(base) => {
-                if base.format_version != TableSnapshot::VERSION || !is_uuid_v7(&base.snapshot_id) {
+                if base.format_version < TableSnapshot::VERSION || !is_uuid_v7(&base.snapshot_id) {
                     return Ok(None);
                 }
                 if base.snapshot_id == latest_snapshot.snapshot_id {
@@ -288,7 +289,7 @@ impl FuseTable {
                 }
                 let location = self
                     .meta_location_generator()
-                    .gen_snapshot_location(&base.snapshot_id, TableSnapshot::VERSION)?;
+                    .gen_snapshot_location(&base.snapshot_id, base.format_version)?;
                 (Some(base.snapshot_id), location)
             }
             None => {
@@ -330,7 +331,7 @@ impl FuseTable {
             if location.as_str() > latest_location.as_str() {
                 break;
             }
-            if !location.ends_with(V4_SNAPSHOT_SUFFIX) {
+            if !location.ends_with(V4_SNAPSHOT_SUFFIX) && !location.ends_with(V5_SNAPSHOT_SUFFIX) {
                 continue;
             }
 
@@ -340,7 +341,7 @@ impl FuseTable {
                 SnapshotsIO::read_snapshot(location.clone(), operator.clone(), CachePolicy::DEFAULT)
                     .await?
             };
-            if format_version != TableSnapshot::VERSION || !is_uuid_v7(&snapshot.snapshot_id) {
+            if format_version < TableSnapshot::VERSION || !is_uuid_v7(&snapshot.snapshot_id) {
                 return Ok(None);
             }
 

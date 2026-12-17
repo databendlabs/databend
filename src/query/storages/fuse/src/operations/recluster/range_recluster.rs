@@ -1488,6 +1488,13 @@ impl FuseTable {
         );
         let key_types: Vec<_> = prepared.iter().map(|k| k.data_type.clone()).collect();
         let allow_tight = !self.change_tracking_enabled();
+        let stored_leaf_ids: Vec<ColumnId> = self
+            .schema()
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+            .flat_map(|f| f.leaf_column_ids())
+            .collect();
         let table_supports_lineage = !carry.lineage_disabled
             && matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
             && !self.change_tracking_enabled()
@@ -1555,9 +1562,16 @@ impl FuseTable {
                     }
                 },
                 |cands| {
+                    let has_unmat_stored = !stored_leaf_ids.is_empty()
+                        && cands.iter().any(|&i| {
+                            stored_leaf_ids
+                                .iter()
+                                .any(|id| blocks[i].meta.column_meta(id).is_none())
+                        });
                     let merge_ok = group_has_mergeable_inverted_index(&merge_specs, cands, &blocks)
                         .unwrap_or(false);
                     table_supports_lineage
+                        && !has_unmat_stored
                         && estimate_lineage_stream_costs(
                             cands,
                             &blocks,
@@ -1588,14 +1602,21 @@ impl FuseTable {
                 continue;
             };
 
-            let has_mergeable_index = table_supports_lineage
+            let group_has_unmat_stored = !stored_leaf_ids.is_empty()
+                && group_idxs.iter().any(|&i| {
+                    stored_leaf_ids
+                        .iter()
+                        .any(|id| blocks[i].meta.column_meta(id).is_none())
+                });
+            let group_supports_lineage = table_supports_lineage && !group_has_unmat_stored;
+            let has_mergeable_index = group_supports_lineage
                 && group_has_mergeable_inverted_index(&merge_specs, &group_idxs, &blocks)?;
             let lineage_min_blocks = if nodes == 1 && has_mergeable_index {
                 2
             } else {
                 base_min_blocks
             };
-            let lineage_costs = table_supports_lineage
+            let lineage_costs = group_supports_lineage
                 .then(|| {
                     estimate_lineage_stream_costs(
                         &group_idxs,

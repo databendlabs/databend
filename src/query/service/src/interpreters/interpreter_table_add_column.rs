@@ -41,7 +41,6 @@ use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use log::info;
@@ -227,6 +226,8 @@ impl Interpreter for AddTableColumnInterpreter {
             // The rows of the snapshot do not store the new column and read its default.
             // Only now is that known: a summary without statistics of a column can also
             // come from blocks that store it without them.
+            let lazy_stored_add =
+                num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_)));
             let new_column_defaults =
                 ColumnDefaults::of_fields(self.ctx.clone(), &table_info.meta.schema, |f| {
                     f.name() == field.name()
@@ -240,6 +241,9 @@ impl Interpreter for AddTableColumnInterpreter {
                     if let Some(snapshot) = snapshot_opt {
                         snapshot.schema = table_info.meta.schema.as_ref().clone();
                         new_column_defaults.complete_new_columns(&mut snapshot.summary);
+                        if lazy_stored_add {
+                            snapshot.format_version = TableSnapshot::UNMATERIALIZED_STORED_VERSION;
+                        }
                     }
                 },
             )
@@ -306,12 +310,13 @@ where
 
         let mut new_snapshot_location = None;
         let mut gc_safe_time = None;
-        if let Some(new_snapshot) = new_snapshot {
+        if let Some(mut new_snapshot) = new_snapshot {
+            new_snapshot.refresh_format_version();
             // Persist the snapshot
             gc_safe_time = new_snapshot.timestamp;
             let new_snapshot_loc = fuse_tbl
                 .meta_location_generator()
-                .gen_snapshot_location(&new_snapshot.snapshot_id, TableSnapshot::VERSION)?;
+                .gen_snapshot_location(&new_snapshot.snapshot_id, new_snapshot.format_version)?;
 
             let data = new_snapshot.to_bytes()?;
             fuse_tbl

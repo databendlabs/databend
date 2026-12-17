@@ -167,13 +167,14 @@ impl FuseTable {
         ctx: &dyn TableContext,
         table_info: &TableInfo,
         location_generator: &TableMetaLocationGenerator,
-        snapshot: TableSnapshot,
+        mut snapshot: TableSnapshot,
         table_statistics: Option<TableSnapshotStatistics>,
         copied_files: &Option<UpsertTableCopiedFileReq>,
         operator: &Operator,
     ) -> Result<()> {
+        snapshot.refresh_format_version();
         let snapshot_location = location_generator
-            .gen_snapshot_location(&snapshot.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
         let need_to_save_statistics =
             snapshot.table_statistics_location.is_some() && table_statistics.is_some();
 
@@ -407,15 +408,17 @@ impl FuseTable {
                         .await?;
                     if prev_stats.row_count == 0 {
                         // Fallback to snapshot for real row count
-                        let snapshot_loc = self.meta_location_generator().gen_snapshot_location(
-                            &prev_stats.snapshot_id,
-                            TableSnapshot::VERSION,
-                        )?;
+                        let prev_version = snapshot
+                            .as_ref()
+                            .map_or(TableSnapshot::VERSION, |s| s.format_version);
+                        let snapshot_loc = self
+                            .meta_location_generator()
+                            .gen_snapshot_location(&prev_stats.snapshot_id, prev_version)?;
                         let prev_snapshot = FuseTable::read_table_snapshot_at(
                             &caches.snapshots,
                             self.get_operator(),
                             Some(snapshot_loc),
-                            TableSnapshot::VERSION,
+                            prev_version,
                         )
                         .await
                         .ok()

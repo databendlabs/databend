@@ -660,7 +660,7 @@ impl Recluster {
 /// static scalar defaults rather than evaluating stored expressions. Tasks with unmaterialized
 /// legacy blocks fall back to the standard `BlockReader` path so `StoredColumnFallback` computes
 /// and materializes the `STORED` column cleanly into the reclustered output blocks.
-fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
+pub(super) fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
     let stored_leaf_ids: Vec<ColumnId> = schema
         .fields()
         .iter()
@@ -672,9 +672,10 @@ fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) ->
     }
     parts.partitions.iter().any(|part| {
         FuseBlockPartInfo::from_part(part).is_ok_and(|part| {
+            let files = part.data_files();
             stored_leaf_ids
                 .iter()
-                .any(|id| !part.columns_meta.contains_key(id))
+                .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
         })
     })
 }

@@ -55,7 +55,6 @@ use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::TableSnapshotStatistics;
-use databend_storages_common_table_meta::meta::Versioned;
 use log::debug;
 use log::error;
 use log::info;
@@ -576,6 +575,8 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             &mut table_statistics,
                             &snapshot,
                         );
+                        let mut snapshot = snapshot;
+                        snapshot.refresh_format_version();
                         self.state = State::TryCommit {
                             logical_delta,
                             data: snapshot.to_bytes()?,
@@ -700,7 +701,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 snapshot.ensure_segments_unique()?;
                 let location = self
                     .location_gen
-                    .gen_snapshot_location(&snapshot.snapshot_id, TableSnapshot::VERSION)?;
+                    .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
                 self.dal.write(&location, data).await?;
                 let table_statistics_location = snapshot.table_statistics_location();
                 if let (Some(table_statistics), Some(table_statistics_location)) =
