@@ -586,6 +586,7 @@ mod tests {
                 vec![10, 11],
                 vec![],
                 false,
+                false,
             ),
             StoredColumnRefreshPartInfo::create(
                 BlockMetaIndex {
@@ -595,6 +596,7 @@ mod tests {
                 mk_block_meta("1/b/b1.parquet"),
                 vec![10],
                 vec![9],
+                true,
                 true,
             ),
         ]);

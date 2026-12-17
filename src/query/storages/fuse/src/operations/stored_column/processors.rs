@@ -467,11 +467,17 @@ impl BlockMetaTransform<StoredColumnRefreshInput> for BuildStoredColumnTransform
             })
         })?;
 
+        let logical_updated_rows = if part.record_logical_update {
+            part.block_meta.row_count
+        } else {
+            0
+        };
         Ok(vec![DataBlock::empty_with_meta(Box::new(
             BuiltStoredColumnGroup {
                 index: part.index,
                 serialized,
                 unchanged_column_ids: part.coalesce_column_ids,
+                logical_updated_rows,
             },
         ))])
     }
@@ -505,6 +511,7 @@ impl AsyncTransform for WriteStoredColumnTransform {
             index,
             serialized,
             unchanged_column_ids,
+            logical_updated_rows,
         } = block
             .get_owned_meta()
             .and_then(BuiltStoredColumnGroup::downcast_from)
@@ -535,6 +542,7 @@ impl AsyncTransform for WriteStoredColumnTransform {
                 index,
                 column_group: Box::new(column_group),
             }],
+            logical_updated_rows,
             ..Default::default()
         }
         .into())

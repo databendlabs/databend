@@ -335,6 +335,7 @@ pub async fn plan_refresh_stored_column(
                     compute_coalesce_column_ids(&table_schema, &block_meta, &target_ids);
                 let materialize_stream_origin =
                     change_tracking && needs_stream_origin_materialization(&block_meta);
+                let record_logical_update = overwrite && change_tracking;
                 parts.push(StoredColumnRefreshPartInfo::create(
                     BlockMetaIndex {
                         segment_idx: seg_loc.segment_idx,
@@ -344,6 +345,7 @@ pub async fn plan_refresh_stored_column(
                     target_ids,
                     coalesce_ids,
                     materialize_stream_origin,
+                    record_logical_update,
                 ));
 
                 if parts.len() >= user_limit {

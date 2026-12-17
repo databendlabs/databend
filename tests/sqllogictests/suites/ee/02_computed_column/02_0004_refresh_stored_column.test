@@ -533,6 +533,41 @@ SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
 statement error change tracking is enabled
 ALTER TABLE t_stream MODIFY COLUMN x DROP STORED
 
+## OVERWRITE that changes a STORED column value on a CHANGE_TRACKING table records a logical
+## update so a standard stream emits DELETE(old) + INSERT(new) instead of dropping the change.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_stream_ow (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    h INT NOT NULL AS (to_hour(ts)::INT) STORED
+) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO t_stream_ow (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+CREATE STREAM s_ow ON TABLE t_stream_ow
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query I
+REFRESH STORED COLUMN h ON t_stream_ow OVERWRITE
+----
+1
+
+query IITB
+SELECT id, h, change$action, change$is_update FROM s_ow ORDER BY change$action
+----
+1 0 DELETE 1
+1 8 INSERT 1
+
+statement ok
+SET timezone = 'UTC'
+
 ## 9. Materialized STORED VARIANT served from virtual column sidecar (planned_ignore_column_ids)
 ## must not trigger fallback evaluation against empty string defaults.
 statement ok

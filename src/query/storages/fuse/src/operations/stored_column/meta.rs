@@ -50,6 +50,11 @@ pub struct StoredColumnRefreshPartInfo {
     /// appended `_cg/` file so changing `block_meta.location` preserves stream row identity.
     #[serde(default)]
     pub materialize_stream_origin: bool,
+    /// When `OVERWRITE` runs on a `CHANGE_TRACKING = true` table, overwritten values can differ
+    /// from the prior stored column values; record a logical update delta so standard streams
+    /// do not optimize into append-only mode and miss updated rows.
+    #[serde(default)]
+    pub record_logical_update: bool,
 }
 
 #[typetag::serde(name = "stored_column_refresh_part")]
@@ -83,6 +88,7 @@ impl StoredColumnRefreshPartInfo {
         target_column_ids: Vec<ColumnId>,
         coalesce_column_ids: Vec<ColumnId>,
         materialize_stream_origin: bool,
+        record_logical_update: bool,
     ) -> PartInfoPtr {
         Arc::new(Box::new(Self {
             index,
@@ -90,6 +96,7 @@ impl StoredColumnRefreshPartInfo {
             target_column_ids,
             coalesce_column_ids,
             materialize_stream_origin,
+            record_logical_update,
         }))
     }
 
@@ -135,6 +142,7 @@ pub struct BuiltStoredColumnGroup {
     pub index: BlockMetaIndex,
     pub serialized: BlockSerialization,
     pub unchanged_column_ids: Vec<ColumnId>,
+    pub logical_updated_rows: u64,
 }
 
 impl std::fmt::Debug for BuiltStoredColumnGroup {
